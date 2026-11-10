@@ -450,7 +450,6 @@ impl Drop for PopulateStart<'_> {
 /// The values one entry answers with, at the timestamp its populate read them.
 #[derive(Debug)]
 pub struct LeasedValues {
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) ts: u64,
     pub(crate) map: HashMap<Vec<u8>, Option<Vec<u8>>>,
     /// R2b: the records decoded from `map`, by key and record type. Each is `decode_record::<R>(key, bytes)` of this
@@ -648,10 +647,8 @@ pub(crate) enum Stat {
     Hit,
     MissAbsent,
     MissLapsed,
-    // counted on the bed GET path (exec_reads), which only a bed-config-source build compiles
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    // counted on storage's held GET path (exec_reads)
     Skipped,
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     LogDropped,
     Want,
     WantUnleasable,

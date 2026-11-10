@@ -311,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
         (kinds::MGT_TRUST_REPROVISIONED, &MGT_MEMBER),
+        (kinds::MGT_RECOVERY_POLICY_SET, &MGT_MEMBER),
         (kinds::MGT_ACCOUNT_CREATED, &MGT_MEMBER),
         (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
@@ -322,6 +323,17 @@ const DETAILS: Shape = Shape {
         (kinds::CON_ADMIN_ROLE_CHANGED, &LEAF),
         (kinds::CON_DEVICE_GROUP_CHANGED, &LEAF),
         (kinds::CON_SOURCE_CHANGED, &LEAF),
+        (kinds::CON_ENROLLMENT_REQUESTED, &LEAF),
+        (kinds::CON_ENROLLMENT_APPROVED, &LEAF),
+        (kinds::CON_ENROLLMENT_DENIED, &LEAF),
+        (kinds::CON_ENROLLMENT_REDEEMED, &LEAF),
+        (kinds::CON_DEVICE_UPDATED, &LEAF),
+        (kinds::CON_JOB_CREATED, &LEAF),
+        (kinds::CON_DEV_SESSION_CREATED, &LEAF),
+        (kinds::CON_DEV_SESSION_OPERATION, &LEAF),
+        (kinds::CON_STORE_RECOVERED, &LEAF),
+        (kinds::CON_ENROLLMENT_MISMATCH, &LEAF),
+        (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
@@ -388,6 +400,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
         Details::MgtTrustReprovisioned(_) => kinds::MGT_TRUST_REPROVISIONED,
+        Details::MgtRecoveryPolicySet(_) => kinds::MGT_RECOVERY_POLICY_SET,
         Details::MgtAccountCreated(_) => kinds::MGT_ACCOUNT_CREATED,
         Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
@@ -399,6 +412,17 @@ fn member_number(d: &Details) -> u32 {
         Details::ConAdminRoleChanged(_) => kinds::CON_ADMIN_ROLE_CHANGED,
         Details::ConDeviceGroupChanged(_) => kinds::CON_DEVICE_GROUP_CHANGED,
         Details::ConSourceChanged(_) => kinds::CON_SOURCE_CHANGED,
+        Details::ConEnrollmentRequested(_) => kinds::CON_ENROLLMENT_REQUESTED,
+        Details::ConEnrollmentApproved(_) => kinds::CON_ENROLLMENT_APPROVED,
+        Details::ConEnrollmentDenied(_) => kinds::CON_ENROLLMENT_DENIED,
+        Details::ConEnrollmentRedeemed(_) => kinds::CON_ENROLLMENT_REDEEMED,
+        Details::ConDeviceUpdated(_) => kinds::CON_DEVICE_UPDATED,
+        Details::ConJobCreated(_) => kinds::CON_JOB_CREATED,
+        Details::ConDevSessionCreated(_) => kinds::CON_DEV_SESSION_CREATED,
+        Details::ConDevSessionOperation(_) => kinds::CON_DEV_SESSION_OPERATION,
+        Details::ConStoreRecovered(_) => kinds::CON_STORE_RECOVERED,
+        Details::ConEnrollmentMismatch(_) => kinds::CON_ENROLLMENT_MISMATCH,
+        Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
@@ -814,6 +838,20 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.policy_class",
             )
         }
+        Details::MgtRecoveryPolicySet(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // SEAM-18 INV-TEL-07: digests only, 32 bytes each, at most the policy's 8 keys
+            ensure(
+                !m.key_ids.is_empty()
+                    && m.key_ids.len().is_multiple_of(32)
+                    && m.key_ids.len() <= 256,
+                "details.key_ids",
+            )
+        }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.principal_id), "details.principal_id")?;
@@ -927,6 +965,89 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ConSourceChanged(c) => {
             ensure(id16(&c.source_id), "details.source_id")?;
             ensure((1..=3).contains(&c.change), "details.change")
+        }
+        Details::ConEnrollmentRequested(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(c.key_fingerprint.len() == 32, "details.key_fingerprint")
+        }
+        Details::ConEnrollmentApproved(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                c.action_groups.len() <= 8
+                    && c.action_groups.iter().all(|b| (1..=8).contains(b))
+                    && c.action_groups.windows(2).all(|w| w.first() < w.get(1)),
+                "details.action_groups",
+            )?;
+            ensure(c.unrecognized_count <= 16, "details.unrecognized_count")
+        }
+        Details::ConEnrollmentDenied(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")
+        }
+        Details::ConEnrollmentRedeemed(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                c.binding_id.is_empty() || id16(&c.binding_id),
+                "details.binding_id",
+            )?;
+            ensure((1..=2).contains(&c.delivery), "details.delivery")
+        }
+        Details::ConDeviceUpdated(c) => {
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                !c.changed_fields.is_empty()
+                    && c.changed_fields.iter().all(|b| (1..=3).contains(b))
+                    && c.changed_fields.windows(2).all(|w| w.first() < w.get(1)),
+                "details.changed_fields",
+            )
+        }
+        Details::ConJobCreated(c) => {
+            ensure(id16(&c.job_id), "details.job_id")?;
+            ensure((1..=2).contains(&c.job_kind), "details.job_kind")?;
+            ensure(c.device_count >= 1, "details.device_count")
+        }
+        Details::ConDevSessionCreated(c) => {
+            ensure(id16(&c.session_id), "details.session_id")?;
+            ensure(
+                !c.node_ids.is_empty()
+                    && c.node_ids.len() <= 16 * 16
+                    && c.node_ids.len() % 16 == 0
+                    && c.node_ids.chunks(16).all(id16),
+                "details.node_ids",
+            )
+        }
+        Details::ConDevSessionOperation(c) => {
+            ensure(id16(&c.session_id), "details.session_id")?;
+            ensure((1..=7).contains(&c.op), "details.op")?;
+            ensure(c.seq.is_none_or(|s| s >= 1), "details.seq")?;
+            ensure(opt_len(&c.digest, 32), "details.digest")
+        }
+        Details::ConStoreRecovered(c) => {
+            ensure(id16(&c.poisoned_boot_id), "details.poisoned_boot_id")?;
+            ensure(
+                id16(&c.current_boot_id) && c.current_boot_id != c.poisoned_boot_id,
+                "details.current_boot_id",
+            )
+        }
+        Details::ConEnrollmentMismatch(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure(
+                opt_len(&c.expected_fingerprint, 32),
+                "details.expected_fingerprint",
+            )?;
+            ensure(
+                c.presented_fingerprint.len() == 32,
+                "details.presented_fingerprint",
+            )
+        }
+        Details::ConEnrollmentExpired(c) => {
+            ensure(id16(&c.authorization_id), "details.authorization_id")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure((1..=3).contains(&c.observed_by), "details.observed_by")
         }
         Details::ConAdminRoleChanged(c) => {
             ensure(id16(&c.actor), "details.actor")?;

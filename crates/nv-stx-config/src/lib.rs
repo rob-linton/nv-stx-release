@@ -22,10 +22,13 @@ pub mod devmode_record;
 pub mod effective;
 pub mod helper;
 pub mod installation_record;
+/// The per-launch supervisor-channel instance token (SEAM-19 §3.6 `UnitControl`, §3.7; SEAM-17 §3.21.1 `HelloAck`).
+pub mod instance_token;
 pub mod ip_accounting;
 pub mod layering;
 pub mod placement;
 pub mod preset;
+pub mod provider_desired;
 pub mod readiness;
 pub mod staged_artifact;
 pub(crate) mod strict_json;
