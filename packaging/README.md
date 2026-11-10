@@ -16,6 +16,8 @@ build command (SEAM-01 §3.6; SEAM-19 §3.16).
 | `systemd/nv-stx-agent.service` | `/usr/lib/systemd/system/` | §3.5 core unit |
 | `systemd/nv-stx-{helper,updater}.{path,service}` | `/usr/lib/systemd/system/` | §3.6 path-activated oneshots |
 | `systemd/nvstx*.slice` | `/usr/lib/systemd/system/` | §3.5 slice tree |
+| `systemd/nv-stx-provider@.socket` | `/usr/lib/systemd/system/` | §3.5, §3.9: one provider instance's `nvpv/1` socket; `SocketUser=`/`SocketGroup=` from the helper-rendered `nv-stx-provider@<instance>.socket.d/50-nv-stx.conf`; no `[Install]`, started only through the helper's UnitControl |
+| `systemd/nv-stx-provider@.service` | `/usr/lib/systemd/system/` | §3.5, §3.9: the provider process the socket activates, in `nvstx-prov.slice`, with the common hardening only. `ExecStart=`, `User=` and `Group=` come only from the helper-rendered `nv-stx-provider@<instance>.service.d/50-nv-stx.conf`, so an instance without its drop-in cannot load (fail closed, never root); no `[Install]` |
 | `sysusers.d/nv-stx.conf` | `/usr/lib/nv-stx/core/share/sysusers.d/` | §3.4: `nvstx-agent` and the groups the agent joins; applied by `nv-stx-helper prepare` at first enable, never at boot (INV-DEP-01) |
 | `tmpfiles.d/nv-stx.conf` | `/usr/lib/nv-stx/core/share/tmpfiles.d/` | §3.9 core directories; applied by `prepare` at first enable, never at boot (INV-DEP-01) |
 | `system-preset/90-nv-stx.preset` | `/usr/lib/systemd/system-preset/` | §3.9: `disable nv-stx-*` only, so preset policy never enables a unit (INV-DEP-01) |
@@ -68,4 +70,20 @@ base release declares none of them.
   path. Readiness, unsealed or not, is reported over the supervisor channel.
 - No unseal secret is ever kept beside the store, so the unit never passes shares itself (SEAM-22).
 
-Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14.
+## storage/: the worker slots' records and polkit rule (SEAM-19 §3.4, §3.5, §3.8; OD-DEP-06)
+
+What the storage release carries so that nv-stx-storage, which holds no capability, can run plugin and preview workers
+as `nvstx-worker@<uid>.service` (SEAM-16 §12.2, qualified on fsp01 by kit `wp-m0-15-tierp2`). The slot range is
+1,024 uids, [1000000, 1001023], for a §3.8 pool of at most 8 workers.
+
+| File | Installed as | SEAM-19 |
+|---|---|---|
+| `libexec/nv-stx-worker-slots-userdb` | `/usr/lib/nv-stx/storage/libexec/`, root:root 0755 | §3.4: the root generator of each slot's static userdb records (`nvstx-w-<uid>.user`/`.group` and the `<uid>.user`/`.group` symlinks in `/run/userdb`; uid = gid, home `/`, shell nologin, no membership). systemd 255 needs them to resolve `User=<uid>` (217/USER otherwise) |
+| `systemd/nv-stx-worker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: the root oneshot that runs the generator at boot (multi-user, before `nv-stx-storage`; 3.6 s on the BF3), no capability, `/run/userdb` its only writable path. Nothing else writes a record: not storage, not a launcher, and releasing a slot removes nothing |
+| `polkit-1/rules.d/50-nv-stx-worker.rules` | `/usr/share/polkit-1/rules.d/` | §3.5: `nvstx-storage` may start, stop and kill an in-range `nvstx-worker@<uid>.service`, and nothing else |
+
+The two range checks are independent: the polkit regex and storage's `nv_stx_config::worker_slots::SlotUid::parse`.
+`crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds both to the numeric range, and
+`crates/nv-stx-config/tests/worker_slot_records.rs` holds the generator's whole output to it.
+
+Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `storage/` added for OD-DEP-06.

@@ -659,6 +659,20 @@ where
             }
             BenchStep::Done(Ok(*c))
         }
+        // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
+        // its place), then the PUT orders after the key's earlier answered publications and takes two-sync once
+        Early::Normal => {
+            drop(slot);
+            bench.ack.pre_tso_two_sync();
+            if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
+                BenchStep::Normal
+            } else {
+                BenchStep::Done(Err(failure(
+                    RpcStatus::AuthorityUnavailable,
+                    nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                )))
+            }
+        }
         // dropping the slot ends its thread with nothing published
         Early::Answer(PutAnswer::Completed(c)) => BenchStep::Done(Ok(*c)),
         Early::Answer(PutAnswer::Refused(r)) => BenchStep::Done(Err(r.into())),
@@ -993,10 +1007,16 @@ pub(crate) fn tso_ns(ts: u64) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-/// S6.22 slice A: the commit time of a write ordered at TSO `ts` (its `order_ts`), taken after the write registered:
-/// [`tso_ns`] through the process's [`COMMIT_CLOCK`] (strictly past every time it issued or observed).
+/// S6.22 slice A2 (v5 §4, q85): the commit time of a write ordered at TSO `ts` (its `order_ts`), taken after the
+/// write registered: the raw [`tso_ns`], never lifted. Every write takes its own TSO (its permit view's, or a fresh
+/// one), so stamps are distinct and ordered as PD issued them on every node; a process-local lift (the old
+/// `max(tso, last + 1)` over a start seed 2 s ahead of PD) stamped a node's writes ahead of PD after its start, so a
+/// later write on another node lost to an older one. [`COMMIT_CLOCK`] only observes it (its `latest` bounds the
+/// replay floor and the outbox trim's now).
 pub(crate) fn ordered_at_ns(ts: u64) -> i64 {
-    COMMIT_CLOCK.issue(tso_ns(ts))
+    let at = tso_ns(ts);
+    COMMIT_CLOCK.observe(at);
+    at
 }
 
 /// The commit time of a write with no view TSO of its own (a two-sync PUT, whose view is folded into its publication):
@@ -1038,20 +1058,6 @@ where
 #[derive(Debug)]
 pub(crate) struct CommitClock {
     last: std::sync::atomic::AtomicI64,
-}
-
-/// Residual (a) (option (A) promotion, XO ruling): the commit-clock seed of the fresh TSO the start takes before its
-/// replay (`ExecHost::hosted`'s `upto`): the TSO's physical time plus [`super::bench_ack::TSO_SKEW_MARGIN`], in ns. PD's
-/// TSO never goes back (across a PD restart or a host clock step), and every head of every path (inline, chunked,
-/// multipart, fallback, 1-sync) committed at a TSO before it. S6.22 slice A: with option (A) configured each of those
-/// heads' commit times is a TSO's ([`ordered_at_ns`]), so it is below this seed; the margin covers only heads a run
-/// with option (A) off stamped from a wall clock ahead of PD's. A commit time issued after the seed is later than
-/// every existing head's, with no scan and no new durable state (Last-Modified may lead PD's time by up to the margin
-/// right after a start, while TSOs are behind the seed).
-pub(crate) fn tso_seed_ns(tso: u64) -> i64 {
-    let ms = nv_stx_cp_019_tikv_metadata::gc_safepoint::physical_ms(tso);
-    let margin = u64::try_from(super::bench_ack::TSO_SKEW_MARGIN.as_millis()).unwrap_or(u64::MAX);
-    i64::try_from(ms.saturating_add(margin)).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
 }
 
 /// The process's commit clock ([`committed_at_ns`]).

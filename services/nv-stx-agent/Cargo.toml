@@ -102,6 +102,11 @@ prost = { workspace = true }
 # S1.18 slice 1: the supervisor's tests drive CP-023's own nvpv/1 serve loop on a thread as the provider. A dev edge
 # only: check-layers counts no dev edge (INV-WS-07/-09 walk normal edges), and no agent artifact links a provider
 nv-stx-cp-023-admin = { workspace = true }
+# WP-D3-21 slice 3 (the #1365 precedent): the supervisor's tests drive CP-020's own management session function
+# (`provider::serve_mgmt_one`, which its main's loop runs for every session on `mgmt.sock`) as the independent oracle
+# of the family and the account. Default features only (no quic, no rustls); a dev edge, so no agent artifact links a provider and no
+# package enters Cargo.lock
+nv-stx-cp-020-rack-telemetry = { workspace = true }
 # Tests only: the helper's core-update tests build their core .deb inputs with the producer's `deb` writer, as
 # nv-stx-package's core_deb tests do. Never a normal dependency
 nv-stx-build = { workspace = true }
