@@ -796,12 +796,13 @@ where
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
                             .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
                     if let Err(e) = published {
-                        // a marked PUT's durable mark is replayed at the next start: its outcome stays open
-                        return BenchStep::Done(Err(super::put::inline_publication_failed(
-                            put.mark_written(),
-                            commit_id,
-                            e,
-                        )));
+                        // E3b-3 (false-safe after durability, as MED-2; nv-stx5 10 Nov): the carrier is durable, so the
+                        // next start's replay may publish it, mark or no mark: the answer is always outcome-unknown
+                        let e = unknown_after_flush(e, put.commit_id());
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
                     }
                 }
                 return BenchStep::Done(Ok(*c));

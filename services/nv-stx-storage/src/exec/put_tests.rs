@@ -6657,7 +6657,10 @@ mod bed_rerun {
                 preload: Option<u64>,
             ) -> (Arc<BenchAck>, Arc<crate::exec::audit_sealer::AuditSealer>) {
                 let sealer = Arc::new(crate::exec::audit_sealer::AuditSealer::new(
-                    [1; 16], None, None, crate::stamp::tests::ANY,
+                    [1; 16],
+                    None,
+                    None,
+                    crate::stamp::tests::ANY,
                 ));
                 sealer.reserve().set_budget(10);
                 if let Some(n) = preload {

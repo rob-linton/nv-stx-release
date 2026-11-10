@@ -754,6 +754,7 @@ impl<S: ExecSource> ExecHost<S> {
     /// publication and puts the read barrier in front of this server's GET, DELETE and Complete.
     pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
         // S6.20 E3b-3: a one-sync PUT reads this host's T1 audit reserve (the sealer's) before its place and its answer
+        #[cfg(feature = "bed-config-source")]
         if let Some(ack) = &bench {
             ack.set_sealer(Arc::clone(&self.sealer));
         }

@@ -52,6 +52,7 @@ use nv_stx_telemetry::audit::proto::{
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitKind, InternalGenerationKind};
 
+#[cfg(feature = "bed-config-source")]
 use super::audit_reserve::AuditReserve;
 use super::entropy::OsEntropy;
 
@@ -404,6 +405,7 @@ pub(crate) struct AuditSealer {
     signer: Option<SealSigner>,
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
+    #[cfg(feature = "bed-config-source")]
     reserve: AuditReserve,
     /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
     stamp: crate::stamp::TickStamp,
@@ -433,12 +435,14 @@ impl AuditSealer {
             signer,
             failpoint,
             spaces: Mutex::new(HashMap::new()),
+            #[cfg(feature = "bed-config-source")]
             reserve: AuditReserve::default(),
             stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
         }
     }
 
     /// S6.20 E3b-3: the namespace T1 audit reserve this sealer keeps.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn reserve(&self) -> &AuditReserve {
         &self.reserve
     }
@@ -448,6 +452,7 @@ impl AuditSealer {
     /// queues all its partitions (the resume after a restart).
     pub(crate) fn committed(&self, ctx: &RequestContext, bucket: BucketId, partition: u16) {
         // SEAM-18 INV-TEL-02: the reserve's increments come only from this hook
+        #[cfg(feature = "bed-config-source")]
         self.reserve.committed(ctx, bucket, partition);
         self.queue(ctx, bucket, partition);
     }
@@ -492,6 +497,7 @@ impl AuditSealer {
     /// +1 or 0).
     pub(crate) fn committed_somewhere(&self, ctx: &RequestContext, bucket: BucketId) {
         // SEAM-20 INV-ERR-13: an outcome nobody knows is reloaded, never counted by guess
+        #[cfg(feature = "bed-config-source")]
         self.reserve.ambiguous(ctx, bucket);
         self.kick(ctx, bucket);
     }
@@ -512,27 +518,30 @@ impl AuditSealer {
         if !self.stamp.ready() {
             return SealRun::default();
         }
-        // S6.20 E3b-3: the reserve readings due (Unknown, or known for RELOAD_AFTER) load first, one transaction each,
-        // so this pass's seals move a known reading
-        let now = Instant::now();
-        let loads: Vec<(NsKey, RequestContext)> = match self.spaces.lock() {
-            Ok(spaces) => spaces
-                .iter()
-                .filter(|(ns, _)| self.reserve.due(**ns, now))
-                .map(|(ns, s)| (*ns, s.ctx.clone()))
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        for (ns, ctx) in loads {
-            let Some(epoch) = self.reserve.begin_load(ns) else {
-                continue;
+        #[cfg(feature = "bed-config-source")]
+        {
+            // S6.20 E3b-3: the reserve readings due (Unknown, or known for RELOAD_AFTER) load first, one transaction each,
+            // so this pass's seals move a known reading
+            let now = Instant::now();
+            let loads: Vec<(NsKey, RequestContext)> = match self.spaces.lock() {
+                Ok(spaces) => spaces
+                    .iter()
+                    .filter(|(ns, _)| self.reserve.due(**ns, now))
+                    .map(|(ns, s)| (*ns, s.ctx.clone()))
+                    .collect(),
+                Err(_) => Vec::new(),
             };
-            let scope = MetadataScope::for_maintenance(
-                &ctx,
-                Deadline::after(Instant::now(), STEP_DEADLINE),
-            );
-            let read = super::audit_reserve::read_parts(md, &scope).await;
-            self.reserve.end_load(ns, epoch, read, Instant::now());
+            for (ns, ctx) in loads {
+                let Some(epoch) = self.reserve.begin_load(ns) else {
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(
+                    &ctx,
+                    Deadline::after(Instant::now(), STEP_DEADLINE),
+                );
+                let read = super::audit_reserve::read_parts(md, &scope).await;
+                self.reserve.end_load(ns, epoch, read, Instant::now());
+            }
         }
         let work: Vec<Work> = match self.spaces.lock() {
             Ok(mut spaces) => spaces
@@ -569,6 +578,7 @@ impl AuditSealer {
                             run.batches = run.batches.saturating_add(1);
                             run.events = run.events.saturating_add(n);
                             // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this committed cursor, nothing else
+                            #[cfg(feature = "bed-config-source")]
                             self.reserve.sealed(ns, p, last_order);
                             hint = None;
                             self.set_skip(ns, p, None);

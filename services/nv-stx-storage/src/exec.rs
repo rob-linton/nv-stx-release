@@ -65,8 +65,8 @@ use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
 // S6.20 E3b-3: the namespace T1 audit reserve a one-sync PUT reads before its answer, kept by the sealer (which compiles
-// under `data-path` since S1.23 P3b-2 S4, so the reserve does too)
-#[cfg(feature = "data-path")]
+// under `data-path` since S1.23 P3b-2 S4; the reserve stays bed-only, nv-stx5 10 Nov: product one-sync unchanged)
+#[cfg(feature = "bed-config-source")]
 pub(crate) mod audit_reserve;
 // S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and
 // CP-019), in a product build too; nothing constructs a product `serve::ExecHost` until S5. What only the bed may do

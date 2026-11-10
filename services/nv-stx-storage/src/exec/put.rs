@@ -2200,21 +2200,24 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // (`route_put::bench_permit`) reads after this returns, so the answer goes out behind its own publication.
         // The verdict is a point-in-time read, so taking it before rather than after the flush changes no outcome
         // Unknown can have; a flush failure still refuses on its own (below).
-        let recheck = self
-            .reserve
-            .as_ref()
-            .map(|c| c.verdict(&self.ctx, self.req.bucket, 1));
-        match recheck {
-            // SEAM-18 INV-TEL-02: the tier is checked before any side effect, so the PUT is refused rather than acked
-            // and nothing of it is performed (no durable carrier, no marker, version or E11 row)
-            Some(super::audit_reserve::Verdict::Floor(_)) => {
-                if let Some(c) = self.reserve.clone() {
-                    c.kick(&self.ctx, self.req.bucket);
+        #[cfg(feature = "bed-config-source")]
+        {
+            let recheck = self
+                .reserve
+                .as_ref()
+                .map(|c| c.verdict(&self.ctx, self.req.bucket, 1));
+            match recheck {
+                // SEAM-18 INV-TEL-02: the tier is checked before any side effect, so the PUT is refused rather than acked
+                // and nothing of it is performed (no durable carrier, no marker, version or E11 row)
+                Some(super::audit_reserve::Verdict::Floor(_)) => {
+                    if let Some(c) = self.reserve.clone() {
+                        c.kick(&self.ctx, self.req.bucket);
+                    }
+                    return Early::Answer(PutAnswer::Refused(self.refuse_reserve_full()));
                 }
-                return Early::Answer(PutAnswer::Refused(self.refuse_reserve_full()));
+                Some(super::audit_reserve::Verdict::Unknown) => self.publish_first = true,
+                Some(super::audit_reserve::Verdict::Below(_)) | None => {}
             }
-            Some(super::audit_reserve::Verdict::Unknown) => self.publish_first = true,
-            Some(super::audit_reserve::Verdict::Below(_)) | None => {}
         }
         // option (A): the OBJECT_META record (object metadata + commit mark), durable before the answer, after
         // every check above that can still refuse; a failed write refuses the PUT, which then has no mark, and a step

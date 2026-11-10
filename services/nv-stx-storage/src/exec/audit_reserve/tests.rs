@@ -213,7 +213,12 @@ fn e3b3_the_tier_comes_from_tier_of_at_its_boundaries() {
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn e3b3_a_place_of_a_bucket_the_reserve_never_saw_counts_at_once() {
-    let sealer = std::sync::Arc::new(AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY));
+    let sealer = std::sync::Arc::new(AuditSealer::new(
+        [1; 16],
+        None,
+        None,
+        crate::stamp::tests::ANY,
+    ));
     sealer.reserve().set_budget(10);
     sealer.reserve().preload(8);
     let ack = std::sync::Arc::new(crate::exec::bench_ack::BenchAck::default());
