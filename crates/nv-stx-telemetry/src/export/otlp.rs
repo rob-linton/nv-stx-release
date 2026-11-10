@@ -404,6 +404,7 @@ fn number(n: Number) -> proto::number_data_point::Value {
 fn metric(s: &SystemSnapshot<'_>, f: &Family) -> Result<proto::Metric, EncodeError> {
     use proto::metric::Data;
     let d = f.desc;
+    // SEAM-18 INV-TEL-16: cumulative from the producer epoch, so a collector sees a restart as a reset, never a spike.
     let cumulative = proto::AggregationTemporality::Cumulative as i32;
     let point = |labels: &[(&'static str, String)],
                  start: u64,
