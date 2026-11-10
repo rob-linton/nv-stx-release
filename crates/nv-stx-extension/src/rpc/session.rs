@@ -16,7 +16,9 @@
 //! from the binding generation's capabilities (`set_host_capabilities`), or is the one fixed list of
 //! `set_host_policy`; the default, an empty allowlist, denies every call. The third denied call in a session ends it.
 //! 0x000B `log` (slice 3) and 0x0006 `state_get` / 0x0007 `state_compare_exchange` (slice 5, against the binding's
-//! `StateStore` given by `set_state_store`; without one they answer `EXT_UNSUPPORTED`) are implemented; an allowed
+//! `StateStore` given by `set_state_store`; without one they answer `EXT_UNSUPPORTED`) and 0x000A `emit_metric` (slice
+//! 7, against the binding's approved set given by `set_metrics`; without one it answers `EXT_UNSUPPORTED`; a name
+//! outside the set is a counted denial) are implemented; an allowed
 //! method without an implementation answers `EXT_UNSUPPORTED`, never a fake success. The invocation's deadline keeps
 //! running through its host calls. A `HOST_RESULT` that would not fit the worker's `max_control_body` answers
 //! `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
@@ -49,6 +51,9 @@ use super::hello::{Agreed, BrokerOffer, ConfigRefusal, HelloOffer, HelloRefusal,
 use super::proto;
 use super::recv::{self, ReadError};
 use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
+use crate::broker::metrics::{
+    DeclaredMetrics, METRIC_CALLS_PER_INVOCATION, METRIC_MAX_ARGS, METRIC_TARGET, MetricRate,
+};
 use crate::broker::state::{self, CasOutcome, StateStore};
 use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_creds};
 
@@ -145,6 +150,13 @@ pub struct BrokerSession<T: Transport> {
     /// The codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6); empty by default, so every code a
     /// `Deny` carries is reported undeclared.
     declared_codes: Vec<String>,
+    /// The binding's approved metric set and identity (WP-D2-02 slice 7); `None`: `emit_metric` answers
+    /// `EXT_UNSUPPORTED`.
+    metrics: Option<DeclaredMetrics>,
+    /// `emit_metric` calls in the invocation in flight.
+    metric_calls: u32,
+    /// The session's (one binding's) rate bound on emitted metric events, and the counts the next event carries.
+    metric_rate: MetricRate,
 }
 
 /// Where an exchange's host-call allowlist comes from.
@@ -192,6 +204,8 @@ const METHOD_LOG: u16 = 0x000B;
 const METHOD_STATE_GET: u16 = 0x0006;
 /// Host method 0x0007 `state_compare_exchange` (SEAM-16 §3.12.4).
 const METHOD_STATE_CAS: u16 = 0x0007;
+/// Host method 0x000A `emit_metric` (SEAM-16 §3.12.4; WP-D2-02 slice 7).
+const METHOD_EMIT_METRIC: u16 = 0x000A;
 /// The most bytes a state call's `args` may have, checked before they are read: a key, a value and 64 bytes for the
 /// fields' own tags, lengths and version. (Under the 64 KiB `max_control_body` the frame bound is the tighter one.)
 const STATE_MAX_ARGS: usize = state::MAX_STATE_KEY + state::MAX_STATE_VALUE + 64;
@@ -251,6 +265,9 @@ impl<T: Transport> BrokerSession<T> {
             state_calls: 0,
             state: None,
             declared_codes: Vec::new(),
+            metrics: None,
+            metric_calls: 0,
+            metric_rate: MetricRate::default(),
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -361,6 +378,14 @@ impl<T: Transport> BrokerSession<T> {
         self.declared_codes = codes;
     }
 
+    /// Sets the approved metric set of the binding this session serves, with its typed `BindingId` (WP-D2-02 slice 7):
+    /// the package's manifest `extension.metrics[]`, checked by V10 when the package was verified. `emit_metric`
+    /// (0x000A) emits only names in it, under that binding. Without a set, or with an empty one, the method answers
+    /// `EXT_UNSUPPORTED`, never a fake success; the capability `metric.emit` is checked first either way.
+    pub fn set_metrics(&mut self, metrics: DeclaredMetrics) {
+        self.metrics = (!metrics.is_empty()).then_some(metrics);
+    }
+
     /// Runs one metadata gate with `deadline`. `Err` is a gate failure handled by the subscription's failure
     /// policy (fail closed): `EXT_HOOK_TIMEOUT`, `EXT_HOOK_ERROR` or `EXT_WORKER_CRASHED`.
     pub fn invoke(
@@ -421,6 +446,7 @@ impl<T: Transport> BrokerSession<T> {
         };
         self.host_logs = 0;
         self.state_calls = 0;
+        self.metric_calls = 0;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
@@ -548,6 +574,15 @@ impl<T: Transport> BrokerSession<T> {
                     Err(_) => Err("HOST_CALL method outside the u16 range"),
                     // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched
                     Ok(m) => Ok(match self.gate.check(&inv.allow, m, None) {
+                        // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
+                        CallDecision::Allow if m == METHOD_EMIT_METRIC => host_emit_metric(
+                            c.args,
+                            self.metrics.as_ref(),
+                            &mut self.metric_calls,
+                            &mut self.metric_rate,
+                            &mut self.gate,
+                            Instant::now(),
+                        ),
                         CallDecision::Allow => Answer::Reply(dispatch_host(
                             m,
                             c.args,
@@ -955,6 +990,73 @@ fn host_log(args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError>
     Ok(())
 }
 
+/// Host method 0x000A `emit_metric` (WP-D2-02 slice 7), after the allowlist granted `metric.emit`. In order: no approved
+/// set answers `EXT_UNSUPPORTED`; past [`METRIC_CALLS_PER_INVOCATION`] calls in this invocation or args over
+/// [`METRIC_MAX_ARGS`] bytes (checked before they are read), args that do not read or carry an unknown critical
+/// extension, a kind other than the declared one and a counter delta below 0 are `EXT_WORKER_RESOURCE_EXCEEDED`; a name
+/// outside the set is `EXT_CAPABILITY_DENIED`, a denial `gate` counts (the third ends the session); past the session's
+/// rate bound the event is dropped and the call answered `EXT_WORKER_RESOURCE_EXCEEDED` (not a denial). Every refusal
+/// and drop is counted into the next emitted event, never logged on its own. An accepted call emits one event with the
+/// DECLARED name and kind, the value and the binding, and is answered OK with an empty value.
+fn host_emit_metric(
+    args: &[u8],
+    set: Option<&DeclaredMetrics>,
+    calls: &mut u32,
+    rate: &mut MetricRate,
+    gate: &mut CallGate,
+    now: Instant,
+) -> Answer {
+    let Some(set) = set else {
+        return Answer::Reply(Err(ExtError::Unsupported));
+    };
+    // a bound violation: counted into the next event, never a denial
+    fn bound(rate: &mut MetricRate) -> Answer {
+        rate.refuse();
+        Answer::Reply(Err(ExtError::WorkerResourceExceeded))
+    }
+    *calls = calls.saturating_add(1);
+    if *calls > METRIC_CALLS_PER_INVOCATION || args.len() > METRIC_MAX_ARGS {
+        return bound(rate);
+    }
+    // SEAM-16 INV-EXT-76: read in place; the name stays a borrowed slice of the receive buffer
+    let a = match recv::read_emit_metric_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        Ok(_) | Err(_) => return bound(rate),
+    };
+    // SEAM-16 INV-EXT-14: only the approved set (the admitted manifest's metrics) is emitted; probing names is denied
+    // and counted toward the session's third denial
+    let Some(decl) = set.lookup(a.name) else {
+        rate.refuse();
+        return match gate.deny() {
+            CallDecision::Terminate(e) => Answer::Terminate(e),
+            CallDecision::Deny(e) => Answer::Reply(Err(e)),
+            CallDecision::Allow => Answer::Reply(Err(ExtError::CapabilityDenied)),
+        };
+    };
+    if a.kind != decl.kind.wire() || !decl.kind.admits(a.value) {
+        return bound(rate);
+    }
+    if !rate.admit(now) {
+        return Answer::Reply(Err(ExtError::WorkerResourceExceeded));
+    }
+    let (dropped, refused) = rate.take_counts();
+    // SEAM-18 INV-TEL-25: observability only, never metering, billing or any decision; the binding's billable usage
+    // comes from the broker's own counters (SEAM-16 INV-EXT-61), never from what a plugin emits.
+    // SEAM-18 INV-TEL-37: the name is the declared string, a field value and never a format string or the worker's
+    // bytes; the event is marked plugin_untrusted, and the help text never appears in it.
+    tracing::info!(
+        target: METRIC_TARGET,
+        name = decl.name.as_str(),
+        kind = decl.kind.name(),
+        value = a.value,
+        binding = %set.binding(),
+        dropped = dropped,
+        refused = refused,
+        plugin_untrusted = true
+    );
+    Answer::Reply(Ok(Vec::new()))
+}
+
 /// The gate outcome of an `INVOKE_RESULT`; `declared` are the package's declared error codes (WP-D2-02 slice 6).
 fn gate_outcome(
     r: &recv::InvokeResultView<'_>,
@@ -1173,5 +1275,200 @@ mod state_tests {
         for bad in [&[1u8; 1][..], &[1; 15], &[1; 17], &[0; 16]] {
             assert!(!correlation_ok(bad), "{} bytes", bad.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod metric_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use std::time::{Duration, Instant};
+
+    use nv_stx_types::id::BindingId;
+
+    use super::*;
+    use crate::broker::metrics::{
+        DeclaredMetric, METRIC_EVENTS_PER_WINDOW, METRIC_WINDOW, MetricKind,
+    };
+
+    fn set() -> DeclaredMetrics {
+        DeclaredMetrics::new(
+            BindingId::from_bytes([9; 16]).unwrap(),
+            vec![
+                DeclaredMetric {
+                    name: "rows".to_owned(),
+                    kind: MetricKind::Counter,
+                },
+                DeclaredMetric {
+                    name: "depth".to_owned(),
+                    kind: MetricKind::Gauge,
+                },
+            ],
+        )
+        .unwrap()
+    }
+
+    fn args(name: &str, value: i64, kind: u32) -> Vec<u8> {
+        proto::EmitMetricArgs {
+            name: name.to_owned(),
+            value,
+            kind,
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    /// One call's answer: `Ok` (an empty value), or the status and whether the session ends.
+    fn call(
+        a: &[u8],
+        set: Option<&DeclaredMetrics>,
+        calls: &mut u32,
+        rate: &mut MetricRate,
+        gate: &mut CallGate,
+        now: Instant,
+    ) -> Result<(), (ExtError, bool)> {
+        match host_emit_metric(a, set, calls, rate, gate, now) {
+            Answer::Reply(Ok(v)) => {
+                assert!(v.is_empty(), "the OK answer has no value");
+                Ok(())
+            }
+            Answer::Reply(Err(e)) => Err((e, false)),
+            Answer::Terminate(e) => Err((e, true)),
+        }
+    }
+
+    /// The SEAM-16 owner's clarification (10 November 2026), on a fixed clock: 256 events in a window pass, the 257th
+    /// in the same window is `EXT_WORKER_RESOURCE_EXCEEDED` (not a denial: the gate's count is untouched) and is counted
+    /// as dropped; the first event of the next window passes and carries the drop.
+    #[test]
+    fn the_257th_event_in_a_window_is_refused_not_denied_and_counted() {
+        let (s, mut rate, mut gate) = (set(), MetricRate::default(), CallGate::default());
+        let t0 = Instant::now();
+        let ok = args("rows", 3, 1);
+        for i in 0..METRIC_EVENTS_PER_WINDOW {
+            // a fresh invocation every 64 calls, as the per-invocation cap requires
+            let mut calls = i % METRIC_CALLS_PER_INVOCATION;
+            assert_eq!(
+                call(&ok, Some(&s), &mut calls, &mut rate, &mut gate, t0),
+                Ok(()),
+                "{i}"
+            );
+        }
+        let mut calls = 0;
+        let late = t0 + METRIC_WINDOW - Duration::from_millis(1);
+        assert_eq!(
+            call(&ok, Some(&s), &mut calls, &mut rate, &mut gate, late),
+            Err((ExtError::WorkerResourceExceeded, false))
+        );
+        assert_eq!(rate.pending(), (1, 0));
+        // not a denial: two undeclared names still leave the session open (the third denial would end it)
+        for _ in 0..2 {
+            assert_eq!(
+                call(
+                    &args("nope", 1, 1),
+                    Some(&s),
+                    &mut calls,
+                    &mut rate,
+                    &mut gate,
+                    late
+                ),
+                Err((ExtError::CapabilityDenied, false))
+            );
+        }
+        assert_eq!(rate.pending(), (1, 2));
+        assert_eq!(
+            call(
+                &ok,
+                Some(&s),
+                &mut calls,
+                &mut rate,
+                &mut gate,
+                t0 + METRIC_WINDOW
+            ),
+            Ok(())
+        );
+        assert_eq!(rate.pending(), (0, 0), "the next event carried the counts");
+    }
+
+    /// DENY, each counted as refused and none a denial: a kind that is not the declared one (also 0 and 3), a negative
+    /// counter delta, args over 128 bytes (before they are read), args that do not read, and the 65th call of an
+    /// invocation. ALLOW twins: the declared kinds, a counter delta of 0 and i64::MAX, a gauge of i64::MIN.
+    #[test]
+    fn bounds_are_refused_and_counted_never_denied() {
+        let (s, mut rate, mut gate) = (set(), MetricRate::default(), CallGate::default());
+        let now = Instant::now();
+        let mut calls = 0;
+        let mut go =
+            |a: &[u8], calls: &mut u32| call(a, Some(&s), calls, &mut rate, &mut gate, now);
+        let refused = Err((ExtError::WorkerResourceExceeded, false));
+        for (what, a) in [
+            ("a counter sent as a gauge", args("rows", 1, 2)),
+            ("a gauge sent as a counter", args("depth", 1, 1)),
+            ("kind 0", args("rows", 1, 0)),
+            ("kind 3", args("rows", 1, 3)),
+            ("a negative counter delta", args("rows", -1, 1)),
+            ("i64::MIN as a counter", args("rows", i64::MIN, 1)),
+            ("over 128 bytes", vec![0x0A; METRIC_MAX_ARGS + 1]),
+            ("undecodable", vec![0x0A, 0x7F]),
+        ] {
+            assert_eq!(go(&a, &mut calls), refused, "{what}");
+        }
+        for a in [
+            args("rows", 0, 1),
+            args("rows", i64::MAX, 1),
+            args("depth", i64::MIN, 2),
+            args("depth", -5, 2),
+        ] {
+            assert_eq!(go(&a, &mut calls), Ok(()));
+        }
+        let mut calls = METRIC_CALLS_PER_INVOCATION - 1;
+        assert_eq!(go(&args("rows", 1, 1), &mut calls), Ok(()), "the 64th");
+        assert_eq!(go(&args("rows", 1, 1), &mut calls), refused, "the 65th");
+        assert_eq!(
+            rate.pending(),
+            (0, 1),
+            "the eight above were carried by the first accepted event"
+        );
+        assert_eq!(
+            gate.deny(),
+            CallDecision::Deny(ExtError::CapabilityDenied),
+            "no denial was counted"
+        );
+    }
+
+    /// DENY: an undeclared name is `EXT_CAPABILITY_DENIED` and the third ends the session; without a set the method is
+    /// `EXT_UNSUPPORTED` and nothing is counted.
+    #[test]
+    fn undeclared_names_are_denials_and_no_set_is_unsupported() {
+        let (s, mut rate, mut gate) = (set(), MetricRate::default(), CallGate::default());
+        let now = Instant::now();
+        let mut calls = 0;
+        assert_eq!(
+            call(
+                &args("rows", 1, 1),
+                None,
+                &mut calls,
+                &mut rate,
+                &mut gate,
+                now
+            ),
+            Err((ExtError::Unsupported, false))
+        );
+        assert_eq!((calls, rate.pending()), (0, (0, 0)));
+        for (name, end) in [("Rows", false), ("rows_", false), ("nvstx_rows", true)] {
+            assert_eq!(
+                call(
+                    &args(name, 1, 1),
+                    Some(&s),
+                    &mut calls,
+                    &mut rate,
+                    &mut gate,
+                    now
+                ),
+                Err((ExtError::CapabilityDenied, end)),
+                "{name}"
+            );
+        }
+        assert_eq!(rate.pending(), (0, 3));
     }
 }

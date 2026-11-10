@@ -310,6 +310,34 @@ fn ct_ext_21_message_golden_fixtures() {
                 assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
                 (s, c)
             }
+            // WP-D2-02 slice 7: the metric call (the annotated values, the sint64 sign included); the worker's mirror
+            // encodes the same values to the same bytes
+            "HostCall" if f.name == "host-call-emit-metric.hex" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x000A)
+                );
+                let a = proto::EmitMetricArgs::decode(m.args.as_slice()).unwrap();
+                assert_eq!((a.name.as_str(), a.value, a.kind), ("queue_depth", -5, 2));
+                assert!(a.extensions.is_empty());
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::EmitMetricArgs {
+                        name: a.name,
+                        value: a.value,
+                        kind: a.kind,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             // WP-D2-02 slice 3: the host-call pair; the worker's mirror encodes the same values to the same bytes
             "HostCall" => {
                 let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
@@ -398,6 +426,7 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
     let mut read = 0;
     let mut refused = 0;
     let mut state_args = 0;
+    let mut metric_args = 0;
     for f in &fixtures {
         match f.message.as_str() {
             "Hello" => {
@@ -522,6 +551,19 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                         assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
                         state_args += 1;
                     }
+                    // WP-D2-02 slice 7: the metric call's args read in place as prost decodes them
+                    0x000A => {
+                        let p = proto::EmitMetricArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_emit_metric_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.name, r.value, r.kind),
+                            (p.name.as_str(), p.value, p.kind),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        metric_args += 1;
+                    }
                     _ => {}
                 }
                 read += 1;
@@ -530,6 +572,7 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
         }
     }
     assert_eq!(state_args, 2, "both state-call fixtures were read");
+    assert_eq!(metric_args, 1, "the metric-call fixture was read");
     // non-vacuous: the at-cap and over-cap fixtures exist, and every worker-sent fixture was compared
     assert!(read >= 5, "only {read} worker fixtures read");
     assert_eq!(refused, 1, "the over-cap fixture");

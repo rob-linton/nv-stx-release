@@ -12,7 +12,8 @@
 //! `max_control_body` is refused before sending ([`HostError::Refused`]), never sent to be refused by the broker.
 //!
 //! WP-D2-02 slice 5 adds the binding's private state, [`state_get`] (0x0006) and [`state_compare_exchange`] (0x0007),
-//! and the invocation's correlation ([`correlation`]).
+//! and the invocation's correlation ([`correlation`]). Slice 7 adds plugin metrics, [`emit_metric`] (0x000A), whose name
+//! syntax, kind, counter sign and per-invocation cap are checked before sending.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -54,6 +55,18 @@ pub const LOG_MAX_KEY: usize = 32;
 pub const LOG_MAX_VALUE: usize = 256;
 /// The most `log` calls the broker serves per invocation (§3.12.4 "rate-limited"); it refuses the rest.
 pub const LOG_CALLS_PER_INVOCATION: u32 = 32;
+/// Host method 0x000A `emit_metric` (SEAM-16 §3.12.4; capability `metric.emit`; WP-D2-02 slice 7).
+pub const METHOD_EMIT_METRIC: u16 = 0x000A;
+/// `EmitMetricArgs.kind` of a counter: the value is a delta ≥ 0.
+pub const METRIC_KIND_COUNTER: u32 = 1;
+/// `EmitMetricArgs.kind` of a gauge: the value is any i64.
+pub const METRIC_KIND_GAUGE: u32 = 2;
+/// The longest metric name in bytes (`^[a-z][a-z0-9_]{0,47}$`).
+pub const METRIC_MAX_NAME: usize = 48;
+/// The prefix no metric name may take (the platform's own series).
+pub const METRIC_RESERVED_PREFIX: &str = "nvstx_";
+/// The most `emit_metric` calls the broker serves per invocation; the runtime refuses the rest before sending.
+pub const METRIC_CALLS_PER_INVOCATION: u32 = 64;
 
 /// Why a host call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +107,8 @@ pub(crate) struct Link {
     settings: Arc<BindingSettings>,
     /// The invocation's correlation as the broker sent it (WP-D2-02 slice 5), read through [`correlation`].
     correlation: Vec<u8>,
+    /// `emit_metric` calls this invocation has sent (WP-D2-02 slice 7); a link lives for one invocation.
+    metric_calls: u32,
 }
 
 impl Link {
@@ -111,6 +126,7 @@ impl Link {
             end: None,
             settings,
             correlation,
+            metric_calls: 0,
         }
     }
 
@@ -380,6 +396,56 @@ pub fn log_args(level: u32, message: &str, fields: &[(&str, &str)]) -> Result<Ve
 pub fn log(level: u32, message: &str, fields: &[(&str, &str)]) -> Result<(), HostError> {
     let args = log_args(level, message, fields)?;
     call(METHOD_LOG, &args).map(|_| ())
+}
+
+/// Whether `name` can be a declared metric's name: `^[a-z][a-z0-9_]{0,47}$`, not starting with
+/// [`METRIC_RESERVED_PREFIX`] (the manifest rule; the broker emits only names the package declared).
+pub fn metric_name_ok(name: &str) -> bool {
+    let mut b = name.bytes();
+    b.next().is_some_and(|c| c.is_ascii_lowercase())
+        && name.len() <= METRIC_MAX_NAME
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        && !name.starts_with(METRIC_RESERVED_PREFIX)
+}
+
+/// Host method 0x000A `emit_metric` (WP-D2-02 slice 7): one value of the declared metric `name`, of `kind`
+/// ([`METRIC_KIND_COUNTER`] with a delta ≥ 0, or [`METRIC_KIND_GAUGE`]). Refused before sending, so nothing is sent: a
+/// name outside the manifest syntax, another kind, a negative counter delta, and a call past
+/// [`METRIC_CALLS_PER_INVOCATION`] in this invocation. The host answers the rest: `EXT_CAPABILITY_DENIED` for a name
+/// the package did not declare, `EXT_WORKER_RESOURCE_EXCEEDED` for a kind that is not the declared one or past the
+/// binding's rate bound.
+pub fn emit_metric(name: &str, value: i64, kind: u32) -> Result<(), HostError> {
+    if !metric_name_ok(name) {
+        return Err(HostError::Refused(
+            "a metric name is [a-z][a-z0-9_]{0,47} and does not start with nvstx_",
+        ));
+    }
+    match kind {
+        METRIC_KIND_COUNTER if value < 0 => {
+            return Err(HostError::Refused("a counter's delta is at least 0"));
+        }
+        METRIC_KIND_COUNTER | METRIC_KIND_GAUGE => {}
+        _ => return Err(HostError::Refused("a metric is a counter or a gauge")),
+    }
+    let args = proto::EmitMetricArgs {
+        name: name.to_owned(),
+        value,
+        kind,
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    LINK.with(|l| match l.borrow_mut().as_mut() {
+        Some(link) => {
+            if link.metric_calls >= METRIC_CALLS_PER_INVOCATION {
+                return Err(HostError::Refused(
+                    "more than 64 metric calls in one invocation",
+                ));
+            }
+            link.metric_calls += 1;
+            link.call(METHOD_EMIT_METRIC, &args).map(|_| ())
+        }
+        None => Err(HostError::NoInvocation),
+    })
 }
 
 #[cfg(test)]
@@ -1097,5 +1163,110 @@ mod tests {
             ]
         );
         assert_eq!(correlation(), None);
+    }
+
+    // ---- WP-D2-02 slice 7: emit_metric ----
+
+    /// A gate that emits the golden gauge and a counter and records each result.
+    fn metric_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
+        seen(format!(
+            "{:?}",
+            emit_metric("queue_depth", -5, METRIC_KIND_GAUGE)
+        ));
+        seen(format!(
+            "{:?}",
+            emit_metric("rows_seen", 3, METRIC_KIND_COUNTER)
+        ));
+        cont()
+    }
+
+    /// ALLOW: a gauge call is exactly the golden `HOST_CALL` (`host-call-emit-metric.hex`) and its OK answer is `Ok`; a
+    /// counter call carries kind 1 and its delta, and the host's denial comes back as its status.
+    #[test]
+    fn a_metric_call_is_the_golden_host_call_and_is_answered() {
+        let (r, sent, got) = run_with(
+            metric_gate,
+            vec![
+                launch(),
+                hello_ack(),
+                invoke(1),
+                answer(""),
+                answer("EXT_CAPABILITY_DENIED"),
+            ],
+        );
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        assert_eq!(got, ["Ok(())", "Err(Status(\"EXT_CAPABILITY_DENIED\"))"]);
+        let calls = of_type(&sent, FrameType::HostCall);
+        assert_eq!(calls.len(), 2);
+        let golden = hex_fixture(include_str!(
+            "../../../schemas/rpc/fixtures/ext-worker/messages.v1/host-call-emit-metric.hex"
+        ));
+        assert_eq!(calls[0].1, golden);
+        let c = proto::HostCall::decode(calls[1].1.as_slice()).unwrap();
+        let a = proto::EmitMetricArgs::decode(c.args.as_slice()).unwrap();
+        assert_eq!(
+            (c.method, a.name.as_str(), a.value, a.kind),
+            (u32::from(METHOD_EMIT_METRIC), "rows_seen", 3, 1)
+        );
+    }
+
+    /// A gate that tries seven calls outside the rules, then 65 valid ones.
+    fn metric_refusals_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
+        let long = "a".repeat(METRIC_MAX_NAME + 1);
+        for (name, value, kind) in [
+            ("Rows", 1, METRIC_KIND_GAUGE),
+            ("nvstx_rows", 1, METRIC_KIND_GAUGE),
+            (long.as_str(), 1, METRIC_KIND_GAUGE),
+            ("rows", -1, METRIC_KIND_COUNTER),
+            ("rows", i64::MIN, METRIC_KIND_COUNTER),
+            ("rows", 1, 0),
+            ("rows", 1, 3),
+        ] {
+            seen(format!("{:?}", emit_metric(name, value, kind)));
+        }
+        for _ in 0..=METRIC_CALLS_PER_INVOCATION {
+            seen(format!("{:?}", emit_metric("rows", 1, METRIC_KIND_COUNTER)));
+        }
+        cont()
+    }
+
+    /// DENY before sending: a name outside the syntax or with `nvstx_`, a negative counter delta, an unknown kind and the
+    /// 65th call of an invocation send nothing. PRESERVE: the first 64 calls are sent and answered, and the count starts
+    /// again in the next invocation. Outside a handler the call is `NoInvocation` (a bad name is refused even there).
+    #[test]
+    fn metric_calls_outside_the_rules_or_past_64_are_refused_before_sending() {
+        let mut steps = vec![launch(), hello_ack(), invoke(1)];
+        steps.extend((0..METRIC_CALLS_PER_INVOCATION).map(|_| answer("")));
+        steps.push(invoke(3));
+        steps.extend((0..METRIC_CALLS_PER_INVOCATION).map(|_| answer("")));
+        let (r, sent, got) = run_with(metric_refusals_gate, steps);
+        assert_eq!(r, Ok(Exit::PeerClosed));
+        let per = 7 + METRIC_CALLS_PER_INVOCATION as usize + 1;
+        assert_eq!(got.len(), 2 * per);
+        for inv in got.chunks(per) {
+            for g in &inv[..7] {
+                assert!(g.starts_with("Err(Refused("), "{g}");
+            }
+            for g in &inv[7..per - 1] {
+                assert_eq!(g, "Ok(())");
+            }
+            assert!(
+                inv[per - 1].starts_with("Err(Refused("),
+                "the 65th: {}",
+                inv[per - 1]
+            );
+        }
+        assert_eq!(
+            of_type(&sent, FrameType::HostCall).len(),
+            2 * METRIC_CALLS_PER_INVOCATION as usize
+        );
+        assert_eq!(
+            emit_metric("rows", 1, METRIC_KIND_COUNTER),
+            Err(HostError::NoInvocation)
+        );
+        assert!(matches!(
+            emit_metric("nvstx_rows", 1, METRIC_KIND_GAUGE),
+            Err(HostError::Refused(_))
+        ));
     }
 }

@@ -146,6 +146,14 @@ impl CallGate {
         }
         // SEAM-16 INV-EXT-14: a call outside the effective capability set, including a targeted call naming an op,
         // kind or profile the set does not hold, is denied; repeated probing ends the worker.
+        self.deny()
+    }
+
+    /// Counts one denial the method decided after the allowlist passed, and answers it as [`Self::check`] answers its
+    /// own: `EXT_CAPABILITY_DENIED`, the third in the session terminating the worker. `emit_metric` uses it for a name
+    /// outside the binding's approved set (WP-D2-02 slice 7), so probing for names ends the worker as probing for
+    /// methods does.
+    pub fn deny(&mut self) -> CallDecision {
         self.denials = self.denials.saturating_add(1);
         if self.denials >= DENIALS_BEFORE_TERMINATE {
             CallDecision::Terminate(ExtError::CapabilityDenied)
@@ -203,6 +211,24 @@ mod tests {
         );
         assert_eq!(
             g.check(&a, 0x0041, None),
+            CallDecision::Terminate(ExtError::CapabilityDenied)
+        );
+    }
+
+    /// WP-D2-02 slice 7: a denial the method decides (`deny`) shares the session's count with the allowlist's own, so a
+    /// mix of the two still ends the worker at the third.
+    #[test]
+    fn a_method_denial_counts_with_the_allowlist_denials() {
+        let a = Allowlist::compute(&set(&["metric.emit"]), false);
+        let mut g = CallGate::default();
+        assert_eq!(g.check(&a, 0x000A, None), CallDecision::Allow);
+        assert_eq!(g.deny(), CallDecision::Deny(ExtError::CapabilityDenied));
+        assert_eq!(
+            g.check(&a, 0x000B, None),
+            CallDecision::Deny(ExtError::CapabilityDenied)
+        );
+        assert_eq!(
+            g.deny(),
             CallDecision::Terminate(ExtError::CapabilityDenied)
         );
     }

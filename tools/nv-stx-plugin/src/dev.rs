@@ -13,12 +13,17 @@
 //! invocation's allowlist is computed for its own hook. The binding's private state is one in-memory store for the
 //! whole run: every invocation, served session and replacement worker of one `dev --serve` sees the same state, and it
 //! is gone when the run ends. Each invocation's correlation is 16 fresh random bytes.
+//!
+//! Metrics (WP-D2-02 slice 7): `metric.emit` is granted when requested, and the package's `[[metrics]]` (checked as the
+//! verifier checks them) are the binding's approved set, under the fixed dev binding `bd_00000000000000000000000001`
+//! (`local_dev::DEV_BINDING`; SEAM-02 refuses the all-zero ID). Accepted calls are `tracing` events in this process;
+//! the run's report does not list them.
 
 use crate::failure::Failure;
 use nv_stx_errors::{ErrorKind, registry};
 use nv_stx_extension::sandbox::local_dev::{
-    self, BindingConfigOffer, DenyCode, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL,
-    LaunchError, LocalDevWorker, MemoryStateStore,
+    self, BindingConfigOffer, DeclaredMetric, DeclaredMetrics, DenyCode, ExtError, GateOutcome,
+    HookId, LOCAL_DEV_LABEL, LaunchError, LocalDevWorker, MemoryStateStore, MetricKind,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -282,10 +287,10 @@ fn declared_codes(a: &DevArgs) -> Result<Vec<String>, Failure> {
 
 /// Reads the project's `nv-stx-plugin.toml` with `read`; a project without the file, and a `--worker` run (no
 /// project), give the empty list.
-fn from_author_manifest(
+fn from_author_manifest<T>(
     a: &DevArgs,
-    read: fn(&str) -> Result<Vec<String>, String>,
-) -> Result<Vec<String>, Failure> {
+    read: fn(&str) -> Result<Vec<T>, String>,
+) -> Result<Vec<T>, Failure> {
     if a.worker.is_some() {
         return Ok(Vec::new());
     }
@@ -321,14 +326,71 @@ pub(crate) fn requested_capabilities_of(text: &str) -> Result<Vec<String>, Strin
     Ok(requests.into_iter().map(|c| c.name).collect())
 }
 
+/// The metrics the project's package declares (WP-D2-02 slice 7): `nv-stx-plugin.toml`'s `[[metrics]]`, which `pack`
+/// writes unchanged as the manifest's `extension.metrics[]`, checked here by the schema's name and count bounds, V10
+/// (`check_metric_declarations`: unique, no `nvstx_` prefix, declared exactly when `metric.emit` is requested) and V12
+/// (`check_metric_help`), so a declaration the verifier refuses fails the run before anything is built. They become
+/// the run's approved set under the fixed dev binding (`local_dev::DEV_BINDING`). A project without the file, and a
+/// `--worker` run, declare none.
+fn declared_metrics(a: &DevArgs) -> Result<Option<DeclaredMetrics>, Failure> {
+    let metrics = from_author_manifest(a, declared_metrics_of)?;
+    if metrics.is_empty() {
+        return Ok(None);
+    }
+    local_dev::dev_metrics(metrics)
+        .map(Some)
+        .map_err(|e| Failure::invalid(format!("[[metrics]]: {e}")))
+}
+
+/// The declared metrics of an author manifest's text, through the schema bounds, V10 and V12.
+pub(crate) fn declared_metrics_of(text: &str) -> Result<Vec<DeclaredMetric>, String> {
+    use nv_stx_package::extension::manifest::{self as pkg, MetricDecl, MetricKind as Kind};
+    let author: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let decls: Vec<MetricDecl> = match author.get("metrics") {
+        None => Vec::new(),
+        Some(v) => v
+            .clone()
+            .try_into()
+            .map_err(|e: toml::de::Error| format!("[[metrics]]: {e}"))?,
+    };
+    if decls.len() > pkg::MAX_METRICS {
+        return Err(format!(
+            "[[metrics]]: more than {} declarations",
+            pkg::MAX_METRICS
+        ));
+    }
+    if let Some(d) = decls.iter().find(|d| !pkg::metric_name_ok(&d.name)) {
+        return Err(format!(
+            "[[metrics]] name {:?}: not [a-z][a-z0-9_]{{0,47}}",
+            d.name
+        ));
+    }
+    let requested = requested_capabilities_of(text)?;
+    pkg::check_metric_declarations(&decls, requested.iter().map(String::as_str))
+        .map_err(|e| format!("V10: {e}"))?;
+    pkg::check_metric_help(&decls).map_err(|e| format!("V12: {e}"))?;
+    Ok(decls
+        .into_iter()
+        .map(|d| DeclaredMetric {
+            name: d.name,
+            kind: match d.kind {
+                Kind::Counter => MetricKind::Counter,
+                Kind::Gauge => MetricKind::Gauge,
+            },
+        })
+        .collect())
+}
+
 /// What the worker of one `dev` run serves as its binding: the settings (slice 4), the declared codes (slice 6), the
-/// requested capabilities and the binding's state (slice 5), one store shared by every worker of the run.
+/// requested capabilities and the binding's state (slice 5), one store shared by every worker of the run, and the
+/// declared metrics (slice 7).
 #[derive(Clone)]
 struct DevBinding {
     config: BindingConfigOffer,
     codes: Vec<String>,
     capabilities: Vec<String>,
     state: MemoryStateStore,
+    metrics: Option<DeclaredMetrics>,
 }
 
 impl DevBinding {
@@ -345,6 +407,9 @@ impl DevBinding {
             // the allowlist is computed per invocation for its own hook (SEAM-16 §3.12.4), from this grant
             w.grant_requested(&self.capabilities);
             w.set_state_store(self.state.clone());
+            if let Some(m) = &self.metrics {
+                w.set_metrics(m.clone());
+            }
             w
         })
     }
@@ -414,6 +479,7 @@ pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
         capabilities: requested_capabilities(a)?,
         // one binding's state for the whole run (WP-D2-02 slice 5)
         state: MemoryStateStore::new(),
+        metrics: declared_metrics(a)?,
     };
     match (&a.hook, &a.serve) {
         (Some(h), _) => run_invoke(a, h, &binding),
@@ -833,6 +899,79 @@ mod tests {
             "not toml [".to_owned(),
         ] {
             assert!(declared_codes_of(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// WP-D2-02 slice 7: the declared metrics come from `[[metrics]]` through the schema bounds, V10 and V12. ALLOW:
+    /// two declarations with `metric.emit` requested give their names and kinds in order; neither gives none. DENY:
+    /// metrics without the request, the request without metrics, a duplicate, the `nvstx_` prefix, a bad name, an
+    /// unknown kind, an unknown key, a help with a placeholder, and 65 declarations each fail.
+    #[test]
+    fn declared_metrics_are_read_through_v10_and_v12() {
+        let head = "[package]\nname = \"demo\"\n";
+        let emit = "[capabilities]\nrequest = [\"metric.emit\"]\n";
+        let decl = |name: &str, kind: &str, help: &str| {
+            format!("[[metrics]]\nname = \"{name}\"\nkind = \"{kind}\"\nhelp = \"{help}\"\n")
+        };
+        assert_eq!(
+            declared_metrics_of(&format!(
+                "{head}{emit}{}{}",
+                decl("rows_seen", "counter", "rows read"),
+                decl("queue_depth", "gauge", "")
+            )),
+            Ok(vec![
+                DeclaredMetric {
+                    name: "rows_seen".to_owned(),
+                    kind: MetricKind::Counter
+                },
+                DeclaredMetric {
+                    name: "queue_depth".to_owned(),
+                    kind: MetricKind::Gauge
+                },
+            ])
+        );
+        assert_eq!(declared_metrics_of(head), Ok(Vec::new()));
+        let many: String = (0..65)
+            .map(|i| decl(&format!("m{i}"), "gauge", "h"))
+            .collect();
+        for (bad, says) in [
+            (
+                format!("{head}{}", decl("rows_seen", "counter", "h")),
+                "V10",
+            ),
+            (format!("{head}{emit}"), "V10"),
+            (
+                format!(
+                    "{head}{emit}{}{}",
+                    decl("rows_seen", "counter", "h"),
+                    decl("rows_seen", "gauge", "h")
+                ),
+                "V10",
+            ),
+            (
+                format!("{head}{emit}{}", decl("nvstx_rows", "counter", "h")),
+                "V10",
+            ),
+            (
+                format!("{head}{emit}{}", decl("Rows", "counter", "h")),
+                "name",
+            ),
+            (
+                format!("{head}{emit}{}", decl("rows", "summary", "h")),
+                "[[metrics]]",
+            ),
+            (
+                format!("{head}{emit}{}unit = \"s\"\n", decl("rows", "counter", "h")),
+                "[[metrics]]",
+            ),
+            (
+                format!("{head}{emit}{}", decl("rows", "counter", "{x}")),
+                "V12",
+            ),
+            (format!("{head}{emit}{many}"), "more than 64"),
+        ] {
+            let e = declared_metrics_of(&bad).unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
         }
     }
 

@@ -23,6 +23,12 @@
 //! per-invocation and per-store limits), a scripted worker's out-of-bound calls, the per-hook allowlist of
 //! `set_host_capabilities`, the golden exchange, and `InvocationContext.correlation` reaching `correlation_key()`.
 //!
+//! WP-D2-02 slice 7 adds plugin metrics (`wp_d2_02_*metric*`): the real SDK worker's `emit_counter`/`emit_metric`
+//! emit one `nvstx_plugin_metric` event each with the declared name and the typed binding text; without `metric.emit`
+//! they are denied and without an approved set unsupported; a scripted worker's undeclared names (the third ends the
+//! session), kind mismatches, negative counter deltas and bound violations are refused and counted into the next event;
+//! the 65th call of an invocation and the 257th event of a window are refused, and the drop is carried.
+//!
 //! Not proven here: spawn and sandboxing of a real worker, and fd 3 adoption under a supervisor (`sandbox::spawn`
 //! tests prove spawn and the per-process credential check; the full worker under every control is slice 4 on the
 //! card).
@@ -35,6 +41,9 @@ use std::thread;
 use std::time::Duration;
 
 use nv_stx_extension::broker::allowlist::Allowlist;
+use nv_stx_extension::broker::metrics::{
+    DeclaredMetric, DeclaredMetrics, METRIC_TARGET, METRIC_WINDOW, MetricKind,
+};
 use nv_stx_extension::broker::state::{MEMORY_MAX_KEYS, MemoryStateStore, StateStore};
 use nv_stx_extension::gate::{self, GateDecision};
 use nv_stx_extension::rpc::hello::{
@@ -53,6 +62,7 @@ use nv_stx_plugin_sdk::prelude::*;
 use nv_stx_plugin_sdk_rt::frame::{FrameHeader, FrameType, decode_header, encode_header};
 use nv_stx_plugin_sdk_rt::proto as wp;
 use nv_stx_plugin_sdk_rt::session::{self, Exit, SessionFault, WorkerConfig};
+use nv_stx_types::id::BindingId;
 use prost::Message;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
@@ -2183,6 +2193,331 @@ fn wp_d2_02_the_correlation_reaches_correlation_key() {
         op_with(&mut s, &[("op", "corr")], with(one)).unwrap(),
         "01000000000000000000000000000000"
     );
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+// ---- WP-D2-02 slice 7: plugin metrics, host method 0x000A emit_metric ----
+
+/// The binding the metric tests serve: 16 bytes of 0x5A. Its SEAM-02 text form, computed outside the code under test
+/// (Crockford base32 of the 130-bit value, by hand in Python), is [`METRIC_BINDING_TEXT`].
+const METRIC_BINDING: [u8; 16] = [0x5A; 16];
+const METRIC_BINDING_TEXT: &str = "bd_2tb9d5mpjtb9d5mpjtb9d5mpjt";
+
+/// The approved set: the counter `rows_seen` and the gauge `queue_depth`.
+fn metric_set() -> DeclaredMetrics {
+    DeclaredMetrics::new(
+        BindingId::from_bytes(METRIC_BINDING).unwrap(),
+        vec![
+            DeclaredMetric {
+                name: "rows_seen".to_owned(),
+                kind: MetricKind::Counter,
+            },
+            DeclaredMetric {
+                name: "queue_depth".to_owned(),
+                kind: MetricKind::Gauge,
+            },
+        ],
+    )
+    .unwrap()
+}
+
+/// A gate that adds 3 to the counter and sets the gauge to -5, and denies with "<first> <second>", each "ok" or the
+/// host error's code.
+#[hook("head.admit")]
+fn metric_pair(ctx: &MetadataContext) -> Decision {
+    let r = |x: Result<(), HostError>| x.map_or_else(|e| e.code().to_owned(), |()| "ok".to_owned());
+    let a = r(ctx.emit_counter("rows_seen", 3));
+    let b = r(ctx.emit_metric("queue_depth", -5));
+    Decision::deny(&format!("{a} {b}"))
+}
+
+/// A gate that adds 1 to the counter 64 times (the per-invocation cap) and denies with "<index> <code>" at the first
+/// refusal, or continues.
+#[hook("put.admit")]
+fn metric_burst(ctx: &MetadataContext) -> Decision {
+    for i in 0..64 {
+        if let Err(e) = ctx.emit_counter("rows_seen", 1) {
+            return Decision::deny(&format!("{i} {}", e.code()));
+        }
+    }
+    Decision::Continue
+}
+
+impl Capture {
+    /// The metric events (target `nvstx_plugin_metric`), in order.
+    fn metric_events(&self) -> Vec<Captured> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.target == METRIC_TARGET)
+            .cloned()
+            .collect()
+    }
+}
+
+/// A session serving the metric gates, with `caps_held` and, when `with_set`, the approved set.
+fn metric_session(
+    caps_held: &[&str],
+    with_set: bool,
+) -> (
+    BrokerSession<UnixDatagram>,
+    thread::JoinHandle<Result<Exit, SessionFault>>,
+) {
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[metric_pair::ENTRY, metric_burst::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(caps_held));
+    if with_set {
+        s.set_metrics(metric_set());
+    }
+    (s, worker)
+}
+
+fn metric_gate(s: &mut BrokerSession<UnixDatagram>, h: &str) -> Result<GateOutcome, ExtError> {
+    s.invoke(hook(h), ctx(), md(&[]), Duration::from_secs(5))
+}
+
+/// ALLOW (the real SDK worker): with `metric.emit` and the approved set, a counter delta of 3 and a gauge of -5 are
+/// answered OK and emit exactly one `nvstx_plugin_metric` event each, at INFO, with the DECLARED name, the kind, the
+/// value, the typed binding text, zero dropped and refused counts and the untrusted marker; no `help` and no hook or
+/// invocation field. DENY: without `metric.emit` both calls are `EXT_CAPABILITY_DENIED` and nothing is emitted; with
+/// `metric.emit` but no approved set both are `EXT_UNSUPPORTED` and nothing is emitted.
+#[test]
+fn wp_d2_02_declared_metrics_are_emitted_with_the_declared_name_and_the_binding() {
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&["metric.emit"], true);
+    let got = tracing::subscriber::with_default(cap.clone(), || metric_gate(&mut s, "head.admit"));
+    assert_eq!(got, deny_reason("ok ok"));
+    let ev = cap.metric_events();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    for (e, (name, kind, value)) in ev.iter().zip([
+        ("rows_seen", "counter", "3"),
+        ("queue_depth", "gauge", "-5"),
+    ]) {
+        assert_eq!(e.level, tracing::Level::INFO);
+        let want: BTreeMap<String, String> = [
+            ("name", name),
+            ("kind", kind),
+            ("value", value),
+            ("binding", METRIC_BINDING_TEXT),
+            ("dropped", "0"),
+            ("refused", "0"),
+            ("plugin_untrusted", "true"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        assert_eq!(e.fields, want, "exactly these fields");
+    }
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+    // DENY: no metric.emit (two denials; the session stays open)
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&[], true);
+    let got = tracing::subscriber::with_default(cap.clone(), || metric_gate(&mut s, "head.admit"));
+    assert_eq!(
+        got,
+        deny_reason("EXT_CAPABILITY_DENIED EXT_CAPABILITY_DENIED")
+    );
+    assert!(!s.is_closed());
+    assert!(cap.metric_events().is_empty());
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+    // DENY: metric.emit, but no approved set
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&["metric.emit"], false);
+    let got = tracing::subscriber::with_default(cap.clone(), || metric_gate(&mut s, "head.admit"));
+    assert_eq!(got, deny_reason("EXT_UNSUPPORTED EXT_UNSUPPORTED"));
+    assert!(cap.metric_events().is_empty());
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+fn emit_args(name: &str, value: i64, kind: u32) -> Vec<u8> {
+    wp::EmitMetricArgs {
+        name: name.to_owned(),
+        value,
+        kind,
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+/// What [`scripted_metrics`] observed: the statuses (`None` once the session ended), the outcome, the metric events,
+/// and whether the session is closed.
+type Scripted = (
+    Vec<Option<String>>,
+    Result<GateOutcome, ExtError>,
+    Vec<Captured>,
+    bool,
+);
+
+/// One invocation of a scripted worker's metric calls (the SDK refuses most of these before sending, so only a hostile
+/// worker sends them), with `metric.emit` and the approved set.
+fn scripted_metrics(args: Vec<Vec<u8>>) -> Scripted {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let calls: Calls = args
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| (2 * (i as u64 + 1), host_call(&ID, 0x000A, a)))
+        .collect();
+    let (b, fake) = host_call_peer(calls);
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(&["metric.emit"]));
+    s.set_metrics(metric_set());
+    let cap = Capture::default();
+    let context = bp::InvocationContext {
+        invocation_id: ID.to_vec(),
+        ..ctx()
+    };
+    let got = tracing::subscriber::with_default(cap.clone(), || {
+        s.invoke(hook("put.admit"), context, md(&[]), Duration::from_secs(5))
+    });
+    let statuses = fake.join().unwrap();
+    (statuses, got, cap.metric_events(), s.is_closed())
+}
+
+/// The SEAM-18 owner's conditions. DENY, each refused with no event of its own: an undeclared name
+/// (`EXT_CAPABILITY_DENIED`), a counter sent as a gauge and a negative counter delta (`EXT_WORKER_RESOURCE_EXCEEDED`, not
+/// denials). ALLOW: the next accepted call emits one event with the declared name and `refused = 3`; after two more
+/// bound refusals (args over 128 bytes, refused before they are read; a critical extension) the next event carries
+/// `refused = 2`. The session stays open, and no event names the undeclared string.
+#[test]
+fn wp_d2_02_refused_metric_calls_are_counted_into_the_next_event() {
+    let mut crit = wp::EmitMetricArgs {
+        name: "rows_seen".to_owned(),
+        value: 1,
+        kind: 1,
+        ..Default::default()
+    };
+    crit.extensions.insert(
+        "x".to_owned(),
+        wp::Extension {
+            critical: true,
+            value: Vec::new(),
+        },
+    );
+    let (statuses, got, ev, closed) = scripted_metrics(vec![
+        emit_args("not_declared", 1, 1),
+        emit_args("rows_seen", 1, 2),
+        emit_args("rows_seen", -1, 1),
+        emit_args("queue_depth", 7, 2),
+        vec![0x0A; 129],
+        crit.encode_to_vec(),
+        emit_args("rows_seen", 1, 1),
+    ]);
+    let s = |x: &str| Some(x.to_owned());
+    assert_eq!(
+        statuses,
+        [
+            s("EXT_CAPABILITY_DENIED"),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s(""),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s(""),
+        ]
+    );
+    assert_eq!(got, Ok(GateOutcome::Continue));
+    assert!(!closed);
+    let f = |e: &Captured, k: &str| e.fields.get(k).cloned().unwrap_or_default();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert_eq!(
+        (
+            f(&ev[0], "name"),
+            f(&ev[0], "value"),
+            f(&ev[0], "refused"),
+            f(&ev[0], "dropped")
+        ),
+        (
+            "queue_depth".to_owned(),
+            "7".to_owned(),
+            "3".to_owned(),
+            "0".to_owned()
+        )
+    );
+    assert_eq!(
+        (f(&ev[1], "name"), f(&ev[1], "refused")),
+        ("rows_seen".to_owned(), "2".to_owned())
+    );
+    assert!(
+        ev.iter()
+            .all(|e| !format!("{:?}", e.fields).contains("not_declared"))
+    );
+}
+
+/// DENY: three undeclared names in one session: the first two are `EXT_CAPABILITY_DENIED` and the session goes on, the
+/// third is answered and ends the session (the gate fails closed, the worker is replaced); nothing is emitted.
+#[test]
+fn wp_d2_02_the_third_undeclared_metric_name_ends_the_session() {
+    let (statuses, got, ev, closed) = scripted_metrics(vec![
+        emit_args("a", 1, 1),
+        emit_args("b", 1, 1),
+        emit_args("nvstx_rows", 1, 1),
+    ]);
+    assert_eq!(statuses, vec![Some("EXT_CAPABILITY_DENIED".to_owned()); 3]);
+    assert_eq!(got, Err(ExtError::WorkerCrashed));
+    assert!(closed);
+    assert!(ev.is_empty());
+}
+
+/// DENY: the 65th metric call of one invocation is `EXT_WORKER_RESOURCE_EXCEEDED`; PRESERVE: the 64 before it each
+/// emitted one event, and the session stays open.
+#[test]
+fn wp_d2_02_the_65th_metric_call_in_an_invocation_is_refused() {
+    let (statuses, got, ev, closed) =
+        scripted_metrics((0..65).map(|_| emit_args("rows_seen", 1, 1)).collect());
+    assert_eq!(statuses.len(), 65);
+    assert!(statuses[..64].iter().all(|x| x.as_deref() == Some("")));
+    assert_eq!(
+        statuses[64].as_deref(),
+        Some("EXT_WORKER_RESOURCE_EXCEEDED")
+    );
+    assert_eq!(got, Ok(GateOutcome::Continue));
+    assert!(!closed);
+    assert_eq!(ev.len(), 64);
+}
+
+/// The SEAM-16 owner's clarification (10 November 2026), with the real SDK worker: four invocations of 64 counter calls
+/// are 256 events in one window; the 257th call, in the fifth invocation, is answered `EXT_WORKER_RESOURCE_EXCEEDED` and
+/// the session stays open (not a denial; nothing logged for it). After the window, the next event carries
+/// `dropped = 1`.
+#[test]
+fn wp_d2_02_the_257th_metric_event_in_a_window_is_refused_and_counted() {
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&["metric.emit"], true);
+    tracing::subscriber::with_default(cap.clone(), || {
+        let start = std::time::Instant::now();
+        for _ in 0..4 {
+            assert_eq!(metric_gate(&mut s, "put.admit"), Ok(GateOutcome::Continue));
+        }
+        assert_eq!(
+            metric_gate(&mut s, "put.admit"),
+            deny_reason("0 EXT_WORKER_RESOURCE_EXCEEDED")
+        );
+        let took = start.elapsed();
+        assert!(
+            took < METRIC_WINDOW,
+            "harness: 257 calls took {took:?}, longer than the window (NO DATA, not a verdict)"
+        );
+        assert!(!s.is_closed());
+        assert_eq!(cap.metric_events().len(), 256);
+        thread::sleep(METRIC_WINDOW + Duration::from_millis(50));
+        assert_eq!(metric_gate(&mut s, "put.admit"), Ok(GateOutcome::Continue));
+    });
+    let ev = cap.metric_events();
+    assert_eq!(ev.len(), 256 + 64);
+    let f = |e: &Captured, k: &str| e.fields.get(k).cloned().unwrap_or_default();
+    assert!(ev[..256].iter().all(|e| f(e, "dropped") == "0"));
+    assert_eq!(
+        (f(&ev[256], "dropped"), f(&ev[256], "refused")),
+        ("1".to_owned(), "0".to_owned())
+    );
+    assert_eq!(f(&ev[257], "dropped"), "0", "carried once");
     drop(s);
     assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
 }

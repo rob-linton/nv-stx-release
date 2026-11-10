@@ -406,7 +406,7 @@ pub struct HostCall {
     #[prost(uint32, tag = "2")]
     pub method: u32,
     /// The method's argument message, encoded ([`LogRecord`] for 0x000B `log`, [`StateGetArgs`] for 0x0006,
-    /// [`StateCasArgs`] for 0x0007).
+    /// [`StateCasArgs`] for 0x0007, [`EmitMetricArgs`] for 0x000A).
     #[prost(bytes = "vec", tag = "3")]
     pub args: Vec<u8>,
     /// Extensions.
@@ -420,8 +420,8 @@ pub struct HostResult {
     /// Empty: OK; otherwise an `EXT_*` code name (as `SessionError.status`).
     #[prost(string, tag = "1")]
     pub status: String,
-    /// The method's result message, encoded; empty for `log` and with every error status ([`StateGetValue`] for
-    /// 0x0006, [`StateCasValue`] for 0x0007).
+    /// The method's result message, encoded; empty for `log`, for `emit_metric` and with every error status
+    /// ([`StateGetValue`] for 0x0006, [`StateCasValue`] for 0x0007).
     #[prost(bytes = "vec", tag = "2")]
     pub value: Vec<u8>,
     /// Extensions.
@@ -505,6 +505,23 @@ pub struct StateCasValue {
     /// The new version when swapped; otherwise the current one, 0 when absent.
     #[prost(uint64, tag = "2")]
     pub version: u64,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x000A `emit_metric` (WP-D2-02 slice 7): at most 128 bytes encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EmitMetricArgs {
+    /// A declared `extension.metrics[].name`.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// A counter's delta (≥ 0) or a gauge's value (any i64).
+    #[prost(sint64, tag = "2")]
+    pub value: i64,
+    /// 1 counter, 2 gauge; must equal the declared kind.
+    #[prost(uint32, tag = "3")]
+    pub kind: u32,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

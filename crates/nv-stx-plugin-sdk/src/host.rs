@@ -1,6 +1,6 @@
-//! Host calls a handler makes through its context (SEAM-16 §3.12.4, §3.13): `log` (0x000B, WP-D2-02 slice 3), and the
+//! Host calls a handler makes through its context (SEAM-16 §3.12.4, §3.13): `log` (0x000B, WP-D2-02 slice 3), the
 //! binding's private state, `state_get` (0x0006) and `state_compare_exchange` (0x0007), keyed by a [`BindingKey`]
-//! (slice 5).
+//! (slice 5), and plugin metrics, `emit_metric`/`emit_gauge`/`emit_counter` (0x000A, slice 7).
 //!
 //! [DESIGN] interim: §3.13 sketches an `async` `Host` trait. The worker is single-threaded with one invocation in
 //! flight, so the SDK's facade is a synchronous round trip on the same wire (the design note's gap G5). §3.13's state
@@ -66,9 +66,10 @@ impl BindingKey {
 
 /// Why a host call failed.
 ///
-/// `code()` is the host's `EXT_*` answer (`EXT_CAPABILITY_DENIED` when the binding did not grant the call's capability,
-/// `EXT_WORKER_RESOURCE_EXCEEDED` for a record or state call over a bound, past the per-invocation rate or past the
-/// binding's state limits, `EXT_UNSUPPORTED` when the host keeps no state for this binding) or a local code:
+/// `code()` is the host's `EXT_*` answer (`EXT_CAPABILITY_DENIED` when the binding did not grant the call's capability
+/// or a metric name is not one the package declared, `EXT_WORKER_RESOURCE_EXCEEDED` for a record, state or metric call
+/// over a bound, past the per-invocation rate, past the binding's state limits or past its metric rate,
+/// `EXT_UNSUPPORTED` when the host keeps no state, or no declared metric, for this binding) or a local code:
 /// `no_invocation` (called outside a running handler, for example on a context built with `::new` in a unit test),
 /// `session_ended` (the invocation was cancelled or the session ended), [`STATE_VERSION_MISMATCH`] (a compare-exchange
 /// found another version; see [`HostError::current_version`]), or `EXT_WORKER_RESOURCE_EXCEEDED` with a detail naming
@@ -168,6 +169,22 @@ pub(crate) fn state_compare_exchange(
     rt::state_compare_exchange(key.as_bytes(), expected, value).map_err(HostError::from_rt)
 }
 
+/// One value of the declared gauge `name` (the contexts' `emit_metric` and `emit_gauge`; WP-D2-02 slice 7).
+pub(crate) fn emit_gauge(name: &str, value: i64) -> Result<(), HostError> {
+    rt::emit_metric(name, value, rt::METRIC_KIND_GAUGE).map_err(HostError::from_rt)
+}
+
+/// One delta of the declared counter `name` (the contexts' `emit_counter`; WP-D2-02 slice 7). The wire value is an
+/// i64, so a delta over `i64::MAX` is refused before sending.
+pub(crate) fn emit_counter(name: &str, delta: u64) -> Result<(), HostError> {
+    let delta = i64::try_from(delta).map_err(|_| {
+        HostError::from_rt(rt::HostError::Refused(
+            "a counter's delta is at most i64::MAX",
+        ))
+    })?;
+    rt::emit_metric(name, delta, rt::METRIC_KIND_COUNTER).map_err(HostError::from_rt)
+}
+
 /// The running invocation's correlation as a key (the contexts' `correlation_key`).
 pub(crate) fn correlation_key(c: Option<[u8; rt::CORRELATION_LEN]>) -> Option<BindingKey> {
     c.map(|b| BindingKey(b.to_vec()))
@@ -246,6 +263,36 @@ mod tests {
             ),
             (None, None, None)
         );
+    }
+
+    /// WP-D2-02 slice 7. DENY before sending: a counter delta over `i64::MAX` and a name outside the manifest syntax
+    /// (or with `nvstx_`) are `EXT_WORKER_RESOURCE_EXCEEDED` naming the bound. ALLOW twins: a delta of exactly
+    /// `i64::MAX` and a valid name reach the link, which a fixture context does not have (`no_invocation`).
+    #[test]
+    fn metric_calls_are_bounded_before_sending() {
+        let m = MetadataContext::new("put.admit", BTreeMap::new(), "text/csv");
+        let over = m.emit_counter("rows", u64::MAX).unwrap_err();
+        assert_eq!(over.code(), "EXT_WORKER_RESOURCE_EXCEEDED");
+        assert!(over.detail().contains("i64::MAX"), "{}", over.detail());
+        let over = m.emit_counter("rows", 1 << 63).unwrap_err();
+        assert_eq!(over.code(), "EXT_WORKER_RESOURCE_EXCEEDED");
+        for bad in ["Rows", "nvstx_rows", "rows-seen", ""] {
+            let e = m.emit_metric(bad, 1).unwrap_err();
+            assert_eq!(e.code(), "EXT_WORKER_RESOURCE_EXCEEDED", "{bad:?}");
+            assert!(e.detail().contains("metric name"), "{}", e.detail());
+        }
+        let c = CandidateContext::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        let e = CommittedEvent::new("b", "k", 1, BTreeMap::new(), "text/csv");
+        for r in [
+            m.emit_counter("rows", i64::MAX as u64),
+            c.emit_gauge("depth", i64::MIN),
+            e.emit_metric("depth", -5),
+        ] {
+            assert_eq!(
+                r.map_err(|e| e.code().to_owned()),
+                Err("no_invocation".to_owned())
+            );
+        }
     }
 
     /// A version mismatch is its own code, with the current version (`None`: the key is absent); no other error has one.

@@ -13,13 +13,17 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "12"
+REFERENCE_VERSION = "13"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
 # SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly;
 # reference v11 (PR/plugin-pack-checks): step 8 runs V9, V10's authority half and V11 too, so a plugin is admitted.
 # reference v12 (PR/staging-platform-abi, nv-stx ruling R2; ADMIN §5.2 L196, L200): step 6 reads the inventory of the
 # run's ABI basis, the installed host's (the platform file's installed_abis, the default) or the platform release's
 # (abis-platform-release.json, a run's "abi_basis": "platform_release").
+# reference v13 (WP-D2-02 slice 7, #1836; SEAM-16 owner nv-stx6's ruling and SEAM-18 owner nv-stx3's conditions,
+# 10 November 2026): the optional extension.metrics[] {name, kind, help}. Step 3 (the schema): name
+# ^[a-z][a-z0-9_]{0,47}$, kind counter|gauge, at most 64 entries. V10: names unique, none starting with nvstx_, and
+# metric.emit requested exactly when metrics is non-empty. V12: help is plain text by the errors[].message rule.
 # The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -346,6 +350,14 @@ def v10_cross_field(ext):
         return "hosting.modes: only a bucket-plugin is hosted as a worker"
     if ("service" in ext["hosting"]) != bool(modes & {"static-linked", "c-abi-module"}):
         return "hosting.service: present exactly when static-linked or c-abi-module is listed"
+    # v13 (WP-D2-02 slice 7): the declared metrics are the approved set; every class, since the capability decides
+    metric_names = [m["name"] for m in ext.get("metrics", [])]
+    for i, n in enumerate(metric_names):
+        if n in metric_names[:i]: return f"metrics: {n} declared twice"
+        if n.startswith("nvstx_"): return f"metrics: {n} takes the reserved prefix nvstx_"
+    wants_emit = any(c["name"] == "metric.emit" for c in ext["capabilities"])
+    if wants_emit != bool(metric_names):
+        return "metrics: declared exactly when the capability metric.emit is requested"
     if not bucket:
         for f in ("hooks", "bundles", "processing_profiles"):
             if ext[f]: return f"{f}: only a bucket-plugin declares them"
@@ -398,6 +410,8 @@ def v12_declared_text(ext):
     if g is not None and (len(g.encode()) > 4096 or any(
             unicodedata.category(ch) == "Cf" or (unicodedata.category(ch) == "Cc" and ch != "\n") for ch in g)):
         return "upgrade_guidance: not plain text (LF allowed) of at most 4096 bytes"
+    for i, m in enumerate(ext.get("metrics", [])):  # v13: the errors[].message rule
+        if not plain_text(m["help"]): return f"metrics[{i}].help: not plain text of at most 256 bytes"
     return None
 
 
@@ -2055,6 +2069,15 @@ def cases():
     def failure(name, policy):
         return lambda e: next(f for f in e["failure_modes"] if f["hook"] == name).update(
             on_timeout=policy, on_error=policy, on_crash=policy)
+    # v13 (WP-D2-02 slice 7): `decls` as extension.metrics (none: no metrics member), with metric.emit requested
+    # (in extension and in the privileges projection) when `emit`
+    TWO_METRICS = (("rows_seen", "counter", "rows the validator read"), ("queue_depth", "gauge", "rows waiting"))
+    def metrics(*decls, emit=True):
+        ext_add, priv_add = add_capability("metric.emit")
+        def ext(e):
+            if emit: ext_add(e)
+            if decls: e["metrics"] = [{"name": n, "kind": k, "help": h} for n, k, h in decls]
+        return dict(ext_edit=ext, priv_edit=priv_add if emit else None)
     for name, desc, a, runs in (
             ("plugin-v10-v12-pass", "a bucket plugin that passes every step-8 check (v11): admitted under node authority "
              "and under tenant authority with a tenant ceiling equal to the node's; refused with no ceilings, and under "
@@ -2156,6 +2179,25 @@ def cases():
             # v8: the SEAM-16 0.9 V12 author-text rule
             ("plugin-reason-bidi-override", "a capability reason with U+202E (right-to-left override, Cf)",
              plugin(ext_edit=lambda e: e["capabilities"][0].update(reason="read the ‮candidate")), TXT),
+            # v13 (WP-D2-02 slice 7): extension.metrics, the approved set of host method 0x000A
+            ("plugin-metrics-pass", "two declared metrics (a counter and a gauge) with metric.emit requested: admitted "
+             "under node and tenant authority", plugin(**metrics(*TWO_METRICS)), PASS8 + [dict(PASS8[0], **TENANT)]),
+            ("plugin-metrics-duplicate-name", "one metric name declared twice (a counter and a gauge)",
+             plugin(**metrics(*TWO_METRICS, ("rows_seen", "gauge", "again"))), V10),
+            ("plugin-metric-emit-without-metrics", "metric.emit requested with no metrics member",
+             plugin(**metrics()), V10),
+            ("plugin-metrics-without-metric-emit", "two declared metrics without metric.emit requested",
+             plugin(**metrics(*TWO_METRICS, emit=False)), V10),
+            ("plugin-metric-reserved-prefix", "a metric named nvstx_rows (the platform's reserved prefix)",
+             plugin(**metrics(("nvstx_rows", "counter", "rows"))), V10),
+            ("plugin-metric-name-syntax", "a metric name with an upper-case letter (the schema pattern, step 3)",
+             plugin(**metrics(("Rows_seen", "counter", "rows"))), S3),
+            ("plugin-metrics-65", "65 declared metrics, one over the schema's maxItems 64 (step 3)",
+             plugin(**metrics(*((f"m{i}", "gauge", "m") for i in range(65)))), S3),
+            ("plugin-metric-help-placeholder", "a metric help with a {param} placeholder",
+             plugin(**metrics(("rows_seen", "counter", "rows {n} seen"))), TXT),
+            ("plugin-metric-help-bidi-override", "a metric help with U+202E (right-to-left override, Cf)",
+             plugin(**metrics(("rows_seen", "counter", "rows ‮seen"))), TXT),
             # v9 (SEAM-19 0.19, SEAM-16 0.11 §3.6.1, CT-EXT-83): V8's byte rules, first in step 8; each refusal paired
             # with an acceptance that passes the later checks too (v11: admitted, `ok`)
             ("plugin-v8-no-build-record", "an entrypoint no build.records[] entry binds: not first-party Rust (a)",
@@ -2451,6 +2493,47 @@ def selftest():
                        ("native.map-window", "native.map-window"), ("source.teleport", None)]:
         got = (registry_resolve(name) or {}).get("name")
         if got != want: errs.append(f"registry_resolve({name!r}) = {got!r}, want {want!r}")
+    # v13 (WP-D2-02 slice 7): extension.metrics against the rule text: the schema (step 3), V10 and V12
+    base = load_schema("schemas/records/fixtures/ext/package-manifest/valid/bucket-plugin-full.json")["extension"]
+    def mx(decls=None, emit=True):
+        e = json.loads(json.dumps(base))
+        if emit: e["capabilities"].append({"name": "metric.emit", "version": "1", "reason": ""})
+        if decls is not None: e["metrics"] = [{"name": n, "kind": k, "help": h} for n, k, h in decls]
+        return e
+    def schema_ok(e):
+        try:
+            validate(e, EXT_SCHEMA, EXT_SCHEMA); return True
+        except SchemaError:
+            return False
+    two = [("rows_seen", "counter", "rows read"), ("queue_depth", "gauge", "rows waiting")]
+    for label, e, want_schema, want10, want12 in [
+            ("two metrics", mx(two), True, None, None),
+            ("neither metrics nor metric.emit", mx(None, emit=False), True, None, None),
+            ("a 48-byte name", mx([("a" * 48, "gauge", "x")]), True, None, None),
+            ("a 256-byte help", mx([("a", "gauge", "x" * 256)]), True, None, None),
+            ("a 49-byte name", mx([("a" * 49, "gauge", "x")]), False, None, None),
+            ("an upper-case name", mx([("Rows", "gauge", "x")]), False, None, None),
+            ("a leading digit", mx([("1rows", "gauge", "x")]), False, None, None),
+            ("a dash", mx([("rows-seen", "gauge", "x")]), False, None, None),
+            ("kind summary", mx([("rows", "summary", "x")]), False, None, None),
+            ("64 entries", mx([(f"m{i}", "gauge", "m") for i in range(64)]), True, None, None),
+            ("65 entries", mx([(f"m{i}", "gauge", "m") for i in range(65)]), False, None, None),
+            ("a duplicate name", mx(two + [("rows_seen", "gauge", "again")]), True, "metrics", None),
+            ("metric.emit without metrics", mx(None), True, "metrics", None),
+            ("metric.emit with an empty list", mx([]), True, "metrics", None),
+            ("metrics without metric.emit", mx(two, emit=False), True, "metrics", None),
+            ("the nvstx_ prefix", mx([("nvstx_rows", "counter", "x")]), True, "metrics", None),
+            ("nvstx without the underscore", mx([("nvstxrows", "counter", "x")]), True, None, None),
+            ("a help with {", mx([("rows", "counter", "rows {n}")]), True, None, "metrics[0].help"),
+            ("a help with U+202E", mx([("rows", "counter", "a‮b")]), True, None, "metrics[0].help"),
+            ("a help with LF", mx([("rows", "counter", "a\nb")]), True, None, "metrics[0].help"),
+            ("a 258-byte help of 129 characters", mx([("rows", "counter", "é" * 129)]), True, None, "metrics[0].help")]:
+        got_schema = schema_ok(e)
+        got10 = v10_cross_field(e) if got_schema else None
+        got12 = v12_declared_text(e) if got_schema else None
+        if got_schema != want_schema: errs.append(f"metrics {label}: schema {got_schema}, want {want_schema}")
+        if (got10 or "").split(":")[0] != (want10 or ""): errs.append(f"metrics {label}: V10 {got10!r}")
+        if (got12 or "").split(":")[0] != (want12 or ""): errs.append(f"metrics {label}: V12 {got12!r}")
     print("selftest:", "ok" if not errs else "FAILED " + ", ".join(errs))
     return 1 if errs else 0
 

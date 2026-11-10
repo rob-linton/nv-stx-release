@@ -28,7 +28,8 @@ macro_rules! config_methods {
 }
 
 /// The host methods every context offers (SEAM-16 §3.12.4; WP-D2-02 slice 3: `log`; slice 5: binding state and the
-/// correlation key). They reach the host only while the runtime runs this handler; on a context built with `::new` (a
+/// correlation key; slice 7: metrics). They reach the host only while the runtime runs this handler; on a context built
+/// with `::new` (a
 /// unit-test fixture) they return `Err` with code `no_invocation` and send nothing.
 macro_rules! host_methods {
     () => {
@@ -81,6 +82,29 @@ macro_rules! host_methods {
             fields: &[(&str, &str)],
         ) -> Result<(), HostError> {
             host::log(level, message, fields)
+        }
+
+        /// Emits `value` for the metric `name` (method 0x000A, capability `metric.emit`; SEAM-16 §3.13's
+        /// `emit_metric`). It sends a gauge value, so `name` must be declared `kind = "gauge"` in the package's
+        /// `[[metrics]]`; use [`Self::emit_counter`] for a counter. Metrics are observability only: never billing,
+        /// never a decision. `Err` when the binding does not grant `metric.emit` or `name` is not declared
+        /// (`EXT_CAPABILITY_DENIED`), when the declaration's kind differs, past 64 metric calls in this invocation or
+        /// past the binding's 256 events per second (`EXT_WORKER_RESOURCE_EXCEEDED`), when the package declares no
+        /// metric (`EXT_UNSUPPORTED`), or outside a running handler (`no_invocation`). A name outside
+        /// `[a-z][a-z0-9_]{0,47}`, or starting with `nvstx_`, is refused before sending.
+        pub fn emit_metric(&self, name: &str, value: i64) -> Result<(), HostError> {
+            host::emit_gauge(name, value)
+        }
+
+        /// Sets the declared gauge `name` to `value` (any i64); the same call as [`Self::emit_metric`].
+        pub fn emit_gauge(&self, name: &str, value: i64) -> Result<(), HostError> {
+            host::emit_gauge(name, value)
+        }
+
+        /// Adds `delta` to the declared counter `name` (`kind = "counter"`). A delta over `i64::MAX` is refused before
+        /// sending; the other errors are [`Self::emit_metric`]'s.
+        pub fn emit_counter(&self, name: &str, delta: u64) -> Result<(), HostError> {
+            host::emit_counter(name, delta)
         }
     };
 }

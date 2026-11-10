@@ -11,8 +11,8 @@ use crate::failure::Failure;
 use nv_stx_errors::ErrorKind;
 use nv_stx_package::extension::manifest::{
     Bundle, CapabilityRequest, CompatibleProfiles, ExtensionClass, ExtensionManifest,
-    FailureModeDecl, HookDeclaration, Hosting, HostingModeKind, Privileges, ProcessingProfile,
-    ProcessingProperties, ProfileRef, UnsafeInventory, WorkerResources,
+    FailureModeDecl, HookDeclaration, Hosting, HostingModeKind, MetricDecl, Privileges,
+    ProcessingProfile, ProcessingProperties, ProfileRef, UnsafeInventory, WorkerResources,
 };
 use nv_stx_package::extension::{
     ByteAccess, FailurePolicy, HookCatalogue, HookMode, PluginErrorDecl, check_error_declarations,
@@ -120,6 +120,9 @@ struct AuthorManifest {
     properties: PropertiesToml,
     #[serde(default)]
     errors: Vec<PluginErrorDecl>,
+    /// `[[metrics]]` (WP-D2-02 slice 7): `name`, `kind` and `help`, written unchanged as `extension.metrics[]`.
+    #[serde(default)]
+    metrics: Vec<MetricDecl>,
     #[serde(default)]
     compatible_profiles: ProfilesToml,
 }
@@ -349,6 +352,8 @@ fn derive(
         state_schemas: vec![],
         failure_modes,
         errors: author.errors.clone(),
+        // WP-D2-02 slice 7: written only when declared, so a package without metrics keeps its manifest bytes
+        metrics: (!author.metrics.is_empty()).then(|| author.metrics.clone()),
         compatible_profiles: CompatibleProfiles {
             security: author.compatible_profiles.security.clone(),
             transport: author.compatible_profiles.transport.clone(),
@@ -451,10 +456,19 @@ kind    = "validation_failed"
 retry   = "no"
 message = "dataset-id is required"
 
+[[metrics]]
+name = "rows_seen"
+kind = "counter"
+help = "rows the validator read"
+
 [compatible_profiles]
 security  = [{ id = "trusted-infrastructure", version = 1 }]
 transport = ["accelerated-strict"]
 "#;
+
+    /// One declared counter (WP-D2-02 slice 7), which V10 requires with `metric.emit`.
+    const METRIC: &str =
+        "\n[[metrics]]\nname = \"rows_seen\"\nkind = \"counter\"\nhelp = \"rows read\"\n";
 
     fn ok(text: &str) -> Value {
         check_text(&format!("{HEAD}{text}"), true).unwrap()
@@ -508,6 +522,8 @@ transport = ["accelerated-strict"]
             ],
             "errors": [{"code": "dataset.missing", "kind": "validation_failed", "retry": "no",
                         "message": "dataset-id is required"}],
+            // WP-D2-02 slice 7: written unchanged; the privileges projection below does not change
+            "metrics": [{"name": "rows_seen", "kind": "counter", "help": "rows the validator read"}],
             "compatible_profiles": {"security": [{"id": "trusted-infrastructure", "version": 1}],
                                     "transport": ["accelerated-strict"]},
             "unsafe_inventory": {"forbid_unsafe": true, "unsafe_crates": [], "ffi": []}
@@ -545,8 +561,65 @@ transport = ["accelerated-strict"]
     fn a_writer_of_derived_output_gets_the_default_ratio() {
         let out = ok("\n[capabilities]\nrequest = [\"derived.create\"]\n");
         assert_eq!(out["extension"]["worker_resources"]["output_ratio"], 8000);
-        let out = ok("\n[capabilities]\nrequest = [\"metric.emit\"]\n");
+        let out = ok(&format!(
+            "\n[capabilities]\nrequest = [\"metric.emit\"]\n{METRIC}"
+        ));
         assert_eq!(out["extension"]["worker_resources"]["output_ratio"], 0);
+    }
+
+    /// WP-D2-02 slice 7. ALLOW: `metric.emit` with one declared metric. DENY, as V10: `metric.emit` without metrics,
+    /// metrics without `metric.emit`, a duplicate name, the reserved prefix; as V12: help that is not plain text; as the
+    /// schema: a bad name and an unknown key. A package without metrics writes no `metrics` member.
+    #[test]
+    fn metrics_are_written_only_when_declared_and_checked_by_v10_and_v12() {
+        let emit = "\n[capabilities]\nrequest = [\"metric.emit\"]\n";
+        let out = ok(&format!("{emit}{METRIC}"));
+        assert_eq!(
+            out["extension"]["metrics"],
+            json!([{"name": "rows_seen", "kind": "counter", "help": "rows read"}])
+        );
+        assert_eq!(out["privileges"]["capabilities"], json!(["metric.emit"]));
+        assert!(ok("").get("extension").unwrap().get("metrics").is_none());
+        let metric = |name: &str, help: &str| {
+            format!("\n[[metrics]]\nname = \"{name}\"\nkind = \"gauge\"\nhelp = \"{help}\"\n")
+        };
+        for (what, text, mention) in [
+            ("metric.emit without metrics", emit.to_owned(), "V10"),
+            ("metrics without metric.emit", METRIC.to_owned(), "V10"),
+            (
+                "a duplicate name",
+                format!("{emit}{METRIC}{}", metric("rows_seen", "x")),
+                "V10",
+            ),
+            (
+                "the reserved prefix",
+                format!("{emit}{}", metric("nvstx_rows", "x")),
+                "V10",
+            ),
+            (
+                "help with a placeholder",
+                format!("{emit}{}", metric("rows", "rows {n}")),
+                "V12",
+            ),
+            (
+                "help with U+202E",
+                format!("{emit}{}", metric("rows", "a\u{202E}b")),
+                "V12",
+            ),
+            (
+                "a bad name",
+                format!("{emit}{}", metric("Rows", "x")),
+                "shape",
+            ),
+            (
+                "an unknown key",
+                format!("{emit}{METRIC}unit = \"rows\"\n"),
+                "nv-stx-plugin.toml",
+            ),
+        ] {
+            let f = refused(&text);
+            assert!(f.to_string().contains(mention), "{what}: {f}");
+        }
     }
 
     #[test]

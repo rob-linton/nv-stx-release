@@ -169,15 +169,15 @@ message HostCall {
   bytes invocation_id = 1;  // equals the in-flight Invoke's InvocationContext.invocation_id
   uint32 method = 2;        // u16 range, SEAM-16 §3.12.4
   bytes args = 3;           // the method's argument message, encoded (LogRecord for 0x000B, StateGetArgs for 0x0006,
-                            // StateCasArgs for 0x0007)
+                            // StateCasArgs for 0x0007, EmitMetricArgs for 0x000A)
   map<string, Extension> extensions = 100;
 }
 
 // 0x19 HOST_RESULT, broker -> worker, terminal on the call's stream.
 message HostResult {
   string status = 1;  // "" = OK; otherwise an EXT_* code name (as SessionError.status)
-  bytes value = 2;    // the method's result message, encoded; empty for log (StateGetValue for 0x0006, StateCasValue
-                      // for 0x0007); empty with every error status
+  bytes value = 2;    // the method's result message, encoded; empty for log and emit_metric (StateGetValue for 0x0006,
+                      // StateCasValue for 0x0007); empty with every error status
   map<string, Extension> extensions = 100;
 }
 
@@ -227,5 +227,25 @@ message StateCasArgs {
 message StateCasValue {
   bool swapped = 1;
   uint64 version = 2;
+  map<string, Extension> extensions = 100;
+}
+
+// Plugin metrics (WP-D2-02 slice 7; SEAM-16 §3.12.4 0x000A, capability metric.emit). The approved set is the package's
+// manifest extension.metrics[] {name, kind, help}, approved with the manifest at admission (SEAM-16 owner's ruling, 10
+// November 2026). The broker looks the call's name up in that set and emits the DECLARED name, never the call's bytes.
+// Checked on every call, in order: a binding with no declared metric answers EXT_UNSUPPORTED; at most 64 metric calls
+// per invocation and args of at most 128 bytes, checked before the args are read, else EXT_WORKER_RESOURCE_EXCEEDED;
+// args that do not read, or carry an unknown critical extension, EXT_WORKER_RESOURCE_EXCEEDED; an undeclared name
+// EXT_CAPABILITY_DENIED, counted toward the session's third denial; a kind other than the declared one, or a counter
+// delta below 0, EXT_WORKER_RESOURCE_EXCEEDED (a bound, not a denial); past 256 emitted events in the binding's
+// current 1 s window EXT_WORKER_RESOURCE_EXCEEDED (not a denial), the event dropped. Refused and dropped calls are never
+// logged one by one: they are counted into the `refused` and `dropped` fields of the next emitted event. The OK answer
+// is a HostResult with status "" and an empty value.
+
+// 0x000A emit_metric's args: at most 128 bytes encoded.
+message EmitMetricArgs {
+  string name = 1;   // a declared extension.metrics[].name
+  sint64 value = 2;  // counter: a delta >= 0; gauge: any i64 (integers only, so always finite)
+  uint32 kind = 3;   // 1 counter, 2 gauge; must equal the declared kind (0 and every other value are refused)
   map<string, Extension> extensions = 100;
 }

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 use nv_stx_extension_api::nvwk::RPC_VERSION;
+use nv_stx_types::id::BindingId;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
 use super::peer::ExpectedPeer;
@@ -29,6 +30,8 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
+/// The declarations [`LocalDevWorker::set_metrics`] takes (WP-D2-02 slice 7).
+pub use crate::broker::metrics::{DeclaredMetric, DeclaredMetrics, MetricKind, MetricSetError};
 /// One binding's in-memory state, which [`LocalDevWorker::set_state_store`] gives the worker's session (WP-D2-02
 /// slice 5); a clone shares it, so every worker of one `dev` run sees the same state.
 pub use crate::broker::state::MemoryStateStore;
@@ -276,6 +279,14 @@ impl LocalDevWorker {
         self.session.set_state_store(Box::new(store));
     }
 
+    /// Gives the worker's session the package's declared metrics (`nv-stx-plugin.toml`'s `[[metrics]]`, WP-D2-02 slice
+    /// 7) as its binding's approved set ([`dev_metrics`]). Each accepted `emit_metric` is then one event with target
+    /// `nvstx_plugin_metric` naming [`DEV_BINDING`]. Without this call, or with no declaration, the method answers
+    /// `EXT_UNSUPPORTED`.
+    pub fn set_metrics(&mut self, metrics: DeclaredMetrics) {
+        self.session.set_metrics(metrics);
+    }
+
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
     /// failure (timeout, hook error or crash), never a pass. The invocation's correlation is 16 fresh random bytes (a
     /// local run gates no operation with a `ReconcileRef`); if the system random source fails, the gate fails with
@@ -346,9 +357,30 @@ impl LocalDevWorker {
     }
 }
 
-/// The capabilities local development implements and so can grant (WP-D2-02 slice 5): `log.emit` (0x000B, slice 3)
-/// and `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`).
-pub const DEV_PLATFORM_CAPABILITIES: [&str; 2] = ["log.emit", "state.private"];
+/// The capabilities local development implements and so can grant (WP-D2-02 slice 5): `log.emit` (0x000B, slice 3),
+/// `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`) and `metric.emit` (0x000A, slice 7, against
+/// the package's declared metrics).
+pub const DEV_PLATFORM_CAPABILITIES: [&str; 3] = ["log.emit", "state.private", "metric.emit"];
+
+/// The binding a local-development run's metric events name (WP-D2-02 slice 7). SEAM-02 §3.2 refuses the all-zero
+/// ID, so the dev binding is the smallest valid one, bytes `00…01`, text `bd_00000000000000000000000001`. No card
+/// mints it: a card's IDs are random 128-bit values.
+pub const DEV_BINDING: BindingId = match BindingId::from_bytes(DEV_BINDING_BYTES) {
+    Ok(b) => b,
+    // a non-zero constant is a valid ID; a zero one would fail to compile here
+    Err(_) => unreachable!(),
+};
+const DEV_BINDING_BYTES: [u8; 16] = {
+    let mut b = [0u8; 16];
+    b[15] = 1;
+    b
+};
+
+/// A local-development run's approved metric set: `metrics` under [`DEV_BINDING`]. A set the verifier would refuse (a
+/// duplicate, a reserved or malformed name, more than 64) is refused here too.
+pub fn dev_metrics(metrics: Vec<DeclaredMetric>) -> Result<DeclaredMetrics, MetricSetError> {
+    DeclaredMetrics::new(DEV_BINDING, metrics)
+}
 
 /// 16 bytes from the system random source, never all zero: a local invocation's correlation.
 fn fresh_correlation() -> Result<Vec<u8>, ExtError> {
@@ -571,5 +603,21 @@ mod pin_tests {
         );
         drop(pinned);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WP-D2-02 slice 7: the dev binding's text form (computed outside the code, in Python, from the SEAM-02 §3.2
+    /// rule), and the dev set refuses what the verifier refuses.
+    #[test]
+    fn the_dev_binding_is_the_smallest_valid_id_and_dev_metrics_are_checked() {
+        assert_eq!(DEV_BINDING.to_string(), "bd_00000000000000000000000001");
+        let decl = |n: &str| DeclaredMetric {
+            name: n.to_owned(),
+            kind: MetricKind::Counter,
+        };
+        let set = dev_metrics(vec![decl("rows_seen")]).unwrap();
+        assert_eq!(set.binding(), DEV_BINDING);
+        assert!(set.lookup("rows_seen").is_some());
+        assert!(dev_metrics(vec![decl("nvstx_rows")]).is_err());
+        assert!(dev_metrics(vec![decl("a"), decl("a")]).is_err());
     }
 }
