@@ -773,17 +773,15 @@ pub fn get_object_legal_hold_args(
     version_selector(req.raw_query())
 }
 
-/// PutObjectRetention's head checks (S4.6 Object Lock slice 2): PutObjectLegalHold's, plus the GOVERNANCE bypass
-/// header, read once here (`retention::bypass_governance`: the literal `true` only) so the lb never re-reads it (the
-/// SEAM-14 owner's condition 1). The bypass is only the header half; SEAM-14 decides the permission.
+/// PutObjectRetention's head checks (S4.6 Object Lock slice 2): PutObjectLegalHold's. The GOVERNANCE bypass header is
+/// read once, by `retention::bypass_governance`, where the lb forms its decision (the SEAM-14 owner's condition 1).
 ///
 /// # Errors
 /// As [`put_object_legal_hold_args`].
 pub fn put_object_retention_args(
     req: &ParsedRequest<'_>,
-) -> Result<(PutTaggingArgs, PublicVersionSelector, bool), S3Error> {
-    let (args, selector) = put_object_legal_hold_args(req)?;
-    Ok((args, selector, crate::retention::bypass_governance(req)))
+) -> Result<(PutTaggingArgs, PublicVersionSelector), S3Error> {
+    put_object_legal_hold_args(req)
 }
 
 /// GetObjectRetention's head checks (S4.6 Object Lock slice 2): GetObjectLegalHold's.
