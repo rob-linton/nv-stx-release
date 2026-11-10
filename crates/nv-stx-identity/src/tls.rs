@@ -9,7 +9,8 @@
 //! * a post-handshake check ([`verify_negotiated`]) that both sides run before the first
 //!   application frame; a mismatch is `ID_PROFILE_DOWNGRADE` (SEAM-13 §3.15 check 9).
 //!
-//! [`verify_negotiated`] also reports sessions of `mgmt-tls-v1` ([`TlsProfile::MgmtTlsV1`]), whose key exchange is
+//! With the non-default feature `mgmt-report` (test tooling only: the CT-ID-27 harness; no product package may enable
+//! it, `cargo xtask check-layers`), [`verify_negotiated`] also reports sessions of `mgmt-tls-v1`, whose key exchange is
 //! "hybrid preferred, classical permitted, negotiated group reported" (§3.13; groups [`mgmt::MGMT_KX_GROUPS`]): a
 //! classical group there is accepted and reported with `pq_key_establishment = false` (SEAM-13 INV-ID-29, CT-ID-27),
 //! never as a pass of a profile that requires hybrid.
@@ -60,8 +61,13 @@ static KMS_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
 pub enum TlsProfile {
     /// `kms-mtls-v1`: lb/storage ⇄ nv-stx-kms clients and KMS peers under `hybrid-kms@1`.
     KmsMtlsV1,
-    /// `mgmt-tls-v1`: the built-in management host (`agent.mgmt`, [`mgmt`]). TLS 1.3 only; key exchange "hybrid
-    /// preferred, classical permitted, negotiated group reported" over [`mgmt::MGMT_KX_GROUPS`] (§3.13, OD-ID-04).
+    /// `mgmt-tls-v1` REPORTING ONLY, TEST TOOLING: the built-in management host's key exchange (`agent.mgmt`,
+    /// [`mgmt`]), TLS 1.3 only, "hybrid preferred, classical permitted, negotiated group reported" over
+    /// [`mgmt::MGMT_KX_GROUPS`] (§3.13, OD-ID-04). It exists so the CT-ID-27 harness (`crypto-probe negotiated-report`
+    /// and `tests/ct_hybrid_kms_tls.rs`) can report a classical session through [`verify_negotiated`]. Compiled only
+    /// with the non-default feature `mgmt-report`, which no product package may enable (`cargo xtask check-layers`,
+    /// `check_mgmt_report_confined`): no product binary can select it.
+    #[cfg(feature = "mgmt-report")]
     MgmtTlsV1,
 }
 
@@ -70,12 +76,13 @@ impl TlsProfile {
     pub const fn name(self) -> &'static str {
         match self {
             TlsProfile::KmsMtlsV1 => "kms-mtls-v1",
+            #[cfg(feature = "mgmt-report")]
             TlsProfile::MgmtTlsV1 => "mgmt-tls-v1",
         }
     }
 
     /// The negotiated values this profile requires exactly, or `None` for a profile that permits classical key
-    /// exchange and reports the group it got ([`TlsProfile::MgmtTlsV1`]).
+    /// exchange and reports the group it got (`mgmt-tls-v1`, feature `mgmt-report` only).
     pub const fn required(self) -> Option<RequiredNegotiation> {
         match self {
             TlsProfile::KmsMtlsV1 => Some(RequiredNegotiation {
@@ -83,6 +90,7 @@ impl TlsProfile {
                 kx_group: NamedGroup::X25519MLKEM768,
                 cipher_suite: CipherSuite::TLS13_AES_256_GCM_SHA384,
             }),
+            #[cfg(feature = "mgmt-report")]
             TlsProfile::MgmtTlsV1 => None,
         }
     }
@@ -515,8 +523,7 @@ mod tests {
         assert!(!PeerAuthAlg::EcdsaP256.is_post_quantum());
     }
 
-    /// CT-ID-27 unit part: `kms-mtls-v1` permits only its exact values; `mgmt-tls-v1` permits TLS 1.3 with any of its
-    /// own groups, classical ones included, and nothing else.
+    /// CT-ID-27 unit part: `kms-mtls-v1` permits only its exact values.
     #[test]
     fn profile_permits_exact_or_own_groups() {
         let (v13, v12) = (ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2);
@@ -529,6 +536,18 @@ mod tests {
         assert!(!kms.permits(v13, s256, NamedGroup::X25519));
         assert!(!kms.permits(v13, s128, NamedGroup::X25519MLKEM768));
         assert!(!kms.permits(v12, s256, NamedGroup::X25519MLKEM768));
+    }
+
+    /// CT-ID-27 unit part, `mgmt-tls-v1` (feature `mgmt-report`): TLS 1.3 with any of its own groups, classical ones
+    /// included, and nothing else.
+    #[cfg(feature = "mgmt-report")]
+    #[test]
+    fn mgmt_report_profile_permits_own_groups() {
+        let (v13, v12) = (ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2);
+        let (s256, s128) = (
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+        );
         let mgmt = TlsProfile::MgmtTlsV1;
         assert_eq!(mgmt.name(), "mgmt-tls-v1");
         assert!(mgmt.required().is_none());

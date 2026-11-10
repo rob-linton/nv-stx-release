@@ -20,6 +20,12 @@ bed-files = []
 # tooling only: enabled only from `[dev-dependencies]` (nv-stx-storage's acceptor tests), never by a normal
 # dependency, so no product or bed binary issues certificates. Never in `default`.
 bed-test-pki = ["bed-files"]
+# S0.19 CT-ID-27 (XO condition, 10 Nov 2026): `tls::TlsProfile::MgmtTlsV1`, the `mgmt-tls-v1` REPORTING variant of
+# `verify_negotiated` (classical key exchange accepted and reported). Test tooling only: the crypto-probe example and
+# tests/ct_hybrid_kms_tls.rs. No other package may enable it on a normal or build edge or through a feature forward,
+# and no other feature here may chain to it (`cargo xtask check-layers`, check_mgmt_report_confined). Never in
+# `default`.
+mgmt-report = []
 
 [dependencies]
 # SEAM-13 §3.6: `claims` re-exports nv_stx_types::ClaimClass (declared in SEAM-02, semantics owned here); L2 -> L0
@@ -74,6 +80,7 @@ serde_json = { workspace = true }
 # `cargo test --workspace` (xtask ci, the build train) run them.
 [[example]]
 name = "crypto-probe"
+required-features = ["mgmt-report"]
 test = true
 
 # crypto-bench carries the SEAM-15 OD-KEY-11 known-answer and case tests (S0.19); `test = true` for the same reason.
