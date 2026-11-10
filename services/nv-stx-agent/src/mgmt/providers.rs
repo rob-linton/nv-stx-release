@@ -400,8 +400,9 @@ impl Control {
 pub(crate) struct Supervisor {
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
-    /// Set while the last dial found no socket at the instance's path (`EXT_PROVIDER_MISSING`): the unit is not
-    /// listening, so a `UnitControl Start` may be owed ([`ProviderSet::restart_missing`]).
+    /// Set while the last dial found no socket at the instance's path (`EXT_PROVIDER_MISSING`), or a socket file
+    /// nobody listens on ([`dial_missing`]): the unit is not listening, so a `UnitControl Start` may be owed
+    /// ([`ProviderSet::restart_missing`]).
     missing: Arc<AtomicBool>,
 }
 
@@ -536,8 +537,8 @@ pub(crate) type Stopper = Arc<dyn Fn(HostedInstance, u64) -> bool + Send + Sync>
 pub(crate) const STOP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One instance's owed Stop: whether one is in flight, when the last one was queued, and the seq of the record a Stop
-/// was executed for. The socket unit's path outlives a stop (`nv-stx-provider@.socket` sets no `RemoveOnStop=`), so
-/// an executed Stop is not asked again for the same record; a newer record clears it.
+/// was executed for. An executed Stop is not asked again for the same record, even if a socket path outlives it (the
+/// template's `RemoveOnStop=yes` removes it, but a file left by an older template stays); a newer record clears it.
 #[derive(Default)]
 struct Stopping {
     in_flight: Arc<AtomicBool>,
@@ -699,29 +700,34 @@ impl Drain {
     }
 }
 
-/// The kernel's table of unix sockets in the agent's network namespace (the host's: the agent's unit sets no
-/// `PrivateNetwork=` or `ProcSubset=`, so systemd's provider listeners are in it).
+/// The kernel's table of unix sockets in the agent's network namespace. It is the host's: the agent's unit sets no
+/// `PrivateNetwork=` or `ProcSubset=`, and the fsp01 card run of 11 November 2026 showed the agent's network namespace
+/// is the host's (`net:[4026531840]` for both), so systemd's provider listeners are in it.
 const PROC_NET_UNIX: &str = "/proc/net/unix";
 
-/// Whether the provider socket unit listens at `path` (S2.2 task 5d-b): the path is a socket file, and the kernel's
-/// unix table ([`PROC_NET_UNIX`]) holds a listening stream socket bound to it ([`listening_in`]). A socket file alone
-/// is not enough: it outlives a stopped socket unit (`nv-stx-provider@.socket` sets no `RemoveOnStop=`; card re-run, 10
-/// November 2026), and such a stale path would refuse a connect (`ECONNREFUSED`). The agent never connects to find
-/// out, since a connect to a live listener would socket-activate the provider it means to stop. When the table cannot
-/// be read, the socket file alone decides (the former signal; a Stop of a stopped unit is harmless, rate-limited and
-/// remembered per record).
-fn socket_live(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
-    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
-        return false;
-    }
+/// Whether the kernel's unix table ([`PROC_NET_UNIX`]) holds a listening stream socket bound to `path`
+/// ([`listening_in`]); `None` when the table cannot be read.
+fn listener_bound(path: &Path) -> Option<bool> {
     match std::fs::read_to_string(PROC_NET_UNIX) {
-        Ok(table) => listening_in(&table, path),
+        Ok(table) => Some(listening_in(&table, path)),
         Err(e) => {
-            tracing::debug!(error = %e, "providers: the unix socket table is unreadable; a socket file counts as live");
-            true
+            tracing::debug!(error = %e, "providers: the unix socket table is unreadable");
+            None
         }
     }
+}
+
+/// Whether the provider socket unit listens at `path` (S2.2 task 5d-b): the path is a socket file, and a listener is
+/// bound to it ([`listener_bound`]). A socket file alone is not enough: a stale path refuses a connect
+/// (`ECONNREFUSED`); `nv-stx-provider@.socket` now sets `RemoveOnStop=yes`, which the fsp01 card run of 11 November
+/// 2026 showed removes the file on stop, but a file left by an older template or a crash stays. The agent never
+/// connects to find out, since a connect to a live listener would socket-activate the provider it means to stop.
+/// When the table cannot be read, the socket file alone decides (a Stop of a stopped unit is harmless, rate-limited
+/// and remembered per record).
+fn socket_live(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+        && listener_bound(path).unwrap_or(true)
 }
 
 /// Whether `table` (the text of `/proc/net/unix`: `Num RefCount Protocol Flags Type St Inode Path`, the numbers in
@@ -1413,8 +1419,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
 /// Why [`open`] did not bring a session up.
 struct OpenError {
     why: String,
-    /// The dial found no socket at the path (`ChannelError::Missing`), or failed while the socket unit does not listen
-    /// ([`socket_live`]: a stale path that refuses the connect): the unit is not listening.
+    /// The unit is not listening ([`dial_missing`]): the dial found no socket at the path (`ChannelError::Missing`), or
+    /// was refused (`ECONNREFUSED`, [`refused`]) while no listener is bound at the path (`/proc/net/unix`).
     socket_missing: bool,
 }
 
@@ -1434,11 +1440,8 @@ fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), O
     let digest = admitted(cfg)?;
     let uid = provider_uid(&cfg.uid, spec.account)?;
     // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
-    // S2.2 task 5d-b: a dial that fails while the socket unit does not listen counts as missing, a stale socket file
-    // (refusing the connect) included: a stopped unit keeps its path (no `RemoveOnStop=`), and a re-enabled
-    // installation's Start must still be re-issued (the restart path)
     let stream = HostSession::dial(&cfg.socket).map_err(|e| OpenError {
-        socket_missing: matches!(e, ChannelError::Missing(_)) || !socket_live(&cfg.unit_socket),
+        socket_missing: dial_missing(&e, &cfg.socket),
         why: format!("{e:?}"),
     })?;
     let watch = stream
@@ -1470,6 +1473,29 @@ fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), O
         .set_read_timeout(None)
         .map_err(|e| format!("socket timeout reset failed: {}", e.kind()))?;
     Ok((session, watch, digest))
+}
+
+/// Whether a dial was refused with `ECONNREFUSED`: the socket file is there but nothing listens on it, so its socket
+/// unit is not active (a file a stopped unit left in `/run`; S2.2 5d-b-1, fsp01 11 November 2026). For the re-issue
+/// trigger that is a missing socket; the log keeps the `Unavailable` reason. Only the connect's `ECONNREFUSED` counts:
+/// `HostSession::dial` reports it as `Unavailable("<path>: connect failed: <io error>")`, and the expected text is
+/// rendered here from the errno, never typed. Any other error (EACCES, a timeout, a HELLO failure) is not missing.
+fn refused(e: &ChannelError) -> bool {
+    let ChannelError::Unavailable(detail) = e else {
+        return false;
+    };
+    let refused = std::io::Error::from_raw_os_error(rustix::io::Errno::CONNREFUSED.raw_os_error());
+    detail.ends_with(&format!(": connect failed: {refused}"))
+}
+
+/// The one trigger that a failed dial of `path` leaves the socket unit not listening, so a `UnitControl Start` may be
+/// owed (S2.2 task 5d-b-1 fix 2 and 5d-b, folded): the error is `ChannelError::Missing` (no socket file), or the
+/// connect was refused ([`refused`], `ECONNREFUSED`) and no listener is bound at `path` ([`listener_bound`]; when
+/// `/proc/net/unix` cannot be read, the refusal alone counts). EACCES, timeouts and HELLO failures are never missing.
+/// The restart interval and the one-in-flight guard ([`ProviderSet::restart_missing`]) apply as for any missing
+/// socket.
+fn dial_missing(e: &ChannelError, path: &Path) -> bool {
+    matches!(e, ChannelError::Missing(_)) || (refused(e) && listener_bound(path) != Some(true))
 }
 
 /// Blocks until the provider ends the session. In `nvpv/1` an idle provider sends nothing unsolicited, so end of file

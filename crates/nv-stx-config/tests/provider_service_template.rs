@@ -180,6 +180,28 @@ fn an_instance_without_its_rendered_drop_in_cannot_load() {
     assert!(oneshot.is_empty(), "{oneshot:?}");
 }
 
+/// The socket template `nv-stx-provider@.socket` unlinks its socket file when stopped (`RemoveOnStop=yes` once, in
+/// `[Socket]`; systemd.socket(5)). Without it a stopped unit leaves the file in `/run`, the agent's dial is refused
+/// with ECONNREFUSED in place of "no socket", and its owed Start was never re-issued (S2.2 5d-b-1, fsp01 11 November
+/// 2026). A text without the line, or with `RemoveOnStop=no`, is caught.
+#[test]
+fn the_socket_template_removes_its_socket_file_on_stop() {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/core/systemd/nv-stx-provider@.socket");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let check = |t: &str| {
+        let (_, assignments) = parse(t);
+        let mut v = Vec::new();
+        require_once(&assignments, "Socket", "RemoveOnStop", "yes", &mut v);
+        v
+    };
+    let v = check(&text);
+    assert!(v.is_empty(), "{v:#?}");
+    // falsification: the check is not vacuous
+    assert!(!check(&text.replace("RemoveOnStop=yes\n", "")).is_empty());
+    assert!(!check(&text.replace("RemoveOnStop=yes", "RemoveOnStop=no")).is_empty());
+}
+
 /// Falsification: each mutation of the shipped text turns the check red, so the passing tests are not vacuous.
 #[test]
 fn every_mutation_of_the_template_is_caught() {
