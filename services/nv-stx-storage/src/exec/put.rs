@@ -2027,7 +2027,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         let probe = px::Completed {
             outcome: Some(px::Outcome {
                 kind: Some(px::outcome::Kind::Committed(
-                    self.committed_outcome(self.req.generation, &prepared.etag),
+                    // one-sync PUTs take only Unversioned buckets (bench_ack.rs, option (A)'s versioning rule)
+                    self.committed_outcome(self.req.generation, &prepared.etag, false),
                 )),
             }),
             audit: Some(evidence.clone()),

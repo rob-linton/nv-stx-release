@@ -5774,6 +5774,9 @@ mod bed_rerun {
                             commit_id: tid(0x65),
                             handoff_event_id: tid(0x66),
                             now_ns: 0,
+                            // an Unversioned bucket: no version provider, no delete marker
+                            versioning: None,
+                            marker_generation: None,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -5916,6 +5919,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        versioned: false,
                     })
                 }
 
@@ -6469,6 +6473,12 @@ mod bed_rerun {
                     now: nv_stx_locks::time::UnixMillis::from_millis(0),
                     commit_id: tid(0x5A),
                     marker_generation: tid(0x5B),
+                    occurred_at_ns: 1,
+                    events: nv_stx_object_io::pipeline::writer_lock_events::LockEventIds {
+                        lock_changed: [tid(0x70), tid(0x71)],
+                        audit_outbox: [tid(0x72), tid(0x73)],
+                        audit: [tid(0x74), tid(0x75)],
+                    },
                 };
                 let op = LockOp::Acquire {
                     session: tid(0x5C),
