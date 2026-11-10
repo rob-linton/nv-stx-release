@@ -326,6 +326,11 @@ async fn delete_named<T: GuardedTxn + Send>(
     // this transaction, is removed only when the provider owning it admits it (a legal hold ON never is); provider
     // state with no owner bound fails closed, as 3c's lock condition did
     super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
+    // SEAM-21 INV-ADM-03: (owner ruling R7, as the key DELETE above) the removed version's bytes leave a limited
+    // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
+    // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
+    *stage = "quota_free";
+    super::quota::free_in(txn, req.bucket, version.record.logical_length).await?;
     let null_version = if named_null {
         Vec::new()
     } else {
