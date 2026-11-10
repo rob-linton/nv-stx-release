@@ -81,6 +81,10 @@ pub(crate) struct Values {
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     #[serde(default)]
     cuobject: Option<CuObject>,
+    /// S2.7 (bed only, `dev-worker` builds): the plugin worker the lb's supervisor runs PutObject's `put.admit` on.
+    #[cfg(feature = "dev-worker")]
+    #[serde(default)]
+    dev_worker: Option<DevWorkerValues>,
     /// WP-D3-20 task 1 (bed only, XO GO; the stage-meter bed-key precedent): this lb's SEAM-18 producer assignment, a
     /// stand-in for the installed telemetry assignment (SEAM-03 `0x11`) that the product path does not have yet.
     /// Absent: no producer is built and nothing is counted (SEAM-25 owner ruling B2). Refused outside a dev trust
@@ -88,6 +92,79 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     metering: Option<Metering>,
+}
+
+/// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
+/// worker supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the
+/// release digest its bytes must have. Absent: the zero-plugin gate. Present: every PutObject runs `put.admit` on that
+/// worker before its Dispatch and its first body byte; a worker that cannot run refuses the PUT (INV-EXT-18). The
+/// shape of nv-stx-storage's table, with the lb's own slots.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevWorkerValues {
+    /// The worker executable (an SDK worker binary); absolute.
+    exe: String,
+    /// The worker's scratch directory; absolute.
+    scratch: String,
+    /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
+    release_digest: String,
+    /// An lb worker slot uid (OD-EXT-04 (a), [1065536, 1069631]). Present: the worker runs as
+    /// `nvstx-lbworker@<slot_uid>.service`, started through systemd and the polkit rule `51-nv-stx-lbworker.rules`
+    /// (SEAM-16 §12.2), not under the local-development launch, and `scratch` is not used. Absent: the
+    /// local-development launch. A storage slot is refused.
+    #[serde(default)]
+    slot_uid: Option<u32>,
+}
+
+/// The validated `[dev_worker]` table.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWorkerConfig {
+    /// The worker executable.
+    pub(crate) exe: PathBuf,
+    /// The worker's scratch directory.
+    pub(crate) scratch: PathBuf,
+    /// The digest the executed bytes must have.
+    pub(crate) release_digest: [u8; 32],
+    /// The lb worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::LbSlotUid>,
+}
+
+/// The validated `[dev_worker]` table: absolute paths, a 64-digit lower-case hex digest and, if any, an lb slot.
+#[cfg(feature = "dev-worker")]
+fn dev_worker(v: Option<DevWorkerValues>) -> Result<Option<DevWorkerConfig>, LbConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let (exe, scratch) = (PathBuf::from(v.exe), PathBuf::from(v.scratch));
+    if !exe.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            "dev_worker",
+            "exe and scratch must be absolute paths",
+        ));
+    }
+    let lower = v
+        .release_digest
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    let release_digest = hex32(&v.release_digest).filter(|_| lower).ok_or(field(
+        "dev_worker",
+        "release_digest must be 64 lower-case hex digits",
+    ))?;
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::LbSlotUid::new(uid).ok_or(field(
+                "dev_worker",
+                "slot_uid must be an lb worker slot uid (SEAM-16 OD-EXT-04 (a))",
+            ))?,
+        ),
+    };
+    Ok(Some(DevWorkerConfig {
+        exe,
+        scratch,
+        release_digest,
+        slot,
+    }))
 }
 
 /// WP-D3-20 task 1: `metering.producer_id` (the canonical `tp_` text of a SEAM-02 `ProducerId`, minted by the bed's
@@ -465,6 +542,9 @@ pub(crate) struct LbConfig {
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     pub(crate) cuobject: Option<nv_stx_cuobject_rdma::Config>,
+    /// S2.7: the supervised `put.admit` worker (`dev_worker`), if any.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) dev_worker: Option<DevWorkerConfig>,
     /// WP-D3-20 task 1: the bed's producer assignment (`metering`), if any.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) metering: Option<MeteringConfig>,
@@ -792,6 +872,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             c.gid_index,
         )),
     };
+    #[cfg(feature = "dev-worker")]
+    let dev_worker = dev_worker(v.dev_worker)?;
     #[cfg(feature = "bed-file-identity")]
     let metering = match v.metering {
         None => None,
@@ -843,6 +925,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
+        #[cfg(feature = "dev-worker")]
+        dev_worker,
         #[cfg(feature = "bed-file-identity")]
         metering,
         generation: eff.generation,
