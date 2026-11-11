@@ -417,7 +417,7 @@ fn ct_md_04_plugin_binding_catalogue() {
 #[test]
 fn c2_settings_field_32_bytes_capability_and_redaction() {
     use nv_stx_metadata::records::binding_settings::{
-        BINDING_SETTINGS_CAP, CONFIGLESS_SCHEMA_SHA256,
+        BINDING_SETTINGS_CAP, CONFIGLESS_SCHEMA_SHA256, CONFIGLESS_SCOPES_SHA256,
     };
     let plain = valid();
     let mut plain_bytes = Vec::new();
@@ -440,8 +440,13 @@ fn c2_settings_field_32_bytes_capability_and_redaction() {
     assert_eq!(with_bytes, want, "field 32 is appended, nothing else moves");
     assert_eq!(round_trip(&with).unwrap(), with);
     assert_eq!(Record::required_caps(&with), vec![BINDING_SETTINGS_CAP]);
-    // DENY (condition 3): the same settings under the configless schema or a bed's all-zero digest
-    for schema in [CONFIGLESS_SCHEMA_SHA256.to_vec(), vec![0; 32]] {
+    // DENY (condition 3): the same settings under the configless descriptor's scopes digest (what a configless
+    // plugin's binding pins), the configless schema text's digest, or a bed's all-zero digest
+    for schema in [
+        CONFIGLESS_SCOPES_SHA256.to_vec(),
+        CONFIGLESS_SCHEMA_SHA256.to_vec(),
+        vec![0; 32],
+    ] {
         refused(
             &PluginBinding {
                 schema_digest: schema,

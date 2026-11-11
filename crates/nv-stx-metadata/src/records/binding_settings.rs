@@ -23,22 +23,33 @@ pub const BINDING_SETTINGS_CAP: u16 = 0x0004;
 pub const MIN_SETTINGS_LEN: usize = 2;
 /// The longest settings value (16 KiB, inside the 64 KiB value bound).
 pub const MAX_SETTINGS_LEN: usize = 16_384;
-/// SHA-256 of the configless schema `{"additionalProperties":false,"type":"object"}` (`nv_stx_package::assemble::
-/// CONFIGLESS_SCHEMA`): a binding pinned to it has no settings.
+/// SHA-256 of the configless schema text `{"additionalProperties":false,"type":"object"}` (`nv_stx_package::
+/// assemble::CONFIGLESS_SCHEMA`). A binding never pins this quantity (it pins [`CONFIGLESS_SCOPES_SHA256`]); it is
+/// refused too, as a second spelling of "no settings".
 pub const CONFIGLESS_SCHEMA_SHA256: [u8; 32] = [
     0xcd, 0x1a, 0x46, 0x3c, 0x46, 0xd6, 0x26, 0x41, 0x34, 0x44, 0x7d, 0xb1, 0x7a, 0x8c, 0x3c, 0x7a,
     0xbe, 0x5b, 0x9a, 0x24, 0x88, 0xc6, 0xd7, 0x59, 0xfe, 0xa6, 0x6d, 0xa1, 0xf9, 0x6b, 0x13, 0x3e,
+];
+/// The descriptor `schema_digest` every configless plugin release carries, and so the one its binding pins: SHA-256
+/// over JCS(`scopes`) = `[{"schema":{"additionalProperties":false,"type":"object"},"scope":"bucket_binding"}]`
+/// (`nv_stx_package::assemble::configless_release_descriptor(_, "bucket_binding")`, which `nv-stx-plugin pack`
+/// writes for a configless package). A binding pinned to it has no settings.
+pub const CONFIGLESS_SCOPES_SHA256: [u8; 32] = [
+    0x36, 0x06, 0x6a, 0xe0, 0x1d, 0x28, 0x41, 0x3f, 0xfb, 0x79, 0xc5, 0x8f, 0x40, 0xce, 0x1a, 0x90,
+    0xec, 0x79, 0x89, 0x91, 0xf9, 0x18, 0xd7, 0xa5, 0xaa, 0x43, 0x32, 0xc0, 0x6b, 0x90, 0x53, 0x24,
 ];
 /// The deepest nesting a settings value may have.
 const MAX_DEPTH: usize = 32;
 /// The largest integer magnitude (I-JSON, 2^53 - 1).
 const MAX_SAFE: u64 = (1 << 53) - 1;
 
-/// Whether `schema_digest` names a schema with no settings: the configless schema, or the all-zero digest a bed
-/// release without a settings schema pins.
+/// Whether `schema_digest` names a schema with no settings: the configless release descriptor's scopes digest, the
+/// configless schema text's digest, or the all-zero digest a bed release without a settings schema pins.
 #[must_use]
 pub fn is_configless(schema_digest: &[u8]) -> bool {
-    schema_digest == CONFIGLESS_SCHEMA_SHA256 || schema_digest.iter().all(|b| *b == 0)
+    schema_digest == CONFIGLESS_SCOPES_SHA256
+        || schema_digest == CONFIGLESS_SCHEMA_SHA256
+        || schema_digest.iter().all(|b| *b == 0)
 }
 
 /// Rule 2: `settings` is one canonical JSON object of a bounded size under a schema that has settings.
@@ -324,24 +335,39 @@ mod tests {
         assert_eq!(sized(MAX_SETTINGS_LEN - 8).len(), MAX_SETTINGS_LEN);
         ok(&sized(MAX_SETTINGS_LEN - 8));
         deny(&sized(MAX_SETTINGS_LEN - 7));
+        // DENY: the digest a configless plugin's binding actually pins (the release descriptor's scopes digest)
+        assert!(check_settings(b"{}", &CONFIGLESS_SCOPES_SHA256).is_err());
+        assert!(check_settings(br#"{"mode":"enforce"}"#, &CONFIGLESS_SCOPES_SHA256).is_err());
         assert!(check_settings(b"{}", &CONFIGLESS_SCHEMA_SHA256).is_err());
         assert!(check_settings(b"{}", &[0; 32]).is_err());
         assert!(
             is_configless(&[0; 32])
+                && is_configless(&CONFIGLESS_SCOPES_SHA256)
                 && is_configless(&CONFIGLESS_SCHEMA_SHA256)
                 && !is_configless(&SCHEMA)
         );
+        // ALLOW: the same settings under a real settings schema's scopes digest (one `bucket_binding` scope whose
+        // schema has a `mode` property, digest computed here, not copied)
+        let real = aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA256,
+            br#"[{"schema":{"additionalProperties":false,"properties":{"mode":{"type":"string"}},"type":"object"},"scope":"bucket_binding"}]"#,
+        );
+        assert!(!is_configless(real.as_ref()));
+        check_settings(br#"{"mode":"enforce"}"#, real.as_ref()).unwrap();
     }
 
-    /// The configless digest constant against an independent SHA-256 of the configless schema text (the bytes
-    /// `nv_stx_package::assemble::CONFIGLESS_SCHEMA` packs).
+    /// The configless digest constants against an independent SHA-256 of the literal bytes they name: the scopes
+    /// digest over the JCS text of the configless descriptor's `scopes` (what a configless binding pins), and the
+    /// schema-text digest over the bytes `nv_stx_package::assemble::CONFIGLESS_SCHEMA` packs.
     #[test]
-    fn c2_configless_digest_is_the_sha256_of_the_configless_schema() {
-        let d = aws_lc_rs::digest::digest(
-            &aws_lc_rs::digest::SHA256,
-            br#"{"additionalProperties":false,"type":"object"}"#,
+    fn c2_configless_digests_are_the_sha256_of_the_configless_scopes_and_schema() {
+        let sha = |b: &[u8]| aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+        let scopes = sha(
+            br#"[{"schema":{"additionalProperties":false,"type":"object"},"scope":"bucket_binding"}]"#,
         );
-        assert_eq!(d.as_ref(), CONFIGLESS_SCHEMA_SHA256);
+        assert_eq!(scopes.as_ref(), CONFIGLESS_SCOPES_SHA256);
+        let schema = sha(br#"{"additionalProperties":false,"type":"object"}"#);
+        assert_eq!(schema.as_ref(), CONFIGLESS_SCHEMA_SHA256);
     }
 
     /// Rule 1, both halves: the capability goes with the field, and with nothing else.

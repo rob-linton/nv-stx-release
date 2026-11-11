@@ -128,18 +128,24 @@ fn c2_a_binding_with_settings_requires_md_binding_settings() {
     let b = PluginBinding::decode_body(&v.body, v.header.schema_version).unwrap();
     assert_eq!(b.settings.as_deref(), Some(settings.as_slice()));
     assert!(nv_stx_cp_019_tikv_metadata::authority::KNOWN_CAPS.contains(&0x0004));
-    // DENY: settings under the configless schema digest are refused before anything is written
-    let mut fresh = seeded();
-    let before = fresh.len();
-    let mut t = MemTxn::new(&mut fresh);
-    let configless = BindingSeed {
-        schema_digest: [0; 32],
-        ..s.clone()
-    };
-    assert!(block_on(seed_binding_in(&mut t, &configless, event())).is_err());
-    assert_eq!(t.inserts.len(), 0);
-    drop(t);
-    assert_eq!(fresh.len(), before);
+    // DENY: settings under a configless schema digest are refused before anything is written: the bed's all-zero
+    // digest, and the configless release descriptor's scopes digest (what a configless plugin's binding pins)
+    for digest in [
+        [0; 32],
+        nv_stx_metadata::records::binding_settings::CONFIGLESS_SCOPES_SHA256,
+    ] {
+        let mut fresh = seeded();
+        let before = fresh.len();
+        let mut t = MemTxn::new(&mut fresh);
+        let configless = BindingSeed {
+            schema_digest: digest,
+            ..s.clone()
+        };
+        assert!(block_on(seed_binding_in(&mut t, &configless, event())).is_err());
+        assert_eq!(t.inserts.len(), 0);
+        drop(t);
+        assert_eq!(fresh.len(), before);
+    }
     // ALLOW: a configless seed names no capability, so every reader reads it
     let mut plain = seeded();
     assert_eq!(
