@@ -26,7 +26,7 @@ use crate::accounts::AgentIds;
 use crate::prepare::ChildStatus;
 use crate::queue::Refusal;
 use crate::release::{CARD_STATE, ReleaseRoot};
-use crate::unit_control::{Call, Done, EpochSource, Host, Systemctl, drain_queue_with};
+use crate::unit_control::{Call, Done, Host, JournalSource, Systemctl, drain_queue_with};
 use nv_stx_types::generation::DevelopmentEpoch;
 
 const ND: &str = "nd_01h00000000000000000000000";
@@ -121,9 +121,9 @@ fn bed() -> Bed {
 }
 
 /// A staged file: path, bytes, manifest mode.
-type F = (&'static str, Vec<u8>, &'static str);
+pub(crate) type F = (&'static str, Vec<u8>, &'static str);
 
-fn files(entrypoint: &'static str) -> Vec<F> {
+pub(crate) fn files(entrypoint: &'static str) -> Vec<F> {
     let bin: &'static str = Box::leak(format!("bin/{entrypoint}").into_boxed_str());
     vec![
         (bin, EXE.to_vec(), "0555"),
@@ -134,7 +134,7 @@ fn files(entrypoint: &'static str) -> Vec<F> {
 }
 
 /// The JCS bytes of a manifest of `kind` listing `fs`, with `entrypoint` as its one entrypoint.
-fn manifest(kind: &str, class: &str, entrypoint: &str, fs: &[F]) -> Vec<u8> {
+pub(crate) fn manifest(kind: &str, class: &str, entrypoint: &str, fs: &[F]) -> Vec<u8> {
     let files: Vec<Value> = fs
         .iter()
         .map(|(p, b, m)| json!({"path": p, "size": b.len(), "sha256": hex(&sha256(b)), "mode": m, "encoding": "none"}))
@@ -236,9 +236,14 @@ impl Systemctl for NoSystemctl {
 
 struct Epoch(u64);
 
-impl EpochSource for Epoch {
+impl JournalSource for Epoch {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
         Ok(DevelopmentEpoch::new(self.0).unwrap())
+    }
+
+    /// These verbs never read the installation records; a call fails the test.
+    fn installations(&mut self) -> Result<nv_stx_config::provider_run::Fold, Refusal> {
+        panic!("InstallRelease or ActivateGeneration read the 0x8032 records");
     }
 }
 
@@ -263,11 +268,11 @@ fn run_with(
     put(b, id, action);
     match epoch {
         Some(e) => drain_queue_with(&b.host, &mut NoSystemctl, &mut Epoch(e), ports),
-        // the production source (`JournalEpoch`) on a bed with no host journal: it fails closed
+        // the production source (`JournalReader`) on a bed with no host journal: it fails closed
         None => drain_queue_with(
             &b.host,
             &mut NoSystemctl,
-            &mut crate::unit_control::JournalEpoch(&b.host),
+            &mut crate::unit_control::JournalReader::new(&b.host),
             ports,
         ),
     }
@@ -380,7 +385,13 @@ fn ct_dep_40_install_then_activate_is_admitted_by_the_independent_reader() {
         );
         assert_eq!(generation(&b, key.0).as_deref(), Some("1\n"));
         if key == CP023 {
-            assert_eq!(crate::unit_control::admitted_release(&b.host), Ok(want));
+            // CP-023's row of the compiled table (the first, whose entrypoint is `CP023`'s)
+            let row = &nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS[0];
+            assert_eq!(row.instance, CP023.0);
+            assert_eq!(
+                crate::unit_control::admitted_release(&b.host, row),
+                Ok(want)
+            );
         }
     }
 }

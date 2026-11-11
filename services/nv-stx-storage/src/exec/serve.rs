@@ -82,7 +82,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
-use super::index_feed::{INDEX_TICK, IndexFeed};
+use super::index_feed::{INDEX_TICK, IndexFeed, IndexFields};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -520,8 +520,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     committed: Option<Arc<CommittedFeed>>,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
     gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
-    /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
-    /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
+    /// S4.2 slice (d), (h): the built-in indexes' outbox consumer ([`ExecHost::with_builtin_indexes`]). `None` (the
+    /// default, `namespace_profiles.content_type_index` and `size_index` off): it writes no event and no entry.
     index: Option<Arc<IndexFeed>>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
     /// ([`ExecHost::with_bench`]); `None` in every other start.
@@ -627,6 +627,15 @@ impl ExecHost<ProductSource> {
             knobs,
         )
     }
+}
+
+/// E4c: whether a node marks its replay done without a pool. Only a pool-less node of a bed with more than one holder:
+/// there every node that answers a one-sync PUT lists its bucket in its window row first, so an empty own row proves
+/// nothing is left to replay. A single-holder bed writes no window rows, so an empty row proves nothing (#1872 review
+/// M1): such a node stays refused, as before E4c. A node with a pool waits for its own replay (`hosted`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn pool_less_start(has_pool: bool, holders: usize) -> bool {
+    !has_pool && holders > 1
 }
 
 impl<S: ExecSource> ExecHost<S> {
@@ -739,15 +748,20 @@ impl<S: ExecSource> ExecHost<S> {
         }
     }
 
-    /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
-    /// `object.committed` event with its version, and a background thread writes the built-in content-type index's
-    /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
-    pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
-        if enabled {
-            let index = Arc::new(IndexFeed::new(self.stamp));
+    /// S4.2 slice (d), (h): with any built-in index of `fields` enabled, every PutObject and CompleteMultipartUpload
+    /// from here writes its `object.committed` event with its version, and a background thread writes the enabled
+    /// built-in indexes' IndexEntry rows and watermarks from it (content type, size), after the commit (the XO's async
+    /// ruling: never in the publication).
+    pub(crate) fn with_builtin_indexes(mut self, fields: IndexFields) -> Self {
+        if fields.any() {
+            let index = Arc::new(IndexFeed::new(fields, self.stamp));
             spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
             self.index = Some(index);
-            tracing::info!("exec: the content_type index consumer runs");
+            tracing::info!(
+                content_type = fields.content_type,
+                size = fields.size,
+                "exec: the built-in index consumer runs"
+            );
         }
         self
     }
@@ -1006,7 +1020,9 @@ impl<S: ExecSource> ExecHost<S> {
     /// failed read is retried every second. A node with a pool does all this in `hosted` after its replay.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn start_without_pool(self: &Arc<Self>) {
-        if self.pool_root.is_some() {
+        // main's `ExecSource::window_source` gives the bed's holder count; a product source keeps no window (0: refused)
+        let holders = self.source.window_source().map_or(0, |(h, _)| h);
+        if !pool_less_start(self.pool_root.is_some(), holders) {
             return;
         }
         let host = Arc::clone(self);
@@ -1682,8 +1698,8 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
     }
 }
 
-/// S4.2 slice (d): the content-type index consumer's thread, one pass every [`INDEX_TICK`] for the life of the process.
-/// It blocks this thread only, never a request.
+/// S4.2 slice (d), (h): the built-in index consumer's thread, one pass every [`INDEX_TICK`] for the life of the
+/// process. It blocks this thread only, never a request.
 fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
     let spawned = std::thread::Builder::new()
         .name("md-index-ct".into())
@@ -3663,6 +3679,14 @@ impl<S: ExecSource> SessionExec<S> {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // S4.2 (h) follow-up: with a built-in index, the removed version's `object.version-deleted` event commits with
+        // the DELETE, so the index consumer removes its entries (no ID refuses the DELETE rather than leave them)
+        let index = self.host.index.clone();
+        let removed_event_id = match index.as_deref().map(IndexFeed::event_id) {
+            None => None,
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+        };
         // E3b-2 HIGH fix: a DELETE takes no commit time today (`now_ns` is advisory), so an answered one-sync PUT's
         // head-age guard never compares against it and it needs no key writer fence: a DELETE that commits first leaves
         // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
@@ -3694,6 +3718,7 @@ impl<S: ExecSource> SessionExec<S> {
             generation,
             commit_id,
             handoff_event_id,
+            removed_event_id,
             now_ns,
             withdraw: &withdraw,
             versioning,
@@ -3723,6 +3748,14 @@ impl<S: ExecSource> SessionExec<S> {
                     self.host.given_up.withdrawn(bucket, &key, &withdraw);
                 }
                 // (delete_commit noted the namespace for CP-017's consumer and counted the T1 reserve)
+                // S4.2 (h) follow-up: its object.version-deleted event committed with it, in the object's partition
+                if let Some(index) = index.as_deref() {
+                    index.committed(
+                        &a.ctx,
+                        bucket,
+                        nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                    );
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
@@ -3752,6 +3785,10 @@ impl<S: ExecSource> SessionExec<S> {
                 } else {
                     engine_status(&e)
                 };
+                // an error that names a reconcile may have committed the event: the namespace is queued
+                if let Some(index) = index.as_deref() {
+                    index.publish_failed(&a.ctx, bucket, &e);
+                }
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
                 failure(status, &e)
             }

@@ -40,7 +40,7 @@ use nv_stx_kms_proto::admin::{
     AdminScope, Body, DestroySubOp, GetKeyBody, KeyDestructionBody, RevokeKeyBody, RotateKeyBody,
     decode_request,
 };
-use nv_stx_kms_proto::admin::{REASON_BILLING, REASON_LICENSING};
+use nv_stx_kms_proto::admin::{KEY_QUERY_GET, KEY_QUERY_LIST, REASON_BILLING, REASON_LICENSING};
 use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::id::{ClusterId, KeyAuthorityId, KmsMemberId, NodeId};
@@ -48,7 +48,7 @@ use nv_stx_types::principal::AuthorityScope;
 
 use crate::admin::handlers::{
     AdminAction, AdminContext, AdminRefusal, AdminRole, DestroyOp, GetKeyOp, KeyVersionTarget,
-    OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REVOKE_KEY, OP_ROTATE_KEY, RevokeOp, RotateOp,
+    ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION, OP_REVOKE_KEY, OP_ROTATE_KEY, RevokeOp, RotateOp,
     VerifiedAdminRequest,
 };
 use crate::destroy::{DestroyReason, KeyRetentionClearanceView};
@@ -242,11 +242,19 @@ pub fn verify_admin_request(
         }
         OP_GET_KEY => {
             let body = GetKeyBody::decode_body(&req.op_body).map_err(request)?;
-            GetKeyOp {
-                key_id: body.key_id_typed().map_err(request)?,
-                after_version: body.after_version,
+            match body.sub_op {
+                KEY_QUERY_LIST => ListKeysOp {
+                    after: body.list_cursor().map_err(request)?,
+                }
+                .into(),
+                KEY_QUERY_GET => GetKeyOp {
+                    key_id: body.key_id_typed().map_err(request)?,
+                    after_version: body.after_version,
+                }
+                .into(),
+                // the decoder refuses every other step
+                _ => return Err(request(FrameError::Field("sub_op"))),
             }
-            .into()
         }
         _ => return Err(request(FrameError::Method(req.op))),
     };

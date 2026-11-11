@@ -3868,6 +3868,7 @@ mod put_admit_gate {
             (
                 Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("dataset-id metadata is required"),
+                    code: None,
                 }),
                 "EXT_HOOK_DENIED",
                 1,
@@ -3929,6 +3930,7 @@ mod put_admit_gate {
             (
                 Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("schema-version 3 only"),
+                    code: None,
                 }),
                 Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED)),
                 "EXT_HOOK_DENIED",
@@ -4332,6 +4334,7 @@ mod put_admit_gate {
         // DENY: a veto is EXT_HOOK_DENIED (gate_rejected, S3 AccessDenied 403), never a pass
         let deny = fixed(Ok(GateOutcome::Deny {
             reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None,
         }));
         assert_eq!(
             run(&deny, &ctx, &target(false)),
@@ -4457,6 +4460,7 @@ mod put_admit_gate {
         fn deny() -> Fixed {
             fixed(Ok(GateOutcome::Deny {
                 reason: BoundedReason::new("dataset-id metadata is required"),
+                code: None,
             }))
         }
 
@@ -4722,6 +4726,7 @@ mod put_admit_gate {
                     Some(_) => Ok(GateOutcome::Continue),
                     None => Ok(GateOutcome::Deny {
                         reason: BoundedReason::new("dataset-id metadata is required"),
+                        code: None,
                     }),
                 }
             }
@@ -4990,6 +4995,7 @@ mod put_admit_gate {
             (
                 fixed(Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("dataset-id metadata is required"),
+                    code: None,
                 })),
                 nv_stx_errors::ext::EXT_HOOK_DENIED,
             ),
