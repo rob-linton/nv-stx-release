@@ -235,24 +235,25 @@ pub(crate) fn refusal_fields(
 }
 
 /// The row a configured mount opens with, or why it opens with none (§7 M4, fail closed). `own_node` is storage's
-/// verified node (its admission decision): a row naming another node is refused, so the row's `node` is checked
-/// against a source independent of the operator-written `POOL.desc` (plan §10 MED-3).
+/// verified node (its admission decision): only a row naming it opens, so the row's `node` is checked against a source
+/// independent of the operator-written `POOL.desc` (plan §10 MED-3). Rows of other nodes (E4: a multi-node bed lists
+/// every node's pools) are not this node's: a mount only they name is `foreign-node`.
 fn row_for<'a>(
     mount: &Path,
     rows: &'a [ConfiguredRow],
     own_node: [u8; 16],
 ) -> Result<&'a ConfiguredRow, &'static str> {
-    let mut it = rows.iter().filter(|r| r.mount == mount);
+    let mut it = rows
+        .iter()
+        .filter(|r| r.mount == mount && r.node_id == own_node);
     let row = match (it.next(), it.next()) {
+        (None, _) if rows.iter().any(|r| r.mount == mount) => return Err("foreign-node"),
         (None, _) => return Err("no-registration-row"),
         (Some(_), Some(_)) => return Err("duplicate-mount"),
         (Some(r), None) => r,
     };
     if rows.iter().filter(|r| r.pool_id == row.pool_id).count() > 1 {
         return Err("duplicate-pool");
-    }
-    if row.node_id != own_node {
-        return Err("foreign-node");
     }
     Ok(row)
 }

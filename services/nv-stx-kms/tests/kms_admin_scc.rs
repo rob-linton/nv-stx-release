@@ -1575,3 +1575,235 @@ fn copy_dir(from: &Path, to: &Path) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// slice 3c: the feed from verifier.api (SEAM-13's FeedClient), against a stub verifier.api server
+
+/// A `verifier.api` stand-in: the real server TLS (`verifier_api_server_config`, the real `MkPinnedClientVerifier`
+/// with the KMS node associated, under the bed's development root), answering `GetRevocationSnapshot` with `feed` and
+/// holding a `WatchRevocations` open without a message. It counts the snapshots it served.
+struct StubVerifier {
+    addr: std::net::SocketAddr,
+    feed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StubVerifier {
+    fn start(b: &Bed, feed: Vec<u8>) -> StubVerifier {
+        use nv_stx_identity::node::NodeFingerprint;
+        use nv_stx_identity::tls::mgmt::MgmtPin;
+        use nv_stx_identity::tls::verifier_api::{
+            MkPinnedClientVerifier, verifier_api_crypto_provider, verifier_api_server_config,
+        };
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let host = NodeId::from_bytes(VERIFIER_HOST).unwrap();
+        let (der, _, pkcs8) = leaf(&b.root, &host, ServiceRole::Verifier);
+        let key = verifier_api_crypto_provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)))
+            .unwrap();
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from(der)],
+            key,
+        ));
+        let pin = MgmtPin {
+            node_id: b.node(),
+            fingerprint: NodeFingerprint::compute(b.node().as_bytes(), b"stub mk spki").unwrap(),
+        };
+        let clients = MkPinnedClientVerifier::new(vec![pin])
+            .with_agent_root(&b.root.certificate(), b.root.trust_domain())
+            .unwrap();
+        let config = Arc::new(verifier_api_server_config(certified, Arc::new(clients)).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed = Arc::new(Mutex::new(feed));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (f, s) = (Arc::clone(&feed), Arc::clone(&served));
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(tcp) = tcp else { return };
+                let (config, f, s) = (Arc::clone(&config), Arc::clone(&f), Arc::clone(&s));
+                std::thread::spawn(move || {
+                    use nv_stx_identity::verifier_rpc::{
+                        FrameHeader, HEADER_LEN, Message, RevocationFeedMessage, decode_body,
+                        encode_frame,
+                    };
+                    use std::io::{Read, Write};
+                    let Ok(conn) = rustls::ServerConnection::new(config) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    loop {
+                        let mut head = [0u8; HEADER_LEN];
+                        if tls.read_exact(&mut head).is_err() {
+                            return;
+                        }
+                        let Ok(h) = FrameHeader::decode(&head) else {
+                            return;
+                        };
+                        let mut body = vec![0u8; usize::try_from(h.body_len).unwrap()];
+                        if tls.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        match decode_body(&h, &body) {
+                            Ok(Message::GetRevocationSnapshot(_)) => {
+                                let feed = f.lock().unwrap().clone();
+                                let m = Message::RevocationFeed(RevocationFeedMessage { feed });
+                                let frame = encode_frame(h.request_id, &m).unwrap();
+                                if tls.write_all(&frame).and_then(|()| tls.flush()).is_err() {
+                                    return;
+                                }
+                                s.fetch_add(1, Ordering::SeqCst);
+                            }
+                            // the watch: nothing new; the session stays open until the client drops it
+                            Ok(Message::WatchRevocations(_)) => {}
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+        StubVerifier { addr, feed, served }
+    }
+
+    fn set_feed(&self, bytes: Vec<u8>) {
+        *self.feed.lock().unwrap() = bytes;
+    }
+
+    /// Waits until the stub has served at least `n` snapshots in all.
+    fn wait_served(&self, n: usize) {
+        let started = Instant::now();
+        while self.served.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "harness: the feed client fetched no snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Bed {
+    /// A snapshot signed by `signer`, issued now.
+    fn snapshot_by(&self, signer: &AdmissionSigner<Ty>, generation: u64) -> Vec<u8> {
+        signer
+            .sign_feed(&RevocationFeed {
+                cluster_id: *self.cluster().as_bytes(),
+                trust_domain: self.root.trust_domain().to_owned(),
+                generation,
+                base_generation: 0,
+                issued_at_ms: now_ms(),
+                entries: Vec::new(),
+                trust_bundle_generation: 1,
+                heartbeat: true,
+            })
+            .unwrap()
+    }
+
+    /// Swaps the feed file for the verifier.api source at `addr`: a `kms` `svc` leaf of this node, its key in a
+    /// 0700 role key store as `kms-service.p8`.
+    fn use_verifier(&mut self, addr: std::net::SocketAddr) {
+        let dir = self.scratch.0.clone();
+        let (der, _, pkcs8) = leaf(&self.root, &self.node(), ServiceRole::Kms);
+        let chain = dir.join("svc-chain.pem");
+        write_file(&chain, pem("CERTIFICATE", &der).as_bytes(), 0o644);
+        let keys = dir.join("svc-keys");
+        fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
+        write_file(&keys.join("kms-service.p8"), &pkcs8, 0o600);
+        let at = self
+            .base_args
+            .iter()
+            .position(|a| a == "--feed-file")
+            .expect("harness: the bed has a feed file");
+        self.base_args.splice(
+            at..at + 2,
+            [
+                OsString::from("--verifier-api"),
+                OsString::from(addr.to_string()),
+                // the node the stub's verifier leaf names (StubVerifier::start), checked at each handshake
+                OsString::from("--verifier-node"),
+                OsString::from(
+                    VERIFIER_HOST
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                ),
+                OsString::from("--svc-cert-chain"),
+                chain.into_os_string(),
+                OsString::from("--svc-key-dir"),
+                keys.into_os_string(),
+            ],
+        );
+    }
+
+    /// Sends fresh requests until one is answered other than `ID_REVOCATION_FEED_STALE` (the client applies a snapshot
+    /// a moment after the stub sends it); a refusal at the feed check writes nothing.
+    fn admin_until_feed_fresh(&self, a: &Agent) -> wire::KmsAdminResult {
+        let started = Instant::now();
+        loop {
+            let r = a.admin(&self.request()).1;
+            if r.detail != "ID_REVOCATION_FEED_STALE" {
+                return r;
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "the feed never became fresh: {r:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// DENY then ALLOW (real binary, SEAM-13 §3.16 over `verifier.api`): serve's feed client authenticates to the
+/// verifier with the KMS's own `kms` `svc` leaf (accepted as a feed reader). While the verifier serves a snapshot that
+/// no configured member signed, every `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE`, after the client has fetched
+/// that snapshot more than once (it refused it and reconnected). Once the verifier serves a member-signed snapshot,
+/// the client applies it and the same kind of request reaches the handler (`KMS_RETENTION_BLOCKED`, guard 2). Only
+/// that request changed the store.
+#[test]
+fn binary_feed_client_refuses_a_foreign_snapshot_then_a_member_signed_one_reaches_the_handler() {
+    let mut b = bed("scc-feedclient");
+    let (stranger, _) = feed_signer();
+    let stub = StubVerifier::start(&b, b.snapshot_by(&stranger, 1));
+    b.use_verifier(stub.addr);
+    b.start(launch());
+    let a = b.scc();
+    // the client connected with the kms leaf and was served (a TLS refusal would serve nothing), and it refetched,
+    // so it refused the first snapshot
+    stub.wait_served(2);
+    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+
+    // PRESERVE
+    stub.set_feed(b.snapshot_by(&b.feed, 2));
+    let r = b.admin_until_feed_fresh(&a);
+    refused(&r, "KMS_RETENTION_BLOCKED");
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 1,
+        "only the request after the member-signed snapshot reached the handler",
+    );
+}
+
+/// DENY (real binary): with `--verifier-api` naming a port nothing listens on, serve starts and every `KmsAdmin` is
+/// refused `ID_REVOCATION_FEED_STALE`; no feed file stands in. The store is unchanged.
+#[test]
+fn binary_feed_client_without_a_verifier_refuses_id_revocation_feed_stale() {
+    let mut b = bed("scc-feedclient-none");
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    b.write_feed(1, now_ms());
+    b.use_verifier(closed);
+    b.start(launch());
+    let a = b.scc();
+    for _ in 0..3 {
+        refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drop(a);
+    b.assert_state(GENESIS_ENTRIES, "nothing reached the handler");
+}
