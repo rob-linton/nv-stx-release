@@ -742,6 +742,67 @@ fn a_rotate_request_verifies_to_its_op_and_rotates_and_an_assertion_for_another_
     assert_eq!(bed.rec(3).state, KeyVersionState::DecryptOnly);
 }
 
+/// Op 0x0228 through the same verifier (SEAM-22 §3.19, read-only). DENY: a 0x0220 assertion over the same `GetKey`
+/// body bytes is `OpMismatch` (a read assertion never becomes a write, nor the reverse). ALLOW: the assertion minted
+/// for 0x0228 verifies to [`AdminAction::GetKey`] with the body's lineage and page, and [`handle_admin`] answers the
+/// lineage with no version changed.
+#[test]
+fn a_get_key_request_verifies_to_its_op_and_reads_and_an_assertion_for_another_op_is_refused() {
+    let mut bed = Bed::new("wire-get-key");
+    let pki = Pki::storage("wire-get-key-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let get_body = wire::GetKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        after_version: 1,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let get_request = |a: &KmsAdminAssertion| {
+        let mut m = request_msg(sign(&pki.key, pki.chain(), a), get_body.clone(), scope_a());
+        m.op = wire::OP_GET_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+
+    // DENY: bound to 0x0220
+    let mut rotate_bound = assertion(&get_body);
+    rotate_bound.op = 0x0220;
+    refused_as(
+        verify_admin_request(&get_request(&rotate_bound), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::OpMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+
+    // ALLOW
+    let mut a = assertion(&get_body);
+    a.op = 0x0228;
+    let verified = verify_admin_request(&get_request(&a), &e, &mut replay).unwrap();
+    assert_eq!(
+        verified.op(),
+        &AdminAction::GetKey(GetKeyOp {
+            key_id: kid_a(),
+            after_version: 1,
+        })
+    );
+    let before = bed.rec(3);
+    let AdminOutcome::Key(view) =
+        handle_admin(bed.store.as_mut().unwrap(), verified, &fresh_software).unwrap()
+    else {
+        panic!("not a key view");
+    };
+    assert_eq!(
+        view.versions,
+        vec![
+            (v(2), KeyVersionState::Revoked),
+            (v(3), KeyVersionState::Active)
+        ]
+    );
+    assert_eq!(bed.rec(3), before);
+}
+
 /// Op 0x0222's admitted nonce is persisted on both paths (SEAM-14 OD-AUZ-27, owner decision 9 Nov 2026, amended):
 /// with the revocation's own transaction when it is applied, and in the one separate write when the handler refuses
 /// (here v1, `Retired`: `KMS_STATE_CONFLICT`). After the store is reopened, the replay cache seeded from it
