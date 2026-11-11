@@ -66,8 +66,9 @@ const MAX_BLOCKING_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 /// The `STATUS=` text after `READY=1`. Its claim is checked against the documented routes, not this literal
 /// (`mgmt::session::tests::status_started_says_what_agent_mgmt_serves`): a malformed or oversized request is refused
 /// before authentication (400, 413 or a close), hence "well-formed".
-pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; any \
-     other well-formed request without a valid session bearer is 401)";
+pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; \
+     provider-mechanism login at POST /v1/auth/challenges when authn-reference is hosted; any other well-formed \
+     request without a valid session bearer is 401)";
 /// The test-only state-root flag (sealed feature `bed-probe-root`): the node identity's directory instead of
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]
@@ -597,12 +598,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
         })
     };
+    // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
+    // table (Start when [providers] hosts it, Stop when not hosted but installed), planned before the provider set
+    // takes the configuration; run below, only for the instances the host journal has never recorded
+    let unit_plan =
+        mgmt::unit_requests::plan(&|instance: &str| providers.hosts(instance), &*provider_cfg);
     // S2.2 task 5d-b-1: the run set (journal first, node.toml's hosted only for an instance with no 0x8032 record;
     // nothing new on an unreadable journal, A1) at start, and after every 0x8032 append through the packages store.
     // S2.2 task 5d-a (condition 2): the journal decides through the instance's current installation, so an instance
-    // whose current installation is removed is not supervised even when [providers] hosts it (its kept release link
-    // would otherwise be dialled), and removing a failed or replaced installation leaves the current one running. The
-    // packages store also reads which provider runs from which release through the set (the removals' checks)
+    // whose current installation is removed or revoked is not supervised even when [providers] hosts it (its kept
+    // release link would otherwise be dialled), and removing a failed or replaced installation leaves the current one
+    // running. The packages store also reads which provider runs from which release through the set (the removals'
+    // checks)
     let provider_set = std::sync::Arc::new(mgmt::providers::ProviderSet::new(
         providers.clone(),
         provider_cfg,
@@ -624,9 +631,38 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
     }
     let [cp023_status, cp020_status] = provider_set.statuses();
+    // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
+    // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
+    // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
+    // (#1931 with #1808): only for an instance with no 0x8032 record ever; every instance the journal decides (a
+    // removed or revoked installation included) is the provider set's, so no instance gets two Starts or a Start and
+    // a Stop from the two producers
+    mgmt::unit_requests::start(
+        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
+        unit_plan,
+        &*node.journal,
+        devmode.as_deref(),
+    );
+    // WP-D3-07 slice 4b: the node realm's provider-mechanism login, only when node.toml's interim [providers] names
+    // authn-reference; the broker dials the provider on the first request, never at start
+    #[cfg(feature = "bed-probe-root")]
+    let authn = a.state_root.as_ref().map_or_else(
+        || mgmt::authn::AuthnBroker::production(&runtime_dir),
+        |s| {
+            let uid =
+                std::fs::metadata(s).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+            mgmt::authn::AuthnBroker::bed(s, uid)
+        },
+    );
+    #[cfg(not(feature = "bed-probe-root"))]
+    let authn = mgmt::authn::AuthnBroker::production(&runtime_dir);
+    let authn = providers
+        .hosts(mgmt::providers::AUTHN_REF.instance)
+        .then(|| std::sync::Arc::new(authn));
     let claim_host = claim_host
         .with_provider(cp023_status)
-        .with_cp020_provider(cp020_status);
+        .with_cp020_provider(cp020_status)
+        .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {
