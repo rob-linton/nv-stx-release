@@ -12,16 +12,23 @@
 //!   Neither echoes a value.
 //! - **No side effects.** Nothing is stored, built, connected or audited, and the host holds no sink factory: a valid
 //!   document answers each sink's name, kind and planes, never its endpoint (class S3, SEAM-18 §3.2).
+//! - **`credential_ref`** (S4.22 ruling Q5). A sink carrying it, once the document's shape is good, is 501
+//!   `ERR_FEATURE_PLANNED` naming the sink: secret references are planned (SEAM-18 §3.29), and nothing is stored.
+//!
+//! S4.22 S1 adds the stored configuration (`super::observability_store`): `GET /v1/system/observability/config`
+//! ([`get_route`]) and `PUT` ([`update_route`]), whose body is checked by the same [`check`].
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{err, tel};
 use nv_stx_mgmt_api::observability::{
-    AuditCopy, MAX_BODY_BYTES, SINKS_SCHEMA, SinkValidationView, SinksValidationView,
+    AuditCopy, CREDENTIAL_REF, MAX_BODY_BYTES, MAX_CONFIG_BYTES, SINKS_SCHEMA, SinkValidationView,
+    SinksValidationView,
 };
 use nv_stx_telemetry::audit::proto::ScopeKind;
 use nv_stx_telemetry::export::sink::{
     self, PATH_SCHEMA, PATH_SINKS, Plane, SinkField, SinkRefusal, SinkSet, SinkSpec,
 };
+use nv_stx_types::id::RequestId;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::cell::Cell;
@@ -31,8 +38,15 @@ use tokio::io::AsyncRead;
 use super::local::{ClaimHost, Refusal};
 use super::session::{Answer, Head, read_body};
 
-/// The members of one sink, in the document's order (S4).
-const SINK_MEMBERS: [&str; 5] = ["name", "kind", "endpoint", "planes", "audit_ack"];
+/// The members of one sink, in the document's order (S4), and [`CREDENTIAL_REF`], read only to be refused as planned.
+const SINK_MEMBERS: [&str; 6] = [
+    "name",
+    "kind",
+    "endpoint",
+    "planes",
+    "audit_ack",
+    CREDENTIAL_REF,
+];
 
 /// One sink as decoded from JSON, before any value is checked.
 struct DecodedSink {
@@ -41,6 +55,47 @@ struct DecodedSink {
     endpoint: String,
     planes: Vec<String>,
     audit_ack: String,
+    /// The sink carries a `credential_ref` member (any value).
+    credential_ref: bool,
+}
+
+/// Why a candidate document is refused.
+#[derive(Debug)]
+pub(crate) enum DocRefusal {
+    /// SEAM-18's refusal: an ill-formed field or an unqualified audit sink.
+    Sink(SinkRefusal),
+    /// The sink at this path carries a `credential_ref` (ruling Q5: planned).
+    Planned(&'static str),
+}
+
+/// Checks one candidate document for the system scope, as validate, apply and the journal's read-back do: the shape
+/// in document order, then `credential_ref`, then SEAM-18's [`SinkSet::configure`].
+///
+/// # Errors
+/// [`DocRefusal`].
+pub(crate) fn check(body: &[u8]) -> Result<SinkSet, DocRefusal> {
+    let sinks =
+        decode(body).map_err(|path| DocRefusal::Sink(SinkRefusal::FieldInvalid { path }))?;
+    // S4.22 ruling Q5: secrets are references only (SEAM-18 §3.29), and references are not built yet
+    if let Some(i) = sinks.iter().position(|s| s.credential_ref) {
+        return Err(DocRefusal::Planned(sink::sink_path(i, SinkField::Sink)));
+    }
+    let planes: Vec<Vec<&str>> = sinks
+        .iter()
+        .map(|s| s.planes.iter().map(String::as_str).collect())
+        .collect();
+    let specs: Vec<SinkSpec<'_>> = sinks
+        .iter()
+        .zip(&planes)
+        .map(|(s, p)| SinkSpec {
+            name: &s.name,
+            kind: &s.kind,
+            endpoint: &s.endpoint,
+            planes: p,
+            audit_ack: &s.audit_ack,
+        })
+        .collect();
+    SinkSet::configure(ScopeKind::System, &specs).map_err(DocRefusal::Sink)
 }
 
 /// The route: node.admin, no query, the bounded body, then [`validate`].
@@ -67,28 +122,9 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
 
 /// Validates one candidate document for the system scope.
 pub(crate) fn validate(body: &[u8]) -> Answer {
-    let sinks = match decode(body) {
-        Ok(s) => s,
-        Err(path) => return refused(SinkRefusal::FieldInvalid { path }),
-    };
-    let planes: Vec<Vec<&str>> = sinks
-        .iter()
-        .map(|s| s.planes.iter().map(String::as_str).collect())
-        .collect();
-    let specs: Vec<SinkSpec<'_>> = sinks
-        .iter()
-        .zip(&planes)
-        .map(|(s, p)| SinkSpec {
-            name: &s.name,
-            kind: &s.kind,
-            endpoint: &s.endpoint,
-            planes: p,
-            audit_ack: &s.audit_ack,
-        })
-        .collect();
-    let set = match SinkSet::configure(ScopeKind::System, &specs) {
+    let set = match check(body) {
         Ok(set) => set,
-        Err(r) => return refused(r),
+        Err(r) => return refused("observability validate", r),
     };
     // SEAM-18 INV-TEL-10: the answer names each sink and never echoes its endpoint
     let view = SinksValidationView {
@@ -117,12 +153,31 @@ pub(crate) fn validate(body: &[u8]) -> Answer {
     }
 }
 
-/// The problem of a refusal: the field's path, or the unqualified sink's, never a value.
-fn refused(r: SinkRefusal) -> Answer {
+/// The problem of a refusal (`route` names the caller in the log): the field's path, the unqualified sink's or the
+/// planned member's sink, never a value.
+pub(crate) fn refused(route: &'static str, r: DocRefusal) -> Answer {
+    let r = match r {
+        DocRefusal::Sink(r) => r,
+        DocRefusal::Planned(path) => {
+            tracing::debug!(
+                code = "ERR_FEATURE_PLANNED",
+                path,
+                route,
+                "observability document: refused"
+            );
+            return Answer::Refused(Refusal::Problem {
+                code: err::ERR_FEATURE_PLANNED,
+                status: None,
+                field: Some(path),
+                reconcile: None,
+            });
+        }
+    };
     tracing::debug!(
         code = r.code(),
         path = r.path(),
-        "observability validate: refused"
+        route,
+        "observability document: refused"
     );
     Answer::Refused(match r {
         SinkRefusal::Unqualified { .. } => Refusal::Problem {
@@ -135,10 +190,75 @@ fn refused(r: SinkRefusal) -> Answer {
     })
 }
 
+/// `GET /v1/system/observability/config` (`system.observability.config.get`, S4.22 S1): node.admin, no query, then
+/// the stored configuration's view under its entity tag (generation `"0"` and no sinks when none is stored).
+pub(crate) fn get_route(target: &str, session: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // SEAM-14 INV-AUZ-13: the node's observability configuration is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    if target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    // SEAM-17 INV-MGT-34: no store, no configuration to read; never an empty one
+    let Some(store) = host.observability.as_deref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let (view, tag) = store.view();
+    match serde_json::to_vec(&view) {
+        Ok(b) => Answer::Tagged(200, b, tag),
+        Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
+}
+
+/// `PUT /v1/system/observability/config` (`system.observability.config.update`, S4.22 S1), in this order: node.admin
+/// (the session is verified by the caller: 401 before this), Idempotency-Key, no query, at most one If-Match (two are
+/// 412), the body within [`MAX_CONFIG_BYTES`] (413), then [`super::observability_store::ObservabilityHost::update`].
+/// Every refusal journals nothing.
+pub(crate) async fn update_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+    request: &RequestId,
+) -> Answer {
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    let key = match super::package::idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return Answer::Refused(r),
+    };
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let if_match = match head.headers.all("if-match").as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        _ => return Answer::Refused(Refusal::problem(err::ERR_REVISION_CONFLICT)),
+    };
+    let body = match read_body(s, &head, MAX_CONFIG_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    match host.observability.as_deref() {
+        Some(store) => store.update(
+            session.principal_id,
+            &key,
+            if_match.as_deref(),
+            &body,
+            request,
+        ),
+        // SEAM-17 INV-MGT-34: no store, nothing can be made durable
+        None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
 /// The document's JSON shape, in document order: no object anywhere repeats a member ([`first_duplicate`]); then an
 /// object of exactly `schema` (checked by SEAM-18's [`sink::check_schema`]) and `sinks`, an array of at most
-/// [`sink::MAX_SINKS`] objects of exactly the five members, each a string but `planes`, an array of strings. The
-/// first shape error's path; no value is checked here.
+/// [`sink::MAX_SINKS`] objects of exactly the five members (and, read only to be refused, [`CREDENTIAL_REF`] of any
+/// value), each a string but `planes`, an array of strings. The first shape error's path; no value is checked here.
 fn decode(body: &[u8]) -> Result<Vec<DecodedSink>, &'static str> {
     // SEAM-18 INV-TEL-06: duplicate members are refused, so validate never passes a document a first-wins reader sees as carrying audit
     if let Some(path) = first_duplicate(body)? {
@@ -202,6 +322,7 @@ fn decode_sink(i: usize, v: &Value) -> Result<DecodedSink, &'static str> {
         endpoint,
         planes,
         audit_ack,
+        credential_ref: m.contains_key(CREDENTIAL_REF),
     })
 }
 

@@ -346,6 +346,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
+        (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
 };
@@ -445,6 +446,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
+        Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
 }
@@ -1235,6 +1237,23 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )
         }
         Details::TelAuditRefusalCeilingReached(c) => ensure(c.ceiling >= 1, "details.ceiling"),
+        Details::TelObservabilityConfigChanged(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(m.to_generation > m.from_generation, "details.to_generation")?;
+            ensure(
+                m.document_sha256.len() == 64
+                    && m.document_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "details.document_sha256",
+            )?;
+            // at most 16 sinks per document (SEAM-18 §3.29, `export::sink::MAX_SINKS`)
+            ensure(m.sink_count <= 16, "details.sink_count")?;
+            ensure(
+                m.audit_sink_count <= m.sink_count,
+                "details.audit_sink_count",
+            )
+        }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {
                 !matches!(

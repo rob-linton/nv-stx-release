@@ -215,6 +215,74 @@ impl BoundedReason {
     }
 }
 
+/// The longest package-declared error code in bytes (SEAM-16 §3.4.2 `errors[]`).
+pub const MAX_PLUGIN_CODE_BYTES: usize = 64;
+
+/// The registered name a [`DenyCode::Undeclared`] renders as (SEAM-20 §3.6 `ERR` ordinal 37).
+pub const PLUGIN_CODE_UNDECLARED: &str = "ERR_PLUGIN_CODE_UNDECLARED";
+
+/// A package-local error code with V12's syntax, `^[a-z][a-z0-9_.-]{1,63}$` (SEAM-16 §3.4.2 `errors[]`): 2 to 64
+/// bytes, a lowercase ASCII letter first. The rule is a copy of `nv_stx_package::extension`'s V12 check (this crate
+/// links no package crate), held to the same vectors (`schemas/records/fixtures/ext/plugin-code-syntax.v1.txt`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCode(String);
+
+impl PluginCode {
+    /// The code, or `None` when `code` does not have V12's syntax.
+    pub fn new(code: &str) -> Option<PluginCode> {
+        plugin_code_syntax_ok(code).then(|| PluginCode(code.to_owned()))
+    }
+
+    /// The code text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// V12's code syntax, `^[a-z][a-z0-9_.-]{1,63}$`.
+pub fn plugin_code_syntax_ok(code: &str) -> bool {
+    let mut bytes = code.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && (2..=MAX_PLUGIN_CODE_BYTES).contains(&code.len())
+        && bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+}
+
+/// The code a plugin's `Deny` carries (WP-D2-02 slice 6). It stays in own-scope results: an S3 client still sees
+/// `EXT_HOOK_DENIED` (SEAM-20 OD-ERR-14), whatever the code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DenyCode {
+    /// A code the package declares in its manifest `errors[]`.
+    Declared(PluginCode),
+    /// The plugin sent a code its package does not declare, or one without V12's syntax: reported as
+    /// [`PLUGIN_CODE_UNDECLARED`], and the plugin's string is dropped (SEAM-20 INV-ERR-46). The decision stays `Deny`.
+    Undeclared,
+}
+
+impl DenyCode {
+    /// Resolves the code on the wire against the package's declared codes: empty is no code, a declared code with
+    /// V12's syntax is [`DenyCode::Declared`], anything else [`DenyCode::Undeclared`].
+    pub fn resolve(wire: &str, declared: &[String]) -> Option<DenyCode> {
+        if wire.is_empty() {
+            return None;
+        }
+        // SEAM-20 INV-ERR-46: only a declared code is carried as the plugin wrote it
+        Some(match PluginCode::new(wire) {
+            Some(c) if declared.iter().any(|d| d == wire) => DenyCode::Declared(c),
+            _ => DenyCode::Undeclared,
+        })
+    }
+
+    /// The text shown for the code: the declared code, or [`PLUGIN_CODE_UNDECLARED`].
+    pub fn as_str(&self) -> &str {
+        match self {
+            DenyCode::Declared(c) => c.as_str(),
+            DenyCode::Undeclared => PLUGIN_CODE_UNDECLARED,
+        }
+    }
+}
+
 /// Outcome of a metadata gate (SEAM-16 §3.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GateOutcome {
@@ -224,6 +292,8 @@ pub enum GateOutcome {
     Deny {
         /// Why.
         reason: BoundedReason,
+        /// The plugin's error code, if it sent one (WP-D2-02 slice 6).
+        code: Option<DenyCode>,
     },
     /// Narrows the operation only.
     Restrict {
@@ -351,12 +421,18 @@ mod tests {
             }
             .lets_required_gate_pass()
         );
-        assert!(
-            !GateOutcome::Deny {
-                reason: why.clone()
-            }
-            .lets_required_gate_pass()
-        );
+        // a Deny never passes, with or without a code (WP-D2-02 slice 6)
+        let declared = DenyCode::resolve("missing-dataset-id", &["missing-dataset-id".to_owned()]);
+        for code in [None, declared, Some(DenyCode::Undeclared)] {
+            assert!(
+                !GateOutcome::Deny {
+                    reason: why.clone(),
+                    code: code.clone()
+                }
+                .lets_required_gate_pass(),
+                "{code:?}"
+            );
+        }
         assert!(
             !GateOutcome::Indeterminate {
                 reason: why.clone()
@@ -364,5 +440,42 @@ mod tests {
             .lets_required_gate_pass()
         );
         assert!(!GateOutcome::RequireProfile { profile: why }.lets_required_gate_pass());
+    }
+
+    /// WP-D2-02 slice 6. ALLOW: a declared code with V12's syntax is carried as written. DENY: a code the package does
+    /// not declare, and a declared string without V12's syntax, are the undeclared marker, never the plugin's string;
+    /// empty is no code. The marker's name is the registered SEAM-20 code (an independent source: the registry).
+    #[test]
+    fn deny_codes_resolve_against_the_declared_set() {
+        let declared = ["missing-dataset-id".to_owned(), "Bad Code".to_owned()];
+        assert_eq!(
+            DenyCode::resolve("missing-dataset-id", &declared)
+                .as_ref()
+                .map(DenyCode::as_str),
+            Some("missing-dataset-id")
+        );
+        assert!(matches!(
+            DenyCode::resolve("missing-dataset-id", &declared),
+            Some(DenyCode::Declared(_))
+        ));
+        assert_eq!(DenyCode::resolve("", &declared), None);
+        for undeclared in ["other-code", "Bad Code", "missing-dataset-id2", "x"] {
+            assert_eq!(
+                DenyCode::resolve(undeclared, &declared),
+                Some(DenyCode::Undeclared),
+                "{undeclared:?}"
+            );
+        }
+        assert_eq!(
+            DenyCode::resolve("missing-dataset-id", &[]),
+            Some(DenyCode::Undeclared)
+        );
+        assert_eq!(
+            DenyCode::Undeclared.as_str(),
+            nv_stx_errors::err::ERR_PLUGIN_CODE_UNDECLARED
+                .name()
+                .unwrap_or("not registered")
+        );
+        assert_eq!(PLUGIN_CODE_UNDECLARED, "ERR_PLUGIN_CODE_UNDECLARED");
     }
 }

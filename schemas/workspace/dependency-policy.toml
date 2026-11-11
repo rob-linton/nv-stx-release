@@ -358,8 +358,9 @@ httparse      = ["nv-stx-agent", "nv-stx-mgmt-api", "nv-stxctl"]
 # slice (nv-stx ruling Q2, 5 November 2026); the call-site rule is check-layers' CT-WS-72.
 nv-stx-peer-seal = ["nv-stx-net"]
 # WP-M0-18 task 7 (SEAM-25 §3.5): arbitrary precision is rating-only; nv-stx-billing, which every data-path binary
-# links, never names it. SEAM-17's ExactDecimal (OD-MGT-25) adds nv-stx-mgmt-api here in its own change.
-num-bigint    = ["nv-stx-cp-023-admin"]
+# links, never names it. SEAM-01 confinement row, SEAM-17 §3.16.4 (OD-MGT-25): nv-stx-mgmt-api's `pcfg::exact`
+# ExactDecimal (exact decimal tokens of up to 64 characters, scale 38, for CT-MGT-19) is the one other name.
+num-bigint    = ["nv-stx-cp-023-admin", "nv-stx-mgmt-api"]
 # SEAM-16 OD-EXT-36 (a): systemd socket activation is adopted in one place, the provider SDK's `activation` module,
 # behind its own safe checks (LISTEN_PID, one fd named by LISTEN_FDNAMES, a listening AF_UNIX SOCK_STREAM)
 listenfd      = ["nv-stx-provider-sdk"]

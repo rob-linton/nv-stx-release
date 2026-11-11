@@ -1,7 +1,7 @@
 //! Development fixture for the sandbox tests (SEAM-16 0.3 §3.21, design note §3.5 step 3): the `rust-multi-hook`
-//! template's two hooks on the real SDK worker loop (`nv_stx_plugin_sdk::run`, what `plugin!` generates), so the
-//! production seccomp allowlist is derived from, and tested against, the real runtime. It is an example target: built
-//! by `cargo test`, never packaged or shipped.
+//! template's two hooks (and `list.admit`, which echoes the binding's settings) on the real SDK worker loop
+//! (`nv_stx_plugin_sdk::run`, what `plugin!` generates), so the production seccomp allowlist is derived from, and
+//! tested against, the real runtime. It is an example target: built by `cargo test`, never packaged or shipped.
 //!
 //! `argv[0]` selects the mode:
 //! - `forbidden`: one syscall outside the allowlist (`socket`, through `UdpSocket::bind`) before serving;
@@ -49,6 +49,12 @@ fn allow_head(_ctx: &MetadataContext) -> Decision {
     Decision::Continue
 }
 
+/// WP-D2-02 slice 4: denies with the binding's settings as its reason, so a test sees exactly what reached the worker.
+#[hook("list.admit")]
+fn echo_config(ctx: &MetadataContext) -> Decision {
+    Decision::deny(ctx.config_json())
+}
+
 fn main() -> ExitCode {
     if mode().as_deref() == Some("forbidden".as_ref()) {
         // the result does not matter: under the production allowlist the process never returns from `socket`
@@ -61,6 +67,10 @@ fn main() -> ExitCode {
     }
     nv_stx_plugin_sdk::run(
         "seccomp-worker",
-        &[require_dataset_id::ENTRY, allow_head::ENTRY],
+        &[
+            require_dataset_id::ENTRY,
+            allow_head::ENTRY,
+            echo_config::ENTRY,
+        ],
     )
 }

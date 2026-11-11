@@ -33,6 +33,8 @@ pub(crate) mod log_read;
 pub(crate) mod metrics_read;
 // WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
 pub(crate) mod observability;
+// S4.22 S1: the stored export-sink configuration, its 0x80B0 record and PUT/GET /v1/system/observability/config
+pub(crate) mod observability_store;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
