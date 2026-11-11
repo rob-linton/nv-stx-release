@@ -3417,6 +3417,12 @@
             "name": "Idempotency-Key",
             "required": true,
             "schema": { "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "teardown",
+            "required": false,
+            "schema": { "default": "drain", "enum": ["drain", "cancel"], "type": "string" }
           }
         ],
         "responses": {

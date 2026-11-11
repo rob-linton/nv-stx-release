@@ -419,7 +419,7 @@ pub(crate) fn front_report(checked: &Result<Result<(), FrontRefusal>, String>) -
 
 /// The `read-latch` subcommand (S1.23 P6, nv-stx8's launcher contract; nv-stx's condition (a)): the launcher learns
 /// the latched first pair, to initialise the pool allocation and arm the catalog's `endpoints[].front` row, from the
-/// latch record through CP-019 ([`latched`]), never from a log line (a product build installs no log subscriber). Like
+/// latch record through CP-019 ([`latched`]), never from a log line (a log line is diagnostics, not a contract). Like
 /// `check-front` it is a storage subcommand, since only the kernel mints the `ClusterBootstrap` scope the read needs.
 /// The name, the flag, the line and the codes are a contract with the launcher.
 pub(crate) const READ_LATCH: &str = "read-latch";

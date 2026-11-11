@@ -140,6 +140,9 @@ struct Doc {
     problems: Vec<ProblemStatus>,
     #[serde(default)]
     headers: Vec<Header>,
+    /// The row's own query words (beyond a paged row's `page_size` and `cursor`), emitted after them.
+    #[serde(default)]
+    query: Vec<Header>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -678,6 +681,11 @@ fn openapi_operation(row: &Row) -> Value {
         params.push(json!({ "name": "cursor", "in": "query", "required": false,
             "schema": { "type": "string" } }));
     }
+    for q in &row.openapi.query {
+        params.push(
+            json!({ "name": q.name, "in": "query", "required": q.required, "schema": q.schema }),
+        );
+    }
     if !params.is_empty() {
         op.insert("parameters".into(), Value::Array(params));
     }
@@ -1034,6 +1042,37 @@ mod tests {
             );
             assert!(query(&doc, "/v1/things/{item_id}").is_empty());
         }
+    }
+
+    /// A row's own `query` words are emitted as optional or required query parameters with their schema, after the
+    /// header parameters; a row without them declares none.
+    #[test]
+    fn a_rows_query_words_are_declared_as_query_parameters() {
+        let with = row("me.get", "GET", "/v1/me").replace(
+            r#""problems":"#,
+            r#""query":[{"name":"teardown","required":false,"schema":{"type":"string","enum":["drain","cancel"],"default":"drain"}}],"problems":"#,
+        );
+        assert_ne!(with, row("me.get", "GET", "/v1/me"), "the fixture moved");
+        let out = generate_from(
+            &reg(&[with, row("things.get", "GET", "/v1/things/{item_id}")]),
+            FRAME,
+        )
+        .unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let query = |path: &str| -> Vec<Value> {
+            doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .map(|ps| ps.iter().filter(|p| p["in"] == "query").cloned().collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            query("/v1/me"),
+            vec![
+                json!({ "name": "teardown", "in": "query", "required": false, "schema": {
+                "type": "string", "enum": ["drain", "cancel"], "default": "drain" } })
+            ]
+        );
+        assert!(query("/v1/things/{item_id}").is_empty());
     }
 
     /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.
