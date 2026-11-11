@@ -998,6 +998,41 @@ impl PutReady {
 }
 
 #[cfg(feature = "object-meta")]
+impl<'s, St: EncodedStore> CommitLane<'s, St> {
+    /// q87 MP2b: the lane of a record no PUT stream wrote (a one-sync Complete's carrier, whose payload is its pinned
+    /// ASSEMBLY root page), on `scope` (a kernel WRITE scope) under `staging_lease`, with the request's PROFILE_CONTEXT
+    /// and its bucket's security domain, as [`PutSession`]'s.
+    ///
+    /// # Errors
+    /// The concealed `ERR_CONCEALED_NOT_FOUND` with no bucket; `ERR_UNSUPPORTED` for a bucket that selects a
+    /// transform (SEAM-04 INV-PF-05: the carrier is raw); `profile_context`'s errors.
+    pub fn for_record(
+        store: &'s St,
+        scope: StoreScope,
+        ctx: &RequestContext,
+        staging_lease: StagingLeaseId,
+    ) -> Result<Self, NvStxError> {
+        let bucket = ctx
+            .bucket()
+            .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+        // SEAM-04 INV-PF-05: a raw record carries no key TLV, so a bucket that selects any transform is refused
+        if !matches!(bucket.deduplication, Selection::None)
+            || !matches!(bucket.compression, Selection::None)
+            || !matches!(bucket.encryption.mode, EncryptionSummary::None)
+        {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        Ok(Self {
+            store,
+            scope,
+            profile_context: profile_context(ctx)?,
+            security_domain: bucket.encryption.security_domain,
+            staging_lease,
+        })
+    }
+}
+
+#[cfg(feature = "object-meta")]
 impl<St: EncodedStore> CommitLane<'_, St> {
     /// Writes one empty data record carrying `meta` (an encoded `nv_stx_format::object_meta::ObjectMetaV1`) as its
     /// critical, IN_AAD `OBJECT_META` TLV, and returns its receipt once its `fdatasync` returned (INV-PF-11).
@@ -1009,6 +1044,20 @@ impl<St: EncodedStore> CommitLane<'_, St> {
         record_id: RecordId,
         meta: Vec<u8>,
     ) -> Result<DurabilityReceipt, NvStxError> {
+        self.write_payload(record_id, &[], meta).await
+    }
+
+    /// [`Self::write_commit`] with `payload` as the record's raw payload (q87 MP2b: a Complete's root page).
+    ///
+    /// # Errors
+    /// As [`Self::write_commit`]; `ERR_INTERNAL` for a payload whose length does not fit `u64`.
+    pub async fn write_payload(
+        &self,
+        record_id: RecordId,
+        payload: &[u8],
+        meta: Vec<u8>,
+    ) -> Result<DurabilityReceipt, NvStxError> {
+        let logical_length = u64::try_from(payload.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
         let tlvs = [
             self.profile_context.clone(),
             Tlv {
@@ -1022,8 +1071,8 @@ impl<St: EncodedStore> CommitLane<'_, St> {
             kind: RecordKind::DataChunk,
             security_domain: self.security_domain,
             representation: RAW,
-            logical_length: 0,
-            payload: &[],
+            logical_length,
+            payload,
             tlvs: &tlvs,
             staging_lease: self.staging_lease,
         }];

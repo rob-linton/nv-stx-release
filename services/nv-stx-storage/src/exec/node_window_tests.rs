@@ -622,3 +622,17 @@ fn e4c_a_pool_less_node_serves_only_when_its_own_rows_list_nothing() {
     let down = std::sync::Arc::new(MapPort::with(|i| i.fail_read = true));
     assert!(own_rows_clear(&*down, node(), &[ns(1)]).is_err());
 }
+
+/// E4c (#1872 review M1, M2): ALLOW: a pool-less node of a multi-holder bed marks its replay done without a pool. DENY: a
+/// pool-less node of a single-holder bed (no node writes window rows, so its empty own row proves nothing) and a node
+/// with a pool (it waits for its own replay) never take the pool-less start.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e4c_only_a_pool_less_node_of_a_multi_holder_bed_skips_the_replay() {
+    use crate::exec::serve::pool_less_start;
+    assert!(pool_less_start(false, 2));
+    assert!(!pool_less_start(false, 1));
+    assert!(!pool_less_start(false, 0));
+    assert!(!pool_less_start(true, 2));
+    assert!(!pool_less_start(true, 1));
+}

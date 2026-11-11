@@ -1562,6 +1562,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             server: "lb".into(),
         },
         exec_sessions: 1,
+        storage_targets: Vec::new(),
         #[cfg(feature = "provider-cp-018")]
         cp018_provider: None,
         #[cfg(feature = "provider-cuobject-rdma")]
