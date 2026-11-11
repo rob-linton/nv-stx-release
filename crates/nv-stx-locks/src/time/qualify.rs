@@ -126,7 +126,7 @@ fn marzullo(intervals: &[(i64, i64)]) -> (usize, i64, i64, bool) {
                 hi = edges.get(i + 1).map_or(v, |e| e.0);
                 tied = false;
             } else if count == best && v > hi {
-                // SEAM-06 §3.15.4 step 3: an equally large agreeing set elsewhere is a disagreement, never the first
+                // Per SEAM-06 §3.15.4 step 3, an equally large agreeing set elsewhere is a disagreement, never the first
                 tied = true;
             }
         } else {
