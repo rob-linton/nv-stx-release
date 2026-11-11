@@ -10,12 +10,13 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::id::BucketId;
 
 use super::bench_ack::{
-    BenchAck, MAX_PENDING, READ_BARRIER, Ticket, cluster_window, meta_bucket, object_meta_gate,
-    policy_drain, read_barrier, reader_only, starts_window, versioned_buckets,
-    writer_lock_multi_node_fallback,
+    BenchAck, MAX_PENDING, MetaRead, OneSyncFallback, READ_BARRIER, Ticket, catalog_fallback,
+    cluster_window, meta_bucket, object_meta_gate, policy_drain, read_barrier, versioned_buckets,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
+#[cfg(feature = "bed-config-source")]
+use super::bench_ack::{lock_window, reader_only, starts_window};
 
 fn scope() -> nv_stx_types::NamespaceScope {
     nv_stx_types::NamespaceScope {
@@ -55,24 +56,87 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
 }
 
-/// S6.25 slice 1 is single-node: a lock fences only its own node's answered PUTs. DENY: writer-lock acquire on, with
-/// one-sync on and more than one storage node, sends the whole process to two-sync, on its own (it holds when q90
-/// removes the single-node rule). PRESERVE: one storage node keeps one-sync (slice 1's per-key read and fence), and so
-/// does acquire off or one-sync off.
-#[test]
-fn s625_writer_lock_acquire_on_more_than_one_node_falls_back_to_two_sync() {
-    for holders in [2, 3, 64] {
-        assert!(writer_lock_multi_node_fallback(true, true, holders));
+/// A q90 window port with no rows (this test file never reads them).
+#[cfg(feature = "bed-config-source")]
+struct NoRows;
+
+#[cfg(feature = "bed-config-source")]
+impl super::node_window::WindowPort for NoRows {
+    fn tso(&self) -> Result<u64, nv_stx_errors::NvStxError> {
+        Ok(1)
     }
-    assert!(!writer_lock_multi_node_fallback(true, true, 1));
-    assert!(!writer_lock_multi_node_fallback(true, false, 2));
-    assert!(!writer_lock_multi_node_fallback(false, true, 2));
+    fn read(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: nv_stx_types::id::NodeId,
+    ) -> Result<
+        Option<(nv_stx_metadata::records::node_window::NodeWindow, u64)>,
+        nv_stx_errors::NvStxError,
+    > {
+        Ok(None)
+    }
+    fn rows(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+    ) -> Result<
+        (u64, Vec<nv_stx_metadata::records::node_window::NodeWindow>),
+        nv_stx_errors::NvStxError,
+    > {
+        Ok((1, Vec::new()))
+    }
+    fn write(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: &nv_stx_metadata::records::node_window::NodeWindow,
+        _: Option<u64>,
+    ) -> Result<u64, nv_stx_errors::NvStxError> {
+        Ok(1)
+    }
+}
+
+/// S6.25 slice 2b lifts slice 1's process-wide fallback (writer-lock acquire on with more than one storage node sent
+/// every PUT to two-sync): a lock change now drains every storage node itself (`writer_lock::lock_change`, driven over
+/// the in-memory store by `put_tests`' `s625_2b_*`). PRESERVE: with more than one storage node the q90 window applies,
+/// a lock change drains every other holder (`lock_window` names exactly them) and an eligible PUT still takes an early
+/// place (one-sync kept). One storage node (no window), or a window whose only holder is this node: no drain.
+// a bed's rule (the window is bed-only)
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
+    let node = |n: u8| nv_stx_types::id::NodeId::from_bytes([n; 16]).unwrap();
+    let windowed = || {
+        let ack = object_meta_gate(None, true).expect("on");
+        ack.set_window(Arc::new(super::node_window::NodeWindows::new(
+            node(1),
+            Arc::new(NoRows),
+        )));
+        ack
+    };
+    for n in [2u8, 3, 64] {
+        assert!(cluster_window(true, usize::from(n)));
+        let ack = windowed();
+        let holders: Vec<_> = (1..=n).map(node).collect();
+        let (own, others) =
+            lock_window(node(1), &holders).expect("a lock change drains the others");
+        assert_eq!(own, node(1));
+        assert_eq!(others, (2..=n).map(node).collect::<Vec<_>>());
+        assert!(
+            ack.admit(bucket(1), b"k").is_some(),
+            "{n} holders: one-sync kept"
+        );
+    }
+    // DENY (review HIGH-1): the drain set is the node's identity against the holders, never its window, so a node
+    // with no window of its own (two-sync at its start, or one-sync off) still drains the others
+    let (own, others) =
+        lock_window(node(1), &[node(1), node(2)]).expect("no window still drains the others");
+    assert_eq!((own, others), (node(1), vec![node(2)]));
+    assert!(lock_window(node(1), &[node(1)]).is_none(), "only this node");
 }
 
 /// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
 /// more than one storage node the switch keeps one-sync under the cross-node window; one node needs none, and with the
 /// switch off nothing applies. ALLOW: a process with no fallback set takes an early place. DENY (kept): a process
-/// fallback for another reason (writer-lock acquire, unreadable versioning) still sends every PUT to two-sync.
+/// fallback for another reason (unreadable versioning) still sends every PUT to two-sync.
 #[test]
 fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
     for holders in [2, 3, 16] {
@@ -91,6 +155,8 @@ fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
 /// them. The cases are the start's automatic fallback (versioning unread within the PD timeout, writer-lock acquire)
 /// and one-sync off (a reader-only BenchAck). ALLOW: one storage node needs no window. Red with the old start
 /// condition (`object_meta() && !two_sync_everywhere()`), and red without `reader_only` (no BenchAck, no barrier).
+// a bed's rule (the window and the multi-node writer-lock fallback are bed-only)
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn q90_a_two_sync_node_of_a_multi_node_bed_still_waits_on_the_others() {
     let fallback = object_meta_gate(None, true).expect("on");
@@ -376,6 +442,110 @@ fn the_async_barrier_waits_on_the_runtime() {
     assert!(rt.block_on(ack.wait_bucket_async(bucket(2), Duration::ZERO)));
 }
 
+/// S6.25 (q77, MASTER_PLAN §9.12.4 item 3): the META read barrier is per key. DENY: a `ResolveRead` (GET, HEAD) waits
+/// for its own key's earlier publication, a listing for a pending key under its prefix after its `start-after`, and a
+/// `ListUploads`/`ListParts` for the bucket's. PRESERVE: none waits for another key's (another key of the bucket, the
+/// same key in another bucket, a key outside the prefix or not after `start-after`), and a held read goes on at the
+/// finish.
+#[test]
+fn a_meta_read_waits_only_for_the_keys_it_reads() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let b = bucket(1);
+    let key = |k: &[u8]| MetaRead::Key((b, k.to_vec()));
+    let list = |prefix: &[u8], start_after: &[u8]| MetaRead::Listing {
+        bucket: b,
+        prefix: prefix.to_vec(),
+        start_after: start_after.to_vec(),
+    };
+    let ack = Arc::new(BenchAck::default());
+    let t = ack.admit(b, b"logs/b").unwrap();
+    for r in [
+        key(b"logs/a"),
+        key(b"logs/bb"),
+        MetaRead::Key((bucket(2), b"logs/b".to_vec())),
+        list(b"data/", b""),
+        list(b"logs/", b"logs/b"),
+        list(b"logs/", b"logs/c"),
+        list(b"logs/bb", b""),
+        MetaRead::Bucket(bucket(2)),
+    ] {
+        assert!(
+            rt.block_on(ack.wait_read_async(&r, Duration::ZERO)),
+            "held by another key's publication: {r:?}"
+        );
+    }
+    for r in [
+        key(b"logs/b"),
+        list(b"", b""),
+        list(b"logs/", b""),
+        list(b"logs/", b"logs/a"),
+        list(b"logs/b", b""),
+        MetaRead::Bucket(b),
+    ] {
+        assert!(
+            !rt.block_on(ack.wait_read_async(&r, Duration::from_millis(20))),
+            "went ahead of its key's publication: {r:?}"
+        );
+    }
+    let (a2, own) = (Arc::clone(&ack), key(b"logs/b"));
+    let waiter = rt.spawn(async move { a2.wait_read_async(&own, READ_BARRIER).await });
+    std::thread::sleep(STILL);
+    assert!(
+        !waiter.is_finished(),
+        "the GET went ahead of its key's publication"
+    );
+    ack.finish(&t);
+    assert!(rt.block_on(waiter).unwrap());
+}
+
+/// S6.25 (q77): steady ingest never starves a LIST. DENY: a listing waits for the publication under its prefix answered
+/// before it. PRESERVE: once that finished it goes on, though PUTs under the same prefix answered after it arrived are
+/// still pending (E4).
+#[test]
+fn steady_ingest_never_starves_a_listing() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let b = bucket(1);
+    let ack = Arc::new(BenchAck::default());
+    let old = ack.admit(b, b"logs/old").unwrap();
+    let a2 = Arc::clone(&ack);
+    let waiter = rt.spawn(async move {
+        let r = MetaRead::Listing {
+            bucket: b,
+            prefix: b"logs/".to_vec(),
+            start_after: Vec::new(),
+        };
+        a2.wait_read_async(&r, READ_BARRIER).await
+    });
+    std::thread::sleep(STILL);
+    let newer: Vec<Ticket> = (0..32u8)
+        .map(|i| {
+            ack.admit(b, &[b"logs/n".as_slice(), &[i]].concat())
+                .unwrap()
+        })
+        .collect();
+    assert!(
+        !waiter.is_finished(),
+        "the LIST went ahead of the earlier publication"
+    );
+    ack.finish(&old);
+    assert!(
+        rt.block_on(waiter).unwrap(),
+        "the LIST was held by PUTs answered after it"
+    );
+    assert_eq!(ack.pending(b), 32);
+    for t in &newer {
+        ack.finish(t);
+    }
+}
+
 /// G2 (XO, 9 November 2026): a one-sync PUT answered before a policy revoke, whose publication is still held, keeps
 /// the revoke from reporting a complete drain until the publication lands. DENY: its deadline running out answers
 /// `MD_DEADLINE` with effect `committed`, never "drained". PRESERVE: another bucket's publication, and no background
@@ -588,7 +758,7 @@ fn e4_the_meta_barrier_does_not_wait_for_later_puts() {
 
 /// `meta_bucket` has no bucket for a method that reads no object of one (ListBuckets, LookupCredential) or for a body
 /// that does not decode: those never wait. Its positive half (a ResolveRead's bucket, and the META host waiting on it)
-/// is `meta_host::tests::bench::a_resolve_read_waits_for_the_buckets_background_publication`.
+/// is `meta_host::tests::bench::a_resolve_read_waits_for_its_keys_background_publication_only`.
 #[test]
 fn the_meta_barrier_ignores_other_methods_and_garbage() {
     use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
@@ -732,7 +902,7 @@ fn order_and_last_modified_come_from_the_tso_never_the_wall_clock() {
 /// finishes; a bound that runs out answers `false` (the pass lists nothing). PRESERVE: a ticket taken after the epoch
 /// (its record is written after the segments the pass took) never holds it, and with nothing earlier pending it passes
 /// at once.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
     let ack = BenchAck::default();
@@ -769,6 +939,209 @@ fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
     assert!(!ack.settled_before(ack.floor_epoch(), Duration::ZERO));
     ack.finish(&later);
     assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
+}
+
+/// q87 MP2b (XO, on #1793's F3): the local window's floor, CP-017's low-water mark. DENY: an answered write still
+/// unpublished holds the mark at the floor its ticket took (the last TSO a pass saw before it was admitted), so a later
+/// pass's TSO never passes its order stamp; a ticket admitted before any pass floors at 0 (nothing due). ALLOW: with no
+/// unfinished ticket the mark is the pass's own TSO, and it rises once the ticket finishes.
+#[test]
+fn mp2b_the_window_floor_holds_below_an_unpublished_answer_and_rises_when_it_finishes() {
+    let ack = BenchAck::default();
+    let early = ack.admit(bucket(1), b"k").unwrap();
+    assert_eq!(
+        ack.window_floor(100),
+        0,
+        "admitted before any pass: nothing due"
+    );
+    ack.finish(&early);
+    assert_eq!(
+        ack.window_floor(150),
+        150,
+        "no unfinished ticket: the pass's TSO"
+    );
+    let t = ack.admit(bucket(1), b"k").unwrap();
+    assert_eq!(ack.window_floor(200), 150, "held at the ticket's floor");
+    assert_eq!(
+        ack.window_floor(300),
+        150,
+        "still held while it is unpublished"
+    );
+    ack.finish(&t);
+    assert_eq!(ack.window_floor(310), 310, "released once it finishes");
+}
+
+/// S6.23 (q81): the publication lag's quantiles are bucket upper bounds (never below the true value, at most 2x
+/// above), capped at the largest lag; nothing counted answers none; an absurd lag lands in the last bucket.
+#[test]
+fn the_publication_lag_answers_bounded_quantiles() {
+    use super::bench_ack::PublicationLag;
+    let lag = PublicationLag::default();
+    assert_eq!(lag.quantile_us(500), None);
+    assert_eq!(lag.count(), 0);
+    for _ in 0..99 {
+        lag.record(Duration::from_micros(1_000));
+    }
+    lag.record(Duration::from_secs(1));
+    assert_eq!(lag.count(), 100);
+    // 1,000 µs is in [512, 1024): its upper bound 1,023
+    assert_eq!(lag.quantile_us(500), Some(1_023));
+    assert_eq!(lag.quantile_us(990), Some(1_023));
+    // the slowest one: its bucket's bound capped at the max
+    assert_eq!(lag.quantile_us(1000), Some(1_000_000));
+    assert_eq!(lag.max_us(), 1_000_000);
+    // never below the true value, at most 2x above
+    for us in [0u64, 1, 2, 3, 1_000, 65_536, 999_999] {
+        let one = PublicationLag::default();
+        one.record(Duration::from_micros(us));
+        let q = one.quantile_us(500).unwrap();
+        assert!(q >= us && q <= us.max(1) * 2, "{us} µs answered {q}");
+    }
+    lag.record(Duration::MAX);
+    assert_eq!(lag.count(), 101);
+    assert_eq!(lag.max_us(), u64::MAX);
+}
+
+/// A versioning read a fallback test must never make.
+fn no_read(why: &str) -> Result<Vec<(Vec<u8>, i32)>, nv_stx_errors::NvStxError> {
+    panic!("{why}")
+}
+
+/// The namespace a versioning read is asked for in the fallback tests.
+fn ns(b: u8) -> nv_stx_types::NamespaceScope {
+    nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([b; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([b.wrapping_add(1); 16]).unwrap(),
+    }
+}
+
+/// S1.23 P3b-2 S6, DENY (the shared versioning rule, `OneSyncFallback::read_versioning`, which the bed's and the product
+/// start's fallbacks both run): one-sync on and a bucket versioning that cannot be read, because the metadata store
+/// refuses the read, the read does not answer within its bound, or a bucket record's ID does not parse, sends every PUT
+/// of the process to two-sync (no early place for any bucket), never a refused start. PRESERVE on the same inputs: a
+/// readable, all-unversioned answer keeps one-sync for every bucket; a versioned bucket takes two-sync alone; one-sync
+/// off reads nothing.
+#[test]
+fn one_sync_falls_back_when_versioning_is_unreadable() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let bound = Duration::from_millis(50);
+    let unversioned = Versioning::Unversioned as i32;
+    let run = |answer: u8| {
+        let mut f = OneSyncFallback::default();
+        rt.block_on(
+            f.read_versioning(true, &[ns(1), ns(2)], bound, |n| async move {
+                match (answer, n == ns(2)) {
+                    // the store refuses the second namespace's read
+                    (0, true) => Err(nv_stx_errors::NvStxError::builder(
+                        nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                    )
+                    .build()),
+                    // the second namespace's read never answers
+                    (1, true) => std::future::pending().await,
+                    // a versioned bucket record whose ID is not 16 bytes (an unversioned one is never named)
+                    (2, true) => Ok(vec![(vec![2u8; 3], Versioning::Enabled as i32)]),
+                    // PRESERVE: a versioned bucket in the second namespace
+                    (3, true) => Ok(vec![(vec![2u8; 16], Versioning::Enabled as i32)]),
+                    _ => Ok(vec![(vec![n.tenant.as_bytes()[0]; 16], unversioned)]),
+                }
+            }),
+        );
+        let ack = object_meta_gate(None, true).expect("on");
+        f.apply(&ack);
+        (f, ack)
+    };
+    for (answer, why) in [
+        (0u8, "could not be read (MD_AUTHORITY_UNAVAILABLE)"),
+        (1, "was not read within"),
+        (2, "did not parse"),
+    ] {
+        let (f, ack) = run(answer);
+        let got = f
+            .process
+            .as_deref()
+            .unwrap_or_else(|| panic!("{answer}: two-sync for the process"));
+        assert!(got.contains(why), "{answer}: {got}");
+        for b in [1, 2, 3] {
+            assert!(
+                ack.admit(bucket(b), b"k").is_none(),
+                "{answer}: bucket {b} took an early place"
+            );
+        }
+    }
+    // PRESERVE: every namespace read, every bucket unversioned: one-sync for all
+    let (f, ack) = run(9);
+    assert_eq!((f.process.as_deref(), f.buckets.len()), (None, 0));
+    assert!(ack.admit(bucket(1), b"k").is_some() && ack.admit(bucket(2), b"k").is_some());
+    // PRESERVE: a readable versioned bucket takes two-sync alone
+    let (f, ack) = run(3);
+    assert_eq!(
+        (f.process.as_deref(), f.buckets.clone()),
+        (None, vec![bucket(2)])
+    );
+    assert!(ack.admit(bucket(2), b"k").is_none() && ack.admit(bucket(1), b"k").is_some());
+    // PRESERVE: one-sync off reads nothing and falls back to nothing
+    let mut off = OneSyncFallback::default();
+    rt.block_on(off.read_versioning(false, &[ns(1)], bound, |_| async {
+        no_read("read with one-sync off")
+    }));
+    assert!(off.process.is_none() && off.buckets.is_empty());
+}
+
+/// S1.23 P3b-2 S6, DENY: a product start with no signed catalog (no `holders[]`, so no exec server either) sends every
+/// PUT to two-sync with one-sync on, and reads nothing; with one-sync off nothing falls back. The multi-holder catalog
+/// (the single-node rule over a real signed catalog) is `catalog_source::tests::one_sync_falls_back_to_two_sync_on_a_
+/// multi_holder_catalog`. PRESERVE: the holders rule through `OneSyncFallback::of_holders`: a start that keeps no
+/// NodeWindow rows (a product's) falls back with more than one holder; q90 Q3: a bed's start, which keeps them, stays
+/// one-sync under the cross-node window; one holder, or one-sync off, never falls back.
+#[test]
+fn one_sync_falls_back_without_a_catalog_and_on_more_than_one_holder() {
+    use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let f = rt.block_on(catalog_fallback(
+        true,
+        &ProductStandIns::None,
+        Duration::from_millis(50),
+        |_| async { no_read("read without a catalog") },
+    ));
+    assert!(f.process.as_deref().is_some_and(|w| w.contains("catalog")));
+    let f = rt.block_on(catalog_fallback(
+        false,
+        &ProductStandIns::None,
+        Duration::from_millis(50),
+        |_| async { no_read("read with one-sync off") },
+    ));
+    assert!(f.process.is_none());
+    let two = OneSyncFallback::of_holders(true, 2, "the signed catalog", false);
+    assert!(
+        two.process
+            .as_deref()
+            .is_some_and(|w| w.contains("2 storage nodes") && w.contains("NodeWindow"))
+    );
+    // q90 Q3: the bed keeps its window, so more than one holder is no fallback there
+    assert!(
+        OneSyncFallback::of_holders(true, 2, "the bed source", true)
+            .process
+            .is_none()
+    );
+    for window in [false, true] {
+        assert!(
+            OneSyncFallback::of_holders(true, 1, "the signed catalog", window)
+                .process
+                .is_none()
+        );
+        assert!(
+            OneSyncFallback::of_holders(false, 2, "the signed catalog", window)
+                .process
+                .is_none()
+        );
+    }
 }
 
 /// A request deadline `d` from now.

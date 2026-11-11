@@ -18,6 +18,10 @@ rustix = { workspace = true, features = ["net"] }
 # `ChannelError::to_error` builds the registered `NvStxError` with the effect the failure had (SEAM-20 §3.7)
 nv-stx-errors = { workspace = true }
 
+[dev-dependencies]
+# Tests only: CT-EXT-09 reads schemas/records/ext-state-machines.v1.json (WP-D2-03 task 7)
+serde_json = { workspace = true }
+
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-16"]
 seams-consumed = ["SEAM-02", "SEAM-04", "SEAM-09", "SEAM-11", "SEAM-14", "SEAM-18", "SEAM-20"]

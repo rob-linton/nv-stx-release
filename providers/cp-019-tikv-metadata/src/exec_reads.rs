@@ -1,12 +1,14 @@
-//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3, the bed only): the facts nv-stx-storage's
+//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3; every build since S1.23 P3b-2, read-only):
+//! the facts nv-stx-storage's
 //! `ExecAuthority` answers SEAM-08 `Dispatch` admission from, read in **one** snapshot through the same
 //! [`PolicyStateStore`] port and value path `ReadPolicyState` uses. This is not an LB adapter operation: nothing here is
 //! reachable from nv-stx-lb, so INV-MD-34's closed set is unchanged.
 //!
 //! The caller (nv-stx-storage) runs the acceptance rule first: it reads nothing for a namespace the session peer is not
 //! authorized for (SEAM-08 §3.8 row 1). Every answer is for the asked scope only:
-//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36, the sealed fixture or the bed
-//!   source; never a product value) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
+//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36: the sealed fixture, the bed source
+//!   or a product build's [`ProductStandIns`](crate::catalog::ProductStandIns), whose `None` holds no namespace so the
+//!   caller refuses before any namespace read) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
 //!   as `ReadPolicyState` (§3.8 writes all S stripes in one transaction);
 //! - the endpoints: the stand-in's `(EndpointId, EndpointGeneration)` rows of that scope (OD-MD-29 item (1));
 //! - the bucket: BucketRecord `0x03` by ID under the scope's key, through the §3.5 owner check, answered only when its
@@ -31,11 +33,12 @@ use crate::authority::{TikvAuthority, TikvPolicySnapshot};
 use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, MdError, MetadataScope, NamespaceKey, ObjectHeadKey, PolicyStripeKey,
-    StripeScope, WriterLockKey,
+    BucketRecordKey, MdError, MetadataScope, MultipartUploadKey, NamespaceKey, ObjectHeadKey,
+    PolicyStripeKey, StripeScope, WriterLockKey,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
+use nv_stx_metadata::records::multipart::{MultipartUpload, UploadState};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{ObjectHead, PolicyStripe};
 use nv_stx_metadata::records::writer_lock::WriterLock;
@@ -43,6 +46,7 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
 use nv_stx_types::id::InternalGenerationId;
+use nv_stx_types::id::UploadId;
 use nv_stx_types::id::{BucketId, EndpointId};
 use nv_stx_types::name::ObjectKey;
 
@@ -183,6 +187,61 @@ pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
         }
     };
     Ok((facts, ts, order, lock))
+}
+
+/// q87 MP1 (one-sync UploadPart on one node): what a part's early answer needs of its upload, read in its view's
+/// snapshot at the part's `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartUploadFacts {
+    /// The checksum algorithm the upload requested at Create (SEAM-08 code; 0 = none).
+    pub checksum_alg: u32,
+}
+
+/// [`read_exec_facts_at`] for a one-sync UploadPart of `upload` under `key`: also the upload, read in the same
+/// snapshot. `None` when it is absent, another key's or not `Initiated`, or does not read (the part then takes the
+/// two-sync path, whose commit refuses it as before: fail-closed, never an early answer).
+///
+/// # Errors
+/// As [`read_exec_facts_at`].
+pub async fn read_part_facts_at<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    upload: UploadId,
+) -> Result<(ExecFacts, Option<u64>, Option<PartUploadFacts>), MdError> {
+    let mut snap = store.snapshot().await?;
+    let ts = snap.read_ts();
+    let mut snap = Prefetch::new(&mut snap);
+    let bucket_key = BucketRecordKey { bucket }.encode_in(scope)?;
+    let upload_key = MultipartUploadKey { bucket, upload }.encode_in(scope)?;
+    prime_view(
+        &mut snap,
+        scope,
+        vec![bucket_key, upload_key.clone()],
+        stand_ins.namespace_authority(scope).is_some(),
+        &[],
+    )
+    .await?;
+    let facts = facts_in(&mut snap, stand_ins, scope, Some(bucket)).await?;
+    // SEAM-03 INV-MD-05: the upload passes the §3.5 owner check like every answered row; any failure is no answer
+    let upload = match read_record::<MultipartUpload, _>(&mut snap, upload_key).await {
+        Ok(Some(u))
+            if u.key.as_slice() == key.as_bytes()
+                && matches!(u.upload_state(), Ok(UploadState::Initiated)) =>
+        {
+            Some(PartUploadFacts {
+                checksum_alg: u.checksum_alg,
+            })
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a part's upload does not read; the part takes two-sync");
+            None
+        }
+    };
+    Ok((facts, ts, upload))
 }
 
 /// The raw snapshot [`read_exec_facts_held`] read the view at, held so that the same request's object reads (the GET
@@ -598,7 +657,8 @@ async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
-    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture or the bed source)
+    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture, the bed source or the
+    // product catalog)
     let stand_in = stand_ins.namespace_authority(scope);
     let namespace = match stand_in {
         None => None,

@@ -315,6 +315,7 @@ fn b1_deny_a_write_waits_out_a_foreign_holder() {
             written: vec![head()],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,
@@ -364,6 +365,7 @@ fn b1_deny_a_forward_pd_clock_jump_cannot_shorten_the_wait() {
             written: vec![head()],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,
@@ -435,6 +437,7 @@ fn cross_node_write_is_never_served_stale(written: Vec<u8>) {
             written: vec![written],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,
@@ -712,6 +715,7 @@ fn pg_deny_a_commit_dropped_before_it_settled_still_marks_its_keys() {
             written: vec![bucket_record(), head()],
             wait: false,
             waited: Vec::new(),
+            unknown: false,
         }),
     );
     drop(pending);
@@ -744,6 +748,114 @@ fn pg_allow_marks_are_kept_only_while_a_populate_is_in_flight() {
     );
     drop(two);
     assert!(a.cache.lock().expect("lock").marks.is_empty());
+}
+
+/// The two ways a local write's outcome becomes unknown, through the commit path's own calls: its commit future dropped
+/// before it settled (`PendingRevoke`'s drop), and a commit that returned TiKV's `UndeterminedError`, settled by
+/// `PendingRevoke::settle_after` with that result (which classifies it, as `TikvTxn::commit` hands it over).
+fn unknown_outcome_write(a: &ReadLeases, dropped: bool, written: Vec<Vec<u8>>) {
+    let pending = PendingRevoke::new(
+        Some(a),
+        Some(Revoke {
+            written,
+            ..Revoke::default()
+        }),
+    );
+    if dropped {
+        drop(pending);
+    } else {
+        settled_with(pending, &Err(undetermined()));
+    }
+}
+
+/// The error of a commit TiKV left undetermined (the client's commit point classification).
+fn undetermined() -> tikv_client::Error {
+    tikv_client::Error::UndeterminedError(Box::new(tikv_client::Error::ColumnFamilyError(
+        "prewrite outcome unknown".into(),
+    )))
+}
+
+/// `pending` settled after its commit returned `outcome`, as `TikvTxn::commit` settles it.
+fn settled_with(pending: PendingRevoke<'_>, outcome: &Result<(), tikv_client::Error>) {
+    rt().block_on(pending.settle_after(outcome, None, WAIT));
+}
+
+#[test]
+fn mlu_deny_a_populate_begun_after_an_unknown_outcome_write_in_the_old_window_caches_nothing() {
+    // DENY (MED-1 of #1716): the write may still land after this process gave it up, so a populate that BEGINS after
+    // the give-up, inside what was the LEASE_TTL window, and reads the old value, never serves it: its entry over the
+    // written key is refused, for the head, a policy stripe and the bucket record alike
+    for dropped in [true, false] {
+        for written in [head(), stripe0(), bucket_record()] {
+            let a = ReadLeases::with_node(A, TTL);
+            unknown_outcome_write(&a, dropped, vec![written]);
+            let later = a.populate_start();
+            assert!(!insert_over_head_stripe_bucket(&a, &later, b"s"));
+            assert_eq!(a.len(), 0);
+            assert_eq!(
+                stat(&a, Stat::RefusedUnknown),
+                1,
+                "refused for the unknown outcome"
+            );
+        }
+    }
+    // the contrast: a commit whose outcome is known (committed, or a definite failure) settled the same way leaves a
+    // later populate cacheable (its own read sees the write, or there is none)
+    for known in [
+        Ok(()),
+        Err(tikv_client::Error::ColumnFamilyError("definite".into())),
+    ] {
+        let a = ReadLeases::with_node(A, TTL);
+        let pending = PendingRevoke::new(
+            Some(&a),
+            Some(Revoke {
+                written: vec![head()],
+                ..Revoke::default()
+            }),
+        );
+        settled_with(pending, &known);
+        let later = a.populate_start();
+        assert!(insert_over_head_stripe_bucket(&a, &later, b"s"));
+        assert_eq!(stat(&a, Stat::RefusedUnknown), 0);
+    }
+}
+
+#[test]
+fn mlu_allow_an_unknown_outcome_write_holds_only_its_own_keys_and_only_for_the_hold() {
+    // PRESERVE: an unknown-outcome write to another object's keys leaves the populate cached; once the hold has
+    // passed, a populate over the written key caches again, and the sticky marks are gone
+    let hold = Duration::from_millis(40);
+    let a = ReadLeases::with_node(A, TTL).with_unknown_hold(hold);
+    unknown_outcome_write(&a, true, vec![key(0x10, b"bucket/other-object")]);
+    let later = a.populate_start();
+    assert!(insert_over_head_stripe_bucket(&a, &later, b"s"));
+    drop(later);
+    unknown_outcome_write(&a, false, vec![head()]);
+    std::thread::sleep(hold + Duration::from_millis(10));
+    let after = a.populate_start();
+    assert!(insert_over_head_stripe_bucket(&a, &after, b"t"));
+    drop(after);
+    assert!(a.cache.lock().expect("lock").sticky.is_empty());
+    assert_eq!(stat(&a, Stat::RefusedUnknown), 0);
+}
+
+#[test]
+fn mlu_deny_sticky_marks_past_the_bound_refuse_every_populate_within_the_hold() {
+    // DENY (never dropped silently): past MARKS_MAX sticky marks, every populate that begins within the hold is
+    // refused, over the written keys and untouched keys alike
+    let a = ReadLeases::with_node(A, TTL);
+    let filler: Vec<Vec<u8>> = (0..=u32::try_from(MARKS_MAX).expect("fits"))
+        .map(|i| key(0x10, &i.to_be_bytes()))
+        .collect();
+    a.evict_attempted(&filler, true);
+    {
+        let c = a.cache.lock().expect("lock");
+        assert!(c.sticky.len() <= MARKS_MAX);
+        assert!(c.sticky_all.is_some());
+    }
+    let later = a.populate_start();
+    assert!(!insert_over_head_stripe_bucket(&a, &later, b"s"));
+    assert_eq!(stat(&a, Stat::RefusedUnknown), 1);
 }
 
 #[test]
@@ -1101,6 +1213,7 @@ fn r2b_deny_a_policy_change_overwrite_or_delete_is_seen_on_the_very_next_get() {
                 written: vec![written.clone()],
                 wait: true,
                 waited: Vec::new(),
+                unknown: false,
             },
             None,
             WAIT,
@@ -1315,6 +1428,7 @@ fn s46_deny_a_tag_write_is_never_answered_from_a_lease() {
             written: vec![t.clone()],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,

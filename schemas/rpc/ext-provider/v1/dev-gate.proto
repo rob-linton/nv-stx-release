@@ -37,6 +37,21 @@ message CommittedRequest {
   uint64 size = 3;                            // the object's length in bytes
   bytes content_type = 4;                     // empty = none sent
   repeated MetadataEntry user_metadata = 5;   // ascending by name
+  // Minor 5 (WP-D2-05 slice 1): set only by a host whose channel minor (the lower of its own and the provider's
+  // offer) is at least 5. A provider sends CommittedReply.output (tag 3) only in reply to a request with this set.
+  bool output_allowed = 6;
+}
+
+// Minor 5 (WP-D2-05 slice 1): one derived output, published by storage as a new object in the source object's bucket
+// (the family carries no bucket), under the binding's generated prefix. Bounds, checked by the provider before sending
+// and by the host before any publication work; out of bounds is a broken provider and nothing is published:
+// key a SEAM-02 ObjectKey (1..=1024 bytes) inside the generated prefix and never the source key; content_type at most
+// 256 bytes, no control characters (empty = none); body at most 1 MiB and the whole reply within the session's
+// max_body (which wins: with the default 256 KiB, an output is a little under 256 KiB).
+message DerivedOutput {
+  bytes key = 1;
+  bytes content_type = 2;
+  bytes body = 3;
 }
 
 // DISPATCH_RESULT body of object.committed. outcome: 1 ack, 2 author error (with reason); any other value is a
@@ -44,4 +59,59 @@ message CommittedRequest {
 message CommittedReply {
   uint32 outcome = 1;
   string reason = 2;                          // at most 256 bytes
+  // Minor 5 (WP-D2-05 slice 1): only with outcome 1, and only in reply to a request with output_allowed (tag 6);
+  // otherwise the host treats the reply as a broken provider.
+  DerivedOutput output = 3;
+}
+
+// Minor 2 (WP-D2-02 slice 2): method 0x0006 object.pre-publish, sent by storage at W5 on the exact candidate, before
+// the commit transaction opens (INV-EXT-17), and only on a bed whose `[dev_gate]` sets `pre_publish = true`. No body
+// handle (INV-EXT-32). DISPATCH body:
+message CandidateRequest {
+  bytes bucket = 1;                           // the bucket's canonical ID text
+  bytes key = 2;
+  uint64 size = 3;                            // the candidate's length in bytes
+  bytes content_type = 4;                     // empty = none sent
+  repeated MetadataEntry user_metadata = 5;   // ascending by name
+}
+
+// DISPATCH_RESULT body of object.pre-publish. outcome: 1 publish (with `metadata`, the worker's proposal as it
+// answered: the host rechecks and prefixes it before anything is written, INV-EXT-26), 2 deny, 3 indeterminate, 4
+// author error (each with `reason`); any other value fails closed at the host. A worker that missed its deadline or
+// crashed is a provider status (EXT_HOOK_TIMEOUT, EXT_WORKER_CRASHED), as for put.admit.
+message PrePublishReply {
+  uint32 outcome = 1;
+  string reason = 2;                          // at most 256 bytes
+  repeated MetadataEntry metadata = 3;        // outcome 1 only, in the worker's order
+}
+
+// Minor 3 (WP-D2-03 task 3): DISPATCH body of put.inspect (method 0x0002), M1 bounded inspection, answered by a
+// GateReply. SEAM-16 §3.19.5's one named exception to "bulk object bytes never in nvpv/1 bodies" (XO ruling (A),
+// owner nv-stx6, 9 November 2026): this family only, exactly one window (a whole PUT's first, at offset 0), at most
+// 65 536 bytes and never above the granted max_body, with its length and SHA-256; both sides refuse a window over the
+// bound (never truncate it), a `len` that is not the window's or a digest that does not match. Every other method of
+// the family refuses a body with a field it does not define. Local development, never isolation or performance
+// evidence. The worker leg stays nvwk/1 INVOKE + StreamWindow + DATA (§3.12).
+message InspectRequest {
+  bytes bucket = 1;                           // the bucket's canonical ID text
+  bytes key = 2;
+  uint64 size = 3;                            // the object's declared length in bytes
+  bytes content_type = 4;                     // empty = none sent
+  repeated MetadataEntry user_metadata = 5;   // ascending by name
+  uint64 offset = 6;                          // the window's logical byte offset (0 in M1)
+  uint32 len = 7;                             // the window's length; equals len(window)
+  bool eos = 8;                               // the window ends the object
+  bytes window_sha256 = 9;                    // SHA-256 of window, 32 bytes
+  bytes window = 10;                          // the window's bytes
+}
+
+// Minor 4 (WP-D2-03 task 3): DISPATCH body of multipart.part-ready (method 0x0004), answered by a GateReply. One
+// UploadPart after its records are durable and before its part commit; no part bytes. A body with a field this message
+// does not define, or a part number outside 1..=10000, is refused.
+message PartRequest {
+  bytes bucket = 1;                           // the bucket's canonical ID text
+  bytes key = 2;
+  bytes upload_id = 3;                        // the upload's canonical ID text
+  uint32 part_number = 4;                     // 1..=10000
+  uint64 size = 5;                            // the part's length in bytes
 }
