@@ -190,7 +190,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
      accounts disable <principal_id> --idempotency-key <key>\n          \
      me show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -477,9 +477,10 @@ pub(crate) enum Command {
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
     /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>]
-    /// [--cursor <cursor>]` (S4.2 c; `--content-type` S4.2 (d), through the bucket's Ready content-type index): `POST
-    /// /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
-    /// goes to stderr.
+    /// [--cursor <cursor>] [--count] [--facet <field>]...` (S4.2 c, f; `--content-type` S4.2 (d), through the
+    /// bucket's Ready content-type index; `--size-min`/`--size-max` S4.2 (h), inclusive byte bounds through the Ready
+    /// size index, hits in (size, key) order, never with `--content-type`): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
+    /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
@@ -1171,20 +1172,50 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
     }
 }
 
-/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; `None` when the body is not a
-/// page, and the raw body is printed instead.
+/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; then, when the page carries
+/// them (S4.2 f), a `COUNT` line and, per facet, a `FACET <field>` line with its VALUE COUNT rows. An inexact count
+/// or facet says `(at least: the search budget ended early)` or `(top 100)`. `None` when the body is not a page, and
+/// the raw body is printed instead.
 pub(crate) fn search_table(body: &[u8]) -> Option<String> {
     let v: nv_stx_mgmt_api::search::SearchPageView = serde_json::from_slice(body).ok()?;
-    let mut rows = vec![[
-        "KEY".to_owned(),
-        "SIZE".to_owned(),
-        "ETAG".to_owned(),
-        "LAST-MODIFIED-MS".to_owned(),
-    ]];
-    for h in v.hits {
-        rows.push([h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]);
+    let mut s = columns(
+        [
+            "KEY".to_owned(),
+            "SIZE".to_owned(),
+            "ETAG".to_owned(),
+            "LAST-MODIFIED-MS".to_owned(),
+        ],
+        v.hits
+            .into_iter()
+            .map(|h| [h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]),
+    );
+    if let Some(c) = v.count {
+        let note = if c.exact {
+            ""
+        } else {
+            " (at least: the search budget ended early)"
+        };
+        s.push_str(&format!("COUNT {}{note}\n", c.value));
     }
-    let mut w = [0usize; 4];
+    for f in v.facets {
+        let note = if f.exact {
+            ""
+        } else {
+            " (inexact: the budget ended early or top 100 shown)"
+        };
+        s.push_str(&format!("FACET {}{note}\n", f.field));
+        s.push_str(&columns(
+            ["VALUE".to_owned(), "COUNT".to_owned()],
+            f.values.into_iter().map(|x| [x.value, x.count.to_string()]),
+        ));
+    }
+    Some(s)
+}
+
+/// Rows under a header, each column as wide as its widest cell, two spaces apart.
+fn columns<const N: usize>(header: [String; N], rows: impl Iterator<Item = [String; N]>) -> String {
+    let rows: Vec<[String; N]> = core::iter::once(header).chain(rows).collect();
+    let mut w = [0usize; N];
     for r in &rows {
         for (wi, c) in w.iter_mut().zip(r) {
             *wi = (*wi).max(c.chars().count());
@@ -1196,7 +1227,7 @@ pub(crate) fn search_table(body: &[u8]) -> Option<String> {
         s.push_str(line.join("  ").trim_end());
         s.push('\n');
     }
-    Some(s)
+    s
 }
 
 /// One remote command.
@@ -1375,6 +1406,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
     let mut wait_flag = None;
     let mut content_type = None;
+    // S4.2 h: `search`'s size range
+    let (mut size_min, mut size_max) = (None, None);
+    // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
+    let (mut count, mut facets) = (false, Vec::new());
     // G2-R4: `system support-bundle create`'s file
     let mut output_file = None;
     // S1.7 PR-2: `plugins install`'s own options (with --idempotency-key)
@@ -1382,6 +1417,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if a == "--count" {
+            if count {
+                return Err("--count given twice".to_owned());
+            }
+            count = true;
+            continue;
+        }
+        if a == "--facet" {
+            let v = it
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "--facet needs a value".to_owned())?;
+            facets.push((*v).to_owned());
+            continue;
+        }
         if is_wait_flag(a) {
             if wait_flag.replace(a).is_some() {
                 return Err("--wait given twice".to_owned());
@@ -1431,6 +1481,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 continue;
             }
             "--content-type" => &mut content_type,
+            "--size-min" => &mut size_min,
+            "--size-max" => &mut size_max,
             "--output-file" => &mut output_file,
             "--instance" => &mut instance,
             "--expected-generation" => &mut expected_generation,
@@ -1631,6 +1683,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .ok_or_else(|| format!("--page-size {p} is not a decimal"))
                 })
                 .transpose()?;
+            // S4.2 h: each bound a canonical decimal u64 (the server refuses min above max)
+            let bound = |flag: &str, v: Option<&str>| {
+                v.map(|t| {
+                    nv_stx_mgmt_api::search::size_bound(t)
+                        .map(|_| t.to_owned())
+                        .ok_or_else(|| format!("{flag} {t} is not a decimal byte count"))
+                })
+                .transpose()
+            };
+            let (min, max) = (
+                bound("--size-min", size_min)?,
+                bound("--size-max", size_max)?,
+            );
+            let size = (min.is_some() || max.is_some())
+                .then_some(nv_stx_mgmt_api::search::SizeFilter { min, max });
             Command::Search(nv_stx_mgmt_api::search::SearchRequest {
                 tenant_id: t.to_owned(),
                 namespace_id: n.to_owned(),
@@ -1639,6 +1706,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 page_size,
                 cursor: cursor.map(str::to_owned),
                 content_type: content_type.map(str::to_owned),
+                want_count: count,
+                facets: facets.clone(),
+                size,
             })
         }
         (["system", "metrics"], None) => Command::SystemMetrics,
@@ -1768,7 +1838,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `system observability apply --file <sinks.json> [--if-match <generation>]`, \
                  `system observability show`, `config show`, `config export`, `me show`, \
                  `accounts list|create|disable`, \
-                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]` and `console bindings show <binding_id>`"
@@ -1799,11 +1869,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || namespace.is_some()
         || bucket.is_some()
         || prefix.is_some()
-        || content_type.is_some())
+        || content_type.is_some()
+        || size_min.is_some()
+        || size_max.is_some()
+        || count
+        || !facets.is_empty())
         && !matches!(command, Command::Search(_))
     {
         return Err(
-            "--tenant, --namespace, --bucket, --prefix and --content-type belong to `search` only"
+            "--tenant, --namespace, --bucket, --prefix, --content-type, --size-min, --size-max, --count and --facet belong to `search` only"
                 .to_owned(),
         );
     }

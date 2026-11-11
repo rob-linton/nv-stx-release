@@ -1429,8 +1429,36 @@
         "type": "object"
       },
       "SearchPage": {
-        "description": "One page of POST /v1/search in key order: nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
+        "description": "One page of POST /v1/search in key order ((size, key) order for a size search): nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
         "properties": {
+          "count": {
+            "description": "S4.2 f: present exactly when the request set want_count; over the hits the caller may read (SEAM-03 INV-MD-29). exact is false when the search budget ended the scan early",
+            "properties": { "exact": { "type": "boolean" }, "value": { "minimum": 0, "type": "integer" } },
+            "required": ["value", "exact"],
+            "type": "object"
+          },
+          "facets": {
+            "description": "S4.2 f: one facet per requested field, in the request's order, over the hits the caller may read",
+            "items": {
+              "properties": {
+                "exact": { "type": "boolean" },
+                "field": { "type": "string" },
+                "values": {
+                  "items": {
+                    "properties": { "count": { "minimum": 0, "type": "integer" }, "value": { "type": "string" } },
+                    "required": ["value", "count"],
+                    "type": "object"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                }
+              },
+              "required": ["field", "values", "exact"],
+              "type": "object"
+            },
+            "maxItems": 4,
+            "type": "array"
+          },
           "hits": {
             "items": {
               "properties": {
@@ -1447,7 +1475,7 @@
           },
           "next_cursor": { "type": ["string", "null"] },
           "watermark": {
-            "description": "An indexed (content_type) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "description": "An indexed (content_type or size) page's SEAM-03 IndexWatermark: what the hits reflect",
             "properties": {
               "frontier": {
                 "items": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
@@ -1476,10 +1504,39 @@
             "type": "string"
           },
           "cursor": { "pattern": "^([0-9a-f]{2}){1,4096}$", "type": "string" },
+          "facets": {
+            "description": "S4.2 f: facet fields, each named once; v1 serves content_type only (any other is ERR_FEATURE_DISABLED)",
+            "items": { "maxLength": 64, "minLength": 1, "type": "string" },
+            "maxItems": 4,
+            "type": "array",
+            "uniqueItems": true
+          },
           "key_prefix": { "maxLength": 1024, "type": "string" },
           "namespace_id": { "type": "string" },
           "page_size": { "maximum": 1000, "minimum": 1, "type": "integer" },
-          "tenant_id": { "type": "string" }
+          "size": {
+            "additionalProperties": false,
+            "description": "S4.2 (h): only objects whose size in bytes is in [min, max] (inclusive; min <= max), through the bucket's built-in size index, in (size, key) order; refused 503 MD_INDEX_NOT_READY unless that index is Ready; never together with content_type (ERR_FEATURE_DISABLED)",
+            "minProperties": 1,
+            "properties": {
+              "max": {
+                "description": "The largest size, inclusive; absent is unbounded",
+                "pattern": "^(0|[1-9][0-9]{0,19})$",
+                "type": "string"
+              },
+              "min": {
+                "description": "The smallest size, inclusive; absent is 0",
+                "pattern": "^(0|[1-9][0-9]{0,19})$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "tenant_id": { "type": "string" },
+          "want_count": {
+            "description": "S4.2 f: the page carries the count of the hits the caller may read, from its start",
+            "type": "boolean"
+          }
         },
         "required": ["tenant_id", "namespace_id", "bucket"],
         "type": "object"

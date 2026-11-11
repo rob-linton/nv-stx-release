@@ -26,11 +26,36 @@ use nv_stx_types::id::InstallationId;
 
 use super::updates::{append_record, desired, installed_with_op, patch, registry_action, view};
 use super::*;
-use crate::mgmt::providers::{
-    CP020, CP023, ProviderStatus, SupervisorConfig, start_hosted, start_set,
-};
+use crate::mgmt::providers::{CP023, ProviderSet, ProviderStatus, SupervisorConfig, run_set};
+use nv_stx_config::bootstrap::Providers;
+use nv_stx_config::provider_run::RunSource;
 
 const RM_KEY: &str = "ik_install_remove_0001";
+
+/// A provider set whose statuses are fixed, in `HOSTED` order (CP-023, CP-020), and that no supervisor writes while
+/// the run set does not name the instance: the removals' "mapped" checks read it through the packages store.
+fn fixed_providers(dir: &std::path::Path, statuses: [ProviderStatus; 2]) -> Arc<ProviderSet> {
+    let dir = dir.to_path_buf();
+    Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
+        )
+        .with_statuses(statuses),
+    )
+}
+
+/// The run set of the store's host journal with node.toml's interim `[providers]` hosting only CP-023 (S2.2 task
+/// 5d-a condition 2, the supervisor start set, is the run set's rule since 5d-b-1).
+fn runs_cp023(p: &PackageHost) -> Option<RunSource> {
+    let hosted = Providers {
+        hosted: vec![CP023.instance.to_owned()],
+    };
+    run_set(&*p.journal.lock().unwrap(), &hosted)
+        .unwrap()
+        .get(CP023.instance)
+        .copied()
+}
 
 /// `DELETE …/{target}` (the ID, with any query) with `token` and `key`.
 fn delete(
@@ -146,6 +171,8 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
     let (restricted, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
     let (id, _) = installed_with_op(&h, &admin);
+    // the create's UnitControl Start (S2.2 task 5d-b-1) is taken before the helper goes (see the revoked case)
+    assert_eq!(helper.verbs_after(3).len(), 3);
     drop(helper);
     let before = journal_frames(&h).len();
 
@@ -211,10 +238,13 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
     );
     assert_eq!(s, 202, "{r}");
     assert_eq!(installs(&h).len(), 3);
-    h.packages.as_ref().unwrap().set_providers(vec![
-        (CP023.instance, ProviderStatus::running_from(provider().0)),
-        (CP020.instance, ProviderStatus::not_installed()),
-    ]);
+    h.packages.as_ref().unwrap().set_providers(fixed_providers(
+        &d.0,
+        [
+            ProviderStatus::running_from(provider().0),
+            ProviderStatus::not_installed(),
+        ],
+    ));
     let journalled = journal_frames(&h).len();
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
     assert_eq!(
@@ -421,6 +451,9 @@ fn a_failed_or_revoked_installation_is_removed_and_a_pending_or_live_one_is_not(
     let v = json(&r);
     let op = v["operation"]["id"].as_str().unwrap().to_owned();
     assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    // the activation's UnitControl Start (S2.2 task 5d-b-1) is taken before the helper goes, so no install worker is
+    // left waiting on it (holding the store) when the test restarts the host
+    assert_eq!(helper.verbs_after(3).len(), 3);
     drop(helper);
     let revoked_id = v["installation_id"].as_str().unwrap().to_owned();
     // a floor whose CBOR encoding is easy to find: key 7, then uint 0x0102030405 (1b 00 00 00 01 02 03 04 05)
@@ -445,10 +478,13 @@ fn a_failed_or_revoked_installation_is_removed_and_a_pending_or_live_one_is_not(
         "the revoked record's key 7"
     );
     // DENY: an admitted provider session still runs from the revoked digest: 409, nothing journalled
-    h.packages.as_ref().unwrap().set_providers(vec![
-        (CP023.instance, ProviderStatus::running_from(provider().0)),
-        (CP020.instance, ProviderStatus::not_installed()),
-    ]);
+    h.packages.as_ref().unwrap().set_providers(fixed_providers(
+        &d.0,
+        [
+            ProviderStatus::running_from(provider().0),
+            ProviderStatus::not_installed(),
+        ],
+    ));
     let journalled = journal_frames(&h).len();
     let (s, _, r) = delete(
         &h,
@@ -838,20 +874,27 @@ fn the_same_digest_installs_again_after_its_installation_is_removed() {
         (last.installation_id.to_text(), last.state, last.generation),
         (again, InstallationState::Active, 2)
     );
+    // each activation is followed by its provider's UnitControl Start (S2.2 task 5d-b-1), queued after the operation
+    // settles
     assert_eq!(
-        helper.verbs(),
+        helper.verbs_after(6),
         [
             "install_release",
             "activate_generation",
+            "unit_control",
             "install_release",
-            "activate_generation"
+            "activate_generation",
+            "unit_control"
         ]
     );
 }
 
-/// Condition 2 (the supervisor start set, read at start). DENY: an instance whose latest `0x8032` record is `removed`
-/// is left out even though `[providers]` hosts it, so `start_hosted` starts no supervisor and reports it not
-/// installed. ALLOW: before the removal the hosted instance is in the set.
+/// Condition 2 (the supervisor start set; since 5d-b-1 the run set, at start and after every `0x8032` append). DENY:
+/// an instance whose current installation is `removed` is left out even though `[providers]` hosts it (never the
+/// node.toml fallback), so a provider set over the journal starts no supervisor and reports it not installed. ALLOW:
+/// before the removal, the active and enabled installation's instance is in the set from the journal. (A desired
+/// `disabled` installation is already out of the run set: 5d-b-1 plan decision 1, an instance runs iff its deciding
+/// record is active and enabled; 5d-a's start set, which filtered only `removed`, kept it.)
 #[test]
 fn a_removed_instance_is_not_in_the_supervisor_start_set() {
     let d = tmp("install-remove-start-set");
@@ -859,26 +902,34 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
     let h = install_host(&d.0, Duration::from_secs(10));
     let (_, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
-    let (id, _) = installed_and_disabled(&h, &admin);
+    let (id, _) = installed_with_op(&h, &admin);
     drop(helper);
     let p = Arc::clone(h.packages.as_ref().unwrap());
-    let hosted = |i: &str| i == CP023.instance;
-    // ALLOW: disabled, not removed: hosted and started
-    assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(
-        hosted,
-        |i| p.instance_removed(i),
-        |i| p.instance_revoked(i)
-    )(CP023.instance));
+    // ALLOW: active and enabled: in the run set from the journal
+    assert!(matches!(runs_cp023(&p), Some(RunSource::Journal { .. })));
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_disable_01"),
+        &id,
+        Some("\"r2\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(runs_cp023(&p), None);
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
     assert_eq!(s, 200, "{r}");
-    // DENY: removed
-    assert!(p.instance_removed(CP023.instance));
-    assert!(!p.instance_removed(CP020.instance));
-    let start = start_set(hosted, |i| p.instance_removed(i), |i| p.instance_revoked(i));
-    assert!(!start(CP023.instance));
-    let ([s23, s20, _], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
-    assert!(sups.is_empty());
+    // DENY: removed, though node.toml hosts it
+    assert_eq!(runs_cp023(&p), None);
+    let dir = d.0.clone();
+    let set = ProviderSet::new(
+        Providers {
+            hosted: vec![CP023.instance.to_owned()],
+        },
+        Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
+    );
+    set.reconcile(&p.journal);
+    let [s23, s20] = set.statuses();
     assert_eq!(
         (s23.get(), s20.get()),
         (
@@ -905,9 +956,11 @@ fn replaced_by_generation_2(h: &Arc<ClaimHost>) -> String {
     second.installation_id.to_text()
 }
 
-/// Two installations on one instance (pilot review HIGH 1): the start set follows the instance's current
-/// installation. ALLOW: removing a failed update, then removing the replaced, disabled installation, each leaves the
-/// instance in the start set while its current installation stands. DENY: removing the current one leaves it out.
+/// Two installations on one instance (pilot review HIGH 1): the start set (the run set) follows the instance's current
+/// installation, and so does the stop set (S2.2 task 5d-b). ALLOW: removing a failed update, then removing the
+/// replaced, disabled installation, each leaves the instance in the run set while its current installation stands,
+/// and puts nothing in the stop set. DENY: removing the current one leaves it out of the run set, and puts it in the
+/// stop set bound to that removal record.
 #[test]
 fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let d = tmp("install-remove-two-installs");
@@ -915,7 +968,23 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let h = install_host(&d.0, Duration::from_secs(10));
     let (_, admin) = tokens(&h);
     let p = Arc::clone(h.packages.as_ref().unwrap());
-    let hosted = |i: &str| i == CP023.instance;
+    let started = |p: &PackageHost| matches!(runs_cp023(p), Some(RunSource::Journal { .. }));
+    let stop_seq = |p: &PackageHost| {
+        crate::mgmt::providers::desired(&*p.journal.lock().unwrap(), &Providers::default())
+            .unwrap()
+            .1
+            .get(CP023.instance)
+            .copied()
+    };
+    // the oracle is the journal's own newest 0x8032 frame (the removal batch also holds its audit record)
+    let last_seq = |h: &Arc<ClaimHost>| {
+        journal_frames(h)
+            .iter()
+            .rev()
+            .find(|f| f.record_type == nv_stx_config::installation_record::RECORD_TYPE)
+            .unwrap()
+            .seq
+    };
     let helper = FakeHelper::start(&d.0, executes);
     let (first, _) = installed_with_op(&h, &admin);
     drop(helper);
@@ -935,12 +1004,8 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let failed = v["installation_id"].as_str().unwrap().to_owned();
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &failed);
     assert_eq!(s, 200, "{r}");
-    assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(
-        hosted,
-        |i| p.instance_removed(i),
-        |i| p.instance_revoked(i)
-    )(CP023.instance));
+    assert!(started(&p));
+    assert_eq!(stop_seq(&p), None);
     // replaced at generation 2; the first, disabled and removed, leaves the second running
     let second = replaced_by_generation_2(&h);
     let (s, _, r) = patch(
@@ -952,14 +1017,14 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
         &desired("disabled"),
     );
     assert_eq!(s, 202, "{r}");
+    // the first's disable leaves the second running and unstopped
+    assert!(started(&p));
+    assert_eq!(stop_seq(&p), None);
     let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0002"), &first);
     assert_eq!(s, 200, "{r}");
-    assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(
-        hosted,
-        |i| p.instance_removed(i),
-        |i| p.instance_revoked(i)
-    )(CP023.instance));
+    // the first's removal is the instance's newest record; still the second decides
+    assert!(started(&p));
+    assert_eq!(stop_seq(&p), None);
     // DENY: the current installation removed
     let (s, _, r) = patch(
         &h,
@@ -970,14 +1035,14 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
         &desired("disabled"),
     );
     assert_eq!(s, 202, "{r}");
+    // desired disabled: out of the run set, and stopped bound to the disable record (XO ruling: disabled stops)
+    assert!(!started(&p));
+    assert_eq!(stop_seq(&p), Some(last_seq(&h)));
     let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0003"), &second);
     assert_eq!(s, 200, "{r}");
-    assert!(p.instance_removed(CP023.instance));
-    assert!(!start_set(
-        hosted,
-        |i| p.instance_removed(i),
-        |i| p.instance_revoked(i)
-    )(CP023.instance));
+    assert!(!started(&p));
+    assert_eq!(runs_cp023(&p), None);
+    assert_eq!(stop_seq(&p), Some(last_seq(&h)));
 }
 
 /// Two installations on one instance (pilot review HIGH 2): a desired-state change of a replaced installation never
@@ -1052,14 +1117,20 @@ fn a_provider_running_from_the_release_pins_its_staged_artifact_after_the_instal
     let (_, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
     let (id, _) = installed_and_disabled(&h, &admin);
+    // the create's UnitControl Start (S2.2 task 5d-b-1) is taken before the helper goes, so no install worker is left
+    // waiting on it (holding the store) when the test restarts the host
+    assert_eq!(helper.verbs_after(3).len(), 3);
     drop(helper);
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
     assert_eq!(s, 200, "{r}");
     // a provider on another instance runs from the release: the digest is mapped, whatever the instance
-    h.packages.as_ref().unwrap().set_providers(vec![
-        (CP023.instance, ProviderStatus::not_installed()),
-        (CP020.instance, ProviderStatus::running_from(provider().0)),
-    ]);
+    h.packages.as_ref().unwrap().set_providers(fixed_providers(
+        &d.0,
+        [
+            ProviderStatus::not_installed(),
+            ProviderStatus::running_from(provider().0),
+        ],
+    ));
     let journalled = journal_frames(&h).len();
     let (s, r) = delete_staged(&h, &admin, "ik_staged_remove_0001", &provider());
     assert_eq!(
