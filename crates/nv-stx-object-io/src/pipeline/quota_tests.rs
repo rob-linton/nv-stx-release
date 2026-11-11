@@ -465,12 +465,11 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             generation: c.put.generation,
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
-            // main's S4.2 (h) field: no built-in index here
-            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             versioning: None,
             marker_generation: None,
             withdraw: &[],
+            removed_event_id: None,
         },
     ));
     assert!(out.is_ok(), "{out:?}");
