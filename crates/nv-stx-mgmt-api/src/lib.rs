@@ -22,6 +22,8 @@ pub mod console;
 pub mod dev;
 /// Discovery bodies (SEAM-17 §3.11, §3.25): capabilities, readiness and the served OpenAPI document.
 pub mod discovery;
+/// The node's administrative event stream (SEAM-17 §3.12 Evidence row): `GET /v1/events`, `text/event-stream`.
+pub mod events;
 pub mod footprint;
 pub mod generated;
 pub mod health;
@@ -29,7 +31,12 @@ pub mod health;
 pub mod idempotency;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
+/// The node's inventory view (SEAM-17 §3.12; SEAM-11 §3.5 `NodeInventoryReport`):
+/// `GET /v1/system/nodes/{node_id}/inventory`.
+pub mod inventory;
 pub mod jcs;
+/// The node agent's own `nvstx.log.v1` log (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4): `GET /v1/system/logs`.
+pub mod logs;
 pub mod meta;
 /// The node's system-scope metrics (SEAM-17 §3.12, the M1 row; SEAM-18 §3.11, §3.29): `GET /v1/system/metrics`.
 pub mod metrics;
@@ -46,6 +53,9 @@ pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+/// The node's package staging reservations (SEAM-17 §3.12 node routes):
+/// `GET /v1/system/nodes/{node_id}/reservations`.
+pub mod reservations;
 // WP-D1-18 slice 1a: the 0x8012 RecoveryPolicy payload and the policy route's wire types (SEAM-17 §3.19)
 pub mod recovery;
 /// The node's resource policy view (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`):
@@ -58,6 +68,8 @@ pub mod route;
 pub mod scc;
 /// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
 pub mod search;
+/// The node-local support bundle (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21): `POST /v1/system/support-bundles`.
+pub mod support_bundle;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.
 pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.

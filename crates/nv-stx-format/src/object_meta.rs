@@ -31,10 +31,24 @@
 //! | 2 | `tag_count` (0..=10): the `x-amz-tagging` set's size |
 //! | … | v1's variable parts in v1's order (`etag`, `key`, `content_type`, `principal`, the metadata entries), then per tag `key_len u16` (1..=128), `value_len u16` (0..=256), `key`, `value`, in the PUT's order, then the records |
 //!
-//! A decoder accepts v1 (no audit fields, no tags: an empty tag set) and v2; any other version is
-//! `PF_FORMAT_UNSUPPORTED`, and so is a v2 tag section out of its bounds. The codec applies no tag-set dedup or order
-//! rule (the lb refuses a duplicate key; the publication applies the tag-set rule). The writer writes v2 when
-//! [`ObjectMetaV1::audit`] is `Some`, v1 when it is `None`; a tag set needs v2.
+//! Value layout v3 (q87 MP1, one-sync UploadPart on one node; XO GO of 10 November 2026): v2 with `version` = 3 and
+//! the part section right after `tag_count` (26 bytes plus the checksum value):
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 16 | `upload_id`: the multipart upload's SEAM-02 canonical bytes, never all zero |
+//! | 4 | `part_number` (1..=10,000) |
+//! | 4 | `checksum_alg`: the part's verified checksum algorithm (SEAM-08 code; 0 = none) |
+//! | 2 | `checksum_len` (0..=64; 0 when `checksum_alg` is 0) |
+//! | … | `checksum`: the value the lb matched, stored with the part for the Complete to compare |
+//!
+//! A v3 value is an UploadPart's: `key` is the upload's key, and the replay commits the part row, never a head.
+//!
+//! A decoder accepts v1 (no audit fields, no tags: an empty tag set), v2 and v3; any other version is
+//! `PF_FORMAT_UNSUPPORTED`, and so is a v2 tag section or a v3 part section out of its bounds. The codec applies no
+//! tag-set dedup or order rule (the lb refuses a duplicate key; the publication applies the tag-set rule). The writer
+//! writes v3 when [`ObjectMetaV1::part`] is `Some` (which needs the audit fields), v2 when [`ObjectMetaV1::audit`] is
+//! `Some`, v1 when it is `None`; a tag set needs v2.
 
 use crate::error::FormatError;
 use crate::locator::{LOCATOR_LEN, RecordLocatorV1, decode_locator, encode_locator};
@@ -44,7 +58,12 @@ pub const TLV_OBJECT_META: u16 = 0x0008;
 const MAGIC: &[u8; 8] = b"NVXOMETA";
 const VERSION_V1: u16 = 1;
 const VERSION_V2: u16 = 2;
+const VERSION_V3: u16 = 3;
 const STATE_COMMITTED: u8 = 1;
+/// The largest S3 part number.
+pub const MAX_PART_NUMBER: u32 = 10_000;
+/// The longest part checksum value, in bytes (SHA-256's is 32).
+pub const MAX_PART_CHECKSUM: usize = 64;
 /// The fixed part of a v1 value (156 bytes); a value is at least this long.
 pub const FIXED_V1: usize = 8 + 2 + 1 + 5 + 16 * 4 + 8 * 4 + 32 + 2 * 6;
 /// The fixed part of a v2 value, the form a PUT writes (190 bytes: v1 plus `request_id`, `audit_event_id` and
@@ -80,6 +99,28 @@ pub struct MetaAudit {
     pub audit_event_id: [u8; 16],
 }
 
+/// The v3 part section: the record is one UploadPart of this upload (q87 MP1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaPart {
+    /// The upload's SEAM-02 canonical bytes, never all zero.
+    pub upload_id: [u8; 16],
+    /// 1..=[`MAX_PART_NUMBER`].
+    pub part_number: u32,
+    /// The part's verified checksum algorithm (SEAM-08 code; 0 = none).
+    pub checksum_alg: u32,
+    /// Its value (0..=[`MAX_PART_CHECKSUM`] bytes; empty when `checksum_alg` is 0).
+    pub checksum: Vec<u8>,
+}
+
+impl MetaPart {
+    fn in_bounds(&self) -> bool {
+        self.upload_id != [0; 16]
+            && (1..=MAX_PART_NUMBER).contains(&self.part_number)
+            && self.checksum.len() <= MAX_PART_CHECKSUM
+            && (self.checksum_alg != 0 || self.checksum.is_empty())
+    }
+}
+
 /// The decoded `OBJECT_META` value (v1 or v2). Its presence in a CRC-verified header is the commit mark.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObjectMetaV1 {
@@ -105,6 +146,8 @@ pub struct ObjectMetaV1 {
     pub carrier_is_object: bool,
     /// v2 only: the T1 event's request and event IDs (`None`: a v1 value, written before E3).
     pub audit: Option<MetaAudit>,
+    /// v3 only: the UploadPart this record is (`None`: an object PUT).
+    pub part: Option<MetaPart>,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -116,6 +159,7 @@ impl core::fmt::Debug for ObjectMetaV1 {
             .field("records", &self.records.len())
             .field("tags", &self.tags.len())
             .field("v2", &self.audit.is_some())
+            .field("part", &self.part)
             .finish_non_exhaustive()
     }
 }
@@ -136,6 +180,12 @@ impl ObjectMetaV1 {
         // a tag set rides v2 only: a v1 value has no tag section, so its tags would be lost on decode
         if !self.tags.is_empty() && self.audit.is_none() {
             return Err(FormatError::LengthOverflow("OBJECT_META tags need v2"));
+        }
+        // a part section rides v3 only, which carries the v2 audit fields
+        if let Some(p) = &self.part
+            && (self.audit.is_none() || !p.in_bounds())
+        {
+            return Err(FormatError::LengthOverflow("OBJECT_META part section"));
         }
         if self.tags.len() > MAX_TAGS
             || self
@@ -160,10 +210,10 @@ impl ObjectMetaV1 {
         }
         let mut v = Vec::with_capacity(FIXED + 256);
         v.extend_from_slice(MAGIC);
-        let version = if self.audit.is_some() {
-            VERSION_V2
-        } else {
-            VERSION_V1
+        let version = match (&self.part, &self.audit) {
+            (Some(_), _) => VERSION_V3,
+            (None, Some(_)) => VERSION_V2,
+            (None, None) => VERSION_V1,
         };
         v.extend_from_slice(&version.to_le_bytes());
         v.push(STATE_COMMITTED);
@@ -193,6 +243,13 @@ impl ObjectMetaV1 {
             v.extend_from_slice(&a.request_id);
             v.extend_from_slice(&a.audit_event_id);
             v.extend_from_slice(&len16(self.tags.len(), "tag count")?);
+        }
+        if let Some(p) = &self.part {
+            v.extend_from_slice(&p.upload_id);
+            v.extend_from_slice(&p.part_number.to_le_bytes());
+            v.extend_from_slice(&p.checksum_alg.to_le_bytes());
+            v.extend_from_slice(&len16(p.checksum.len(), "part checksum")?);
+            v.extend_from_slice(&p.checksum);
         }
         v.extend_from_slice(&self.etag);
         v.extend_from_slice(&self.key);
@@ -238,10 +295,11 @@ impl ObjectMetaV1 {
         if r.take(8)? != MAGIC {
             return Err(bad);
         }
-        // SEAM-04 INV-PF-04: v1 and v2 only; an unknown version is never read as either
-        let v2 = match r.u16()? {
-            VERSION_V1 => false,
-            VERSION_V2 => true,
+        // SEAM-04 INV-PF-04: v1, v2 and v3 only; an unknown version is never read as any of them
+        let (v2, v3) = match r.u16()? {
+            VERSION_V1 => (false, false),
+            VERSION_V2 => (true, false),
+            VERSION_V3 => (true, true),
             _ => return Err(bad),
         };
         if r.take(1)? != [STATE_COMMITTED] {
@@ -293,6 +351,29 @@ impl ObjectMetaV1 {
         } else {
             (None, 0)
         };
+        let part = if v3 {
+            let upload_id = r.id()?;
+            let part_number = u32::from_le_bytes(r.arr::<4>()?);
+            let checksum_alg = u32::from_le_bytes(r.arr::<4>()?);
+            let len = usize::from(r.u16()?);
+            if len > MAX_PART_CHECKSUM {
+                return Err(bad);
+            }
+            let p = MetaPart {
+                upload_id,
+                part_number,
+                checksum_alg,
+                checksum: r.take(len)?.to_vec(),
+            };
+            // SEAM-04 INV-PF-04: a zero upload, a part number out of 1..=10,000 or a checksum out of its bounds is
+            // unsupported, never clamped
+            if !p.in_bounds() {
+                return Err(bad);
+            }
+            Some(p)
+        } else {
+            None
+        };
         let etag = r.take(usize::from(etag_len))?.to_vec();
         let key = r.take(usize::from(key_len))?.to_vec();
         let content_type = r.take(usize::from(ct_len))?.to_vec();
@@ -341,6 +422,7 @@ impl ObjectMetaV1 {
             records,
             carrier_is_object,
             audit,
+            part,
         })
     }
 }
@@ -422,6 +504,7 @@ mod tests {
                 request_id: [0x52; 16],
                 audit_event_id: [0xA3; 16],
             }),
+            part: None,
         }
     }
 
@@ -694,5 +777,88 @@ mod tests {
         assert!(matches!(m.encode(), Err(FormatError::LengthOverflow(_))));
         m.key.clear();
         assert!(m.encode().is_err());
+    }
+
+    fn a_part(upload_id: [u8; 16], part_number: u32, alg: u32, checksum: Vec<u8>) -> MetaPart {
+        MetaPart {
+            upload_id,
+            part_number,
+            checksum_alg: alg,
+            checksum,
+        }
+    }
+
+    /// q87 MP1: a v3 value carries the part section (upload, number, checksum algorithm, length, value) right after
+    /// `tag_count` and round-trips, with and without a checksum; a part without the audit fields, a zero upload, a
+    /// part number out of 1..=10,000, a checksum over 64 bytes or one with algorithm 0 is refused at encode and
+    /// unsupported at decode; a v2 value decodes with no part.
+    #[test]
+    fn mp1_a_v3_value_carries_its_part_and_out_of_bound_parts_are_unsupported() {
+        let mut m = tagged(Vec::new());
+        m.part = Some(a_part([0x11; 16], MAX_PART_NUMBER, 2, vec![0xC5; 4]));
+        let v = m.encode().expect("v3 encodes");
+        assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V3);
+        assert_eq!(&v[FIXED..FIXED + 16], &[0x11; 16]);
+        assert_eq!(&v[FIXED + 16..FIXED + 20], &MAX_PART_NUMBER.to_le_bytes());
+        assert_eq!(&v[FIXED + 20..FIXED + 24], &2u32.to_le_bytes());
+        assert_eq!(&v[FIXED + 24..FIXED + 26], &4u16.to_le_bytes());
+        assert_eq!(&v[FIXED + 26..FIXED + 30], &[0xC5; 4]);
+        assert_eq!(ObjectMetaV1::decode(&v).expect("v3 decodes"), m);
+        let mut none = m.clone();
+        none.part = Some(a_part([0x11; 16], 1, 0, Vec::new()));
+        let nv = none.encode().expect("v3 with no checksum");
+        assert_eq!(ObjectMetaV1::decode(&nv).expect("decodes"), none);
+        let v2 = tagged(Vec::new()).encode().expect("v2");
+        assert_eq!(u16::from_le_bytes([v2[8], v2[9]]), VERSION_V2);
+        assert_eq!(ObjectMetaV1::decode(&v2).expect("v2").part, None);
+        for (upload_id, part_number, what) in [
+            ([0; 16], 1, "zero upload"),
+            ([0x11; 16], 0, "part 0"),
+            ([0x11; 16], MAX_PART_NUMBER + 1, "part 10,001"),
+        ] {
+            let mut bad = v.clone();
+            bad[FIXED..FIXED + 16].copy_from_slice(&upload_id);
+            bad[FIXED + 16..FIXED + 20].copy_from_slice(&part_number.to_le_bytes());
+            assert!(
+                matches!(ObjectMetaV1::decode(&bad), Err(FormatError::Unsupported(_))),
+                "{what} at decode"
+            );
+            let mut e = m.clone();
+            e.part = Some(a_part(upload_id, part_number, 2, vec![0xC5; 4]));
+            assert!(e.encode().is_err(), "{what} at encode");
+        }
+        // a value with algorithm 0, and a value over 64 bytes
+        let mut alg0 = v.clone();
+        alg0[FIXED + 20..FIXED + 24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            matches!(
+                ObjectMetaV1::decode(&alg0),
+                Err(FormatError::Unsupported(_))
+            ),
+            "a checksum value under algorithm 0 at decode"
+        );
+        let mut e = m.clone();
+        e.part = Some(a_part([0x11; 16], 1, 0, vec![1]));
+        assert!(
+            e.encode().is_err(),
+            "a checksum value under algorithm 0 at encode"
+        );
+        e.part = Some(a_part([0x11; 16], 1, 4, vec![1; MAX_PART_CHECKSUM + 1]));
+        assert!(e.encode().is_err(), "a 65-byte checksum at encode");
+        let mut long = v.clone();
+        long[FIXED + 24..FIXED + 26].copy_from_slice(&65u16.to_le_bytes());
+        assert!(
+            ObjectMetaV1::decode(&long).is_err(),
+            "a 65-byte checksum at decode"
+        );
+        let mut no_audit = m.clone();
+        no_audit.audit = None;
+        assert!(no_audit.encode().is_err(), "a part needs v3's audit fields");
+        let mut short = v;
+        short.truncate(FIXED + 10);
+        assert!(
+            ObjectMetaV1::decode(&short).is_err(),
+            "truncated part section"
+        );
     }
 }
