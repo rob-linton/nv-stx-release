@@ -14,7 +14,7 @@ use crate::remote::EXIT_USAGE;
 const PO: &str = "po_00000000000000000000000001";
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const STAGED: &str =
-    r#"{"source_id":"po_00000000000000000000000001","reference":"core.nvx","state":"staged"}"#;
+    r#"{"source_id":"po_00000000000000000000000001","reference":"core.nvx","state":"cached"}"#;
 
 fn verb<'a>(extra: &[&'a str]) -> Vec<&'a str> {
     let mut v = vec![

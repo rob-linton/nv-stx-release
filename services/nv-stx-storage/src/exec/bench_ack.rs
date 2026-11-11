@@ -292,22 +292,6 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<
     Some(ack)
 }
 
-/// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
-/// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
-/// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,
-/// #1830, plus the in-transaction `0x1B` check). It is separate from [`cluster_window`] on purpose: q90 (#1830)
-/// removed the single-node rule this used to ride on, and this one must survive that (nv-stx5, 10 November 2026). `true`
-/// means the fallback applies.
-#[cfg(feature = "bed-config-source")]
-pub(crate) fn writer_lock_multi_node_fallback(
-    one_sync: bool,
-    acquire: bool,
-    holders: usize,
-) -> bool {
-    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock it was not drained for
-    one_sync && acquire && holders > 1
-}
-
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
 /// Superseded and does not publish it, which loses nothing only in an unversioned bucket (under S3 versioning that
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
@@ -1199,8 +1183,9 @@ impl Drop for KeyWriterFence {
 ///
 /// Scope: this storage node. The marks, places and commit clock this gate orders are this process's; with more than
 /// one storage node (q90, [`cluster_window`]) the other nodes' answered PUTs are ordered by [`cross_node_barrier`],
-/// which callers run after this fence, and writer-lock acquire keeps the process two-sync
-/// ([`writer_lock_multi_node_fallback`]) until S6.25 slice 2b. The start's crash replay runs before anything is served ([`replay_write_gate`]), so no writer races it.
+/// which callers run after this fence (a writer-lock change also checks the other nodes' window rows inside its
+/// transaction, S6.25 slice 2b: `super::writer_lock::lock_change`). The start's crash replay runs before anything is
+/// served ([`replay_write_gate`]), so no writer races it.
 ///
 /// `Ok(None)` with no `ack` (no early answers: nothing to order against).
 ///
@@ -1385,17 +1370,41 @@ pub(crate) fn cross_node_barrier(
     scope: &nv_stx_types::NamespaceScope,
     bucket: BucketId,
 ) -> bool {
+    cross_node_barrier_within(ack, scope, bucket, READ_BARRIER)
+}
+
+/// [`cross_node_barrier`] bounded by `bound` (at most [`READ_BARRIER`]): S6.25 slice 2b's lock change spends one bound,
+/// `min(READ_BARRIER, its deadline)`, over all its barrier rounds.
+pub(crate) fn cross_node_barrier_within(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+    bound: Duration,
+) -> bool {
     #[cfg(feature = "bed-config-source")]
     {
         ack.window
             .get()
-            .is_none_or(|w| w.hold_for(scope, bucket, READ_BARRIER, &std::thread::sleep))
+            .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
     }
     #[cfg(not(feature = "bed-config-source"))]
     {
-        let _ = (ack, scope, bucket);
+        let _ = (ack, scope, bucket, bound);
         true
     }
+}
+
+/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
+/// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
+/// window row read). `own` is this node's service identity, never its window: a node with no window of its own
+/// (two-sync at its start, or one-sync off) still drains the others, whose answered one-sync PUTs it cannot see
+/// (pilot review HIGH-1).
+pub(crate) fn lock_window(
+    own: nv_stx_types::id::NodeId,
+    holders: &[nv_stx_types::id::NodeId],
+) -> Option<(nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>)> {
+    let others: Vec<_> = holders.iter().copied().filter(|n| *n != own).collect();
+    (!others.is_empty()).then_some((own, others))
 }
 
 /// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's
