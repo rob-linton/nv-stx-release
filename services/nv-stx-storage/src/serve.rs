@@ -465,7 +465,7 @@ async fn first_tenant_step<A: nv_stx_metadata::authority::MetadataAuthority>(
     checked: &crate::product_start::Checked,
 ) -> Result<(), StartError> {
     // SEAM-13 INV-ID-01: the probe re-verifies the start's decision at the identity's clock immediately before the claim
-    crate::first_tenant::start(authority, &|| own.admitted_now(), checked)
+    crate::first_tenant::start(authority, &|| own.admitted_now().ok(), checked)
         .await
         .map(|_| ())
         .map_err(|e| {
@@ -1049,7 +1049,10 @@ async fn start_and_serve(
                 },
                 None => host,
             };
-            Some(Arc::new(host))
+            let host = Arc::new(host);
+            // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing
+            host.start_without_pool();
+            Some(host)
         }
         (Some(_), None) => {
             tracing::error!(

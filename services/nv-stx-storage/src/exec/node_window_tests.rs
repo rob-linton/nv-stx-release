@@ -13,8 +13,8 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
 use super::node_window::{
-    NodeWindows, PendingPlaces, ROW_HEARTBEAT, ROW_PERIOD, WindowPort, floor_now, saw_tso,
-    window_mark,
+    NodeWindows, PendingPlaces, ROW_HEARTBEAT, ROW_PERIOD, WindowPort, floor_now, own_rows_clear,
+    saw_tso, window_mark,
 };
 
 fn ns(n: u8) -> NamespaceScope {
@@ -594,4 +594,31 @@ fn q90_barrier_latency_unaffected_and_hot_bucket() {
     );
     assert!(c99 < Duration::from_millis(50));
     assert!(h99 <= ROW_PERIOD * 4);
+}
+
+/// E4c: a node with no pool of its own serves META reads only while its own row lists no bucket in any namespace.
+/// ALLOW: no row, or a row that lists nothing. DENY: a row that still lists a bucket (a crashed process that had a
+/// pool and owes its replay) keeps the node refused; a failed read is an error (retried), never a pass.
+#[test]
+fn e4c_a_pool_less_node_serves_only_when_its_own_rows_list_nothing() {
+    let empty = std::sync::Arc::new(MapPort::with(|_| {}));
+    assert!(own_rows_clear(&*empty, node(), &[ns(1), ns(2)]).unwrap());
+    let row = |buckets: Vec<Vec<u8>>| NodeWindow {
+        node: node().as_bytes().to_vec(),
+        s: 60,
+        mark: 40,
+        buckets,
+        epoch: 3,
+        seen: 0,
+    };
+    let drained = std::sync::Arc::new(MapPort::with(|i| {
+        i.rows.insert(ns(1), (row(vec![]), 4));
+    }));
+    assert!(own_rows_clear(&*drained, node(), &[ns(1), ns(2)]).unwrap());
+    let owed = std::sync::Arc::new(MapPort::with(|i| {
+        i.rows.insert(ns(2), (row(vec![vec![7; 16]]), 4));
+    }));
+    assert!(!own_rows_clear(&*owed, node(), &[ns(1), ns(2)]).unwrap());
+    let down = std::sync::Arc::new(MapPort::with(|i| i.fail_read = true));
+    assert!(own_rows_clear(&*down, node(), &[ns(1)]).is_err());
 }

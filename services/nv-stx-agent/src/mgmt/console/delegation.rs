@@ -96,7 +96,8 @@ pub(crate) enum ConsoleOp {
 }
 
 /// A node route call that passed the §3.12 checks: the route's method and path, the request's `operation_key` (the
-/// route's `Idempotency-Key`), its allowlisted headers and its body.
+/// route's `Idempotency-Key`), its allowlisted headers (plus key 10 `expected_revision` as `if-match`, S2.2 task 5b)
+/// and its body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HttpCall {
     pub(crate) method: &'static str,
@@ -125,7 +126,8 @@ const fn proto_group(g: ChannelGroup) -> ActionGroup {
 }
 
 /// Check 6 for a node route `row` requested under `group`. The row must be channel-delegable, not `dev_only`, and
-/// under exactly that group. An upload (`uploads`) may also go under `core_upgrade`. A `dev`-group row additionally
+/// under exactly that group. An upload or a staged-artifact removal (`uploads`: a route whose group follows the
+/// artifact kind) may also go under `core_upgrade`. A `dev`-group row additionally
 /// needs `dev`, meaning `channel.dev` negotiated on a `pdk` binding: the gate a `dev.*` named op passes, applied fail
 /// closed.
 pub(crate) fn node_route_delegable(
@@ -286,8 +288,12 @@ impl SessionAuth {
                 return Err(con::CON_AUTHORITY_MISMATCH);
             }
             // the uploads' group follows the artifact kind (SEAM-17 §3.14 ByArtifactKind): `core` → core_upgrade and
-            // every other kind → the registry's packages; dispatch checks the kind against the request's group
-            let uploads = path == UPLOADS_PATH || path.starts_with(&format!("{UPLOADS_PATH}/"));
+            // every other kind → the registry's packages; dispatch checks the kind against the request's group. S2.2
+            // task 5c (nv-stx6's ruling 5c-2): so does the staged-artifact removal's (`core` → core_upgrade, every
+            // other kind → the registry's installations)
+            let uploads = path == UPLOADS_PATH
+                || path.starts_with(&format!("{UPLOADS_PATH}/"))
+                || crate::mgmt::package::staged_remove::is_route(method.name(), path);
             if !node_route_delegable(row, req.action_group, uploads, self.dev) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
@@ -306,16 +312,22 @@ impl SessionAuth {
             if !read && req.operation_key.is_none() {
                 return Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED);
             }
+            let mut headers: Vec<(String, String)> = req
+                .headers
+                .iter()
+                .map(|(h, v)| (h.name().to_owned(), v.clone()))
+                .collect();
+            // S2.2 task 5b: key 10 is the route's If-Match (key 11's allowlist has no if-match, so it is the only one);
+            // a route that takes a precondition compares it to its revision, every other route ignores it
+            if let Some(r) = &req.expected_revision {
+                headers.push(("if-match".to_owned(), r.clone()));
+            }
             return Ok(ConsoleOp::Http(HttpCall {
                 method: method.name(),
                 path: path.clone(),
                 group: req.action_group,
                 operation_key: req.operation_key.clone(),
-                headers: req
-                    .headers
-                    .iter()
-                    .map(|(h, v)| (h.name().to_owned(), v.clone()))
-                    .collect(),
+                headers,
                 body: req.body.bytes().to_vec(),
             }));
         }

@@ -73,7 +73,7 @@
 //!   authority and a node verb only at node authority; `--ca-file` (a node's `MK`) is refused here. With no profile,
 //!   `--authority console --endpoint … --pin …` works on flags alone; without a pin there is no console connection.
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
-//!   [`load_token`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
+//!   [`load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2): the node verbs' rules, run by
 //!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
@@ -109,7 +109,7 @@ use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId};
 use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
-    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_bearer, output,
     parse_endpoint, problem_exit, transport_exit,
 };
 
@@ -241,6 +241,8 @@ pub(crate) enum ConsoleCommand {
     Sources(sources::SourcesCommand),
     /// `console packages import …` (WP-D3-29 task 2 slice 2; [`import`]).
     PackagesImport(import::ImportCommand),
+    /// `console operations show <op>` (WP-D3-29 task 2 slice 3a; [`operations`]).
+    OperationsShow(String),
 }
 
 impl ConsoleCommand {
@@ -411,6 +413,8 @@ pub(crate) fn parse_argv_with(
     // slice 2 (WP-D3-29): `console packages import`'s own options
     let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) =
         (None, None, None, None);
+    // slice 3a: the import's poll bound
+    let mut timeout_flag = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -465,6 +469,7 @@ pub(crate) fn parse_argv_with(
             "--reference" => &mut reference_flag,
             "--digest" => &mut digest_flag,
             "--size" => &mut size_flag,
+            "--timeout" => &mut timeout_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -604,7 +609,11 @@ pub(crate) fn parse_argv_with(
             reference_flag.take(),
             digest_flag.take(),
             size_flag.take(),
+            timeout_flag.take(),
         )?),
+        ["console", "operations", "show", op] => {
+            ConsoleCommand::OperationsShow(operations::parse(op)?)
+        }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -753,9 +762,10 @@ pub(crate) fn parse_argv_with(
         || reference_flag.is_some()
         || digest_flag.is_some()
         || size_flag.is_some()
+        || timeout_flag.is_some()
     {
         return Err(
-            "--source, --reference, --digest and --size belong to `console packages import` only"
+            "--source, --reference, --digest, --size and --timeout belong to `console packages import` only"
                 .to_owned(),
         );
     }
@@ -1042,13 +1052,13 @@ pub(crate) fn run(
     let token = match c
         .token_file
         .as_deref()
-        .map(|p| load_token(p, owned))
+        .map(|p| load_bearer(p, owned))
         .transpose()
     {
         Ok(t) => t,
-        Err(e) => {
+        Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
-            return EXIT_USAGE;
+            return code;
         }
     };
     let host = if c.host.contains(':') {
@@ -1180,6 +1190,9 @@ pub(crate) fn run(
         ConsoleCommand::PackagesImport(i) => {
             return import::run(c, i, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::OperationsShow(op) => {
+            return operations::show(c, op, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -1282,6 +1295,7 @@ mod grant_writes;
 mod groups;
 mod import;
 pub(crate) mod jobs;
+mod operations;
 mod sources;
 mod trust;
 

@@ -48,6 +48,7 @@ fn event(m: &mut MemPolicyStore, owner: &NamespaceScope, order: u64, p: u16) {
         policy_generation: 1,
         trace_id: Vec::new(),
         data: vec![7; 8],
+        bytes_through: None,
     };
     let key = k.encode_in(owner).unwrap();
     m.insert(key.clone(), encode_owned(owner, &key, &e).unwrap());
