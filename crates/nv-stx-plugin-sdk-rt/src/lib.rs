@@ -46,6 +46,15 @@ pub type WireCandidateFn = fn(&proto::CandidateInput) -> proto::hook_result::Res
 /// (WP-D2-03 task 3, M1 bounded inspection).
 pub type WireInspectFn = fn(&proto::InspectInput, &proto::StreamWindow, &[u8]) -> proto::Decision;
 
+/// A `config.options` callback on the wire (WP-D2-02 task 3): the broker's query in, a checked
+/// `ConfigCallbackResponse` page or a typed error out. The query carries no host handle, so the callback has no way to
+/// cause an effect (SEAM-16 INV-EXT-47).
+pub type WireOptionsFn = fn(&proto::ConfigCallbackRequest) -> proto::hook_result::Result;
+
+/// A `config.validate` callback on the wire (WP-D2-02 task 3): the broker's query in, a checked
+/// `ConfigCallbackResponse` verdict or a typed error out. No host handle, as for [`WireOptionsFn`] (INV-EXT-47).
+pub type WireValidateFn = fn(&proto::ConfigCallbackRequest) -> proto::hook_result::Result;
+
 /// The generated adapter around the author's handler, by hook kind.
 #[derive(Clone, Copy, Debug)]
 pub enum Handler {
@@ -59,17 +68,21 @@ pub enum Handler {
     Inspect(WireInspectFn),
     /// A synchronous part gate (`multipart.part-ready`, WP-D2-03 task 3), one UploadPart per invocation.
     Part(WirePartFn),
+    /// A `config.options` configuration callback (`#[callback("config.options")]`, WP-D2-02 task 3).
+    Options(WireOptionsFn),
+    /// A `config.validate` configuration callback (`#[callback("config.validate")]`, WP-D2-02 task 3).
+    Validate(WireValidateFn),
 }
 
 /// A `multipart.part-ready` gate on the wire: one UploadPart in, a decision out (WP-D2-03 task 3; M1: no part bytes).
 pub type WirePartFn = fn(&proto::PartInput) -> proto::Decision;
 
-/// One registered hook, emitted by `#[hook("…")]`.
+/// One registered hook or configuration callback, emitted by `#[hook("…")]` or `#[callback("…")]`.
 #[derive(Clone, Copy, Debug)]
 pub struct HookEntry {
-    /// Catalogued hook name.
+    /// Catalogued hook name, or the callback name (`config.validate`, `config.options`).
     pub hook: &'static str,
-    /// Catalogued hook code (SEAM-16 §3.9).
+    /// Catalogued hook code (SEAM-16 §3.9), or the callback code (0x0100-0x01FF).
     pub code: u16,
     /// The generated adapter around the author's handler.
     pub handler: Handler,
