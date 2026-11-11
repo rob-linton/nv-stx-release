@@ -71,8 +71,8 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
-// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule,
-// and the systemd worker launcher; wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
+// OD-DEP-06 (SEAM-19 §3.5): storage's pool of nvstx-worker@<uid>.service slots for the shared systemd unit control
+// and worker launcher (nv-stx-extension `systemd-units`); wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
 // extension host's worker pool later
 #[cfg_attr(
     not(feature = "dev-worker"),

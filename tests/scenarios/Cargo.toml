@@ -10,6 +10,10 @@ publish.workspace = true
 # D36 client SigV4 signer (src/sigv4.rs): HMAC-SHA256 and SHA-256 only, the one crypto provider (INV-WS-10)
 aws-lc-rs = { workspace = true }
 nv-stx-testkit = { workspace = true }
+# WP-D4-01 task 3 (src/lab_inventory.rs): the CT-DEP-43 preflight itself, `bom::BomExpectation` and `bom::preflight`
+# (SEAM-19 §3.27), so the lab-inventory record judges a card with the agent's comparison, never a copy. L1, which a
+# test-tier crate may name (SEAM-01 §3.3); nothing here enters a release graph.
+nv-stx-config = { workspace = true }
 # the strict `scenario.toml` v1 type (src/scenario/; WP-D1-09 task 1): `deny_unknown_fields` derives. serde with
 # `derive` is already in this crate's graph through nv-stx-testkit, so the edge adds no crate and no feature.
 serde = { workspace = true }
@@ -26,8 +30,11 @@ tokio-rustls = { workspace = true }
 # the D36 driver tests: ephemeral in-memory certificates for the loopback TLS sink
 rcgen = { workspace = true }
 # tests/ct_net_tls.rs (SEAM-12 0.5): real handshakes against nv-stx-net's tls.s3 server_config with the bed-file
-# CertResolver (INV-NET-37: a dev-dependency only, so the feature reaches no library, binary or release graph)
-nv-stx-net = { workspace = true, features = ["bed-file-identity"] }
+# CertResolver (INV-NET-37: a dev-dependency only, so the feature reaches no library, binary or release graph).
+# tests/lk_nts_client.rs (SEAM-06 CT-LK-45): the NTS-KE session (feature `nts`) and the sans-I/O NTS client of
+# nv-stx-locks against a local NTS server on loopback
+nv-stx-net = { workspace = true, features = ["bed-file-identity", "nts"] }
+nv-stx-locks = { workspace = true }
 # the provider-cost microbenchmark (examples/provider_cost.rs; D36): the software data-path providers and the key type
 # CP-011's calls take. A test-tier crate may reach any layer (SEAM-01 §3.3); nothing here enters a release graph.
 aws-lc-rs                    = { workspace = true }

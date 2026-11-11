@@ -530,6 +530,13 @@ are in §3.7 "Integrity alarms".
 
 [PROPOSED] (#1153, lane nv-stx3) **SEAM-18:** `con.binding.activated` 0x000B0002 and `con.binding.removed` 0x000B0003 with their details. `alg` is owed in the activated details (MED above).
 
+[PROPOSED] (#1664, WP-D1-01 S2.1; on main at f65aba775) **SEAM-18 §3.6, `con.binding.removed` 0x000B0003** also records a
+node-root unregister (SEAM-23 §3.7.3): action 14 (SEAM-17 `system.console_bindings.delete`), actor node-root, the
+request ID in field 12, and `ConBindingRemoved`'s unregister form, fields 5-8 (`from_state`, `credential_generation`,
+`unchanged`, `initiator` = 1 local), with an empty `claim_id` and `cause` 0. A claim failure keeps action 10, its
+`cause` 1-8 and fields 5-8 at 0. A repeat on a removed binding is one audit-only record with `unchanged` = true. The
+registry row's comment in `audit-kinds.v1.toml` still names only the claim-failure use (a code-side follow-up).
+
 [PROPOSED] (#1156, lane nv-stx3) **SEAM-18** (`audit-event.v1.proto`, the member table): `ConBindingActivated` gains 13 `alg_credential` and 14 `alg_desired_state`, each 1-64 ASCII graphic bytes, holding the success body's `alg` names.
 
 [PROPOSED] (#1303, WP-D1-01 T6b, lane nv-stx4; on main through combined B 6685fa674; nv-stx3's rulings as owner of
@@ -2791,4 +2798,5 @@ feed.
 | 1.0 | 9 November 2026 | `.yaml` registry mentions follow #1396 (f323dfcb3): metrics.v1.toml. §13 item 4's SEAM-03 and SEAM-03/09/12/15/21 rows name `metrics.v1.toml`; §3.11's S422-R1 note and the history rows keep their wording. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Merged #1254 (WP-D1-01 C1a) and #1287 (T5), on main through #1316 (6685fa674); nv-stx3's rulings as SEAM-18 and SEAM-23 owner, 8 November 2026: §3.6 "Console kinds and stream sets, as built": a kind row's `stream` is one class or a non-empty set (codegen `KindRow.streams`; the codec and `audit_ref.py` refuse a kind outside its set), the five `mgt.session.*` kinds are `["node", "console"]`; `con.binding.revoked`/`admin_removed` and `con.enrollment.grant_created`/`revoked`/`consumed`/`mismatch` (0x000B0005-0x000B000A, console, A1, details none) and `con.desired_state.updated` 0x000B000B (`ConDesiredStateUpdated` {from_revision, to_revision}); `LiveSource.console_id` field 4 (exactly one of `node_id`/`console_id`; C1 needs `console_id`); `MgtOrigin` 6 `http_console`. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | §3.6: console kinds `con.dev_session.started` 0x000B000C (details `none`, audit code 23) and `con.dev_session.invalidated` 0x000B000D (system actor, audit code 24) with `ConDevSessionInvalidated` {node_id, pinned_epoch, observed_epoch, observed_mode}, oneof member 720909 (#1303 WP-D1-01 T6b, lane nv-stx4, on main through combined B 6685fa674). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110 (#1664, f65aba775; SEAM-23 owner nv-stx3): §3.6 `con.binding.removed` 0x000B0003 also records a node-root console unregister: action 14, actor node-root, the request ID in field 12, `ConBindingRemoved` fields 5-8 (`from_state`, `credential_generation`, `unchanged`, `initiator` = 1 local), empty `claim_id`, `cause` 0; a repeat on a removed binding is one audit-only record with `unchanged`. The kind row's comment in `audit-kinds.v1.toml` still names only the claim-failure use (code-side follow-up). Clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

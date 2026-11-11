@@ -6,13 +6,15 @@
 //! 2. parses it ([`HelperRequest`]): the file must be `<request_id>.json`;
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it by the interim rule ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause
-//!    named in the result, and no systemctl call. `Stop` needs only the exact unit and a valid request (ruling (b));
-//!    `Start` also needs hosted, the admitted release, the persisted epoch and the instance's service account
-//!    (ruling (a): in the compiled table, present in `/etc/passwd` and `/etc/group`, uid and gid not 0);
-//! 5. acts: `Start` writes the socket and service drop-ins (the service's carries `User=` and `Group=`), then
-//!    `systemctl daemon-reload` and `systemctl start nv-stx-provider@cp-023.socket`; `Stop` runs
-//!    `systemctl stop nv-stx-provider@cp-023.socket` then `systemctl stop nv-stx-provider@cp-023.service`, and writes
-//!    no drop-in (the existing ones stay; the next `Start` rewrites them);
+//!    named in the result, and no systemctl call. The unit must be the socket of a row of the compiled table
+//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`).
+//!    `Stop` needs only that unit and a valid request (ruling (b)); `Start` also needs that instance hosted, its
+//!    admitted release, the persisted epoch and its service account (ruling (a): in the compiled table, present in
+//!    `/etc/passwd` and `/etc/group`, uid and gid not 0);
+//! 5. acts: `Start` writes the socket and service drop-ins (the service's carries `User=`, `Group=` and the row's
+//!    fixed environment), then `systemctl daemon-reload` and `systemctl start <socket>`; `Stop` runs
+//!    `systemctl stop <socket>` then `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the
+//!    next `Start` rewrites them);
 //! 6. writes `results/<request_id>.json` and records the request in the done ring (refusals too, so a re-delivered
 //!    request returns the same refusal).
 //!
@@ -28,9 +30,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_CP023_SOCKET_GROUP, INTERIM_CP023_SOCKET_USER, INTERIM_UNIT_CONTROL_INSTANCE,
-    INTERIM_UNIT_CONTROL_UNIT, MAX_BOOTSTRAP_BYTES, NodeBootstrap,
-    interim_provider_service_account,
+    InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap, interim_provider_service_account,
+    interim_provider_unit,
 };
 use nv_stx_config::core_layout::AGENT_HOME;
 use nv_stx_config::devmode::NEVER_ENTERED;
@@ -52,12 +53,13 @@ use crate::fsview::{self, Kind};
 use crate::install::{self, InstallPorts, NoFailpoints, Owners};
 use crate::prepare::{ChildStatus, MAX_ACCOUNT_FILE_BYTES, run_bounded};
 use crate::queue::{self, HELPER_REL, Refusal, Taken, errno};
-use crate::release::{self, CARD_STATE, CP023, ReleaseRoot};
+use crate::release::{self, CARD_STATE, ReleaseRoot};
 
 /// systemctl, by absolute path.
 pub(crate) const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
-/// The service unit the socket activates.
+/// CP-023's service unit (its row of the compiled table; kept for the tests).
+#[cfg(test)]
 pub(crate) const CP023_SERVICE: &str = "nv-stx-provider@cp-023.service";
 
 /// The runtime unit directory the drop-ins go beside (SEAM-19 §3.9: `/usr/local/lib/systemd/system/<unit>.d/`).
@@ -74,23 +76,23 @@ const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(60);
 /// The code of a request bound to an epoch that is no longer the persisted one (InstallRelease, ActivateGeneration).
 pub(crate) const MODE_EPOCH_STALE: &str = "DEP_MODE_EPOCH_STALE";
 
-/// The fixed systemctl calls; nothing else is ever run.
+/// The fixed systemctl calls, each on a unit of a compiled row; nothing else is ever run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     DaemonReload,
-    StartSocket,
-    StopSocket,
-    StopService,
+    StartSocket(&'static InterimProviderUnit),
+    StopSocket(&'static InterimProviderUnit),
+    StopService(&'static InterimProviderUnit),
 }
 
 impl Call {
     /// The argv, program first.
-    pub(crate) const fn argv(self) -> &'static [&'static str] {
+    pub(crate) fn argv(self) -> Vec<&'static str> {
         match self {
-            Self::DaemonReload => &[SYSTEMCTL, "daemon-reload"],
-            Self::StartSocket => &[SYSTEMCTL, "start", INTERIM_UNIT_CONTROL_UNIT],
-            Self::StopSocket => &[SYSTEMCTL, "stop", INTERIM_UNIT_CONTROL_UNIT],
-            Self::StopService => &[SYSTEMCTL, "stop", CP023_SERVICE],
+            Self::DaemonReload => vec![SYSTEMCTL, "daemon-reload"],
+            Self::StartSocket(u) => vec![SYSTEMCTL, "start", u.socket],
+            Self::StopSocket(u) => vec![SYSTEMCTL, "stop", u.socket],
+            Self::StopService(u) => vec![SYSTEMCTL, "stop", u.service],
         }
     }
 }
@@ -111,7 +113,7 @@ pub(crate) struct SystemSystemctl;
 impl Systemctl for SystemSystemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         // INV-DEP-34 helper: a fixed argv by absolute path, env_clear, stdin /dev/null, no shell
-        run_bounded(call.argv(), SYSTEMCTL_TIMEOUT)
+        run_bounded(&call.argv(), SYSTEMCTL_TIMEOUT)
             .map(|o| o.status)
             .map_err(|e| Refusal::transient(format!("systemctl: {e:?}")))
     }
@@ -447,6 +449,7 @@ pub(crate) enum Done {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Plan {
     Start {
+        unit: &'static InterimProviderUnit,
         release: ArtifactDigest,
         host_uid: u32,
         /// The service drop-in's `User=`, from the compiled table.
@@ -454,11 +457,11 @@ pub(crate) enum Plan {
         /// The service drop-in's `Group=`, from the compiled table.
         group: &'static str,
     },
-    Stop,
+    Stop(&'static InterimProviderUnit),
 }
 
-/// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names CP-023.
-fn hosted(h: &Host) -> Result<bool, Refusal> {
+/// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance`.
+fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
     let fd = fsview::open_file(&h.root, NODE_TOML_REL).map_err(|e| match e {
         Errno::NOENT => Refusal::refused("/etc/nv-stx/node.toml is missing"),
         e => errno("/etc/nv-stx/node.toml", e),
@@ -478,12 +481,15 @@ fn hosted(h: &Host) -> Result<bool, Refusal> {
         String::from_utf8(b).map_err(|_| Refusal::refused("/etc/nv-stx/node.toml is not UTF-8"))?;
     let node = NodeBootstrap::parse(&text)
         .map_err(|e| Refusal::refused(format!("/etc/nv-stx/node.toml: {e}")))?;
-    Ok(node.providers.hosts(INTERIM_UNIT_CONTROL_INSTANCE))
+    Ok(node.providers.hosts(instance))
 }
 
-/// The admitted release of CP-023 (R-D; `release.rs`). The one source of both the `expected_release` comparison and
-/// the drop-in's `NVSTX_PROVIDER_RELEASE_DIGEST`.
-pub(crate) fn admitted_release(h: &Host) -> Result<ArtifactDigest, Refusal> {
+/// The admitted release of `unit`'s instance (R-D; `release.rs`). The one source of both the `expected_release`
+/// comparison and the drop-in's `NVSTX_PROVIDER_RELEASE_DIGEST`.
+pub(crate) fn admitted_release(
+    h: &Host,
+    unit: &InterimProviderUnit,
+) -> Result<ArtifactDigest, Refusal> {
     release::admitted_release(
         &ReleaseRoot {
             root: &h.root,
@@ -491,9 +497,9 @@ pub(crate) fn admitted_release(h: &Host) -> Result<ArtifactDigest, Refusal> {
             state: &CARD_STATE,
             owner_uid: h.root_uid,
         },
-        CP023,
+        (unit.instance, unit.entrypoint),
     )
-    .map_err(|e| Refusal::refused(format!("cp-023 has no admitted release: {e}")))
+    .map_err(|e| Refusal::refused(format!("{} has no admitted release: {e}", unit.instance)))
 }
 
 /// The interim authority (nv-stx-59's rulings (2), (a) and (b)): every condition must hold, or the request is refused
@@ -516,13 +522,13 @@ pub(crate) fn authorize(
             "the request is not a unit_control request",
         ));
     };
-    // INV-DEP-34 helper (interim): exactly one unit, Start or Stop only, no instance token
-    if unit.as_str() != INTERIM_UNIT_CONTROL_UNIT {
+    // INV-DEP-34 helper (interim): only a compiled row's socket, Start or Stop only, no instance token
+    let Some(row) = interim_provider_unit(unit.as_str()) else {
         return Err(Refusal::refused(format!(
-            "unit {} is not {INTERIM_UNIT_CONTROL_UNIT}",
+            "unit {} is not a provider socket the helper may control",
             unit.as_str()
         )));
-    }
+    };
     if !matches!(op, UnitOp::Start | UnitOp::Stop) {
         return Err(Refusal::refused(format!(
             "op {} is not start or stop",
@@ -535,14 +541,15 @@ pub(crate) fn authorize(
         ));
     }
     if matches!(op, UnitOp::Stop) {
-        return Ok(Plan::Stop);
+        return Ok(Plan::Stop(row));
     }
-    if !hosted(h)? {
-        return Err(Refusal::refused(
-            "cp-023 is not in [providers] hosted of /etc/nv-stx/node.toml",
-        ));
+    if !hosted(h, row.instance)? {
+        return Err(Refusal::refused(format!(
+            "{} is not in [providers] hosted of /etc/nv-stx/node.toml",
+            row.instance
+        )));
     }
-    let release = admitted_release(h)?;
+    let release = admitted_release(h, row)?;
     if *expected_release != release {
         return Err(Refusal::refused(format!(
             "expected_release is not the admitted release {release}"
@@ -557,8 +564,9 @@ pub(crate) fn authorize(
             persisted.get()
         )));
     }
-    let (user, group) = service_account(&h.root, h.root_uid, INTERIM_UNIT_CONTROL_INSTANCE)?;
+    let (user, group) = service_account(&h.root, h.root_uid, row.instance)?;
     Ok(Plan::Start {
+        unit: row,
         release,
         host_uid: agent.uid,
         user,
@@ -566,9 +574,11 @@ pub(crate) fn authorize(
     })
 }
 
-/// The service drop-in's exact text: the service account from the compiled table, the admitted release (64 lowercase
-/// hex, the form CP-023 parses) and the host account's uid, nothing from the request.
+/// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the service account from the compiled
+/// table, the admitted release (64 lowercase hex, the form the providers parse), the host account's uid and the row's
+/// fixed environment, nothing from the request.
 pub(crate) fn service_dropin(
+    unit: &InterimProviderUnit,
     release: &ArtifactDigest,
     host_uid: u32,
     user: &str,
@@ -579,16 +589,12 @@ pub(crate) fn service_dropin(
         .strip_prefix("sha256:")
         .unwrap_or_default()
         .to_owned();
-    format!(
-        "[Service]\nUser={user}\nGroup={group}\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={hex}\nEnvironment=NVSTX_PROVIDER_HOST_UID={host_uid}\n"
-    )
+    unit.service_dropin(&hex, host_uid, user, group)
 }
 
-/// The socket drop-in's exact text: fixed constants (§3.9).
-pub(crate) fn socket_dropin() -> String {
-    format!(
-        "[Socket]\nSocketUser={INTERIM_CP023_SOCKET_USER}\nSocketGroup={INTERIM_CP023_SOCKET_GROUP}\n"
-    )
+/// The socket drop-in's exact text: the row's fixed constants (§3.9).
+pub(crate) fn socket_dropin(unit: &InterimProviderUnit) -> String {
+    unit.socket_dropin()
 }
 
 /// Writes `<unit>.d/50-nv-stx.conf` beside the units: the unit directory and the `.d/` directory must be root-owned
@@ -633,31 +639,28 @@ fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
 fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Refusal> {
     match plan {
         Plan::Start {
+            unit,
             release,
             host_uid,
             user,
             group,
         } => {
             // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
-            write_dropin(h, INTERIM_UNIT_CONTROL_UNIT, &socket_dropin())?;
+            write_dropin(h, unit.socket, &socket_dropin(unit))?;
             write_dropin(
                 h,
-                CP023_SERVICE,
-                &service_dropin(release, *host_uid, user, group),
+                unit.service,
+                &service_dropin(unit, release, *host_uid, user, group),
             )?;
             ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
-            ran(sys.run(Call::StartSocket), Call::StartSocket)?;
-            Ok(format!(
-                "{INTERIM_UNIT_CONTROL_UNIT} started for release {release}"
-            ))
+            ran(sys.run(Call::StartSocket(unit)), Call::StartSocket(unit))?;
+            Ok(format!("{} started for release {release}", unit.socket))
         }
-        Plan::Stop => {
+        Plan::Stop(unit) => {
             // the socket first, so it cannot activate the service again, then the service if it runs
-            ran(sys.run(Call::StopSocket), Call::StopSocket)?;
-            ran(sys.run(Call::StopService), Call::StopService)?;
-            Ok(format!(
-                "{INTERIM_UNIT_CONTROL_UNIT} and {CP023_SERVICE} stopped"
-            ))
+            ran(sys.run(Call::StopSocket(unit)), Call::StopSocket(unit))?;
+            ran(sys.run(Call::StopService(unit)), Call::StopService(unit))?;
+            Ok(format!("{} and {} stopped", unit.socket, unit.service))
         }
     }
 }

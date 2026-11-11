@@ -382,6 +382,50 @@ impl PlatformProber {
         }
     }
 
+    /// The installed memory in bytes (owner ruling G2-R3, the inventory report's `host.memory_bytes`): the one
+    /// `MemTotal:` line of `/proc/meminfo`, `<decimal> kB`, times 1024 with an overflow check. No file is absent; no
+    /// such line, two of them, another unit, a value that is not a decimal, zero, or one whose bytes overflow `u64` is
+    /// unreadable, never a default. Read once at startup, beside the snapshot (SEAM-11 INV-TOP-43).
+    pub(crate) fn mem_total_bytes(&self) -> Result<u64, ProbeError> {
+        let t = self.read_text("/proc/meminfo", MAX_TABLE)?;
+        let values: Vec<&str> = t
+            .lines()
+            .filter_map(|l| l.strip_prefix("MemTotal:"))
+            .collect();
+        let v = single(values).map_err(|_| ProbeError::Unreadable)?;
+        let mut words = v.split_ascii_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (Some(n), Some("kB"), None)
+                if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                n.parse::<u64>()
+                    .ok()
+                    .filter(|k| *k > 0)
+                    .and_then(|k| k.checked_mul(1024))
+                    .ok_or(ProbeError::Unreadable)
+            }
+            _ => Err(ProbeError::Unreadable),
+        }
+    }
+
+    /// The network interface names (owner ruling G2-R3, the inventory report's `nics`): the entries of
+    /// `/sys/class/net`, sorted, through [`Self::class_entries`] (the same bound and symlink policy). More than the
+    /// report's `MAX_NICS`, or a name the report refuses (a control character, whitespace or `=`), is unreadable: the
+    /// whole fact, never a silently shortened list. No directory or no entry is absent. Read once at startup.
+    pub(crate) fn nic_names(&self) -> Result<Vec<String>, ProbeError> {
+        let names = self.class_entries("/sys/class/net", "")?;
+        // SEAM-11 INV-TOP-43: a bounded read of names only; nothing is opened under an interface
+        if names.len() > nv_stx_topology::report::MAX_NICS
+            || names.iter().any(|n| {
+                n.chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '=')
+            })
+        {
+            return Err(ProbeError::Unreadable);
+        }
+        Ok(names.into_iter().collect())
+    }
+
     /// The Rust target triple of this build (a closed list, `TargetTriple`).
     pub(crate) fn triple(&self) -> Result<String, ProbeError> {
         let t = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
