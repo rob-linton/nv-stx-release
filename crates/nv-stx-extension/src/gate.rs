@@ -67,8 +67,9 @@ pub fn decide(
                 restriction: Some(restriction),
             };
         }
-        // a veto is a veto under every policy
-        Ok(GateOutcome::Deny { reason }) => {
+        // a veto is a veto under every policy. SEAM-20 OD-ERR-14: the plugin's code stays in own-scope results; the
+        // S3 client sees EXT_HOOK_DENIED whatever the code (WP-D2-02 slice 6)
+        Ok(GateOutcome::Deny { reason, .. }) => {
             return GateDecision::Deny {
                 code: ExtError::HookDenied,
                 reason: Some(reason),
@@ -177,21 +178,31 @@ mod tests {
     #[test]
     fn a_veto_denies_under_every_policy() {
         let reason = BoundedReason::new("dataset-id metadata is required");
+        // a plugin code never changes the host's code: EXT_HOOK_DENIED with or without one (OD-ERR-14)
+        let codes = [
+            None,
+            nv_stx_extension_api::hooks::PluginCode::new("missing-dataset-id")
+                .map(nv_stx_extension_api::hooks::DenyCode::Declared),
+            Some(nv_stx_extension_api::hooks::DenyCode::Undeclared),
+        ];
         for policy in POLICIES {
             for required in [true, false] {
-                assert_eq!(
-                    decide(
-                        Ok(GateOutcome::Deny {
-                            reason: reason.clone()
-                        }),
-                        required,
-                        policy
-                    ),
-                    GateDecision::Deny {
-                        code: ExtError::HookDenied,
-                        reason: Some(reason.clone())
-                    }
-                );
+                for code in &codes {
+                    assert_eq!(
+                        decide(
+                            Ok(GateOutcome::Deny {
+                                reason: reason.clone(),
+                                code: code.clone()
+                            }),
+                            required,
+                            policy
+                        ),
+                        GateDecision::Deny {
+                            code: ExtError::HookDenied,
+                            reason: Some(reason.clone())
+                        }
+                    );
+                }
             }
         }
     }

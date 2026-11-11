@@ -1,0 +1,36 @@
+# SEAM-16 §3.4.2 `errors[].code` syntax vectors: ^[a-z][a-z0-9_.-]{1,63}$ (2 to 64 bytes, a lowercase ASCII letter
+# first). Written by hand from the regex, not produced by any implementation under test. One vector per line:
+# `valid` or `invalid`, one space, then the code between double quotes (possibly empty; no code contains a quote).
+# Lines starting `#` and empty lines are comments.
+#
+# Held to it (WP-D2-02 slice 6), so the three copies of the rule agree:
+# - V12, nv_stx_package::extension::check_error_declarations (tools/nv-stx-plugin, dev.rs tests);
+# - the broker's nv_stx_extension_api::hooks::PluginCode (crates/nv-stx-extension/tests/ct_ext_21_session.rs);
+# - the plugin SDK's nv_stx_plugin_sdk::decision::code_syntax_ok and Decision::deny_with_code (same test).
+valid "ab"
+valid "a1"
+valid "a_"
+valid "a."
+valid "a-"
+valid "z9_.-"
+valid "missing-dataset-id"
+valid "dataset.missing"
+valid "abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+invalid ""
+invalid "a"
+invalid "abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+invalid "Ab"
+invalid "aB"
+invalid "1a"
+invalid "_a"
+invalid "-a"
+invalid ".a"
+invalid "a b"
+invalid "ab "
+invalid " ab"
+invalid "a/b"
+invalid "a:b"
+invalid "a+b"
+invalid "éa"
+invalid "aé"
+invalid "ERR_PLUGIN_CODE_UNDECLARED"
