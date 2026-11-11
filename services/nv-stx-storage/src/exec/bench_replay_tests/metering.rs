@@ -718,12 +718,21 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
     assert_eq!(
         at,
         [
+            ("exec/derived.rs", "publish", "MdPublisher"),
             ("exec/route_put.rs", "port", "MdPublisher"),
             ("exec/serve.rs", "bench_replay", "MdBackground"),
             ("exec/serve.rs", "put", "MdPublisher"),
             ("exec/serve.rs", "put", "MdBackground"),
+            ("exec/serve.rs", "complete_one_sync", "MdBackground"),
         ],
         "every PUT publisher the product builds, in file order"
+    );
+    // (d) a derived output's publication (main's WP-D2-05): not metered, its switch a constant `Disabled`
+    let derived = top_level(&sites[0].3);
+    assert_eq!(derived.len(), 7, "{derived:?}");
+    assert_eq!(
+        derived[6], "nv_stx_kernel::resources::metering::Metering::Disabled",
+        "DerivedSink::publish's MdPublisher is deliberately unmetered"
     );
     let metering_field = |body: &str| -> String {
         top_level(body)
@@ -732,14 +741,20 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
             .unwrap_or("<no metering field>")
             .to_owned()
     };
+    // (e) the one-sync Complete's background publication
+    assert_eq!(
+        metering_field(&sites[5].3),
+        "metering:self.host.metering",
+        "SessionExec::complete_one_sync's MdBackground must carry the host's switch"
+    );
     // (c) the start's crash replay
     assert_eq!(
-        metering_field(&sites[1].3),
+        metering_field(&sites[2].3),
         "metering:self.metering",
         "ExecHost::bench_replay's MdBackground (the start's replay) must carry the host's switch"
     );
     // (a) the two-sync PUT
-    let two_sync = top_level(&sites[2].3);
+    let two_sync = top_level(&sites[3].3);
     assert_eq!(two_sync.len(), 7, "{two_sync:?}");
     assert_eq!(
         two_sync[6], "self.host.metering",
@@ -747,12 +762,12 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
     );
     // (b) the one-sync background publication
     assert_eq!(
-        metering_field(&sites[3].3),
+        metering_field(&sites[4].3),
         "metering:self.host.metering",
         "SessionExec::put's bench MdBackground (one-sync) must carry the host's switch"
     );
     // the background port hands its own switch on (the tests above drive it with each value)
-    let port = top_level(&sites[0].3);
+    let port = top_level(&sites[1].3);
     assert_eq!(port.len(), 7, "{port:?}");
     assert_eq!(
         port[6], "self.metering",

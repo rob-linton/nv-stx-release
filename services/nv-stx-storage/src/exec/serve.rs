@@ -4336,6 +4336,7 @@ impl<S: ExecSource> SessionExec<S> {
                 sealer: Arc::clone(&self.host.sealer),
                 feed: self.host.committed.clone(),
                 index: self.host.index.clone(),
+                metering: self.host.metering,
             }),
             live: Some(Arc::clone(&self.host.reclaim)),
             rt: self.host.rt.clone(),
