@@ -298,6 +298,7 @@ message AuditDetails {
     MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
+    IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
     IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
     LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
@@ -711,6 +712,17 @@ message IoReplayRecordQuarantined {
   uint32 reason_code = 4;                       // the SEAM-20 ErrorCode that refused it; never 0
   bytes commit_id = 5;                          // empty, or 16 B SEAM-02 CommitId
   bytes internal_generation = 6;                // empty, or 16 B InternalGenerationId
+}
+
+// io.publication.superseded (SEAM-05 content; nv-stx3's rulings of 10 November 2026): an acknowledged PUT whose
+// publication the writer-lock fence refused afterwards. Its marker stays Absent and its durable OBJECT_META is not
+// withdrawn: never "deleted" or "abandoned". Envelope: S1, node-scope stream and target, no partition and no resource,
+// actor system nv-stx-storage, outcome denied with reason equal to refusal_code; nothing of the PUT but its CommitId
+// and (optionally) its RequestId (SEAM-18 INV-TEL-55).
+message IoPublicationSuperseded {
+  bytes commit_id = 1;                          // 16 B, SEAM-02 CommitId of the acknowledged PUT; required
+  string refusal_code = 2;                      // the fence refusal's SEAM-20 code name; required
+  uint32 unadmitted = 3;                        // SEAM-18 §3.7 visible loss: occurrences not admitted since the last
 }
 
 // io.object.withdrawn (S6.23 D2-2; 0x00020004, field 131076 by the SEAM-18 owner ruling of 11 November 2026): a

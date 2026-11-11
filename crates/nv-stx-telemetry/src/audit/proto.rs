@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -573,6 +573,9 @@ pub mod audit_details {
         /// 0x00020002 `io.replay.record_quarantined` (SEAM-05).
         #[prost(message, tag = "131074")]
         IoReplayRecordQuarantined(super::IoReplayRecordQuarantined),
+        /// 0x00020003 `io.publication.superseded` (SEAM-05; an S1 integrity alarm).
+        #[prost(message, tag = "131075")]
+        IoPublicationSuperseded(super::IoPublicationSuperseded),
         /// 0x00020004 `io.object.withdrawn` (SEAM-05; S6.23 D2-2; SEAM-18 owner ruling, 11 November 2026).
         #[prost(message, tag = "131076")]
         IoObjectWithdrawn(super::IoObjectWithdrawn),
@@ -1395,6 +1398,22 @@ pub struct IoReplayRecordQuarantined {
     /// Empty, or 16 bytes, `InternalGenerationId`.
     #[prost(bytes = "vec", tag = "6")]
     pub internal_generation: Vec<u8>,
+}
+
+/// `IoPublicationSuperseded` (SEAM-05 content; nv-stx3's rulings of 10 November 2026): an acknowledged PUT whose
+/// publication the writer-lock fence refused afterwards. Its marker stays Absent and its durable OBJECT_META is not
+/// withdrawn; the record never says the version was deleted or abandoned. Nothing of the PUT but its `CommitId`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoPublicationSuperseded {
+    /// 16 bytes, SEAM-02 `CommitId` of the acknowledged PUT; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// The fence refusal's SEAM-20 code name; required, equal to the envelope's denial reason.
+    #[prost(string, tag = "2")]
+    pub refusal_code: String,
+    /// SEAM-18 §3.7 visible loss: occurrences of this commit not admitted since its last admitted event.
+    #[prost(uint32, tag = "3")]
+    pub unadmitted: u32,
 }
 
 /// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and

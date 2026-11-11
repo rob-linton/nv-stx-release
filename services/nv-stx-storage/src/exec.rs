@@ -65,6 +65,8 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
+// the S1 slice (SEAM-18 §3.7): the node spool and the after-the-answer hand-over of refused exec requests
+pub(crate) mod audit_s1;
 // S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and
 // CP-019), in a product build too; nothing constructs a product `serve::ExecHost` until S5. What only the bed may do
 // stays behind `bed-config-source` inside them: the environment-driven knobs (failpoints, the reclaim delay, the warm
