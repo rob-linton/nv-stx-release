@@ -153,4 +153,32 @@ mod tests {
         assert_eq!(h.get(&k), Some(node(0xB2)));
         assert_eq!(h.get(&other), None, "one key's seed hints no other key");
     }
+
+    /// E4 (a) tenancy (#1957 review M1): a slot is the key's under one tenant, namespace and bucket. ALLOW: the same
+    /// scope, bucket and key find the hint. DENY: changing any one of tenant, namespace or bucket (or the key) finds
+    /// none, so no hint crosses a scope boundary.
+    #[test]
+    fn e4_a_a_slot_is_scoped_by_tenant_namespace_and_bucket() {
+        use nv_stx_types::id::{NamespaceId, TenantId};
+        let scope = |t: u8, n: u8| NamespaceScope {
+            tenant: TenantId::from_bytes([t; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+        };
+        let bucket = |b: u8| BucketId::from_bytes([b; 16]).unwrap();
+        let h = HolderHints::default();
+        h.put(slot(&scope(1, 2), &bucket(3), b"k"), node(0xA1));
+        assert_eq!(
+            h.get(&slot(&scope(1, 2), &bucket(3), b"k")),
+            Some(node(0xA1)),
+            "ALLOW: the same tenant, namespace, bucket and key"
+        );
+        for (what, s) in [
+            ("tenant", slot(&scope(9, 2), &bucket(3), b"k")),
+            ("namespace", slot(&scope(1, 9), &bucket(3), b"k")),
+            ("bucket", slot(&scope(1, 2), &bucket(9), b"k")),
+            ("key", slot(&scope(1, 2), &bucket(3), b"k2")),
+        ] {
+            assert_eq!(h.get(&s), None, "DENY: another {what}");
+        }
+    }
 }

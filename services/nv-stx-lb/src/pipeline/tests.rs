@@ -10258,6 +10258,96 @@ fn e4_a_a_stale_put_seeded_hint_falls_back_and_serves_the_right_bytes() {
     );
 }
 
+/// E4 (a) tenancy (#1957 review M1): a holder hint is keyed by the request's authorized scope (tenant, namespace) and
+/// decided bucket, through the lb's own GET path (`relay_pooled`). Every hint below names the pool's own node, so a hint
+/// that were taken would serve with no `ResolveRead`:
+/// - DENY: hints for the same key under another tenant, another namespace and another bucket are never taken; the GET
+///   pays its `ResolveRead`, and the hint it writes is the request's own scope's slot;
+/// - ALLOW: a hint written under the request's own tenant, namespace and bucket is taken: served with no `ResolveRead`.
+#[test]
+fn e4_a_a_hint_under_another_tenant_namespace_or_bucket_is_never_taken() {
+    use super::holder_hint::slot;
+    use nv_stx_types::scope::NamespaceScope;
+    let scope = |t: [u8; 16], n: [u8; 16]| NamespaceScope {
+        tenant: TenantId::from_bytes(t).unwrap(),
+        namespace: NamespaceId::from_bytes(n).unwrap(),
+    };
+    let bucket = |name: &[u8]| {
+        nv_stx_types::id::BucketId::from_bytes(crate::pipeline::double::bucket_id(&A, name))
+            .unwrap()
+    };
+    let own = slot(&scope(T, A), &bucket(b"own"), b"k");
+    let foreign = [
+        slot(&scope([0x12; 16], A), &bucket(b"own"), b"k"),
+        slot(&scope(T, B), &bucket(b"own"), b"k"),
+        slot(&scope(T, A), &bucket(b"other"), b"k"),
+    ];
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-hint-scope");
+    let sc = get_serving_script_moving(&storage, &d, None);
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            let mut out = Vec::new();
+            for own_hinted in [false, true] {
+                // the own slot is cleared first, so it cannot drop a foreign hint that were the same slot
+                p.holder_hints.forget(&own);
+                for s in foreign {
+                    p.holder_hints.put(s, holder);
+                }
+                if own_hinted {
+                    p.holder_hints.put(own, holder);
+                }
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a.response.status,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                    p.holder_hints.get(&own),
+                ));
+            }
+            out
+        });
+    let (status, resolves, written) = out[0];
+    assert_eq!(status, 200);
+    assert_eq!(
+        resolves, 1,
+        "DENY: no hint of another tenant, namespace or bucket was taken"
+    );
+    assert_eq!(
+        written,
+        Some(holder),
+        "the GET's own hint is its authorized scope's slot"
+    );
+    let (status, resolves, _) = out[1];
+    assert_eq!(status, 200);
+    assert_eq!(
+        resolves, 1,
+        "ALLOW: the own tenant, namespace and bucket's hint was taken"
+    );
+}
+
 /// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to
 /// the lb range have no unit, so no systemctl call is ever made for them. ALLOW: both edges name their
 /// `nvstx-lbworker@` unit and a broker socket under `/run/nv-stx/lbworkers`.
