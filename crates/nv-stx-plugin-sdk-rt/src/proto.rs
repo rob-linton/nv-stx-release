@@ -99,6 +99,23 @@ pub struct HelloAck {
     /// Digest of the host-call allowlist.
     #[prost(bytes = "vec", tag = "5")]
     pub allowlist_digest: Vec<u8>,
+    /// The binding's settings (WP-D2-02 slice 4); the worker refuses a `HELLO_ACK` without it.
+    #[prost(message, optional, tag = "6")]
+    pub config: Option<BindingConfig>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The binding's validated settings in `HELLO_ACK` (one per worker: it serves one binding generation, INV-EXT-29).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BindingConfig {
+    /// The settings as RFC 8785 (JCS) JSON, at most 32 KiB; `{}` for a configless package.
+    #[prost(bytes = "vec", tag = "1")]
+    pub settings_json: Vec<u8>,
+    /// SHA-256 of `settings_json` (32 bytes), the receipts' `config_digest`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub config_digest: Vec<u8>,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,
@@ -119,6 +136,10 @@ pub struct InvocationContext {
     /// Deadline in milliseconds.
     #[prost(uint32, tag = "4")]
     pub deadline_ms: u32,
+    /// Empty or exactly 16 bytes: the SEAM-20 `ReconcileRef` ID bytes of the gated operation (WP-D2-02 slice 5); a
+    /// reconcile key, never a deduplication key.
+    #[prost(bytes = "vec", tag = "6")]
+    pub correlation: Vec<u8>,
 }
 
 /// Read-only request metadata.
@@ -284,6 +305,9 @@ pub struct Decision {
     /// At most 256 bytes.
     #[prost(string, tag = "2")]
     pub reason: String,
+    /// A manifest-declared code (V12 syntax, at most 64 bytes) on `DENY`, or empty.
+    #[prost(string, tag = "3")]
+    pub code: String,
 }
 
 /// `Decision` enum.
@@ -431,6 +455,137 @@ pub struct SessionError {
     /// At most 256 bytes.
     #[prost(string, tag = "2")]
     pub detail: String,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x18 HOST_CALL`, worker → broker, on a new even stream; it references the invocation in flight.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostCall {
+    /// Equals the in-flight `INVOKE`'s `InvocationContext.invocation_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub invocation_id: Vec<u8>,
+    /// SEAM-16 §3.12.4 method ID (u16 range).
+    #[prost(uint32, tag = "2")]
+    pub method: u32,
+    /// The method's argument message, encoded ([`LogRecord`] for 0x000B `log`, [`StateGetArgs`] for 0x0006,
+    /// [`StateCasArgs`] for 0x0007, [`EmitMetricArgs`] for 0x000A).
+    #[prost(bytes = "vec", tag = "3")]
+    pub args: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x19 HOST_RESULT`, broker → worker, terminal on the call's stream.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostResult {
+    /// Empty: OK; otherwise an `EXT_*` code name (as `SessionError.status`).
+    #[prost(string, tag = "1")]
+    pub status: String,
+    /// The method's result message, encoded; empty for `log`, for `emit_metric` and with every error status
+    /// ([`StateGetValue`] for 0x0006, [`StateCasValue`] for 0x0007).
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x000B `log`: at most 4 KiB encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LogRecord {
+    /// 1 error, 2 warn, 3 info, 4 debug; anything else is refused.
+    #[prost(uint32, tag = "1")]
+    pub level: u32,
+    /// At most 1024 bytes, no Unicode Cc character (refused, not stripped).
+    #[prost(string, tag = "2")]
+    pub message: String,
+    /// At most 16 entries; key `[a-z][a-z0-9_]{0,31}`; value at most 256 bytes, no Cc character.
+    #[prost(btree_map = "string, string", tag = "3")]
+    pub fields: BTreeMap<String, String>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x0006 `state_get` (WP-D2-02 slice 5).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateGetArgs {
+    /// The binding key, 1..=256 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The value of host method 0x0006 `state_get`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateGetValue {
+    /// `false`: the key is absent, and `version` and `value` are empty.
+    #[prost(bool, tag = "1")]
+    pub found: bool,
+    /// At least 1 when found.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// At most 61,440 bytes (60 KiB).
+    #[prost(bytes = "vec", tag = "3")]
+    pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x0007 `state_compare_exchange`: without `has_expected`, create only if absent; with
+/// it, replace only at `expected_version`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateCasArgs {
+    /// The binding key, 1..=256 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// Whether `expected_version` is set.
+    #[prost(bool, tag = "2")]
+    pub has_expected: bool,
+    /// The version the key must have (0 never matches).
+    #[prost(uint64, tag = "3")]
+    pub expected_version: u64,
+    /// At most 61,440 bytes (60 KiB).
+    #[prost(bytes = "vec", tag = "4")]
+    pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The value of host method 0x0007 `state_compare_exchange`: a mismatch is `swapped = false` with the current version
+/// (0 when absent), never an error status.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateCasValue {
+    /// Whether the value was stored.
+    #[prost(bool, tag = "1")]
+    pub swapped: bool,
+    /// The new version when swapped; otherwise the current one, 0 when absent.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x000A `emit_metric` (WP-D2-02 slice 7): at most 128 bytes encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EmitMetricArgs {
+    /// A declared `extension.metrics[].name`.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// A counter's delta (≥ 0) or a gauge's value (any i64).
+    #[prost(sint64, tag = "2")]
+    pub value: i64,
+    /// 1 counter, 2 gauge; must equal the declared kind.
+    #[prost(uint32, tag = "3")]
+    pub kind: u32,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

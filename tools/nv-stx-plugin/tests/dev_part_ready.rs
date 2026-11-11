@@ -134,7 +134,7 @@ fn a_served_part_ready_gate_answers_on_the_part_and_fails_closed() {
     assert_eq!(ask(part(b"up_1", 1, 5 << 20)), Ok(GateOutcome::Continue));
     // DENY: the gate answers on the part it was shown
     assert!(
-        matches!(ask(part(b"up_1", 2, 1024)), Ok(GateOutcome::Deny { ref reason }) if reason.as_str().contains("5 MiB")),
+        matches!(ask(part(b"up_1", 2, 1024)), Ok(GateOutcome::Deny { ref reason, .. }) if reason.as_str().contains("5 MiB")),
     );
     // DENY: a part number outside 1..=10000 is refused before the worker sees it, never a pass
     let bad = ask(part(b"up_1", 0, 5 << 20));
