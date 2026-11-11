@@ -53,8 +53,9 @@ use nv_stx_metadata::authority::{
     MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, ScanKey,
     ScanRows, ScopedRange, TxnOptions, VersionRecordView, Versioned, WriterLockKey,
-    ambiguous_commit, audit_batch_range, check_outbox_run, check_scan_limit, conflict, feed_gap,
-    heads_after_range, index_definitions_after_range, outbox_after_range, outbox_leading_gap,
+    ambiguous_commit, audit_batch_range, check_outbox_run, check_scan_limit, check_withdrawal,
+    conflict, feed_gap, heads_after_range, index_definitions_after_range, outbox_after_range,
+    outbox_leading_gap,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -3104,6 +3105,12 @@ impl GuardedTxn for TikvTxn<'_> {
 
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
         self.queue::<R>(k, None, Expect::Any)
+    }
+
+    fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-60: an Abandoned marker only, by compare-and-swap on absence, in this transaction's write set
+        check_withdrawal(&m)?;
+        self.queue(m.key(), Some(m.body()), Expect::Absent)
     }
 
     async fn guard(&mut self, g: Guard) -> Result<(), MdError> {

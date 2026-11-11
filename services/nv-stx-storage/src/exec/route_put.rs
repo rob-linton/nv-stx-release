@@ -276,6 +276,14 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
 }
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn gate_facts(
+        &self,
+        ctx: &RequestContext,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> Result<super::put::GateRead, NvStxError> {
+        publication::gate_facts(self.0, ctx, bucket).await
+    }
+
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.publish_within(req, None).await
     }
@@ -283,6 +291,16 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
         let t = super::spans::Timer::start();
         let out = multipart::commit_part(self.0, req).await;
+        t.end("cp019.commit_part", out.is_ok());
+        out
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = multipart::commit_part_ordered(self.0, req).await;
         t.end("cp019.commit_part", out.is_ok());
         out
     }
@@ -404,6 +422,13 @@ impl Publish for MdBackground {
         self.port().publish(req).await
     }
 
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        self.port().commit_part_ordered(req).await
+    }
+
     async fn reconcile(
         &self,
         ctx: &RequestContext,
@@ -482,6 +507,12 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (D36 (c), feature bit 20) The Dispatch's `early_windows` k: windows 0..k the lb posts before `Accepted`, which
     /// this arm reads only after it (admission and the W1 pin first); 0 for every other Dispatch.
     pub(crate) early_windows: u32,
+    /// WP-D2-02 slice 2: the bed's `object.pre-publish` gate, run at W5 on a whole PUT; `None` runs none.
+    pub(crate) pre_publish: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `put.inspect` gate, run at W2 on a whole PUT's first window; `None` runs none.
+    pub(crate) put_inspect: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its commit; `None` runs none.
+    pub(crate) part_ready: Option<super::pre_publish::PrePublishGate>,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -548,6 +579,9 @@ where
     if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
         put.defer_for_bench();
     }
+    put.set_pre_publish(a.pre_publish);
+    put.set_put_inspect(a.put_inspect);
+    put.set_part_ready(a.part_ready);
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));
@@ -736,9 +770,13 @@ where
             // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
             // its place), then the PUT is a key writer on the normal path below (fence: orders after the key's earlier
             // answered publications) and takes two-sync once
+            // q87 MP1: or a part whose upload the view did not find Initiated (or another checksum algorithm): its
+            // two-sync commit refuses it as before (not a pre-TSO head, so not counted as one)
             Early::Normal => {
                 drop(slot);
-                bench.ack.pre_tso_two_sync();
+                if !put.is_part() {
+                    bench.ack.pre_tso_two_sync();
+                }
             }
             // S6.25 slice 1 item 1: a writer lock on the key at this PUT's T; the slot is dropped (nothing published,
             // its place released), then the PUT is a key writer on the normal path below, whose publication guard
@@ -1103,6 +1141,34 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             Err(failure(RpcStatus::Internal, err::ERR_INTERNAL))
         }
     }
+}
+
+/// (WP-D2-05 slice 1) A derived output's ingest (`super::derived`): `body` through the same engine a PutObject's body
+/// takes, as one inline object page (`begin_object`; B4), under `scope` (the kernel's WRITE scope from the job's
+/// placement verdict). Slice 1 publishes inline only, so a body above the inline bound writes no record: the caller
+/// refuses it before this, and `PutReady::inline` is `None` if it ever got here. Kept on the PUT path, the only
+/// storage files that name a write path (`pools::tests::no_write_path_reaches_an_opened_pool`, `tests/q5`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one caller; the engine's begin_object arguments plus the body and its record IDs"
+)]
+pub(crate) async fn ingest_derived<St: EncodedStore>(
+    ctx: &RequestContext,
+    store: &St,
+    scope: StoreScope,
+    put: &PutRequest,
+    limits: &EngineLimits,
+    lease: nv_stx_types::id::StagingLeaseId,
+    body: &[u8],
+    entropy: &mut OsEntropy,
+) -> Result<nv_stx_object_io::pipeline::put::PutReady, NvStxError> {
+    let mut session = nv_stx_object_io::pipeline::put::PutSession::begin_object(
+        ctx, store, scope, put, limits, lease,
+    )?;
+    session
+        .write(body, &mut super::put::Minted(entropy))
+        .await?;
+    session.finish()
 }
 
 /// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: `wall_ns`, an informational

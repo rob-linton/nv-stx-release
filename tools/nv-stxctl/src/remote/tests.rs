@@ -34,8 +34,8 @@ fn tmp(tag: &str) -> PathBuf {
 
 static N: AtomicU32 = AtomicU32::new(0);
 
-/// PEM of one DER certificate (test-side encoder, checked by the parser the client uses).
-fn pem(der: &[u8]) -> String {
+/// PEM of one DER certificate (test-side encoder, checked by the parser the client uses; also the grant tests').
+pub(crate) fn pem(der: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for c in der.chunks(3) {

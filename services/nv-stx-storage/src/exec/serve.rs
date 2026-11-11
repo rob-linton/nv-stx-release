@@ -45,13 +45,15 @@ use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
-use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current, written_marker};
+use nv_stx_object_io::pipeline::delete::{
+    DeleteRequest, WithdrawRequest, delete_current, withdraw_given_up_only, written_marker,
+};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
-    CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
-    create_upload,
+    CompleteCandidate, CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload,
+    complete_upload, complete_upload_gated, create_upload,
 };
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
@@ -338,9 +340,9 @@ fn allocation_of(
 }
 
 /// The data path once the one pool is open.
-struct DataPath {
+pub(crate) struct DataPath {
     engine: Arc<GetEngine<SharedAuthority>>,
-    pool: Arc<OpenPool>,
+    pub(crate) pool: Arc<OpenPool>,
     allocations: Vec<Allocation>,
     /// The pool's placement inputs, for the capacity re-check of a refused write (none without a registration row).
     placement: Option<placement::PoolPlacement>,
@@ -359,7 +361,7 @@ impl DataPath {
 
     /// The kernel WRITE store scope of a request, through its allocation's placement verdict (re-checked for
     /// capacity), or why there is none.
-    fn write_scope(
+    pub(crate) fn write_scope(
         &self,
         ctx: &RequestContext,
         capability: [u8; 16],
@@ -459,7 +461,7 @@ impl Knobs {
 /// The process's exec server, over the bed's source ([`ExecHost::new`]) or a product start's ([`ExecHost::product`],
 /// built beside the product META host by `serve::product_prestart`, P3b-2 S5).
 pub(crate) struct ExecHost<S: ExecSource> {
-    reads: ExecReads<SharedAuthority, S::StandIns>,
+    reads: Arc<ExecReads<SharedAuthority, S::StandIns>>,
     /// The one PD client the GET engine reads and the PUT arm publishes through.
     meta: SharedAuthority,
     source: S,
@@ -473,7 +475,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     pool_root: Option<PathBuf>,
     /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
     pool_ref: Option<nv_stx_topology::placement::OpaquePoolRef>,
-    data: OnceLock<DataPath>,
+    /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
+    data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
     keys: KeyProviderHandle,
     /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
@@ -503,6 +506,12 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// WP-D1-07 task 6: the release digest of the package answering `put.admit` (the one its `HELLO` must pin), for
     /// the `ext.hook` span. `None` for the zero-plugin host: no hook runs, so no span is written (INV-EXT-38).
     gate_package: Option<[u8; 32]>,
+    /// WP-D2-03 task 5: the bed declares `put.admit` optional (`skip-on-timeout`, [`ExecHost::with_optional`]);
+    /// `false` (every build by default) keeps it required (`deny`).
+    gate_optional: bool,
+    /// WP-D2-03 task 6: the binding generation the bound gates run under ([`ExecHost::with_binding_generation`]); 1, as
+    /// the bed's lb pins, until bindings are read from SEAM-03's R23 head row.
+    binding_generation: u64,
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
@@ -514,10 +523,26 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
     /// ([`ExecHost::with_bench`]); `None` in every other start.
     bench: Option<Arc<super::bench_ack::BenchAck>>,
+    /// S6.23 slice D2-1 (Z′): the answered PUTs the start replay gave up on, per key; a committed DELETE of the key
+    /// withdraws them ([`super::bench_replay::GivenUp`]). In every build: main builds the replay port (`MdReplay`) under
+    /// `data-path`; only a bed DELETE withdraws (a product one's withdraw list is empty).
+    given_up: Arc<super::bench_replay::GivenUp>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// WP-D2-02 slice 2: the `object.pre-publish` gate every whole PutObject runs at W5 ([`ExecHost::with_pre_publish`]).
+    /// `None` (every build and bed without `[dev_gate] pre_publish = true`): no pre-publish hook runs (INV-EXT-38).
+    pre_publish: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 8: the `get.admit` gate every GET runs on its resolved version before `Accepted`
+    /// ([`ExecHost::with_get_admit`]). `None` (every build and bed without `[dev_gate] get_admit = true`): no hook runs.
+    get_admit: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the `put.inspect` gate every whole PutObject runs on its first window at W2
+    /// ([`ExecHost::with_put_inspect`]). `None` (every build and bed without `[dev_gate] put_inspect = true`): no hook runs.
+    put_inspect: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the `multipart.part-ready` gate every UploadPart runs before its part commit
+    /// ([`ExecHost::with_part_ready`]). `None` (every build and bed without `[dev_gate] part_ready = true`): no hook runs.
+    part_ready: Option<super::pre_publish::PrePublishGate>,
     /// S4.6: the cluster of this storage's admitted bed identity, the cluster a writer-lock token is sealed for and
     /// checked against ([`ExecHost::with_cluster`]); `None` refuses every writer-lock Dispatch.
     cluster: Option<nv_stx_types::id::ClusterId>,
@@ -658,7 +683,7 @@ impl<S: ExecSource> ExecHost<S> {
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         Self {
-            reads: ExecReads::new(meta.clone(), source.stand_ins()),
+            reads: Arc::new(ExecReads::new(meta.clone(), source.stand_ins())),
             meta,
             source,
             credits: Arc::new(WorkerCredits::new(
@@ -672,7 +697,7 @@ impl<S: ExecSource> ExecHost<S> {
             device_context_digest,
             pool_root,
             pool_ref,
-            data: OnceLock::new(),
+            data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(knobs.reclaim),
@@ -684,11 +709,18 @@ impl<S: ExecSource> ExecHost<S> {
             warm: knobs.warm,
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
+            gate_optional: false,
+            binding_generation: 1,
             committed: None,
             gate_buckets: None,
             index: None,
             bench: None,
+            given_up: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pre_publish: None,
+            get_admit: None,
+            put_inspect: None,
+            part_ready: None,
             cluster: None,
             writer_lock_acquire: false,
             lock_seen: super::writer_lock::LockObservations::default(),
@@ -715,6 +747,96 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// WP-D2-02 slice 2 (bed `dev-gate` builds only): `gate` answers `object.pre-publish` at W5 of every whole
+    /// PutObject, a required gate under the `deny` policy (SEAM-16 §3.10.4); `package` is the release digest its
+    /// `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_pre_publish(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: object.pre-publish runs through the development gate (nv-stx-plugin dev --serve; local \
+             development, never isolation evidence)"
+        );
+        self.pre_publish = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+            receipts: None,
+        });
+        self
+    }
+
+    /// WP-D2-03 task 8 (bed `dev-gate` builds only): `gate` answers `get.admit` (SEAM-16 §3.9 0x0009) on every GET's
+    /// resolved version, after authentication, resolution, ACL and If-Match and before any transfer authority
+    /// (INV-EXT-23); storage always runs it (OD-EXT-11 default (a): the lb never pre-runs it yet). `package` is the
+    /// release digest its `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_get_admit(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: get.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
+             isolation evidence)"
+        );
+        self.get_admit = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+            receipts: None,
+        });
+        self
+    }
+
+    /// WP-D2-03 task 3 (bed `dev-gate` builds only): `gate` answers `put.inspect` (SEAM-16 §3.9 0x0002, M1 bounded
+    /// inspection) on every whole PutObject's first window at W2, before it is staged; a required gate under the `deny`
+    /// policy. The window crosses `nvpv/1` only as the dev-gate family's §3.19.5 exception. `package` is the release
+    /// digest its `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_put_inspect(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: put.inspect runs through the development gate (nv-stx-plugin dev --serve; local development, never \
+             isolation or performance evidence)"
+        );
+        self.put_inspect = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+            receipts: None,
+        });
+        self
+    }
+
+    /// WP-D2-03 task 3 (bed `dev-gate` builds only): `gate` answers `multipart.part-ready` (SEAM-16 §3.9 0x0004) on
+    /// every UploadPart once its records are durable and before its part commit, a sync gate under the `deny` policy,
+    /// shown no part bytes (M1). `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_part_ready(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: multipart.part-ready runs through the development gate (nv-stx-plugin dev --serve; local \
+             development, never isolation evidence)"
+        );
+        self.part_ready = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+            receipts: None,
+        });
+        self
+    }
+
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
     /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
     /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
@@ -722,6 +844,7 @@ impl<S: ExecSource> ExecHost<S> {
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
     ) -> Self {
         // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
         let grants = HostGrantLive {
@@ -729,14 +852,52 @@ impl<S: ExecSource> ExecHost<S> {
             local: self.service,
             admitted: self.admitted.clone(),
         };
-        let feed = Arc::new(
-            CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
-                .with_grant_live(Box::new(grants))
-                .with_buckets(self.gate_buckets.clone()),
-        );
+        let mut feed = CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
+            .with_grant_live(Box::new(grants))
+            .with_buckets(self.gate_buckets.clone());
+        if let Some(sink) = sink {
+            feed = feed.with_sink(sink);
+        }
+        let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
+    }
+
+    /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
+    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
+    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_inline_max`] and
+    /// [`Self::with_content_type_index`].
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn derived_sink(
+        &self,
+        grant: Option<nv_stx_types::id::DestinationGrantId>,
+        ext: super::derived::ExtensionRef,
+    ) -> Arc<super::derived::DerivedSink>
+    where
+        S: ExecSource<StandIns = SharedBedSource>,
+    {
+        if grant.is_none() {
+            tracing::warn!(
+                "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+            );
+        }
+        Arc::new(super::derived::DerivedSink {
+            meta: self.meta.clone(),
+            reads: self.reads.clone(),
+            data: self.data.clone(),
+            service: self.service,
+            keys: self.keys,
+            limits: self.limits,
+            sealer: self.sealer.clone(),
+            index: self.index.clone(),
+            reclaim: self.reclaim.clone(),
+            grant,
+            now_ms: super::derived::bed_now_ms,
+            stamp: self.stamp,
+            ext,
+            bench: self.bench.clone(),
+        })
     }
 
     /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host;
@@ -995,6 +1156,7 @@ impl<S: ExecSource> ExecHost<S> {
                 },
                 rt: self.rt.clone(),
                 upto,
+                given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
             let meta_segments: std::collections::HashSet<[u8; 16]> =
@@ -1055,6 +1217,73 @@ impl<S: ExecSource> ExecHost<S> {
             );
         }
         Ok(scopes)
+    }
+
+    /// WP-D2-03 task 6 (bed `dev-gate` builds only; SEAM-16 INV-EXT-22): `generation` is the binding generation the
+    /// bed's gates run under (`[dev_gate] binding_generation`), which every admission's pinned `binding` must equal.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_binding_generation(mut self, generation: u64) -> Self {
+        self.binding_generation = generation;
+        self
+    }
+
+    /// WP-D2-03 task 1 (bed `dev-gate` builds only; SEAM-16 §3.16.1): the pre-publish gate's answers on whole PUTs
+    /// mint receipts on `node`, under the binding generation already set; `reuse_ms` (`[dev_gate] receipt_reuse_ms`)
+    /// keeps allowing receipts that long for reuse, `None` none. Applied after the gates and the binding generation.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_receipts(mut self, node: NodeId, reuse_ms: Option<u64>) -> Self {
+        let generation = self.binding_generation;
+        if let Some(g) = self.pre_publish.as_mut() {
+            g.receipts = super::receipts::ReceiptBook::new(node, g.package, generation, reuse_ms)
+                .map(Arc::new);
+            if let Some(ms) = reuse_ms {
+                tracing::warn!(
+                    reuse_ms = ms,
+                    "exec: object.pre-publish reuses allowing receipts (local development; the whole §3.16.1 \
+                     predicate, in memory)"
+                );
+            }
+        }
+        self
+    }
+
+    /// The binding generation every admission's pin must equal while a gate is bound; `None` with no gate bound (the
+    /// zero-plugin host checks no binding pin).
+    fn bindings(&self) -> Option<u64> {
+        let bound = self.gate_package.is_some()
+            || self.pre_publish.is_some()
+            || self.get_admit.is_some()
+            || self.put_inspect.is_some()
+            || self.part_ready.is_some();
+        bound.then_some(self.binding_generation)
+    }
+
+    /// WP-D2-03 task 5 (bed `dev-gate` builds only; SEAM-16 §3.10.4): the gates named in `hooks` (validated
+    /// `[dev_gate] optional`) take `skip-on-timeout`: a failure of one is skipped and grants nothing, and its answers
+    /// still refuse. Every other gate stays required (`deny`). Applied after the gates are bound.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_optional(mut self, hooks: &[&'static str]) -> Self {
+        for hook in hooks {
+            tracing::warn!(
+                hook,
+                "exec: optional gate (skip-on-timeout): its failures are skipped and grant nothing"
+            );
+            let slot = match *hook {
+                "put.admit" => {
+                    self.gate_optional = true;
+                    continue;
+                }
+                "get.admit" => self.get_admit.as_mut(),
+                "object.pre-publish" => self.pre_publish.as_mut(),
+                "put.inspect" => self.put_inspect.as_mut(),
+                "multipart.part-ready" => self.part_ready.as_mut(),
+                _ => None,
+            };
+            if let Some(g) = slot {
+                g.optional = true;
+            }
+        }
+        self
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -1771,7 +2000,7 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
             service: self.service,
             device_context_digest: self.device_context_digest,
         };
-        let session = ExecSession::new(SessionParts {
+        let mut session = ExecSession::new(SessionParts {
             peer,
             cap_key,
             permit_key,
@@ -1781,6 +2010,7 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
             epoch: Instant::now(),
             limits: ExecLimits::default(),
         });
+        session.set_bindings(self.bindings());
         let early_cap = self.early_cap;
         Some(Box::new(SessionExec {
             host: self,
@@ -2141,6 +2371,31 @@ impl<S: ExecSource> SessionExec<S> {
         if !if_match.is_empty() && !etag_matches(&head.etag, if_match) {
             return code(RpcStatus::Failed, io::IO_PRECONDITION_FAILED);
         }
+        // WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): get.admit sees the resolved version's
+        // Content-Type and x-amz-meta-* (no body, INV-EXT-32), after admission (authentication, ACL), resolution and
+        // If-Match; a veto or a failed gate refuses before Accepted, so no transfer authority and no byte is issued
+        if let Some(g) = self.host.get_admit.as_ref() {
+            let md: Vec<(&[u8], &[u8])> = head
+                .user_metadata
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
+            let view = nv_stx_extension_api::dispatch::MetadataView {
+                content_type: &head.content_type,
+                user_metadata: &md,
+            };
+            if let Err((status, c)) = super::put_admit::run_view(
+                &*g.gate,
+                Some(g.package),
+                g.optional,
+                &a.ctx,
+                "get.admit",
+                view,
+            ) {
+                tracing::info!(code = %c, "exec: GET refused by get.admit");
+                return code(status, c);
+            }
+        }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
@@ -2473,6 +2728,9 @@ impl<S: ExecSource> SessionExec<S> {
                 }),
             stamp: self.host.stamp,
             early_windows,
+            pre_publish: self.host.pre_publish.clone(),
+            put_inspect: self.host.put_inspect.clone(),
+            part_ready: self.host.part_ready.clone(),
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -3344,6 +3602,11 @@ impl<S: ExecSource> SessionExec<S> {
         // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
         // Once S6.23's `Deleted{order_ts}` tombstone gives it a commit time, it calls `bench_ack::fence_key_writer`
         // before taking it, as the normal-path PUT and the Complete do.
+        // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
+        #[cfg(feature = "bed-config-source")]
+        let withdraw = self.host.given_up.of(bucket, &key);
+        #[cfg(not(feature = "bed-config-source"))]
+        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
         // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
         let Some(now_ns) = self.host.stamp.unix_ns() else {
             return time_untrusted();
@@ -3367,6 +3630,7 @@ impl<S: ExecSource> SessionExec<S> {
             handoff_event_id,
             removed_event_id,
             now_ns,
+            withdraw: &withdraw,
             versioning,
             marker_generation,
         };
@@ -3429,6 +3693,17 @@ impl<S: ExecSource> SessionExec<S> {
         match done {
             Ok((deleted, _root, marker)) => {
                 tracing::info!(delete_marker = marker.is_some(), "exec: DELETE committed");
+                // S6.23 slice D2-1: the withdrawals committed with the DELETE (a reconciled-committed DELETE too)
+                for (c, _) in &withdraw {
+                    tracing::warn!(
+                        commit_id = %c,
+                        "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
+                    );
+                }
+                #[cfg(feature = "bed-config-source")]
+                if !withdraw.is_empty() {
+                    self.host.given_up.withdrawn(bucket, &key, &withdraw);
+                }
                 // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
@@ -3475,6 +3750,69 @@ impl<S: ExecSource> SessionExec<S> {
                     index.publish_failed(&a.ctx, bucket, &e);
                 }
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, admitted under an
+    /// unresolved `ObjectDelete` token. It withdraws the key's given-up one-sync records (object-io's
+    /// `withdraw_given_up_only`: no head, version or versioning read, so it never removes a version and works on any
+    /// bucket) and nothing else. Whether there was anything to withdraw or not, a success answers `IO_NOT_FOUND`, which
+    /// the lb renders as the 204 of a key with no current version, so the answer says nothing about given-up state. A
+    /// failed withdrawal is an error (the client retries), never a 204: the given-up record could still be published.
+    fn withdraw_only(&mut self, a: &Admitted, t: &px::DeleteTarget) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let gone = NvStxError::builder(io::IO_NOT_FOUND).build();
+        #[cfg(feature = "bed-config-source")]
+        let withdraw = self.host.given_up.of(bucket, &key);
+        #[cfg(not(feature = "bed-config-source"))]
+        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        // nothing given up: no transaction at all
+        if withdraw.is_empty() {
+            return failure(engine_status(&gone), &gone);
+        }
+        let req = WithdrawRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            withdraw: &withdraw,
+        };
+        let meta = self.host.meta.authority();
+        let done = self.host.rt.block_on(async {
+            match withdraw_given_up_only(meta, &req).await {
+                // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
+                // its marker read skips what landed, and a late landing writes the same Abandoned bytes
+                Err(e) if e.effect() == Effect::Unknown => {
+                    tracing::info!("exec: blind DELETE withdrawal undetermined; settling by re-reading its markers");
+                    withdraw_given_up_only(meta, &req).await
+                }
+                done => done,
+            }
+        });
+        match done {
+            Ok(w) => {
+                for c in &w.withdrawn {
+                    tracing::warn!(
+                        commit_id = %c,
+                        "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
+                    );
+                }
+                // every listed commit is settled now (withdrawn here or before), so none is offered again
+                #[cfg(feature = "bed-config-source")]
+                self.host.given_up.withdrawn(bucket, &key, &withdraw);
+                failure(engine_status(&gone), &gone)
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: blind DELETE withdrawal refused");
                 failure(status, &e)
             }
         }
@@ -3790,15 +4128,25 @@ impl<S: ExecSource> SessionExec<S> {
             placement_generation: a.placement,
             handoff_event_id,
             committed_event_id,
+            metadata: None,
+            gated: None,
+            gate: None,
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
         // under a Complete that then commits (the client got 503 for a committed 6,600-part upload)
         let host = &self.host;
+        // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
+        // are collected there and folded into the Dispatch's span on this, the session, thread
         let done = serving(io, || {
-            host.rt
-                .block_on(complete_upload(host.meta.authority(), &req))
-        });
+            super::spans::collect(|| match host.pre_publish.as_ref() {
+                None => host
+                    .rt
+                    .block_on(complete_upload(host.meta.authority(), &req)),
+                Some(g) => gated_complete(host, g, &req),
+            })
+        })
+        .map(super::spans::fold_back);
         match done {
             Some(done) => {
                 // WP-D0-13 task 6: a Complete over an existing object committed its gc.handoff; the namespace is noted
@@ -3938,6 +4286,60 @@ pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + S
         }
         running.join().ok()
     })
+}
+
+/// WP-D2-02 (SEAM-16 §3.9 0x0006, §3.10.4 `deny` policy): a CompleteMultipartUpload with a bound `object.pre-publish`
+/// gate. object-io reads the assembly without locks and asks the gate before the commit transaction opens
+/// (INV-EXT-17); every answer but an accepted proposal refuses with nothing published, and the commit publishes only
+/// that candidate, with the rechecked metadata (SEAM-05 INV-IO-26).
+fn gated_complete<S: ExecSource>(
+    host: &ExecHost<S>,
+    g: &super::pre_publish::PrePublishGate,
+    req: &CompleteRequest<'_>,
+) -> Result<CompleteOutcome, NvStxError> {
+    complete_gated_with(g, req, |req, gate| {
+        host.rt
+            .block_on(complete_upload_gated(host.meta.authority(), req, gate))
+    })
+}
+
+/// The answer gate a Complete's candidate goes to.
+type CompleteGate<'g> = dyn Fn(&CompleteCandidate) -> Result<nv_stx_object_io::pipeline::engine::PutMetadata, NvStxError>
+    + 'g;
+
+/// [`gated_complete`]'s two gates, handed to `complete` (object-io's `complete_upload_gated` in the product): the answer
+/// gate over the candidate, and, in the request, the [`super::pre_publish::ProposalGate`] the commit runs inside its
+/// version transaction on that transaction's own reads of the BucketRecord and policy stripe 0 (WP-D2-03 task 4, Q3
+/// (c); SEAM-16 INV-EXT-26, SEAM-05 INV-IO-05): an answer whose pipeline or policy generation moved publishes nothing.
+pub(super) fn complete_gated_with<R>(
+    g: &super::pre_publish::PrePublishGate,
+    req: &CompleteRequest<'_>,
+    complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
+) -> Result<R, NvStxError> {
+    let proposal = super::pre_publish::proposal_gate(req.ctx, None)?;
+    let req = &CompleteRequest {
+        gate: Some(&proposal),
+        ..*req
+    };
+    // the upload keeps no requested headers yet, so the gate's proposal is the version's only metadata
+    let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+    let gate = |c: &CompleteCandidate| {
+        super::pre_publish::run(
+            g,
+            req.ctx,
+            &super::pre_publish::Candidate {
+                bucket: req.bucket,
+                key: req.key,
+                len: c.len,
+                metadata: &none,
+            },
+            // WP-D2-03 task 3 (b): the Complete's receipt binds the ordered parts' digest, through the same release
+            // decision as a PUT's (a missing or not-clean receipt publishes nothing)
+            Some((req.generation, c.parts_digest)),
+        )
+        .map_err(|(_, code)| NvStxError::builder(code).build())
+    };
+    complete(req, &gate)
 }
 
 /// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an
@@ -4326,6 +4728,7 @@ impl<S: ExecSource> SessionExec<S> {
                 // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
                 let gate = Arc::clone(&self.host.gate);
                 let package = self.host.gate_package;
+                let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
                 let early = d.early_windows;
                 let list = self.host.gate_buckets.clone();
@@ -4334,6 +4737,7 @@ impl<S: ExecSource> SessionExec<S> {
                 match super::put_admit::then_put(
                     &*gate,
                     package,
+                    optional,
                     package.map(|_| (list.as_deref(), meta.authority())),
                     |f| rt.block_on(f),
                     &ctx,
@@ -4349,6 +4753,10 @@ impl<S: ExecSource> SessionExec<S> {
             }
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
+            }
+            // S6.23 D2-3: the blind DELETE reaches only the withdrawal, never `delete` (the head-removing path)
+            (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Withdraw) => {
+                self.withdraw_only(&admitted, t)
             }
             (
                 Some(px::target_identity::Kind::Metadata(t)),
