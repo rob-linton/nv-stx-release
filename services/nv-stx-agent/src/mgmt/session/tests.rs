@@ -4390,7 +4390,7 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
                 last_modified_ms: 1_762_000_000_123,
             }],
             next: Some(vec![0xab, 0x01]),
-            watermark: None,
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4436,6 +4436,7 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
                 snapshot_ts: 42,
                 frontier: vec![3, 0],
             }),
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4463,6 +4464,146 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
     let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
     assert_eq!(status, 400);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// S4.2 (h): `size {min, max}` reaches the broker as its `size_range` and the page's index watermark is rendered; a
+/// bound that is not canonical decimal, neither bound, min above max and an unknown member are 400 before the broker.
+/// A page without the watermark a size search needs is a broker fault (503).
+#[test]
+fn search_forwards_the_size_range_and_renders_the_index_watermark() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, SizeRange, Watermark};
+    let d = tmp("search-size");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            watermark: Some(Watermark {
+                snapshot_ts: 7,
+                frontier: vec![1],
+            }),
+            ..SearchPage::default()
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let sized = |size: &str| {
+        search_body().replace(
+            r#""page_size":2"#,
+            &format!(r#""page_size":2,"size":{size}"#),
+        )
+    };
+    let (status, _, out) = ask(
+        &h,
+        &search_request(
+            Some(&token),
+            &sized(r#"{"min":"1048576","max":"18446744073709551615"}"#),
+        ),
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out,
+        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"7","frontier":["1"]}}"#
+    );
+    let (status, _, out) = ask(&h, &search_request(Some(&token), &sized(r#"{"max":"0"}"#)));
+    assert_eq!(status, 200, "{out}");
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: Some(1_048_576),
+                max: Some(u64::MAX)
+            })
+        );
+        assert!(s.content_type.is_none());
+        let BrokerOp::Search(s) = &seen[1].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: None,
+                max: Some(0)
+            })
+        );
+    }
+    // DENY: malformed bounds, neither bound, min above max: 400, never a broker call
+    for bad in [
+        r#"{}"#,
+        r#"{"min":"01"}"#,
+        r#"{"min":"-1"}"#,
+        r#"{"max":"18446744073709551616"}"#,
+        r#"{"min":5}"#,
+        r#"{"min":"9","max":"8"}"#,
+        r#"{"min":"1","lo":"1"}"#,
+    ] {
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &sized(bad)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // a page without a watermark answers a size search wrongly: 503, never forwarded
+    let d2 = tmp("search-size-nowm");
+    let (h2, _) = search_host(&d2.0, BrokerAnswer::Page(SearchPage::default()));
+    claim(&h2, "admin");
+    let token2 = login(&h2, "admin");
+    let (status, _, body) = ask(
+        &h2,
+        &search_request(Some(&token2), &sized(r#"{"min":"1"}"#)),
+    );
+    assert_eq!(status, 503, "{body}");
+}
+
+#[test]
+fn search_forwards_want_count_and_facets_and_renders_them() {
+    use nv_stx_metadata::broker::{
+        BrokerAnswer, BrokerOp, CountResult, FacetResult, FacetValue, SearchPage,
+    };
+    let counted = BrokerAnswer::Page(SearchPage {
+        count: Some(CountResult {
+            value: 3,
+            exact: true,
+        }),
+        facets: vec![FacetResult {
+            field: "content_type".into(),
+            values: vec![FacetValue {
+                value: b"image/jpeg".to_vec(),
+                count: 3,
+            }],
+            exact: true,
+        }],
+        ..SearchPage::default()
+    });
+    let d = tmp("search-count");
+    let (h, seen) = search_host(&d.0, counted.clone());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let asking = search_body().replace(
+        r#""page_size":2"#,
+        r#""page_size":2,"want_count":true,"facets":["content_type"]"#,
+    );
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &asking));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":true},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":3}],"exact":true}]}"#
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert!(s.want_count);
+        assert_eq!(s.facets, ["content_type"]);
+    }
+    // DENY: the same answer to a request that asked for neither is a broker fault (503), never forwarded
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+    // DENY: five facets, a facet named twice: 400 before the broker
+    for bad in [
+        r#""facets":["a","b","c","d","e"]"#,
+        r#""facets":["content_type","content_type"]"#,
+    ] {
+        let b = search_body().replace(r#""page_size":2"#, &format!(r#""page_size":2,{bad}"#));
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &b));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[test]

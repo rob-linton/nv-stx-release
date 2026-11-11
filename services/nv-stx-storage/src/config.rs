@@ -122,6 +122,52 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S4.2 (bed only, with CP-018 linked): which namespace authorization selection the broker's linked CP-018 answers
+    /// to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search in a namespace that selects one is
+    /// 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[serde(default)]
+    authz: Option<AuthzValues>,
+}
+
+/// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
+/// source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide its broker search.
+/// The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a stand-in for SEAM-16 package
+/// admission, which replaces both.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthzValues {
+    cp018_provider: String,
+}
+
+/// The key path of the CP-018 release the broker admits.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+pub(crate) const CP018_PROVIDER_KEY: &str = "authz.cp018_provider";
+
+/// The `ProviderRef` spelled by `s`: 128 lowercase hex digits that decode as exactly one DM-CBE `ProviderRef` (whose
+/// decoder refuses an all-zero ID). Anything else is `None`.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
+    use nv_stx_types::canon::{Cbe as _, Reader};
+    let b = s.as_bytes();
+    if b.len() != 128 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, _) = b.as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|[h, l]| Some((nibble(*h)? << 4) | nibble(*l)?))
+        .collect::<Option<Vec<u8>>>()?;
+    let mut r = Reader::new(&bytes);
+    let p = nv_stx_types::profile::ProviderRef::decode(&mut r).ok()?;
+    r.finish().ok()?;
+    Some(p)
 }
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
@@ -429,6 +475,11 @@ struct NamespaceProfiles {
     /// changes.
     #[serde(default)]
     content_type_index: bool,
+    /// S4.2 (h) (`namespace_profiles.size_index`): the same consumer also writes the built-in size index (the
+    /// version's logical length) for every namespace (every PUT and Complete then also writes its `object.committed`
+    /// event). Absent or false: off.
+    #[serde(default)]
+    size_index: bool,
     /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
     /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
     /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
@@ -946,6 +997,10 @@ pub(crate) struct StorageConfig {
     /// every path as it was.
     #[cfg(feature = "bed-config-source")]
     pub(crate) content_type_index: bool,
+    /// S4.2 (h): the built-in size index is written too (`namespace_profiles.size_index`); false (the default) keeps
+    /// every path as it was.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) size_index: bool,
     /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
     #[cfg(feature = "bed-config-source")]
     pub(crate) writer_lock_acquire: bool,
@@ -964,6 +1019,10 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
+    /// provider.
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// (WP-D2-05 slice D) The DestinationGrant derived outputs are published under ([`OUTPUT_GRANT_KEY`]); `None`
     /// names none and every output is refused.
     #[cfg(feature = "dev-gate")]
@@ -1431,6 +1490,15 @@ fn parse_inner(
         Some(n) if (1..=MAX_SMALL_RECORD_LANES).contains(&n) => Some(n),
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };
+    // S4.2: refused at start when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    let cp018_provider = match &v.authz {
+        None => None,
+        Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
+            CP018_PROVIDER_KEY,
+            "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
+        ))?),
+    };
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
@@ -1459,6 +1527,8 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         content_type_index: v.namespace_profiles.content_type_index,
         #[cfg(feature = "bed-config-source")]
+        size_index: v.namespace_profiles.size_index,
+        #[cfg(feature = "bed-config-source")]
         writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
@@ -1470,6 +1540,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+        cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
