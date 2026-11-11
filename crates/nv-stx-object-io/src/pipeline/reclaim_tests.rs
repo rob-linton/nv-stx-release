@@ -1926,6 +1926,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             now_ns: T0 + 300,
             marker_generation: None,
             versioning: None,
+            withdraw: &[],
         },
     ))
     .unwrap();
