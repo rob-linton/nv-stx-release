@@ -2266,7 +2266,7 @@ fn running_from_seq_4(
     )));
     let journal: Arc<Mutex<dyn Journal>> = frames.clone();
     set.reconcile(&journal);
-    let [s23, _] = set.statuses();
+    let [s23, _, _] = set.statuses();
     assert!(
         wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
         "harness: the stub's hand-encoded HELLO is admitted"
@@ -2405,7 +2405,7 @@ fn a_revoke_without_an_in_process_mode_is_cancelled() {
     set.reconcile(&journal);
     let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
     assert!(stop.duration_since(t0) < Duration::from_secs(1));
-    let [s23, _] = set.statuses();
+    let [s23, _, _] = set.statuses();
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
