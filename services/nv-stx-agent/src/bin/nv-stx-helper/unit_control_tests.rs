@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::install::tests::{files, manifest};
 use crate::release::tests::lay_out_named;
+use nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS;
 
 const OP: &str = "op_01h00000000000000000000000";
 const ND: &str = "nd_01h00000000000000000000000";
@@ -53,8 +54,9 @@ const SERVICE: &str = "nv-stx-provider@cp-023.service";
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
-fn cp023() -> HostedInstance {
-    "cp-023".parse().unwrap()
+/// CP-023's row of the compiled provider-unit table (the helper's units come from it since the merge with #1808).
+fn cp023() -> &'static InterimProviderUnit {
+    &INTERIM_PROVIDER_UNITS[0]
 }
 
 /// Writes `/etc/passwd` and `/etc/group` (0644) beneath the bed's root.
@@ -724,7 +726,9 @@ fn ct_dep_40_journal_epoch_reads_the_last_0x8050_record_and_a_start_passes() {
 // DENY: the unit and the record
 
 /// S2.2 5d-b-1 DENY: a hostable unit that is not the instance of the record at `journal_seq` (cp-020 against cp-023's
-/// record), for Start and Stop.
+/// record), for Start and Stop. Since the merge with #1808 the helper's units come from the compiled provider-unit
+/// table, which has no cp-020 row, so the cp-020 unit is refused by the unit rule before the record is read (the
+/// expectation this merge changed: it was "unit instance cp-020 is not the instance cp-023").
 #[test]
 fn s22_5db1_deny_a_unit_that_is_not_the_records_instance() {
     for op in ["start", "stop"] {
@@ -739,7 +743,7 @@ fn s22_5db1_deny_a_unit_that_is_not_the_records_instance() {
                 ACTIVE_SEQ,
             ),
         );
-        denied(&b, "unit instance cp-020 is not the instance cp-023");
+        denied(&b, "is not a provider socket the helper may control");
     }
     // a cp-020 record at the seq does not let the cp-023 unit act either
     let b = bed();
@@ -806,6 +810,69 @@ fn s22_5db1_deny_start_on_a_record_that_is_not_active() {
         );
         denied(&b, &format!("the record at seq 5 is {}", state.name()));
     }
+}
+
+/// The merged rule (#1931 with #1808), condition (a), DENY: node.toml's `[providers] hosted` names cp-023, but the
+/// journal holds cp-023's `0x8032` records, so the record binding decides and node.toml's fallback never applies. A
+/// Start bound to a deciding record that is revoked, or active but desired disabled, is refused with no systemctl
+/// call; so is a Start bound the way #1808's start producer binds it (the journal's last committed seq, here a frame of
+/// another type). PRESERVE: the same hosted bed whose deciding record is active and enabled starts.
+#[test]
+fn merged_rule_deny_start_of_a_hosted_instance_whose_record_is_revoked_or_disabled() {
+    let hosted = Some("[\"cp-023\"]");
+    // cp-023's deciding record at seq 5: revoked, or active but desired disabled
+    let record = |b: &Bed, revoked: bool| -> Vec<u8> {
+        if revoked {
+            install(b, 5, InstallationState::Revoked)
+        } else {
+            install_rec(
+                5,
+                &InstallationRecord {
+                    desired: irec::DesiredState::Disabled,
+                    ..record_of(0x17, 1, "cp-023", b.digest.0, InstallationState::Active)
+                },
+            )
+        }
+    };
+    for (revoked, cause) in [
+        (
+            true,
+            format!(
+                "the record at seq 5 is {}",
+                InstallationState::Revoked.name()
+            ),
+        ),
+        (false, "active but not enabled".to_owned()),
+    ] {
+        let record = |b: &Bed| record(b, revoked);
+        let b = bed_with(hosted);
+        write_journal(&b, &[(1, [journal(&b, EPOCH), record(&b)].concat())]);
+        put(
+            &b,
+            &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 5),
+        );
+        denied(&b, &cause);
+        // #1808's binding (the last committed seq, a frame of another type): the record binding still refuses it
+        let b = bed_with(hosted);
+        write_journal(
+            &b,
+            &[(
+                1,
+                [journal(&b, EPOCH), record(&b), other_record(6)].concat(),
+            )],
+        );
+        put(
+            &b,
+            &request(SOCKET, "start", &b.digest.to_string(), EPOCH, 6),
+        );
+        denied(&b, "journal_seq 6 names no 0x8032 installation record");
+    }
+    // PRESERVE: hosted, and the deciding record active and enabled
+    let b = bed_with(hosted);
+    put(&b, &start(&b));
+    let mut r = rec(&b);
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(cp023())]);
 }
 
 /// S2.2 5d-b-1 DENY: a version-2 `0x8032` frame that is not a desired-disabled record (a version-1 payload, no key 8)
@@ -1062,7 +1129,10 @@ fn ct_dep_40_a_release_other_than_the_records_or_the_admitted_one_is_refused() {
 /// S2.2 5d-b-1 A3 DENY: a provider entrypoint that leaves the release tree. The manifest's service entrypoint is
 /// `bin/provider-main` (the interim `bin/nv-stx-cp-023-admin` stays a regular `tool`, so the admitted-release walk
 /// passes and only the `ExecStart=` derivation sees the escape): a symlink out of the tree, a symlink inside it, and a
-/// symlinked directory on the way are each refused; a missing file is refused.
+/// symlinked directory on the way are each refused; a missing file is refused. A regular `bin/sub/provider-main` in
+/// place passes A3, but since the merge with #1808 the drop-in is rendered by the compiled row, whose `ExecStart=` is
+/// `bin/nv-stx-cp-023-admin`, so that Start is refused as not the row's entrypoint (the expectation this merge
+/// changed: it executed with `ExecStart=` naming `bin/sub/provider-main`).
 #[test]
 fn s22_5db1_deny_an_entrypoint_outside_the_release_tree() {
     let m = remanifest(&provider_manifest(), |v| {
@@ -1081,20 +1151,19 @@ fn s22_5db1_deny_an_entrypoint_outside_the_release_tree() {
         mode(&sub, 0o755);
         sub
     };
-    // PRESERVE: the regular file in place starts, with that path as ExecStart=
+    // the regular file in place passes A3, but it is not the compiled row's entrypoint, which the drop-in would name
     let b = bed_of(None, &m);
     let sub = place(&b);
     std::fs::write(sub.join("provider-main"), b"abc").unwrap();
     mode(&sub.join("provider-main"), 0o555);
     put(&b, &start(&b));
-    assert_eq!(run(&b, &mut rec(&b)), Ok(Done::Executed));
-    assert!(
-        std::fs::read_to_string(dropin(&b, SERVICE))
-            .unwrap()
-            .contains(&format!(
-                "ExecStart={}\n",
-                exec_start_of(&b, "bin/sub/provider-main")
-            ))
+    denied(
+        &b,
+        &format!(
+            "the release's provider entrypoint {} is not {}",
+            exec_start_of(&b, "bin/sub/provider-main"),
+            exec_start_of(&b, &format!("bin/{EP}"))
+        ),
     );
     // DENY: a symlink out of the tree, and one to a file inside it: seen as a symlink, never followed
     for target in ["/bin/true".to_owned(), "../nv-stx-cp-023-admin".to_owned()] {

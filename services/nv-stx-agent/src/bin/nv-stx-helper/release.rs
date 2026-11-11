@@ -34,7 +34,7 @@ pub(crate) const CARD_STATE: [&str; 3] = ["var", "lib", "nv-stx"];
 /// (which `ActivateGeneration` also reads).
 #[allow(
     dead_code,
-    reason = "the agent's mgmt::providers and the tests read it; the helper keys by the record's instance (S2.2 5d-b-1)"
+    reason = "the agent's mgmt::providers and the tests read it; the helper keys by the compiled provider-unit row"
 )]
 pub(crate) const CP023: (&str, &str) = nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[0];
 

@@ -580,10 +580,12 @@ fn the_cp020_entry_dials_only_its_management_socket() {
     for s in HOSTED {
         assert_eq!(s.release.0, s.instance);
     }
-    assert_eq!(
-        HOSTED.map(|s| s.instance),
-        nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
-    );
+    // WP-D3-07 slice 4b: the closed list is the supervised instances, then the login broker's provider
+    let mut all: Vec<&str> = HOSTED.map(|s| s.instance).to_vec();
+    all.push(AUTHN_REF.instance);
+    assert_eq!(all, nv_stx_config::bootstrap::HOSTABLE_PROVIDERS);
+    assert_eq!(AUTHN_REF.release.0, AUTHN_REF.instance);
+    assert!(!HOSTED.contains(&&AUTHN_REF));
 }
 
 /// CP-020's admitted release by the shared rule. ALLOW: its own `releases/<D20>` name, equal to the oracle's
