@@ -3262,6 +3262,35 @@ mod bed_view {
         m
     }
 
+    /// q87 MP1: `store` with A's upload `UPLOAD` of `KEY` in bucket `BUCKET`, in `state`, requesting `checksum_alg`, as a
+    /// real encoded record.
+    pub(super) fn with_upload(
+        m: &mut MemPolicyStore,
+        state: nv_stx_metadata::records::multipart::UploadState,
+        checksum_alg: u32,
+    ) {
+        use nv_stx_metadata::authority::MultipartUploadKey;
+        let key = MultipartUploadKey {
+            bucket: tid(BUCKET),
+            upload: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+        }
+        .encode_in(&ns(A))
+        .unwrap();
+        let upload = nv_stx_metadata::records::multipart::MultipartUpload {
+            upload_id: raw(UPLOAD).to_vec(),
+            key: KEY.to_vec(),
+            initiated_ns: 1,
+            owner_principal: vec![6; 16],
+            state: state as i32,
+            policy_generation: 4,
+            encryption_profile: vec![14; 16],
+            checksum_alg,
+            ..Default::default()
+        };
+        let value = encode_owned(&ns(A), &key, &upload).unwrap();
+        m.insert(key, value);
+    }
+
     /// A's NsPolicy stripe 0 at `generation` ([`store`]'s is 4).
     pub(crate) fn stripe0(generation: u64) -> PolicyStripe {
         PolicyStripe {
@@ -3677,6 +3706,10 @@ mod put_tests;
 
 #[path = "bucket_tests.rs"]
 mod bucket_tests;
+
+// the S1 slice (SEAM-18 §3.7): a real admission refusal read back from the node spool; the D1 bed names
+#[path = "audit_s1_tests.rs"]
+mod audit_s1_tests;
 
 #[cfg(test)]
 #[path = "principal_tests.rs"]

@@ -5301,6 +5301,8 @@ mod bed_rerun {
                         audit_event_id: self.audit_event_id,
                         outbox_event_id: self.outbox_event_id,
                         handoff_event_id: self.handoff_event_id,
+                        part: None,
+                        complete: None,
                     }
                 }
 
@@ -5336,6 +5338,8 @@ mod bed_rerun {
                         audit_event_id: tid(g),
                         outbox_event_id: tid(g),
                         handoff_event_id: tid(g.wrapping_add(1)),
+                        part: None,
+                        complete: None,
                     }
                 }
             }
@@ -8460,6 +8464,87 @@ mod bed_rerun {
                     super::route_put::commit_time(&reads, rt.handle(), &scope, false, bed).is_ok(),
                     "option (A) off: the commit time as before"
                 );
+            }
+
+            /// q87 MP1 ALLOW: with one-sync on, an UploadPart whose upload the view finds `Initiated` holds its one
+            /// record and is answered `PartStaged` before its commit, its part generation its view's TSO stamp (the
+            /// order its background commit is ruled by), with a job naming its upload and part.
+            #[test]
+            fn mp1_a_one_sync_part_is_answered_part_staged_at_its_order_stamp() {
+                use nv_stx_metadata::records::multipart::UploadState;
+                let stand_ins = bed_view::fixture();
+                let mut store = bed_view::store(BucketState::Active);
+                bed_view::with_upload(&mut store, UploadState::Initiated, 0);
+                let reads = ExecReads::new(store, &stand_ins);
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let mut put = open_part(&mut fx, &data);
+                assert!(put.defer_for_bench(), "the part's one record is held");
+                send(&fx, &mut put, b"abc");
+                assert!(put.early_eligible());
+                let before = nv_stx_cp_019_tikv_metadata::test_doubles::mem_tso();
+                match bed_view::block(put.permit_early(
+                    &fx.s,
+                    &reads,
+                    lb_service().admission,
+                    &part_permit(2),
+                    audit_ok(),
+                    fx.at(3),
+                )) {
+                    Early::Acked(c, job) => {
+                        let Some(px::outcome::Kind::PartStaged(s)) =
+                            c.outcome.as_ref().and_then(|o| o.kind.as_ref())
+                        else {
+                            panic!("not PartStaged: {c:?}");
+                        };
+                        assert_eq!(s.part_number, 2);
+                        assert_eq!(s.part_generation, job.committed_at_ns as u64);
+                        assert!(job.committed_at_ns > super::route_put::tso_ns(before));
+                        let part = job.part.as_ref().expect("a part job");
+                        assert_eq!(part.upload_id.as_bytes(), &raw(UPLOAD));
+                        assert_eq!(part.part_number, 2);
+                        assert_eq!(job.ready.receipts().len(), 1);
+                    }
+                    other => panic!("not answered: {other:?}"),
+                }
+                assert_eq!(put.state(), PutState::Committed);
+            }
+
+            /// q87 MP1 DENY: a part whose upload the view finds absent or aborted is never answered early: it takes
+            /// two-sync (`Early::Normal`), whose commit refuses it as before. PRESERVE (one-sync off): a part that was not held is not eligible, so the two-sync path
+            /// (`pilot_part_commits_through_commit_part_and_answers_part_staged`) is unchanged.
+            #[test]
+            fn mp1_a_part_without_its_initiated_upload_is_never_answered_early() {
+                use nv_stx_metadata::records::multipart::UploadState;
+                let stand_ins = bed_view::fixture();
+                for state in [None, Some(UploadState::Aborted)] {
+                    let mut store = bed_view::store(BucketState::Active);
+                    if let Some(state) = state {
+                        bed_view::with_upload(&mut store, state, 0);
+                    }
+                    let reads = ExecReads::new(store, &stand_ins);
+                    let mut fx = Fx::std();
+                    let data = MemStore::default();
+                    let mut put = open_part(&mut fx, &data);
+                    assert!(put.defer_for_bench());
+                    send(&fx, &mut put, b"abc");
+                    let p = part_permit(2);
+                    let early = bed_view::block(put.permit_early(
+                        &fx.s,
+                        &reads,
+                        lb_service().admission,
+                        &p,
+                        audit_ok(),
+                        fx.at(3),
+                    ));
+                    assert!(matches!(early, Early::Normal), "{state:?}: {early:?}");
+                    assert_ne!(put.state(), PutState::Committed);
+                }
+                let mut fx = Fx::std();
+                let data = MemStore::default();
+                let mut put = open_part(&mut fx, &data);
+                send(&fx, &mut put, b"abc");
+                assert!(!put.early_eligible(), "one-sync off: a part is never early");
             }
         }
     }

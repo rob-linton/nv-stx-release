@@ -1923,13 +1923,25 @@ pub(crate) fn plan(
     ctx: &RequestContext,
     parts: &[(u32, &[u8])],
 ) -> Result<CompletePlan, NvStxError> {
-    let k = key(KEY);
-    let listed = listed_of(parts);
-    block_on(plan_complete(md, &complete_req(ctx, &k, &listed, 0xC5)))
+    plan_as(md, ctx, parts, COMPLETE_MANIFEST)
 }
 
-/// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, manifest `commit ^ 0x60`) at
-/// order `T0 + at`.
+/// [`plan`] under the assembly manifest `[manifest; 16]` (storage mints a fresh one for every Complete).
+pub(crate) fn plan_as(
+    md: &Mem,
+    ctx: &RequestContext,
+    parts: &[(u32, &[u8])],
+    manifest: u8,
+) -> Result<CompletePlan, NvStxError> {
+    let k = key(KEY);
+    let listed = listed_of(parts);
+    let mut req = complete_req(ctx, &k, &listed, 0xC5);
+    req.manifest_id = ManifestId::from_bytes([manifest; 16]).unwrap();
+    block_on(plan_complete(md, &req))
+}
+
+/// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, under the manifest its pinned root
+/// names) at order `T0 + at`.
 pub(crate) fn ordered(
     md: &Mem,
     ctx: &RequestContext,
@@ -1955,7 +1967,15 @@ pub(crate) fn ordered(
             upload_id: upload_id(),
             generation: InternalGenerationId::from_bytes([commit ^ 0x0F; 16]).unwrap(),
             commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
-            manifest_id: ManifestId::from_bytes([commit ^ 0x60; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes(
+                nv_stx_format::manifest::decode_manifest_page(
+                    root_page,
+                    nv_stx_format::manifest::AuthTagPolicy::Absent,
+                )
+                .unwrap()
+                .manifest_id,
+            )
+            .unwrap(),
             order_ns: T0 + at,
             placement_generation: 7,
             root_page,
@@ -2022,10 +2042,13 @@ fn mp2a_a_planned_complete_publishes_by_order_and_records_its_completion() {
     assert_eq!(u.completions.len(), 1);
     assert_eq!(u.completions[0].commit_id, vec![0xD1; 16]);
     assert_eq!(u.completions[0].order_ts, (T0 + 100) as u64);
+    // review M1: a retried Complete mints its own manifest, so its root bytes differ; the same parts make it a repeat,
+    // answered with the generation the first published
     assert_eq!(
-        plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap(),
+        plan_as(&md, &ctx, &[(1, E1), (2, E2)], 0x6B).unwrap(),
         CompletePlan::Repeated {
-            etag: ETAG_E1_E2.to_vec()
+            etag: ETAG_E1_E2.to_vec(),
+            generation: InternalGenerationId::from_bytes([0xD1 ^ 0x0F; 16]).unwrap(),
         }
     );
     assert_eq!(
@@ -2036,16 +2059,20 @@ fn mp2a_a_planned_complete_publishes_by_order_and_records_its_completion() {
 
 /// q87 MP2a DENY (design v2 H1, same list): two acked Completes of one list publish one version: the second commits
 /// its marker only (`Repeated`), writes no version and leaves the head and the completion set as the first left them.
+/// Review M1: the two were planned while the upload was `Initiated`, each under its own fresh manifest (as storage
+/// mints one per Complete), so their root bytes differ; the same parts make the second a repeat.
 #[test]
 fn mp2a_h1_a_second_complete_of_the_same_list_commits_its_marker_only() {
     let ctx = context();
     let md = Mem::default();
     two_parts(&md, &ctx);
     let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let again = plan_as(&md, &ctx, &[(1, E1), (2, E2)], 0x6A).unwrap();
+    assert_ne!(p, again, "another manifest pins other root bytes");
     ordered(&md, &ctx, &p, 0xD1, 100).unwrap();
     let before = rows(&md);
     assert_eq!(
-        ordered(&md, &ctx, &p, 0xD2, 200).unwrap(),
+        ordered(&md, &ctx, &again, 0xD2, 200).unwrap(),
         (CompleteFate::Repeated, false)
     );
     assert_eq!(rows(&md), before + 1, "its marker row only");
@@ -2073,7 +2100,7 @@ fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
     // the second list (part 2 alone) was planned while the upload was Initiated, as two acked Completes are
-    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let one = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
     assert_eq!(
         ordered(&md, &ctx, &one, 0xD2, 200).unwrap(),
@@ -2116,6 +2143,62 @@ fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
     );
 }
 
+/// q87 MP2b DENY (review M2): an ordered Complete whose pinned page is not its own root (another manifest's page, or the
+/// right page with another assembled length) is an integrity failure that writes nothing. ALLOW: its own page publishes.
+#[test]
+fn mp2b_an_ordered_complete_refuses_a_pinned_page_that_is_not_its_own_root() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let CompletePlan::Assembled {
+        root_page,
+        logical_length,
+        etag,
+    } = &p
+    else {
+        panic!("{p:?}")
+    };
+    let k = key(KEY);
+    let run = |manifest: u8, len: u64| {
+        block_on(complete_upload_ordered(
+            &md,
+            &OrderedComplete {
+                ctx: &ctx,
+                bucket: bucket_ctx().bucket,
+                key: &k,
+                upload_id: upload_id(),
+                generation: InternalGenerationId::from_bytes([0xDE; 16]).unwrap(),
+                commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
+                manifest_id: ManifestId::from_bytes([manifest; 16]).unwrap(),
+                order_ns: T0 + 100,
+                placement_generation: 7,
+                root_page,
+                logical_length: len,
+                etag,
+                handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+                committed_event_id: None,
+            },
+        ))
+    };
+    let before = rows(&md);
+    for (manifest, len) in [
+        (0x6E, *logical_length),
+        (COMPLETE_MANIFEST, logical_length + 1),
+    ] {
+        assert_eq!(
+            run(manifest, len).unwrap_err().code(),
+            io::IO_INTEGRITY_FAILURE
+        );
+        assert_eq!(rows(&md), before, "nothing written");
+    }
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    assert_eq!(
+        run(COMPLETE_MANIFEST, *logical_length).unwrap(),
+        (CompleteFate::Published, false)
+    );
+}
+
 /// q87 MP2a DENY: an acked Complete whose order is older than the key's current head never replaces it
 /// (`Superseded`, no version); its upload still completes. ALLOW: the later one stays current.
 #[test]
@@ -2124,14 +2207,56 @@ fn mp2a_an_older_ordered_complete_never_replaces_a_later_head() {
     let md = Mem::default();
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let one = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 200).unwrap();
     assert_eq!(
         ordered(&md, &ctx, &one, 0xD2, 100).unwrap(),
         (CompleteFate::Superseded, false)
     );
     assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
-    assert_eq!(upload_row(&md, &ctx).completions.len(), 1);
+    // nv-stx8's MP2c MED: the superseded Complete is recorded too (its version never written, so the gate finds it dead)
+    let u = upload_row(&md, &ctx);
+    assert_eq!(u.completions.len(), 2);
+    assert_eq!(u.completions[1].commit_id, vec![0xD2; 16]);
+}
+
+/// q87 MP2b DENY (nv-stx8's MP2c review MED): an acked Complete superseded by a later PUT of its key (the upload's only
+/// Complete) never leaves the upload `Completed` with an empty completion set, which the upload-level gate would keep
+/// whole as a pre-MP2 upload (its parts leaked for good): the completion is recorded, and its version is never written.
+#[test]
+fn mp2b_a_complete_superseded_by_a_later_put_still_records_its_completion() {
+    use nv_stx_metadata::records::publication::ObjectVersion;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    // the PUT, ordered after the Complete's T_c (T0 + 100), published first
+    let case = Case::new(0x43, 0x83, &[5]);
+    let mut put = case.req(&ctx);
+    put.committed_at_ns = T0 + 150;
+    put.tso_ordered = true;
+    block_on(crate::pipeline::publication::publish(&md, &put)).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Superseded, false)
+    );
+    let u = upload_row(&md, &ctx);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    assert_eq!(u.completions.len(), 1, "never Completed with an empty set");
+    assert_eq!(u.completions[0].generation, vec![0xD1 ^ 0x0F; 16]);
+    assert!(
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                generation: InternalGenerationId::from_bytes([0xD1 ^ 0x0F; 16]).unwrap(),
+            },
+        )
+        .is_none(),
+        "the superseded Complete's version is never written"
+    );
 }
 
 /// q87 MP2a ALLOW (the override, design v2 §3.4 step 2): an Abort answered within an acked Complete's lag is
@@ -2208,6 +2333,155 @@ fn mp2a_h2_the_two_sync_complete_records_its_completion() {
     assert_eq!(u.completions[0].generation, vec![COMPLETE_GEN; 16]);
 }
 
+/// q87 MP1: an order-ruled ([`commit_part_ordered`]) part of number `n` from candidate `(g, c)` stamped `t`.
+fn part_at(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    g: u8,
+    c: u8,
+    t: i64,
+) -> (PartOutcome, PartFate) {
+    let case = Case::new(g, c, &[5]);
+    let mut staged = case.req(ctx);
+    staged.committed_at_ns = t;
+    block_on(commit_part_ordered(
+        md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: n,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+    .unwrap()
+}
+
+/// q87 MP1 ALLOW + DENY: a re-uploaded part wins by its order stamp, not by which publication lands first. The later
+/// stamp published first stays; the earlier one landing after it commits its marker only (`Superseded`, the row
+/// unchanged); a still later one replaces it. The part generation is the stamp.
+#[test]
+fn mp1_a_reuploaded_part_wins_by_its_order_stamp_whichever_lands_first() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let (o, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 200);
+    assert_eq!((o.part_generation, f), (T as u64 + 200, PartFate::Stored));
+    // DENY: the earlier answer lands later; it never replaces the later part
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x22, 0x32, T + 100);
+    assert_eq!(f, PartFate::Superseded);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 200);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x21, 0x31, &[5]).manifest.as_bytes().to_vec()
+    );
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "a superseded part writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x32; 16]),
+        "its marker committed: the publication settles"
+    );
+    // ALLOW: a later stamp replaces it
+    let (_, f) = part_at(&md, &ctx, 1, 0x23, 0x33, T + 300);
+    assert_eq!(f, PartFate::Stored);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 300);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x23, 0x33, &[5]).manifest.as_bytes().to_vec()
+    );
+}
+
+/// q87 MP1 DENY: a part answered before an Abort and published after it is an orphan: only its marker commits, no
+/// part row, page or directory entry is written, so no reader ever sees it. PRESERVE: the two-sync commit still
+/// refuses it with the concealed miss.
+#[test]
+fn mp1_a_part_published_after_abort_is_an_orphan_never_visible() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 100);
+    assert_eq!(f, PartFate::Orphaned);
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "an orphan writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x31; 16]),
+        "its marker committed: the publication settles"
+    );
+    assert_eq!(
+        part(&md, &ctx, 1, 0x22, 0x32).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+/// q87 MP1 PRESERVE: the two-sync commit is unchanged: a re-upload replaces by arrival (g+1), whatever its stamp.
+#[test]
+fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let case = Case::new(0x21, 0x31, &[5]);
+    let mut late = case.req(&ctx);
+    late.committed_at_ns = 1_762_000_000_000_000_900;
+    let req = |staged| PartCommitRequest {
+        staged,
+        upload_id: upload_id(),
+        part_number: 1,
+        checksum_alg: 0,
+        checksum: None,
+    };
+    assert_eq!(
+        block_on(commit_part(&md, &req(&late)))
+            .unwrap()
+            .part_generation,
+        1
+    );
+    let case2 = Case::new(0x22, 0x32, &[5]);
+    let mut early = case2.req(&ctx);
+    early.committed_at_ns = 1_762_000_000_000_000_100;
+    assert_eq!(
+        block_on(commit_part(&md, &req(&early)))
+            .unwrap()
+            .part_generation,
+        2
+    );
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x22, 0x32, &[5]).manifest.as_bytes().to_vec()
+    );
+}
 // q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
 #[path = "multipart_mp2c_tests.rs"]
 mod mp2c;

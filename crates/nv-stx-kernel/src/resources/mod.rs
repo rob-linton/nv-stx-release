@@ -5,5 +5,10 @@
 //! - [`metering`]: the metering capture point of a publication transaction, disabled by default (SEAM-25 §3.8,
 //!   §3.22.4; WP-D0-13 task 8).
 
+//! - [`audit`] (feature `audit-spool`, storage only): the S1 node spool and its after-the-answer writer (SEAM-18
+//!   §3.7-§3.9).
+
+#[cfg(feature = "audit-spool")]
+pub mod audit;
 pub mod buffers;
 pub mod metering;
