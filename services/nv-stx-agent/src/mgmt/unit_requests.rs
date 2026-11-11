@@ -216,16 +216,31 @@ pub(crate) fn run(
     answers
 }
 
-/// The rows of `plan` whose instance `journal` holds no `0x8032` installation record of (the merged rule, module
-/// doc): a row the journal decides is dropped and logged, since the provider set produces its `UnitControl`.
+/// One `UnitControl` bound to an instance's deciding `0x8032` record: the row, the op that record asks for, the
+/// record's release and the record's seq (the helper's A2 binding).
+pub(crate) type Bound = (&'static InterimProviderUnit, UnitOp, ArtifactDigest, u64);
+
+/// The merged rule (XO, 11 November 2026) over this start's requests:
+/// - a row whose instance `journal` has never recorded keeps `plan`'s request (#1808's node.toml-hosted rule);
+/// - a journal-decided instance the provider set supervises ([`super::providers::HOSTED`]) is dropped, since the
+///   provider set produces its `UnitControl`;
+/// - any other journal-decided row of [`INTERIM_PROVIDER_UNITS`] (today authn-reference) gets one request bound to
+///   its deciding record: a `Start` when that record runs, else a `Stop` (a revoked, removed, disabled or failed
+///   installation is stopped at agent start, never left to node.toml).
 ///
 /// # Errors
-/// A read-only journal, or one holding a `0x8032` frame that does not decode: which instances it decides is unknown,
-/// so no row is kept (the text names why).
-pub(crate) fn undecided(
+/// A read-only journal, or one holding a `0x8032` frame that does not decode: which instances it decides is unknown
+/// (the text names why).
+pub(crate) fn route(
     plan: Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
     journal: &dyn crate::bootstrap_store::Journal,
-) -> Result<Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>, String> {
+) -> Result<
+    (
+        Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
+        Vec<Bound>,
+    ),
+    String,
+> {
     // SEAM-19 INV-DEP-07: only a cleanly replayed journal says which instances it decides
     if journal.read_only() {
         return Err(
@@ -241,54 +256,129 @@ pub(crate) fn undecided(
         )
     }))
     .map_err(|e| e.to_string())?;
-    Ok(plan
+    let supervised = |instance: &str| {
+        super::providers::HOSTED
+            .iter()
+            .any(|s| s.instance == instance)
+    };
+    let kept = plan
         .into_iter()
         .filter(|(row, op, _)| {
-            // SEAM-19 INV-DEP-34: one producer per instance; a journal-decided instance is the provider set's
+            // SEAM-19 INV-DEP-34: one producer per instance; a journal-decided instance is never #1808's
             let decided = fold.deciding(row.instance).is_some();
             if decided {
                 tracing::info!(
                     unit = row.socket,
                     op = op.as_str(),
-                    "unit control: the host journal decides this provider; its provider set controls it"
+                    "unit control: the host journal decides this provider; the node.toml rule does not apply"
                 );
             }
             !decided
         })
-        .collect())
+        .collect();
+    let bound = INTERIM_PROVIDER_UNITS
+        .iter()
+        .filter(|row| !supervised(row.instance))
+        .filter_map(|row| {
+            let (seq, rec) = fold.deciding(row.instance)?;
+            let op = if provider_run::runs(rec) {
+                UnitOp::Start
+            } else {
+                UnitOp::Stop
+            };
+            Some((row, op, ArtifactDigest(rec.artifact), seq))
+        })
+        .collect();
+    Ok((kept, bound))
+}
+
+/// The rows of `plan` whose instance `journal` has never recorded ([`route`]'s first half).
+///
+/// # Errors
+/// As [`route`].
+pub(crate) fn undecided(
+    plan: Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
+    journal: &dyn crate::bootstrap_store::Journal,
+) -> Result<Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>, String> {
+    route(plan, journal).map(|(kept, _)| kept)
+}
+
+/// Runs `bound` one request at a time, each under its own record's seq, as [`run`] runs a plan (one retry after a
+/// refusal; a `NoResult` ends the pass).
+pub(crate) fn run_bound(
+    producer: &Producer,
+    bound: &[Bound],
+    epoch: Option<DevelopmentEpoch>,
+) -> Vec<Answered> {
+    let Some(epoch) = epoch else {
+        if !bound.is_empty() {
+            tracing::warn!(
+                f.requests = bound.len(),
+                "unit control: no development epoch; nothing enqueued"
+            );
+        }
+        return Vec::new();
+    };
+    let mut answers = Vec::with_capacity(bound.len());
+    for (row, op, release, seq) in bound {
+        let mut a = producer.request(row, *op, *release, *seq, epoch);
+        if matches!(a, Answered::Refused(..)) {
+            std::thread::sleep(producer.retry);
+            a = producer.request(row, *op, *release, *seq, epoch);
+        }
+        let stop = matches!(a, Answered::NoResult(_));
+        tracing::info!(unit = row.socket, op = op.as_str(), f.journal_seq = *seq, outcome = ?a, "unit control: record-bound request");
+        answers.push(a);
+        if stop {
+            break;
+        }
+    }
+    answers
 }
 
 /// Plans and runs this start's requests on their own thread (SEAM-19 §3.6 step 1): `journal_seq` is the host
 /// journal's last committed sequence and the epoch the development state machine's (the persisted epoch, FIRST on a
 /// card that never entered development mode). `devmode` is `None` only when the mode state failed to load, and then
-/// nothing is enqueued (fail closed); a production card still enqueues its hosted Starts. Only the rows of instances
-/// the journal has never recorded are run ([`undecided`]).
+/// nothing is enqueued (fail closed); a production card still enqueues its hosted Starts. The requests are routed by
+/// the merged rule ([`route`]): never-recorded rows by node.toml, then the record-bound ones. When the journal cannot
+/// say which instances it decides, only the plan's Stops run (the helper stops a provider on an unreadable journal).
 pub(crate) fn start(
     producer: Producer,
     plan: Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
     journal: &std::sync::Mutex<dyn crate::bootstrap_store::Journal>,
     devmode: Option<&crate::devmode::DevMode>,
 ) {
-    let plan = {
+    let routed = {
         let j = journal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        undecided(plan, &*j)
+        route(plan.clone(), &*j)
     };
-    let plan = match plan {
-        Ok(p) => p,
+    let (plan, bound) = match routed {
+        Ok(r) => r,
         Err(why) => {
-            tracing::error!(reason = %why, "unit control: which providers the host journal decides is unknown; nothing enqueued");
-            return;
+            tracing::error!(reason = %why, "unit control: which providers the host journal decides is unknown; only Stops are enqueued");
+            (
+                plan.into_iter()
+                    .filter(|(_, op, _)| *op == UnitOp::Stop)
+                    .collect(),
+                Vec::new(),
+            )
         }
     };
-    if plan.is_empty() {
+    if plan.is_empty() && bound.is_empty() {
         return;
     }
     let (seq, epoch) = inputs(journal, devmode);
     let spawned = std::thread::Builder::new()
         .name("unit-control".into())
-        .spawn(move || drop(run(&producer, &plan, seq, epoch)));
+        .spawn(move || {
+            let answers = run(&producer, &plan, seq, epoch);
+            // §3.6 queue: nothing is stacked after a request still waiting for the helper
+            if !matches!(answers.last(), Some(Answered::NoResult(_))) {
+                drop(run_bound(&producer, &bound, epoch));
+            }
+        });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "unit control: the request thread did not start; nothing enqueued");
     }

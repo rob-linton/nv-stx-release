@@ -634,9 +634,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
     // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
-    // (#1931 with #1808): only for an instance with no 0x8032 record ever; every instance the journal decides (a
-    // removed or revoked installation included) is the provider set's, so no instance gets two Starts or a Start and
-    // a Stop from the two producers
+    // (#1931 with #1808, `unit_requests::route`): node.toml decides only an instance with no 0x8032 record ever; a
+    // journal-decided instance the provider set supervises (cp-023, cp-020) is the provider set's; any other
+    // journal-decided instance (authn-reference) gets one request bound to its deciding record here (Start when it
+    // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
     mgmt::unit_requests::start(
         mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
         unit_plan,

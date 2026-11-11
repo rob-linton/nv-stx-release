@@ -343,8 +343,12 @@ fn merged_rule_a_journal_decided_instance_gets_one_start_from_the_provider_set_o
             .collect::<Vec<_>>(),
         [("cp-023", "start"), ("authn-reference", "start")]
     );
-    let plan = undecided(plan, &*j.lock().unwrap()).unwrap();
-    assert_eq!(run(&producer(&b), &plan, seq, epoch), [Answered::Executed]);
+    // through the agent's start path (`start`, as serve.rs calls it): the routed plan runs on its own thread
+    start(producer(&b), plan, j, Some(&card.dev));
+    let until = Instant::now() + Duration::from_secs(10);
+    while seen.lock().unwrap().requests.is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // the provider set: cp-023 is in its run set from the journal; its supervisor finds no socket, so its ticker
     // issues the Start bound to the record (once per restart interval: one within this test)
     let u = uid(&b);
@@ -401,6 +405,114 @@ fn merged_rule_a_journal_decided_instance_gets_one_start_from_the_provider_set_o
                 "nv-stx-provider@cp-023.socket".to_owned(),
                 "start",
                 record_seq
+            ),
+        ]
+    );
+}
+
+/// The merged rule for a journal-decided provider the provider set does not supervise (authn-reference; #1931
+/// focused review HIGH, nv-stx7's check): its row is not node.toml's any more, and agent start issues one request
+/// bound to its deciding record. ALLOW: a recorded, active and enabled authn-reference gets exactly one Start, under
+/// that record's seq (main started a hosted one at every agent start; without this nothing would after a reboot).
+/// DENY: once its record is revoked, agent start sends a Stop under the revoked record's seq, never a Start, though
+/// node.toml still hosts it.
+#[test]
+fn merged_rule_a_recorded_authn_reference_gets_its_records_start_or_stop_at_agent_start() {
+    use nv_stx_config::installation_record::{
+        self as irec, DesiredState, InstallationRecord, InstallationState,
+    };
+
+    let b = bed("authn-recorded", true);
+    let card = dev_card(&b.0.join("card"), false);
+    let release: ArtifactDigest = format!("sha256:{D}").parse().unwrap();
+    let active = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x2a; 16]).unwrap(),
+        instance: "authn-reference".parse().unwrap(),
+        artifact: release.0,
+        generation: 1,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    let append = |rec: &InstallationRecord| {
+        let mut j = card.journal.lock().unwrap();
+        j.append_batch(&[(
+            irec::RECORD_TYPE,
+            rec.payload_version(),
+            irec::encode(rec).unwrap(),
+        )])
+        .unwrap();
+        j.frames().last().unwrap().seq
+    };
+    // the authn-reference row only: node.toml hosts it, so #1808's plan alone would Start it under the last seq
+    let authn_only = || {
+        plan_for(&b, &["authn-reference"])
+            .into_iter()
+            .filter(|(u, _, _)| u.instance == "authn-reference")
+            .collect::<Vec<_>>()
+    };
+    let j: &Mutex<dyn crate::bootstrap_store::Journal> = &*card.journal;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (seen, h) = fake_helper(&b, false, Arc::clone(&stop));
+    let wait_for = |n: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().requests.len() < n && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let ops = || -> Vec<(String, &'static str, u64)> {
+        seen.lock()
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| {
+                let HelperAction::UnitControl { unit, op, .. } = &r.action else {
+                    panic!("not a unit_control request: {:?}", r.action);
+                };
+                (unit.as_str().to_owned(), op.as_str(), r.journal_seq)
+            })
+            .collect()
+    };
+    // ALLOW: active and enabled: one Start bound to its record
+    let active_seq = append(&active);
+    start(producer(&b), authn_only(), j, Some(&card.dev));
+    wait_for(1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        ops(),
+        [(
+            "nv-stx-provider@authn-reference.socket".to_owned(),
+            "start",
+            active_seq
+        )]
+    );
+    // DENY: revoked: the next agent start sends a Stop under the revoked record, and no Start
+    let revoked = InstallationRecord {
+        state: InstallationState::Revoked,
+        floor: Some(2),
+        ..active
+    };
+    let revoked_seq = append(&revoked);
+    start(producer(&b), authn_only(), j, Some(&card.dev));
+    wait_for(2);
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert_eq!(
+        ops(),
+        [
+            (
+                "nv-stx-provider@authn-reference.socket".to_owned(),
+                "start",
+                active_seq
+            ),
+            (
+                "nv-stx-provider@authn-reference.socket".to_owned(),
+                "stop",
+                revoked_seq
             ),
         ]
     );
