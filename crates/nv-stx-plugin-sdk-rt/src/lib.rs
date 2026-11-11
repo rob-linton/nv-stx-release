@@ -34,6 +34,10 @@ pub type WireEventFn = fn(&proto::CommittedInput) -> Result<(), proto::WorkerErr
 /// or a typed error out. The author's bounds are checked by the generated adapter before this returns.
 pub type WireCandidateFn = fn(&proto::CandidateInput) -> proto::hook_result::Result;
 
+/// A `put.inspect` gate on the wire: the PUT's metadata, the window's place and its bytes in, a decision out
+/// (WP-D2-03 task 3, M1 bounded inspection).
+pub type WireInspectFn = fn(&proto::InspectInput, &proto::StreamWindow, &[u8]) -> proto::Decision;
+
 /// The generated adapter around the author's handler, by hook kind.
 #[derive(Clone, Copy, Debug)]
 pub enum Handler {
@@ -43,7 +47,14 @@ pub enum Handler {
     Event(WireEventFn),
     /// A synchronous candidate gate (`object.pre-publish`, WP-D2-02 slice 1).
     Candidate(WireCandidateFn),
+    /// A streaming window gate (`put.inspect`, WP-D2-03 task 3), served one window per invocation.
+    Inspect(WireInspectFn),
+    /// A synchronous part gate (`multipart.part-ready`, WP-D2-03 task 3), one UploadPart per invocation.
+    Part(WirePartFn),
 }
+
+/// A `multipart.part-ready` gate on the wire: one UploadPart in, a decision out (WP-D2-03 task 3; M1: no part bytes).
+pub type WirePartFn = fn(&proto::PartInput) -> proto::Decision;
 
 /// One registered hook, emitted by `#[hook("…")]`.
 #[derive(Clone, Copy, Debug)]

@@ -5,12 +5,26 @@
 //! - `POST /v1/system/deployment-jobs` (`Idempotency-Key`, `console:jobs.run`), body
 //!   `{"artifact": "sha256:…", "targets": {"devices": ["nd_…"], "groups": ["gp_…"], "roles": ["storage"]},
 //!   "action": "stage"}` with the `stage` or `core_upgrade` action (WP-D1-02 task 6, SEAM-23 §3.19; with an optional
-//!   `"drain": bool`, default `true`) and an optional `"rollout": {"group_size": n}`; another action is
-//!   `ERR_UNSUPPORTED`. No
-//!   `action` is `stage` (a core upgrade is always asked for by name). A `core_upgrade` of a cached artifact of another
-//!   kind, or a plugin-installation action (`install`, `update`, `set_state`) of a core, is `MGT_FIELD_INVALID` with
-//!   nothing recorded and nothing sent (INV-CON-31; [`action_for`]). A replay by the same administrator with the same
-//!   body answers the same job; another body under the key is `ERR_IDEMPOTENCY_KEY_REUSED`.
+//!   `"drain": bool`, default `true`) and an optional `"rollout": {"group_size": n}`, or the `install`, `update` or
+//!   `set_state` action (task 5, [`plugin_spec`]) on exactly one device and no group or role (else `ERR_UNSUPPORTED`,
+//!   nv-stx3's ruling of 10 November 2026); another action is `ERR_UNSUPPORTED`. No `action` is `stage` (a core
+//!   upgrade is always asked for by name). A `core_upgrade` of a cached artifact of another kind, or a
+//!   plugin-installation action of a cached artifact that is not a `plugin` or `provider` (a `core` above all), is
+//!   `MGT_FIELD_INVALID` with nothing recorded and nothing sent (INV-CON-31, SEAM-17 §3.14.2; [`action_for`]). A replay
+//!   by the same administrator with the same body answers the same job; another body under the key is
+//!   `ERR_IDEMPOTENCY_KEY_REUSED`.
+//! - The plugin-installation actions carry what the card's call needs, frozen in the job ([`plugin_spec`]; anything
+//!   else is `MGT_FIELD_INVALID`, with nothing recorded):
+//!   - `install` and `update`: `"create"`, the card's v1 `InstallationCreate` (SEAM-17 owner ruling of 10 November
+//!     2026: `{release: {artifact_digest}, target_instance, expected_generation, desired_state: "active"}`), checked
+//!     with the card's own `InstallationCreate::check` (a member v1 does not serve, `initial_config` among them, is
+//!     `ERR_UNSUPPORTED`), its `artifact_digest` the job's `artifact`. `expected_generation` is `"0"` for an
+//!     `install` and at least `"1"` for an `update` (the card's activation writes `n + 1`, the job's
+//!     `desired_generation`).
+//!   - `set_state`: `"installation_id"` (`in_…`), `"desired_state"` (`enabled` or `disabled`; `removed` is a later
+//!     slice, `ERR_UNSUPPORTED`) and `"expected_revision"` (the card's `If-Match`). The `artifact` is the
+//!     installation's release, recorded only: nothing is delivered, and it need not be cached (disable never depends
+//!     on the release, SEAM-17 INV-MGT-18).
 //! - `GET /v1/system/deployment-jobs` and `GET …/{dj}` (`console:jobs.run`): the jobs, each with its per-card rollouts
 //!   and their counts, its `excluded` targets and `target_warnings` (each `[]` when none) and its `offline_safety`
 //!   verdict (absent for `stage`);
@@ -44,9 +58,10 @@
 //! Fail-closed create (the XO's rules of 9 November 2026), in order:
 //! 1. **Rights.** The administrator holds `console:jobs.run` now (the router's gate and again here): else
 //!    `AUZ_DENIED`, for the whole request whatever its targets. The card is registered and neither removed nor revoked
-//!    (`CON_TARGET_INELIGIBLE`), and its binding delegates the artifact kind's channel group (`packages`, or
-//!    `core_upgrade` for `core` and for every `core_upgrade` job; `CON_ACTION_NOT_DELEGATED`) ([`device_refusal`]).
-//!    A refusal refuses the request with **no job recorded** and nothing sent; a resolved card that fails the card
+//!    (`CON_TARGET_INELIGIBLE`), and its binding delegates every channel group the job uses ([`job_groups`]:
+//!    `packages` to deliver a non-core artifact, `core_upgrade` for `core` and for every `core_upgrade` job,
+//!    `installations` for `install`, `update` and `set_state`; `CON_ACTION_NOT_DELEGATED`) ([`device_refusal`]). A
+//!    refusal refuses the request with **no job recorded** and nothing sent; a resolved card that fails the card
 //!    checks is excluded instead (target resolution above).
 //! 2. **Artifact** ([`artifact_refusal`]): a cache entry for the digest (`0xC00D`), its recorded precheck `verified`
 //!    ([`precheck_refusal`]: no failed step; steps 2-4, 9-11 and 14 passed; steps 5-8 are the card's and never
@@ -54,7 +69,7 @@
 //!    `development`), and the cached file re-hashed to the entry's `stream_sha256` and size. A refusal here is
 //!    **recorded**: the job `failed` and its card's rollout `failed` with the code (`CON_ARTIFACT_UNVERIFIED`,
 //!    `CON_UNSIGNED_REJECTED` or `DEP_ARTIFACT_DIGEST_MISMATCH`), answered 201 with that job; no reserve or chunk ever
-//!    reaches the card. Never `desired` or pending.
+//!    reaches the card. Never `desired` or pending. A `set_state` job delivers no artifact and skips this rule.
 //!
 //! The executor re-runs both before its first call to the card (revalidation, INV-CON-24). The console's precheck is
 //! never authority: the card runs its own full verification (INV-CON-20).
@@ -67,18 +82,21 @@ use std::io::{BufReader, Read};
 use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256, digest};
+use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_errors::{ErrorCode, auz, con, dep, err, mgt};
+use nv_stx_mgmt_api::installation::{CreateRefusal, InstallationCreate};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_telemetry::audit::kinds::CON_JOB_CREATED;
 use nv_stx_telemetry::audit::proto::ConJobCreated;
 use nv_stx_telemetry::audit::proto::audit_details::Details;
 use nv_stx_types::ArtifactKind;
-use nv_stx_types::id::{DeploymentJobId, NodeId, PrincipalId};
+use nv_stx_types::id::{DeploymentJobId, InstallationId, NodeId, PrincipalId};
 use nv_stx_types::topology::DeploymentRole;
 use serde::{Deserialize, Serialize};
 
 use super::channel::{REMOVED, REVOKED};
 use super::enroll::{json, now_ms, parse, store_answer};
+use super::rollout::install::{DESIRED_STATES, INSTALL, SET_STATE, UPDATE};
 use super::rollout::{RolloutState, code_name, group_of, hex};
 use super::{Answer, Console, actions, audit, entropy};
 use crate::store::{
@@ -139,6 +157,16 @@ struct CreateBody {
     /// `core_upgrade` only (SEAM-23 §3.18.1 `CoreUpgrade { drain }`); default `true`.
     #[serde(default)]
     drain: Option<bool>,
+    /// `install` and `update` only: the card's v1 `InstallationCreate` (SEAM-23 §3.18.1 `Install { create }`).
+    #[serde(default)]
+    create: Option<serde_json::Value>,
+    /// `set_state` only: the card's installation, its new `desired_state` and the revision it is pinned to.
+    #[serde(default)]
+    installation_id: Option<String>,
+    #[serde(default)]
+    desired_state: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<String>,
     /// SEAM-23 §3.18.1 `RolloutPolicy`: only `group_size` so far (module doc).
     #[serde(default)]
     rollout: Option<RolloutBody>,
@@ -283,14 +311,15 @@ pub(crate) fn role_verdict(
     }
 }
 
-/// The verdict on the registered card `d` (`None`: not registered) for an artifact whose card group is `group_kind`'s
-/// and whose role class is `allowed`: the card checks first ([`device_refusal_of`]), then the roles ([`role_verdict`]).
+/// The verdict on the registered card `d` (`None`: not registered) for a job using the channel `groups`
+/// ([`job_groups`]) on an artifact whose role class is `allowed`: the card checks first ([`device_refusal_of`]), then
+/// the roles ([`role_verdict`]).
 pub(crate) fn card_verdict(
     d: Option<&RegisteredDevice>,
-    group_kind: &str,
+    groups: &[ActionGroup],
     allowed: Option<&[DeploymentRole]>,
 ) -> CardVerdict {
-    if let Some(code) = device_refusal_of(d, group_kind) {
+    if let Some(code) = device_refusal_of(d, groups) {
         return CardVerdict::Refused(code, exclusion_reason(code));
     }
     match d {
@@ -305,7 +334,7 @@ pub(crate) fn card_verdict(
 pub(crate) fn card_verdicts(
     e: &Enrollment,
     nodes: Vec<String>,
-    group_kind: &str,
+    groups: &[ActionGroup],
     allowed: Option<&[DeploymentRole]>,
 ) -> Vec<(String, CardVerdict)> {
     let mut by_id: std::collections::HashMap<&str, &RegisteredDevice> =
@@ -316,7 +345,7 @@ pub(crate) fn card_verdicts(
     nodes
         .into_iter()
         .map(|n| {
-            let verdict = card_verdict(by_id.get(n.as_str()).copied(), group_kind, allowed);
+            let verdict = card_verdict(by_id.get(n.as_str()).copied(), groups, allowed);
             (n, verdict)
         })
         .collect()
@@ -325,22 +354,24 @@ pub(crate) fn card_verdicts(
 /// The actions this console runs (SEAM-23 §3.18.1 `JobAction`, snake case).
 const STAGE: &str = "stage";
 const CORE_UPGRADE: &str = super::rollout::upgrade::ACTION;
-/// The plugin-installation actions (`JobAction::Install`, `Update`, `SetState`): not run yet, and never for a core.
-const PLUGIN_ACTIONS: [&str; 3] = ["install", "update", "set_state"];
+/// The artifact kinds `/plugin-installations` may reference (SEAM-17 §3.14.2).
+const INSTALLABLE_KINDS: [&str; 2] = ["plugin", "provider"];
+/// The longest `expected_revision` a `set_state` job takes (it travels as request key 10, the card's `If-Match`).
+const MAX_REVISION_BYTES: usize = 128;
 
 /// The action a create runs and why one is refused before anything is recorded (SEAM-23 INV-CON-31, SEAM-17
 /// INV-MGT-16): the requested `action` (absent: `stage`, as before; a core upgrade is always asked for by name)
 /// against the cached artifact's `kind` (`None` when the digest is not cached).
-/// - `core_upgrade` takes only a `core` artifact, and a plugin-installation action never one: `MGT_FIELD_INVALID`
-///   (SEAM-17 §3.15's refusal of a non-core `artifact_kind`), checked before any other rule so the reason is the kind.
-/// - `install`, `update` and `set_state` are later slices: `ERR_UNSUPPORTED`, as is any other action.
+/// - `core_upgrade` takes only a `core` artifact, and a plugin-installation action (`install`, `update`, `set_state`)
+///   only a `plugin` or `provider` one: `MGT_FIELD_INVALID` (SEAM-17 §3.15's refusal of a non-core `artifact_kind`,
+///   §3.14.2's of a non-installable one), checked before any other rule so the reason is the kind.
+/// - Any other action is `ERR_UNSUPPORTED`.
 /// - `drain` belongs to `core_upgrade` only: `MGT_FIELD_INVALID` beside another action.
 pub(crate) fn action_for(
     action: Option<&str>,
     kind: Option<&str>,
     drain: Option<bool>,
 ) -> Result<&'static str, ErrorCode> {
-    let core = kind == Some("core");
     let action = match action {
         None => STAGE,
         Some(a) if a == STAGE => STAGE,
@@ -351,13 +382,16 @@ pub(crate) fn action_for(
             }
             CORE_UPGRADE
         }
-        Some(a) if PLUGIN_ACTIONS.contains(&a) => {
-            // SEAM-23 INV-CON-31: a core never goes through plugin installation
-            return Err(if core {
-                mgt::MGT_FIELD_INVALID
-            } else {
-                err::ERR_UNSUPPORTED
-            });
+        Some(a) if [INSTALL, UPDATE, SET_STATE].contains(&a) => {
+            // SEAM-23 INV-CON-31: a core never goes through plugin installation (nor any non-installable kind)
+            if kind.is_some_and(|k| !INSTALLABLE_KINDS.contains(&k)) {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            match a {
+                INSTALL => INSTALL,
+                UPDATE => UPDATE,
+                _ => SET_STATE,
+            }
         }
         Some(_) => return Err(err::ERR_UNSUPPORTED),
     };
@@ -365,6 +399,103 @@ pub(crate) fn action_for(
         return Err(mgt::MGT_FIELD_INVALID);
     }
     Ok(action)
+}
+
+/// What a plugin-installation job freezes for the card's call (module doc).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PluginSpec {
+    pub(crate) target_instance: Option<String>,
+    pub(crate) expected_generation: Option<u64>,
+    pub(crate) installation_id: Option<String>,
+    pub(crate) desired_state: Option<String>,
+    pub(crate) expected_revision: Option<String>,
+}
+
+/// The frozen spec of an `action` job, or why the request is refused with nothing recorded (module doc). The members
+/// of another action are refused, never ignored.
+fn plugin_spec(req: &CreateBody, action: &str) -> Result<PluginSpec, ErrorCode> {
+    let set_state_members = req.installation_id.is_some()
+        || req.desired_state.is_some()
+        || req.expected_revision.is_some();
+    match action {
+        INSTALL | UPDATE => {
+            if set_state_members {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            let create = req.create.clone().ok_or(mgt::MGT_FIELD_INVALID)?;
+            // the card's own type and checks: the console never sends a body the card's v1 contract refuses
+            let create: InstallationCreate =
+                serde_json::from_value(create).map_err(|_| mgt::MGT_FIELD_INVALID)?;
+            match create.check() {
+                Ok(()) => {}
+                Err(CreateRefusal::Unsupported(_)) => return Err(err::ERR_UNSUPPORTED),
+                Err(CreateRefusal::Field(_)) => return Err(mgt::MGT_FIELD_INVALID),
+            }
+            let n = create.expected_generation.get();
+            if create.release.artifact_digest.to_string() != req.artifact
+                || (action == INSTALL) != (n == 0)
+            {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            Ok(PluginSpec {
+                target_instance: Some(create.target_instance),
+                expected_generation: Some(n),
+                ..PluginSpec::default()
+            })
+        }
+        SET_STATE => {
+            if req.create.is_some() {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            let id = req
+                .installation_id
+                .as_deref()
+                .and_then(|i| InstallationId::parse_text(i).ok())
+                .map(|i| i.to_text())
+                .filter(|i| Some(i.as_str()) == req.installation_id.as_deref())
+                .ok_or(mgt::MGT_FIELD_INVALID)?;
+            let desired = match req.desired_state.as_deref() {
+                Some(d) if DESIRED_STATES.contains(&d) => d.to_owned(),
+                // removal is DELETE with a teardown query: a later slice
+                Some("removed") => return Err(err::ERR_UNSUPPORTED),
+                _ => return Err(mgt::MGT_FIELD_INVALID),
+            };
+            // request key 10 is non-empty, header-safe text
+            let revision = req
+                .expected_revision
+                .clone()
+                .filter(|r| {
+                    !r.is_empty()
+                        && r.len() <= MAX_REVISION_BYTES
+                        && r.bytes().all(|b| b.is_ascii_graphic())
+                })
+                .ok_or(mgt::MGT_FIELD_INVALID)?;
+            Ok(PluginSpec {
+                installation_id: Some(id),
+                desired_state: Some(desired),
+                expected_revision: Some(revision),
+                ..PluginSpec::default()
+            })
+        }
+        _ => {
+            if req.create.is_some() || set_state_members {
+                return Err(mgt::MGT_FIELD_INVALID);
+            }
+            Ok(PluginSpec::default())
+        }
+    }
+}
+
+/// Every channel group a job of `action` on an artifact of `kind` uses on the card: the kind's upload group to deliver
+/// it (`stage`, `install`, `update`; `core_upgrade` always `core_upgrade`), and `installations` for the
+/// plugin-installation actions (`set_state` delivers nothing, so that group only).
+pub(crate) fn job_groups(action: &str, kind: &str) -> Vec<ActionGroup> {
+    match action {
+        CORE_UPGRADE => vec![ActionGroup::CoreUpgrade],
+        SET_STATE => vec![ActionGroup::Installations],
+        INSTALL | UPDATE => vec![group_of(kind), ActionGroup::Installations],
+        _ => vec![group_of(kind)],
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,6 +517,16 @@ pub(crate) fn target_refusal(
     node: &str,
     kind: &str,
 ) -> Option<ErrorCode> {
+    target_refusal_groups(c, principal, node, &[group_of(kind)])
+}
+
+/// [`target_refusal`] for an explicit set of channel `groups`, every one of which the card's binding must delegate.
+pub(crate) fn target_refusal_groups(
+    c: &Console,
+    principal: &str,
+    node: &str,
+    groups: &[ActionGroup],
+) -> Option<ErrorCode> {
     let Ok(p) = PrincipalId::parse_text(principal) else {
         return Some(auz::AUZ_DENIED);
     };
@@ -396,24 +537,33 @@ pub(crate) fn target_refusal(
         Err(_) => return Some(auz::AUZ_DEPENDENCY_UNAVAILABLE),
     }
     c.store
-        .read(|e: &Enrollment| device_refusal(e, node, kind))
+        .read(|e: &Enrollment| device_refusal(e, node, groups))
         .unwrap_or(Some(auz::AUZ_DEPENDENCY_UNAVAILABLE))
 }
 
-/// Why `node` may not take an artifact of `kind` in `e`, or `None`: the card is registered, neither removed nor
-/// revoked (`CON_TARGET_INELIGIBLE`), and delegates the kind's group (`CON_ACTION_NOT_DELEGATED`). The card half of
-/// [`target_refusal`], without the administrator's right.
-pub(crate) fn device_refusal(e: &Enrollment, node: &str, kind: &str) -> Option<ErrorCode> {
-    device_refusal_of(e.device(node), kind)
+/// Why `node` may not take a job using the channel `groups` in `e`, or `None`: the card is registered, neither removed
+/// nor revoked (`CON_TARGET_INELIGIBLE`), and its binding delegates every one of `groups` (`CON_ACTION_NOT_DELEGATED`;
+/// `installations` for the plugin-installation actions, [`job_groups`]). The card half of [`target_refusal_groups`],
+/// without the administrator's right.
+pub(crate) fn device_refusal(
+    e: &Enrollment,
+    node: &str,
+    groups: &[ActionGroup],
+) -> Option<ErrorCode> {
+    device_refusal_of(e.device(node), groups)
 }
 
 /// [`device_refusal`] for the registered card `d` (`None`: not registered).
-pub(crate) fn device_refusal_of(d: Option<&RegisteredDevice>, kind: &str) -> Option<ErrorCode> {
-    let group = group_of(kind);
+pub(crate) fn device_refusal_of(
+    d: Option<&RegisteredDevice>,
+    groups: &[ActionGroup],
+) -> Option<ErrorCode> {
     match d {
         None => Some(con::CON_TARGET_INELIGIBLE),
         Some(d) if d.state == REMOVED || d.state == REVOKED => Some(con::CON_TARGET_INELIGIBLE),
-        Some(d) if !d.delegates(group.name()) => Some(con::CON_ACTION_NOT_DELEGATED),
+        Some(d) if !groups.iter().all(|g| d.delegates(g.name())) => {
+            Some(con::CON_ACTION_NOT_DELEGATED)
+        }
         Some(_) => None,
     }
 }
@@ -513,6 +663,22 @@ struct RolloutView<'a> {
     /// `core_upgrade`: when the card's channel went away after the start (the reconnect timeout runs from here).
     #[serde(skip_serializing_if = "Option::is_none")]
     disconnected_at: Option<Rfc3339Millis>,
+    /// `install`, `update`, `set_state`: the card's installation and its operation, once the card answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installation_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<&'a str>,
+    /// `install`, `update`: the installation generation the card reported active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_generation: Option<u64>,
+    /// The warning codes of the card's answer (INV-CON-50).
+    #[serde(skip_serializing_if = "no_warnings")]
+    warnings: &'a [String],
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference to the field
+fn no_warnings(w: &&[String]) -> bool {
+    w.is_empty()
 }
 
 fn rollout_view(r: &DeviceRollout) -> RolloutView<'_> {
@@ -530,6 +696,10 @@ fn rollout_view(r: &DeviceRollout) -> RolloutView<'_> {
         disconnected_at: r
             .disconnected_unix_ms
             .and_then(Rfc3339Millis::from_unix_millis),
+        installation_id: r.installation_id.as_deref(),
+        operation_id: r.operation_id.as_deref(),
+        effective_generation: r.effective_generation,
+        warnings: &r.warnings,
     }
 }
 
@@ -542,6 +712,17 @@ struct JobView<'a> {
     action: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     drain: Option<bool>,
+    /// The plugin-installation spec (module doc), the members of the job's action only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_instance: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installation_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desired_state: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<&'a str>,
     targets: &'a [String],
     /// The resolved targets excluded at create, with their reasons (`[]` when none; INV-CON-45).
     excluded: &'a [ExcludedTarget],
@@ -576,6 +757,11 @@ fn job_view<'a>(j: &'a DeploymentJob, rollouts: &'a [DeviceRollout]) -> JobView<
         artifact_kind: &j.artifact_kind,
         action: &j.action,
         drain: j.drain,
+        target_instance: j.target_instance.as_deref(),
+        expected_generation: j.expected_generation,
+        installation_id: j.installation_id.as_deref(),
+        desired_state: j.desired_state.as_deref(),
+        expected_revision: j.expected_revision.as_deref(),
         targets: &j.targets,
         excluded: &j.excluded,
         excluded_truncated: listed_total(j.excluded.len(), j.excluded_total).0,
@@ -721,6 +907,29 @@ pub(crate) fn create_blocking(
             return Answer::Problem(code, None);
         }
     };
+    let one_card =
+        targets.devices.len() == 1 && targets.groups.is_empty() && targets.roles.is_empty();
+    // the plugin-installation actions stay single-device (nv-stx3's ruling of 10 November 2026): a group, a role or
+    // several devices is refused with nothing recorded
+    if [INSTALL, UPDATE, SET_STATE].contains(&action) && !one_card {
+        tracing::info!(
+            f.action = action,
+            "console: plugin-installation job names more than one device; nothing recorded"
+        );
+        return Answer::Problem(err::ERR_UNSUPPORTED, None);
+    }
+    // what a plugin-installation action freezes for the card's call: refused with nothing recorded and nothing sent
+    let spec = match plugin_spec(&req, action) {
+        Ok(s) => s,
+        Err(code) => {
+            tracing::info!(
+                f.action = action,
+                f.code = %code_name(code),
+                "console: deployment job refused for its installation spec; nothing recorded"
+            );
+            return Answer::Problem(code, None);
+        }
+    };
     if let Some(n) = req.rollout.as_ref().and_then(|r| r.group_size) {
         // SEAM-23 INV-CON-27: an action that affects active roles runs one card at a time; a larger group is
         // rejected, never reduced
@@ -741,12 +950,9 @@ pub(crate) fn create_blocking(
             return Answer::Problem(err::ERR_UNSUPPORTED, None);
         }
     }
-    // a core upgrade's card check is the core_upgrade group's, also for a digest the cache does not hold
-    let group_kind = if action == CORE_UPGRADE {
-        "core"
-    } else {
-        kind.as_deref().unwrap_or("")
-    };
+    // every channel group the job uses on the card; a core upgrade's is the core_upgrade group's, also for a digest the
+    // cache does not hold
+    let groups = job_groups(action, kind.as_deref().unwrap_or(""));
     // RE-4: role selectors are SEAM-11 DeploymentRole text forms; another spelling refuses with nothing recorded
     let Ok(roles) = targets
         .roles
@@ -766,7 +972,8 @@ pub(crate) fn create_blocking(
     };
     // RE-2: the roles that may execute the artifact; none for a core upgrade, and none checked for a kind the cache
     // does not name (no entry, or an unknown kind: the artifact rule below records that job failed)
-    let allowed = if action == CORE_UPGRADE {
+    // (none for set_state either: it delivers nothing, and disabling never depends on the release, SEAM-17 INV-MGT-18)
+    let allowed = if action == CORE_UPGRADE || action == SET_STATE {
         None
     } else {
         kind.as_deref()
@@ -775,11 +982,9 @@ pub(crate) fn create_blocking(
     };
     // target resolution and rule 1, the cards (module doc): refused with nothing recorded and nothing sent, or one
     // eligible card with the others excluded
-    let one_card =
-        targets.devices.len() == 1 && targets.groups.is_empty() && targets.roles.is_empty();
     let resolved = c.store.read(|e: &Enrollment| {
         resolve(e, &targets.devices, &targets.groups, &roles)
-            .map(|all| card_verdicts(e, all, group_kind, allowed))
+            .map(|all| card_verdicts(e, all, &groups, allowed))
     });
     let resolved = match resolved {
         Ok(Some(r)) => r,
@@ -862,8 +1067,12 @@ pub(crate) fn create_blocking(
             return Answer::Problem(code, None);
         }
     };
-    // rule 2, the artifact: refused and recorded failed, nothing sent
-    let verdict = artifact_refusal(c, &req.artifact);
+    // rule 2, the artifact: refused and recorded failed, nothing sent (set_state delivers nothing)
+    let verdict = if action == SET_STATE {
+        Ok(())
+    } else {
+        artifact_refusal(c, &req.artifact).map(|_| ())
+    };
     let Ok(dj_id) = DeploymentJobId::generate(&mut entropy()) else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
@@ -882,8 +1091,14 @@ pub(crate) fn create_blocking(
         artifact_kind: kind.unwrap_or_default(),
         action: action.to_owned(),
         drain: (action == CORE_UPGRADE).then(|| req.drain.unwrap_or(true)),
+        // install and update: the generation the card's activation writes, n + 1 (check() bounds n below 2^53 - 1)
+        desired_generation: spec.expected_generation.map_or(1, |n| n.saturating_add(1)),
+        target_instance: spec.target_instance,
+        expected_generation: spec.expected_generation,
+        installation_id: spec.installation_id,
+        desired_state: spec.desired_state,
+        expected_revision: spec.expected_revision,
         targets: vec![node.clone()],
-        desired_generation: 1,
         state: job_state.to_owned(),
         revision: 1,
         created_by: principal.to_owned(),
@@ -913,6 +1128,10 @@ pub(crate) fn create_blocking(
         upgrade_started: false,
         loaded_digest: None,
         disconnected_unix_ms: None,
+        installation_id: None,
+        operation_id: None,
+        effective_generation: None,
+        warnings: Vec::new(),
     };
     let written = c.store.transact(|e: &Enrollment| {
         // a concurrent create under the same key won: answer its job

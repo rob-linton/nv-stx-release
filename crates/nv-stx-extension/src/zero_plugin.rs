@@ -17,7 +17,9 @@
 use nv_stx_extension_api::authority::ProcessingAuthority;
 use std::time::Duration;
 
-use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+use nv_stx_extension_api::dispatch::{
+    CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
@@ -61,6 +63,19 @@ impl HookDispatcher for ZeroPluginHost {
         _deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         Ok(zero_plugin_metadata_gate(hook))
+    }
+
+    fn pre_publish(
+        &self,
+        _ctx: &RequestContext,
+        _hook: HookId,
+        _input: CandidateView<'_>,
+        _deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        // SEAM-16 INV-EXT-79: no binding can exist, so no gate runs, nothing vetoes and nothing is proposed
+        Ok(PrePublishOutcome::Publish {
+            metadata: Vec::new(),
+        })
     }
 }
 

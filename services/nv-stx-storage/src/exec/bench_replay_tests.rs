@@ -25,13 +25,17 @@ use nv_stx_identity::decision::{
     AdmissionDecision, DecisionCommon, DecisionMode, MemberKey,
     NamespaceScope as DecisionNamespaces, Separation, ServiceScope, ServiceTerms, sign_decision,
 };
+#[cfg(feature = "bed-config-source")]
 use nv_stx_identity::revocation::RevocationView;
 use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_metadata::authority::OutboxEventDraft;
 use nv_stx_types::DomainError;
 
+#[cfg(feature = "bed-config-source")]
 use crate::acceptor::{OwnAdmission, bed_system_clock};
-use crate::own_admission::{NotAdmitted, OwnInputs, Revocation, admitted_at};
+use crate::own_admission::{NotAdmitted, OwnInputs};
+#[cfg(feature = "bed-config-source")]
+use crate::own_admission::{Revocation, admitted_at};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{
@@ -172,6 +176,7 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
             request_id: carried_request(g),
             audit_event_id: carried_event(g),
         }),
+        part: None,
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -254,6 +259,8 @@ struct Md {
     head_fails: Cell<u32>,
     /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
     publish_fails: Cell<u32>,
+    /// S6.23 slice D2-1: the quarantined commits the replay noted for their key's DELETE.
+    given_up: super::bench_replay::GivenUp,
     /// Every quarantine audit committed: the lent context's scope and principal, and the draft.
     audits: RefCell<Vec<(NamespaceScope, PrincipalContext, OutboxEventDraft)>>,
     /// Quarantine audit writes still to fail (a TiKV blip).
@@ -261,6 +268,15 @@ struct Md {
 }
 
 impl ReplayPort for Md {
+    fn given_up(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: nv_stx_types::id::CommitId,
+        generation: nv_stx_types::id::InternalGenerationId,
+    ) {
+        self.given_up.note(bucket, key, commit, generation);
+    }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         assert_eq!(*scope, ns(NS));
         self.events.borrow_mut().push("settle");
@@ -620,9 +636,11 @@ fn e3_a_v2_meta_replays_the_event_and_request_it_carries() {
 }
 
 /// A writer for [`logged`]: every line a subscriber writes, kept.
+#[cfg(feature = "bed-config-source")]
 #[derive(Clone, Default)]
 struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
+#[cfg(feature = "bed-config-source")]
 impl std::io::Write for Log {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(b);
@@ -634,6 +652,7 @@ impl std::io::Write for Log {
 }
 
 /// `f`'s result and every line it logged at WARN or above, as plain text (no colour).
+#[cfg(feature = "bed-config-source")]
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     let log = Log::default();
     let w = log.clone();
@@ -644,6 +663,19 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
         .finish();
     let out = tracing::subscriber::with_default(sub, f);
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// `f`'s result and every line it logged at WARN or above, one event per line, in a build with no fmt subscriber
+/// (tracing-subscriber is the bed's): `exec::tests::captured`, filtered to the same levels.
+#[cfg(not(feature = "bed-config-source"))]
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let (out, text) = super::tests::captured(f);
+    let text = text
+        .lines()
+        .filter(|l| l.starts_with("WARN ") || l.starts_with("ERROR "))
+        .collect::<Vec<_>>()
+        .join("\n");
     (out, text)
 }
 
@@ -774,6 +806,65 @@ fn a_view_without_a_current_admission_publishes_nothing() {
     // ALLOW: the same meta, the admission verified
     let n = run(&md, vec![meta(BUCKET, b"k1", 1, 100)]).unwrap();
     assert_eq!((n.refused, n.published), (0, 1));
+}
+
+/// S1.23 P3b-2 S5, SEAM-13 INV-ID-09 (#1745 M4) in a product start: the crash replay's views take their admission
+/// from the probe `serve::product_prestart` hands `ExecHost::product` (`Identity::own_admission` of the product
+/// identity, on its synchronised clock, re-verified per view). DENY: with that decision expired (the same identity two
+/// days on), the view has no admission, the kernel mints no recovery context, and the answered PUT is refused, never
+/// published, with no context reaching the store. ALLOW pair: the same meta under the same product identity at the
+/// injected time is published, under the product service's own admission.
+#[test]
+fn product_replay_mints_nothing_while_own_admission_is_expired() {
+    use super::bench_replay::AdmittedNow;
+    let (local, current, expired) =
+        crate::acceptor::product_tests::product_replay_admission("s5-replay");
+    let view = |probe: &dyn AdmittedNow| RecoveryLive {
+        local,
+        admission: probe.admitted_now().ok(),
+        ..live()
+    };
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        Ok((
+            tid::<AuditEventKind>(1),
+            tid::<OutboxEventKind>(1),
+            tid::<OutboxEventKind>(101),
+        ))
+    };
+    // DENY
+    let md = Md::default();
+    let unadmitted = view(&expired);
+    assert_eq!(
+        unadmitted.admission, None,
+        "the expired decision answers none"
+    );
+    let n = replay_namespace(
+        &md,
+        &unadmitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (1, 0));
+    assert!(md.published.borrow().is_empty());
+    assert!(md.contexts.borrow().is_empty());
+    // ALLOW: the same meta, the product admission verified now
+    let admitted = view(&current);
+    assert_eq!(admitted.admission, Some(local.admission));
+    let n = replay_namespace(
+        &md,
+        &admitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (0, 1));
+    assert_eq!(md.published.borrow().len(), 1);
 }
 
 /// The marks of the fast-classification tests: k1 is current (its head is its own g1), k2's head is an older g9, k3 has
@@ -979,6 +1070,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 audit_event_id: job.audit_event_id,
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,
+                part: job.part.clone(),
             }));
             Ok(())
         }
@@ -1067,6 +1159,7 @@ impl Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
             unversioned: false,
         })
     }
@@ -1920,6 +2013,49 @@ fn a_failed_quarantine_audit_write_fails_the_attempt_and_is_retried() {
     assert_eq!(md.audits.borrow().len(), 1);
 }
 
+/// S6.23 slice D2-1 (Z′): a quarantined record whose IDs decode (refused for its own content: an unpublished 2-sync
+/// carrier) is noted for its key, once however many attempts report it, so a DELETE of that key withdraws it; the
+/// records the replay published are never noted. A committed DELETE's list is forgotten, and a commit noted since
+/// stays.
+#[test]
+fn a_quarantined_record_is_given_up_for_its_keys_delete() {
+    use super::bench_ack::replay_until_done;
+    use nv_stx_types::id::{CommitId, InternalGenerationId};
+    let md = Md::default();
+    let (mut poison, poison_receipt) = meta(BUCKET, b"b", 2, 101);
+    poison.carrier_is_object = false;
+    let (commit, generation) = (
+        CommitId::from_bytes(poison.commit_id).unwrap(),
+        InternalGenerationId::from_bytes(poison.generation).unwrap(),
+    );
+    let metas = vec![meta(BUCKET, b"a", 1, 100), (poison, poison_receipt)];
+    let n = replay_until_done(
+        |q| {
+            // a later attempt reports it again: still one entry
+            let _ = run_quarantining(&md, metas.clone(), q);
+            run_quarantining(&md, metas.clone(), q)
+        },
+        |_| Duration::from_micros(50),
+    );
+    // the doubled run publishes `a` first, so the counted run finds it current
+    assert_eq!((n.quarantined, n.published + n.current), (1, 1));
+    let b: BucketId = tid(BUCKET);
+    let key = ObjectKey::from_wire_bytes(b"b").unwrap();
+    assert_eq!(md.given_up.of(b, &key), vec![(commit, generation)]);
+    assert!(
+        md.given_up
+            .of(b, &ObjectKey::from_wire_bytes(b"a").unwrap())
+            .is_empty(),
+        "a published record is never given up"
+    );
+    let later = (CommitId::from_bytes([0xC9; 16]).unwrap(), generation);
+    md.given_up.note(b, &key, later.0, later.1);
+    md.given_up.withdrawn(b, &key, &[(commit, generation)]);
+    assert_eq!(md.given_up.of(b, &key), vec![later]);
+    md.given_up.withdrawn(b, &key, &[later]);
+    assert!(md.given_up.of(b, &key).is_empty());
+}
+
 /// The other half: a record whose step fails only transiently (a metadata blip on its head read, five attempts in a
 /// row) is retried with the backoff and never quarantined; it publishes once the store answers.
 #[test]
@@ -1948,7 +2084,7 @@ fn a_transient_fault_on_a_record_never_quarantines_it() {
 /// and unlink it once every other record retired. DENY: a held segment is kept. ALLOW: any other segment is not held.
 #[test]
 fn a_segment_the_replay_holds_is_never_reclaimed() {
-    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1));
+    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY);
     let (_, poison) = meta(BUCKET, b"b", 2, 101);
     let held = poison.locator.segment_id;
     reclaim.hold([held]);
@@ -2195,6 +2331,7 @@ fn mint_under(admission: Option<AdmissionRef>) -> Result<(), DomainError> {
 
 /// ALLOW: a valid, unrevoked decision is admitted now (the pure check at a time, and the bed wrapper on the bed
 /// clock), its answer is exactly the instance's admission, and the recovery mint succeeds under it.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
     let s = own_signer();
@@ -2210,13 +2347,14 @@ fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
     assert_eq!(pure, Ok(local().admission));
     let probe = OwnAdmission::unit_probe(bytes, s.signers.clone(), OWN_SPKI, 2);
     let a = probe.admitted_now();
-    assert_eq!(a, Some(local().admission));
-    assert_eq!(mint_under(a), Ok(()));
+    assert_eq!(a, Ok(local().admission));
+    assert_eq!(mint_under(a.ok()), Ok(()));
 }
 
 /// DENY: an expired decision is not admitted (at its `not_after_ms`, and a decision whose `not_after_ms` has passed on
 /// the bed clock), the refusal is logged with the generation and the reason, and the mint refuses (concealed). ALLOW
 /// pair: the same bytes before expiry, asked after the refusals, are admitted (every call re-verifies; nothing cached).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
     let s = own_signer();
@@ -2242,14 +2380,15 @@ fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
         2,
     );
     let (a, log) = logged(|| past.admitted_now());
-    assert_eq!(a, None);
+    assert_eq!(a, Err(NotAdmitted::Expired));
     assert!(log.contains("expired"), "{log}");
     assert!(log.contains("generation=2"), "{log}");
-    assert_eq!(mint_under(a), Err(DomainError::ScopeMismatch));
+    assert_eq!(mint_under(a.ok()), Err(DomainError::ScopeMismatch));
 }
 
 /// DENY: an admission the revocation source names is refused and mints nothing. ALLOW pair: an entry for another
 /// admission refuses nothing, and the same check answers anew on each call (revoked after an admitted answer).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
     let s = own_signer();
@@ -2279,6 +2418,7 @@ fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
 /// DENY: a configured feed that has not installed a snapshot (so never fresh, SEAM-13 §3.16 rule 3, the same
 /// `verify_with_feed` the lb's HELLO check reads) refuses a valid decision, fail closed, and the mint refuses. ALLOW
 /// pair: with no feed configured the same decision is admitted (expiry only).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
     let s = own_signer();
@@ -2303,6 +2443,167 @@ fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
     let a = admitted_at(&bytes, &inputs, now, Revocation::NotConfigured).ok();
     assert_eq!(a, Some(local().admission));
     assert_eq!(mint_under(a), Ok(()));
+}
+
+/// A test double for storage's own admission probe (storage cannot sign a real feed): it answers its current value, which
+/// the test changes (the feed's first snapshot "installs").
+struct Probe(std::sync::Mutex<Result<AdmissionRef, NotAdmitted>>);
+
+impl Probe {
+    fn new(answer: Result<AdmissionRef, NotAdmitted>) -> Self {
+        Self(std::sync::Mutex::new(answer))
+    }
+    fn set(&self, answer: Result<AdmissionRef, NotAdmitted>) {
+        *self.0.lock().unwrap() = answer;
+    }
+}
+
+impl super::bench_replay::AdmittedNow for Probe {
+    fn admitted_now(&self) -> Result<AdmissionRef, NotAdmitted> {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// One start attempt as `ExecHost::bench_replay` runs it: the view's admission from ONE probe answer
+/// (`recovery_admission`, as `recovery_live` asks it), then the namespace's replay under that view.
+fn attempt_under(
+    md: &Md,
+    probe: &Probe,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &super::bench_replay::Quarantine,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    let admission = super::bench_replay::recovery_admission(probe)?;
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    super::bench_replay::replay_namespace_quarantining(
+        md,
+        &RecoveryLive {
+            admission,
+            ..live()
+        },
+        metas,
+        &dl,
+        &mut ids,
+        &mut |_| false,
+        quarantine,
+        &[],
+    )
+}
+
+/// #1754 review MED (SEAM-13 INV-ID-10, fail closed): the start replay runs before the revocation feed's first snapshot
+/// installs. DENY: the first attempt's probe answers `FeedStale`, so the WHOLE attempt fails (no record named, so
+/// never quarantined), mints and publishes nothing, and logs the reason once; it is retried, never opening the data
+/// path with the acked PUT refused (a 200 then a 404 on the writing node). ALLOW: after the snapshot installs (the
+/// double answers admitted) the next attempt publishes the acked PUT exactly once and its head is readable. No double
+/// publish: a further replay publishes nothing.
+#[test]
+fn a_start_replay_before_the_feed_installs_is_retried_and_then_publishes_the_acked_put_once() {
+    use super::bench_ack::replay_until_done;
+    let md = Md::default();
+    let probe = Probe::new(Err(NotAdmitted::FeedStale));
+    let mut outcomes = Vec::new();
+    let (n, log) = logged(|| {
+        replay_until_done(
+            |q| {
+                let r = attempt_under(&md, &probe, vec![meta(BUCKET, b"k1", 1, 100)], q);
+                outcomes.push(
+                    r.as_ref()
+                        .map(|_| (md.published.borrow().len(), md.contexts.borrow().len()))
+                        .map_err(|f| (f.error.code(), f.record)),
+                );
+                r
+            },
+            // the feed's first snapshot installs during the backoff
+            |_| {
+                assert!(
+                    md.published.borrow().is_empty(),
+                    "nothing published before the feed installs"
+                );
+                assert!(
+                    md.contexts.borrow().is_empty(),
+                    "no recovery context minted under a stale feed"
+                );
+                probe.set(Ok(local().admission));
+                Duration::from_micros(50)
+            },
+        )
+    });
+    assert_eq!(
+        outcomes,
+        vec![
+            Err((nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, None)),
+            Ok((1, 1)),
+        ],
+        "the stale-feed attempt failed whole; the next one published once"
+    );
+    assert_eq!((n.published, n.refused), (1, 0));
+    assert!(super::bench_replay::floor_may_advance(&n));
+    assert_eq!(
+        log.matches("revocation feed not yet installed; start replay retried")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        log.contains("reason=\"feed stale\"") || log.contains("reason=feed stale"),
+        "{log}"
+    );
+    // readable: the key's head is the acked PUT's generation
+    assert_eq!(
+        md.heads
+            .borrow()
+            .get(&(tid(BUCKET), b"k1".to_vec()))
+            .map(|h| h.generation),
+        Some(gen_id(1))
+    );
+    // no double publish: a further replay of the same mark (the next start) publishes nothing
+    let again = attempt_under(
+        &md,
+        &probe,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &super::bench_replay::Quarantine::new(),
+    )
+    .unwrap();
+    assert_eq!((again.published, again.refused), (0, 0));
+    assert_eq!(md.published.borrow().len(), 1);
+}
+
+/// PRESERVE (#1754 follow-up): only `FeedStale` fails the attempt. An expired or revoked admission keeps its behaviour:
+/// the attempt succeeds at once (never retried, so the data path opens), the acked PUT is refused and not published,
+/// and its segment stays off the replay floor; no feed-retry warning is logged.
+#[test]
+fn an_expired_or_revoked_admission_still_opens_the_data_path_without_retrying() {
+    use super::bench_ack::replay_until_done;
+    for why in [NotAdmitted::Expired, NotAdmitted::Revoked] {
+        let md = Md::default();
+        let probe = Probe::new(Err(why));
+        let mut attempts = 0u32;
+        let (n, log) = logged(|| {
+            replay_until_done(
+                |q| {
+                    attempts += 1;
+                    attempt_under(&md, &probe, vec![meta(BUCKET, b"k1", 1, 100)], q)
+                },
+                |_| panic!("{why:?}: the attempt must not be retried"),
+            )
+        });
+        assert_eq!(attempts, 1, "{why:?}");
+        assert_eq!((n.refused, n.published), (1, 0), "{why:?}");
+        assert!(!super::bench_replay::floor_may_advance(&n), "{why:?}");
+        assert!(md.published.borrow().is_empty(), "{why:?}");
+        assert!(
+            !log.contains("revocation feed not yet installed"),
+            "{why:?}: {log}"
+        );
+    }
 }
 
 /// A publication port over every key's head: a one-sync publication (`publish_settled`) carries the head-age guard and
@@ -2347,6 +2648,7 @@ impl super::put::Publish for Heads {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
             unversioned: false,
         })
     }
@@ -2456,4 +2758,114 @@ fn a2_parallel_one_sync_puts_get_distinct_stamps_and_the_last_acked_is_the_head(
         (gen_id(last), at, true),
         "the last acked PUT is the head"
     );
+}
+
+/// q87 MP1: the publication port of a replayed part: `publish` is never a part's step; each part commit is recorded
+/// and answered `fate`.
+struct PartsMd {
+    fate: nv_stx_object_io::pipeline::multipart::PartFate,
+    /// (part number, checksum, unguarded) of each part commit.
+    seen: std::sync::Mutex<Vec<SeenPart>>,
+}
+
+type SeenPart = (u16, Option<Vec<u8>>, bool);
+
+impl super::put::Publish for PartsMd {
+    async fn publish(
+        &self,
+        _: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        panic!("a part is never published as a version")
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &nv_stx_object_io::pipeline::multipart::PartCommitRequest<'_>,
+    ) -> Result<
+        (
+            nv_stx_object_io::pipeline::multipart::PartOutcome,
+            nv_stx_object_io::pipeline::multipart::PartFate,
+        ),
+        NvStxError,
+    > {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        self.seen.lock().unwrap().push((
+            req.part_number,
+            req.checksum.map(<[u8]>::to_vec),
+            matches!(req.staged.put.conditional, PutCondition::None),
+        ));
+        Ok((
+            nv_stx_object_io::pipeline::multipart::PartOutcome {
+                part_generation: u64::try_from(req.staged.committed_at_ns).unwrap(),
+                commit_ts: 1,
+            },
+            self.fate,
+        ))
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("never reconciled")
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
+}
+
+/// q87 MP1: an UploadPart's meta (v3) replays as its part, never as a version of its key: the job names its upload,
+/// number and checksum, and its publication is the order-ruled part commit, unguarded (no head-age guard). DENY (a part
+/// published after its upload's Abort): the commit's `Orphaned` fate settles it and is counted, never retried and never
+/// an error. ALLOW: `Stored` settles it uncounted.
+#[test]
+fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
+    use super::bench_ack::{ORPHANED_PARTS, publish_settled};
+    use nv_stx_format::object_meta::MetaPart;
+    use nv_stx_object_io::pipeline::multipart::PartFate;
+    use std::sync::atomic::Ordering;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (mut m, r) = meta(BUCKET, b"k", 1, 100);
+    m.part = Some(MetaPart {
+        upload_id: [0x55; 16],
+        part_number: 3,
+        checksum_alg: 2,
+        checksum: vec![0xC5; 4],
+    });
+    let job = job_of((m, r));
+    let part = job
+        .part
+        .as_ref()
+        .expect("a part's meta replays as its part");
+    assert_eq!(part.upload_id.as_bytes(), &[0x55; 16]);
+    assert_eq!((part.part_number, part.checksum_alg), (3, 2));
+    assert_eq!(part.checksum.as_deref(), Some(&[0xC5; 4][..]));
+    let orphan = PartsMd {
+        fate: PartFate::Orphaned,
+        seen: std::sync::Mutex::default(),
+    };
+    let before = ORPHANED_PARTS.load(Ordering::Relaxed);
+    publish_settled(&orphan, rt.handle(), &job).expect("an orphan settles");
+    assert!(ORPHANED_PARTS.load(Ordering::Relaxed) > before, "counted");
+    assert_eq!(
+        *orphan.seen.lock().unwrap(),
+        vec![(3, Some(vec![0xC5; 4]), true)],
+        "one unguarded part commit"
+    );
+    let stored = PartsMd {
+        fate: PartFate::Stored,
+        seen: std::sync::Mutex::default(),
+    };
+    publish_settled(&stored, rt.handle(), &job).expect("a stored part settles");
+    assert_eq!(stored.seen.lock().unwrap().len(), 1);
 }

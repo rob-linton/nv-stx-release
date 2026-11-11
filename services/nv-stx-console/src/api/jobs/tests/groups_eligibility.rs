@@ -688,12 +688,13 @@ fn role_registry(n: u16) -> Enrollment {
 /// then each card's verdict for a plugin), and the verdicts.
 fn timed_role_create(e: &Enrollment) -> (std::time::Duration, Vec<(String, CardVerdict)>) {
     let allowed = roles_for(ArtifactKind::Plugin);
+    let groups = job_groups("stage", "plugin");
     let mut best = std::time::Duration::MAX;
     let mut out = Vec::new();
     for _ in 0..3 {
         let t = std::time::Instant::now();
         let all = resolve(e, &[], &[], &[DeploymentRole::Storage]).unwrap();
-        out = card_verdicts(e, all, "plugin", allowed);
+        out = card_verdicts(e, all, &groups, allowed);
         best = best.min(t.elapsed());
     }
     (best, out)
@@ -715,9 +716,10 @@ fn a_broad_role_selector_over_a_large_registry_stays_linear() {
         "node order"
     );
     let allowed = roles_for(ArtifactKind::Plugin);
+    let groups = job_groups("stage", "plugin");
     for (n, v) in &verdicts {
         // the oracle: the registry's own linear lookup, card by card
-        assert_eq!(*v, card_verdict(large.device(n), "plugin", allowed), "{n}");
+        assert_eq!(*v, card_verdict(large.device(n), &groups, allowed), "{n}");
         assert_eq!(*v, CardVerdict::Eligible, "{n}");
     }
     // an absolute allowance keeps scheduler noise on sub-millisecond runs from failing a linear resolution
