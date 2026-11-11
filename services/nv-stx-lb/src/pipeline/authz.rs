@@ -1204,7 +1204,7 @@ pub(crate) fn governance_bypass_allowed(
         }
         _ => None,
     };
-    // SEAM-14 condition 3: the second decision is recorded either way, beside the request's primary decision
+    // the second decision is recorded either way, beside the request's primary decision (SEAM-14 condition 3)
     tracing::info!(
         allowed = accepted.is_some(),
         "authz: GOVERNANCE bypass decision"

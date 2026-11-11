@@ -4165,7 +4165,7 @@ impl<S: ExecSource> SessionExec<S> {
                 mode,
                 retain_until: UnixMillis::from_millis(t.retain_until_ms),
             });
-            // SEAM-06 §3.14.2: admission verified a token holding RETENTION (the lb's s3:PutObjectRetention), and
+            // per SEAM-06 §3.14.2, admission verified a token holding RETENTION (the lb's s3:PutObjectRetention), and
             // RETENTION_BYPASS whenever bypass_governance is set (s3:BypassGovernanceRetention plus the header)
             let authz = RetentionAuthz {
                 may_put_retention: true,

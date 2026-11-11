@@ -98,7 +98,7 @@ pub async fn put_retention<Md: MetadataAuthority>(
             let (stored, version) = bound_version(&mut txn, req, true).await?;
             let field64 = &version.record.provider_attachment;
             let current = retention_of(req.versioning, field64)?;
-            // SEAM-06 INV-LK-23/24: core decides, against the retention read for update, before the provider encodes
+            // SEAM-06 INV-LK-23: core decides (with INV-LK-24), against the retention read for update, before the provider encodes
             let next = evaluate_retention_change(current.as_ref(), retention.as_ref(), authz, now)
                 .map_err(|r| refuse(refusal_code(r)))?;
             let written = with_retention(req.versioning, stored, field64, next)?;

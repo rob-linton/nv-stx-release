@@ -206,7 +206,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             generation: plan.generation.as_bytes().to_vec(),
             retention_mode: mode,
             retain_until_ms: until,
-            // SEAM-06 §3.14.2: set only beside a token holding RETENTION_BYPASS (storage checks the containment)
+            // set only beside a token holding RETENTION_BYPASS (SEAM-06 §3.14.2) (storage checks the containment)
             bypass_governance: bypass,
             ..Default::default()
         };
