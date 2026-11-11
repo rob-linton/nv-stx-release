@@ -188,7 +188,10 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
         user_metadata: md,
     };
     // ALLOW: the served observer acknowledges
-    assert_eq!(gate.committed(1, committed, event(&with), DEADLINE), Ok(()));
+    assert_eq!(
+        gate.committed(1, committed, event(&with), DEADLINE),
+        Ok(None)
+    );
     // DENY: its author error reaches the host as a hook error, never an ack
     assert_eq!(
         gate.committed(2, committed, event(&without), DEADLINE),
@@ -285,7 +288,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
     // acknowledged by a fresh worker process (before this, the session stayed broken until `dev --serve` restarted)
     assert_eq!(
         observer.committed(7, committed, event(&with), DEADLINE),
-        Ok(())
+        Ok(None)
     );
     // a crashing observer: its event fails (never an ack), and the session's next event is acknowledged by a fresh
     // worker
@@ -300,7 +303,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
     assert_eq!(crashed, Err(ExtError::WorkerCrashed), "a crashed observer");
     assert_eq!(
         observer.committed(9, committed, event(&with), DEADLINE),
-        Ok(())
+        Ok(None)
     );
     // and the gate's own session never noticed
     assert_eq!(
@@ -362,7 +365,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
     };
     assert_eq!(
         acked,
-        Ok(()),
+        Ok(None),
         "the pinned release never relaunched ({:?})",
         restored.elapsed()
     );
@@ -396,7 +399,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
     replace(&exe, &original);
     assert_eq!(
         new_session().committed(id + 2, committed, event(&with), DEADLINE),
-        Ok(())
+        Ok(None)
     );
 
     drop(gate);

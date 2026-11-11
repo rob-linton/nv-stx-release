@@ -441,6 +441,16 @@ impl JournalBootstrapStore {
         self.append_audit_bytes(&bytes)
     }
 
+    /// The highest sequence number the host journal has given (its last committed frame; `None` for an empty journal).
+    /// Every record appended later has a higher one, and every audit record already held, live or compacted, a lower
+    /// or equal one (compaction leaves its header frame above them), so it is "now" for `GET /v1/events`.
+    ///
+    /// # Errors
+    /// `Unavailable` for a damaged or read-only handle.
+    pub(crate) fn journal_head(&self) -> Result<Option<u64>, StoreError> {
+        self.with(|_, j| Ok(j.frames().iter().map(|f| f.seq).max()))
+    }
+
     /// The host journal's `0x0100` records above `after` (every one for `None`), at most `limit` of them, as
     /// `(seq, payload)` in ascending seq with no seq twice: from the compacted `audit-` files and the live log, a record
     /// in both taken once, from the `audit-` file (`GET /v1/system/audit`, SEAM-18 §3.10).

@@ -150,6 +150,8 @@ pub(crate) struct Double {
     pub(crate) serves_marker: bool,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
+    /// (S6.23 D2-3) `ResolveRead` answers a current delete marker ([`marker_plan`]); before `serves_plan`.
+    pub(crate) serves_marker_only: bool,
     /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
     pub(crate) resolve_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
@@ -357,6 +359,24 @@ fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
     ok(proto::response_envelope::Body::LbReadPlan(bytes))
 }
 
+/// (S6.23 D2-3) A current delete marker's answer: the golden plan with the marker's §3.16 shape (no token, pages,
+/// length, etag, content type, metadata or tags).
+fn marker_plan(body: &[u8]) -> Vec<u8> {
+    let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
+    let mut plan =
+        wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
+    plan.kind = nv_stx_types::version::VersionKind::DeleteMarker;
+    plan.plan.0.clear();
+    plan.pages.clear();
+    plan.logical_length = 0;
+    plan.etag.clear();
+    plan.content_type.clear();
+    plan.user_metadata.clear();
+    plan.tags.clear();
+    let bytes = wire::encode_lb_read_plan(&plan, req.window_pages).expect("harness: a marker plan");
+    ok(proto::response_envelope::Body::LbReadPlan(bytes))
+}
+
 /// A `FAILED` `ResponseEnvelope` carrying `code`'s `ErrorStatus` (nv-stx-errors' encoder).
 pub(crate) fn failed(code: ErrorCode) -> Vec<u8> {
     proto::ResponseEnvelope {
@@ -449,6 +469,7 @@ impl Double {
             serves_marker: false,
             plan_metadata: None,
             resolve_refusals: Vec::new(),
+            serves_marker_only: false,
             resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
@@ -460,6 +481,12 @@ impl Double {
             no_list_versions: false,
             not_after_ms: None,
         }
+    }
+
+    /// (S6.23 D2-3) The same double, with `ResolveRead` answering a current delete marker ([`marker_plan`]).
+    pub(crate) fn serving_marker(mut self) -> Self {
+        self.serves_marker_only = true;
+        self
     }
 
     /// The same double, with `ResolveRead` answering the released 5-byte version of [`resolved_plan`].
@@ -557,6 +584,7 @@ impl Double {
             LIST_BUCKETS => self.list_buckets(namespace, body),
             LIST_UPLOADS => uploads_page(body),
             LIST_PARTS => parts_page(body),
+            RESOLVE_READ if self.serves_marker_only => marker_plan(body),
             // the nth ResolveRead (0-based) of a plan-serving double refused (a guard that moved since the decision)
             RESOLVE_READ if self.serves_plan => {
                 let asked = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
