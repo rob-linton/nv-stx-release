@@ -32,6 +32,7 @@ pub(crate) const CARD_STATE: [&str; 3] = ["var", "lib", "nv-stx"];
 
 /// CP-023's instance and entrypoint, from the one table `nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS`
 /// (which `ActivateGeneration` also reads).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const CP023: (&str, &str) = nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[0];
 
 /// Where the walk starts and what owner it expects.
