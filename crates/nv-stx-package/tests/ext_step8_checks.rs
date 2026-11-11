@@ -317,6 +317,37 @@ fn v9_descriptor_invalid_unknown_keyword_is_refused() {
 }
 
 #[test]
+fn v9_admits_an_exact_number_field_and_refuses_a_spec_the_engine_refuses() {
+    // V9 on SEAM-17 §3.16.4: the R5 refusal of `x-nv-stx-*` is lifted for the exact-number engine's keywords
+    let schema = |kw: Value| {
+        json!({"type": "object", "additionalProperties": false, "properties": {
+            "ratio": {"type": "string", "maxLength": 16, "x-nv-stx-exact-number": kw},
+            "shards": {"type": "integer", "minimum": 1, "x-nv-stx-step": {"size": "5", "base": "1"}}}})
+    };
+    let ok = json!({"kind": "decimal", "minimum": "0.5", "maximum": "10", "step": "0.25", "step_base": "0"});
+    let d = descriptor_with(schema(ok), false);
+    assert_eq!(node(&pkg().with_descriptor(&d)), Ok(()));
+    for (kw, mention) in [
+        (
+            json!({"kind": "decimal", "minimum": "10", "maximum": "0.5"}),
+            "empty range",
+        ),
+        (json!({"kind": "integer", "minimum": "0.5"}), "minimum"),
+        (
+            json!({"kind": "decimal", "exclusive_minimum": true}),
+            "exclusive_minimum",
+        ),
+    ] {
+        let d = descriptor_with(schema(kw), false);
+        refused_with(
+            node(&pkg().with_descriptor(&d)),
+            "descriptor_invalid",
+            mention,
+        );
+    }
+}
+
+#[test]
 fn v11_capability_ceiling_is_refused() {
     // a capability the registry does not list
     refused_with(
@@ -535,4 +566,169 @@ fn the_capability_registry_follows_seam_16_section_3_14_1() {
             assert!(set.capabilities[class].contains(&c.name), "{}", c.name);
         }
     }
+}
+
+// ---- WP-D2-02 slice 7: extension.metrics, the approved set of host method 0x000A ----
+
+/// A counter and a gauge, with plain-text help.
+const TWO_METRICS: [(&str, &str, &str); 2] = [
+    ("rows_seen", "counter", "rows the validator read"),
+    ("queue_depth", "gauge", "rows waiting"),
+];
+
+impl Pkg {
+    /// Declares `metrics` as `(name, kind, help)` (none: no `metrics` member) and, when `emit`, requests `metric.emit`
+    /// in `extension.capabilities` and in the `privileges` projection.
+    fn with_metrics(self, metrics: &[(&str, &str, &str)], emit: bool) -> Self {
+        let mut p = if emit {
+            self.with_capabilities(&["metric.emit"])
+        } else {
+            self
+        };
+        if !metrics.is_empty() {
+            let decls: Vec<Value> = metrics
+                .iter()
+                .map(|(name, kind, help)| json!({"name": name, "kind": kind, "help": help}))
+                .collect();
+            p.manifest["extension"]["metrics"] = json!(decls);
+        }
+        p
+    }
+}
+
+/// Verifies `p` under node authority and requires the step-3 schema refusal; returns its detail.
+#[track_caller]
+fn refused_at_step_3(p: &Pkg) -> String {
+    let (bytes, digest) = build(p);
+    let pf = platform();
+    let ceilings = Ceilings::interim_node().unwrap();
+    let policy = VerificationPolicy {
+        mode: AdmissionMode::Development {
+            epoch: NonZeroU64::new(3).unwrap(),
+        },
+        trust: None,
+        platform: &pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
+        staging_budget_bytes: 1 << 31,
+        expected_digest: Some(digest),
+        now_unix_s: None,
+        install_authority: InstallAuthority::Node,
+        ceilings: Some(&ceilings),
+    };
+    match verify_slice(&bytes, &policy) {
+        Err(VerifyError::Rejected(r)) => {
+            assert_eq!(
+                (r.code, r.step()),
+                (DepCode::ManifestUnknownRequired, 3),
+                "{}",
+                r.detail
+            );
+            r.detail
+        }
+        Ok(_) => panic!("admitted; want the step-3 schema refusal"),
+        Err(e) => panic!("no verdict: {e:?}"),
+    }
+}
+
+/// ALLOW: a counter and a gauge declared with `metric.emit` requested are admitted under node and tenant authority; so
+/// are 64 declarations (the schema's maximum) and help at 256 bytes of non-ASCII plain text. The `privileges` projection
+/// is unchanged by `metrics` (only the capability is projected).
+#[test]
+fn declared_metrics_with_metric_emit_are_admitted() {
+    let p = pkg().with_metrics(&TWO_METRICS, true);
+    assert_eq!(
+        p.manifest["privileges"]["capabilities"],
+        json!(["metric.emit"])
+    );
+    assert_eq!(node(&p), Ok(()));
+    assert_eq!(tenant(&p, &ceilings_with_tenant()), Ok(()));
+    let names: Vec<String> = (0..64).map(|i| format!("m{i}")).collect();
+    let many: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.as_str(), "gauge", "m")).collect();
+    assert_eq!(node(&pkg().with_metrics(&many, true)), Ok(()));
+    let help = format!("{}€", "r".repeat(253));
+    assert_eq!(help.len(), 256);
+    assert_eq!(
+        node(&pkg().with_metrics(&[("rows", "counter", help.as_str())], true)),
+        Ok(())
+    );
+}
+
+/// DENY (V10, `manifest_inconsistent`): a duplicate name, `metric.emit` without metrics, metrics without `metric.emit`,
+/// and a name with the reserved prefix `nvstx_`. Each is the admitted package of the test above changed in one place.
+#[test]
+fn v10_refuses_each_metric_inconsistency() {
+    let dup = [
+        TWO_METRICS[0],
+        TWO_METRICS[1],
+        ("rows_seen", "gauge", "again"),
+    ];
+    for (what, p, mention) in [
+        (
+            "a duplicate name",
+            pkg().with_metrics(&dup, true),
+            "rows_seen declared twice",
+        ),
+        (
+            "metric.emit without metrics",
+            pkg().with_metrics(&[], true),
+            "metric.emit",
+        ),
+        (
+            "metrics without metric.emit",
+            pkg().with_metrics(&TWO_METRICS, false),
+            "metric.emit",
+        ),
+        (
+            "the reserved prefix",
+            pkg().with_metrics(&[("nvstx_rows", "counter", "rows")], true),
+            "nvstx_rows",
+        ),
+    ] {
+        let got = node(&p);
+        assert!(got.is_err(), "{what}: admitted");
+        refused_with(got, "manifest_inconsistent", mention);
+    }
+    // a name that only contains nvstx is not the prefix
+    assert_eq!(
+        node(&pkg().with_metrics(&[("rows_nvstx_seen", "counter", "rows")], true)),
+        Ok(())
+    );
+}
+
+/// DENY (V12, `declared_text_invalid`): help with `{`, with U+202E (a Cf bidi override), with a control character, or
+/// of 258 bytes in 129 characters (inside the schema's 256-character bound, over V12's 256 bytes).
+#[test]
+fn v12_refuses_metric_help_that_is_not_plain_text() {
+    let wide = "é".repeat(129);
+    for help in [
+        "rows {n} seen",
+        "rows \u{202E}seen",
+        "rows\nseen",
+        wide.as_str(),
+    ] {
+        refused_with(
+            node(&pkg().with_metrics(&[("rows_seen", "counter", help)], true)),
+            "declared_text_invalid",
+            "metrics[0].help",
+        );
+    }
+}
+
+/// DENY (step 3, the schema): a name outside `^[a-z][a-z0-9_]{0,47}$`, an unknown kind, an unknown key and 65 entries.
+#[test]
+fn step_3_refuses_a_metric_outside_the_schema() {
+    let long = "a".repeat(49);
+    for name in ["Rows", "1rows", "rows-seen", long.as_str()] {
+        let detail = refused_at_step_3(&pkg().with_metrics(&[(name, "counter", "h")], true));
+        assert!(detail.contains("/metrics/0/name"), "{name}: {detail}");
+    }
+    // serde's closed enum names the variants it expects
+    let detail = refused_at_step_3(&pkg().with_metrics(&[("rows", "summary", "h")], true));
+    assert!(detail.contains("gauge"), "{detail}");
+    let mut extra = pkg().with_metrics(&TWO_METRICS, true);
+    extra.manifest["extension"]["metrics"][0]["unit"] = json!("rows");
+    refused_at_step_3(&extra);
+    let names: Vec<String> = (0..65).map(|i| format!("m{i}")).collect();
+    let many: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.as_str(), "gauge", "m")).collect();
+    refused_at_step_3(&pkg().with_metrics(&many, true));
 }

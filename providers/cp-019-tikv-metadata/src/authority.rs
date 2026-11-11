@@ -84,6 +84,60 @@ use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, Te
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
+/// The most IndexDefinition rewrites one start-time transaction holds ([`TikvAuthority::bed_rewrite_index_definitions`];
+/// inside SEAM-03's 256 mutations, INV-MD-08).
+#[cfg(feature = "bed-config-source")]
+pub const START_REWRITE_BATCH: usize = 128;
+
+/// One transaction's part of [`TikvAuthority::bed_rewrite_index_definitions`]: each key of `chunk` read locked, judged
+/// again by `rewrite` on that value, and written at its stored revision + 1; returns how many it wrote.
+#[cfg(feature = "bed-config-source")]
+async fn rewrite_chunk(
+    txn: &mut Transaction,
+    scope: &NamespaceScope,
+    chunk: &[Vec<u8>],
+    rewrite: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+) -> Result<usize, MdError> {
+    let mut n = 0usize;
+    for k in chunk {
+        // SEAM-03 INV-MD-16: read locked, judged again as it now is, then written
+        let Some(bytes) = txn
+            .get_for_update(k.clone())
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+        else {
+            continue;
+        };
+        let stored = decode_record::<IndexDefinition>(k, &bytes)?;
+        let Some(next) = rewrite(&stored.record) else {
+            continue;
+        };
+        // §3.6.11 R9: the rewritten body names the key it is stored under
+        let bucket = <[u8; 16]>::try_from(next.bucket_id.as_slice())
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok())
+            .ok_or_else(malformed)?;
+        let own = nv_stx_metadata::authority::NamespaceKey::encode_in(
+            &IndexDefinitionKey {
+                bucket,
+                field_id: next.field_id,
+            },
+            scope,
+        )?;
+        if own != *k {
+            return Err(malformed());
+        }
+        let revision = next_revision(Some(stored.revision), Expect::Revision(stored.revision))?;
+        // SEAM-03 INV-MD-05: owner-stamped to the scope and read back through this broker's reader before it is written
+        let value = crate::record_value::encode_owned_at(scope, k, &next, revision)?;
+        txn.put(k.clone(), value)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        n = n.saturating_add(1);
+    }
+    Ok(n)
+}
+
 /// What a buffered write expects to find at commit time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expect {
@@ -678,12 +732,46 @@ fn answer_locks(e: &tikv_client::Error) -> Vec<&tikv_client::ProtoLockInfo> {
     }
 }
 
+/// The record family byte of an encoded key, or -1 when it does not decode: the only part of a key a log line carries
+/// (SEAM-03 INV-MD-41: never key bytes).
+fn key_family(k: &[u8]) -> i32 {
+    read_header(k).map_or(-1, |(h, _)| i32::from(h.record_family))
+}
+
+/// `(family, primary family, reason)` of the first write conflict in a TiKV answer, else `None`. XO order of 11 Nov
+/// 2026: which family concurrent PUTs collide on (the optimistic card arm's 242 prewrite write conflicts named none).
+fn conflict_families(e: &tikv_client::Error) -> Option<(i32, i32, i32)> {
+    key_errors(e).into_iter().find_map(|k| {
+        k.conflict
+            .as_ref()
+            .map(|c| (key_family(&c.key), key_family(&c.primary), c.reason))
+    })
+}
+
+/// The lock-wait observer CP-019 registers with the TiKV client (vendored patch 0008): one debug line (target
+/// `cp019.lockwait`) per lock a request waited on, with the lock's family and its primary's, the wait from meeting the
+/// locks to the request's retry, and whether they were live (the client backed off) or resolved. Families only.
+fn observe_lock_wait(met: &[tikv_client::nvstx_hooks::LockWaitKey], waited: Duration, live: bool) {
+    let wait_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+    for (k, p) in met {
+        tracing::debug!(
+            target: "cp019.lockwait",
+            family = key_family(k),
+            primary_family = key_family(p),
+            wait_us,
+            live,
+            locks = met.len(),
+            "cp-019: a request waited on a lock"
+        );
+    }
+}
+
 /// The facts of each lock behind an `MD_CONFLICT`, for the crash-replay finding of 8 November 2026 (#1503 c1 kill 2:
 /// "other-key-error"; instrument before a fix). Numbers and record-family bytes only, never key bytes (SEAM-18): the
 /// lock's TSO `lock_version` and its physical part (no wall clock is read here), `lock_ttl`, the lock type and
 /// the family of the locked key and of its primary.
 fn log_lock_facts(e: &tikv_client::Error) {
-    let fam = |k: &[u8]| read_header(k).map_or(-1, |(h, _)| i32::from(h.record_family));
+    let fam = key_family;
     for l in answer_locks(e).into_iter().take(4) {
         tracing::warn!(
             lock.version = l.lock_version,
@@ -726,8 +814,13 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
         | E::DuplicateKeyInsertion => {
             // which TiKV answer became MD_CONFLICT (the concurrent-UploadPart conflicts of 7 November 2026 could not be
             // told apart without it); the kind only, never key bytes (they carry object keys, SEAM-18)
+            // the conflicting key's record family (and its primary's), never the key: -1 when the answer names none
+            let (family, primary_family, reason) = conflict_families(e).unwrap_or((-1, -1, -1));
             tracing::warn!(
                 tikv.conflict = conflict_kind(e),
+                conflict.family = family,
+                conflict.primary_family = primary_family,
+                conflict.reason = reason,
                 "cp-019: MD_CONFLICT from a TiKV key error"
             );
             log_lock_facts(e);
@@ -1945,6 +2038,8 @@ fn census(locks: &[tikv_client::ProtoLockInfo], start: &[u8], end: &[u8]) -> Vec
 impl TikvAuthority {
     /// An authority over `client`, built from `client::client_config` (mTLS only, INV-MD-01).
     pub fn new(client: TransactionClient) -> Self {
+        // once per process (the first registration stays): lock waits by record family, at debug (cp019.lockwait)
+        let _ = tikv_client::nvstx_hooks::set_lock_wait_observer(observe_lock_wait);
         Self {
             client,
             one_pc: OnePcGate::default(),
@@ -2046,6 +2141,84 @@ impl TikvAuthority {
             a.started(txn.start_timestamp().version());
         }
         Ok((txn, active))
+    }
+
+    /// BED ONLY (S4.2 (h) review M1 option (b), XO GO 9 November 2026): rewrites every IndexDefinition `0x51` of
+    /// `scope` for which `rewrite` answers a new body, and returns how many it rewrote. A storage node runs it once at
+    /// its start, before it serves, for the built-in index fields whose switch is off there, so a definition never stays
+    /// `Ready` across a period in which that node publishes without the field's events.
+    ///
+    /// The rows are read at one snapshot over the namespace's own `0x51` range (INV-MD-07), at most `max` of them:
+    /// more is `MD_BOUND_EXCEEDED`, with nothing written (never a partial pass). The rewrites then commit in pessimistic
+    /// transactions of at most [`START_REWRITE_BATCH`] keys (INV-MD-08). Each key is read locked, its value passes
+    /// [`decode_record`] (the §3.5 owner check, INV-MD-05), and `rewrite` is asked again on that locked value, so a
+    /// definition that changed since the snapshot is judged as it now is. Each write keeps the key (R9: the new body
+    /// must name it), is owner-stamped to `scope` through `record_value::encode_owned_at` and takes the stored
+    /// revision plus one. Like the seeds, it carries no publication marker: a lost commit answer fails the start, and
+    /// the next start runs the pass again (the rewrite of an already rewritten definition is `None`).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; `MD_BOUND_EXCEEDED`; `MD_VALUE_MALFORMED` for a row that does not decode or a
+    /// rewritten body that names another key or breaks a body rule; the broker lease's refusal; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_rewrite_index_definitions(
+        &self,
+        scope: &NamespaceScope,
+        max: usize,
+        rewrite: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+    ) -> Result<usize, MdError> {
+        let start = nv_stx_metadata::key::KeyBuf::namespace(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+            nv_stx_metadata::authority::FAMILY_INDEX_DEFINITION,
+        )
+        .and_then(nv_stx_metadata::key::KeyBuf::finish)
+        .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let end = nv_stx_metadata::key::strinc(&start)
+            .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let rows = {
+            let (_, mut snap) = self.snapshot_at(None).await?;
+            let limit = u32::try_from(max.saturating_add(1)).unwrap_or(u32::MAX);
+            PolicySnapshot::scan(&mut snap, start, end, limit).await?
+        };
+        // SEAM-03 INV-MD-08: a bounded pass; past the bound nothing is written
+        if rows.len() > max {
+            return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+        }
+        let mut due = Vec::new();
+        for (k, v) in rows {
+            // SEAM-03 INV-MD-05: every row passes the owner check before it is judged
+            let d = decode_record::<IndexDefinition>(&k, &v)?;
+            if rewrite(&d.record).is_some() {
+                due.push(k);
+            }
+        }
+        let mut rewritten = 0usize;
+        for chunk in due.chunks(START_REWRITE_BATCH) {
+            let active = self.gc_enter()?;
+            let mut txn = self
+                .client
+                .begin_with_options(
+                    TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn),
+                )
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            if let Some(a) = &active {
+                a.started(txn.start_timestamp().version());
+            }
+            let queued = rewrite_chunk(&mut txn, scope, chunk, rewrite).await;
+            match queued {
+                Ok(n) => {
+                    txn.commit().await.map_err(|e| map_client_error(&e, None))?;
+                    rewritten = rewritten.saturating_add(n);
+                }
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(rewritten)
     }
 
     /// One tick of `coordinator` over this authority's client.
@@ -2577,6 +2750,16 @@ impl TikvTxn<'_> {
             match self.txn.batch_get_for_update(keys.clone()).await {
                 Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
                     RETAKEN.note(asked.elapsed());
+                    // the family whose newer write made the lock be taken again (a c32 wait the observer misses)
+                    let (family, primary_family, _) = conflict_families(&e).unwrap_or((-1, -1, -1));
+                    tracing::debug!(
+                        target: "cp019.lockwait",
+                        family,
+                        primary_family,
+                        wait_us = us_since(asked),
+                        retaken = true,
+                        "cp-019: a lock was taken again after a newer write"
+                    );
                     tries += 1;
                 }
                 r => break r,

@@ -43,6 +43,8 @@ use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 
 use crate::acceptor::{Identity, MetaAnchors, ServiceAnchors, read_identity_file};
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
+#[cfg(all(test, feature = "provider-cp-018"))]
+use crate::meta_serve::cp018_providers;
 use crate::meta_serve::{MetaHost, SharedAuthority};
 
 /// The longest the start waits for CP-019's PD connection.
@@ -368,7 +370,7 @@ pub(crate) async fn build(
         trust_domain = domain.as_str(),
         "C2 META host built from the bed metadata source (bed build only)"
     );
-    let host = Arc::new(MetaHost::new(
+    let host = MetaHost::new(
         AdapterPorts {
             endpoints: shared.clone(),
             assignments: shared.clone(),
@@ -381,7 +383,19 @@ pub(crate) async fn build(
             cluster,
         },
         tokio::runtime::Handle::current(),
-    ));
+    );
+    // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only
+    #[cfg(feature = "provider-cp-018")]
+    let host = {
+        if let Some(release) = cfg.cp018_provider {
+            tracing::info!(
+                release = %release.release.to_text(),
+                "broker search: CP-018 admitted for namespaces selecting this release"
+            );
+        }
+        host.with_cp018(cfg.cp018_provider)
+    };
+    let host = Arc::new(host);
     Ok(Some(BedMeta {
         host,
         meta,
@@ -393,3 +407,7 @@ pub(crate) async fn build(
 
 #[cfg(test)]
 mod tests;
+
+// S4.2: the broker search in a CP-018 namespace through `with_cp018` (the file gates itself on `provider-cp-018`)
+#[cfg(test)]
+mod search_cp018_tests;
