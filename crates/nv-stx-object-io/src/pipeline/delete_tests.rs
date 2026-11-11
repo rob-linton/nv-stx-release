@@ -1115,11 +1115,10 @@ fn delete_named(
             commit_id: CommitId::from_bytes([g ^ 0x80; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([g ^ 0x40; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
-            withdraw: &[],
-            withdraw_ids: &[],
             versioning,
             marker_generation: Some(generation(MARKER)),
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
 }

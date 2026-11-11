@@ -1933,6 +1933,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             marker_generation: None,
             versioning: None,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();
