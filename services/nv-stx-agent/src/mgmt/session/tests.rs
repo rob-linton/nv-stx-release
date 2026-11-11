@@ -821,11 +821,19 @@ fn served_host_on(
     )
     .unwrap();
     let journal = Arc::clone(&j);
+    // S4.22 S1: the configuration routes answer from a store folded from the same journal, not the 503 of a host
+    // without one
+    let observability = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&j),
+        1_762_400_000_000,
+    )
+    .unwrap();
     let h = Arc::new(
         ClaimHost::open(j, node(11), 1_762_400_000_000)
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
+            .with_observability(Some(Arc::new(observability)))
             .with_console(Some(Arc::new(console)))
             // an accepted GET /v1/events stream ends within a quarter second, so a test reading to the end returns
             .with_event_timing(FAST_EVENTS)
@@ -958,7 +966,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
     // 53 = S1.6 task 5's six routes (47 + 6)
     // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
-    assert_eq!(ops.len(), 55, "the routes this host serves: {ops:?}");
+    // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
+    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
+    assert_eq!(ops.len(), 58, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
@@ -4381,7 +4391,7 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
                 last_modified_ms: 1_762_000_000_123,
             }],
             next: Some(vec![0xab, 0x01]),
-            watermark: None,
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4427,6 +4437,7 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
                 snapshot_ts: 42,
                 frontier: vec![3, 0],
             }),
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4454,6 +4465,146 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
     let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
     assert_eq!(status, 400);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// S4.2 (h): `size {min, max}` reaches the broker as its `size_range` and the page's index watermark is rendered; a
+/// bound that is not canonical decimal, neither bound, min above max and an unknown member are 400 before the broker.
+/// A page without the watermark a size search needs is a broker fault (503).
+#[test]
+fn search_forwards_the_size_range_and_renders_the_index_watermark() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, SizeRange, Watermark};
+    let d = tmp("search-size");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            watermark: Some(Watermark {
+                snapshot_ts: 7,
+                frontier: vec![1],
+            }),
+            ..SearchPage::default()
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let sized = |size: &str| {
+        search_body().replace(
+            r#""page_size":2"#,
+            &format!(r#""page_size":2,"size":{size}"#),
+        )
+    };
+    let (status, _, out) = ask(
+        &h,
+        &search_request(
+            Some(&token),
+            &sized(r#"{"min":"1048576","max":"18446744073709551615"}"#),
+        ),
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out,
+        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"7","frontier":["1"]}}"#
+    );
+    let (status, _, out) = ask(&h, &search_request(Some(&token), &sized(r#"{"max":"0"}"#)));
+    assert_eq!(status, 200, "{out}");
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: Some(1_048_576),
+                max: Some(u64::MAX)
+            })
+        );
+        assert!(s.content_type.is_none());
+        let BrokerOp::Search(s) = &seen[1].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: None,
+                max: Some(0)
+            })
+        );
+    }
+    // DENY: malformed bounds, neither bound, min above max: 400, never a broker call
+    for bad in [
+        r#"{}"#,
+        r#"{"min":"01"}"#,
+        r#"{"min":"-1"}"#,
+        r#"{"max":"18446744073709551616"}"#,
+        r#"{"min":5}"#,
+        r#"{"min":"9","max":"8"}"#,
+        r#"{"min":"1","lo":"1"}"#,
+    ] {
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &sized(bad)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // a page without a watermark answers a size search wrongly: 503, never forwarded
+    let d2 = tmp("search-size-nowm");
+    let (h2, _) = search_host(&d2.0, BrokerAnswer::Page(SearchPage::default()));
+    claim(&h2, "admin");
+    let token2 = login(&h2, "admin");
+    let (status, _, body) = ask(
+        &h2,
+        &search_request(Some(&token2), &sized(r#"{"min":"1"}"#)),
+    );
+    assert_eq!(status, 503, "{body}");
+}
+
+#[test]
+fn search_forwards_want_count_and_facets_and_renders_them() {
+    use nv_stx_metadata::broker::{
+        BrokerAnswer, BrokerOp, CountResult, FacetResult, FacetValue, SearchPage,
+    };
+    let counted = BrokerAnswer::Page(SearchPage {
+        count: Some(CountResult {
+            value: 3,
+            exact: true,
+        }),
+        facets: vec![FacetResult {
+            field: "content_type".into(),
+            values: vec![FacetValue {
+                value: b"image/jpeg".to_vec(),
+                count: 3,
+            }],
+            exact: true,
+        }],
+        ..SearchPage::default()
+    });
+    let d = tmp("search-count");
+    let (h, seen) = search_host(&d.0, counted.clone());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let asking = search_body().replace(
+        r#""page_size":2"#,
+        r#""page_size":2,"want_count":true,"facets":["content_type"]"#,
+    );
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &asking));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":true},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":3}],"exact":true}]}"#
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert!(s.want_count);
+        assert_eq!(s.facets, ["content_type"]);
+    }
+    // DENY: the same answer to a request that asked for neither is a broker fault (503), never forwarded
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+    // DENY: five facets, a facet named twice: 400 before the broker
+    for bad in [
+        r#""facets":["a","b","c","d","e"]"#,
+        r#""facets":["content_type","content_type"]"#,
+    ] {
+        let b = search_body().replace(r#""page_size":2"#, &format!(r#""page_size":2,{bad}"#));
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &b));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -6137,4 +6288,729 @@ fn every_served_body_row_enforces_the_bound_it_publishes() {
         assert_ne!(status, 413, "{method} {path} at its bound: {body}");
     }
     assert!(bodies >= 6, "the test proves nothing: {bodies} body rows");
+}
+
+/// S4.22 S1: a claimed host for node `n` whose observability store folds the journal at `d`, with its admin's
+/// unrestricted token, the claim's restricted token and the journal.
+fn obs_host(d: &Path, n: u8) -> (Arc<ClaimHost>, String, String, Arc<Mutex<Store>>) {
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(n).as_bytes()).unwrap(),
+    ));
+    let h = obs_host_on(&j, n);
+    let restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    (h, admin, restricted, j)
+}
+
+/// A host (a start or a restart) over `j`: the store folds whatever `0x80B0` records the journal holds by now.
+fn obs_host_on(j: &Arc<Mutex<Store>>, n: u8) -> Arc<ClaimHost> {
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let store = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&dj),
+        1_762_400_000_000,
+    )
+    .unwrap();
+    Arc::new(
+        ClaimHost::open(dj, node(n), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store))),
+    )
+}
+
+/// `PUT /v1/system/observability/config` as `nv-stxctl system observability apply` sends it
+/// (`UploadClient::observability_apply_head`, the CLI's builder): If-Match only when `generation` is given.
+fn config_put(
+    h: &Arc<ClaimHost>,
+    t: Option<&str>,
+    generation: Option<u64>,
+    key: &str,
+    body: &str,
+) -> (u16, String, String) {
+    config_put_on(h, Authority::Node, t, generation, key, body)
+}
+
+fn config_put_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+    generation: Option<u64>,
+    key: &str,
+    body: &str,
+) -> (u16, String, String) {
+    let client = nv_stx_mgmt_api::package::UploadClient {
+        host_header: "node:7443",
+        bearer: t,
+        user_agent: "nv-stxctl/test",
+    };
+    let mut rq = client
+        .observability_apply_head(generation, key, body.len())
+        .unwrap();
+    rq.push_str(body);
+    ask_on(h, authority, rq.as_bytes())
+}
+
+/// `GET /v1/system/observability/config` as `nv-stxctl system observability show` sends it.
+fn config_get_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let rq = nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        "node:7443",
+        t,
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    ask_on(h, authority, rq.as_bytes())
+}
+
+fn config_get(h: &Arc<ClaimHost>, t: Option<&str>) -> (u16, String, String) {
+    config_get_on(h, Authority::Node, t)
+}
+
+/// The journal's committed frames as an independent reader sees them: the `log-*.nvj` segments under `d`, read from
+/// disk in name order and walked by `nv_stx_journal::recover::scan` (the NVJ1 walk the helper's read-only reader and the
+/// store's own tests use), never through the store that wrote them. The walk must find a writable journal: an unknown
+/// critical type (a `0x80B0` missing from `KNOWN_TYPES`) would make it read-only.
+fn disk_frames(d: &Path) -> Vec<nv_stx_journal::frame::Frame> {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("log-") && n.ends_with(".nvj"))
+        })
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "harness: no segment under {d:?}");
+    let bytes: Vec<Vec<u8>> = names.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let r = nv_stx_journal::recover::scan(&refs);
+    assert_eq!(r.state, nv_stx_journal::recover::State::Writable);
+    assert_eq!(r.truncate, None, "no torn tail");
+    r.frames
+}
+
+/// The `0x80B0` frames among `frames`.
+fn config_records(frames: &[nv_stx_journal::frame::Frame]) -> Vec<&nv_stx_journal::frame::Frame> {
+    frames
+        .iter()
+        .filter(|f| f.record_type == nv_stx_config::observability_record::RECORD_TYPE)
+        .collect()
+}
+
+/// S4.22 S1 authz, through `session::respond`, for both routes.
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID`; the claim's restricted session and an authenticated node principal
+///   without node.admin are 403 `AUZ_DENIED`; the node.admin token on the `Cluster` listener is 503
+///   `AUZ_DEPENDENCY_UNAVAILABLE`. After every DENY the disk journal holds no `0x80B0` record and no body names a sink.
+/// - ALLOW: node.admin's PUT is 200 with ETag "1", and node.admin's GET then shows the configuration under the same
+///   tag. A fresh host's GET is generation "0" with no sinks.
+#[test]
+fn system_observability_config_needs_node_admin() {
+    let d = tmp("obs-cfg-auz");
+    let (h, admin, restricted, j) = obs_host(&d.0, 72);
+    let doc = sinks_doc(&[
+        sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable"),
+        sink_json("otel", "otlp", SINK_URL, &["traces", "metrics"], "none"),
+    ]);
+    let key = "obs-config-auz-000001";
+    let none_stored = |what: &str| {
+        assert!(config_records(&disk_frames(&d.0)).is_empty(), "{what}");
+    };
+    // ALLOW: no configuration yet is generation "0" and no sinks, never a 404 or a 503
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!(
+        (status, body.as_str()),
+        (200, r#"{"generation":"0","sinks":[]}"#)
+    );
+    assert!(head.contains("etag: \"0\"\r\n"), "{head}");
+
+    // DENY: no session
+    for (status, head, body) in [config_put(&h, None, None, key, &doc), config_get(&h, None)] {
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned())
+        );
+        assert!(head.contains("www-authenticate: Bearer"), "{head}");
+        no_sink_echo(&body);
+    }
+    none_stored("no session");
+    // DENY: the claim's restricted session
+    for (status, _, body) in [
+        config_put(&h, Some(&restricted), None, key, &doc),
+        config_get(&h, Some(&restricted)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{body}"
+        );
+        no_sink_echo(&body);
+    }
+    none_stored("restricted");
+    // DENY: an authenticated node account with no role
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    seed_account(&dj, "viewer", &[], 0x73);
+    drop(h);
+    let h = obs_host_on(&j, 72);
+    let viewer = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    for (status, _, body) in [
+        config_put(&h, Some(&viewer), None, key, &doc),
+        config_get(&h, Some(&viewer)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{body}"
+        );
+        no_sink_echo(&body);
+    }
+    none_stored("viewer");
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let admin = login(&h, "admin");
+    for (status, _, body) in [
+        config_put_on(&h, Authority::Cluster, Some(&admin), None, key, &doc),
+        config_get_on(&h, Authority::Cluster, Some(&admin)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+        );
+        no_sink_echo(&body);
+    }
+    none_stored("cluster listener");
+
+    // ALLOW: node.admin applies, then reads it back
+    let want = r#"{"generation":"1","sinks":[{"name":"worm-a","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics","traces"],"audit_ack":"none","audit_copy":null}]}"#;
+    let (status, head, body) = config_put(&h, Some(&admin), None, key, &doc);
+    assert_eq!((status, body.as_str()), (200, want));
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(!body.contains("secret-sink"), "no endpoint: {body}");
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!((status, body.as_str()), (200, want));
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert_eq!(config_records(&disk_frames(&d.0)).len(), 1);
+}
+
+/// `GET /v1/system/observability/alerts` as `nv-stxctl system observability alerts` sends it, on `authority`.
+fn alerts_get_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let rq = nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::observability::ALERTS_PATH,
+        "node:7443",
+        t,
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    ask_on(h, authority, rq.as_bytes())
+}
+
+/// S4.22 S6, `GET /v1/system/observability/alerts` (security-relevant: node authority, node.admin only):
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`; the claim's restricted session and an
+///   authenticated node account without node.admin are 403 `AUZ_DENIED`; the node.admin token on the `Cluster` listener
+///   is 503 `AUZ_DEPENDENCY_UNAVAILABLE`. No denied body names an alert. A query is 422 `MGT_FIELD_INVALID`.
+/// - ALLOW: node.admin gets 200 with exactly the three built-in alerts in order: `AuditReserveLow` `ok` over a fresh
+///   journal (tier normal) with a `since`, and `AuditExportLag` and `TelemetryCoverageIncomplete` `not_evaluated` with a
+///   null `since`, never `ok`. A second read keeps the same `since`.
+#[test]
+fn system_observability_alerts_needs_node_admin_and_lists_the_three_builtins() {
+    let d = tmp("obs-alerts-auz");
+    let (h, _, restricted, j) = obs_host(&d.0, 74);
+    let no_alert_echo = |body: &str| {
+        assert!(
+            !body.contains("AuditReserveLow") && !body.contains("not_evaluated"),
+            "no alert in a refusal: {body}"
+        );
+    };
+    // DENY: no session
+    let (status, head, body) = alerts_get_on(&h, Authority::Node, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_alert_echo(&body);
+    // DENY: the claim's restricted session
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: an authenticated node account with no role
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    seed_account(&dj, "viewer", &[], 0x75);
+    drop(h);
+    let h = obs_host_on(&j, 74);
+    let viewer = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&viewer));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let admin2 = login(&h, "admin");
+    let (status, _, body) = alerts_get_on(&h, Authority::Cluster, Some(&admin2));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_alert_echo(&body);
+    // DENY: a query
+    let rq = nv_stx_mgmt_api::health::get_request(
+        &format!(
+            "{}?state=firing",
+            nv_stx_mgmt_api::observability::ALERTS_PATH
+        ),
+        "node:7443",
+        Some(&admin2),
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    let (status, _, body) = ask_on(&h, Authority::Node, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+
+    // ALLOW: node.admin reads the three built-ins
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200, "{body}");
+    let v: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&body).unwrap();
+    let got: Vec<(&str, &str)> = v
+        .alerts
+        .iter()
+        .map(|a| {
+            (
+                a.name.as_str(),
+                match a.state {
+                    nv_stx_mgmt_api::observability::AlertState::Firing => "firing",
+                    nv_stx_mgmt_api::observability::AlertState::Ok => "ok",
+                    nv_stx_mgmt_api::observability::AlertState::NotEvaluated => "not_evaluated",
+                },
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("AuditReserveLow", "ok"),
+            ("AuditExportLag", "not_evaluated"),
+            ("TelemetryCoverageIncomplete", "not_evaluated"),
+        ]
+    );
+    assert!(v.alerts[0].since.is_some(), "{body}");
+    assert!(v.alerts[0].detail.contains("tier normal"), "{body}");
+    assert!(v.alerts[1..].iter().all(|a| a.since.is_none()), "{body}");
+    // the wire words, as a client reads them
+    assert!(
+        body.contains(r#""state":"not_evaluated","since":null"#),
+        "{body}"
+    );
+    let (status, _, again) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200);
+    let again: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&again).unwrap();
+    assert_eq!(again.alerts[0].since, v.alerts[0].since);
+}
+
+/// S4.22 S1 ALLOW, read back by the independent reader: node.admin's first apply (no If-Match) is 200 ETag "1", and the
+/// disk journal gained exactly one batch: the `0x80B0` record holding the exact bytes sent at generation 1, then its
+/// `tel.observability.config_changed` audit record (from 0 to 1, the document's SHA-256, 2 sinks, 1 audit sink). The
+/// same key and body replay with `Idempotent-Replayed` and journal nothing; the same key with another body is 409
+/// `ERR_IDEMPOTENCY_KEY_REUSED`. Once a configuration exists, no If-Match is 428, a stale one 412, two 412, each
+/// journalling nothing. A replace under `If-Match: "1"` is generation 2, and a restart over the same journal folds it.
+#[test]
+fn system_observability_config_journals_one_batch_and_survives_a_restart() {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("obs-cfg-allow");
+    let (h, admin, _, j) = obs_host(&d.0, 73);
+    let doc1 = sinks_doc(&[
+        sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable"),
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+    ]);
+    let doc2 = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["logs"], "none")]);
+    let key1 = "obs-config-key-000001";
+    let before = disk_frames(&d.0).len();
+    let (status, head, body1) = config_put(&h, Some(&admin), None, key1, &doc1);
+    assert_eq!(status, 200, "{body1}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(!head.contains("idempotent-replayed"), "{head}");
+    assert_eq!(json(&body1)["generation"], "1");
+
+    // the independent reader: one batch, the record then its audit record
+    let frames = disk_frames(&d.0);
+    let new = &frames[before..];
+    assert_eq!(new.len(), 2, "one batch of two frames");
+    assert_eq!(
+        (new[0].record_type, new[1].record_type),
+        (
+            nv_stx_config::observability_record::RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        )
+    );
+    assert!(new[0].flags & FLAG_BATCH_START != 0 && new[0].flags & FLAG_BATCH_END == 0);
+    assert!(new[1].flags & FLAG_BATCH_START == 0 && new[1].flags & FLAG_BATCH_END != 0);
+    let rec = nv_stx_config::observability_record::decode(&new[0].payload, new[0].payload_version)
+        .unwrap();
+    assert_eq!(
+        (rec.document.as_slice(), rec.generation),
+        (doc1.as_bytes(), 1),
+        "the exact bytes the PUT sent"
+    );
+    let ev = nv_stx_telemetry::audit::decode(&new[1].payload).unwrap();
+    let ev = ev.event();
+    assert_eq!(
+        ev.kind_code,
+        nv_stx_telemetry::audit::kinds::TEL_OBSERVABILITY_CONFIG_CHANGED
+    );
+    match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::TelObservabilityConfigChanged(m)) => {
+            assert_eq!((m.from_generation, m.to_generation), (0, 1));
+            assert_eq!(
+                m.document_sha256,
+                nv_stx_package::digest::hex(&nv_stx_package::sha256(doc1.as_bytes()))
+            );
+            assert_eq!((m.sink_count, m.audit_sink_count), (2, 1));
+        }
+        other => panic!("details {other:?}"),
+    }
+    assert!(
+        !String::from_utf8_lossy(&new[1].payload).contains("secret-sink"),
+        "no endpoint in the audit record"
+    );
+
+    // the same key and body replay the first answer, journalling nothing
+    let (status, head, body) = config_put(&h, Some(&admin), None, key1, &doc1);
+    assert_eq!((status, &body), (200, &body1));
+    assert!(
+        head.contains("idempotent-replayed: true\r\n") && head.contains("etag: \"1\"\r\n"),
+        "{head}"
+    );
+    let unchanged = |what: &str| assert_eq!(disk_frames(&d.0).len(), frames.len(), "{what}");
+    unchanged("replay");
+    // DENY: the same key with another body
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), key1, &doc2);
+    assert_eq!(
+        (status, detail(&body)),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned())
+    );
+    unchanged("key reused");
+    // DENY: no If-Match once a configuration exists
+    let (status, _, body) = config_put(&h, Some(&admin), None, "obs-config-key-000002", &doc2);
+    assert_eq!(
+        (status, detail(&body)),
+        (428, "ERR_PRECONDITION_REQUIRED".to_owned())
+    );
+    unchanged("no If-Match");
+    // DENY: a stale If-Match
+    for stale in [0, 2] {
+        let (status, _, body) = config_put(
+            &h,
+            Some(&admin),
+            Some(stale),
+            "obs-config-key-000003",
+            &doc2,
+        );
+        assert_eq!(
+            (status, detail(&body)),
+            (412, "ERR_REVISION_CONFLICT".to_owned()),
+            "{stale}"
+        );
+    }
+    unchanged("stale If-Match");
+    // DENY: two If-Match headers
+    let rq = format!(
+        "PUT {} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\nif-match: \"1\"\r\nif-match: \"1\"\r\n\
+         idempotency-key: obs-config-key-000004\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{doc2}",
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        doc2.len()
+    );
+    let (status, _, body) = ask(&h, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (412, "ERR_REVISION_CONFLICT".to_owned())
+    );
+    unchanged("two If-Match");
+    let (_, _, body) = config_get(&h, Some(&admin));
+    assert_eq!(body, body1, "generation 1 is still in force");
+
+    // ALLOW: a replace under the current tag
+    let (status, head, body2) =
+        config_put(&h, Some(&admin), Some(1), "obs-config-key-000005", &doc2);
+    assert_eq!(status, 200, "{body2}");
+    assert!(head.contains("etag: \"2\"\r\n"), "{head}");
+    let records = config_records(&disk_frames(&d.0))
+        .into_iter()
+        .map(|f| {
+            nv_stx_config::observability_record::decode(&f.payload, f.payload_version)
+                .unwrap()
+                .generation
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(records, [1, 2]);
+
+    // a restart over the same journal: generation 2 from the journal
+    drop(h);
+    let h = obs_host_on(&j, 73);
+    let admin = login(&h, "admin");
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!((status, &body), (200, &body2));
+    assert!(head.contains("etag: \"2\"\r\n"), "{head}");
+    // the replay table is in memory: after a restart the old revision is stale, never applied
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), "obs-config-key-000005", &doc2);
+    assert_eq!(
+        (status, detail(&body)),
+        (412, "ERR_REVISION_CONFLICT".to_owned())
+    );
+}
+
+/// S4.22 S1 refusals: each stores nothing (the disk journal's frames are unchanged) and generation 1 stays in force.
+/// - DENY `TEL_AUDIT_SINK_UNQUALIFIED` (422) naming the sink, for an OTLP audit sink; the endpoint is never echoed.
+/// - DENY `ERR_FEATURE_PLANNED` (501) naming the first sink with `credential_ref` (S4.22 ruling Q5), on the PUT and on
+///   validate; ALLOW: the same document without the member is accepted by validate.
+/// - DENY `MGT_FIELD_INVALID` (422) for an ill-formed document; `ERR_IDEMPOTENCY_KEY_REQUIRED` with no key; 422 `query`
+///   for a target with a query; 413 above 61440 bytes.
+#[test]
+fn system_observability_config_refusals_store_nothing() {
+    let d = tmp("obs-cfg-deny");
+    let (h, admin, _, _) = obs_host(&d.0, 74);
+    let ok = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "none")]);
+    let (status, _, body1) = config_put(&h, Some(&admin), None, "obs-config-deny-00001", &ok);
+    assert_eq!(status, 200, "{body1}");
+    let before = disk_frames(&d.0);
+    let unchanged = |what: &str| {
+        assert_eq!(disk_frames(&d.0), before, "{what}: journalled");
+        let (_, head, body) = config_get(&h, Some(&admin));
+        assert_eq!(body, body1, "{what}");
+        assert!(head.contains("etag: \"1\"\r\n"), "{what}: {head}");
+    };
+    // DENY: an unqualified audit sink
+    let doc = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        sink_json("otel-b", "otlp", SINK_URL, &["audit"], "none"),
+    ]);
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), "obs-config-deny-00002", &doc);
+    assert_eq!(status, 422, "{body}");
+    let (code, id, _, _) = field_error(&body);
+    assert_eq!(
+        (code.as_str(), id.as_str()),
+        ("TEL_AUDIT_SINK_UNQUALIFIED", "sinks[1]")
+    );
+    no_sink_echo(&body);
+    unchanged("unqualified");
+    // DENY: credential_ref is planned; the first such sink is named, on the PUT and on validate
+    let with_ref = |s: String| {
+        s.replacen(
+            r#""name""#,
+            r#""credential_ref":"ssm:/nottracked/sink","name""#,
+            1,
+        )
+    };
+    let doc = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        with_ref(sink_json(
+            "worm-a",
+            "worm_s3",
+            SINK_URL,
+            &["audit"],
+            "durable",
+        )),
+        with_ref(sink_json(
+            "worm-b",
+            "worm_s3",
+            SINK_URL,
+            &["audit"],
+            "durable",
+        )),
+    ]);
+    let (status, _, put) = config_put(&h, Some(&admin), Some(1), "obs-config-deny-00003", &doc);
+    let (vstatus, _, validated) = validate_rq(&h, "", &doc, Some(&admin));
+    for (status, body) in [(status, &put), (vstatus, &validated)] {
+        assert_eq!(
+            (status, detail(body)),
+            (501, "ERR_FEATURE_PLANNED".to_owned()),
+            "{body}"
+        );
+        let (code, id, pointer, _) = field_error(body);
+        assert_eq!(
+            (code.as_str(), id.as_str(), pointer.as_str()),
+            ("ERR_FEATURE_PLANNED", "sinks[1]", "/sinks/1")
+        );
+        no_sink_echo(body);
+        assert!(!body.contains("nottracked"), "no credential echo: {body}");
+    }
+    unchanged("credential_ref");
+    // ALLOW: the same sinks without the member
+    let plain = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable"),
+    ]);
+    let (status, _, body) = validate_rq(&h, "", &plain, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    // DENY: an ill-formed document
+    let (status, _, body) = config_put(
+        &h,
+        Some(&admin),
+        Some(1),
+        "obs-config-deny-00004",
+        "{not json",
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned())
+    );
+    unchanged("ill-formed");
+    // DENY: no Idempotency-Key
+    let rq = format!(
+        "PUT {} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\nif-match: \"1\"\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{ok}",
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        ok.len()
+    );
+    let (status, _, body) = ask(&h, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (400, "ERR_IDEMPOTENCY_KEY_REQUIRED".to_owned())
+    );
+    unchanged("no key");
+    // DENY: a query on either route
+    let rq = format!(
+        "PUT {}?x=1 HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\nif-match: \"1\"\r\n\
+         idempotency-key: obs-config-deny-00005\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{ok}",
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        ok.len()
+    );
+    let (status, _, body) = ask(&h, rq.as_bytes());
+    assert_eq!((status, field_error(&body).1.as_str()), (422, "query"));
+    let (status, _, body) = ask(
+        &h,
+        &with_auth(
+            "GET",
+            &format!("{}?x=1", nv_stx_mgmt_api::observability::CONFIG_PATH),
+            Some(&format!("Bearer {admin}")),
+        ),
+    );
+    assert_eq!((status, field_error(&body).1.as_str()), (422, "query"));
+    unchanged("query");
+    // DENY: above the bound, before the body is read; PRESERVE: at the bound the document's own rules answer
+    let bound = nv_stx_mgmt_api::observability::MAX_CONFIG_BYTES;
+    let big = format!("{ok}{}", " ".repeat(bound + 1 - ok.len()));
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), "obs-config-deny-00006", &big);
+    assert_eq!(status, 413, "{body}");
+    unchanged("too large");
+    let (status, _, body) = config_put(
+        &h,
+        Some(&admin),
+        Some(1),
+        "obs-config-deny-00007",
+        &big[..bound],
+    );
+    assert_eq!(status, 200, "at the bound: {body}");
+}
+
+/// S4.22 S1 at the audit share's mutation-floor (SEAM-18 INV-TEL-02): with the share at 90 % the PUT is 503
+/// `TEL_AUDIT_RESERVE_FULL` and the disk journal is unchanged (neither the record nor its audit record), while the
+/// read-only GET still answers the configuration in force. PRESERVE: the same PUT was accepted below the floor.
+#[test]
+fn system_observability_config_is_refused_at_the_mutation_floor() {
+    use crate::journal::store::{AUDIT_RECORD, Budgets, JOURNAL_BUDGET, PersistError};
+    let d = tmp("obs-cfg-floor");
+    let budgets = Budgets {
+        journal: JOURNAL_BUDGET,
+        audit: 100_000,
+        reserve: 10_000,
+    };
+    let j = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.0, *node(75).as_bytes(), budgets).unwrap(),
+    ));
+    let h = obs_host_on(&j, 75);
+    claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let doc = |planes: &[&str]| sinks_doc(&[sink_json("otel", "otlp", SINK_URL, planes, "none")]);
+    // ALLOW below the floor
+    let (status, _, body1) = config_put(
+        &h,
+        Some(&admin),
+        None,
+        "obs-config-floor-0001",
+        &doc(&["metrics"]),
+    );
+    assert_eq!(status, 200, "{body1}");
+    {
+        // harness: audit frames take the share to mutation-floor (90 % used)
+        let mut s = j.lock().unwrap();
+        let mut left = 90_000 - s.usage().audit_used;
+        while left > 0 {
+            let n = left.min(60_000);
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; usize::try_from(n).unwrap() - 32])])
+                .unwrap();
+            left -= n;
+        }
+        assert_eq!(s.usage().audit_used, 90_000, "harness: fixture usage");
+        assert!(matches!(
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; 10])]),
+            Err(PersistError::AuditReserveFull)
+        ));
+    }
+    let before = disk_frames(&d.0);
+    // DENY at the floor
+    let (status, _, body) = config_put(
+        &h,
+        Some(&admin),
+        Some(1),
+        "obs-config-floor-0002",
+        &doc(&["logs"]),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "TEL_AUDIT_RESERVE_FULL".to_owned())
+    );
+    assert_eq!(disk_frames(&d.0), before, "nothing written");
+    // read-only diagnosis keeps working
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!((status, &body), (200, &body1));
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+}
+
+/// S4.22 S1: with no observability store (it did not open) both routes answer 503 `ERR_DEPENDENCY_UNAVAILABLE`, never
+/// an empty configuration or an applied one; node.admin is still checked first.
+#[test]
+fn system_observability_config_without_a_store_is_dependency_unavailable() {
+    let d = tmp("obs-cfg-nostore");
+    let (h, admin, restricted, _) = validate_host(&d.0, 76);
+    let doc = sinks_doc(&[]);
+    for (status, _, body) in [
+        config_put(&h, Some(&admin), None, "obs-config-nostore-01", &doc),
+        config_get(&h, Some(&admin)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+            "{body}"
+        );
+    }
+    let (status, _, body) = config_get(&h, Some(&restricted));
+    assert_eq!((status, detail(&body)), (403, "AUZ_DENIED".to_owned()));
 }

@@ -550,6 +550,16 @@ def validate_member(name, m):
         need(m.get("role_set", 0) in (1, 2, 3), "details.role_set")
     elif name == "tel_audit_refusal_ceiling_reached":
         need(m.get("ceiling", 0) >= 1, "details.ceiling")
+    elif name == "tel_observability_config_changed":
+        # S4.22 S1, from the proto's field comments: from may be 0 (no configuration yet), to above it, the
+        # document's SHA-256 as lowercase hex, at most 16 sinks and no more audit sinks than sinks
+        common_ok(m.get("common"))
+        need(m.get("to_generation", 0) > m.get("from_generation", 0), "details.to_generation")
+        h = m.get("document_sha256", "")
+        need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.document_sha256")
+        n = m.get("sink_count", 0)
+        need(n <= 16, "details.sink_count")
+        need(m.get("audit_sink_count", 0) <= n, "details.audit_sink_count")
     elif name == "mgt_recovery_policy_set":
         # WP-D1-18 D118a-R5: generation +1 (from 0 = none); 1..8 packed 32-byte SHA-256 key IDs, never key bytes
         common_ok(m.get("common"))
@@ -565,6 +575,13 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "io_object_withdrawn":
+        need(id16(m.get("commit_id", b"")), "details.commit_id")
+        need(id16(m.get("internal_generation", b"")), "details.internal_generation")
+        # the SEAM-18 owner's rule (10 November 2026): withdrawn_by is absent iff a blind withdraw-only DELETE (S6.23
+        # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
+        by = m.get("withdrawn_by", b"")
+        need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
         need(m.get("reason_code", 0) != 0, "details.reason_code")
@@ -720,7 +737,7 @@ def validate_member(name, m):
              "details.changed_fields")
     elif name == "con_job_created":
         need(id16(m.get("job_id", b"")), "details.job_id")
-        need(m.get("job_kind", 0) in (1, 2), "details.job_kind")
+        need(m.get("job_kind", 0) in (1, 2, 3, 4, 5), "details.job_kind")
         need(m.get("device_count", 0) >= 1, "details.device_count")
     elif name == "con_dev_session_created":
         need(id16(m.get("session_id", b"")), "details.session_id")
@@ -830,6 +847,11 @@ NODE_SCOPE = {"kind": 2, "node_id": NODE}
 K_PUBLISHED = 0x00020001
 K_QUARANTINED = 0x00020002  # io.replay.record_quarantined (option (A) start replay, SEAM-05)
 SEGMENT = bytes.fromhex("7367000000000000000000000000000c")
+# S6.23 D2-2: io.object.withdrawn; 0x00020004 by the SEAM-18 owner ruling of 11 November 2026 (0x00020002 is
+# io.replay.record_quarantined, #1667; 0x00020003 is claimed by io.publication.superseded)
+K_WITHDRAWN = 0x00020004
+DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
+DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
 COMMIT = bytes.fromhex("636d000000000000000000000000000a")
 GENERATION = bytes.fromhex("6765000000000000000000000000000b")
@@ -844,6 +866,9 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
 K_CEILING = 0x000C0002  # #1259: tel.audit.refusal_ceiling_reached (nv-stx3's ruling)
+# S4.22 S1: PUT /v1/system/observability/config's J1 record, action 81 = system.observability.config.update (SEAM-17
+# MGT audit_code, renumbered from 25 by the owner's ruling of 11 November 2026)
+K_OBS_CONFIG_CHANGED, SYSTEM_OBSERVABILITY_CONFIG_UPDATE = 0x000C0003, 81
 K_CREDENTIAL_ROTATED = 0x0007000B  # C1c: mgt.credential.rotated (nv-stx7's ruling, nv-stx3's code)
 K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
 SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
@@ -1080,6 +1105,22 @@ def goldens():
               details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 4096, "len": 0,
                                                         "reason_code": 0x04000001}})
     g["kind-io-replay-record-quarantined-scan"] = ev
+    # S6.23 D2-2: io.object.withdrawn, a given-up one-sync PUT withdrawn by a committed DELETE of its key (same stream)
+    ev = base(61, K_WITHDRAWN)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3", "authn_method": "sigv4"}},
+              target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=DELETE_OBJECT, trace_id=REQ,
+              details={"io_object_withdrawn": {"commit_id": COMMIT, "internal_generation": GENERATION,
+                                               "withdrawn_by": DELETE_COMMIT}})
+    g["kind-io-object-withdrawn"] = ev
+    # S6.23 D2-3: the same withdrawal made by a blind withdraw-only DELETE, which publishes nothing and has no commit of
+    # its own: no withdrawn_by; the request_id ties the record to that DELETE (the SEAM-18 owner's rule, 10 Nov 2026)
+    ev = _copy(ev)
+    ev.update(event_id=eid(62), occurred_unix_ns=T0 + 62)
+    ev["details"]["io_object_withdrawn"].pop("withdrawn_by")
+    g["kind-io-object-withdrawn-blind"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1355,6 +1396,17 @@ def goldens():
         "common": common("system.trust.update", origin=1), "from_generation": 5, "to_generation": 6,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release"}}
     g["kind-mgt-trust-updated"] = ev
+    # S4.22 S1: a node.admin session applies the node's first export-sink configuration (generation 0 to 1; two sinks,
+    # one carrying audit), in the 0x80B0 batch: the node's observability_config as the target, no resource ID; details
+    # the SHA-256 of the exact document as lowercase hex and the counts, never a sink's name or endpoint
+    ev = base(62, K_OBS_CONFIG_CHANGED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_OBSERVABILITY_CONFIG_UPDATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "observability_config"})
+    ev["details"] = {"tel_observability_config_changed": {
+        "common": common("system.observability.config.update", origin=1), "from_generation": 0, "to_generation": 1,
+        "document_sha256": "fedcba9876543210" * 4, "sink_count": 2, "audit_sink_count": 1}}
+    g["kind-tel-observability-config-changed"] = ev
     # S1.6 S6-R27 (C4): node-root reprovisions over agent.admin.local (action 12 = local.trust.reprovision, origin
     # local socket) from the highest readable generation 5 to 7, skipping one record whose generation was unreadable
     ev = base(45, K_TRUST_REPROVISIONED)
@@ -1837,6 +1889,13 @@ def refusals(g):
            lambda e: e["details"][irw].update(mode=3))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
+    # S4.22 S1: the generation never stays or goes back, and the audit sinks are a subset of the sinks
+    mutate("refuse-observability-generation-not-greater", "kind-tel-observability-config-changed",
+           "Invalid(details.to_generation)",
+           lambda e: e["details"]["tel_observability_config_changed"].update(from_generation=1))
+    mutate("refuse-observability-more-audit-sinks-than-sinks", "kind-tel-observability-config-changed",
+           "Invalid(details.audit_sink_count)",
+           lambda e: e["details"]["tel_observability_config_changed"].update(audit_sink_count=3))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
            lambda e: e["source"]["live"].update(node_id=NODE, console_id=b""))
     mutate("refuse-c1-source-both-ids", "console-mgt-session-created", "Invalid(source)",
@@ -2068,6 +2127,13 @@ def refusals(g):
            lambda e: e.update(actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3"}}))
     mutate("refuse-superseded-commit-id-short", sup, "Invalid(details.commit_id)",
            lambda e: e["details"]["io_publication_superseded"].update(commit_id=bytes([1] * 15)))
+    mutate("refuse-withdrawn-by-itself", "kind-io-object-withdrawn", "Invalid(details.withdrawn_by)",
+           lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=COMMIT))
+    # absent is the blind DELETE's form, so a present withdrawn_by is still exactly 16 bytes (the owner's rule)
+    mutate("refuse-withdrawn-by-short", "kind-io-object-withdrawn-blind", "Invalid(details.withdrawn_by)",
+           lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=bytes([1] * 15)))
+    mutate("refuse-withdrawn-generation-short", "kind-io-object-withdrawn", "Invalid(details.internal_generation)",
+           lambda e: e["details"]["io_object_withdrawn"].update(internal_generation=bytes([1] * 15)))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

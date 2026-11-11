@@ -11,7 +11,9 @@
 // The built-in index (XO ruling of 8 November 2026): SystemField content_type (system_field 1), field_id 1, value_type
 // 0x06 (utf8), required = false. Its entries are written by an outbox consumer, not by the publication transaction, so
 // its answers carry the watermark below (INV-MD-28: a non-required index exposes its state and watermark, never a
-// false-complete result).
+// false-complete result). S4.2 (h) adds the second built-in: SystemField size (system_field 2, the version's logical
+// length), field_id 2, value_type 0x03 (u64, big-endian in the entry key, so a size range is one key range),
+// required = false, written by the same consumer.
 syntax = "proto3";
 
 package nvstx.md.v1;
@@ -21,7 +23,8 @@ message IndexDefinition {
   bytes bucket_id = 1;               // BucketId, 16 B, never all-zero; equal to the key's bucket_id
   uint32 field_id = 2;               // >= 1; equal to the key's field_id
   uint32 source_kind = 3;            // 1 SystemField, 2 UserMetadata, 3 RichPath
-  uint32 system_field = 4;           // SystemField: 1 content_type; present exactly with source_kind 1
+  uint32 system_field = 4;           // SystemField: 1 content_type (utf8), 2 size (u64); present exactly with
+                                     // source_kind 1
   string user_metadata_name = 5;     // UserMetadata: 1..=128 B; present exactly with source_kind 2
   bytes rich_path = 6;               // RichPath: 1..=1024 B; present exactly with source_kind 3
   uint32 value_type = 7;             // the §3.4.2 typed-value tag, 0x01..=0x07

@@ -112,6 +112,7 @@ fn offer() -> BrokerOffer {
         pinned_digest: DIGEST,
         launched_digest: DIGEST,
         spawn_nonce: NONCE,
+        config: Default::default(),
     }
 }
 
@@ -186,6 +187,7 @@ fn deny() -> Vec<u8> {
 fn deny_outcome() -> GateOutcome {
     GateOutcome::Deny {
         reason: BoundedReason::new("dataset-id metadata is required"),
+        code: None,
     }
 }
 

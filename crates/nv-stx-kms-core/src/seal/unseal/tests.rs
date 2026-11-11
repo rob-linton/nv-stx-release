@@ -50,7 +50,8 @@ use super::{
 };
 use crate::hierarchy::derive_probe;
 use crate::hierarchy::{
-    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_wrap,
+    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, SealContext, commitment,
+    kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
 };
 use crate::policy::{AuditIndex, AuditReserveTier, DomainState};
 use crate::seal::manifest::{
@@ -63,7 +64,8 @@ use crate::state::records::{
     AuthorityRecord, NamespaceKeyDomainRecord, OfficerPolicy, RevocationClass, TrustDomain,
 };
 use crate::state::store::{
-    EntryContext, OpenOptions, SekSource, Store, ViewContext, with_current_sek,
+    DomainCustody, EntryContext, OpenOptions, RUNTIME_ROOTS_REFUSAL, SekSource, Store, StoreError,
+    ViewContext, with_current_sek,
 };
 
 // ---- fixture: a genesis-created store and its unseal manifest -----------------------------------------------
@@ -170,6 +172,15 @@ fn genesis(tag: &str) -> Genesis {
 
 /// [`genesis`] with ARR split under `params`.
 fn genesis_with(tag: &str, params: ShamirParams) -> Genesis {
+    genesis_hook(tag, params, |_, _, _| {})
+}
+
+/// [`genesis_with`], running `hook` on the new store (after entries 1 and 2) while the genesis ARR is alive.
+fn genesis_hook(
+    tag: &str,
+    params: ShamirParams,
+    hook: impl FnOnce(&Genesis, &Store, &[u8; KEY_LEN]),
+) -> Genesis {
     let rng = SystemRandom::new();
     // ARR and the canary are the test's own (the scans look for the SEK only)
     let mut arr = Zeroizing::new([0u8; KEY_LEN]);
@@ -295,6 +306,7 @@ fn genesis_with(tag: &str, params: ShamirParams) -> Genesis {
         )
         .unwrap();
     assert!(store.put_ausk(&g.entry(2), &signer).unwrap());
+    hook(&g, &store, &arr);
     drop((store, signer, arena));
     g
 }
@@ -1164,5 +1176,277 @@ fn sek_and_store_debug_names_no_sek_byte() {
         debug_names_none_of(&opened.store, sek.as_slice()),
         "{:?}",
         opened.store
+    );
+}
+
+// ---- namespace roots in local-software custody (S4.14 CP-022 slice 1) --------------------------------------------
+
+/// A namespace's domain record as genesis writes it (`nrk` and `nrsk` in its object-record domain).
+fn domain_rec(g: &Genesis, e: &EntryContext) -> NamespaceKeyDomainRecord {
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes(random16()).unwrap(),
+        namespace: NamespaceId::from_bytes(random16()).unwrap(),
+    };
+    let sd = SecurityDomainId::from_bytes(random16()).unwrap();
+    let domain = KeyDomain::new(scope, Some(sd), KeyPurpose::ObjectRecord).unwrap();
+    let reference = || {
+        KeyRef::new(
+            g.authority,
+            domain,
+            KeyId::from_bytes(random16()).unwrap(),
+            KeyVersion::new(1).unwrap(),
+        )
+    };
+    NamespaceKeyDomainRecord {
+        scope,
+        hierarchy_id: KeyHierarchyId::from_bytes(random16()).unwrap(),
+        state: DomainState::Active,
+        custody: profile("kms-custody-colocated-dev"),
+        required_transport: profile("hybrid-kms"),
+        revocation_class: RevocationClass::Standard,
+        recovery_generation: RecoveryGeneration::new(1).unwrap(),
+        nrk: reference(),
+        nrsk: reference(),
+        security_domains: [sd].into_iter().collect(),
+        provider: CustodyProviderId::from_bytes(random16()).unwrap(),
+        restore: None,
+        created: e.audit,
+        state_stamp: e.stamp,
+    }
+}
+
+/// What the roots genesis keeps for the oracle: the two namespaces' domain records and ARR (test-only copy).
+struct RootsBed {
+    g: Genesis,
+    domains: Vec<NamespaceKeyDomainRecord>,
+    arr: Zeroizing<[u8; KEY_LEN]>,
+}
+
+/// Genesis with two `local-software` namespaces (entries 3 and 4), each created with its roots under the genesis ARR;
+/// a second `ensure_key_domain` of the first is idempotent (entry 5).
+fn genesis_roots(tag: &str) -> RootsBed {
+    let mut domains = Vec::new();
+    let mut arr_copy = Zeroizing::new([0u8; KEY_LEN]);
+    let g = genesis_hook(tag, ShamirParams::development(), |g, store, arr| {
+        arr_copy.copy_from_slice(arr);
+        for i in [3, 4] {
+            let e = g.entry(i);
+            let rec = domain_rec(g, &e);
+            let custody = DomainCustody::LocalSoftware { arr: Some(arr) };
+            assert!(store.ensure_key_domain(&e, &rec, custody).unwrap());
+            domains.push(rec);
+        }
+        let again = DomainCustody::LocalSoftware { arr: Some(arr) };
+        assert!(
+            !store
+                .ensure_key_domain(&g.entry(5), &domains[0], again)
+                .unwrap(),
+            "an equal domain with its roots is Ok(false)"
+        );
+    });
+    RootsBed {
+        g,
+        domains,
+        arr: arr_copy,
+    }
+}
+
+/// The oracle: the NRK of `d`, opened from its family-0x15 record with the test's ARR copy and contexts built here
+/// field by field from SEAM-22 §3.4 (not through the store's helpers).
+fn oracle_nrk(b: &RootsBed, store: &Store, d: &NamespaceKeyDomainRecord) -> Zeroizing<Vec<u8>> {
+    let rec = store.namespace_roots_record(&d.scope, 1).unwrap().unwrap();
+    let authority_id = Id16(*b.g.authority.as_bytes());
+    let ectx = EscrowContext {
+        authority_id,
+        authority_epoch: 1,
+        secret: EscrowSecret::Nsk {
+            tenant_id: Id16(*d.scope.tenant.as_bytes()),
+            namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        },
+        recovery_generation: 1,
+    };
+    let nsk = kwp_ctx_v1_unwrap(&b.arr, &ectx, &rec.nsk.wrapped).unwrap();
+    let nsk: [u8; KEY_LEN] = nsk.as_slice().try_into().unwrap();
+    let sctx = SealContext {
+        authority_id,
+        tenant_id: Id16(*d.scope.tenant.as_bytes()),
+        namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        hierarchy_id: Id16(*d.hierarchy_id.as_bytes()),
+        key_class: 3,
+        key_id: Id16(*d.nrk.key_id().as_bytes()),
+        key_version: 1,
+        recovery_generation: 1,
+    };
+    kwp_ctx_v1_unwrap(&nsk, &sctx, &rec.nrk_sealed).unwrap()
+}
+
+/// ALLOW: genesis creates each namespace's NSK (escrowed under ARR) and NRK (sealed under the NSK); after a full
+/// seal, unseal opens every NRK into a locked slot, and each equals the NRK the oracle opens independently. The two
+/// namespaces' roots are independent.
+#[test]
+fn local_software_roots_open_at_unseal_and_match_the_escrow() {
+    let b = genesis_roots("roots-allow");
+    let opened = b.g.open().unwrap();
+    assert_eq!(opened.roots.len(), 2);
+    let mut nrks = Vec::new();
+    for d in &b.domains {
+        let want = oracle_nrk(&b, &opened.store, d);
+        let got = opened
+            .roots
+            .with_nrk(&d.scope, |nrk, k| {
+                assert_eq!(*nrk, d.nrk, "the domain's NRK version");
+                k.to_vec()
+            })
+            .expect("roots of a local-software namespace");
+        assert_eq!(got.as_slice(), want.as_slice(), "the escrowed NRK");
+        nrks.push(got);
+    }
+    assert_ne!(nrks[0], nrks[1], "SEAM-22 INV-KMS-04: independent roots");
+    let r0 = opened.store.namespace_roots_record(&b.domains[0].scope, 1);
+    let r1 = opened.store.namespace_roots_record(&b.domains[1].scope, 1);
+    assert_ne!(
+        r0.unwrap().unwrap().nsk.wrapped,
+        r1.unwrap().unwrap().nsk.wrapped
+    );
+    assert!(
+        opened
+            .roots
+            .with_nrk(&domain_rec(&b.g, &b.g.entry(9)).scope, |_, _| ())
+            .is_none()
+    );
+    // SEAM-22 INV-KMS-30: no NRK byte in Debug
+    let dbg = format!("{:?}", opened.roots);
+    assert!(
+        nv_stx_telemetry::scope::debug_names_none_of(&opened.roots, &nrks[0]),
+        "{dbg}"
+    );
+}
+
+/// DENY then PRESERVE: a run-time `EnsureKeyDomain` for `local-software` (no ARR) is refused with the clear refusal
+/// and writes nothing; the same record as a decision-only domain is still created.
+#[test]
+fn runtime_local_software_ensure_key_domain_is_refused_and_writes_nothing() {
+    let b = genesis_roots("roots-runtime");
+    let opened = b.g.open().unwrap();
+    let e = b.g.entry(10);
+    let rec = domain_rec(&b.g, &e);
+    let refused =
+        opened
+            .store
+            .ensure_key_domain(&e, &rec, DomainCustody::LocalSoftware { arr: None });
+    assert!(
+        matches!(refused, Err(StoreError::Unsupported(m)) if m == RUNTIME_ROOTS_REFUSAL),
+        "{refused:?}"
+    );
+    let view = opened
+        .store
+        .view(ViewContext {
+            entry: b.g.entry(11),
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap();
+    assert_eq!(view.domain_record(&rec.scope).unwrap(), None, "no domain");
+    drop(view);
+    assert_eq!(
+        opened.store.namespace_roots_record(&rec.scope, 1).unwrap(),
+        None
+    );
+    // a domain that exists without roots is refused too, never given material later in passing
+    assert!(
+        opened
+            .store
+            .ensure_key_domain(&e, &rec, DomainCustody::DecisionOnly)
+            .unwrap()
+    );
+    let arr = Zeroizing::new([7u8; KEY_LEN]);
+    let late = DomainCustody::LocalSoftware { arr: Some(&arr) };
+    assert!(
+        matches!(
+            opened.store.ensure_key_domain(&b.g.entry(12), &rec, late),
+            Err(StoreError::Conflict("domain without namespace roots"))
+        ),
+        "a decision-only domain gains no roots later"
+    );
+}
+
+/// DENY: a roots record moved to another namespace's key, an NSK escrow relabelled to another namespace, or a
+/// flipped sealed-NRK byte each refuses unseal (fail closed); the untouched bed unseals.
+#[test]
+fn a_moved_or_altered_roots_record_refuses_unseal() {
+    type Tamper = fn(&RootsBed, &Store, EntryContext);
+    let cases: [(&str, Tamper); 3] = [
+        ("moved", |b, store, e| {
+            // A's record under B's key: the store seals it there, the key check refuses it
+            let a = store
+                .namespace_roots_record(&b.domains[0].scope, 1)
+                .unwrap()
+                .unwrap();
+            let key = crate::state::families::namespace_escrow_key(&b.domains[1].scope, 1);
+            store.put_roots_record_raw(&e, &key, &a).unwrap();
+        }),
+        ("relabelled", |b, store, e| {
+            // B's record carrying A's escrowed NSK: EscrowContext binds B's namespace, so it does not open
+            let a = store
+                .namespace_roots_record(&b.domains[0].scope, 1)
+                .unwrap()
+                .unwrap();
+            let mut r = store
+                .namespace_roots_record(&b.domains[1].scope, 1)
+                .unwrap()
+                .unwrap();
+            r.nsk.wrapped = a.nsk.wrapped;
+            r.nsk.commitment = a.nsk.commitment;
+            let key = crate::state::families::namespace_escrow_key(&b.domains[1].scope, 1);
+            store.put_roots_record_raw(&e, &key, &r).unwrap();
+        }),
+        ("flipped", |b, store, e| {
+            let mut r = store
+                .namespace_roots_record(&b.domains[0].scope, 1)
+                .unwrap()
+                .unwrap();
+            r.nrk_sealed[7] ^= 0x01;
+            let key = crate::state::families::namespace_escrow_key(&b.domains[0].scope, 1);
+            store.put_roots_record_raw(&e, &key, &r).unwrap();
+        }),
+    ];
+    for (label, tamper) in cases {
+        let b = genesis_roots(label);
+        let opened = b.g.open().unwrap();
+        assert_eq!(opened.roots.len(), 2, "HARNESS: {label} bed unseals before");
+        tamper(&b, &opened.store, b.g.entry(20));
+        drop(opened);
+        let r = b.g.open();
+        assert!(
+            matches!(
+                r,
+                Err(UnsealError::Store(
+                    StoreError::Crypto | StoreError::Quarantine(_)
+                ))
+            ),
+            "{label}: {r:?}"
+        );
+    }
+}
+
+/// SEAM-22 INV-KMS-36 (CT-KMS-37 style): the store file, which the SEK opens, holds no NRK or NSK byte string; the
+/// NRK exists in this process only after an unseal through ARR.
+#[test]
+fn the_store_file_holds_no_root_in_the_clear() {
+    let b = genesis_roots("roots-file");
+    let opened = b.g.open().unwrap();
+    let d = &b.domains[0];
+    let nrk = opened.roots.with_nrk(&d.scope, |_, k| k.to_vec()).unwrap();
+    let rec = opened
+        .store
+        .namespace_roots_record(&d.scope, 1)
+        .unwrap()
+        .unwrap();
+    drop(opened);
+    let file = std::fs::read(b.g.dir.path().join(crate::state::store::STORE_FILE)).unwrap();
+    let has = |needle: &[u8]| file.windows(needle.len()).any(|w| w == needle);
+    assert!(!has(&nrk), "no NRK in the store file");
+    assert!(
+        !has(&rec.nrk_sealed),
+        "the sealed NRK is itself sealed under the SEK"
     );
 }

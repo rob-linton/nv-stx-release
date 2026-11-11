@@ -1,0 +1,5 @@
+# HOST_RESULT body (WP-D2-02 slice 3): the call was outside the invocation's allowlist, status EXT_CAPABILITY_DENIED
+# message: HostResult
+# expect: ok
+0A 15                    # field 1 status, length 21
+45 58 54 5F 43 41 50 41 42 49 4C 49 54 59 5F 44 45 4E 49 45 44  # "EXT_CAPABILITY_DENIED"

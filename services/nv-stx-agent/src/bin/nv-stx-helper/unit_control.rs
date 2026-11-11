@@ -1,26 +1,48 @@
 //! `nv-stx-helper drain-queue --queue /run/nv-stx/helper/queue`: the helper's `UnitControl` verb (SEAM-19 §3.6,
-//! S1.18 slice 2a, nv-stx-59's rulings (1)-(3) and R-D).
+//! S1.18 slice 2a, nv-stx-59's rulings (1)-(3) and R-D; S2.2 task 5d-b-1, the plan "installation-driven provider
+//! control" decisions 1-2 and amendments A1-A3 of the SEAM-19 co-owners; WP-D3-07 slice 4c, the compiled provider-unit
+//! table).
 //!
 //! One run:
 //! 1. takes one request and consumes the queue first (`queue.rs`);
 //! 2. parses it ([`HelperRequest`]): the file must be `<request_id>.json`;
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
-//! 4. authorizes it by the interim rule ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause
-//!    named in the result, and no systemctl call. The unit must be the socket of a row of the compiled table
-//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`).
-//!    `Stop` needs only that unit and a valid request (ruling (b)); `Start` also needs that instance hosted, its
-//!    admitted release, the persisted epoch and its service account (ruling (a): in the compiled table, present in
-//!    `/etc/passwd` and `/etc/group`, uid and gid not 0);
-//! 5. acts: `Start` writes the socket and service drop-ins (the service's carries `User=`, `Group=` and the row's
-//!    fixed environment), then `systemctl daemon-reload` and `systemctl start <socket>`; `Stop` runs
-//!    `systemctl stop <socket>` then `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the
-//!    next `Start` rewrites them);
+//! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
+//!    result, and no systemctl call. The unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
+//!    the closed hostable list, and the socket of a row of the compiled table
+//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`), Start or
+//!    Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
+//!    agent's word), and which rule binds the request depends on whether the journal holds any `0x8032` installation
+//!    record of `<i>` (the merged rule of #1931 and #1808, XO, 11 November 2026):
+//!    - **a record of `<i>` exists** (A2): the frame at the request's `journal_seq` must be a `0x8032` installation
+//!      record of instance `<i>`, and the record that decides for `<i>` (`nv_stx_config::provider_run::Fold::deciding`:
+//!      its current installation's latest record, or with none ever active its latest record, so a replaced
+//!      installation's newer record never supersedes it). `Stop` needs that record not to be active and enabled.
+//!      `Start` needs the record active and enabled, its artifact equal to `expected_release` and to the admitted
+//!      release, the persisted epoch, the instance's service account (ruling (a): in the compiled table, present in
+//!      `/etc/passwd` and `/etc/group`, uid and gid not 0), and the release's provider entrypoint (`exec_start.rs`, A3)
+//!      equal to the row's compiled entrypoint. node.toml is not read: the journal is the start authority;
+//!    - **no record of `<i>` ever** (the interim rule of #1808, nv-stx-59's rulings (a) and (b)): `journal_seq` is the
+//!      agent's last committed sequence and binds nothing. `Stop` needs only the unit and a valid request; `Start` also
+//!      needs `<i>` in `[providers] hosted` of the root-owned `/etc/nv-stx/node.toml`, its admitted release equal to
+//!      `expected_release`, the persisted epoch and its service account;
+//!    - when the journal cannot be read whole, `Stop` still passes on the unit rule alone (a provider can always be
+//!      stopped; logged at warn), while `Start` fails closed (whether a record exists is unknown);
+//! 5. acts: `Start` writes the socket and service drop-ins, both rendered by the row
+//!    (`InterimProviderUnit::socket_dropin`, `InterimProviderUnit::service_dropin`: the one `ExecStart=`, the row's
+//!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment), then
+//!    `systemctl daemon-reload` and `systemctl start <socket>`; `Stop` runs `systemctl stop <socket>` then
+//!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them);
 //! 6. writes `results/<request_id>.json` and records the request in the done ring (refusals too, so a re-delivered
 //!    request returns the same refusal).
 //!
 //! Steps 4-5 dispatch on the verb: `unit_control` as above; `install_release` and `activate_generation` (S1.7) check
-//! the persisted epoch ([`EpochSource`]; `DEP_MODE_EPOCH_STALE` when it differs, and production fails closed until
-//! the host-journal reader exists) and then run the writer in `install.rs`. Steps 1-3 and 6 are shared.
+//! the persisted epoch ([`JournalSource`]; `DEP_MODE_EPOCH_STALE` when it differs) and then run the writer in
+//! `install.rs`. Steps 1-3 and 6 are shared.
+//!
+//! The host journal is read once per run by [`JournalReader`], read-only and as root, through `nv-stx-journal`'s
+//! recovery scan; that one read feeds both the epoch gate and the `0x8032` binding, and either fails closed when the
+//! journal cannot be read whole (a provider `Stop` excepted, as above).
 //!
 //! systemctl is `/usr/bin/systemctl` with a fixed argv, a cleared environment, stdin `/dev/null` and no shell, behind
 //! the [`Systemctl`] port. Nothing in a drop-in comes from the request.
@@ -30,8 +52,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
-    InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap, interim_provider_service_account,
-    interim_provider_unit,
+    INTERIM_RELEASES_DIR, InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap,
+    interim_provider_service_account, interim_provider_unit,
 };
 use nv_stx_config::core_layout::AGENT_HOME;
 use nv_stx_config::devmode::NEVER_ENTERED;
@@ -39,7 +61,9 @@ use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
     ActivationTarget, HelperAction, HelperRequest, HelperResult, Outcome, UnitOp,
 };
-use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, JOURNAL_HEADER};
+use nv_stx_config::installation_record::InstallationState;
+use nv_stx_config::provider_run::{self, Fold};
+use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, Frame, JOURNAL_HEADER};
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, ReadOnly, State};
 use nv_stx_journal::tombstone::RECORD_TYPE as TOMBSTONE;
@@ -49,6 +73,7 @@ use rustix::fs::{Dir, Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::accounts::{self, AgentIds};
+use crate::exec_start;
 use crate::fsview::{self, Kind};
 use crate::install::{self, InstallPorts, NoFailpoints, Owners};
 use crate::prepare::{ChildStatus, MAX_ACCOUNT_FILE_BYTES, run_bounded};
@@ -102,9 +127,14 @@ pub(crate) trait Systemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal>;
 }
 
-/// The persisted development epoch.
-pub(crate) trait EpochSource {
+/// The host journal's facts a request is checked against: the persisted development epoch (every verb) and the
+/// `0x8032` installation records (`UnitControl`). Production reads both from one read of the journal
+/// ([`JournalReader`]).
+pub(crate) trait JournalSource {
+    /// The persisted development epoch.
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal>;
+    /// The `0x8032` records, decoded.
+    fn installations(&mut self) -> Result<Fold, Refusal>;
 }
 
 /// The real systemctl.
@@ -119,16 +149,40 @@ impl Systemctl for SystemSystemctl {
     }
 }
 
-/// The production epoch source: the host journal beneath the host's root, read by [`read_journal_epoch`]. Each
-/// refusal is logged here, with the path and what failed, before `drain_queue` reports it.
-pub(crate) struct JournalEpoch<'a>(pub(crate) &'a Host);
+/// The production journal source: the host journal beneath the host's root, read once by [`read_host_journal`] on
+/// first use and kept for the run, so the epoch gate and the `0x8032` binding see the same frames. A refusal is logged
+/// here, with the path and what failed, before `drain_queue` reports it.
+pub(crate) struct JournalReader<'a> {
+    host: &'a Host,
+    read: Option<Result<HostJournal, Refusal>>,
+}
 
-impl EpochSource for JournalEpoch<'_> {
+impl<'a> JournalReader<'a> {
+    pub(crate) fn new(host: &'a Host) -> Self {
+        Self { host, read: None }
+    }
+
+    fn journal(&mut self) -> Result<&HostJournal, Refusal> {
+        let host = self.host;
+        self.read
+            .get_or_insert_with(|| {
+                read_host_journal(host).inspect_err(|r| {
+                    tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.transient = r.transient,
+                        f.detail = %r.detail, "drain-queue: the host journal cannot be read");
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+impl JournalSource for JournalReader<'_> {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
-        read_journal_epoch(self.0).inspect_err(|r| {
-            tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.transient = r.transient,
-                f.detail = %r.detail, "drain-queue: the persisted development epoch cannot be read");
-        })
+        self.journal()?.epoch()
+    }
+
+    fn installations(&mut self) -> Result<Fold, Refusal> {
+        self.journal()?.installations()
     }
 }
 
@@ -159,27 +213,80 @@ fn log_seq(name: &[u8]) -> Option<u64> {
     u64::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
 }
 
-/// The persisted development epoch, read from the agent's host journal, read-only.
+/// One whole read of the agent's host journal: its committed frames, in seq order, with the directory for messages.
+pub(crate) struct HostJournal {
+    dir_shown: String,
+    frames: Vec<Frame>,
+}
+
+impl HostJournal {
+    /// The persisted development epoch: per SEAM-19 §3.21, the floor reading of `0x8050` (no record is
+    /// [`NEVER_ENTERED`], else the last one); an unreadable record is never read as Production or epoch 1.
+    pub(crate) fn epoch(&self) -> Result<DevelopmentEpoch, Refusal> {
+        let mut epoch = NEVER_ENTERED.1;
+        for f in self
+            .frames
+            .iter()
+            .filter(|f| f.record_type == devmode_record::RECORD_TYPE)
+        {
+            let r = devmode_record::decode(&f.payload, f.payload_version).map_err(|e| {
+                Refusal::refused(format!(
+                    "{}: the 0x8050 record at seq {}: {e} (newer than this reader supports, or damage)",
+                    self.dir_shown, f.seq
+                ))
+            })?;
+            epoch = r.development_epoch;
+        }
+        Ok(epoch)
+    }
+
+    /// The `0x8032` installation records; the first one that does not decode refuses them all (A1).
+    pub(crate) fn installations(&self) -> Result<Fold, Refusal> {
+        provider_run::fold(self.frames.iter().map(|f| {
+            (
+                f.seq,
+                f.record_type,
+                f.payload_version,
+                f.payload.as_slice(),
+            )
+        }))
+        .map_err(|e| {
+            Refusal::refused(format!(
+                "{}: {e} (newer than this reader supports, or damage)",
+                self.dir_shown
+            ))
+        })
+    }
+}
+
+/// The persisted development epoch, read from the agent's host journal ([`read_host_journal`], then
+/// [`HostJournal::epoch`]).
+#[cfg(test)]
+pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> {
+    read_host_journal(h)?.epoch()
+}
+
+/// The agent's host journal, read whole and read-only.
 ///
 /// The journal is `<root>/var/lib/nv-stx/agent/journal/log-*.nvj`. It is opened beneath the root descriptor with no
 /// symlink, never written, created, truncated or repaired, and no lock is taken: the agent's `journal.lock` is its
 /// writer's exclusive `flock`, which a reader holding it would block, and the agent reads the segments before it opens
 /// the journal without the lock (`journal::recorded_node`). The frames come from `nv-stx-journal`'s recovery scan, the
-/// one NVJ1 codec, and the `0x8050` payloads from `nv_stx_config::devmode_record`. The floor reading is
-/// `nv_stx_config::devmode` (`crates/nv-stx-config/src/devmode.rs`): no `0x8050` frame is [`NEVER_ENTERED`], epoch
-/// `DevelopmentEpoch::FIRST`; otherwise the epoch of the last `0x8050` frame.
+/// one NVJ1 codec; their payloads are decoded by their owners' codecs ([`HostJournal::epoch`]: `0x8050` through
+/// `nv_stx_config::devmode_record`; [`HostJournal::installations`]: `0x8032` through
+/// `nv_stx_config::installation_record`).
 ///
-/// Fail closed, never `Production` or epoch 1 on doubt:
-/// - a missing journal directory, or one with no `log-` segment, is refused: the epoch is unknown;
+/// Fail closed, never `Production`, epoch 1 or "no installation" on doubt:
+/// - a missing journal directory, or one with no `log-` segment, is refused: the journal is unknown;
 /// - a frame that does not decode whole or fails its CRC (a torn tail, an unfinished batch, damage) is transient, so
 ///   a later request can read it after the writer finishes; an earlier frame is never used instead;
-/// - an unknown critical record type, a `JournalHeader` that is not format 1, or a `0x8050` frame of an unknown
-///   `payload_version` or one its codec refuses is refused (newer than this reader supports, or damage);
+/// - an unknown critical record type or a `JournalHeader` that is not format 1 is refused (newer than this reader
+///   supports, or damage);
 /// - a compacted journal (a `snapshot-` file, a `0x8002` marker, or a chain not starting at seq 1; SEAM-19 0.44) is
 ///   refused: this reader handles only the uncompacted layout (the agent's open rule 0), the only one a card has until
 ///   compaction has a product caller;
 /// - more than [`MAX_JOURNAL_BYTES`] of segments or [`MAX_JOURNAL_ENTRIES`] directory entries is refused.
-pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> {
+pub(crate) fn read_host_journal(h: &Host) -> Result<HostJournal, Refusal> {
     let rel = format!("{}/{JOURNAL_SUBDIR}", AGENT_HOME.trim_start_matches('/'));
     let dir_shown = h.root_path.join(&rel).display().to_string();
     let shown = |name: &str| format!("{dir_shown}/{name}");
@@ -187,7 +294,7 @@ pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> 
         Ok(d) => d,
         Err(Errno::NOENT) => {
             return Err(Refusal::refused(format!(
-                "{dir_shown}: the host journal is missing, so the persisted development epoch is unknown"
+                "{dir_shown}: the host journal is missing, so the persisted development epoch is unknown, and so are the installations"
             )));
         }
         Err(e) => return Err(errno(&dir_shown, e)),
@@ -224,7 +331,7 @@ pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> 
     }
     if seqs.is_empty() {
         return Err(Refusal::refused(format!(
-            "{dir_shown}: the host journal holds no log- segment, so the persisted development epoch is unknown"
+            "{dir_shown}: the host journal holds no log- segment, so the persisted development epoch is unknown, and so are the installations"
         )));
     }
     seqs.sort_unstable();
@@ -329,23 +436,10 @@ pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> 
             "{dir_shown}: the host journal is compacted; the helper reads only an uncompacted host journal"
         )));
     }
-    // per SEAM-19 §3.21, the floor reading of 0x8050: no record is NEVER_ENTERED, else the last one; an unreadable
-    // record is never read as Production or epoch 1
-    let mut epoch = NEVER_ENTERED.1;
-    for f in rec
-        .frames
-        .iter()
-        .filter(|f| f.record_type == devmode_record::RECORD_TYPE)
-    {
-        let r = devmode_record::decode(&f.payload, f.payload_version).map_err(|e| {
-            Refusal::refused(format!(
-                "{dir_shown}: the 0x8050 record at seq {}: {e} (newer than this reader supports, or damage)",
-                f.seq
-            ))
-        })?;
-        epoch = r.development_epoch;
-    }
-    Ok(epoch)
+    Ok(HostJournal {
+        dir_shown,
+        frames: rec.frames,
+    })
 }
 
 /// The filesystem beneath `root` (`/` in production) and its owners.
@@ -449,6 +543,7 @@ pub(crate) enum Done {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Plan {
     Start {
+        /// The compiled row of the requested socket.
         unit: &'static InterimProviderUnit,
         release: ArtifactDigest,
         host_uid: u32,
@@ -460,7 +555,8 @@ pub(crate) enum Plan {
     Stop(&'static InterimProviderUnit),
 }
 
-/// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance`.
+/// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
+/// with no `0x8032` record ever).
 fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
     let fd = fsview::open_file(&h.root, NODE_TOML_REL).map_err(|e| match e {
         Errno::NOENT => Refusal::refused("/etc/nv-stx/node.toml is missing"),
@@ -484,8 +580,8 @@ fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
     Ok(node.providers.hosts(instance))
 }
 
-/// The admitted release of `unit`'s instance (R-D; `release.rs`). The one source of both the `expected_release`
-/// comparison and the drop-in's `NVSTX_PROVIDER_RELEASE_DIGEST`.
+/// The admitted release of `unit`'s instance (R-D; `release.rs`), keyed by the row's entrypoint. The one source of
+/// both the `expected_release` comparison and the drop-in's `NVSTX_PROVIDER_RELEASE_DIGEST`.
 pub(crate) fn admitted_release(
     h: &Host,
     unit: &InterimProviderUnit,
@@ -502,14 +598,13 @@ pub(crate) fn admitted_release(
     .map_err(|e| Refusal::refused(format!("{} has no admitted release: {e}", unit.instance)))
 }
 
-/// The interim authority (nv-stx-59's rulings (2), (a) and (b)): every condition must hold, or the request is refused
-/// naming the first that does not. `Stop` needs only the exact unit and a valid request: it does not check hosted, the
-/// release or the epoch, so a provider can always be stopped.
+/// The authority of a provider `UnitControl` (module doc, step 4): every condition must hold, or the request is
+/// refused naming the first that does not.
 pub(crate) fn authorize(
     h: &Host,
     agent: &AgentIds,
     req: &HelperRequest,
-    epoch: &mut dyn EpochSource,
+    journal: &mut dyn JournalSource,
 ) -> Result<Plan, Refusal> {
     let HelperAction::UnitControl {
         unit,
@@ -522,10 +617,14 @@ pub(crate) fn authorize(
             "the request is not a unit_control request",
         ));
     };
-    // INV-DEP-34 helper (interim): only a compiled row's socket, Start or Stop only, no instance token
-    let Some(row) = interim_provider_unit(unit.as_str()) else {
+    // SEAM-19 INV-DEP-34: only nv-stx-provider@<hostable instance>.socket, closed charset, and only the socket of a
+    // compiled provider-unit row; no other unit
+    let (Some(instance), Some(row)) = (
+        provider_run::provider_socket_instance(unit.as_str()),
+        interim_provider_unit(unit.as_str()),
+    ) else {
         return Err(Refusal::refused(format!(
-            "unit {} is not a provider socket the helper may control",
+            "unit {} is not nv-stx-provider@<instance>.socket of a hostable provider instance with a compiled unit row, so it is not a provider socket the helper may control",
             unit.as_str()
         )));
     };
@@ -535,14 +634,151 @@ pub(crate) fn authorize(
             op.as_str()
         )));
     }
+    // SEAM-19 INV-DEP-34: a provider's identity is its account and admitted release, never a launch token
     if instance_token.is_some() {
         return Err(Refusal::refused(
             "an instance_token is not accepted for a provider socket",
         ));
     }
+    let i = row.instance;
+    // the helper reads the journal itself: the agent's word is never the authority (decision 2)
+    let fold = match journal.installations() {
+        Ok(fold) => fold,
+        // SEAM-19 INV-DEP-34: a provider can always be stopped (A2); an unreadable journal is when an operator may
+        // need it most, so Stop skips the binding and the epoch there, never the unit rule above; Start fails closed
+        // (whether the journal holds a record of the instance is unknown)
+        Err(r) if matches!(op, UnitOp::Stop) => {
+            tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.unit = unit.as_str(),
+                f.journal_seq = req.journal_seq, f.transient = r.transient, f.detail = %r.detail,
+                "drain-queue: the host journal cannot be read whole; Stop proceeds without the record binding");
+            return Ok(Plan::Stop(row));
+        }
+        Err(r) => return Err(r),
+    };
+    // the merged rule (#1931 with #1808): an instance the journal has never recorded keeps the interim node.toml rule
+    if fold.deciding(i).is_none() {
+        return authorize_unrecorded(h, agent, req, row, journal);
+    }
+    let seq = req.journal_seq;
+    let Some(rec) = fold.at(seq) else {
+        return Err(Refusal::refused(format!(
+            "journal_seq {seq} names no 0x8032 installation record (missing, or a record of another type)"
+        )));
+    };
+    if rec.instance != instance {
+        return Err(Refusal::refused(format!(
+            "unit instance {i} is not the instance {} of the 0x8032 record at journal_seq {seq}",
+            rec.instance.as_str()
+        )));
+    }
+    // A2: a stale journal_seq is refused; the record must still be the instance's deciding record (its current
+    // installation's latest, S2.2 task 5d-b: a replaced installation's newer disable or removal never supersedes it)
+    match fold.deciding(i) {
+        Some((deciding, _)) if deciding == seq => {}
+        Some((deciding, _)) => {
+            return Err(Refusal::refused(format!(
+                "the 0x8032 record at journal_seq {seq} is superseded by the record at seq {deciding} for {i}"
+            )));
+        }
+        None => {
+            return Err(Refusal::refused(format!(
+                "journal_seq {seq} names no 0x8032 installation record"
+            )));
+        }
+    }
+    if matches!(op, UnitOp::Stop) {
+        // A2: a provider can always be stopped unless its deciding record says it runs
+        if provider_run::runs(rec) {
+            return Err(Refusal::refused(format!(
+                "Stop of {i} is refused: its latest 0x8032 record (seq {seq}) is active and enabled"
+            )));
+        }
+        return Ok(Plan::Stop(row));
+    }
+    // SEAM-19 INV-DEP-07: Start only on an active, enabled record
+    if !provider_run::runs(rec) {
+        return Err(Refusal::refused(format!(
+            "Start of {i} needs an active, enabled 0x8032 record; the record at seq {seq} is {}",
+            match rec.state {
+                InstallationState::Active => "active but not enabled",
+                s => s.name(),
+            }
+        )));
+    }
+    if expected_release.0 != rec.artifact {
+        return Err(Refusal::refused(format!(
+            "expected_release is not the release of the 0x8032 record at seq {seq}"
+        )));
+    }
+    let release = admitted_release(h, row)?;
+    if release != *expected_release {
+        return Err(Refusal::refused(format!(
+            "expected_release is not the admitted release {release}"
+        )));
+    }
+    // INV-DEP-34 helper: a stale expected_development_epoch is refused (the same journal read as the binding)
+    let persisted = journal.persisted()?;
+    if persisted != req.expected_development_epoch {
+        return Err(Refusal::refused(format!(
+            "expected_development_epoch {} is not the persisted epoch {}",
+            req.expected_development_epoch.get(),
+            persisted.get()
+        )));
+    }
+    let (user, group) = service_account(&h.root, h.root_uid, i)?;
+    let owners = Owners {
+        root_uid: h.root_uid,
+        root_gid: h.root_gid,
+        agent_uid: agent.uid,
+    };
+    // A3: the release's own provider entrypoint, checked whole (manifest bound to the digest, one service entrypoint
+    // below bin/, listed 0555, resolved beneath the release tree with no symlink) ...
+    let exec_start = exec_start::provider_exec_start(&h.root, &owners, &release)?;
+    // ... and it must be the one the row's drop-in names, so the file A3 checked is the file that runs
+    let row_exec = format!(
+        "{INTERIM_RELEASES_DIR}/{}/bin/{}",
+        release_hex(&release),
+        row.entrypoint
+    );
+    if exec_start != row_exec {
+        return Err(Refusal::refused(format!(
+            "the release's provider entrypoint {exec_start} is not {row_exec}, the compiled entrypoint of {i}'s provider unit"
+        )));
+    }
+    Ok(Plan::Start {
+        unit: row,
+        release,
+        host_uid: agent.uid,
+        user,
+        group,
+    })
+}
+
+/// The interim authority for an instance with no `0x8032` record ever (#1808; nv-stx-59's rulings (2), (a) and (b)):
+/// `Stop` needs only the unit and a valid request (it does not check hosted, the release or the epoch, so a provider
+/// can always be stopped); `Start` needs the instance in `[providers] hosted`, its admitted release equal to
+/// `expected_release`, the persisted epoch and its service account. `journal_seq` binds nothing here.
+fn authorize_unrecorded(
+    h: &Host,
+    agent: &AgentIds,
+    req: &HelperRequest,
+    row: &'static InterimProviderUnit,
+    journal: &mut dyn JournalSource,
+) -> Result<Plan, Refusal> {
+    let HelperAction::UnitControl {
+        op,
+        expected_release,
+        ..
+    } = &req.action
+    else {
+        return Err(Refusal::refused(
+            "the request is not a unit_control request",
+        ));
+    };
     if matches!(op, UnitOp::Stop) {
         return Ok(Plan::Stop(row));
     }
+    // SEAM-19 INV-DEP-07: with no installation record, only node.toml's interim [providers] lets an instance start
     if !hosted(h, row.instance)? {
         return Err(Refusal::refused(format!(
             "{} is not in [providers] hosted of /etc/nv-stx/node.toml",
@@ -556,7 +792,7 @@ pub(crate) fn authorize(
         )));
     }
     // INV-DEP-34 helper: a stale expected_development_epoch is refused
-    let persisted = epoch.persisted()?;
+    let persisted = journal.persisted()?;
     if persisted != req.expected_development_epoch {
         return Err(Refusal::refused(format!(
             "expected_development_epoch {} is not the persisted epoch {}",
@@ -574,9 +810,19 @@ pub(crate) fn authorize(
     })
 }
 
-/// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the service account from the compiled
-/// table, the admitted release (64 lowercase hex, the form the providers parse), the host account's uid and the row's
-/// fixed environment, nothing from the request.
+/// `release` as 64 lowercase hex, the form the providers parse and the release directory's name.
+fn release_hex(release: &ArtifactDigest) -> String {
+    release
+        .to_string()
+        .strip_prefix("sha256:")
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the one `ExecStart=` (the row's
+/// entrypoint under the admitted release's directory), the service account from the compiled table, the admitted
+/// release (64 lowercase hex, the form the providers parse), the host account's uid and the row's fixed environment,
+/// nothing from the request.
 pub(crate) fn service_dropin(
     unit: &InterimProviderUnit,
     release: &ArtifactDigest,
@@ -584,12 +830,7 @@ pub(crate) fn service_dropin(
     user: &str,
     group: &str,
 ) -> String {
-    let hex = release
-        .to_string()
-        .strip_prefix("sha256:")
-        .unwrap_or_default()
-        .to_owned();
-    unit.service_dropin(&hex, host_uid, user, group)
+    unit.service_dropin(&release_hex(release), host_uid, user, group)
 }
 
 /// The socket drop-in's exact text: the row's fixed constants (§3.9).
@@ -597,24 +838,57 @@ pub(crate) fn socket_dropin(unit: &InterimProviderUnit) -> String {
     unit.socket_dropin()
 }
 
-/// Writes `<unit>.d/50-nv-stx.conf` beside the units: the unit directory and the `.d/` directory must be root-owned
-/// and not group- or other-writable; the file is root 0644, written through a temporary name and renamed.
-fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
-    let trusted = |fd: &OwnedFd, what: &str| -> Result<(), Refusal> {
-        let m = fsview::meta(fd).map_err(|e| errno(what, e))?;
-        if m.kind != Kind::Directory
-            || m.uid != h.root_uid
-            || m.group_writable()
-            || m.other_writable()
-        {
-            return Err(Refusal::refused(format!(
-                "{what} is not a root-owned, non-writable directory"
-            )));
+/// A directory the drop-ins may go beneath: root-owned and not group- or other-writable.
+fn trusted_dir(h: &Host, fd: &OwnedFd, what: &str) -> Result<(), Refusal> {
+    let m = fsview::meta(fd).map_err(|e| errno(what, e))?;
+    if m.kind != Kind::Directory || m.uid != h.root_uid || m.group_writable() || m.other_writable()
+    {
+        return Err(Refusal::refused(format!(
+            "{what} is not a root-owned, non-writable directory"
+        )));
+    }
+    Ok(())
+}
+
+/// Opens [`UNIT_DIR_REL`] beneath the root one component at a time, creating each missing component (`mkdirat`
+/// beneath its parent's descriptor, then `fchmod` 0755; the helper runs as root, so it is root-owned): a card whose
+/// image has no `/usr/local/lib/systemd` still takes its drop-ins (fsp01, 10 November 2026). Every component, existing
+/// or created, passes [`trusted_dir`]; a symlink or a non-directory in its place is refused, never followed
+/// (`fsview::open_dir`: `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`, `O_NOFOLLOW`).
+fn unit_dir(h: &Host) -> Result<OwnedFd, Refusal> {
+    let mut dir: Option<OwnedFd> = None;
+    for (path, name) in fsview::prefixes(UNIT_DIR_REL).zip(UNIT_DIR_REL.split('/')) {
+        let parent = dir.as_ref().unwrap_or(&h.root);
+        let created = match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o755)) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(e) => return Err(errno(path, e)),
+        };
+        // INV-DEP-34 helper: an existing symlink or non-directory component is refused, never followed
+        let fd = match fsview::open_dir(parent, name) {
+            Ok(fd) => fd,
+            Err(Errno::NOTDIR | Errno::LOOP) => {
+                return Err(Refusal::refused(format!(
+                    "{path} is not a root-owned, non-writable directory"
+                )));
+            }
+            Err(e) => return Err(errno(path, e)),
+        };
+        if created {
+            rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o755)).map_err(|e| errno(path, e))?;
         }
-        Ok(())
-    };
-    let units = fsview::open_dir(&h.root, UNIT_DIR_REL).map_err(|e| errno(UNIT_DIR_REL, e))?;
-    trusted(&units, UNIT_DIR_REL)?;
+        trusted_dir(h, &fd, path)?;
+        dir = Some(fd);
+    }
+    dir.ok_or_else(|| Refusal::refused("the unit directory path is empty"))
+}
+
+/// Writes `<unit>.d/50-nv-stx.conf` beside the units: every component of the unit directory ([`unit_dir`]) and the
+/// `.d/` directory must be root-owned and not group- or other-writable; the file is root 0644, written through a
+/// temporary name and renamed.
+fn write_dropin(h: &Host, unit: &str, text: &str) -> Result<(), Refusal> {
+    let trusted = |fd: &OwnedFd, what: &str| trusted_dir(h, fd, what);
+    let units = unit_dir(h)?;
     let d = format!("{unit}.d");
     match rustix::fs::mkdirat(&units, d.as_str(), Mode::from_raw_mode(0o755)) {
         Ok(()) | Err(Errno::EXIST) => {}
@@ -667,10 +941,10 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
 
 /// The epoch rule of `InstallRelease` and `ActivateGeneration`: the persisted epoch must equal the request's, else
 /// `DEP_MODE_EPOCH_STALE` (SEAM-19 §3.15 "activation re-checks the epoch"). An unreadable epoch is the source's own
-/// refusal: production fails closed until the host-journal reader exists (gap 1).
-fn epoch_current(req: &HelperRequest, epoch: &mut dyn EpochSource) -> Result<(), Refusal> {
+/// refusal: the journal fails closed.
+fn epoch_current(req: &HelperRequest, journal: &mut dyn JournalSource) -> Result<(), Refusal> {
     // SEAM-19 INV-DEP-13: a stale-mode request is refused before anything is written
-    let persisted = epoch.persisted()?;
+    let persisted = journal.persisted()?;
     if persisted != req.expected_development_epoch {
         return Err(Refusal::coded(
             MODE_EPOCH_STALE,
@@ -690,7 +964,7 @@ fn act(
     agent: &AgentIds,
     req: &HelperRequest,
     sys: &mut dyn Systemctl,
-    epoch: &mut dyn EpochSource,
+    journal: &mut dyn JournalSource,
     ports: &mut dyn InstallPorts,
 ) -> Result<String, Refusal> {
     let owners = Owners {
@@ -700,15 +974,15 @@ fn act(
     };
     match &req.action {
         HelperAction::UnitControl { .. } => {
-            authorize(h, agent, req, epoch).and_then(|plan| execute(h, &plan, sys))
+            authorize(h, agent, req, journal).and_then(|plan| execute(h, &plan, sys))
         }
-        HelperAction::InstallRelease { artifact } => epoch_current(req, epoch)
+        HelperAction::InstallRelease { artifact } => epoch_current(req, journal)
             .and_then(|()| install::install_release(&h.root, &owners, artifact, ports)),
         HelperAction::ActivateGeneration {
             target: ActivationTarget::Installation(instance),
             artifact,
             generation,
-        } => epoch_current(req, epoch).and_then(|()| {
+        } => epoch_current(req, journal).and_then(|()| {
             install::activate_generation(&h.root, &owners, *instance, artifact, *generation, ports)
         }),
     }
@@ -718,16 +992,16 @@ fn act(
 pub(crate) fn drain_queue(
     h: &Host,
     sys: &mut dyn Systemctl,
-    epoch: &mut dyn EpochSource,
+    journal: &mut dyn JournalSource,
 ) -> Result<Done, Refusal> {
-    drain_queue_with(h, sys, epoch, &mut NoFailpoints)
+    drain_queue_with(h, sys, journal, &mut NoFailpoints)
 }
 
 /// One run, with the writer's ports (tests inject failpoints; production uses [`NoFailpoints`]).
 pub(crate) fn drain_queue_with(
     h: &Host,
     sys: &mut dyn Systemctl,
-    epoch: &mut dyn EpochSource,
+    journal: &mut dyn JournalSource,
     ports: &mut dyn InstallPorts,
 ) -> Result<Done, Refusal> {
     let helper = fsview::open_dir(&h.root, HELPER_REL).map_err(|e| errno(HELPER_REL, e))?;
@@ -749,7 +1023,7 @@ pub(crate) fn drain_queue_with(
         queue::write_result_bytes(&helper, h.root_uid, &agent, &id, &recorded)?;
         return Ok(Done::Duplicate);
     }
-    let outcome = act(h, &agent, &req, sys, epoch, ports);
+    let outcome = act(h, &agent, &req, sys, journal, ports);
     let result = match &outcome {
         Ok(detail) => HelperResult {
             request_id: req.request_id,
@@ -771,8 +1045,8 @@ pub(crate) fn drain_queue_with(
 
 /// The production run: report and map to the exit status.
 pub(crate) fn run_system() -> u8 {
-    let result =
-        Host::system().and_then(|h| drain_queue(&h, &mut SystemSystemctl, &mut JournalEpoch(&h)));
+    let result = Host::system()
+        .and_then(|h| drain_queue(&h, &mut SystemSystemctl, &mut JournalReader::new(&h)));
     match result {
         Ok(d) => {
             tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.done = ?d,
@@ -790,3 +1064,8 @@ pub(crate) fn run_system() -> u8 {
 #[cfg(test)]
 #[path = "unit_control_tests.rs"]
 mod tests;
+
+/// #1808's suite for an instance with no `0x8032` record ever (the interim node.toml rule), kept whole by the merge.
+#[cfg(test)]
+#[path = "unit_control_unrecorded_tests.rs"]
+mod unrecorded_tests;
