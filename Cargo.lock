@@ -2706,6 +2706,7 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
