@@ -176,6 +176,7 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
             request_id: carried_request(g),
             audit_event_id: carried_event(g),
         }),
+        part: None,
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -258,6 +259,8 @@ struct Md {
     head_fails: Cell<u32>,
     /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
     publish_fails: Cell<u32>,
+    /// S6.23 slice D2-1: the quarantined commits the replay noted for their key's DELETE.
+    given_up: super::bench_replay::GivenUp,
     /// Every quarantine audit committed: the lent context's scope and principal, and the draft.
     audits: RefCell<Vec<(NamespaceScope, PrincipalContext, OutboxEventDraft)>>,
     /// Quarantine audit writes still to fail (a TiKV blip).
@@ -265,6 +268,15 @@ struct Md {
 }
 
 impl ReplayPort for Md {
+    fn given_up(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: nv_stx_types::id::CommitId,
+        generation: nv_stx_types::id::InternalGenerationId,
+    ) {
+        self.given_up.note(bucket, key, commit, generation);
+    }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         assert_eq!(*scope, ns(NS));
         self.events.borrow_mut().push("settle");
@@ -1058,6 +1070,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 audit_event_id: job.audit_event_id,
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,
+                part: job.part.clone(),
             }));
             Ok(())
         }
@@ -2000,6 +2013,49 @@ fn a_failed_quarantine_audit_write_fails_the_attempt_and_is_retried() {
     assert_eq!(md.audits.borrow().len(), 1);
 }
 
+/// S6.23 slice D2-1 (Z′): a quarantined record whose IDs decode (refused for its own content: an unpublished 2-sync
+/// carrier) is noted for its key, once however many attempts report it, so a DELETE of that key withdraws it; the
+/// records the replay published are never noted. A committed DELETE's list is forgotten, and a commit noted since
+/// stays.
+#[test]
+fn a_quarantined_record_is_given_up_for_its_keys_delete() {
+    use super::bench_ack::replay_until_done;
+    use nv_stx_types::id::{CommitId, InternalGenerationId};
+    let md = Md::default();
+    let (mut poison, poison_receipt) = meta(BUCKET, b"b", 2, 101);
+    poison.carrier_is_object = false;
+    let (commit, generation) = (
+        CommitId::from_bytes(poison.commit_id).unwrap(),
+        InternalGenerationId::from_bytes(poison.generation).unwrap(),
+    );
+    let metas = vec![meta(BUCKET, b"a", 1, 100), (poison, poison_receipt)];
+    let n = replay_until_done(
+        |q| {
+            // a later attempt reports it again: still one entry
+            let _ = run_quarantining(&md, metas.clone(), q);
+            run_quarantining(&md, metas.clone(), q)
+        },
+        |_| Duration::from_micros(50),
+    );
+    // the doubled run publishes `a` first, so the counted run finds it current
+    assert_eq!((n.quarantined, n.published + n.current), (1, 1));
+    let b: BucketId = tid(BUCKET);
+    let key = ObjectKey::from_wire_bytes(b"b").unwrap();
+    assert_eq!(md.given_up.of(b, &key), vec![(commit, generation)]);
+    assert!(
+        md.given_up
+            .of(b, &ObjectKey::from_wire_bytes(b"a").unwrap())
+            .is_empty(),
+        "a published record is never given up"
+    );
+    let later = (CommitId::from_bytes([0xC9; 16]).unwrap(), generation);
+    md.given_up.note(b, &key, later.0, later.1);
+    md.given_up.withdrawn(b, &key, &[(commit, generation)]);
+    assert_eq!(md.given_up.of(b, &key), vec![later]);
+    md.given_up.withdrawn(b, &key, &[later]);
+    assert!(md.given_up.of(b, &key).is_empty());
+}
+
 /// The other half: a record whose step fails only transiently (a metadata blip on its head read, five attempts in a
 /// row) is retried with the backoff and never quarantined; it publishes once the store answers.
 #[test]
@@ -2702,4 +2758,114 @@ fn a2_parallel_one_sync_puts_get_distinct_stamps_and_the_last_acked_is_the_head(
         (gen_id(last), at, true),
         "the last acked PUT is the head"
     );
+}
+
+/// q87 MP1: the publication port of a replayed part: `publish` is never a part's step; each part commit is recorded
+/// and answered `fate`.
+struct PartsMd {
+    fate: nv_stx_object_io::pipeline::multipart::PartFate,
+    /// (part number, checksum, unguarded) of each part commit.
+    seen: std::sync::Mutex<Vec<SeenPart>>,
+}
+
+type SeenPart = (u16, Option<Vec<u8>>, bool);
+
+impl super::put::Publish for PartsMd {
+    async fn publish(
+        &self,
+        _: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        panic!("a part is never published as a version")
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &nv_stx_object_io::pipeline::multipart::PartCommitRequest<'_>,
+    ) -> Result<
+        (
+            nv_stx_object_io::pipeline::multipart::PartOutcome,
+            nv_stx_object_io::pipeline::multipart::PartFate,
+        ),
+        NvStxError,
+    > {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        self.seen.lock().unwrap().push((
+            req.part_number,
+            req.checksum.map(<[u8]>::to_vec),
+            matches!(req.staged.put.conditional, PutCondition::None),
+        ));
+        Ok((
+            nv_stx_object_io::pipeline::multipart::PartOutcome {
+                part_generation: u64::try_from(req.staged.committed_at_ns).unwrap(),
+                commit_ts: 1,
+            },
+            self.fate,
+        ))
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("never reconciled")
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
+}
+
+/// q87 MP1: an UploadPart's meta (v3) replays as its part, never as a version of its key: the job names its upload,
+/// number and checksum, and its publication is the order-ruled part commit, unguarded (no head-age guard). DENY (a part
+/// published after its upload's Abort): the commit's `Orphaned` fate settles it and is counted, never retried and never
+/// an error. ALLOW: `Stored` settles it uncounted.
+#[test]
+fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
+    use super::bench_ack::{ORPHANED_PARTS, publish_settled};
+    use nv_stx_format::object_meta::MetaPart;
+    use nv_stx_object_io::pipeline::multipart::PartFate;
+    use std::sync::atomic::Ordering;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (mut m, r) = meta(BUCKET, b"k", 1, 100);
+    m.part = Some(MetaPart {
+        upload_id: [0x55; 16],
+        part_number: 3,
+        checksum_alg: 2,
+        checksum: vec![0xC5; 4],
+    });
+    let job = job_of((m, r));
+    let part = job
+        .part
+        .as_ref()
+        .expect("a part's meta replays as its part");
+    assert_eq!(part.upload_id.as_bytes(), &[0x55; 16]);
+    assert_eq!((part.part_number, part.checksum_alg), (3, 2));
+    assert_eq!(part.checksum.as_deref(), Some(&[0xC5; 4][..]));
+    let orphan = PartsMd {
+        fate: PartFate::Orphaned,
+        seen: std::sync::Mutex::default(),
+    };
+    let before = ORPHANED_PARTS.load(Ordering::Relaxed);
+    publish_settled(&orphan, rt.handle(), &job).expect("an orphan settles");
+    assert!(ORPHANED_PARTS.load(Ordering::Relaxed) > before, "counted");
+    assert_eq!(
+        *orphan.seen.lock().unwrap(),
+        vec![(3, Some(vec![0xC5; 4]), true)],
+        "one unguarded part commit"
+    );
+    let stored = PartsMd {
+        fate: PartFate::Stored,
+        seen: std::sync::Mutex::default(),
+    };
+    publish_settled(&stored, rt.handle(), &job).expect("a stored part settles");
+    assert_eq!(stored.seen.lock().unwrap().len(), 1);
 }
