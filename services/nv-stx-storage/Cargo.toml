@@ -14,9 +14,12 @@ provider-cp-016 = ["dep:nv-stx-cp-016-repair"]
 provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
+# P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
+# crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
+first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # P1 of the product data path (XO GO, 10 November 2026; option (A) of small-put-parity.md): the format storage's PUT
 # and GET write and read in every build that has a data path: the OBJECT_META TLV codec (SEAM-04), its CP-014 scan,
 # object-io's commit lane and the kernel's recovery mint (SEAM-01 `[kernel-features]` grants it to storage alone). In
@@ -93,6 +96,9 @@ nv-stx-telemetry = { workspace = true }
 nv-stx-config = { workspace = true }
 nv-stx-auth = { workspace = true }
 nv-stx-identity = { workspace = true }
+# S1.23 P9: the product start's time, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened to storage's start-up
+# identity checks); its unsafe lives in that crate, so this one stays forbid(unsafe_code)
+nv-stx-kernel-clock = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
@@ -160,8 +166,9 @@ nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
 # TLS stack nv-stx-identity already carries
 rustls = { workspace = true }
 # P3a of the product data path: the acceptor's product-identity tests build a cluster PKI (a P-384 root signing the
-# SEAM-13 §3.4 trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; dev edge only, [library],
-# already in the graph through nv-stx-identity
+# SEAM-13 §3.4 trust bundle, svc CAs, P-256 leaves) with nv-stx-identity's test support file; S1.23 P6 slice 2:
+# src/catalog_source/tests.rs builds a run-scoped P-384 cluster root and its signed trust bundle (the bed CA is P-256
+# and cannot sign a bundle); dev edge only, [library], already in the graph through nv-stx-identity
 rcgen = { workspace = true }
 
 [lints]

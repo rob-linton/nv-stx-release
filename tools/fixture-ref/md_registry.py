@@ -41,13 +41,17 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # q90 Q1 (XO ruling under the operator's standing order, 10 Nov 2026): one node's NodeWindow row, the
            # buckets its one-sync window has pending and its mark; the §3.4.4 row follows in the daily docs PR
            dict(domain="namespace", tag=0x1B, name="NodeWindow",
-                tuple=["node_id:id128"], alt=[], shape="plain", optional=False)]
+                tuple=["node_id:id128"], alt=[], shape="plain", optional=False),
+           # P9 9b-1: the system-scope first-tenant bootstrap latch (tuple none); tag cleared with nv-stx5 and nv-stx
+           # (10 Nov 2026); the §3.4.6 row follows in the daily docs PR
+           dict(domain="administrative", tag=0x2B, name="ClusterBootstrap",
+                tuple=[], alt=[], shape="plain", optional=False)]
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
 PROSE_TUPLE = {("namespace", 0x1A): ["family:u8"]}
 # The leased families the ReadLease cell lists (§3.4.4 0x1A); the read-lease shape refuses any other inner family.
-READ_LEASED = (0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81)
+READ_LEASED = (0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x45, 0x81)
 TYPES = ("id128", "u8", "u16", "u32", "u64", "inv_u64", "esc", "digest", "typed_value")
 RUST_TY = {"id128": "Id", "u8": "U8", "u16": "U16", "u32": "U32", "u64": "U64", "inv_u64": "InvU64", "esc": "Esc",
            "digest": "Digest", "typed_value": "Typed"}
@@ -119,9 +123,10 @@ def rows(exact=True):
     # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); 134 with namespace 0x1A ReadLease (#1140);
     # 135 with the pending ObjectGroup 0xE7 (D37 K-6); 136 with the pending RecordOwner 0x2B (D37 K2); 137 with
     # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR); 138 with the pending
-    # NodeWindow 0x1B (q90 Q1). --check-lead lets the document lead: more rows there than in the code is not an error.
+    # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1). --check-lead lets
+    # the document lead: more rows there than in the code is not an error.
     if exact:
-        assert len(out) == 138, f"expected 138 families, found {len(out)}"
+        assert len(out) == 139, f"expected 139 families, found {len(out)}"
     return out
 
 
@@ -165,7 +170,9 @@ def body_schemas(fams):
             else:
                 assert sid >> 8 == 0x03, f"schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
                 m = re.search(r"`([a-z0-9-]+\.v1\.proto)`", c[2])
-                src = m.group(1) if m else "publication.v1.proto"
+                # a body that is not protobuf (ReadLease 0x1A, R20) names the Rust source that lays its bytes
+                r = re.search(r"`((?:crates|providers)/[A-Za-z0-9_/.-]+\.rs)`", c[2])
+                src = m.group(1) if m else r.group(1) if r else "publication.v1.proto"
             assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
             assert 1 <= ver <= 0xFFFF, f"schema_version {ver} out of range"
             seen.add(sid)

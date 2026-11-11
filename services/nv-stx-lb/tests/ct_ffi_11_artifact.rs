@@ -38,11 +38,11 @@ fn valid_config() -> (PathBuf, Storage) {
     std::fs::create_dir_all(&dir).expect("scratch");
     // P5-3d-0: after the session a bed build binds lb.s3, so the test gives it a free loopback port (a harness input:
     // the default 443 needs a privilege the builder does not grant); the binary then sends READY, the acceptor closes
-    // and the session is lost after READY: still 75
-    let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .and_then(|l| l.local_addr())
-        .expect("harness: a free port")
-        .port();
+    // and the session is lost after READY: still 75. The port is claimed and held until this binary exits
+    // (nv_stx_testkit::ports): a `:0` probe's port could go to a parallel `:0` bind or connect before the lb binds it
+    let port = nv_stx_testkit::ports::claim_port()
+        .unwrap_or_else(|e| panic!("harness: no port for lb.s3 (NO DATA): {e}"))
+        .keep();
     #[cfg_attr(not(feature = "bed-file-identity"), allow(unused_mut))]
     let mut values = json!({
         "net": {
