@@ -1053,32 +1053,38 @@ fn s625_writer_lock_acquire_with_one_sync_on_starts() {
     assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
 }
 
-/// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
-/// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
-/// refused (exit 78), never clamped.
-#[cfg(feature = "bed-config-source")]
+/// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
+/// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
+/// key `bed_small_record_lanes` is an unknown key.
 #[test]
-fn pilot_the_bed_build_takes_the_small_record_lane_count() {
+fn the_storage_config_takes_the_small_record_lane_count() {
     for n in [1u8, 2, 8] {
         let mut v = values("lanes");
-        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        v["metadata"]["small_record_lanes"] = json!(n);
         assert_eq!(
             parse_t(&file(v, ROLE)).expect("valid").small_record_lanes,
-            n
+            Some(n)
         );
     }
     assert_eq!(
         parse_t(&file(values("lanes-absent"), ROLE))
             .expect("valid")
             .small_record_lanes,
-        4,
-        "absent: CP-014's default, four lanes per key"
+        None,
+        "absent: each pool's media-class default"
     );
     for n in [0u8, 9] {
         let mut v = values("lanes-bad");
-        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        v["metadata"]["small_record_lanes"] = json!(n);
         assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{n}");
     }
+    let mut v = values("lanes-old");
+    v["metadata"]["bed_small_record_lanes"] = json!(2);
+    assert_eq!(
+        refused(v).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "the old bed-only key"
+    );
 }
 
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
@@ -1485,4 +1491,78 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
         matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
         "both gates were accepted"
     );
+}
+
+/// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
+/// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
+/// whole config (exit 78).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
+    let gate = |grant: Option<&str>| DevGateValues {
+        socket: "/run/x.sock".into(),
+        release_digest: "ab".repeat(32),
+        provider_uid: 1000,
+        pre_publish: false,
+        buckets: None,
+        get_admit: false,
+        put_inspect: false,
+        part_ready: false,
+        optional: Vec::new(),
+        binding_generation: None,
+        receipt_reuse_ms: None,
+        output_grant: grant.map(str::to_owned),
+    };
+    let id = "000000000000000000000000000000d8";
+    let g = super::output_grant(Some(&gate(Some(id))))
+        .expect("valid")
+        .expect("named");
+    let mut want = [0u8; 16];
+    want[15] = 0xd8;
+    assert_eq!(*g.as_bytes(), want);
+    assert!(
+        super::output_grant(Some(&gate(None)))
+            .expect("valid")
+            .is_none()
+    );
+    assert!(super::output_grant(None).expect("valid").is_none());
+    for bad in [
+        &id[1..],
+        "000000000000000000000000000000D8",
+        "00000000000000000000000000000000",
+    ] {
+        assert!(
+            super::output_grant(Some(&gate(Some(bad)))).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no
+/// list at all (every gate required), are accepted (ALLOW).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_optional_names_only_known_gates_once() {
+    let values = |optional: Value| -> DevGateValues {
+        serde_json::from_value(json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+            "optional": optional,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        optional_gates(Some(&values(json!(["get.admit", "put.inspect"])))).unwrap(),
+        vec!["get.admit", "put.inspect"]
+    );
+    assert!(optional_gates(Some(&values(json!([])))).unwrap().is_empty());
+    assert!(optional_gates(None).unwrap().is_empty());
+    for bad in [
+        json!(["object.committed"]),
+        json!(["put.admitx"]),
+        json!(["get.admit", "get.admit"]),
+    ] {
+        assert!(optional_gates(Some(&values(bad.clone()))).is_err(), "{bad}");
+    }
 }

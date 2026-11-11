@@ -27,6 +27,7 @@ const CP020: (&str, &str) = (
     "nv-stx-cp-020-rack-telemetry",
     "nv-stx-cp-020-rack-telemetry",
 );
+const AUTHN: (&str, &str) = ("nv-stx-authn-reference", "nv-stx-authn-reference");
 
 fn tree(p: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
@@ -362,7 +363,11 @@ fn the_fixture_policy_copy_keeps_every_rule_of_the_real_policy() {
 fn the_produced_and_signed_provider_is_admitted() {
     let k = keys();
     let (policy_value, policy) = fixture_policy(&k);
-    for (inst, pb) in [("cp-023", CP023), ("cp-020", CP020)] {
+    for (inst, pb) in [
+        ("cp-023", CP023),
+        ("cp-020", CP020),
+        ("authn-reference", AUTHN),
+    ] {
         let inst = instance(inst).unwrap();
         let (unsigned, req, name) = produce(inst, &dist(pb), inst.name);
         let signed = sign(&req, &unsigned, &k);
@@ -664,6 +669,16 @@ fn the_instances_resolve_to_their_provider_crates() {
         resolve(&ws, instance("cp-020").unwrap()).unwrap(),
         (CP020.0.to_owned(), CP020.1.to_owned())
     );
+    // S4.7: authn-reference has no `cp` key and is selected by its package name; its kind is nv-stx6's ruling 3
+    assert_eq!(
+        resolve(&ws, instance("authn-reference").unwrap()).unwrap(),
+        (AUTHN.0.to_owned(), AUTHN.1.to_owned())
+    );
+    assert!(ws.pkgs[AUTHN.0].meta_str("cp").is_none());
+    assert_eq!(
+        instance("authn-reference").unwrap().kind,
+        ProductServiceKind::AuthenticationProvider
+    );
     for (inst, src, family) in [
         (
             "cp-023",
@@ -696,6 +711,50 @@ fn the_instances_resolve_to_their_provider_crates() {
         m["link-mode"] = json!("static");
     }
     assert!(resolve(&ws2, instance("cp-023").unwrap()).is_err());
+}
+
+/// nv-stx3's selector rule: a crate with `cp` is matched only by a `Cp` row and one without only by a `Package` row;
+/// a row that matches no crate and a crate that two rows select are both refused.
+#[test]
+fn the_instance_selector_refuses_no_match_and_two_rows() {
+    let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+    assert!(
+        ws.pkgs.contains_key(CP023.0),
+        "harness: cp-023 is in the tree"
+    );
+    // DENY: a row matching no crate (an unknown package, and a Package row naming a crate that has a `cp` key)
+    for select in [
+        Selector::Package("nv-stx-no-such-provider"),
+        Selector::Package(CP023.0),
+        Selector::Cp("CP-999"),
+    ] {
+        let row = Instance {
+            name: "probe",
+            select,
+            kind: ProductServiceKind::General,
+        };
+        let e = resolve_in(&ws, &[row], &row).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("0 packages match"),
+            "{select:?}: {e:#}"
+        );
+    }
+    // DENY: two rows selecting one crate (cp-023's row and a second Cp row with its value)
+    let twin = Instance {
+        name: "cp-023-twin",
+        select: Selector::Cp("CP-023"),
+        kind: ProductServiceKind::ManagementHandler,
+    };
+    let rows = [*instance("cp-023").unwrap(), twin];
+    let e = resolve_in(&ws, &rows, &rows[0]).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("selected by the instance rows"),
+        "{e:#}"
+    );
+    // ALLOW: the real table resolves each row to exactly one crate selected by no other row
+    for inst in &INSTANCES {
+        resolve_in(&ws, &INSTANCES, inst).unwrap_or_else(|e| panic!("{}: {e:#}", inst.name));
+    }
 }
 
 /// The stamp gate is `xtask dist`'s (SEAM-01 §3.21, plan-check A5): a tree with a pending changelog fragment passes it

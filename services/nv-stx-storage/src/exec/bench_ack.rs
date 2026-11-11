@@ -50,13 +50,14 @@ use std::time::{Duration, Instant};
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_errors::{Effect, NvStxError, io};
 use nv_stx_object_io::pipeline::engine::PutRequest;
+use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartFate, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
-    AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId,
+    AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId, UploadId,
 };
 
 use super::put::{Publish, Reconciled};
@@ -141,6 +142,74 @@ struct State {
     next: u64,
 }
 
+/// S6.23 (q81, eventual cross-node visibility): the publication lag, from a one-sync PUT's answer to its background
+/// publication's commit, over every committed publication since the start. Bounded and lock-free: power-of-two
+/// buckets of microseconds (bucket `i` counts lags below `2^(i+1)` µs and at least `2^i`, bucket 0 everything under 2
+/// µs, the last everything from `2^(LAG_BUCKETS-1)` µs, about 36 min, up), so a quantile is answered as its bucket's
+/// upper bound (at most 2x high, never low). Read through `BenchAck::log_counts`'s `lag_*` fields.
+#[derive(Debug, Default)]
+pub(crate) struct PublicationLag {
+    buckets: [AtomicU64; LAG_BUCKETS],
+    max_us: AtomicU64,
+}
+
+/// The buckets of [`PublicationLag`].
+const LAG_BUCKETS: usize = 32;
+
+impl PublicationLag {
+    /// Counts one publication that became visible `lag` after its answer.
+    pub(crate) fn record(&self, lag: Duration) {
+        let us = u64::try_from(lag.as_micros()).unwrap_or(u64::MAX);
+        let i = (u64::BITS - us.leading_zeros()).saturating_sub(1) as usize;
+        self.buckets[i.min(LAG_BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// How many publications were counted.
+    pub(crate) fn count(&self) -> u64 {
+        self.buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The largest lag counted, in µs.
+    pub(crate) fn max_us(&self) -> u64 {
+        self.max_us.load(Ordering::Relaxed)
+    }
+
+    /// An upper bound, in µs, of the `permille`/1000 quantile (500 the median, 990 p99): the upper edge of the bucket
+    /// holding it, capped at [`PublicationLag::max_us`]. `None` before any publication.
+    pub(crate) fn quantile_us(&self, permille: u64) -> Option<u64> {
+        let counts: Vec<u64> = self
+            .buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        let n = counts.iter().copied().fold(0, u64::saturating_add);
+        if n == 0 {
+            return None;
+        }
+        // the rank of the quantile, 1-based: ceil(n * permille / 1000), at least 1
+        let rank = (u128::from(n) * u128::from(permille.min(1000)))
+            .div_ceil(1000)
+            .max(1);
+        let mut seen = 0u128;
+        for (i, c) in counts.iter().enumerate() {
+            seen += u128::from(*c);
+            if seen >= rank {
+                let upper = if i + 1 >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << (i + 1)) - 1
+                };
+                return Some(upper.min(self.max_us()));
+            }
+        }
+        Some(self.max_us())
+    }
+}
+
 impl State {
     /// Records `stamp` as an answered stamp of `k` (its highest one is kept), then evicts down to [`ANSWERED_STAMPS`]
     /// keys, oldest-entered first, never a key that still has a place or a writer (those are re-queued).
@@ -178,6 +247,9 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
+    /// S6.23 (q81): how long each committed background publication took from its PUT's answer, the time another node
+    /// may still miss the write (the "small delay" q81 accepts).
+    lag: PublicationLag,
     /// E3b-2 HIGH safety net: answered PUTs whose live publication found a newer version current (superseded after
     /// their answer). On a single node each is also an integrity alarm ([`publish_answered`]), unreachable while every
     /// key writer takes [`fence_key_writer`]; the name stays generic because a cluster build (S6.23) makes it a
@@ -461,8 +533,8 @@ thread_local! {
 /// TEST ONLY: [`PUBLISHER_THREAD_GONE`]'s effect on a slot's job channel (cleared once taken).
 #[cfg(test)]
 fn thread_gone(
-    jobs: mpsc::SyncSender<(Box<Job>, Pending)>,
-) -> mpsc::SyncSender<(Box<Job>, Pending)> {
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
+) -> mpsc::SyncSender<(Instant, Box<Job>, Pending)> {
     if !PUBLISHER_THREAD_GONE.with(|g| g.replace(false)) {
         return jobs;
     }
@@ -759,6 +831,10 @@ impl BenchAck {
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
+            lag_n = self.lag.count(),
+            lag_p50_us = self.lag.quantile_us(500).unwrap_or(0),
+            lag_p99_us = self.lag.quantile_us(990).unwrap_or(0),
+            lag_max_us = self.lag.max_us(),
             answered_publications_superseded = self
                 .answered_publications_superseded
                 .load(Ordering::Relaxed),
@@ -767,8 +843,15 @@ impl BenchAck {
             answered_publications_lock_refused = self
                 .answered_publications_lock_refused
                 .load(Ordering::Relaxed),
+            orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
+    }
+
+    /// S6.23 (q81): the publication lag so far (cumulative since the start).
+    #[cfg(test)]
+    pub(crate) fn lag(&self) -> &PublicationLag {
+        &self.lag
     }
 
     /// E3b-2 HIGH safety net: the answered PUTs whose live publication was superseded after their answer (on a single
@@ -1461,7 +1544,26 @@ pub(crate) struct Job {
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
+    /// q87 MP1: `Some` for an early-answered UploadPart, whose publication is the order-ruled part commit
+    /// (`multipart::commit_part_ordered`), never a version.
+    pub(crate) part: Option<JobPart>,
 }
+
+/// q87 MP1: the part a [`Job`] commits.
+#[derive(Clone, Debug)]
+pub(crate) struct JobPart {
+    pub(crate) upload_id: UploadId,
+    pub(crate) part_number: u16,
+    /// `PartTarget.checksum_alg` (0 = none).
+    pub(crate) checksum_alg: u32,
+    /// The checksum value the lb matched, kept with the part for the Complete.
+    pub(crate) checksum: Option<Vec<u8>>,
+}
+
+/// q87 MP1: early-answered parts whose publication found their upload closed (aborted or completed first): committed
+/// as their marker alone, never visible (`PartFate::Orphaned`; `nvstx_multipart_orphaned_parts_total` when SEAM-18
+/// registers it). Process-wide, logged with the counts.
+pub(crate) static ORPHANED_PARTS: AtomicU64 = AtomicU64::new(0);
 
 /// The publication port as a background thread drives it: blocking on the runtime `rt`.
 pub(crate) trait BgPublish: Send + Sync {
@@ -1499,6 +1601,16 @@ pub(crate) trait BgPublish: Send + Sync {
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
 
+    /// q87 MP1: [`Publish::commit_part_ordered`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The part commit's.
+    fn commit_part_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, PartFate), NvStxError>;
+
     /// Option (A): [`Publish::publish_until`], run to its end on `rt`.
     ///
     /// # Errors
@@ -1527,6 +1639,14 @@ pub(crate) trait BgPublish: Send + Sync {
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
+    fn commit_part_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, PartFate), NvStxError> {
+        rt.block_on(self.commit_part_ordered(req))
+    }
+
     fn publish_on(
         &self,
         rt: &tokio::runtime::Handle,
@@ -1819,79 +1939,90 @@ fn settle_with(
         // replayed publication's bound), or the store would refuse every transaction after the outage (MD_DEADLINE)
         let deadline = super::bench_replay::deadline();
         let req = publish_request(job, &guarded);
-        match publisher.publish_until_on(rt, &req, deadline) {
-            Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
-                settled(stalled, attempt);
-                return Ok(Settled::Committed);
+        // q87 MP1: a part commits by order; whatever its fate, its marker committed and it is settled
+        if let Some(part) = &job.part {
+            match commit_part_job(publisher, rt, job, &req, part) {
+                Ok(()) => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::Committed);
+                }
+                Err(e) => last = e,
             }
-            Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
-            // a newer version of the key is current: this answer was superseded, and nothing was written
-            Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
-                tracing::debug!(
-                    "OPTION (A): a late publication found a newer version current; superseded"
-                );
-                settled(stalled, attempt);
-                return Ok(Settled::Superseded);
-            }
-            // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
-            // transaction; every retry would meet the same lock, so it is never retried without end. SEAM-05
-            // INV-IO-21: settled by the marker under this CommitId, read only (one transaction that writes nothing).
-            // SEAM-05 INV-IO-44: the marker is never CASed or withdrawn here (C1, SEAM-05 owner ruling (c)): an absent
-            // one stays absent, so the next start's replay retries the publication (and alarms again if it is refused).
-            Err(e) if writer_lock_refusal(&e) => {
-                let absent = |read_failure: Option<&NvStxError>| {
-                    tracing::error!(
-                        commit_id = ?job.commit_id,
-                        bucket = ?job.put.bucket,
-                        generation = ?job.put.generation,
-                        code = %e.code(),
-                        audit_kind = "0x00020003",
-                        committed_at_ns = job.committed_at_ns,
-                        marker_read_failure = ?read_failure.map(|r| r.code()),
-                        "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
-                         answer; dropped for this process (marker absent and unwritten, head untouched, never \
-                         retried here; the next start's replay retries it)"
+        } else {
+            match publisher.publish_until_on(rt, &req, deadline) {
+                Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::Committed);
+                }
+                Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
+                // a newer version of the key is current: this answer was superseded, and nothing was written
+                Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
+                    tracing::debug!(
+                        "OPTION (A): a late publication found a newer version current; superseded"
                     );
-                    Ok(Settled::LockRefused(e.code()))
-                };
-                let mut reads = 0u32;
-                loop {
-                    match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
-                        // an earlier attempt of this job landed (the read checks its bucket, key and generation)
-                        Ok(MarkerState::Committed) => {
-                            settled(stalled, attempt);
-                            return Ok(Settled::Committed);
-                        }
-                        Ok(MarkerState::Absent) => return absent(None),
-                        Ok(MarkerState::Abandoned) => {
-                            tracing::error!(
-                                commit_id = ?job.commit_id,
-                                bucket = ?job.put.bucket,
-                                generation = ?job.put.generation,
-                                code = %e.code(),
-                                audit_kind = "0x00020003",
-                                committed_at_ns = job.committed_at_ns,
-                                "OPTION (A) INTEGRITY ALARM: integrity breach, an answered PUT's marker is Abandoned (it \
-                                 was withdrawn) and a writer lock refused its publication; nothing written"
-                            );
-                            return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
-                        }
-                        // a marker naming another candidate (the read's own check)
-                        Err(r) if r.code() == io::IO_INTEGRITY_FAILURE => return Err(r),
-                        // SEAM-05 INV-IO-44: (owner condition on ruling (c)) a failed read is only re-read, never
-                        // re-published or CASed, within the settle budget, transient or not; once it is spent the job
-                        // ends as an absent marker does (alarm, count, dropped), never an endless hold on the slot
-                        Err(r) => {
-                            if started.elapsed() >= budget {
-                                return absent(Some(&r));
+                    settled(stalled, attempt);
+                    return Ok(Settled::Superseded);
+                }
+                // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
+                // transaction; every retry would meet the same lock, so it is never retried without end. SEAM-05
+                // INV-IO-21: settled by the marker under this CommitId, read only (one transaction that writes nothing).
+                // SEAM-05 INV-IO-44: the marker is never CASed or withdrawn here (C1, SEAM-05 owner ruling (c)): an absent
+                // one stays absent, so the next start's replay retries the publication (and alarms again if it is refused).
+                Err(e) if writer_lock_refusal(&e) => {
+                    let absent = |read_failure: Option<&NvStxError>| {
+                        tracing::error!(
+                            commit_id = ?job.commit_id,
+                            bucket = ?job.put.bucket,
+                            generation = ?job.put.generation,
+                            code = %e.code(),
+                            audit_kind = "0x00020003",
+                            committed_at_ns = job.committed_at_ns,
+                            marker_read_failure = ?read_failure.map(|r| r.code()),
+                            "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
+                             answer; dropped for this process (marker absent and unwritten, head untouched, never \
+                             retried here; the next start's replay retries it)"
+                        );
+                        Ok(Settled::LockRefused(e.code()))
+                    };
+                    let mut reads = 0u32;
+                    loop {
+                        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
+                            // an earlier attempt of this job landed (the read checks its bucket, key and generation)
+                            Ok(MarkerState::Committed) => {
+                                settled(stalled, attempt);
+                                return Ok(Settled::Committed);
                             }
-                            reads = reads.saturating_add(1);
-                            std::thread::sleep(pause(reads));
+                            Ok(MarkerState::Absent) => return absent(None),
+                            Ok(MarkerState::Abandoned) => {
+                                tracing::error!(
+                                    commit_id = ?job.commit_id,
+                                    bucket = ?job.put.bucket,
+                                    generation = ?job.put.generation,
+                                    code = %e.code(),
+                                    audit_kind = "0x00020003",
+                                    committed_at_ns = job.committed_at_ns,
+                                    "OPTION (A) INTEGRITY ALARM: integrity breach, an answered PUT's marker is Abandoned (it \
+                                     was withdrawn) and a writer lock refused its publication; nothing written"
+                                );
+                                return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+                            }
+                            // a marker naming another candidate (the read's own check)
+                            Err(r) if r.code() == io::IO_INTEGRITY_FAILURE => return Err(r),
+                            // SEAM-05 INV-IO-44: (owner condition on ruling (c)) a failed read is only re-read, never
+                            // re-published or CASed, within the settle budget, transient or not; once it is spent the job
+                            // ends as an absent marker does (alarm, count, dropped), never an endless hold on the slot
+                            Err(r) => {
+                                if started.elapsed() >= budget {
+                                    return absent(Some(&r));
+                                }
+                                reads = reads.saturating_add(1);
+                                std::thread::sleep(pause(reads));
+                            }
                         }
                     }
                 }
+                Err(e) => last = e,
             }
-            Err(e) => last = e,
         }
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
         match publisher.marker_until_on(rt, &job.ctx, &job.put, job.commit_id, deadline) {
@@ -2003,6 +2134,9 @@ pub(crate) fn publish_job(
     job: &Job,
 ) -> Result<(), NvStxError> {
     let req = publish_request(job, &job.put);
+    if let Some(part) = &job.part {
+        return commit_part_job(publisher, rt, job, &req, part);
+    }
     match publisher.publish_on(rt, &req) {
         Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => Ok(()),
         Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
@@ -2019,6 +2153,54 @@ pub(crate) fn publish_job(
         }
         Err(e) => Err(e),
     }
+}
+
+/// q87 MP1: `job`'s part, committed by order once. `Ok` for every fate (stored, superseded by a later part of its number,
+/// or orphaned under a closed upload: counted in [`ORPHANED_PARTS`]); the marker committed in each.
+///
+/// # Errors
+/// The part commit's.
+fn commit_part_job(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    staged: &PublishRequest<'_>,
+    part: &JobPart,
+) -> Result<(), NvStxError> {
+    // the part is never a version and carries no head-age guard (`HeadOlderThan`): its own request, unguarded
+    let unguarded = PublishRequest {
+        put: &job.put,
+        ..staged.clone()
+    };
+    let req = PartCommitRequest {
+        staged: &unguarded,
+        upload_id: part.upload_id,
+        part_number: part.part_number,
+        checksum_alg: part.checksum_alg,
+        checksum: part.checksum.as_deref(),
+    };
+    let (_, fate) = publisher.commit_part_ordered_on(rt, &req)?;
+    match fate {
+        PartFate::Stored => {}
+        PartFate::Superseded => {
+            tracing::debug!(
+                "q87 MP1: an answered part found a later part of its number; superseded"
+            );
+        }
+        PartFate::Orphaned => {
+            let n = ORPHANED_PARTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::warn!(
+                upload_id = %part.upload_id.to_text(),
+                part_number = part.part_number,
+                orphaned_parts = n,
+                "q87 MP1: an answered part published after its upload closed (aborted or completed); an orphan, \
+                 never visible, its records left to CP-017"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
@@ -2049,6 +2231,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         committed_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
+        // a client PUT, never a derived output (WP-D2-05)
+        job: None,
         // S4.6 slice 3: a PUT presenting a writer-lock token is never eligible (`PutExec::early_eligible`), so an
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
@@ -2080,7 +2264,8 @@ impl core::fmt::Debug for BenchPut {
 /// publishes nothing and the place is released.
 #[derive(Debug)]
 pub(crate) struct Slot {
-    jobs: mpsc::SyncSender<(Box<Job>, Pending)>,
+    /// The job, with the instant it was handed over (its PUT's answer, S6.23 publication lag) and its place.
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
     /// E3b-2 HIGH fix: the request holds its key's place until the job is handed to the thread, so a dead thread
     /// never lets the place go before the inline fallback has published ([`Unsent`]).
     place: Pending,
@@ -2103,8 +2288,8 @@ impl Slot {
         let Self { jobs, place } = self;
         #[cfg(test)]
         let jobs = thread_gone(jobs);
-        jobs.send((job, place))
-            .map_err(|mpsc::SendError((job, place))| Unsent { job, place })
+        jobs.send((Instant::now(), job, place))
+            .map_err(|mpsc::SendError((_, job, place))| Unsent { job, place })
     }
 
     /// S6.20 E3b-3: keeps `job` and the place on the request (the thread ends with nothing published), so the caller
@@ -2190,7 +2375,7 @@ impl BenchPut {
         #[cfg(not(feature = "bed-config-source"))]
         let _ = scope;
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
-        let (jobs, rx) = mpsc::sync_channel::<(Box<Job>, Pending)>(1);
+        let (jobs, rx) = mpsc::sync_channel::<(Instant, Box<Job>, Pending)>(1);
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
@@ -2200,8 +2385,10 @@ impl BenchPut {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
                 let _hold = live.as_ref().map(|r| r.live().hold(lease));
                 let _ = held_tx.send(());
-                // the place arrives with the job; a slot dropped without one released it already
-                let Ok((job, pending)) = rx.recv() else {
+                // the job is handed over as its PUT is answered (`route_put`), stamped on the sending side, so the lag
+                // runs from the answer, never from this thread's wake-up; the place arrives with the job, and a slot
+                // dropped without one released it already
+                let Ok((answered, job, pending)) = rx.recv() else {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
@@ -2210,6 +2397,8 @@ impl BenchPut {
                 let published = publish_answered(&*publisher, &rt, &job, &pending.ack);
                 match published {
                     Ok(()) => {
+                        // S6.23 (q81): visible on every node from now on
+                        pending.ack.lag.record(answered.elapsed());
                         let n = pending
                             .ack
                             .published

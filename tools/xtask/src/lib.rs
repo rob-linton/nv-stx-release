@@ -89,7 +89,7 @@ const USAGE: &str = "usage: cargo xtask <command>
         --license SPDX]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16);
                                     --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02)
-  package-provider --nvx --instance cp-023|cp-020 --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+  package-provider --nvx --instance cp-023|cp-020|authn-reference --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
        --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
                                     output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
