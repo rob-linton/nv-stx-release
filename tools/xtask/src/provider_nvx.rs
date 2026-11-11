@@ -45,30 +45,60 @@ use nv_stx_package::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// How an [`Instance`] names its provider crate (nv-stx3's rule, S4.7): a crate with a `[package.metadata.nv-stx] cp`
+/// key is matched only by a [`Selector::Cp`] row with that value; a crate without one only by a [`Selector::Package`]
+/// row naming its exact Cargo package name. A provider that is not a CP-numbered component never gets an invented
+/// `cp` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selector {
+    /// The crate's `cp` value.
+    Cp(&'static str),
+    /// The Cargo package name of a crate with no `cp` key.
+    Package(&'static str),
+}
+
+impl Selector {
+    /// Whether this row selects `p` (the rule above).
+    pub fn selects(self, p: &crate::workspace::Pkg) -> bool {
+        match (self, p.meta_str("cp")) {
+            (Selector::Cp(want), Some(cp)) => cp == want,
+            (Selector::Package(want), None) => p.name == want,
+            _ => false,
+        }
+    }
+}
+
 /// One provider instance this command packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instance {
     /// The `nv-stx-provider@<name>` instance (SEAM-19 §3.2).
     pub name: &'static str,
-    /// The provider crate's `[package.metadata.nv-stx] cp` value.
-    pub cp: &'static str,
-    /// `extension.product_service_kind` (SEAM-16 §3.2; nv-stx6's ruling 2).
+    /// The provider crate ([`Selector`]).
+    pub select: Selector,
+    /// `extension.product_service_kind` (SEAM-16 §3.2; nv-stx6's rulings 2 and 3).
     pub kind: ProductServiceKind,
 }
 
 /// The providers `package-provider` packages, as `nv_stx_config::bootstrap::HOSTABLE_PROVIDERS` names them. cp-023's
 /// one family is `nv-stx.mgmt-handler.v1`, so it is a management handler; cp-020's primary family is
 /// `nv-stx.telemetry.v1` (it serves the management family only on its second socket), so it is `general`.
-pub const INSTANCES: [Instance; 2] = [
+/// authn-reference (S4.7) serves `nv-stx.authn.v1`, SEAM-14's reference `AuthenticationProvider` (nv-stx6's ruling 3,
+/// 10 November 2026); it is not a CP-numbered component, so it is selected by its package name.
+pub const INSTANCES: [Instance; 3] = [
     Instance {
         name: "cp-023",
-        cp: "CP-023",
+        select: Selector::Cp("CP-023"),
         kind: ProductServiceKind::ManagementHandler,
     },
     Instance {
         name: "cp-020",
-        cp: "CP-020",
+        select: Selector::Cp("CP-020"),
         kind: ProductServiceKind::General,
+    },
+    Instance {
+        name: "authn-reference",
+        select: Selector::Package("nv-stx-authn-reference"),
+        kind: ProductServiceKind::AuthenticationProvider,
     },
 ];
 
@@ -83,27 +113,57 @@ pub const INVENTORY_PATH: &str = "provenance/unsafe-inventory.json";
 /// Largest `ffi[].reason` (the V12 plain-text bound SEAM-16 §3.4.2 sets for author text).
 pub const MAX_REASON_BYTES: usize = 256;
 
+/// The core `execution_class` of a product service of `kind` (SEAM-16 §3.4.2's table, which V10's class check
+/// enforces): `auth-provider` for an authentication provider, `integration-adapter` for an adapter, else
+/// `product-service-provider`.
+pub fn execution_class(kind: ProductServiceKind) -> &'static str {
+    match kind {
+        ProductServiceKind::AuthenticationProvider => "auth-provider",
+        ProductServiceKind::IntegrationAdapter => "integration-adapter",
+        ProductServiceKind::General | ProductServiceKind::ManagementHandler => {
+            "product-service-provider"
+        }
+    }
+}
+
 /// The instance named `name`, if [`INSTANCES`] lists it.
 pub fn instance(name: &str) -> Option<&'static Instance> {
     INSTANCES.iter().find(|i| i.name == name)
 }
 
-/// `(package, binary)` of `inst`: the one workspace package whose `cp` is the instance's, a `link-mode = "process"`
-/// provider with exactly one `[[bin]]`.
+/// `(package, binary)` of `inst`: the one workspace package its [`Selector`] selects, a `link-mode = "process"`
+/// provider with exactly one `[[bin]]`, selected by no other [`INSTANCES`] row.
 pub fn resolve(ws: &Workspace, inst: &Instance) -> Result<(String, String)> {
+    resolve_in(ws, &INSTANCES, inst)
+}
+
+/// [`resolve`] against the instance table `rows` (a test seam for the table's own refusals).
+pub fn resolve_in(ws: &Workspace, rows: &[Instance], inst: &Instance) -> Result<(String, String)> {
     let pkgs: Vec<_> = ws
         .pkgs
         .values()
-        .filter(|p| p.meta_str("cp") == Some(inst.cp))
+        .filter(|p| inst.select.selects(p))
         .collect();
     let [p] = pkgs.as_slice() else {
         bail!(
-            "{}: {} packages declare cp = {:?}, want exactly one",
+            "{}: {} packages match {:?}, want exactly one",
             inst.name,
             pkgs.len(),
-            inst.cp
+            inst.select
         );
     };
+    let rows_here: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.select.selects(p))
+        .map(|r| r.name)
+        .collect();
+    if rows_here.len() != 1 {
+        bail!(
+            "{}: package {} is selected by the instance rows {rows_here:?}, want exactly one",
+            inst.name,
+            p.name
+        );
+    }
     if p.meta_str("link-mode") != Some("process") {
         bail!(
             "{}: {} is not link-mode = \"process\": only a provider process is packaged here",
@@ -358,7 +418,7 @@ pub fn assemble(
         "version": r.version,
         "release_id": format!("{name}-{}-{short_rev}", r.version),
         "publisher": {"id": ids.publisher_id, "display": "nv-stx pre-release"},
-        "execution_class": "product-service-provider",
+        "execution_class": execution_class(inst.kind),
         "target": target,
         // nv-stx6's ruling 5: no `mgmt_api`; nvpv/1 ABI 1 is checked in HELLO (SEAM-16 §3.19.5)
         "abi": {},

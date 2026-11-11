@@ -111,6 +111,12 @@ impl Decision {
     /// The wire form (`hook.proto` `HookResult.result`): always a `Decision`. A denial whose code lacks V12's syntax
     /// carries [`REFUSED_CODE`] instead.
     pub(crate) fn to_wire(&self) -> proto::hook_result::Result {
+        proto::hook_result::Result::Decision(self.to_proto())
+    }
+
+    /// The bare wire `Decision` that [`Decision::to_wire`] wraps, for the window and part gates, whose wire handlers
+    /// return a `Decision` (the same code rule applies).
+    pub(crate) fn to_proto(&self) -> proto::Decision {
         use proto::decision::Kind;
         let (kind, reason, code) = match self {
             Decision::Continue => (Kind::Continue, "", ""),
@@ -122,11 +128,11 @@ impl Decision {
             Decision::RequireProfile(r) => (Kind::RequireProfile, r.as_str(), ""),
             Decision::Indeterminate(r) => (Kind::Indeterminate, r.as_str(), ""),
         };
-        proto::hook_result::Result::Decision(proto::Decision {
+        proto::Decision {
             kind: kind as i32,
             reason: reason.to_owned(),
             code: code.to_owned(),
-        })
+        }
     }
 }
 

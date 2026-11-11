@@ -1290,7 +1290,8 @@ mod tests {
         assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
     }
 
-    /// CT-WS-52 for the S1.7 provider processes CP-023 and CP-020 (nv-stx4's OK, 10 November 2026: CP-019's pattern),
+    /// CT-WS-52 for the S1.7 provider processes CP-023 and CP-020 and S4.7's authn-reference (nv-stx4's OK,
+    /// 10 November 2026: CP-019's pattern),
     /// the INV-WS-55 audit both ways. Each real manifest declares the empty `generic` set and no `provider-cp-015`, so a
     /// generic-host dist resolves. The resolved x86_64 `generic` graph holds the provider (not vacuous) and passes the
     /// generic half; the same graph with CP-015 added fails it. The resolved aarch64 default graph passes the bluefield
@@ -1298,7 +1299,11 @@ mod tests {
     #[test]
     fn ct_ws_52_provider_process_generic_graphs_have_no_nvidia_code() {
         let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
-        for pkg_name in ["nv-stx-cp-023-admin", "nv-stx-cp-020-rack-telemetry"] {
+        for pkg_name in [
+            "nv-stx-cp-023-admin",
+            "nv-stx-cp-020-rack-telemetry",
+            "nv-stx-authn-reference",
+        ] {
             let pkg = ws.pkgs.get(pkg_name).expect("a workspace package");
             assert_eq!(
                 pkg.features.get("generic"),

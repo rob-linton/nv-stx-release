@@ -37,8 +37,12 @@ pub use crate::broker::metrics::{DeclaredMetric, DeclaredMetrics, MetricKind, Me
 pub use crate::broker::state::MemoryStateStore;
 /// The binding's settings [`launch_configured`] sends, and their bound.
 pub use crate::rpc::hello::{BindingConfigOffer, ConfigRefusal, MAX_SETTINGS_JSON};
+/// What [`LocalDevWorker::pre_publish`] shows an `object.pre-publish` gate.
+pub use crate::rpc::proto::CandidateInput;
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
 pub use crate::rpc::proto::CommittedInput;
+/// An `object.pre-publish` gate's answer.
+pub use nv_stx_extension_api::dispatch::PrePublishOutcome;
 pub use nv_stx_extension_api::errors::ExtError;
 pub use nv_stx_extension_api::hooks::{DenyCode, GateOutcome, HookId};
 
@@ -314,6 +318,70 @@ impl LocalDevWorker {
         self.session.invoke(hook, context, input, deadline)
     }
 
+    /// Runs one `object.pre-publish` gate on `input` within `deadline` (WP-D2-02 slice 2). `Ok` is the worker's
+    /// answer, its proposal unchecked; an `Err` (a typed author error or a wrong-kind answer as `HookError`, a timeout
+    /// or a crash) is never a publish.
+    pub fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: proto::CandidateInput,
+        deadline: Duration,
+    ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: fresh_correlation()?,
+        };
+        self.session.pre_publish(hook, context, input, deadline)
+    }
+
+    /// Runs one `put.inspect` gate on one window within `deadline` (WP-D2-03 task 3): the window goes to the worker
+    /// as `INVOKE_EVENT` and `DATA` frames (SEAM-16 §3.12). The answer maps as a metadata gate's.
+    pub fn inspect(
+        &mut self,
+        hook: HookId,
+        input: proto::InspectInput,
+        window: proto::StreamWindow,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: fresh_correlation()?,
+        };
+        self.session
+            .inspect(hook, context, input, window, bytes, deadline)
+    }
+
+    /// Runs one `multipart.part-ready` gate on one UploadPart within `deadline` (WP-D2-03 task 3; M1: no part bytes).
+    /// The answer maps as a metadata gate's.
+    pub fn part_ready(
+        &mut self,
+        hook: HookId,
+        input: proto::PartInput,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: fresh_correlation()?,
+        };
+        self.session.part_ready(hook, context, input, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline`. `Ok` is the worker's `Ack`; an `Err` (a typed
     /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24). The
     /// correlation is as for [`Self::invoke`].
@@ -466,10 +534,12 @@ pub fn serve_dev_gate(
             }
         }
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
-        let answered = if hook.name() == "object.committed" {
-            serve_committed(worker, hook, body)
-        } else {
-            serve_gate(worker, hook, body)
+        let answered = match hook.name() {
+            "object.committed" => serve_committed(worker, hook, body),
+            "object.pre-publish" => serve_pre_publish(worker, hook, body),
+            "put.inspect" => serve_inspect(worker, hook, body),
+            "multipart.part-ready" => serve_part(worker, hook, body),
+            _ => serve_gate(worker, hook, body),
         };
         answered.map_err(|f| match f {
             Served::BadRequest => UNAVAILABLE,
@@ -561,6 +631,112 @@ fn serve_committed(
         Err(ExtError::DependencyUnavailable) => Err(Served::BadRequest),
         Err(e) => Err(worker_failed(&e)),
     }
+}
+
+/// One served `object.pre-publish` gate (family minor 2): the worker's proposal, DENY or INDETERMINATE as the reply's
+/// outcome, and its typed author error (or a wrong-kind answer) as `PREPUBLISH_ERROR`. A body that does not decode or
+/// text that is not UTF-8 is `EXT_PROVIDER_UNAVAILABLE`; a missed deadline or a dead worker is its typed status
+/// (`EXT_HOOK_TIMEOUT`, `EXT_WORKER_CRASHED`), as for a metadata gate. Never a publish on its own: the host rechecks.
+#[cfg(feature = "local-launch")]
+fn serve_pre_publish(
+    worker: &mut LocalDevWorker,
+    hook: HookId,
+    body: &[u8],
+) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_candidate(body).map_err(|_| Served::BadRequest)?;
+    let mut user_metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let input = proto::CandidateInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        size: req.size,
+        content_type: utf8(req.content_type)?,
+        user_metadata,
+    };
+    match worker.pre_publish(hook, input, SERVE_INVOKE_DEADLINE) {
+        Ok(answer) => Ok(dev_gate::encode_prepublish_reply(Ok(&answer))),
+        Err(ExtError::HookError) => Ok(dev_gate::encode_prepublish_reply(Err(
+            "the gate answered an author error or an answer of the wrong kind",
+        ))),
+        Err(e) => Err(worker_failed(&e)),
+    }
+}
+
+/// One served `put.inspect` gate (family minor 3, WP-D2-03 task 3): the window is checked against its bound, length
+/// and SHA-256 before the worker sees a byte, then sent as `INVOKE` + `INVOKE_EVENT` + `DATA`; the worker's decision
+/// is the reply. A body that fails any check, or text that is not UTF-8, is `EXT_PROVIDER_UNAVAILABLE`; a missed
+/// deadline or a dead worker is its typed status, as for a metadata gate.
+#[cfg(feature = "local-launch")]
+fn serve_inspect(
+    worker: &mut LocalDevWorker,
+    hook: HookId,
+    body: &[u8],
+) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_inspect(body).map_err(|_| Served::BadRequest)?;
+    if sha256(&req.window).as_slice() != req.window_sha256.as_slice() {
+        return Err(Served::BadRequest);
+    }
+    let mut user_metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let input = proto::InspectInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        size: req.size,
+        content_type: utf8(req.content_type)?,
+        user_metadata,
+    };
+    let window = proto::StreamWindow {
+        offset: req.offset,
+        len: req.len,
+        eos: req.eos,
+        extensions: Default::default(),
+    };
+    let outcome = worker
+        .inspect(hook, input, window, &req.window, SERVE_INVOKE_DEADLINE)
+        .map_err(|e| {
+            if e == ExtError::HookError {
+                Served::BadRequest
+            } else {
+                worker_failed(&e)
+            }
+        })?;
+    dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
+}
+
+/// One served `multipart.part-ready` gate (family minor 4, WP-D2-03 task 3): the part's identity goes to the worker
+/// and its decision is the reply. A body that does not decode (a field the method does not define included), a part
+/// number outside 1..=10000 or text that is not UTF-8 is `EXT_PROVIDER_UNAVAILABLE`; a missed deadline or a dead
+/// worker is its typed status, as for a metadata gate.
+#[cfg(feature = "local-launch")]
+fn serve_part(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_part(body).map_err(|_| Served::BadRequest)?;
+    let input = proto::PartInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        upload_id: utf8(req.upload_id)?,
+        part_number: req.part_number,
+        size: req.size,
+    };
+    let outcome = worker
+        .part_ready(hook, input, SERVE_INVOKE_DEADLINE)
+        .map_err(|e| {
+            if e == ExtError::HookError {
+                Served::BadRequest
+            } else {
+                worker_failed(&e)
+            }
+        })?;
+    dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

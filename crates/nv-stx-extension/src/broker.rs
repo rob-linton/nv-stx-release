@@ -5,5 +5,6 @@
 pub mod allowlist;
 pub mod handles;
 pub mod metrics;
+pub mod receipts;
 pub mod state;
 pub mod webhook;

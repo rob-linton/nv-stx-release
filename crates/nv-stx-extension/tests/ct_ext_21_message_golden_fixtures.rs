@@ -503,6 +503,12 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                     }
                     (Some(R::Prepublish(p)), Some(recv::ResultView::PrePublish(r))) => {
                         assert_eq!(p.metadata.len(), r.entries, "{}", f.name);
+                        let want: Vec<_> = p
+                            .metadata
+                            .iter()
+                            .map(|m| (m.name.as_str(), m.value.as_str()))
+                            .collect();
+                        assert_eq!(r.kept(), want.as_slice(), "{}", f.name);
                     }
                     (Some(R::Ack(_)), Some(recv::ResultView::Ack)) | (None, None) => {}
                     (p, r) => panic!("{}: prost {p:?}, reader {r:?}", f.name),
