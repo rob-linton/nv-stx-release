@@ -39,7 +39,7 @@ use super::peer::ExpectedPeer;
 use super::plan::{PlanError, SpawnPlan};
 use super::policy::{DEFAULT_LIMITS, SandboxPolicy};
 use super::spawn::{SpawnError, exec_in_place};
-use crate::rpc::hello::BrokerOffer;
+use crate::rpc::hello::{BindingConfigOffer, BrokerOffer};
 use crate::rpc::proto;
 use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
@@ -312,6 +312,8 @@ impl UnitWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
+            // WP-D2-02 slice 5: empty, since this call is handed no ReconcileRef (never a made-up one)
+            correlation: Vec::new(),
         };
         let input = proto::MetadataInput {
             user_metadata,
@@ -491,6 +493,9 @@ pub(crate) fn start_checked(
         pinned_digest: pinned,
         launched_digest: digest,
         spawn_nonce: nonce,
+        // WP-D2-02 slice 4: no binding settings reach this launcher yet, so the worker gets `{}` (a configless
+        // binding's settings), as every launcher but local_dev's `launch_configured` does
+        config: BindingConfigOffer::default(),
     };
     // the exec is in place, so HELLO comes from the pid that connected, as the slot uid
     let peer = ExpectedPeer {
@@ -512,6 +517,11 @@ pub(crate) fn start_checked(
         refused_peers,
     })
 }
+
+pub mod launcher;
+
+#[cfg(feature = "systemd-units")]
+pub mod systemd;
 
 #[cfg(test)]
 mod tests;

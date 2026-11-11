@@ -236,8 +236,8 @@ fn config_refused(e: &config::LbConfigError) -> u8 {
 struct Loaded {
     /// The lb's verified identity: the bed's `identity.files`, or a product build's `identity.store`.
     id: admission::Identity,
-    /// The storage session's inputs.
-    inputs: session::Inputs,
+    /// The storage sessions' inputs, one per storage target (E4b); a product start has one.
+    targets: Vec<session::Inputs>,
     /// The `lb.s3` inputs: the bed resolver's certificate, or a product build's endpoint certificate.
     listener: serve::Inputs,
     /// The S3 front end's inputs.
@@ -264,11 +264,12 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let id = loaded(cfg, start.session.uids).map_err(|e| config_refused(&e))?;
     #[cfg(feature = "provider-cp-021")]
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
-    let inputs = session::Inputs::load(cfg).map_err(|e| config_refused(&e))?;
+    // E4b: one set of inputs per storage target (node)
+    let targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
     let listener = listener_inputs(serve::Inputs::load(cfg, id.admission_ref.service.node))?;
     Ok(Loaded {
         id,
-        inputs,
+        targets,
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
@@ -347,7 +348,8 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         .map_err(|e| config_refused(&e))?;
     #[cfg(not(feature = "provider-cp-021"))]
     let _ = bundle;
-    let inputs = session::Inputs::product(cfg, anchors, storage_uid);
+    // E4b: a product start dials its one storage target
+    let targets = vec![session::Inputs::product(cfg, anchors, storage_uid)];
     let listener = listener_inputs(serve::Inputs::endpoint(
         cfg,
         id.admission_ref.service.node,
@@ -355,7 +357,7 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     ))?;
     Ok(Loaded {
         id,
-        inputs,
+        targets,
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
@@ -410,13 +412,17 @@ fn storage_account(
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let Loaded {
         id,
-        inputs,
+        targets,
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
     } = match load(cfg, start) {
         Ok(l) => l,
         Err(code) => return code,
+    };
+    // E4b: one set of inputs per storage target (node); target 0's also carries the META-only sessions
+    let Some(inputs) = targets.first() else {
+        return EXIT_SOFTWARE;
     };
     let notifier = match nv_stx_runtime::notify::Notifier::from_env() {
         Ok(n) => n,
@@ -457,7 +463,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         let mut meta_only = Vec::new();
         let ready = loop {
             let established = tokio::select! {
-                r = session::establish(&id, &inputs, &start.session) => r,
+                r = session::establish(&id, inputs, &start.session) => r,
                 () = stopped(&mut signals) => {
                     notify_stopping(&notifier);
                     tracing::info!("stop signal before the storage session formed");
@@ -481,22 +487,30 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 permit_key_generation = ?ready.permit_key_generation(),
                 "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
             );
+            // E4b: `exec_sessions` sessions on every target (target 0's first is `ready`)
             #[cfg(feature = "provider-cp-021")]
-            for _ in 1..cfg.exec_sessions {
-                match session::establish(&id, &inputs, &start.session).await {
-                    Ok(r) => more.push(r),
-                    Err(e) => {
-                        e.log("start (exec pool)");
-                        return e.exit_code();
+            for (t, ins) in targets.iter().enumerate() {
+                let n = if t == 0 { 1 } else { 0 };
+                for _ in n..cfg.exec_sessions {
+                    match session::establish(&id, ins, &start.session).await {
+                        Ok(r) => more.push((t, r)),
+                        Err(e) => {
+                            e.log("start (exec pool)");
+                            return e.exit_code();
+                        }
                     }
                 }
             }
             #[cfg(feature = "provider-cp-021")]
-            for _ in 0..meta_sessions(cfg.exec_sessions) {
-                match session::establish_as(&id, &inputs, &start.session, session::SessionKind::Meta)
+            // E4b: the META-only sessions spread over every target in turn (any node serves META once E4c lets a
+            // pool-less node do so), so one node down leaves META on the others
+            for m in 0..meta_sessions(cfg.exec_sessions) as usize {
+                let t = m % targets.len().max(1);
+                let ins = targets.get(t).unwrap_or(inputs);
+                match session::establish_as(&id, ins, &start.session, session::SessionKind::Meta)
                     .await
                 {
-                    Ok(r) => meta_only.push(r),
+                    Ok(r) => meta_only.push((t, r)),
                     Err(e) => {
                         e.log("start (META sessions)");
                         return e.exit_code();
@@ -579,32 +593,36 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 let _ = rx.wait_for(|s| *s).await;
             };
             let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
-            let mut members = vec![pipeline::exec::ExecClient::new(client.clone(), exec)];
+            let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
             let mut metas = vec![client];
+            // E4b: each session task's target, so a lost session is re-established on its own node
+            let mut task_target = vec![0];
             // each session's task on the runtime's workers (b1 GET c32: polled inline here, all 32 shared this one
             // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
             let mut tasks = vec![tokio::spawn(task)];
-            for r in more {
+            for (target, r) in more {
                 let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
-                members.push(pipeline::exec::ExecClient::new(c.clone(), e));
+                members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
                 metas.push(c);
                 tasks.push(tokio::spawn(t));
+                task_target.push(target);
             }
-            let Some(pool) = pipeline::exec::ExecPool::new(members) else {
+            let Some(pool) = pipeline::exec::ExecPool::with_targets(members) else {
                 return EXIT_SOFTWARE;
             };
-            tracing::info!(sessions = pool.len(), "exec pool serving");
+            tracing::info!(sessions = pool.len(), targets = pool.targets(), "exec pool serving");
             // META calls are spread over the META-only sessions in turn (over every session when there are none):
             // storage answers them one at a time per session
             let n_exec = pool.len();
             let shared = meta_only.is_empty();
             if !shared {
                 metas = Vec::with_capacity(meta_only.len());
-                for r in meta_only {
+                for (target, r) in meta_only {
                     // a META-only session's exec keys are never used
                     let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                     metas.push(c);
                     tasks.push(tokio::spawn(t));
+                    task_target.push(target);
                 }
             }
             tracing::info!(sessions = metas.len(), shared, "META sessions serving");
@@ -615,8 +633,18 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
-            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
-            let (me, ins, params) = (&id, &inputs, &start.session);
+            // WP-D3-20 task 1: held here so the orderly end below seals `final` (SEAM-25 §3.9 rule 3)
+            let metering = front.metering.clone();
+            // the connection tasks outlive the accept loop, so the orderly end can join them before the seal
+            let mut connections = tokio::task::JoinSet::new();
+            let serving = serve::run(
+                bound,
+                listener.acceptor.clone(),
+                start.serve,
+                Some(front),
+                &mut connections,
+            );
+            let (me, ins, params) = (&id, &targets, &start.session);
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
             // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
@@ -687,7 +715,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         tokio::select! {
                             r = tokio::time::timeout(
                                 SESSION_ATTEMPT_BUDGET,
-                                session::establish_as(me, ins, params, kind),
+                                session::establish_as(
+                                    me,
+                                    task_target.get(i).and_then(|t| ins.get(*t)).unwrap_or(inputs),
+                                    params,
+                                    kind,
+                                ),
                             ) => match r {
                                 Ok(Ok(r)) => break Some(r),
                                 Ok(Err(e)) => e.log("re-establish"),
@@ -742,19 +775,34 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 stop.await;
                 let _ = stop_tx.send(true);
             };
-            tokio::pin!(supervise, serving, stop_all);
-            let mut stopping = false;
-            loop {
-                tokio::select! {
-                    h = &mut supervise => break h,
-                    never = &mut serving => match never {},
-                    () = &mut stop_all, if !stopping => stopping = true,
+            // the accept loop lives in this block only: its end closes lb.s3, so nothing is accepted after it
+            let h = {
+                tokio::pin!(supervise, serving, stop_all);
+                let mut stopping = false;
+                loop {
+                    tokio::select! {
+                        h = &mut supervise => break h,
+                        never = &mut serving => match never {},
+                        () = &mut stop_all, if !stopping => stopping = true,
+                    }
                 }
-            }
+            };
+            // the producer's epoch ends gracefully with the process: every connection task ended, then one `final`
+            // checkpoint per namespace seen (review HIGH: sealed while connections still ran, a late count was lost)
+            let _final = serve::close(&mut connections, metering.as_deref()).await;
+            h
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {
-            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, None);
+            // no producer without CP-021: dropping the set at the end aborts every connection
+            let mut connections = tokio::task::JoinSet::new();
+            let serving = serve::run(
+                bound,
+                listener.acceptor.clone(),
+                start.serve,
+                None,
+                &mut connections,
+            );
             tokio::select! {
                 h = session::hold(ready, stop) => h,
                 never = serving => match never {},
@@ -832,6 +880,10 @@ struct FrontInputs {
     /// WP-D0-11 PR-2b: the admitted stage spool directory (dev trust domain only), if configured.
     #[cfg(feature = "bed-file-identity")]
     stage_spool: Option<std::path::PathBuf>,
+    /// WP-D3-20 task 1: the admitted producer assignment (dev trust domain only) and the directory of its epoch
+    /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
+    #[cfg(feature = "bed-file-identity")]
+    metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
     /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
     clock: pipeline::HeadClock,
     config_generation: core::num::NonZeroU64,
@@ -841,6 +893,8 @@ struct FrontInputs {
     direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
     /// RDMA R3: the same provider, for a cuObject PutObject's RDMA_READ (dev-only); `None` keeps the 501.
     direct_read: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
+    /// S2.7: PutObject's put.admit gate; `None` is the zero-plugin host.
+    gate: Option<std::sync::Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
 }
 
 #[cfg(feature = "provider-cp-021")]
@@ -880,6 +934,30 @@ impl FrontInputs {
                 }
             }
         });
+        // WP-D3-20 task 1: the producer, only with an installed ProducerId (SEAM-25 owner ruling B2); metering is
+        // disabled, so a producer that cannot start is a warning and the lb serves (and counts) without it
+        #[cfg(feature = "bed-file-identity")]
+        let metering = self.metering.as_ref().and_then(|(m, dir)| {
+            match pipeline::metering::LbMetering::open(*m, dir, Some(self.clock)) {
+                Ok(lm) => {
+                    let lm = std::sync::Arc::new(lm);
+                    let period = std::time::Duration::from_millis(
+                        u64::try_from(nv_stx_billing::producer::CHECKPOINT_PERIOD_MS).unwrap_or(60_000),
+                    );
+                    match lm.spawn_period(period) {
+                        Ok(()) => Some(lm),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "lb metering: the period task cannot start; the lb serves without a producer");
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, dir = ?dir, "lb metering: the producer cannot start; the lb serves without it");
+                    None
+                }
+            }
+        });
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
@@ -896,17 +974,33 @@ impl FrontInputs {
             exec: Some(exec),
             direct: self.direct,
             direct_read: self.direct_read,
+            gate: self.gate,
             stage: pipeline::stage::LbStage {
                 meters,
                 #[cfg(feature = "bed-file-identity")]
                 _spool: spool,
             },
+            #[cfg(feature = "bed-file-identity")]
+            metering,
+            // a product build has no producer assignment input (SEAM-25 owner ruling B2)
+            #[cfg(not(feature = "bed-file-identity"))]
+            metering: None,
             warns: &pipeline::warn_gate::PRE_AUTH,
             #[cfg(test)]
             probe: pipeline::Probe::default(),
         }
     }
 }
+
+/// What [`bed_front`] admits: the clock, the endpoint directory, the stage spool and the producer assignment with its
+/// state directory.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+type BedFront = (
+    pipeline::HeadClock,
+    pipeline::EndpointDirectory,
+    Option<std::path::PathBuf>,
+    Option<(config::MeteringConfig, std::path::PathBuf)>,
+);
 
 /// The bed's head-time inputs: the bed clock (refused outside a dev trust domain, SEAM-06 OD-LK-25), the endpoint
 /// directory file (SEAM-03 OD-MD-29) and the stage spool, each on a dev trust domain only.
@@ -915,14 +1009,7 @@ fn bed_front(
     cfg: &config::LbConfig,
     id: &admission::Identity,
     start: &Start,
-) -> Result<
-    (
-        pipeline::HeadClock,
-        pipeline::EndpointDirectory,
-        Option<std::path::PathBuf>,
-    ),
-    config::LbConfigError,
-> {
+) -> Result<BedFront, config::LbConfigError> {
     let trust_domain = id.peers.trust_domain.as_str();
     #[cfg(test)]
     let trust_domain = start.trust_domain.unwrap_or(trust_domain);
@@ -941,11 +1028,22 @@ fn bed_front(
         .as_deref()
         .map(|p| pipeline::stage::admit(p, trust_domain))
         .transpose()?;
+    // WP-D3-20 task 1: likewise the bed's producer assignment; its epoch counter lives under the runtime directory
+    let metering = cfg
+        .metering
+        .map(|m| pipeline::metering::admit(m, trust_domain))
+        .transpose()?
+        .map(|m| (m, pipeline::metering::bed_state_dir(&cfg.runtime_dir)));
     tracing::info!(
         endpoints = endpoints.len(),
         "S3 front end: endpoint directory loaded (bed fixture, OD-MD-29)"
     );
-    Ok((pipeline::HeadClock::Bed(clock), endpoints, stage_spool))
+    Ok((
+        pipeline::HeadClock::Bed(clock),
+        endpoints,
+        stage_spool,
+        metering,
+    ))
 }
 
 /// A product build's head-time inputs (S1.23): the synchronised kernel clock (`SyncedClock`, SEAM-06 OD-LK-25
@@ -983,7 +1081,7 @@ fn front_end_inputs(
     #[cfg(not(feature = "bed-file-identity"))] door: ProductDoor<'_>,
 ) -> Result<FrontInputs, config::LbConfigError> {
     #[cfg(feature = "bed-file-identity")]
-    let (clock, endpoints, stage_spool) = bed_front(cfg, id, start)?;
+    let (clock, endpoints, stage_spool, metering) = bed_front(cfg, id, start)?;
     #[cfg(not(feature = "bed-file-identity"))]
     let (clock, endpoints) = product_front(cfg, id, start, door);
     let config_generation =
@@ -1019,12 +1117,48 @@ fn front_end_inputs(
         endpoints,
         #[cfg(feature = "bed-file-identity")]
         stage_spool,
+        #[cfg(feature = "bed-file-identity")]
+        metering,
         clock,
         config_generation,
         cluster,
         direct,
         direct_read,
+        gate: put_admit_gate(cfg)?,
     })
+}
+
+/// S2.7: PutObject's put.admit gate. A `dev-worker` build with a `[dev_worker]` table: the worker supervisor's gate over
+/// that executable (local-development launch, never isolation evidence), whose launcher thread must start before
+/// anything is served (exit 78 otherwise). Every other build or config: `None`, the zero-plugin host (the product
+/// start of S1.23 included: `dev-worker` implies `bed-file-identity`).
+#[cfg(feature = "provider-cp-021")]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "a build without dev-worker never refuses here"
+)]
+fn put_admit_gate(
+    cfg: &config::LbConfig,
+) -> Result<
+    Option<std::sync::Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
+    config::LbConfigError,
+> {
+    #[cfg(feature = "dev-worker")]
+    if let Some(w) = &cfg.dev_worker {
+        let g = pipeline::put_admit::supervised_gate(w).map_err(|e| {
+            tracing::error!(error = %e, exe = ?w.exe, "dev_worker: the worker supervisor did not start");
+            config::field("dev_worker", "the worker supervisor did not start")
+        })?;
+        tracing::warn!(
+            exe = ?w.exe,
+            "dev_worker: PutObject runs put.admit on a supervised worker (local-development launch, never isolation \
+             evidence)"
+        );
+        return Ok(Some(g));
+    }
+    #[cfg(not(feature = "dev-worker"))]
+    let _ = cfg;
+    Ok(None)
 }
 
 /// The adapter (with its cuObject flags) and the provider's writer and reader halves (RDMA R2, R3).

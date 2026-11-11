@@ -91,6 +91,10 @@ pub(crate) struct LoginState {
     bound: AtomicBool,
     /// Added to the host clock: moved only by tests.
     skew_ms: AtomicU64,
+    /// The throttle's monotonic instant when frozen (tests only; `None` reads the host clock), so a throttle test never
+    /// depends on how long the test runs.
+    #[cfg(test)]
+    frozen: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for LoginState {
@@ -110,6 +114,23 @@ impl LoginState {
             throttled: Mutex::new(RefusalFold::default()),
             bound: AtomicBool::new(false),
             skew_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            frozen: Mutex::new(None),
+        }
+    }
+    /// The throttle's monotonic instant: the host clock (in tests, the frozen instant when one is set).
+    fn mono(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = self.frozen.lock().ok().and_then(|f| *f) {
+            return t;
+        }
+        Instant::now()
+    }
+    /// Freezes the throttle's clock at `at` (tests only).
+    #[cfg(test)]
+    pub(crate) fn freeze_throttle_clock(&self, at: Instant) {
+        if let Ok(mut f) = self.frozen.lock() {
+            *f = Some(at);
         }
     }
     /// Records that the socket is bound.
@@ -132,6 +153,18 @@ impl LoginState {
             .lock()
             .map(|cs| cs.iter().filter(|c| c.uid == uid && !c.consumed).count())
             .unwrap_or(0)
+    }
+    /// Whether a session attempt naming `key_id` from `uid` would be throttled at monotonic instant `at`, keyed exactly
+    /// as [`session`] keys it (tests: the throttle's state at a chosen instant, independent of how long the test ran).
+    #[cfg(test)]
+    pub(crate) fn throttled_at(&self, key_id: &str, uid: u32, at: Instant) -> bool {
+        let (key, source) = (throttle_key(key_id), uid_source(uid));
+        let Ok(attempt) = Attempt::recovery(&key, &source, LoginChannel::LocalSocket) else {
+            return false;
+        };
+        self.limiter
+            .as_ref()
+            .is_some_and(|l| l.check(&attempt, at).is_err())
     }
 }
 
@@ -165,6 +198,12 @@ pub(crate) fn now_ms(host: &ClaimHost) -> u64 {
 /// [`crate::mgmt::session::source_key`]'s address forms (SEAM-21 `SourceKey` `UnixUid` is owed).
 pub(crate) fn uid_source(uid: u32) -> Vec<u8> {
     [&[0x75u8][..], &uid.to_be_bytes()].concat()
+}
+
+/// The throttle's key of a session attempt naming `key_id`: the parsed key's digest, or, for a `key_id` that does not
+/// parse (it matches no key), the digest of its text.
+fn throttle_key(key_id: &str) -> [u8; 32] {
+    rp::parse_key_id(key_id).unwrap_or_else(|| sha256(key_id.as_bytes()))
 }
 
 fn malformed() -> Reply {
@@ -273,13 +312,13 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
     };
     // a key_id that does not parse matches no key; its text still keys the throttle
     let parsed = rp::parse_key_id(&req.key_id);
-    let key_digest = parsed.unwrap_or_else(|| sha256(req.key_id.as_bytes()));
+    let key_digest = throttle_key(&req.key_id);
     let source = uid_source(uid);
     let Ok(attempt) = Attempt::recovery(&key_digest, &source, LoginChannel::LocalSocket) else {
         return Reply::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     };
     // the SEAM-14 §3.5.1 throttle: per (recovery key, source) only, checked before anything is consumed or verified
-    if let Err(t) = limiter.check(&attempt, Instant::now()) {
+    if let Err(t) = limiter.check(&attempt, host.recovery.login.mono()) {
         tracing::info!(
             f.uid = uid,
             "recovery login throttled on agent.recovery.local"
@@ -345,7 +384,7 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
         // SEAM-14 INV-AUZ-41: an attempt without a live challenge of this uid cannot succeed, so it is not counted;
         // counting it would let junk flush the bounded table
         if counted {
-            let _ = limiter.record_failure(&attempt, Instant::now());
+            let _ = limiter.record_failure(&attempt, host.recovery.login.mono());
         }
         tracing::info!(
             f.uid = uid,
@@ -354,7 +393,7 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
         );
         return Reply::LoginFailed { reason };
     };
-    limiter.record_success(&attempt, Instant::now());
+    limiter.record_success(&attempt, host.recovery.login.mono());
     issue(host, &req.key_id, &k, principal, policy_generation, now, rq)
 }
 
@@ -644,7 +683,9 @@ pub(crate) fn refused_event(
 
 fn fold_of(host: &ClaimHost, r: LoginRefusal) -> &Mutex<RefusalFold<Vec<u8>>> {
     match r {
-        LoginRefusal::Failed => &host.recovery.login.failed,
+        // a recovery login never refuses with ProviderUnavailable (no sign-in provider on agent.recovery.local); if
+        // it did, it is a failed login, as session_audit records it (MGT_SESSION_LOGIN_FAILED)
+        LoginRefusal::Failed | LoginRefusal::ProviderUnavailable => &host.recovery.login.failed,
         LoginRefusal::Throttled => &host.recovery.login.throttled,
     }
 }
@@ -709,6 +750,8 @@ pub(crate) fn flush(host: &ClaimHost) -> usize {
         let reason = match r {
             LoginRefusal::Failed => auz::AUZ_LOGIN_FAILED,
             LoginRefusal::Throttled => auz::AUZ_RATE_LIMITED,
+            // not iterated: the failed fold holds it (fold_of)
+            LoginRefusal::ProviderUnavailable => auz::AUZ_PROVIDER_UNAVAILABLE,
         };
         for (source, suppressed) in held {
             match write_refused(host, r, &source, suppressed, reason) {
