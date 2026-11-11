@@ -1,0 +1,7 @@
+# HOST_RESULT body (WP-D2-02 slice 5): the answer to host-call-state-cas.hex when the key was at version 1: status ""
+# (OK, field 1 at its default and so absent), value a StateCasValue: swapped, new version 2
+# message: HostResult
+# expect: ok
+12 04                    # field 2 value (StateCasValue), length 4
+08 01                    #   field 1 swapped true
+10 02                    #   field 2 version 2

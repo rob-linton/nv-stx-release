@@ -550,6 +550,16 @@ def validate_member(name, m):
         need(m.get("role_set", 0) in (1, 2, 3), "details.role_set")
     elif name == "tel_audit_refusal_ceiling_reached":
         need(m.get("ceiling", 0) >= 1, "details.ceiling")
+    elif name == "tel_observability_config_changed":
+        # S4.22 S1, from the proto's field comments: from may be 0 (no configuration yet), to above it, the
+        # document's SHA-256 as lowercase hex, at most 16 sinks and no more audit sinks than sinks
+        common_ok(m.get("common"))
+        need(m.get("to_generation", 0) > m.get("from_generation", 0), "details.to_generation")
+        h = m.get("document_sha256", "")
+        need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.document_sha256")
+        n = m.get("sink_count", 0)
+        need(n <= 16, "details.sink_count")
+        need(m.get("audit_sink_count", 0) <= n, "details.audit_sink_count")
     elif name == "mgt_recovery_policy_set":
         # WP-D1-18 D118a-R5: generation +1 (from 0 = none); 1..8 packed 32-byte SHA-256 key IDs, never key bytes
         common_ok(m.get("common"))
@@ -844,6 +854,9 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
 K_CEILING = 0x000C0002  # #1259: tel.audit.refusal_ceiling_reached (nv-stx3's ruling)
+# S4.22 S1: PUT /v1/system/observability/config's J1 record, action 81 = system.observability.config.update (SEAM-17
+# MGT audit_code, renumbered from 25 by the owner's ruling of 11 November 2026)
+K_OBS_CONFIG_CHANGED, SYSTEM_OBSERVABILITY_CONFIG_UPDATE = 0x000C0003, 81
 K_CREDENTIAL_ROTATED = 0x0007000B  # C1c: mgt.credential.rotated (nv-stx7's ruling, nv-stx3's code)
 K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
 SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
@@ -1355,6 +1368,17 @@ def goldens():
         "common": common("system.trust.update", origin=1), "from_generation": 5, "to_generation": 6,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release"}}
     g["kind-mgt-trust-updated"] = ev
+    # S4.22 S1: a node.admin session applies the node's first export-sink configuration (generation 0 to 1; two sinks,
+    # one carrying audit), in the 0x80B0 batch: the node's observability_config as the target, no resource ID; details
+    # the SHA-256 of the exact document as lowercase hex and the counts, never a sink's name or endpoint
+    ev = base(62, K_OBS_CONFIG_CHANGED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_OBSERVABILITY_CONFIG_UPDATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "observability_config"})
+    ev["details"] = {"tel_observability_config_changed": {
+        "common": common("system.observability.config.update", origin=1), "from_generation": 0, "to_generation": 1,
+        "document_sha256": "fedcba9876543210" * 4, "sink_count": 2, "audit_sink_count": 1}}
+    g["kind-tel-observability-config-changed"] = ev
     # S1.6 S6-R27 (C4): node-root reprovisions over agent.admin.local (action 12 = local.trust.reprovision, origin
     # local socket) from the highest readable generation 5 to 7, skipping one record whose generation was unreadable
     ev = base(45, K_TRUST_REPROVISIONED)
@@ -1837,6 +1861,13 @@ def refusals(g):
            lambda e: e["details"][irw].update(mode=3))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
+    # S4.22 S1: the generation never stays or goes back, and the audit sinks are a subset of the sinks
+    mutate("refuse-observability-generation-not-greater", "kind-tel-observability-config-changed",
+           "Invalid(details.to_generation)",
+           lambda e: e["details"]["tel_observability_config_changed"].update(from_generation=1))
+    mutate("refuse-observability-more-audit-sinks-than-sinks", "kind-tel-observability-config-changed",
+           "Invalid(details.audit_sink_count)",
+           lambda e: e["details"]["tel_observability_config_changed"].update(audit_sink_count=3))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
            lambda e: e["source"]["live"].update(node_id=NODE, console_id=b""))
     mutate("refuse-c1-source-both-ids", "console-mgt-session-created", "Invalid(source)",

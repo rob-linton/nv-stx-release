@@ -757,6 +757,7 @@ fn a_get_key_request_verifies_to_its_op_and_reads_and_an_assertion_for_another_o
     let get_body = wire::GetKeyBody {
         key_id: kid_a().as_bytes().to_vec(),
         after_version: 1,
+        sub_op: wire::KEY_QUERY_GET,
     }
     .encode_body()
     .unwrap()
@@ -801,6 +802,62 @@ fn a_get_key_request_verifies_to_its_op_and_reads_and_an_assertion_for_another_o
         ]
     );
     assert_eq!(bed.rec(3), before);
+}
+
+/// Op 0x0228 `ListKeys` through the same verifier (SEAM-22 §3.19, read-only). DENY: an assertion minted for a `GetKey`
+/// body (the same op code) attached to a `ListKeys` body is `OpDigestMismatch`, so a grant to read one lineage never
+/// lists the namespace. ALLOW: the assertion minted over the `ListKeys` body verifies to [`AdminAction::ListKeys`], and
+/// [`handle_admin`] lists namespace A's one lineage, never namespace B's.
+#[test]
+fn a_list_keys_request_verifies_to_its_op_and_a_get_key_assertion_is_refused() {
+    let mut bed = Bed::new("wire-list-keys");
+    let pki = Pki::storage("wire-list-keys-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let body_of = |b: wire::GetKeyBody| b.encode_body().unwrap().to_vec();
+    let list_body = body_of(wire::GetKeyBody {
+        key_id: Vec::new(),
+        after_version: 0,
+        sub_op: wire::KEY_QUERY_LIST,
+    });
+    let get_body = body_of(wire::GetKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        after_version: 0,
+        sub_op: wire::KEY_QUERY_GET,
+    });
+    let list_request = |a: &KmsAdminAssertion| {
+        let mut m = request_msg(sign(&pki.key, pki.chain(), a), list_body.clone(), scope_a());
+        m.op = wire::OP_GET_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+
+    // DENY: the GetKey assertion on the ListKeys body
+    let mut get_bound = assertion(&get_body);
+    get_bound.op = 0x0228;
+    refused_as(
+        verify_admin_request(&list_request(&get_bound), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::OpDigestMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+
+    // ALLOW
+    let mut a = assertion(&list_body);
+    a.op = 0x0228;
+    let verified = verify_admin_request(&list_request(&a), &e, &mut replay).unwrap();
+    assert_eq!(
+        verified.op(),
+        &AdminAction::ListKeys(ListKeysOp { after: None })
+    );
+    let AdminOutcome::Keys(list) =
+        handle_admin(bed.store.as_mut().unwrap(), verified, &fresh_software).unwrap()
+    else {
+        panic!("not a key list");
+    };
+    let ids: Vec<KeyId> = list.keys.iter().map(|k| k.key_id).collect();
+    assert_eq!(ids, vec![kid_a()]);
+    assert!(!list.more);
 }
 
 /// Op 0x0222's admitted nonce is persisted on both paths (SEAM-14 OD-AUZ-27, owner decision 9 Nov 2026, amended):

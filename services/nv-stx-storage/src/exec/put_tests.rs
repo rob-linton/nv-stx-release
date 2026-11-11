@@ -6523,6 +6523,7 @@ mod bed_rerun {
                             commit_id: tid(0x65),
                             handoff_event_id: tid(0x66),
                             now_ns: 0,
+                            removed_event_id: None,
                             withdraw: &[],
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
@@ -6642,6 +6643,7 @@ mod bed_rerun {
                         generation: p.put.generation,
                         commit_id: tid(0x65),
                         handoff_event_id: tid(0x66),
+                        removed_event_id: None,
                         now_ns: 0,
                         versioning: None,
                         marker_generation: None,
@@ -6871,6 +6873,7 @@ mod bed_rerun {
                         generation,
                         commit_id: commit,
                         handoff_event_id: tid(0x66),
+                        removed_event_id: None,
                         now_ns: 0,
                         versioning: None,
                         marker_generation: None,
@@ -11043,7 +11046,13 @@ mod put_inspect_w2 {
     fn a_veto_or_a_failed_gate_abandons_the_put_at_w2() {
         let r = || BoundedReason::new("virus");
         let cases = [
-            (Ok(GateOutcome::Deny { reason: r() }), ext::EXT_HOOK_DENIED),
+            (
+                Ok(GateOutcome::Deny {
+                    reason: r(),
+                    code: None,
+                }),
+                ext::EXT_HOOK_DENIED,
+            ),
             // as for put.admit (`put_admit::gate_failure`): a hook error, an oversize window included, is unavailable
             (Err(ExtError::HookError), ext::EXT_PROVIDER_UNAVAILABLE),
             (Err(ExtError::HookTimeout), ext::EXT_HOOK_TIMEOUT),
@@ -11164,6 +11173,7 @@ mod put_inspect_w2 {
             (
                 Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("empty objects refused"),
+                    code: None,
                 }),
                 ext::EXT_HOOK_DENIED,
             ),
@@ -11247,6 +11257,7 @@ mod put_inspect_w2 {
         }
         let veto = Ok(GateOutcome::Deny {
             reason: BoundedReason::new("virus"),
+            code: None,
         });
         assert_eq!(through(veto, true), (Err(ext::EXT_HOOK_DENIED), 0, 1));
         // XO HIGH (fail closed): a failed HELLO or an impostor on the provider socket is ProviderUnavailable, and an
@@ -11385,6 +11396,7 @@ mod part_ready_gate {
             (
                 Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("part too small"),
+                    code: None,
                 }),
                 true,
                 ext::EXT_HOOK_DENIED,
