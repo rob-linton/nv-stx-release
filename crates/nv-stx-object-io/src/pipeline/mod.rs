@@ -37,6 +37,7 @@ pub mod get;
 pub mod health;
 pub mod legal_hold;
 pub(crate) mod manifest_walk;
+pub(crate) mod metering_event;
 pub mod multipart;
 #[cfg(test)]
 pub(crate) mod paged_manifest_fixture;
@@ -51,6 +52,7 @@ pub mod stage;
 pub mod tagging;
 // S4.6 slice 2: the publication coupling of a bucket's versioning (SEAM-05 destructive_gate)
 pub mod versioning;
+pub(crate) mod withdrawn_audit;
 pub mod write;
 pub mod writer_lock;
 pub mod writer_lock_events;

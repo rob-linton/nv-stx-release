@@ -967,7 +967,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 53 = S1.6 task 5's six routes (47 + 6)
     // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
     // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
-    assert_eq!(ops.len(), 57, "the routes this host serves: {ops:?}");
+    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
+    assert_eq!(ops.len(), 58, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
@@ -6614,6 +6615,140 @@ fn system_observability_config_needs_node_admin() {
     assert_eq!((status, body.as_str()), (200, want));
     assert!(head.contains("etag: \"1\"\r\n"), "{head}");
     assert_eq!(config_records(&disk_frames(&d.0)).len(), 1);
+}
+
+/// `GET /v1/system/observability/alerts` as `nv-stxctl system observability alerts` sends it, on `authority`.
+fn alerts_get_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let rq = nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::observability::ALERTS_PATH,
+        "node:7443",
+        t,
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    ask_on(h, authority, rq.as_bytes())
+}
+
+/// S4.22 S6, `GET /v1/system/observability/alerts` (security-relevant: node authority, node.admin only):
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`; the claim's restricted session and an
+///   authenticated node account without node.admin are 403 `AUZ_DENIED`; the node.admin token on the `Cluster` listener
+///   is 503 `AUZ_DEPENDENCY_UNAVAILABLE`. No denied body names an alert. A query is 422 `MGT_FIELD_INVALID`.
+/// - ALLOW: node.admin gets 200 with exactly the three built-in alerts in order: `AuditReserveLow` `ok` over a fresh
+///   journal (tier normal) with a `since`, and `AuditExportLag` and `TelemetryCoverageIncomplete` `not_evaluated` with a
+///   null `since`, never `ok`. A second read keeps the same `since`.
+#[test]
+fn system_observability_alerts_needs_node_admin_and_lists_the_three_builtins() {
+    let d = tmp("obs-alerts-auz");
+    let (h, _, restricted, j) = obs_host(&d.0, 74);
+    let no_alert_echo = |body: &str| {
+        assert!(
+            !body.contains("AuditReserveLow") && !body.contains("not_evaluated"),
+            "no alert in a refusal: {body}"
+        );
+    };
+    // DENY: no session
+    let (status, head, body) = alerts_get_on(&h, Authority::Node, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_alert_echo(&body);
+    // DENY: the claim's restricted session
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: an authenticated node account with no role
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    seed_account(&dj, "viewer", &[], 0x75);
+    drop(h);
+    let h = obs_host_on(&j, 74);
+    let viewer = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&viewer));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let admin2 = login(&h, "admin");
+    let (status, _, body) = alerts_get_on(&h, Authority::Cluster, Some(&admin2));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_alert_echo(&body);
+    // DENY: a query
+    let rq = nv_stx_mgmt_api::health::get_request(
+        &format!(
+            "{}?state=firing",
+            nv_stx_mgmt_api::observability::ALERTS_PATH
+        ),
+        "node:7443",
+        Some(&admin2),
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    let (status, _, body) = ask_on(&h, Authority::Node, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+
+    // ALLOW: node.admin reads the three built-ins
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200, "{body}");
+    let v: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&body).unwrap();
+    let got: Vec<(&str, &str)> = v
+        .alerts
+        .iter()
+        .map(|a| {
+            (
+                a.name.as_str(),
+                match a.state {
+                    nv_stx_mgmt_api::observability::AlertState::Firing => "firing",
+                    nv_stx_mgmt_api::observability::AlertState::Ok => "ok",
+                    nv_stx_mgmt_api::observability::AlertState::NotEvaluated => "not_evaluated",
+                },
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("AuditReserveLow", "ok"),
+            ("AuditExportLag", "not_evaluated"),
+            ("TelemetryCoverageIncomplete", "not_evaluated"),
+        ]
+    );
+    assert!(v.alerts[0].since.is_some(), "{body}");
+    assert!(v.alerts[0].detail.contains("tier normal"), "{body}");
+    assert!(v.alerts[1..].iter().all(|a| a.since.is_none()), "{body}");
+    // the wire words, as a client reads them
+    assert!(
+        body.contains(r#""state":"not_evaluated","since":null"#),
+        "{body}"
+    );
+    let (status, _, again) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200);
+    let again: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&again).unwrap();
+    assert_eq!(again.alerts[0].since, v.alerts[0].since);
 }
 
 /// S4.22 S1 ALLOW, read back by the independent reader: node.admin's first apply (no If-Match) is 200 ETag "1", and the

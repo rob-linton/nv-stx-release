@@ -162,8 +162,13 @@ pub(crate) fn manifest(kind: &str, class: &str, entrypoint: &str, fs: &[F]) -> V
 
 /// Stages `fs` and the manifest the agent would keep, as the agent lays them out (directories 0750, files 0640).
 fn stage_as(b: &Bed, m: &[u8], fs: &[F]) -> ArtifactDigest {
+    stage_in(&b.state, m, fs)
+}
+
+/// [`stage_as`] below the state directory `state` (`<root>/var/lib/nv-stx`), whose `packages/staged/` exists.
+pub(crate) fn stage_in(state: &Path, m: &[u8], fs: &[F]) -> ArtifactDigest {
     let d = artifact_digest(m);
-    let staged = b.state.join("packages/staged");
+    let staged = state.join("packages/staged");
     let tree = staged.join(d.to_string());
     for (p, bytes, _) in fs {
         let f = tree.join(p);

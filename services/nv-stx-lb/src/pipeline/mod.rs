@@ -69,6 +69,7 @@ mod delete_objects;
 pub(crate) mod direct;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
+pub(crate) mod holder_hint;
 mod legal_hold;
 mod list;
 mod list_buckets;
@@ -242,6 +243,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The bucket IDs PutObject's read #1 answered, so a later PutObject reads the policy state once
     /// (authz::BucketHints; never authority).
     pub(crate) bucket_hints: authz::BucketHints,
+    /// E4 (a): the storage instance that last held each GET key, on a multi-target pool (`holder_hint`).
+    pub(crate) holder_hints: holder_hint::HolderHints,
     /// The grant cache and its fetch front (D4).
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.

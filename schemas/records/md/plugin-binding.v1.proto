@@ -32,6 +32,9 @@ message PluginBinding {
   reserved 15 to 31;                   // the remaining SEAM-16 §3.8 fields (selectors, input_policy, output,
                                        // config_generation/config_ref, limits, replay_policy, capabilities_effective,
                                        // processing_revision, revocation_floor), added append-only
+  optional bytes settings = 32;        // C2: the binding's settings values, RFC 8785 canonical JSON of one object,
+                                       // 2..=16,384 bytes, never under a configless schema_digest; present exactly
+                                       // when the value header's required_caps names md.binding-settings (0x0004)
 }
 
 // One hook subscription of a binding (SEAM-16 §3.8 `subscriptions[]`, §3.9.1 modes).

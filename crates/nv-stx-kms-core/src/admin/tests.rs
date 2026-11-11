@@ -1505,7 +1505,7 @@ fn inproc_a_nonce_that_cannot_be_written_refuses_dependency_unavailable_and_appl
 // ---- op 0x0222 RevokeKey -------------------------------------------------------------------------------------
 
 /// A custody rule that makes no rotation successor.
-fn no_successor(_: &KeyVersionRecord) -> Option<VersionCreate> {
+fn no_successor(_: &KeyVersionRecord, _: &KeyRef) -> Option<VersionCreate> {
     None
 }
 
@@ -1514,7 +1514,7 @@ const ROTATED_BLOB: [u8; 40] = [0x5a; 40];
 
 /// A custody rule that makes a fresh software successor (the oracle: its blob is [`ROTATED_BLOB`], never the
 /// current version's).
-fn fresh_software(cur: &KeyVersionRecord) -> Option<VersionCreate> {
+fn fresh_software(cur: &KeyVersionRecord, _next: &KeyRef) -> Option<VersionCreate> {
     Some(VersionCreate {
         material: KeyMaterialRef::Software {
             blob: ROTATED_BLOB.to_vec(),

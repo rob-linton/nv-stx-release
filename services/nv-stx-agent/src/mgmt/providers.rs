@@ -7,7 +7,10 @@
 //! or revoked (`nv_stx_config::provider_run::stops`; activating excepted) (or
 //! whose installations, none ever active, are all removed) leaves supervision and, while its socket unit still listens,
 //! gets the helper's `UnitControl Stop` bound to that record (S2.2 task 5d-b; [`ProviderSet::stop_unwanted`]); an
-//! unreadable journal stops nothing, and an instance with no record is never stopped by this path. For each run-set
+//! unreadable journal stops nothing, and an instance with no record is never stopped by this path. A revoked deciding
+//! record is stopped by the revoke's `mode` (S2.2 M3, [`ProviderSet::note_revoke`]): `drain` sends `SHUTDOWN` on the
+//! live session and waits up to [`REVOKE_DRAIN_GRACE`] for it to close before the Stop; `cancel`, or no mode in this
+//! process (a restart, a revoke older than this code), stops at once (fail closed). For each run-set
 //! instance, a dedicated
 //! thread derives the instance's admitted release `<d>` (S1.18 slice 2a, R-D: the name of the `releases/<d>`
 //! directory `installations/<instance>/active` resolves to, by the one rule shared with the helper,
@@ -46,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_config::bootstrap::Providers;
 use nv_stx_config::helper::HostedInstance;
+use nv_stx_config::installation_record::Teardown;
 use nv_stx_config::provider_run::{self, RunSource};
 use nv_stx_extension_api::provider_channel::host::{
     ChannelError, FamilyRef, HostSession, ProviderExpectation, Timeouts,
@@ -343,15 +347,59 @@ impl SupervisorConfig {
     }
 }
 
-/// The stop flag, its wake-up, and a clone of the live session's stream so a stop can end the liveness read.
+/// The stop flag, its wake-up, a clone of the live session's stream so a stop can end the liveness read, and the live
+/// session itself, so a revoke's drain or cancel can take it from the supervisor thread (S2.2 M3).
 #[derive(Default)]
 struct Control {
     stopped: Mutex<bool>,
     wake: Condvar,
     live: Mutex<Option<UnixStream>>,
+    session: Mutex<Option<HostSession>>,
+    /// Set by [`Self::quiesce`]: the supervisor no longer owns the instance's status (a newer supervisor may).
+    detached: AtomicBool,
 }
 
 impl Control {
+    fn detached(&self) -> bool {
+        self.detached.load(Ordering::SeqCst)
+    }
+
+    fn set_session(&self, s: Option<HostSession>) {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = s;
+    }
+
+    /// A clone of the live session's stream, if one is up.
+    fn live_clone(&self) -> Option<UnixStream> {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|s| s.try_clone().ok())
+    }
+
+    fn take_session(&self) -> Option<HostSession> {
+        self.session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Ends supervision without ending the liveness read (so the session stays readable for a drain's `SHUTDOWN`), and
+    /// takes the live session, if any: the supervisor thread then neither reconnects nor sends `SHUTDOWN` itself.
+    fn quiesce(&self) -> Option<HostSession> {
+        self.detached.store(true, Ordering::SeqCst);
+        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.wake.notify_all();
+        self.take_session()
+    }
+
+    /// Sends `SHUTDOWN` on the session still held (agent stop, or supervision ending), waiting at most a second.
+    fn shutdown_held(&self) {
+        if let Some(s) = self.take_session() {
+            let _ = s.shutdown(Duration::from_secs(1));
+        }
+    }
+
     fn stopped(&self) -> bool {
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -533,6 +581,160 @@ struct Stopping {
     in_flight: Arc<AtomicBool>,
     last: Option<Instant>,
     done: Arc<Mutex<Option<u64>>>,
+    /// The `mode` of a revoke this process journalled for the instance, keyed by its `revoked` record's seq (S2.2 M3,
+    /// [`ProviderSet::note_revoke`]): read only while that record is the instance's deciding record, and dropped once
+    /// its Stop is taken or the deciding seq moves, so at most one per instance. None: cancel.
+    revoke: Option<(u64, Teardown)>,
+    /// The drain running for the instance, if any (S2.2 M3; [`ProviderSet::preempt_drain`] ends its grace early).
+    drain: Option<Arc<DrainCtl>>,
+}
+
+/// How long a `drain` revoke waits for the provider to close its session after `SHUTDOWN` before the Stop is queued
+/// (S2.2 M3).
+pub(crate) const REVOKE_DRAIN_GRACE: Duration = Duration::from_secs(10);
+
+/// How long [`ProviderSet::preempt_drain`] waits for the preempted drain's Stop to be taken and executed.
+pub(crate) const PREEMPT_WAIT: Duration = Duration::from_secs(5);
+
+/// One drain's shared state (S2.2 M3): whether it was preempted, a clone of the session's stream (shutting its read
+/// half ends the grace at once), and the Stop's outcome once the stopper returned.
+struct DrainCtl {
+    preempted: AtomicBool,
+    wake: Mutex<Option<UnixStream>>,
+    outcome: Mutex<Option<bool>>,
+    finished: Condvar,
+}
+
+impl DrainCtl {
+    fn new(preempted: bool) -> Self {
+        Self {
+            preempted: AtomicBool::new(preempted),
+            wake: Mutex::new(None),
+            outcome: Mutex::new(None),
+            finished: Condvar::new(),
+        }
+    }
+
+    fn preempted(&self) -> bool {
+        self.preempted.load(Ordering::SeqCst)
+    }
+
+    /// Whether the Stop has returned.
+    fn ended(&self) -> bool {
+        self.outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Ends the grace now: the flag first, then the session's read half (whichever the drain thread sees first).
+    fn preempt(&self) {
+        self.preempted.store(true, Ordering::SeqCst);
+        if let Some(w) = self
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let _ = w.shutdown(Shutdown::Read);
+        }
+    }
+
+    fn set_wake(&self, w: Option<UnixStream>) {
+        *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = w;
+    }
+
+    fn finish(&self, executed: bool) {
+        *self.outcome.lock().unwrap_or_else(PoisonError::into_inner) = Some(executed);
+        self.finished.notify_all();
+    }
+
+    /// The Stop's outcome, waiting at most `d`; `None` on time-out.
+    fn wait(&self, d: Duration) -> Option<bool> {
+        let g = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        let (g, _) = self
+            .finished
+            .wait_timeout_while(g, d, |o| o.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        *g
+    }
+}
+
+/// One `drain` revoke's stop, run on its own thread ([`ProviderSet::stop_revoked`]; S2.2 M3).
+struct Drain {
+    /// The instance's supervisor, taken out of the set (none: no session to tell).
+    sup: Option<Supervisor>,
+    instance: HostedInstance,
+    /// The `revoked` record's seq: the Stop's `journal_seq`, never re-bound.
+    seq: u64,
+    grace: Duration,
+    stop_fn: Stopper,
+    in_flight: Arc<AtomicBool>,
+    done: Arc<Mutex<Option<u64>>>,
+    ctl: Arc<DrainCtl>,
+}
+
+impl Drain {
+    /// `SHUTDOWN` on the live session, if any, and up to the grace for it to close (ended at once by a preempt); then
+    /// the Stop bound to the revoked seq. The supervisor is joined last, so a supervisor still dialling never delays
+    /// the Stop.
+    fn run(self) {
+        let instance = self.instance.as_str();
+        // the wake stream is set before the flag is read, so a preempt either sees it or is seen (both SeqCst)
+        self.ctl
+            .set_wake(self.sup.as_ref().and_then(|s| s.control.live_clone()));
+        let session = self.sup.as_ref().and_then(|s| s.control.quiesce());
+        match session {
+            Some(s) if self.ctl.preempted() => {
+                drop(s);
+                tracing::warn!(
+                    provider = instance,
+                    f.journal_seq = self.seq,
+                    "providers: revoke drain preempted by a new installation of the instance; stopping it at once"
+                );
+            }
+            Some(s) => {
+                let started = Instant::now();
+                // SEAM-16 INV-EXT-12: the drain waits on the provider for at most the grace; the Stop never depends on it
+                let shut = s.shutdown(self.grace);
+                let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match shut {
+                    Ok(()) => tracing::info!(
+                        provider = instance,
+                        f.journal_seq = self.seq,
+                        waited_ms,
+                        "providers: revoke drain, the provider closed its session after SHUTDOWN; stopping it"
+                    ),
+                    Err(e) => tracing::warn!(
+                        provider = instance,
+                        f.journal_seq = self.seq,
+                        waited_ms,
+                        error = ?e,
+                        "providers: revoke drain, no close after SHUTDOWN (or the send failed); stopping it"
+                    ),
+                }
+            }
+            None => tracing::info!(
+                provider = instance,
+                f.journal_seq = self.seq,
+                "providers: revoke drain, no live session; stopping it at once"
+            ),
+        }
+        if let Some(sup) = &self.sup {
+            // ends the liveness read, should the provider have kept the session open
+            sup.control.signal();
+        }
+        let executed = (self.stop_fn)(self.instance, self.seq);
+        self.ctl.set_wake(None);
+        self.ctl.finish(executed);
+        if executed {
+            *self.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.seq);
+        }
+        self.in_flight.store(false, Ordering::SeqCst);
+        if let Some(sup) = self.sup {
+            sup.stop();
+        }
+    }
 }
 
 /// The kernel's table of unix sockets in the agent's network namespace. It is the host's: the agent's unit sets no
@@ -605,6 +807,8 @@ pub(crate) struct ProviderSet {
     stopper: OnceLock<Stopper>,
     stops: Mutex<[Stopping; 3]>,
     stop_interval: Duration,
+    /// A `drain` revoke's wait for the session to close ([`REVOKE_DRAIN_GRACE`]; a test's shorter one).
+    drain_grace: Duration,
     /// When an unreadable journal last kept the ticker from stopping anything (logged at most once per interval).
     stop_blocked_logged: Mutex<Option<Instant>>,
     /// A route's `0x8032` append asked for a reconcile the ticker runs at its next tick ([`Self::request_reconcile`]).
@@ -635,6 +839,7 @@ impl ProviderSet {
                 Stopping::default(),
             ]),
             stop_interval: STOP_INTERVAL,
+            drain_grace: REVOKE_DRAIN_GRACE,
             stop_blocked_logged: Mutex::new(None),
             reconcile_owed: AtomicBool::new(false),
         }
@@ -655,6 +860,89 @@ impl ProviderSet {
         self.stop_interval = interval;
         self.restart_tick = tick;
         self
+    }
+
+    /// The same set with a test's drain grace (S2.2 M3).
+    #[cfg(test)]
+    pub(crate) fn with_drain_grace(mut self, grace: Duration) -> Self {
+        self.drain_grace = grace;
+        self
+    }
+
+    /// The revoke mode held for `instance`, with its record's seq (S2.2 M3; a test's view of the bounded map).
+    #[cfg(test)]
+    pub(crate) fn pending_revoke(&self, instance: &str) -> Option<(u64, Teardown)> {
+        let stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        HOSTED
+            .iter()
+            .zip(stops.iter())
+            .find(|(s, _)| s.instance == instance)
+            .and_then(|(_, st)| st.revoke)
+    }
+
+    /// Hands the set the `mode` of a revoke whose journal batch has committed (S2.2 M3): `instance`'s `revoked` record
+    /// is at `seq`. The mode is used only while that record is the instance's deciding record (a revoked replaced
+    /// installation never decides), when the reconcile that follows stops the provider ([`Self::reconcile`]); it never
+    /// reaches the journal or the record. A later revoke of the instance replaces it. Non-blocking.
+    pub(crate) fn note_revoke(&self, instance: &str, seq: u64, mode: Teardown) {
+        let mut stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, st)) = HOSTED
+            .iter()
+            .zip(stops.iter_mut())
+            .find(|(s, _)| s.instance == instance)
+        {
+            st.revoke = Some((seq, mode));
+        }
+    }
+
+    /// Called by a new installation of `instance` before it journals anything (S2.2 M3, the XO's fail-closed ruling): a
+    /// pending revoke drain of the instance (running, or handed over and not started yet) skips the rest of its grace
+    /// and queues its Stop, bound to the revoked seq, at once, while that record still decides for the instance (a
+    /// newer record would make the helper refuse the Stop as superseded and leave the revoked binary running). Waits at
+    /// most [`PREEMPT_WAIT`] for the Stop to be executed. True: nothing is pending (a no-op), or the Stop executed.
+    /// False: the Stop was refused or did not finish in time; the caller refuses the installation. Blocking: call it off
+    /// the async runtime.
+    pub(crate) fn preempt_drain(&self, instance: &str, journal: &Mutex<dyn Journal>) -> bool {
+        let pending = {
+            let stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+            HOSTED
+                .iter()
+                .zip(stops.iter())
+                .find(|(s, _)| s.instance == instance)
+                .is_some_and(|(_, st)| {
+                    st.revoke.is_some_and(|(_, m)| m == Teardown::Drain)
+                        || st.drain.as_ref().is_some_and(|c| !c.ended())
+                })
+        };
+        if !pending {
+            return true;
+        }
+        // a drain handed over but not started yet starts now, already preempted, while its record decides
+        let (_, stop) = self.read_desired(journal);
+        self.stop_revoked(&stop, Some(instance));
+        let ctl = {
+            let stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+            HOSTED
+                .iter()
+                .zip(stops.iter())
+                .find(|(s, _)| s.instance == instance)
+                .and_then(|(_, st)| st.drain.clone())
+                .filter(|c| !c.ended())
+        };
+        // the mode was dropped unused (its record no longer decides, or no stopper is set): nothing to preempt
+        let Some(ctl) = ctl else {
+            return true;
+        };
+        ctl.preempt();
+        let outcome = ctl.wait(PREEMPT_WAIT);
+        if outcome != Some(true) {
+            tracing::error!(
+                provider = instance,
+                outcome = ?outcome,
+                "providers: a preempted revoke drain's Stop did not execute; the new installation is refused"
+            );
+        }
+        outcome == Some(true)
     }
 
     /// Sets how an owed Stop is queued (once; S2.2 task 5d-b). Set it before [`Self::start_restarts`], whose ticker
@@ -711,9 +999,104 @@ impl ProviderSet {
     /// ([`Self::stop_unwanted`]: after `apply` has ended the instance's supervision).
     pub(crate) fn reconcile(&self, journal: &Mutex<dyn Journal>) {
         let (run, stop) = self.read_desired(journal);
+        self.stop_revoked(&stop, None);
         self.apply(&run);
         self.restart_missing(&run);
         self.stop_unwanted(&stop);
+    }
+
+    /// S2.2 M3: the revoke modes held for instances in `stop` whose deciding record is that revoke's `revoked` record
+    /// (the entry's seq is the stop seq), before [`Self::apply`] ends their supervision. `cancel`: the supervision ends
+    /// with no `SHUTDOWN`, and [`Self::stop_unwanted`] queues the Stop at once, as for any record that does not run.
+    /// `drain`: the supervisor and its live session move to a thread of their own, which sends `SHUTDOWN`, waits up to
+    /// the drain grace for the session to close, then queues the Stop bound to the revoked seq; no session, or a send
+    /// error, queues it at once. Never blocks on the provider. An entry whose seq is not the instance's stop seq (the
+    /// deciding seq moved, or a replaced installation was revoked) is dropped unused; so is one whose Stop was taken.
+    /// A drain started for `preempted` (an instance [`Self::preempt_drain`] names) skips its grace.
+    fn stop_revoked(&self, stop: &Result<StopSet, String>, preempted: Option<&str>) {
+        let Ok(stop) = stop else {
+            return;
+        };
+        let mut drains = Vec::new();
+        let mut cancels = Vec::new();
+        {
+            let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+            for (((spec, status), slot), st) in HOSTED
+                .iter()
+                .zip(&self.statuses)
+                .zip(running.iter_mut())
+                .zip(stops.iter_mut())
+            {
+                let Some((seq, mode)) = st.revoke else {
+                    continue;
+                };
+                // SEAM-16 INV-EXT-13: the mode binds only the revoked record it was given for, never a newer one
+                let done = *st.done.lock().unwrap_or_else(PoisonError::into_inner);
+                if stop.get(spec.instance) != Some(&seq)
+                    || done == Some(seq)
+                    || st.in_flight.load(Ordering::SeqCst)
+                {
+                    st.revoke = None;
+                    continue;
+                }
+                match mode {
+                    Teardown::Cancel => {
+                        st.revoke = None;
+                        if let Some(sup) = slot.take() {
+                            status.set(ProviderState::NotInstalled);
+                            cancels.push(sup);
+                        }
+                    }
+                    Teardown::Drain => {
+                        let (Some(stopper), Ok(instance)) =
+                            (self.stopper.get(), spec.instance.parse::<HostedInstance>())
+                        else {
+                            st.revoke = None;
+                            continue;
+                        };
+                        if slot.is_none() && !socket_live(&(self.cfg)(spec).unit_socket) {
+                            // nothing to tell and nothing to stop: the cancel path's rules decide
+                            st.revoke = None;
+                            continue;
+                        }
+                        // the Stop is taken now, bound to the revoked seq
+                        st.revoke = None;
+                        st.in_flight.store(true, Ordering::SeqCst);
+                        st.last = Some(Instant::now());
+                        let sup = slot.take();
+                        status.set(ProviderState::NotInstalled);
+                        let ctl = Arc::new(DrainCtl::new(preempted == Some(spec.instance)));
+                        st.drain = Some(Arc::clone(&ctl));
+                        drains.push(Drain {
+                            sup,
+                            instance,
+                            seq,
+                            grace: self.drain_grace,
+                            stop_fn: Arc::clone(stopper),
+                            in_flight: Arc::clone(&st.in_flight),
+                            done: Arc::clone(&st.done),
+                            ctl,
+                        });
+                    }
+                }
+            }
+        }
+        for sup in cancels {
+            // cancel: the session closes with no SHUTDOWN; the Stop follows at once (stop_unwanted)
+            drop(sup.control.quiesce());
+            sup.stop();
+        }
+        for d in drains {
+            let (instance, flag) = (d.instance, Arc::clone(&d.in_flight));
+            let spawned = std::thread::Builder::new()
+                .name("nvstx-provider-drain".to_owned())
+                .spawn(move || d.run());
+            if let Err(e) = spawned {
+                flag.store(false, Ordering::SeqCst);
+                tracing::warn!(provider = instance.as_str(), error = %e, "providers: the drain thread did not start; the Stop follows at the next reconcile");
+            }
+        }
     }
 
     /// One fold of `journal`, as the run set and the stop set; on an error both carry it (A1).
@@ -779,9 +1162,15 @@ impl ProviderSet {
             // SEAM-19 INV-DEP-07: only a 0x8032 record stops a provider; node.toml's hosted never does
             let Some(&seq) = stop.get(spec.instance) else {
                 *done = None;
+                st.revoke = None;
                 continue;
             };
+            // S2.2 M3: a revoke mode held for another record is never used for this one
+            if st.revoke.is_some_and(|(s, _)| s != seq) {
+                st.revoke = None;
+            }
             if *done == Some(seq) {
+                st.revoke = None;
                 continue;
             }
             *done = None;
@@ -797,6 +1186,8 @@ impl ProviderSet {
             };
             st.in_flight.store(true, Ordering::SeqCst);
             st.last = Some(Instant::now());
+            // S2.2 M3: the Stop is taken; a revoke mode held for it is spent (here, cancel: no session is held)
+            st.revoke = None;
             // SEAM-16 INV-EXT-13: the provider of a disabled, revoked, removed or failed installation is fenced (cancel: at
             // once)
             tracing::warn!(
@@ -1030,25 +1421,33 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
         match opened {
             Ok((session, watch, digest)) => {
                 control.set_live(watch.try_clone().ok());
+                // held in the control, so a revoke's drain or cancel can take it (S2.2 M3)
+                control.set_session(Some(session));
                 if control.stopped() {
-                    let _ = session.shutdown(Duration::from_secs(1));
+                    control.shutdown_held();
                     break;
                 }
                 status.set_running(digest);
                 delay = cfg.backoff.initial;
                 tracing::info!(provider = instance, admitted_digest = %hex(&digest), "nvpv/1 session up");
                 let why = liveness(watch);
-                status.set_down();
+                // S2.2 M3: a revoke's drain or cancel set the status already, and a newer supervisor may own it now
+                if !control.detached() {
+                    status.set_down();
+                }
                 control.set_live(None);
                 if control.stopped() {
-                    // agent shutdown: the provider is told, then the session closes
-                    let _ = session.shutdown(Duration::from_secs(1));
+                    // agent shutdown: the provider is told, then the session closes (a revoke took it already)
+                    control.shutdown_held();
                     break;
                 }
+                drop(control.take_session());
                 tracing::warn!(provider = instance, reason = %why, "nvpv/1 session lost; reconnecting");
             }
             Err(e) => {
-                status.set_down();
+                if !control.detached() {
+                    status.set_down();
+                }
                 tracing::warn!(provider = instance, reason = %e.why, "provider unavailable");
             }
         }
