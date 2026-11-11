@@ -40,6 +40,77 @@ pub struct BrokerOffer {
     pub launched_digest: [u8; 32],
     /// Nonce the supervisor delivered to this spawn.
     pub spawn_nonce: [u8; 32],
+    /// The binding's settings, sent in `HELLO_ACK` (WP-D2-02 slice 4).
+    pub config: BindingConfigOffer,
+}
+
+/// The most bytes a binding's settings may have in `HELLO_ACK`: over it, the session does not start (never truncated).
+pub const MAX_SETTINGS_JSON: usize = 32 * 1024;
+
+/// The binding's settings the broker sends the worker (WP-D2-02 slice 4): canonical JSON (RFC 8785) that the caller
+/// validated with the PCFG engine (SEAM-17 owns the descriptor and its validation, INV-EXT-46). The broker only bounds
+/// them ([`Self::check`]) and computes their digest. `Default` is `{}`, a configless package (INV-EXT-45).
+#[derive(Clone, PartialEq, Eq)]
+pub struct BindingConfigOffer {
+    /// The settings' JCS bytes.
+    pub settings_json: Vec<u8>,
+}
+
+impl Default for BindingConfigOffer {
+    fn default() -> BindingConfigOffer {
+        BindingConfigOffer {
+            settings_json: b"{}".to_vec(),
+        }
+    }
+}
+
+// The settings are the binding's data: `Debug` shows their length, never their content.
+impl std::fmt::Debug for BindingConfigOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindingConfigOffer")
+            .field("len", &self.settings_json.len())
+            .finish()
+    }
+}
+
+/// Why the broker refused to start a session with these settings (`EXT_BINDING_INVALID`, nothing was sent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigRefusal {
+    /// Over [`MAX_SETTINGS_JSON`].
+    TooLarge,
+    /// Not UTF-8.
+    NotUtf8,
+    /// The first character after JSON whitespace is not `{`.
+    NotAnObject,
+}
+
+impl BindingConfigOffer {
+    /// The bounds the broker holds the settings to before any frame is sent: at most 32 KiB, UTF-8, and a JSON
+    /// object (the first character after JSON whitespace is `{`; the caller's PCFG validation parsed them).
+    pub fn check(&self) -> Result<(), ConfigRefusal> {
+        let s = &self.settings_json;
+        if s.len() > MAX_SETTINGS_JSON {
+            return Err(ConfigRefusal::TooLarge);
+        }
+        if std::str::from_utf8(s).is_err() {
+            return Err(ConfigRefusal::NotUtf8);
+        }
+        match s
+            .iter()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            Some(b'{') => Ok(()),
+            _ => Err(ConfigRefusal::NotAnObject),
+        }
+    }
+
+    /// SHA-256 of the settings' bytes: the `config_digest` of `HELLO_ACK` and of the receipts (SEAM-16 §3.16).
+    pub fn digest(&self) -> [u8; 32] {
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &self.settings_json);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
 }
 
 /// The agreed session parameters.
@@ -144,8 +215,35 @@ mod tests {
                 pinned_digest: [7; 32],
                 launched_digest: [7; 32],
                 spawn_nonce: [9; 32],
+                config: BindingConfigOffer::default(),
             },
         )
+    }
+
+    /// The broker's bounds on the settings: ALLOW an object of up to 32 KiB (leading JSON whitespace allowed);
+    /// DENY one byte over, non-UTF-8 bytes and every non-object.
+    #[test]
+    fn binding_config_bounds() {
+        let offer = |b: &[u8]| BindingConfigOffer {
+            settings_json: b.to_vec(),
+        };
+        assert_eq!(BindingConfigOffer::default().check(), Ok(()));
+        let mut full = vec![b' '; MAX_SETTINGS_JSON - 2];
+        full.extend_from_slice(b"{}");
+        assert_eq!(offer(&full).check(), Ok(()));
+        assert_eq!(offer(b"\n {\"a\":1}").check(), Ok(()));
+        let mut over = full.clone();
+        over.push(b' ');
+        assert_eq!(offer(&over).check(), Err(ConfigRefusal::TooLarge));
+        assert_eq!(offer(b"{\"\xff\":1}").check(), Err(ConfigRefusal::NotUtf8));
+        for bad in [&b"[]"[..], b"\"x\"", b"1", b"null", b"", b"  ", b"\x0c{}"] {
+            assert_eq!(
+                offer(bad).check(),
+                Err(ConfigRefusal::NotAnObject),
+                "{bad:?}"
+            );
+        }
+        assert!(!format!("{:?}", offer(b"{\"token\":\"hunter2\"}")).contains("hunter2"));
     }
 
     #[test]

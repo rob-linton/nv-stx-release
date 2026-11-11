@@ -6,6 +6,8 @@
 //! D36 WP-D0-14 S2-min-a adds `authority`: `TikvAuthority`, the SEAM-03 0.11 §3.7a `MetadataAuthority`/`GuardedTxn`
 //! subset over that client.
 //! D36 D12 part 2a adds `lb_adapter`: the nv-stx-lb metadata adapter server (SEAM-03 §3.16), `LookupCredential` first.
+//! S1.23 P3b-2: storage's exec reads (`lb_adapter::exec_reads`) and its crash-replay reads (`TikvAuthority`'s
+//! `head_generations`, `bucket_versioning`, `current_ts` and `sweep_locks`) are in every build, no longer bed only.
 //! Bucket ops PR2b adds `bucket_admin`: CreateBucket and DeleteBucket metadata (SEAM-03 0.32 §3.6.1).
 //! The XO's Q1 (b) ruling (SEAM-03 0.21, OD-MD-29) adds `bed_source`, the bed-only metadata source, behind the
 //! `bed-config-source` feature. C1's in-language proof: in a build without the feature the module does not exist, so
@@ -19,6 +21,8 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+/// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
+pub mod backup_coverage;
 /// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2): only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_audit;
@@ -48,6 +52,12 @@ pub mod record_value;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;
+/// SEAM-06 §3.15 infrastructure time state, TimePolicy and TimeFrontier: one-snapshot read and frontier CAS
+/// (TrustedTime T2b-2; nv-stx's SEAM-03 ruling (b), CP-019-internal, called only by nv-stx-storage).
+pub mod time_state;
+/// Ruling (b) condition 1: only nv-stx-storage and CP-019 name the time-state methods.
+#[cfg(test)]
+mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
 

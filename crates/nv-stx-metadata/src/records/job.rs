@@ -133,6 +133,10 @@ pub struct Job {
     /// (Slice 5) Dead-letter replays so far.
     #[prost(uint32, tag = "18")]
     pub replays: u32,
+    /// (WP-D2-05 slice 1) The derived output's InternalGenerationId, 16 B, written in its publication's own
+    /// transaction; empty until then. A job that carries one never publishes again (MKT §10 L499).
+    #[prost(bytes = "vec", tag = "19")]
+    pub output_generation: Vec<u8>,
 }
 
 impl Job {
@@ -190,6 +194,10 @@ impl Body for Job {
         if self.exhausted && self.state != u32::from(JobState::DeadLetter.code()) {
             return Err(bad("job is exhausted but not dead-letter"));
         }
+        opt_id(
+            &self.output_generation,
+            "job output_generation is not a 16-byte non-zero id",
+        )?;
         opt_id(
             &self.input_commit_id,
             "job input_commit_id is not a 16-byte non-zero id",
@@ -255,6 +263,7 @@ mod tests {
             idempotency_key: vec![0x1D; 32],
             exhausted: false,
             replays: 0,
+            output_generation: Vec::new(),
         }
     }
 
@@ -263,7 +272,16 @@ mod tests {
     fn a_job_body_round_trips_and_each_rule_break_is_refused() {
         let j = leased();
         assert_eq!(decode_body::<Job>(&encode_body(&j).unwrap()).unwrap(), j);
-        let breaks: [fn(&mut Job); 12] = [
+        // WP-D2-05 slice 1: a recorded output generation round-trips
+        let mut out = leased();
+        out.output_generation = vec![0x6E; 16];
+        assert_eq!(
+            decode_body::<Job>(&encode_body(&out).unwrap()).unwrap(),
+            out
+        );
+        let breaks: [fn(&mut Job); 14] = [
+            |j| j.output_generation = vec![0x6E; 15],
+            |j| j.output_generation = vec![0; 16],
             |j| j.idempotency_key = vec![1; 31],
             |j| j.exhausted = true,
             |j| j.outcome = "ext_provider".into(),

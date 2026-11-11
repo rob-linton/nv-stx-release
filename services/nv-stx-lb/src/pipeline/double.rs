@@ -146,8 +146,14 @@ pub(crate) struct Double {
     /// With `serves_plan`: `Some(true)`, the plan's version stores [`PLAN_CONTENT_TYPE`] and [`PLAN_USER_METADATA`];
     /// `Some(false)`, it stores neither; `None`, the golden plan's own.
     pub(crate) plan_metadata: Option<bool>,
+    /// With `serves_plan` (S4.6 slice 2): every `ResolveRead` answers the golden delete-marker plan.
+    pub(crate) serves_marker: bool,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
+    /// (S6.23 D2-3) `ResolveRead` answers a current delete marker ([`marker_plan`]); before `serves_plan`.
+    pub(crate) serves_marker_only: bool,
+    /// With `serves_plan`: every `ResolveRead`'s version selector, in order.
+    pub(crate) resolve_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
     pub(crate) list_entry: bool,
     /// (WP-D3-02 task 7) What the first `ListObjects` calls answer, in order; the later ones answer as `list_entry` says.
@@ -156,6 +162,15 @@ pub(crate) struct Double {
     pub(crate) list_requests: Mutex<Vec<ListRequest>>,
     /// WP-D0-17: the bucket policy document every answered bucket carries instead of the golden answer's.
     pub(crate) policy_document: Option<Vec<u8>>,
+    /// (S4.6 slice 2) The versioning state every answered bucket carries instead of the golden answer's Unversioned.
+    pub(crate) versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
+    /// (S4.6 slice 3a) The version selector of each `ResolveRead` a plan-serving double answered, in order.
+    pub(crate) resolved_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
+    /// (S4.6 slice 3b) Whether each `ListObjects` asked for the versions page, in order.
+    pub(crate) list_versions_mode: Mutex<Vec<bool>>,
+    /// (S4.6 slice 3b review H2) The storage serving this double offers no bit 21 `meta.list-versions` (a storage
+    /// before slice 3b, which would answer a versions request with a head page).
+    pub(crate) no_list_versions: bool,
     /// (P8) The validity bound every grant carries instead of [`NOT_AFTER_MS`].
     pub(crate) not_after_ms: Option<u64>,
 }
@@ -251,6 +266,7 @@ fn list_page(body: &[u8], one: bool) -> Vec<u8> {
             logical_length: 5,
             etag: PLAN_ETAG.as_bytes().to_vec(),
             last_modified_ms: 1_762_000_000_000,
+            version: None,
         }]
     } else {
         Vec::new()
@@ -310,6 +326,10 @@ fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
     let mut plan =
         wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
     plan.etag = PLAN_ETAG.as_bytes().to_vec();
+    // S4.6 slice 3a: a named version resolves to the generation its token names, as CP-019's `build_plan` selects it
+    if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
+        plan.generation = t.generation();
+    }
     match metadata {
         Some(true) => {
             plan.content_type = PLAN_CONTENT_TYPE.as_bytes().to_vec();
@@ -336,6 +356,24 @@ fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
         None => {}
     }
     let bytes = wire::encode_lb_read_plan(&plan, req.window_pages).expect("harness: a plan");
+    ok(proto::response_envelope::Body::LbReadPlan(bytes))
+}
+
+/// (S6.23 D2-3) A current delete marker's answer: the golden plan with the marker's §3.16 shape (no token, pages,
+/// length, etag, content type, metadata or tags).
+fn marker_plan(body: &[u8]) -> Vec<u8> {
+    let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
+    let mut plan =
+        wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
+    plan.kind = nv_stx_types::version::VersionKind::DeleteMarker;
+    plan.plan.0.clear();
+    plan.pages.clear();
+    plan.logical_length = 0;
+    plan.etag.clear();
+    plan.content_type.clear();
+    plan.user_metadata.clear();
+    plan.tags.clear();
+    let bytes = wire::encode_lb_read_plan(&plan, req.window_pages).expect("harness: a marker plan");
     ok(proto::response_envelope::Body::LbReadPlan(bytes))
 }
 
@@ -428,19 +466,39 @@ impl Double {
             resolve_codes: Mutex::new(Vec::new()),
             namespace_owner: None,
             serves_plan: false,
+            serves_marker: false,
             plan_metadata: None,
             resolve_refusals: Vec::new(),
+            serves_marker_only: false,
+            resolve_versions: Mutex::new(Vec::new()),
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
             list_requests: Mutex::new(Vec::new()),
             policy_document: None,
+            versioning: None,
+            resolved_versions: Mutex::new(Vec::new()),
+            list_versions_mode: Mutex::new(Vec::new()),
+            no_list_versions: false,
             not_after_ms: None,
         }
+    }
+
+    /// (S6.23 D2-3) The same double, with `ResolveRead` answering a current delete marker ([`marker_plan`]).
+    pub(crate) fn serving_marker(mut self) -> Self {
+        self.serves_marker_only = true;
+        self
     }
 
     /// The same double, with `ResolveRead` answering the released 5-byte version of [`resolved_plan`].
     pub(crate) fn serving_plan(mut self) -> Self {
         self.serves_plan = true;
+        self
+    }
+
+    /// [`Double::serving_plan`], the key's current version a delete marker (S4.6 slice 2).
+    pub(crate) fn serving_delete_marker(mut self) -> Self {
+        self.serves_plan = true;
+        self.serves_marker = true;
         self
     }
 
@@ -497,6 +555,10 @@ impl Double {
     /// One `ListObjects`: recorded, then the next scripted page, else [`list_page`].
     fn list_objects(&self, body: &[u8]) -> Vec<u8> {
         let req = wire::decode_list_objects(body).expect("harness: the lb's ListObjects");
+        self.list_versions_mode
+            .lock()
+            .unwrap()
+            .push(req.versions.is_some());
         self.list_requests
             .lock()
             .unwrap()
@@ -522,8 +584,11 @@ impl Double {
             LIST_BUCKETS => self.list_buckets(namespace, body),
             LIST_UPLOADS => uploads_page(body),
             LIST_PARTS => parts_page(body),
+            RESOLVE_READ if self.serves_marker_only => marker_plan(body),
             // the nth ResolveRead (0-based) of a plan-serving double refused (a guard that moved since the decision)
             RESOLVE_READ if self.serves_plan => {
+                let asked = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
+                self.resolved_versions.lock().unwrap().push(asked.version);
                 let n = self
                     .seen
                     .lock()
@@ -532,8 +597,29 @@ impl Double {
                     .filter(|(m, _)| *m == RESOLVE_READ)
                     .count()
                     - 1;
+                self.resolve_versions.lock().unwrap().push(
+                    wire::decode_resolve_read(body)
+                        .expect("harness: the lb's ResolveRead")
+                        .version,
+                );
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
+                    // S4.6 slice 2: the key's current version is a delete marker (SEAM-03's golden marker plan)
+                    None if self.serves_marker => {
+                        let req =
+                            wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
+                        let mut plan =
+                            wire::decode_lb_read_plan(&md_golden("lb-read-plan-delete-marker"), 4)
+                                .expect("harness: the golden marker plan");
+                        // S4.6 slice 3c: a named marker resolves to the generation its token names, as CP-019's
+                        // `build_plan` selects it (`resolved_plan`'s rule)
+                        if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
+                            plan.generation = t.generation();
+                        }
+                        let bytes = wire::encode_lb_read_plan(&plan, req.window_pages)
+                            .expect("harness: a plan");
+                        ok(proto::response_envelope::Body::LbReadPlan(bytes))
+                    }
                     None => resolved_plan(body, self.plan_metadata),
                 }
             }
@@ -759,12 +845,16 @@ impl Double {
                         document: Some(doc.clone()),
                     });
                 }
+                if let Some(v) = self.versioning {
+                    a.bucket_versioning = Some(v);
+                }
             }
             None => {
                 // absent in this namespace, whether it exists elsewhere or nowhere: the same answer (SEAM-03 §3.16)
                 a.bucket = None;
                 a.bucket_policy = None;
                 a.bucket_owner = None;
+                a.bucket_versioning = None;
             }
         }
         let generation = a.namespace_authority.policy_generation;

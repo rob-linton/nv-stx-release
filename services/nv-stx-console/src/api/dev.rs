@@ -66,11 +66,23 @@
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
 //!   further. A lost channel alone invalidates nothing. No queued `dev.*` work or debug grant exists yet to discard.
 //!
+//! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
+//!   in one batch.
+//! - Planned rows ([`planned`]; nv-stx3's rulings of 10 November 2026, INV-MGT-34, and (a) on #1798): every operation
+//!   `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` ([`planned_rows`] reads the list from
+//!   the document; the `debug-sessions` family is retired, not planned) answers `ERR_FEATURE_PLANNED` (501
+//!   `unsupported_feature`), after the router's session, action and owner checks: no session is the 401, a role
+//!   without console.admin the 403, another creator's or an unknown session the concealed 404, and an unknown path
+//!   stays the concealed 404.
+//!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): no `stop`/`reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
-//! only `start` and the fence write `con.*` audit; expiry reads the system clock.
+//! 404. Interim (PR body): no `reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
+//! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
+//! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
+//! 9 November 2026).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err};
@@ -83,9 +95,11 @@ use nv_stx_console_proto::envelope::{
     DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
 };
 use nv_stx_console_proto::hello::ModeCode;
-use nv_stx_telemetry::audit::kinds::{CON_DEV_SESSION_INVALIDATED, CON_DEV_SESSION_STARTED};
-use nv_stx_telemetry::audit::proto::ConDevSessionInvalidated;
+use nv_stx_telemetry::audit::kinds::{
+    CON_DEV_SESSION_CREATED, CON_DEV_SESSION_INVALIDATED, CON_DEV_SESSION_STARTED,
+};
 use nv_stx_telemetry::audit::proto::audit_details::Details;
+use nv_stx_telemetry::audit::proto::{ConDevSessionCreated, ConDevSessionInvalidated};
 
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, audit, entropy};
@@ -169,10 +183,13 @@ struct SessionView {
     expires_at: Option<Rfc3339Millis>,
 }
 
+/// One card's pinned epoch. `development_epoch` is a generation, so it travels as its canonical decimal string (SEAM-17
+/// §3.4, nv-stx3's ruling of 10 November 2026), the form `nv_stx_mgmt_api::config::EpochText` renders; the stored
+/// record keeps the number.
 #[derive(Debug, Serialize)]
 struct EpochPin {
     node_id: String,
-    development_epoch: u64,
+    development_epoch: String,
 }
 
 fn view(x: &DevSession) -> SessionView {
@@ -184,7 +201,7 @@ fn view(x: &DevSession) -> SessionView {
             .iter()
             .map(|(n, e)| EpochPin {
                 node_id: n.clone(),
-                development_epoch: *e,
+                development_epoch: e.to_string(),
             })
             .collect(),
         workspace: x.workspace.clone(),
@@ -213,9 +230,96 @@ fn permits(x: &DevSession, op: &str) -> bool {
     x.permitted_operations.iter().any(|o| o == op)
 }
 
+/// The C1 `con.dev_session.operation` record (nv-stx3's ruling, 9 November 2026: one kind, one SEAM-17 audit code per
+/// route) of a write `op` (`(audit code, operation code)`) in session `ds` by `who`, next in `e`'s chain: the record's
+/// `seq` when it has one and the artifact digest (canonical text) it names, if any. A stored ID or digest that no longer
+/// parses is an internal fault, and the caller writes nothing.
+#[allow(clippy::too_many_arguments)]
+fn op_record(
+    e: &Enrollment,
+    console: &Console,
+    now: u64,
+    who: audit::Who,
+    ds: &str,
+    op: (u32, u32),
+    seq: Option<u32>,
+    digest: Option<&str>,
+) -> Result<Rec, ErrorCode> {
+    let id = DevSessionId::parse_text(ds).map_err(|_| err::ERR_INTERNAL)?;
+    let digest = digest
+        .map(|d| d.parse::<ArtifactDigest>().map(|a| *a.as_bytes()))
+        .transpose()
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let (action, code) = op;
+    audit::record(
+        e,
+        console.store.console_id_bytes(),
+        now,
+        &audit::dev_operation(who, *id.as_bytes(), action, code, seq, digest),
+    )
+}
+
+/// The `con.dev_session.operation` routes: (SEAM-17 audit code, operation code).
+const OP_STOP: (u32, u32) = (audit::ACTION_DEV_SESSIONS_STOP, 1);
+const OP_OS_ACTION: (u32, u32) = (audit::ACTION_DEV_OS_ACTIONS_CREATE, 2);
+const OP_BUILD: (u32, u32) = (audit::ACTION_DEV_BUILDS_CREATE, 3);
+const OP_BUILD_CANCEL: (u32, u32) = (audit::ACTION_DEV_BUILDS_CANCEL, 4);
+const OP_ARTIFACT: (u32, u32) = (audit::ACTION_DEV_ARTIFACTS_CREATE, 5);
+const OP_BUNDLE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CREATE, 6);
+const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE, 7);
+
 /// `/dev/v1` exists only on a `pdk` console.
 fn pdk(console: &Console) -> bool {
     console.store.identity().role == ROLE_PDK
+}
+
+/// The `/dev/v1` schema document (SEAM-17 §3.18.5, §3.26). Its `x-nv-stx-stage` markers are the planned rows, so the
+/// code's list and the document cannot drift (nv-stx3's ruling (a) on #1798, 10 November 2026).
+const DEV_V1_DOC: &str = include_str!("../../../../schemas/openapi/nv-stx-dev.v1.openapi.json");
+
+/// The planned `D/…` rows, read once from [`DEV_V1_DOC`].
+static PLANNED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| planned_rows(DEV_V1_DOC));
+
+/// Every operation of `doc` that carries `x-nv-stx-stage` (planned, not served), as (METHOD, pattern) with each
+/// `{name}` segment a `*` (one non-empty segment, [`super::actions::matches`]). An unreadable document lists none, so
+/// each of its paths stays the unknown path's concealed 404 (the document is compiled in, and the console's tests read
+/// the same file). The whole `debug-sessions` family is retired (q78; nv-stx3's ruling with docs PR #1637) and is not
+/// in the document, so its paths are unknown, never planned.
+pub(crate) fn planned_rows(doc: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(doc) else {
+        return Vec::new();
+    };
+    let Some(paths) = v.get("paths").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (path, item) in paths {
+        let Some(item) = item.as_object() else {
+            continue;
+        };
+        for (method, op) in item {
+            if method != "parameters" && op.get("x-nv-stx-stage").is_some() {
+                let pattern = path
+                    .split('/')
+                    .map(|s| if s.starts_with('{') { "*" } else { s })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((method.to_ascii_uppercase(), pattern));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `method` `target` is a planned row ([`PLANNED`]). The router answers one `ERR_FEATURE_PLANNED` (INV-MGT-34:
+/// a planned feature is `unsupported_feature`, never a concealed 404 or a silent no-op), only after the session (401),
+/// the action gate (403: a planned row has no gate row, so it needs console.admin) and the session's owner check (the
+/// concealed 404) have passed, so a caller without them never learns the planned surface exists.
+pub(crate) fn planned(method: &str, target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    PLANNED
+        .iter()
+        .any(|(m, p)| m == method && super::actions::matches(p, path))
 }
 
 /// `POST /dev/v1/sessions`.
@@ -277,6 +381,7 @@ pub(crate) async fn create(
         created_unix_ms: now,
         expires_unix_ms: expires,
     };
+    let who = audit::admin(session);
     let c = Arc::clone(console);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
@@ -295,7 +400,29 @@ pub(crate) async fn create(
                 return Err(err::ERR_LIMIT_EXCEEDED);
             }
             let answer = view(&rec);
-            Ok((vec![Rec::Session(rec)], answer))
+            // con.dev_session.created (audit code 62): the session and its pinned cards, in the session's order
+            let mut node_ids = Vec::with_capacity(rec.cards.len() * 16);
+            for n in &rec.cards {
+                let n = NodeId::parse_text(n).map_err(|_| err::ERR_INTERNAL)?;
+                node_ids.extend_from_slice(n.as_bytes());
+            }
+            let record = audit::record(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &audit::Draft {
+                    kind: CON_DEV_SESSION_CREATED,
+                    action: audit::ACTION_DEV_SESSIONS_CREATE,
+                    who,
+                    what: audit::What::DevSession(*ds.as_bytes()),
+                    refused: None,
+                    details: Some(Details::ConDevSessionCreated(ConDevSessionCreated {
+                        session_id: ds.as_bytes().to_vec(),
+                        node_ids,
+                    })),
+                },
+            )?;
+            Ok((vec![Rec::Session(rec), record], answer))
         })
     })
     .await;
@@ -382,6 +509,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
     let caller = session.principal_id.to_text();
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| x.created_by == caller) else {
@@ -431,6 +559,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                     let cancelled_runs = recs.len() - cancelled;
                     let answer = (view(&stopped), cancelled, cancelled_runs);
                     recs.insert(0, Rec::Session(stopped));
+                    recs.push(op_record(e, &c, now, who, &ds, OP_STOP, None, None)?);
                     Ok((recs, answer))
                 }
             }
@@ -518,6 +647,7 @@ pub(crate) async fn report_os_action(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -542,7 +672,8 @@ pub(crate) async fn report_os_action(
                 reconciled: false,
             };
             let answer = os_action_view(&rec);
-            Ok((vec![Rec::OsAction(rec)], answer))
+            let record = op_record(e, &c, now, who, &ds, OP_OS_ACTION, Some(rec.seq), None)?;
+            Ok((vec![Rec::OsAction(rec), record], answer))
         })
     })
     .await;
@@ -1031,6 +1162,7 @@ pub(crate) async fn create_build(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -1055,7 +1187,8 @@ pub(crate) async fn create_build(
                 finished_unix_ms: None,
             };
             let answer = build_view(&rec);
-            Ok((vec![Rec::Build(rec)], answer))
+            let record = op_record(e, &c, now, who, &ds, OP_BUILD, Some(rec.seq), None)?;
+            Ok((vec![Rec::Build(rec), record], answer))
         })
     })
     .await;
@@ -1122,6 +1255,7 @@ pub(crate) async fn cancel_build(
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.session(&ds).filter(|x| live(x, now)).is_none() {
@@ -1142,7 +1276,17 @@ pub(crate) async fn cancel_build(
                         ..b.clone()
                     };
                     let answer = build_view(&rec);
-                    Ok((vec![Rec::Build(rec)], answer))
+                    let record = op_record(
+                        e,
+                        &c,
+                        now,
+                        who,
+                        &ds,
+                        OP_BUILD_CANCEL,
+                        Some(rec.seq),
+                        rec.artifact_digest.as_deref(),
+                    )?;
+                    Ok((vec![Rec::Build(rec), record], answer))
                 }
             }
         })
@@ -1598,6 +1742,7 @@ pub(crate) async fn create_artifact(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -1644,7 +1789,18 @@ pub(crate) async fn create_artifact(
                 created_unix_ms: now,
             };
             let answer = artifact_view(&rec);
+            let record = op_record(
+                e,
+                &c,
+                now,
+                who,
+                &ds,
+                OP_ARTIFACT,
+                None,
+                Some(&rec.artifact_digest),
+            )?;
             recs.push(Rec::Artifact(rec));
+            recs.push(record);
             Ok((recs, (201, answer)))
         })
     })
@@ -1806,6 +1962,7 @@ pub(crate) async fn create_bundle(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -1842,7 +1999,8 @@ pub(crate) async fn create_bundle(
                 created_unix_ms: now,
             };
             let answer = bundle_view(&rec);
-            Ok((vec![Rec::Bundle(rec)], answer))
+            let record = op_record(e, &c, now, who, &ds, OP_BUNDLE, Some(rec.seq), None)?;
+            Ok((vec![Rec::Bundle(rec), record], answer))
         })
     })
     .await;
@@ -2006,6 +2164,7 @@ pub(crate) async fn create_core_bootstrap(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::admin(session);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
@@ -2038,8 +2197,19 @@ pub(crate) async fn create_core_bootstrap(
                 installed_unix_ms: now,
             };
             let answer = core_bootstrap_view(&rec);
-            // the batch holds this record only: no binding, registered device or authorization is written
-            Ok((vec![Rec::CoreBootstrap(rec)], answer))
+            let record = op_record(
+                e,
+                &c,
+                now,
+                who,
+                &ds,
+                OP_CORE_BOOTSTRAP,
+                Some(rec.seq),
+                Some(&rec.artifact_digest),
+            )?;
+            // the batch holds this record and its C1 record only: no binding, registered device or authorization is
+            // written
+            Ok((vec![Rec::CoreBootstrap(rec), record], answer))
         })
     })
     .await;

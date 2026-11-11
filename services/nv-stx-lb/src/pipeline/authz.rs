@@ -55,6 +55,10 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // S4.6 slice 2 (AWS): each its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
         S3OperationId::PutObjectTagging => Some("s3:PutObjectTagging"),
         S3OperationId::DeleteObjectTagging => Some("s3:DeleteObjectTagging"),
+        // S4.6 Object Lock slice 1 (AWS): each its own action, which the owner holds (`OWNER_OBJECT_ACTIONS`); a
+        // tagging grant never authorizes a hold (the SEAM-14 owner's condition 4)
+        S3OperationId::PutObjectLegalHold => Some("s3:PutObjectLegalHold"),
+        S3OperationId::GetObjectLegalHold => Some("s3:GetObjectLegalHold"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2
@@ -94,11 +98,33 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::CreateDestinationGrant => Some("nvstx:CreateDestinationGrant"),
         S3OperationId::RevokeDestinationGrant => Some("nvstx:RevokeDestinationGrant"),
         // S4.6 writer locks (SEAM-14 names, s46-locks-nvstx7-ok): on the object target, which the bucket owner holds
-        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`); nvstx:WriterLockBreak is never served here
+        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`), reconcile included (slice 3)
         S3OperationId::WriterLockAcquire => Some("nvstx:WriterLockAcquire"),
         S3OperationId::WriterLockHeartbeat => Some("nvstx:WriterLockHeartbeat"),
         S3OperationId::WriterLockRelease => Some("nvstx:WriterLockRelease"),
+        S3OperationId::WriterLockReconcile => Some("nvstx:WriterLockReconcile"),
+        // slice 3, the SEAM-14 owner's ruling: the administrative override; the owner-only evaluator denies it for
+        // everyone (CT-AUZ-64), so it is served only where a selected evaluator grants it
+        S3OperationId::WriterLockBreak => Some("nvstx:WriterLockBreak"),
         _ => None,
+    }
+}
+
+/// The action a request is decided on: [`action_of`] its operation, except that a GetObject or HeadObject naming a
+/// version (`versionId`, `null` included: the SEAM-07 owner's condition 6, 10 November 2026) reads it as
+/// `s3:GetObjectVersion`, as AWS evaluates it (`OwnerOnlyEvaluator::OWNER_OBJECT_ACTIONS` holds it), never as the
+/// current version's `s3:GetObject`, so a policy or restriction granting only `s3:GetObject` does not reach older
+/// versions.
+pub(crate) fn action_for(op: S3OperationId, version_selected: bool) -> Option<&'static str> {
+    match op {
+        S3OperationId::GetObject | S3OperationId::HeadObject if version_selected => {
+            Some("s3:GetObjectVersion")
+        }
+        // S4.6 slice 3c: a DELETE naming a version removes it permanently, so it is `s3:DeleteObjectVersion` (AWS;
+        // `OWNER_OBJECT_ACTIONS` holds it), never the key DELETE's `s3:DeleteObject`, which only hides the current
+        // version behind a marker in a versioned bucket
+        S3OperationId::DeleteObject if version_selected => Some("s3:DeleteObjectVersion"),
+        op => action_of(op),
     }
 }
 
@@ -983,6 +1009,9 @@ pub(crate) struct Decided {
     /// The bucket's policy document, from the same read (fenced by the same `BucketPolicy` guard); `None` when the
     /// bucket has no policy record. Only GetBucketPolicy renders it.
     pub(crate) bucket_policy: Option<Vec<u8>>,
+    /// S4.6 slice 2: the bucket's stored versioning state, from the same read (SEAM-03 `PolicyStateAnswer` field 7).
+    /// Only GetBucketVersioning renders it.
+    pub(crate) bucket_versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -1002,6 +1031,8 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) grant: GrantFacts,
     /// The verified grant's restriction.
     pub(crate) restriction: Option<&'a CredentialRestrictionView>,
+    /// (S4.6 slice 3a) The request names a version (`versionId`): a GET or HEAD of it is `s3:GetObjectVersion`.
+    pub(crate) version_selected: bool,
 }
 
 /// Steps 6-8 over read #2's `answer`.
@@ -1023,7 +1054,8 @@ pub(crate) fn decide(
         return Err(internal("bucket"));
     };
     check_fences(parts, answer)?;
-    let action_text = action_of(parts.op).ok_or_else(|| internal("action"))?;
+    let action_text =
+        action_for(parts.op, parts.version_selected).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {
@@ -1092,6 +1124,7 @@ pub(crate) fn decide(
             .bucket_policy
             .as_ref()
             .and_then(|p| p.document.clone()),
+        bucket_versioning: answer.bucket_versioning,
     })
 }
 

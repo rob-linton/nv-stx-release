@@ -66,8 +66,9 @@ const MAX_BLOCKING_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 /// The `STATUS=` text after `READY=1`. Its claim is checked against the documented routes, not this literal
 /// (`mgmt::session::tests::status_started_says_what_agent_mgmt_serves`): a malformed or oversized request is refused
 /// before authentication (400, 413 or a close), hence "well-formed".
-pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; any \
-     other well-formed request without a valid session bearer is 401)";
+pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; \
+     provider-mechanism login at POST /v1/auth/challenges when authn-reference is hosted; any other well-formed \
+     request without a valid session bearer is 401)";
 /// The test-only state-root flag (sealed feature `bed-probe-root`): the node identity's directory instead of
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]
@@ -330,6 +331,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             topology_tags,
             resources,
             providers,
+            inventory,
         },
         platform,
     ) = match preflight(&a) {
@@ -481,6 +483,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // Per SEAM-20 §3.16 (XO ruling, 10 November 2026), the management idempotency records expire on the boot clock of
+    // this node; the boot ID is read once, here, at start
+    let retention = mgmt::idempotency::Retention::new(
+        std::sync::Arc::new(mgmt::idempotency::SystemBoot::read()),
+        *node.node_id.as_bytes(),
+    );
     // the packages store serves the upload routes, over HTTP and (WP-D1-02 E1) over the console channel
     let packages = mgmt::package::open_for_node(
         bed_state,
@@ -490,6 +498,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         devmode.clone(),
         &share,
         staging_budget,
+        retention.clone(),
     );
     if let Some(p) = &packages {
         // WP-D1-03 T6a: the channel's GET /v1/system/config reads what agent.mgmt's does
@@ -500,12 +509,31 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // the core-upgrade records an earlier process left, reconciled by the loaded digest at start (SEAM-19 §3.18.2)
         p.reconcile_upgrades(true);
     }
+    // owner ruling G2-R3: report_seq is the host journal's committed head after startup recovery (the frame sequence
+    // the audit list's positions are, read by the one `journal_head` GET /v1/events starts from), fixed for this
+    // process; the journal only grows, so it never decreases across boots. An unreadable or empty journal has no
+    // position, and then no report is held (503)
+    let report_seq = claim_host.store.journal_head().ok().flatten();
+    let inventory_facts = match (inventory, report_seq, startup_observation(now)) {
+        (Some(i), Some(seq), Some(at)) => Some(mgmt::inventory::InventoryFacts::from_startup(
+            &i.snapshot,
+            i.memory_bytes,
+            i.nic_names,
+            seq,
+            at,
+        )),
+        _ => None,
+    };
     let claim_host = claim_host
+        // G2-R3: the startup inventory facts, served at GET /v1/system/nodes/{node_id}/inventory
+        .with_inventory(inventory_facts)
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
         // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
         // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
         .with_resource_policy(Some(resources))
+        // the log directory the sink writes (attached above), served read-only at GET /v1/system/logs
+        .with_log_dir(Some(root.join(crate::log_sink::LOG_SUBDIR)))
         .with_packages(packages.clone())
         .with_footprint(footprint)
         // S4.22 step 2: the agent's own rss/pss, read at request time, served at GET /v1/system/metrics
@@ -532,7 +560,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             .map(|h| {
                 std::sync::Arc::new(
                     h.with_devmode(devmode.clone())
-                        .with_packages(packages.clone()),
+                        .with_packages(packages.clone())
+                        .with_retention(retention.clone()),
                 )
             }),
         )
@@ -563,11 +592,62 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
         mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
     };
+    // S2.2 task 5d-a (condition 2), and the XO's security ruling for revoked: an instance whose current installation is
+    // removed or revoked is not supervised, even when [providers] hosts it: its kept release link would otherwise be
+    // dialled
+    let start = mgmt::providers::start_set(
+        |instance| providers.hosts(instance),
+        |instance| {
+            packages
+                .as_ref()
+                .is_some_and(|p| p.instance_removed(instance))
+        },
+        |instance| {
+            packages
+                .as_ref()
+                .is_some_and(|p| p.instance_revoked(instance))
+        },
+    );
     let ([cp023_status, cp020_status], mut provider_supervisors) =
-        mgmt::providers::start_hosted(|instance| providers.hosts(instance), provider_cfg);
+        mgmt::providers::start_hosted(&start, provider_cfg);
+    // S2.2 task 5d-a: the packages store reads which provider runs from which release (the removals' checks)
+    if let Some(p) = &packages {
+        p.set_providers(vec![
+            (mgmt::providers::CP023.instance, cp023_status.clone()),
+            (mgmt::providers::CP020.instance, cp020_status.clone()),
+        ]);
+    }
+    // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
+    // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
+    // installed. Under the persisted development epoch; nothing without the mode state (fail closed). "Hosted" is the
+    // supervisors' own set: an instance whose current installation is removed (S2.2 task 5d-a) gets a Stop, never a
+    // Start of its kept release
+    mgmt::unit_requests::start(
+        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
+        mgmt::unit_requests::plan(&start, &provider_cfg),
+        &*node.journal,
+        devmode.as_deref(),
+    );
+    // WP-D3-07 slice 4b: the node realm's provider-mechanism login, only when node.toml's interim [providers] names
+    // authn-reference; the broker dials the provider on the first request, never at start
+    #[cfg(feature = "bed-probe-root")]
+    let authn = a.state_root.as_ref().map_or_else(
+        || mgmt::authn::AuthnBroker::production(&runtime_dir),
+        |s| {
+            let uid =
+                std::fs::metadata(s).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+            mgmt::authn::AuthnBroker::bed(s, uid)
+        },
+    );
+    #[cfg(not(feature = "bed-probe-root"))]
+    let authn = mgmt::authn::AuthnBroker::production(&runtime_dir);
+    let authn = providers
+        .hosts(mgmt::providers::AUTHN_REF.instance)
+        .then(|| std::sync::Arc::new(authn));
     let claim_host = claim_host
         .with_provider(cp023_status)
-        .with_cp020_provider(cp020_status);
+        .with_cp020_provider(cp020_status)
+        .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {
@@ -834,6 +914,24 @@ pub(crate) fn preflight(
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
     // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
     let (_node, platform) = facts::admit(&bom, &snapshot)?;
+    // owner ruling G2-R3: the inventory's two extra facts, read once here beside the snapshot by the same prober and
+    // held; a missing one leaves the inventory route at 503 and never stops the start (it gates nothing)
+    // SEAM-11 INV-TOP-43: nothing is probed at request time
+    let inventory = match (prober.mem_total_bytes(), prober.nic_names()) {
+        (Ok(memory), Ok(nics)) => Some(StartupInventory {
+            snapshot,
+            memory_bytes: memory,
+            nic_names: nics,
+        }),
+        (memory, nics) => {
+            tracing::warn!(
+                memory = ?memory.err(),
+                nics = ?nics.err(),
+                "agent: the inventory facts are incomplete; GET .../inventory answers 503"
+            );
+            None
+        }
+    };
     let dedicated_card = loaded.config.development.dedicated_card;
     let m = loaded.config.management;
     Ok((
@@ -845,9 +943,39 @@ pub(crate) fn preflight(
             topology_tags: loaded.config.topology,
             resources: loaded.config.resources,
             providers: loaded.config.providers,
+            inventory,
         },
         platform,
     ))
+}
+
+/// When the startup facts were observed: a per-process random boot identity (the host's `boot_id` would be a third
+/// probe, which G2-R3 does not admit), monotonic 0 (the observation is this process's origin) and the advisory wall
+/// clock of the start, `now` seconds, in milliseconds. `None` when the entropy source fails (then no report is held,
+/// never an invented identity).
+fn startup_observation(now: u64) -> Option<nv_stx_topology::report::ObservedAt> {
+    use aws_lc_rs::rand::SecureRandom as _;
+    let mut boot_id = [0u8; 16];
+    aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut boot_id)
+        .map_err(|_| tracing::warn!("agent: no entropy for the inventory's boot identity"))
+        .ok()?;
+    Some(nv_stx_topology::report::ObservedAt {
+        boot_id,
+        monotonic_ns: 0,
+        wall_clock_advisory: Some(now.saturating_mul(1000)),
+    })
+}
+
+/// The startup facts the inventory report is built from (owner ruling G2-R3): the one probe snapshot and the
+/// MemTotal and interface names read beside it.
+pub(crate) struct StartupInventory {
+    /// The snapshot the preflight admitted.
+    pub(crate) snapshot: facts::ProbeSnapshot,
+    /// `MemTotal` in bytes.
+    pub(crate) memory_bytes: u64,
+    /// The interface names, sorted.
+    pub(crate) nic_names: Vec<String>,
 }
 
 /// The management listeners' configured addresses.
@@ -866,6 +994,8 @@ pub(crate) struct Binds {
     pub(crate) resources: nv_stx_config::bootstrap::Resources,
     /// node.toml's interim `[providers]` (S1.18 slice 1): which provider processes the agent supervises.
     pub(crate) providers: nv_stx_config::bootstrap::Providers,
+    /// The inventory's startup facts; `None` when MemTotal or the interface names could not be read.
+    pub(crate) inventory: Option<StartupInventory>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

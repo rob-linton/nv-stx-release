@@ -179,3 +179,78 @@ message        = "A plugin call was outside its granted capabilities."
 status         = "active"
 since          = "1.0"
 source         = "SEAM-16 §6.1, §3.8; SEAM-20 §3.6"
+
+# S2.2 task 5c (nv-stx6's SEAM-16 ruling and nv-stx's SEAM-20 classification, 10 November 2026): DELETE
+# /v1/system/plugin-packages/staged/{artifact_digest} refused while an installation in any state but removed pins the
+# digest (revoked and failed count), or while the artifact is mid-upload or mapped (SEAM-16 §3.7.1: never freed). The
+# check and the removal share one journal lock; nothing is removed or journalled (effect none). An unknown or foreign
+# digest is the concealed 404, never this code. Classified as BIL_RATE_VERSION_REFERENCED; its SEAM-16 §6.1 and
+# SEAM-20 §3.6 rows follow in the daily docs PR.
+[[code]]
+name           = "EXT_PACKAGE_REFERENCED"
+ordinal        = 12
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "ext.package_referenced"
+message        = "The package is referenced by an installation and cannot be removed."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-16 §3.7.1 (Staged -> [*] only when no installation references it; DIST §4 L119); SEAM-20 §3.6"
+
+# S2.2 task 5d-a (nv-stx6's SEAM-16 ruling 5d-a-2, 10 November 2026): DELETE
+# /v1/system/plugin-installations/{installation_id} refused while the installation is not removable: anything but a
+# failed installation, or one whose desired state is disabled with no provider process running from its release
+# (active and enabled, activating or with an install pending, waiting for its dependencies, revoked, or a live provider
+# session from its release). Disable it first and retry once its state changed (retry after_change). The check and the
+# removal share one journal hold; nothing is removed or journalled (effect none). An unknown or foreign installation is
+# the concealed 404, never this code. Not DEP_GENERATION_CONFLICT (the owner's ruling). Its SEAM-16 §6.1 and SEAM-20
+# §3.6 rows follow in the daily docs PR.
+[[code]]
+name           = "EXT_INSTALLATION_ACTIVE"
+ordinal        = 13
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "ext.installation_active"
+message        = "The installation is active or enabled and cannot be removed; disable it first."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-16 §3.7.2 (Staged/Failed/Revoked -> Removed by DELETE; an active installation is not removed by this slice); SEAM-17 §3.14.3; SEAM-20 §3.6"
+
+# WP-D2-02 slice 2 (XO order, 8 November 2026): raised by nv-stx-storage when a required object.pre-publish gate
+# answers a typed author error, a proposal the storage recheck refuses (bounds, the binding prefix inside the 2 KiB
+# user-metadata total, a name the request already carries, an edge space), or an answer of the wrong kind. Kind per
+# SEAM-16 §6.1 (`EXT_HOOK_TIMEOUT` / `EXT_HOOK_ERROR` / `EXT_HOOK_INDETERMINATE` row); the gate fails closed under its
+# `deny` policy (SEAM-16 §3.10.4) and nothing is published. Ordinal 14: main's 12-13 (S2.2 tasks 5c, 5d-a) stand,
+# next free ordinal (the slice first took 9, then 12 by the SEAM-20 owner ruling of 10 November 2026).
+[[code]]
+name           = "EXT_HOOK_ERROR"
+ordinal        = 14
+kind           = "gate_indeterminate"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "ext.hook_error"
+message        = "A gate failed to give a usable answer."
+status         = "active"
+since          = "1.0"
+source         = "(MKT §6 L226); SEAM-16 §6.1, §3.10.4, INV-EXT-18, INV-EXT-26; SEAM-20 §3.6, §3.24"
+
+# WP-D2-02 slice 2: raised by nv-stx-storage when a required object.pre-publish gate answers that it cannot decide.
+# Never a pass: under the gate's `deny` policy nothing is published (SEAM-16 §3.10.4; MVP §20 L1511). Ordinal 15:
+# main's 12-13 stand, next free ordinal (the slice first took 10, then 13).
+[[code]]
+name           = "EXT_HOOK_INDETERMINATE"
+ordinal        = 15
+kind           = "gate_indeterminate"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "ext.hook_indeterminate"
+message        = "A gate could not decide."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §20 L1511); SEAM-16 §6.1, §3.10.4, INV-EXT-18; SEAM-20 §3.6, §3.24"
