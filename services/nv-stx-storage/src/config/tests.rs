@@ -1287,6 +1287,8 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
     if cfg!(not(feature = "data-path")) {
         keys.push("object_meta_one_sync");
+        // S6.20 E3b-3: the reserve budget is a data-path key too
+        keys.push("one_sync_audit_reserve_events");
     }
     for on in [true, false] {
         for key in &keys {
@@ -1358,6 +1360,36 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
             .expect("valid")
             .object_meta_one_sync
     );
+}
+
+/// S6.20 E3b-3: `one_sync_audit_reserve_events` defaults to 65,536 (256 × MAX_OUTBOX_READ), takes 1..=2^24, and
+/// refuses 0 and 2^24 + 1 (never clamped). PRESERVE: a valid value reaches the validated config.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e3b3_the_audit_reserve_budget_defaults_and_is_bounded() {
+    let absent = parse_t(&file(values("reserve-absent"), ROLE)).expect("valid");
+    assert_eq!(absent.one_sync_audit_reserve_events, 65_536);
+    for ok in [1u64, 10, MAX_AUDIT_RESERVE_EVENTS] {
+        let mut v = values("reserve-ok");
+        v[ONE_SYNC_AUDIT_RESERVE_KEY] = json!(ok);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .one_sync_audit_reserve_events,
+            ok
+        );
+    }
+    for bad in [0u64, MAX_AUDIT_RESERVE_EVENTS + 1] {
+        let mut v = values("reserve-bad");
+        v[ONE_SYNC_AUDIT_RESERVE_KEY] = json!(bad);
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == ONE_SYNC_AUDIT_RESERVE_KEY
+            ),
+            "{bad}"
+        );
+    }
 }
 
 /// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
