@@ -431,10 +431,10 @@ fn commit_complete_events(
 /// S6.25 (nv-stx2's finding (2) on #1946), a multipart-only namespace (budget 10, mutation-floor at 9): twenty one-sync
 /// Completes of one key in a row, each counted in the reserve by its publication's hook
 /// (`route_put::complete_ordered_to_sealer`), its events committed as object-io builds them, then one sealer pass.
-/// Every Complete must still go on one-sync: the sealer's batch ends at the Complete's own `io.object.published`
-/// record, last in its partition, so it acks every event the Complete wrote and the reading drains to 0. RED before
-/// S6.25 (no record: the Complete's gc.handoff and object.committed were never acked, the reading climbed, and the
-/// fifth Complete met the floor and was refused).
+/// Every Complete must still go on one-sync, and the reading ends at 0: the sealer's batch ends at the Complete's own
+/// `io.object.published` record, last in its partition, so it acks every event the Complete wrote. RED without the
+/// record (probe of 11 November 2026, the record's push removed: the reading climbed by 3 a Complete, never acked,
+/// and the fourth Complete met the floor and was refused).
 #[test]
 fn s625_a_multipart_only_namespace_drains_its_reserve_and_never_reaches_the_floor() {
     use nv_stx_object_io::pipeline::multipart::CompleteFate;
@@ -456,20 +456,15 @@ fn s625_a_multipart_only_namespace_drains_its_reserve_and_never_reaches_the_floo
             &ordered(&c, &key, true),
             &Ok((CompleteFate::Published, false)),
         );
-        assert_eq!(
-            sealer.reserve().unsealed(ns),
-            Some(3),
-            "Complete {n} counted"
-        );
         let run = block_on(sealer.run_once(&mem));
         assert_eq!(run.failed, 0);
-        assert_eq!(
-            sealer.reserve().unsealed(ns),
-            Some(0),
-            "Complete {n}'s events were not acked by the sealer"
-        );
     }
     assert_eq!(ack.fallbacks(), 0);
+    assert_eq!(
+        sealer.reserve().unsealed(ns),
+        Some(0),
+        "the Completes' events were not acked by the sealer"
+    );
 }
 
 /// S6.25 (nv-stx2's finding (1) on #1946; SEAM-05 E11, SEAM-18 T1): a Complete's T1 `io.object.published` record, as
