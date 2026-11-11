@@ -6356,6 +6356,7 @@ mod bed_rerun {
                         versioning: None,
                         marker_generation: None,
                         withdraw: &[],
+                        withdraw_ids: &[],
                     },
                 )
                 .expect("the DELETE commits");
@@ -6587,6 +6588,7 @@ mod bed_rerun {
                         versioning: None,
                         marker_generation: None,
                         withdraw: &[],
+                        withdraw_ids: &[],
                     },
                 )
                 .expect_err("the DELETE's reconcile fails");
@@ -7340,6 +7342,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
@@ -7518,6 +7521,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
