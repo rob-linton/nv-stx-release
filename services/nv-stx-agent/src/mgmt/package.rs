@@ -306,6 +306,22 @@ impl std::fmt::Debug for PackageHost {
     }
 }
 
+/// The bytes reserved against the staging budget and how many sessions hold them: the sum of `total_size` over the
+/// open and completing sessions. The ONE computation the reserve check enforces and `GET
+/// /v1/system/nodes/{node_id}/reservations` reports (SEAM-17 owner ruling G1-R2), so the two never disagree.
+fn reserved_against_budget(inner: &Inner) -> (u64, usize) {
+    inner
+        .sessions
+        .values()
+        .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
+        .fold((0u64, 0usize), |(bytes, n), u| {
+            (
+                bytes.saturating_add(u.reservation.total_size),
+                n.saturating_add(1),
+            )
+        })
+}
+
 #[derive(Default)]
 struct Inner {
     sessions: HashMap<String, Upload>,
@@ -2809,12 +2825,7 @@ impl PackageHost {
         if inner.sessions.len() >= MAX_SESSIONS {
             self.forget_settled(&mut inner);
         }
-        let reserved: u64 = inner
-            .sessions
-            .values()
-            .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
-            .map(|u| u.reservation.total_size)
-            .sum();
+        let (reserved, _) = reserved_against_budget(&inner);
         // `after_change`, not `no`: the refusal clears after a change. The byte sum frees when an open session
         // completes, aborts or expires. The session count frees when a session settles and is forgotten (above), and a
         // live verified one frees at its expiry or DELETE. So the answer is ERR_RESERVE_EXHAUSTED. A reservation
@@ -2895,6 +2906,16 @@ impl PackageHost {
         inner.keys.insert(idem, (digest, id.clone()));
         inner.sessions.insert(id, u);
         answer
+    }
+
+    /// The node's staging reservations (SEAM-17 owner ruling G1-R2): the enforced staging budget, and the bytes and
+    /// session count [`reserved_against_budget`] gives after the same expiry the reserve check runs first, read under
+    /// one lock, so the view is the state a reserve would be checked against.
+    pub(crate) fn reservations(&self) -> (NonZeroU64, u64, usize) {
+        let mut inner = self.lock();
+        self.expire(&mut inner);
+        let (bytes, sessions) = reserved_against_budget(&inner);
+        (self.staging_budget, bytes, sessions)
     }
 
     /// `GET .../uploads/{id}`.

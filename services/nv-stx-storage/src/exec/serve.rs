@@ -488,6 +488,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     failpoints: Arc<Failpoints>,
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer the PUT arm queues committed partitions on.
     sealer: Arc<AuditSealer>,
+    /// SEAM-18 S1 slice: the node spool's writer, handed each refused exec request after its answer (`None` only
+    /// when its thread could not start; an unavailable spool still has a writer, which counts).
+    s1: Option<Arc<nv_stx_kernel::resources::audit::writer::S1Audit>>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
     /// the `object.committed` feed, whose deliveries are `ext.hook` root lines (WP-D1-07 task 6).
     spans: Arc<super::spans::ExecSpans>,
@@ -671,6 +674,12 @@ impl<S: ExecSource> ExecHost<S> {
         let pool_ref = row
             .as_ref()
             .map(|(_, pool)| nv_stx_topology::placement::OpaquePoolRef::new(*pool.as_bytes()));
+        // the S1 node spool on this node's pool (SEAM-18 §3.7; SEAM-19 0.46 §3.9), opened once for the process
+        let s1 = super::audit_s1::start(
+            row.as_ref().map(|(mount, _)| mount.as_path()),
+            Path::new(super::audit_s1::PRODUCERS_DIR),
+            *service.issuer.node.as_bytes(),
+        );
         tracing::info!(
             data_kms = KeyProviderHandle::Absent.status().as_str(),
             "exec: no key consumer configured"
@@ -703,6 +712,7 @@ impl<S: ExecSource> ExecHost<S> {
             reclaim: Arc::new(knobs.reclaim),
             failpoints: Arc::new(knobs.failpoints),
             sealer,
+            s1,
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
@@ -920,8 +930,60 @@ impl<S: ExecSource> ExecHost<S> {
     /// product start's; on a bed over the BENCH CEILING's `bench_ack::gate`); `Some` answers eligible PUTs before their
     /// publication and puts the read barrier in front of this server's GET, DELETE and Complete.
     pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
+        // q87 MP2b: CP-017's upload gate waits for the local window (an answered one-sync Complete is published first)
+        if let Some(b) = &bench {
+            self.reclaim.set_window(Arc::clone(b));
+        }
         self.bench = bench;
         self
+    }
+
+    /// q87 MP2b: the payload of every Complete carrier (an OBJECT_META v4 record, whose payload is the Complete's pinned
+    /// ASSEMBLY root page, at most 32 KiB) among `metas`, read whole under the replay's READ scope, by record ID. A record
+    /// the store does not return is left out and logged: the replay then refuses that Complete as its own record's fault
+    /// (never published from bytes it could not read and check).
+    fn read_carriers(
+        &self,
+        store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+        read: &StoreScope,
+        metas: &[(
+            nv_stx_format::object_meta::ObjectMetaV1,
+            nv_stx_encoded_store::receipt::DurabilityReceipt,
+        )],
+    ) -> std::collections::HashMap<[u8; 16], Vec<u8>> {
+        use nv_stx_encoded_store::store::{EncodedStore, ReadRequest};
+        /// SEAM-04 INV-PF-33: a manifest page is at most 32 KiB, so no carrier is longer
+        const MAX_CARRIER: u64 = 32 * 1024;
+        let mut out = std::collections::HashMap::new();
+        for (_, r) in metas.iter().filter(|(m, _)| m.complete.is_some()) {
+            let Some(len) = Some(r.stored_length)
+                .filter(|l| *l <= MAX_CARRIER)
+                .and_then(|l| usize::try_from(l).ok())
+            else {
+                tracing::error!(
+                    stored_length = r.stored_length,
+                    "BENCH REPLAY: a Complete carrier longer than one manifest page; not read"
+                );
+                continue;
+            };
+            let mut buf = vec![0u8; len];
+            let req = ReadRequest {
+                record_id: r.record_id,
+                security_domain: r.security_domain,
+                locator: r.locator,
+                range: None,
+            };
+            match self.rt.block_on(store.read_record(read, req, &mut buf)) {
+                Ok(rec) => {
+                    out.insert(*r.record_id.as_bytes(), rec.payload.to_vec());
+                }
+                Err(e) => tracing::error!(
+                    error = ?e,
+                    "BENCH REPLAY: a Complete carrier's payload could not be read"
+                ),
+            }
+        }
+        out
     }
 
     /// E4c (multi-node bed): a node with no pool row of its own has nothing to replay, so on its own thread it marks the
@@ -1151,6 +1213,7 @@ impl<S: ExecSource> ExecHost<S> {
                 },
                 rt: self.rt.clone(),
                 upto,
+                carriers: self.read_carriers(store, &read, &metas),
                 given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
@@ -1984,6 +2047,7 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
         permit_key: PermitKey,
         (instance_id, instance_generation): ([u8; 16], u64),
     ) -> Option<Box<dyn ExecConn>> {
+        let lb_node = *lb.service.node.as_bytes();
         let peer = authorized_peer(lb.service, &lb.namespaces, |node| {
             self.source.assigned_namespaces(node)
         });
@@ -2012,6 +2076,7 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
             session,
             lb_instance: lb.instance,
             lb_admission: lb.admission,
+            lb_node,
             instance_id,
             instance_generation,
             early_cap,
@@ -2027,6 +2092,8 @@ struct SessionExec<S: ExecSource> {
     lb_instance: proto::InstanceRef,
     /// The lb's HELLO admission, checked against its decision (SEAM-13 §3.15a check 4).
     lb_admission: AdmissionRef,
+    /// The lb's verified `NodeId` (its HELLO admission), the peer of a refusal's S1 record.
+    lb_node: [u8; 16],
     instance_id: [u8; 16],
     instance_generation: u64,
     /// (D36 (c)) The HELLO's `max_early_windows`: the most early windows a Dispatch of this session may declare.
@@ -4061,6 +4128,38 @@ impl<S: ExecSource> SessionExec<S> {
                 checksum: &p.checksum,
             })
             .collect();
+        // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
+        // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
+        // is data-path because main's product crash replay reads carriers on every build)
+        // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): with a bound object.pre-publish gate a Complete is never
+        // answered before its publication (the gate runs on the synchronous path only), as a PUT's early answer
+        #[cfg(feature = "bed-config-source")]
+        if self.host.bench.as_ref().is_some_and(|b| b.object_meta())
+            && self.host.pre_publish.is_none()
+        {
+            let tmpl = CompleteRequest {
+                ctx: &a.ctx,
+                bucket,
+                key: &key,
+                upload_id,
+                generation,
+                commit_id,
+                manifest_id,
+                parts: &parts,
+                committed_at_ns: 0,
+                placement_generation: a.placement,
+                handoff_event_id,
+                // the background publication mints its own (`route_put::MdPublisher::complete_upload_ordered`)
+                committed_event_id: None,
+                // ungated (checked above): no pre-publish result, candidate or recheck
+                metadata: None,
+                gated: None,
+                gate: None,
+            };
+            if let Some(answer) = self.complete_one_sync(a, tmpl, io) {
+                return answer;
+            }
+        }
         // E3b-2 HIGH fix: the key writer's fence and commit time ([`complete_commit_time`]); the fence is held until
         // this function returns (the commit ended)
         let (_fence, committed_at_ns) = match complete_commit_time(
@@ -4154,6 +4253,148 @@ impl<S: ExecSource> SessionExec<S> {
                 complete_answer(done)
             }
             None => code(RpcStatus::Internal, err::ERR_INTERNAL),
+        }
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl<S: ExecSource> SessionExec<S> {
+    /// q87 MP2b (BENCH ARM (A) ONLY): the one-sync Complete of `tmpl` (`complete_sync` module doc): its key's next
+    /// place, then `T_c` (a TSO), then [`super::complete_sync::complete_early`] off the session thread, then the answer
+    /// and the publication's hand-off. `None`: nothing was written, the slot is dropped and the key's earlier answered
+    /// publications have ended; the caller takes the two-sync path.
+    fn complete_one_sync(
+        &self,
+        a: &Admitted,
+        tmpl: CompleteRequest<'_>,
+        io: &mut dyn StreamIo,
+    ) -> Option<proto::ResponseEnvelope> {
+        use super::bench_ack::READ_BARRIER;
+        use super::complete_sync::{EarlyComplete, EarlyIds, LivePorts, complete_early};
+        use nv_stx_types::id::{AuditEventKind, RecordKind, StagingLeaseKind};
+        let ack = self.host.bench.as_ref()?;
+        let data = self.host.data.get()?;
+        let bucket = tmpl.bucket;
+        let key = tmpl.key.as_bytes();
+        // the key's earlier answered publications end first, then two-sync (answer order per key)
+        let two_sync = || {
+            if ack.wait_key(bucket, key, READ_BARRIER) {
+                None
+            } else {
+                Some(code(
+                    RpcStatus::AuthorityUnavailable,
+                    nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+                ))
+            }
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random
+        let mut entropy = OsEntropy::new();
+        let (Ok(lease), Ok(record_id), Ok(audit_event_id), Ok(outbox_event_id)) = (
+            ids::mint::<Storage, StagingLeaseKind>(&mut entropy),
+            ids::mint::<Storage, RecordKind>(&mut entropy),
+            ids::mint::<Storage, AuditEventKind>(&mut entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+        ) else {
+            return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
+        };
+        let cap = *a.capability.header().capability_id.as_bytes();
+        let bench = super::bench_ack::BenchPut {
+            ack: Arc::clone(ack),
+            publisher: Arc::new(super::route_put::MdBackground {
+                meta: self.host.meta.clone(),
+                reclaim: Arc::clone(&self.host.reclaim),
+                cap,
+                sealer: Arc::clone(&self.host.sealer),
+                feed: self.host.committed.clone(),
+                index: self.host.index.clone(),
+            }),
+            live: Some(Arc::clone(&self.host.reclaim)),
+            rt: self.host.rt.clone(),
+            #[cfg(feature = "dev-failpoints")]
+            failpoints: Arc::clone(&self.host.failpoints),
+        };
+        // S6.22 slice A: the place is taken before the order stamp, so every later answered write of the key stamps
+        // above `T_c` and publishes after this Complete
+        let Some(slot) = bench.start(a.ctx.scope(), bucket, key, lease) else {
+            ack.fell_back();
+            return two_sync();
+        };
+        // E3b-2 HIGH-2 fix (as a one-sync PUT's): place, then the TSO (read with no lock held), then the commit time
+        // issued from it under the BenchAck lock (`Slot::issue`); no TSO, no Complete (the slot is dropped)
+        let Ok(Some(order_ts)) = self
+            .host
+            .rt
+            .block_on(self.host.reads.fresh_ts(a.ctx.scope()))
+        else {
+            tracing::warn!(
+                "OPTION (A): no TSO for a one-sync Complete's commit time; the Complete is refused (retryable)"
+            );
+            return Some(code(
+                RpcStatus::AuthorityUnavailable,
+                nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE,
+            ));
+        };
+        let committed_at_ns = slot.issue(order_ts);
+        let req = CompleteRequest {
+            committed_at_ns,
+            ..tmpl
+        };
+        let store_scope = match data.write_scope(&a.ctx, cap) {
+            Ok(s) => s,
+            Err(r) => {
+                tracing::warn!(err.code = %r.code(), "exec: a one-sync Complete refused before its carrier");
+                return Some(code(RpcStatus::Failed, r.code()));
+            }
+        };
+        // WP-D0-13 task 6 PR-2: on CP-017's sweep before the carrier record, so an orphaned one is found
+        self.host.reclaim.note(&a.ctx, cap);
+        let Ok(lane) = nv_stx_object_io::pipeline::put::CommitLane::for_record(
+            &*data.pool,
+            store_scope,
+            &a.ctx,
+            lease,
+        ) else {
+            // a bucket with a transform: its carrier would not be a raw record
+            drop(slot);
+            return two_sync();
+        };
+        let ports = LivePorts {
+            md: self.host.meta.authority(),
+            lane: &lane,
+            rt: &self.host.rt,
+        };
+        let ids = EarlyIds {
+            record_id,
+            audit_event_id,
+            outbox_event_id,
+        };
+        let Some(decided) = serving(io, || complete_early(&ports, &req, ids)) else {
+            return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
+        };
+        match decided {
+            // dropping the slot ends its thread with nothing published
+            EarlyComplete::Answer(done) => Some(complete_answer(done)),
+            EarlyComplete::TwoSync => {
+                drop(slot);
+                two_sync()
+            }
+            EarlyComplete::Acked(outcome, job) => {
+                if let Err(unsent) = slot.send(job) {
+                    // the thread is gone (a panic): publish here, before the answer, which then stays truthful
+                    tracing::error!(
+                        "BENCH CEILING: the background publication thread is gone; publishing a Complete inline"
+                    );
+                    // E3b-2: the place is held until it returns, and the session is served meanwhile (as a PUT's)
+                    let publisher = &*bench.publisher;
+                    let rt = &self.host.rt;
+                    let published = serving(io, move || unsent.publish_inline(publisher, rt))
+                        .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    if let Err(e) = published {
+                        return Some(complete_answer(Err(e)));
+                    }
+                }
+                Some(complete_answer(Ok(outcome)))
+            }
         }
     }
 }
@@ -4466,6 +4707,12 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
             env, op, start_ns, took, span, &answer, &children,
         ));
         answer
+    }
+
+    fn answered(&mut self, env: &proto::Envelope, resp: &proto::ResponseEnvelope) {
+        if let Some(s1) = &self.host.s1 {
+            super::audit_s1::audit_answer(s1, env, resp, self.lb_node);
+        }
     }
 }
 
