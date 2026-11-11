@@ -1091,6 +1091,8 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 etag: job.etag.clone(),
                 committed_at_ns: job.committed_at_ns,
                 placement_generation: job.placement_generation,
+                quota: job.quota,
+                hold: None,
                 audit_event_id: job.audit_event_id,
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,

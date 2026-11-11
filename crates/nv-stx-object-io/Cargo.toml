@@ -13,6 +13,9 @@ publish.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time"] }
 # SEAM-18 §3.12.1 stage meters (nv_stx_telemetry::stage), the one meter the D36 beds parse; L1, no runtime deps
 nv-stx-telemetry = { workspace = true }
+# SEAM-21 slice 2 (pipeline::quota): the escrow arithmetic and the LimitValue decode of the W1 reservation and E8
+# conversion (L2, pure; SEAM-01:314 allows object-io -> admission)
+nv-stx-admission = { workspace = true }
 # X5-a (pipeline::engine): SEAM-02 RequestContext, IDs, ObjectKey and ByteRange; SEAM-20 NvStxError. Both L0
 nv-stx-types  = { workspace = true }
 nv-stx-errors = { workspace = true }

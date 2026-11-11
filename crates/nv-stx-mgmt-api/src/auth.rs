@@ -25,6 +25,47 @@ pub const ME_PATH: &str = "/v1/me";
 pub const LOGIN_CREDENTIALS_PATH: &str = "/v1/me/login-credentials";
 /// The local-password mechanism.
 pub const MECHANISM_LOCAL: &str = "local";
+/// A provider mechanism's login (SEAM-17 §3.10.1; SEAM-14 §3.5): `POST` [`ChallengeRequest`] begins a login
+/// transaction, `201` [`ChallengeResponse`].
+pub const CHALLENGES_PATH: &str = "/v1/auth/challenges";
+/// The last segment of `POST /v1/auth/challenges/{challenge_id}/complete` ([`ChallengeCompleteRequest`], `201`
+/// [`LoginResponse`]).
+pub const CHALLENGE_COMPLETE_SUFFIX: &str = "/complete";
+
+/// `POST /v1/auth/challenges` request (SEAM-14 §3.5): the mechanism and the lowercase hex SHA-256 of a verifier the
+/// client keeps and presents at `complete` (PKCE-style). As for [`LoginRequest`], the realm comes from the listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengeRequest {
+    /// A provider mechanism, such as `ref-keypair`.
+    pub mechanism: String,
+    /// 64 lowercase hex characters.
+    pub client_verifier_hash: String,
+}
+
+/// `201` body of `POST /v1/auth/challenges`: the transaction and its first step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengeResponse {
+    /// SEAM-02 `LoginTransactionId` text form (`lt_...`).
+    pub challenge_id: String,
+    /// The step `complete` must name (1-based).
+    pub step: u32,
+    /// The mechanism's challenge, lowercase hex. For `ref-keypair`, the exact bytes the client signs.
+    pub challenge: String,
+}
+
+/// `POST /v1/auth/challenges/{challenge_id}/complete` request (SEAM-14 §3.5). `Debug` redacts both secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengeCompleteRequest {
+    /// The step answered.
+    pub step: u32,
+    /// The mechanism's response, lowercase hex.
+    pub response: Secret,
+    /// The verifier whose SHA-256 the challenge request named, lowercase hex.
+    pub client_verifier: Secret,
+}
 
 /// `POST /v1/auth/sessions` request (SEAM-17 §3.10.2 `LoginRequest`). The realm is never in the body: the accepting
 /// listener's authority picks it (SEAM-17 OD-MGT-01; agreed with S1.17 task 4). A server must also refuse the array form.

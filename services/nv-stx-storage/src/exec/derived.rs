@@ -17,8 +17,10 @@
 //!   deadline. A moved epoch mints nothing.
 //! - **Gates.** Encryption: the key admit (`ERR_FEATURE_NOT_INSTALLED`, as a PUT's route) and the engine's transform
 //!   refusal (`ERR_UNSUPPORTED`); nothing is written in plaintext. Capacity: the same placement `write_scope` a PUT
-//!   takes. Quota: none, as for a PUT (SEAM-21 has no reservation yet). Versioning: the publication's own
-//!   BucketRecord read. G4 writer locks, G1's epoch and G3 are the publication's.
+//!   takes. Quota (SEAM-21 INV-ADM-02, XO ruling of 11 November 2026): a PUT's bucket-limits decision
+//!   (`quota::derived`, read before any write, failing closed), counted and checked at E8 in the publication: over the
+//!   destination bucket's limit is `ADM_QUOTA_EXCEEDED`, refused. Versioning: the publication's own BucketRecord read.
+//!   G4 writer locks, G1's epoch and G3 are the publication's.
 //! - **Fence and idempotence.** The job row is locked with the publication, its fence must be the lease's, and the
 //!   output's generation is recorded on it in the same transaction (Job field 19), so a cancelled or taken-over job
 //!   publishes nothing and a redelivered event publishes no second version (MKT §10 L499).
@@ -36,6 +38,7 @@ use nv_stx_kernel::authority::{
     ExtensionJobPrincipal, JobAuthorityRead, LocalService, OwnedBucket, mint_job_context,
 };
 use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{DestinationGrantKey, JobKey};
 use nv_stx_metadata::records::destination_grant::DestinationGrant;
@@ -341,6 +344,20 @@ fn admit_job(
     Ok(ctx)
 }
 
+/// SEAM-21 INV-ADM-02: a derived output's limits read fails closed. A retryable failure is retried and any other refuses
+/// the output; neither publishes it uncounted (`Ok(None)` is only an unlimited bucket's answer).
+fn quota_decision(
+    read: Result<Option<QuotaCommit>, NvStxError>,
+) -> Result<Option<QuotaCommit>, PublishFailure> {
+    read.map_err(|e| {
+        if matches!(e.retry(), nv_stx_errors::RetryClass::Backoff) {
+            PublishFailure::Retry(e.code())
+        } else {
+            refused(e.code())
+        }
+    })
+}
+
 /// The failure a publication error is, given what the job check saw.
 fn failure_of(e: &NvStxError, seen: Option<JobSeen>) -> Result<Option<[u8; 16]>, PublishFailure> {
     match seen {
@@ -385,6 +402,12 @@ impl DerivedSink {
             self.keys,
             fresh,
             request_id,
+        )?;
+        // SEAM-21 INV-ADM-02 (XO ruling, 11 November 2026): the output takes a PUT's bucket-limits decision before
+        // anything is written; E8 counts it against the destination bucket and refuses it over the limit
+        // (`ADM_QUOTA_EXCEEDED`, dead-lettered), and a limits read that fails fails closed
+        let quota = quota_decision(
+            nv_stx_object_io::pipeline::quota::derived(self.meta.authority(), &ctx, p.bucket).await,
         )?;
         // nothing above wrote anything: the pool is first touched here
         let Some(data) = self.data.get() else {
@@ -491,6 +514,8 @@ impl DerivedSink {
             staged_event_id: None,
             // the output's own event is written derived (v2): the feed never dispatches it, every other consumer reads it
             committed_event_id: Some(committed),
+            // SEAM-21 INV-ADM-02: the decision read above (`None`: an unlimited bucket, nothing counted)
+            quota,
             gate: None,
             job: Some(&job),
             // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an

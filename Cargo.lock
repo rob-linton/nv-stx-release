@@ -2002,6 +2002,7 @@ dependencies = [
  "nv-stx-admission",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2014,6 +2015,7 @@ dependencies = [
  "http",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-authn-reference",
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
@@ -2275,6 +2277,7 @@ name = "nv-stx-cp-019-tikv-metadata"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-errors",
  "nv-stx-format",
@@ -2327,6 +2330,7 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",
@@ -2763,6 +2767,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-alloc-count",
  "nv-stx-encoded-store",
  "nv-stx-errors",

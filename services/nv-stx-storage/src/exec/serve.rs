@@ -33,6 +33,9 @@ use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     create_bucket, create_destination_grant, delete_bucket_fenced, put_bucket_policy,
     put_bucket_versioning, revoke_destination_grant,
 };
+use nv_stx_cp_019_tikv_metadata::bucket_limits::{
+    PutBucketLimitsRequest, ReadBucketLimitsRequest, put_bucket_limits, read_bucket_limits,
+};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
@@ -500,6 +503,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     /// The engine limits every PUT runs under; B4's inline threshold comes from `namespace_profiles.inline_max_bytes`.
     limits: nv_stx_object_io::pipeline::engine::EngineLimits,
+    /// SEAM-21 slice 2 W1: the buckets this process last read as unlimited; every PUT consults it before W1, and a
+    /// PutBucketLimits served here removes its bucket's entry.
+    quota_ceilings: super::quota_cache::QuotaCeilingCache,
     /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight; `None` when the bed
     /// turned it off (`NVSTX_BED_WARM_WORKER=0`).
     warm: Option<super::warm::WarmWorker>,
@@ -629,6 +635,15 @@ impl ExecHost<ProductSource> {
     }
 }
 
+/// E4c: whether a node marks its replay done without a pool. Only a pool-less node of a bed with more than one holder:
+/// there every node that answers a one-sync PUT lists its bucket in its window row first, so an empty own row proves
+/// nothing is left to replay. A single-holder bed writes no window rows, so an empty row proves nothing (#1872 review
+/// M1): such a node stays refused, as before E4c. A node with a pool waits for its own replay (`hosted`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn pool_less_start(has_pool: bool, holders: usize) -> bool {
+    !has_pool && holders > 1
+}
+
 impl<S: ExecSource> ExecHost<S> {
     /// S4.6: serve writer-lock acquires (`namespace_profiles.writer_lock_acquire`); off by default until slice 3.
     pub(crate) fn with_writer_lock_acquire(mut self, enabled: bool) -> Self {
@@ -716,6 +731,7 @@ impl<S: ExecSource> ExecHost<S> {
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
+            quota_ceilings: super::quota_cache::QuotaCeilingCache::default(),
             warm: knobs.warm,
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
@@ -1006,7 +1022,9 @@ impl<S: ExecSource> ExecHost<S> {
     /// failed read is retried every second. A node with a pool does all this in `hosted` after its replay.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn start_without_pool(self: &Arc<Self>) {
-        if self.pool_root.is_some() {
+        // main's `ExecSource::window_source` gives the bed's holder count; a product source keeps no window (0: refused)
+        let holders = self.source.window_source().map_or(0, |(h, _)| h);
+        if !pool_less_start(self.pool_root.is_some(), holders) {
             return;
         }
         let host = Arc::clone(self);
@@ -2780,6 +2798,7 @@ impl<S: ExecSource> SessionExec<S> {
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
+            quota_ceilings: &self.host.quota_ceilings,
             // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
             bench: self
                 .host
@@ -2894,6 +2913,19 @@ impl<S: ExecSource> SessionExec<S> {
                     nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
                         self.revoke_destination_grant(&md_scope, *bucket, t)
                     }
+                    // Slice 1 of SEAM-21: the limits read and write act on the verified token's bucket, under the
+                    // production registry (nothing enforced: every write is 501 ADM_DIMENSION_UNSUPPORTED)
+                    nv_stx_kernel::authority::op::GET_BUCKET_LIMITS => self.get_bucket_limits(
+                        &md_scope,
+                        *bucket,
+                        &super::bucket_limits::PRODUCTION,
+                    ),
+                    nv_stx_kernel::authority::op::PUT_BUCKET_LIMITS => self.put_bucket_limits(
+                        &md_scope,
+                        *bucket,
+                        t,
+                        &super::bucket_limits::PRODUCTION,
+                    ),
                     _ => self.delete_bucket(&md_scope, &scope, *bucket),
                 };
             }
@@ -2936,6 +2968,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3389,6 +3423,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3446,6 +3482,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3515,6 +3553,88 @@ impl<S: ExecSource> SessionExec<S> {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: destination grant create refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// SEAM-21 slice 1: the unary GetBucketLimits of the admitted bucket: CP-019 reads the bucket's limits document in
+    /// one transaction that writes nothing, and storage renders the view against `registry` (the `enforced` flags it
+    /// shows are the ones this binary applies). Nothing is minted: a read has no commit.
+    fn get_bucket_limits(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        registry: &nv_stx_admission::DimensionRegistry,
+    ) -> proto::ResponseEnvelope {
+        let req = ReadBucketLimitsRequest {
+            scope: md_scope,
+            bucket,
+        };
+        let read = self
+            .host
+            .rt
+            .block_on(read_bucket_limits(self.host.meta.authority(), &req));
+        match read.and_then(|l| {
+            super::bucket_limits::view_completed(bucket, registry, l.generation, &l.configured)
+        }) {
+            Ok(c) => ok_with(proto::response_envelope::Body::Completed(c)),
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket limits read refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// SEAM-21 slice 1: the unary PutBucketLimits of the admitted bucket. Storage parses the change itself (the
+    /// authority; the lb's parse is advisory), mints the `CommitId`, and CP-019's one guarded transaction checks the
+    /// change against `registry` before any read, then compares the `If-Match` generation and writes the next one.
+    fn put_bucket_limits(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        t: &px::BucketTarget,
+        registry: &nv_stx_admission::DimensionRegistry,
+    ) -> proto::ResponseEnvelope {
+        let patch = match super::bucket_limits::patch_of(t) {
+            Ok(p) => p,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = PutBucketLimitsRequest {
+            scope: md_scope,
+            bucket,
+            expected_generation: t.expected_generation,
+            patch: &patch,
+            registry,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(put_bucket_limits(self.host.meta.authority(), &req))
+        {
+            Ok(w) => {
+                // SEAM-21 INV-ADM-01: (R2) this process's next PUT into the bucket probes its ceiling again; other storage
+                // processes catch up within `QUOTA_CEILING_TTL`
+                if let (Some(tenant), Some(namespace)) =
+                    (md_scope.tenant_id(), md_scope.namespace_id())
+                {
+                    self.host
+                        .quota_ceilings
+                        .invalidate((NamespaceScope { tenant, namespace }, bucket));
+                }
+                tracing::info!(generation = w.generation, "exec: bucket limits written");
+                ok_with(proto::response_envelope::Body::Completed(
+                    super::bucket_limits::written_completed(bucket, commit_id, w.generation),
+                ))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket limits write refused");
                 failure(status, &e)
             }
         }
@@ -3619,6 +3739,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -4432,8 +4554,29 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
-        // S6.20 E3b-3 B8 (nv-stx6's finding): the namespace's T1 audit reserve before the place, as a one-sync PUT's:
-        // at the floor refused with nothing taken or written, Unknown two-sync, below the floor unchanged
+        // SEAM-21 INV-ADM-02: a limited bucket's Complete is charged in its own transaction, so it takes two-sync
+        // (`complete_sync::one_sync_unlimited`); decided before anything is written
+        let scope = *a.ctx.scope();
+        let unlimited = super::complete_sync::one_sync_unlimited(
+            &self.host.quota_ceilings,
+            (scope, bucket),
+            Instant::now(),
+            || {
+                self.host
+                    .rt
+                    .block_on(nv_stx_object_io::pipeline::quota::admitted_local(
+                        self.host.meta.authority(),
+                        &a.ctx,
+                        bucket,
+                    ))
+            },
+        );
+        if !unlimited {
+            return two_sync();
+        }
+        // S6.20 E3b-3 B8 (nv-stx6's finding): the namespace's T1 audit reserve before the place, as a one-sync PUT's,
+        // after #1743's limits decision (a limited bucket's Complete is two-sync already): at the floor refused with
+        // nothing taken or written, Unknown two-sync, below the floor unchanged
         match super::audit_reserve::complete_gate(ack, &a.ctx, bucket) {
             super::audit_reserve::CompleteGate::Refused(e) => return Some(complete_answer(Err(e))),
             super::audit_reserve::CompleteGate::TwoSync => return two_sync(),

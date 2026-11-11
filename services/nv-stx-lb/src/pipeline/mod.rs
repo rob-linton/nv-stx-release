@@ -152,7 +152,12 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectLegalHold and GetObjectLegalHold likewise (S4.6 Object Lock slice 1): their oracles are CP-021's
 /// `put_object_legal_hold_args` and `get_object_legal_hold_args`; the named or current version is resolved, then one
 /// `Metadata` dispatch (`legal_hold`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 39] = [
+/// GetBucketLimits and PutBucketLimits likewise (SEAM-21 slice 1, pilot): their oracles are CP-021's
+/// `get_bucket_limits_args` and `put_bucket_limits_args` (a PUT names exactly one `If-Match`), authorized on the bucket
+/// target for its owner alone, and dispatched as `Bucket` targets: storage renders the view, or checks the change
+/// against its dimension registry and commits it. The production registry enforces no dimension, so every PUT is
+/// storage's 501 `ADM_DIMENSION_UNSUPPORTED` (SEAM-21 INV-ADM-17) until a later slice enforces one.
+pub(crate) const SERVED: [S3OperationId; 41] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -192,6 +197,8 @@ pub(crate) const SERVED: [S3OperationId; 39] = [
     S3OperationId::GetObjectLegalHold,
     S3OperationId::WriterLockReconcile,
     S3OperationId::WriterLockBreak,
+    S3OperationId::GetBucketLimits,
+    S3OperationId::PutBucketLimits,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -804,6 +811,21 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Err(e) => return fail(e, Stage::Parse),
                 }
             }
+            // Slice 1 of SEAM-21: GetBucketLimits has DeleteBucket's head; PutBucketLimits a bounded body and exactly one
+            // `If-Match` naming a limits ETag (none: 403 precondition required; two or another form: 412), each before
+            // any lookup. A PUT's change is read after the decision (`limits_body`)
+            S3OperationId::GetBucketLimits => {
+                match nv_stx_cp_021_s3::bucket::get_bucket_limits_args(&p) {
+                    Ok(()) => Some(create_bucket::BucketWrite::GetLimits),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::PutBucketLimits => {
+                if let Err(e) = nv_stx_cp_021_s3::bucket::put_bucket_limits_args(&p) {
+                    return fail(e, Stage::Parse);
+                }
+                None
+            }
             _ => None,
         };
         // WP-D0-17 PR-2: a policy operation's name, refused headers and body (PUT: 1..=20 KiB; GET, DELETE: none),
@@ -1403,8 +1425,28 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::Relay),
                     };
                 }
+                // Slice 1 of SEAM-21: PutBucketLimits' change is read and parsed after the owner's decision, so a malformed
+                // one is 400 whatever storage's registry enforces
+                let grant_write = if p.op() == S3OperationId::PutBucketLimits {
+                    let Some(key) = body_key.as_ref() else {
+                        tracing::error!(
+                            "a PutBucketLimits reached its body without a re-fetched grant"
+                        );
+                        return fail(
+                            S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                            Stage::Relay,
+                        );
+                    };
+                    match Box::pin(self.limits_body(&p, ev, &header, key, body)).await {
+                        Ok(write) => Some(write),
+                        Err(e) => return fail(e, Stage::Relay),
+                    }
+                } else {
+                    grant_write
+                };
                 // 8c''. WP-D2-05 task 2 PR-2: a destination-grant write, after the bucket owner's decision; one unary
-                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed
+                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed. SEAM-21 slice 1: the two
+                // bucket-limits operations likewise (storage renders the view or commits the change)
                 if let Some(write) = grant_write {
                     let Some(pool) = self.exec.as_ref() else {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
@@ -1473,6 +1515,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     key: key_provider,
                     close: !keep_alive || last,
                     before_accepted: Some(&before_accepted),
+                    resolved: None,
                 };
                 // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
                 let answered = if p.op() == S3OperationId::HeadObject {
@@ -1525,9 +1568,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                         return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
                     };
-                    // D9-4c: one session for the whole relay; its capability is minted under that session's key
-                    let exec = pool.pick();
-                    self.relay(&exec, r, body).await
+                    // D9-4c: one session for the whole relay; its capability is minted under that session's key. E4b: on
+                    // a multi-target pool, the session of the key's holder
+                    self.relay_pooled(pool, r, body).await
                 };
                 // SEAM-14 INV-AUZ-29: a decision made from the cache whose ResolveRead found the policy moved is made
                 // once more on a fresh read; the request is refused only if that decision refuses (nothing was written:
@@ -1643,6 +1686,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             key: a.key,
             close: a.close,
             before_accepted: None,
+            resolved: None,
         };
         let relayed = if a.p.op() == S3OperationId::HeadObject {
             self.head(r).await.map(relay::Relayed::Response)
@@ -1652,8 +1696,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             let Some(pool) = self.exec.as_ref() else {
                 return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
             };
-            let exec = pool.pick();
-            self.relay(&exec, r, body).await
+            self.relay_pooled(pool, r, body).await
         };
         relayed.map_err(|e| (e, Stage::Relay))
     }

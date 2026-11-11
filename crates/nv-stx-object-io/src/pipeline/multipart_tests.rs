@@ -740,6 +740,35 @@ fn complete_allow_publishes_the_assembly_and_completes_the_upload() {
     assert_eq!(m.key, KEY.to_vec());
 }
 
+/// SEAM-21 R7 (F8: UploadPart reserves nothing): a Complete is charged in its own transaction against the bucket's
+/// `logical_total_bytes` ceiling. DENY one byte short: `ADM_QUOTA_EXCEEDED`, nothing written, the upload still
+/// `Initiated`. ALLOW at the ceiling: completed, and the shard counts the assembly's length.
+#[test]
+fn complete_is_charged_against_the_bucket_quota() {
+    use crate::pipeline::quota::tests::{seed_limit, shard};
+    use nv_stx_admission::LimitValue;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let b = bucket_ctx().bucket;
+    seed_limit(&md, &ctx, b, LimitValue::Max(MIN_PART_SIZE + 6));
+    let before = md.0.lock().unwrap().rows.clone();
+    let e = complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::adm::ADM_QUOTA_EXCEEDED);
+    assert_eq!(
+        md.0.lock().unwrap().rows,
+        before,
+        "a refused Complete writes nothing"
+    );
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    seed_limit(&md, &ctx, b, LimitValue::Max(MIN_PART_SIZE + 7));
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    let len = i64::try_from(MIN_PART_SIZE + 7).unwrap();
+    assert_eq!(shard(&md, &ctx, b), Some((len, 0)));
+}
+
 /// DENY (C1, tenancy): Complete of another key's upload, an aborted upload, an absent one, or an already completed one
 /// is the one concealed miss; nothing is written and the upload keeps its state.
 #[test]
