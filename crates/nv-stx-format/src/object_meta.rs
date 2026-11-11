@@ -59,6 +59,7 @@ const MAGIC: &[u8; 8] = b"NVXOMETA";
 const VERSION_V1: u16 = 1;
 const VERSION_V2: u16 = 2;
 const VERSION_V3: u16 = 3;
+const VERSION_V4: u16 = 4;
 const STATE_COMMITTED: u8 = 1;
 /// The largest S3 part number.
 pub const MAX_PART_NUMBER: u32 = 10_000;
@@ -121,7 +122,16 @@ impl MetaPart {
     }
 }
 
-/// The decoded `OBJECT_META` value (v1 or v2). Its presence in a CRC-verified header is the commit mark.
+/// The v4 complete section: the record is one acked CompleteMultipartUpload of this upload (q87 MP2b). Its payload is
+/// the ASSEMBLY root page the Complete pinned before its answer (`sha256` is that page's SHA-256, `manifest_id` its
+/// manifest, `logical_length` the assembled object's length).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetaComplete {
+    /// The upload's SEAM-02 canonical bytes, never all zero.
+    pub upload_id: [u8; 16],
+}
+
+/// The decoded `OBJECT_META` value (v1 to v4). Its presence in a CRC-verified header is the commit mark.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ObjectMetaV1 {
     pub bucket: [u8; 16],
@@ -148,6 +158,8 @@ pub struct ObjectMetaV1 {
     pub audit: Option<MetaAudit>,
     /// v3 only: the UploadPart this record is (`None`: an object PUT).
     pub part: Option<MetaPart>,
+    /// v4 only: the CompleteMultipartUpload this record is (`None`: not a Complete).
+    pub complete: Option<MetaComplete>,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -160,6 +172,7 @@ impl core::fmt::Debug for ObjectMetaV1 {
             .field("tags", &self.tags.len())
             .field("v2", &self.audit.is_some())
             .field("part", &self.part)
+            .field("complete", &self.complete)
             .finish_non_exhaustive()
     }
 }
@@ -187,6 +200,16 @@ impl ObjectMetaV1 {
         {
             return Err(FormatError::LengthOverflow("OBJECT_META part section"));
         }
+        // a complete section rides v4 only (v2's audit fields too), never with a part, on a carrier that is its
+        // root page (no record list), naming a non-zero upload
+        if let Some(c) = &self.complete
+            && (self.audit.is_none()
+                || self.part.is_some()
+                || !self.carrier_is_object
+                || c.upload_id == [0; 16])
+        {
+            return Err(FormatError::LengthOverflow("OBJECT_META complete section"));
+        }
         if self.tags.len() > MAX_TAGS
             || self
                 .tags
@@ -210,10 +233,11 @@ impl ObjectMetaV1 {
         }
         let mut v = Vec::with_capacity(FIXED + 256);
         v.extend_from_slice(MAGIC);
-        let version = match (&self.part, &self.audit) {
-            (Some(_), _) => VERSION_V3,
-            (None, Some(_)) => VERSION_V2,
-            (None, None) => VERSION_V1,
+        let version = match (&self.part, &self.complete, &self.audit) {
+            (_, Some(_), _) => VERSION_V4,
+            (Some(_), None, _) => VERSION_V3,
+            (None, None, Some(_)) => VERSION_V2,
+            (None, None, None) => VERSION_V1,
         };
         v.extend_from_slice(&version.to_le_bytes());
         v.push(STATE_COMMITTED);
@@ -250,6 +274,9 @@ impl ObjectMetaV1 {
             v.extend_from_slice(&p.checksum_alg.to_le_bytes());
             v.extend_from_slice(&len16(p.checksum.len(), "part checksum")?);
             v.extend_from_slice(&p.checksum);
+        }
+        if let Some(c) = &self.complete {
+            v.extend_from_slice(&c.upload_id);
         }
         v.extend_from_slice(&self.etag);
         v.extend_from_slice(&self.key);
@@ -295,11 +322,12 @@ impl ObjectMetaV1 {
         if r.take(8)? != MAGIC {
             return Err(bad);
         }
-        // SEAM-04 INV-PF-04: v1, v2 and v3 only; an unknown version is never read as any of them
-        let (v2, v3) = match r.u16()? {
-            VERSION_V1 => (false, false),
-            VERSION_V2 => (true, false),
-            VERSION_V3 => (true, true),
+        // SEAM-04 INV-PF-04: v1 to v4 only; an unknown version is never read as any of them
+        let (v2, v3, v4) = match r.u16()? {
+            VERSION_V1 => (false, false, false),
+            VERSION_V2 => (true, false, false),
+            VERSION_V3 => (true, true, false),
+            VERSION_V4 => (true, false, true),
             _ => return Err(bad),
         };
         if r.take(1)? != [STATE_COMMITTED] {
@@ -374,6 +402,16 @@ impl ObjectMetaV1 {
         } else {
             None
         };
+        let complete = if v4 {
+            let upload_id = r.id()?;
+            // SEAM-04 INV-PF-04: a zero upload, or a Complete whose carrier is not its root page, is unsupported
+            if upload_id == [0; 16] || !carrier_is_object {
+                return Err(bad);
+            }
+            Some(MetaComplete { upload_id })
+        } else {
+            None
+        };
         let etag = r.take(usize::from(etag_len))?.to_vec();
         let key = r.take(usize::from(key_len))?.to_vec();
         let content_type = r.take(usize::from(ct_len))?.to_vec();
@@ -423,6 +461,7 @@ impl ObjectMetaV1 {
             carrier_is_object,
             audit,
             part,
+            complete,
         })
     }
 }
@@ -505,6 +544,7 @@ mod tests {
                 audit_event_id: [0xA3; 16],
             }),
             part: None,
+            complete: None,
         }
     }
 
@@ -859,6 +899,66 @@ mod tests {
         assert!(
             ObjectMetaV1::decode(&short).is_err(),
             "truncated part section"
+        );
+    }
+
+    /// q87 MP2b ALLOW: a v4 value carries its complete section (`upload_id` right after `tag_count`) and round-trips.
+    /// DENY: a zero upload or a record list (the carrier must be the root page) is unsupported at decode and refused at
+    /// encode; so are a complete section beside a part and one without the audit fields; an unknown version 5 is
+    /// unsupported.
+    #[test]
+    fn mp2b_a_v4_value_carries_its_complete_section_and_malformed_ones_are_unsupported() {
+        let mut m = tagged(Vec::new());
+        m.complete = Some(MetaComplete {
+            upload_id: [0x11; 16],
+        });
+        let v = m.encode().expect("v4 encodes");
+        assert_eq!(u16::from_le_bytes([v[8], v[9]]), VERSION_V4);
+        assert_eq!(&v[FIXED..FIXED + 16], &[0x11; 16]);
+        assert_eq!(ObjectMetaV1::decode(&v).expect("v4 decodes"), m);
+        // a zero upload at decode and at encode
+        let mut zero = v.clone();
+        zero[FIXED..FIXED + 16].fill(0);
+        assert!(matches!(
+            ObjectMetaV1::decode(&zero),
+            Err(FormatError::Unsupported(_))
+        ));
+        let mut e = m.clone();
+        e.complete = Some(MetaComplete { upload_id: [0; 16] });
+        assert!(e.encode().is_err(), "zero upload at encode");
+        // a carrier that is not the root page (carrier byte 0 and a record list)
+        let mut listed = meta();
+        listed.complete = m.complete;
+        assert!(listed.encode().is_err(), "a record list at encode");
+        let mut flag0 = v.clone();
+        flag0[11] = 0;
+        assert!(
+            ObjectMetaV1::decode(&flag0).is_err(),
+            "carrier byte 0 at decode"
+        );
+        // beside a part, and without the audit fields
+        let mut both = m.clone();
+        both.part = Some(a_part([0x22; 16], 1, 0, Vec::new()));
+        assert!(both.encode().is_err(), "a part and a complete section");
+        let mut no_audit = m.clone();
+        no_audit.audit = None;
+        assert!(
+            no_audit.encode().is_err(),
+            "a complete section needs the audit fields"
+        );
+        // an unknown version is never read as any known one
+        let mut v5 = v.clone();
+        v5[8..10].copy_from_slice(&5u16.to_le_bytes());
+        assert!(matches!(
+            ObjectMetaV1::decode(&v5),
+            Err(FormatError::Unsupported(_))
+        ));
+        // PRESERVE: a v2 and a v3 value decode with no complete section
+        assert_eq!(
+            ObjectMetaV1::decode(&tagged(Vec::new()).encode().unwrap())
+                .unwrap()
+                .complete,
+            None
         );
     }
 }
