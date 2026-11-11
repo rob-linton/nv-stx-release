@@ -580,6 +580,9 @@ fn installation_routes_need_the_binding_delegation() {
     let h = install_host(&d.0, Duration::from_secs(10));
     let helper = FakeHelper::start(&d.0, executes);
     let (id, _) = bound_install(&h, &d.0, BINDING);
+    // the install's UnitControl Start (S2.2 task 5d-b-1) is queued after its operation settles: taken before the
+    // helper goes, so the queue the DENY half counts starts empty
+    assert_eq!(helper.verbs_after(3).len(), 3);
     drop(helper);
     let before = journal_frames(&h).len();
     let target = id.clone();

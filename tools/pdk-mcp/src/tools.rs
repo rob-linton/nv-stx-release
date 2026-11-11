@@ -1,13 +1,13 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
-//! Exactly eight tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
+//! Exactly ten tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
 //! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_os_actions_report`,
-//! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record` and `dev_builds_request` add a record to a
-//! session; `dev_builds_cancel` marks a build record cancelled. Those records only state what the tooling already did,
-//! or what it asks the off-card runner to do: the console never reaches a card for them, and no tool builds, captures,
-//! bootstraps or performs anything on a card. `dev_core_bootstraps_record` takes no credential: no key, password or
-//! token argument exists. Every other tool is read-only. No tool may log in, log out, change mode, deliver or reach
-//! anything over SSH.
+//! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
+//! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
+//! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
+//! console never reaches a card for them, and no tool builds, captures, bootstraps, runs or performs anything on a
+//! card. `dev_core_bootstraps_record` takes no credential: no key, password or token argument exists. Every other tool
+//! is read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
 //! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
 //! validated, typed fields: an argument can never become an option or a second word of the command line, and no value
 //! the adapter passes can start with `-`.
@@ -66,6 +66,15 @@ const BUILD_PROFILES: [&str; 2] = ["dev", "release"];
 const MAX_BUNDLE_CARDS: usize = 16;
 const MAX_BUNDLE_ARTIFACTS: usize = 256;
 const MAX_CONSOLE_BODY: usize = 16 * 1024;
+/// `console dev runs submit`'s bounds (the CLI's and the console's `valid_scenario` and `RunRequest`): a scenario path
+/// `<code>/<name>` of 1-128 bytes of `[a-z0-9._/-]` with exactly one `/`, neither part empty nor starting with `.` or
+/// `-`; 1-16 cards; a heartbeat timeout and a run cap of 1-1800 s each.
+const MAX_SCENARIO_LEN: usize = 128;
+const SCENARIO_PATTERN: &str = "^[a-z0-9_][a-z0-9._-]*/[a-z0-9_][a-z0-9._-]*$";
+const MAX_RUN_CARDS: usize = 16;
+const MAX_RUN_SECONDS: u64 = 1800;
+/// The console's `HeartbeatSource` names.
+const HEARTBEATS: [&str; 2] = ["driver", "session"];
 
 /// The arguments a tool takes besides `profile`, and how they become argv.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,10 +84,10 @@ enum Args {
     /// `op_id` (required) and `wait_s` (optional): `operations show <op_id> [--wait=<n>]`.
     Operation,
     /// `session_id` (required): `console dev sessions show|stop <ds>` and `console dev
-    /// os-actions|artifacts|bundles|core-bootstraps|builds list <ds>`.
+    /// os-actions|artifacts|bundles|core-bootstraps|builds|runs list <ds>`.
     Session,
-    /// `session_id` and `seq` (required): `console dev bundles|core-bootstraps|builds show <ds> <seq>` and `console dev
-    /// builds cancel <ds> <seq>`.
+    /// `session_id` and `seq` (required): `console dev bundles|core-bootstraps|builds|runs show <ds> <seq>` and
+    /// `console dev builds|runs cancel <ds> <seq>`.
     SessionSeq,
     /// `session_id` and `artifact_digest` (required): `console dev artifacts show <ds> <digest>`.
     SessionDigest,
@@ -92,6 +101,9 @@ enum Args {
     CoreBootstrapRecord,
     /// `console dev builds request <ds> --build-package … --build-profile …`.
     BuildRequest,
+    /// `console dev runs submit <ds> --scenario … --seed … [--run-card …]… [--heartbeat …] [--heartbeat-timeout …]
+    /// [--run-cap …]`.
+    RunSubmit,
     /// `cards`, `workspace`, `operations` (required), `endpoints` and `ttl_s` (optional): `console dev sessions create
     /// --card … --workspace … --operations a,b [--endpoint-allow …]… [--ttl …]`.
     Create,
@@ -146,6 +158,16 @@ impl Args {
                 "trust_anchors",
             ],
             Self::BuildRequest => &["profile", "session_id", "package", "build_profile"],
+            Self::RunSubmit => &[
+                "profile",
+                "session_id",
+                "scenario",
+                "seed",
+                "cards",
+                "heartbeat",
+                "heartbeat_timeout_s",
+                "run_cap_s",
+            ],
         }
     }
 }
@@ -439,6 +461,55 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                       Needs a console-authority profile. A lost answer is an error with kind outcome_unknown (exit \
                       12): run dev_builds_show to see.",
         words: &["console", "dev", "builds", "cancel"],
+        args: Args::SessionSeq,
+        effect: Effect::Stop,
+    },
+    ToolSpec {
+        name: "dev_runs_submit",
+        description: "WRITES. Runs `nv-stxctl console dev runs submit <session_id> --scenario <code/name> --seed \
+                      <seed> [--run-card <nd_…>]… [--heartbeat driver|session] [--heartbeat-timeout \
+                      <heartbeat_timeout_s>] [--run-cap <run_cap_s>] --output json` (POST \
+                      /dev/v1/sessions/{session_id}/runs on the PDK console): RECORDS a run request (state \
+                      requested) in one of the caller's development sessions, for the off-card runner to move on. \
+                      This tool runs nothing and touches no card. Each call records another run. Needs a \
+                      console-authority profile. A session not permitted runs, or a card the session did not pin, is \
+                      permission_denied (exit 4); a session that is not the caller's, stopped or expired, is \
+                      not_found (exit 5). A lost answer is an error with kind outcome_unknown (exit 12): the run may \
+                      have been recorded, so run dev_runs_list before submitting it again.",
+        words: &["console", "dev", "runs", "submit"],
+        args: Args::RunSubmit,
+        effect: Effect::Record,
+    },
+    ToolSpec {
+        name: "dev_runs_list",
+        description: "Runs `nv-stxctl console dev runs list <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/runs on the PDK console): the run records of one of the caller's \
+                      development sessions; another administrator's session, or none, is not_found (exit 5). Needs a \
+                      console-authority profile. Read-only.",
+        words: &["console", "dev", "runs", "list"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_runs_show",
+        description: "Runs `nv-stxctl console dev runs show <session_id> <seq> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/runs/{seq} on the PDK console): one run record; another \
+                      administrator's session, or a seq naming no run, is not_found (exit 5). Needs a \
+                      console-authority profile. Read-only.",
+        words: &["console", "dev", "runs", "show"],
+        args: Args::SessionSeq,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_runs_cancel",
+        description: "WRITES. Runs `nv-stxctl console dev runs cancel <session_id> <seq> --output json` (POST \
+                      /dev/v1/sessions/{session_id}/runs/{seq}/cancel on the PDK console): marks a requested or \
+                      running run record cancelled; a repeat answers the cancelled record unchanged. It stops no \
+                      process and touches no card. A finished run is a conflict (exit 6); a session that is not the \
+                      caller's, stopped or expired, or a seq naming no run, is not_found (exit 5). Needs a \
+                      console-authority profile. A lost answer is an error with kind outcome_unknown (exit 12): run \
+                      dev_runs_show to see.",
+        words: &["console", "dev", "runs", "cancel"],
         args: Args::SessionSeq,
         effect: Effect::Stop,
     },
@@ -794,6 +865,72 @@ impl ToolSpec {
                 );
                 &["session_id", "package", "build_profile"]
             }
+            Args::RunSubmit => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "scenario".to_owned(),
+                    json!({
+                        "type": "string",
+                        "pattern": SCENARIO_PATTERN,
+                        "maxLength": MAX_SCENARIO_LEN,
+                        "description": "The scenario path (--scenario), <code>/<name>: 1-128 of [a-z0-9._/-] with \
+                                        exactly one /, neither part empty nor starting with . or -.",
+                    }),
+                );
+                props.insert(
+                    "seed".to_owned(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": u64::MAX,
+                        "description": "The run's seed (--seed): an integer from 0 to 18446744073709551615.",
+                    }),
+                );
+                props.insert(
+                    "cards".to_owned(),
+                    json!({
+                        "type": "array",
+                        "items": id_schema("nd_", "node ID of a card the session pinned,"),
+                        "minItems": 1,
+                        "maxItems": MAX_RUN_CARDS,
+                        "uniqueItems": true,
+                        "description": "The cards, 1 to 16 distinct node IDs the session pinned (one --run-card \
+                                        each, in this order); absent means every card of the session.",
+                    }),
+                );
+                props.insert(
+                    "heartbeat".to_owned(),
+                    json!({
+                        "type": "string",
+                        "enum": HEARTBEATS,
+                        "description": "The heartbeat source (--heartbeat): driver or session; absent means driver.",
+                    }),
+                );
+                props.insert(
+                    "heartbeat_timeout_s".to_owned(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_RUN_SECONDS,
+                        "description": "The heartbeat timeout in seconds (--heartbeat-timeout), 1 to 1800; absent \
+                                        leaves the console's default.",
+                    }),
+                );
+                props.insert(
+                    "run_cap_s".to_owned(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_RUN_SECONDS,
+                        "description": "The run's cap in seconds (--run-cap), 1 to 1800; absent leaves the console's \
+                                        default.",
+                    }),
+                );
+                &["session_id", "scenario", "seed"]
+            }
         };
         let (read_only, destructive, idempotent) = match self.effect {
             Effect::Read => (true, false, true),
@@ -903,6 +1040,7 @@ impl ToolSpec {
             Args::BundleCreate => bundle_create_argv(args, &mut argv)?,
             Args::CoreBootstrapRecord => core_bootstrap_record_argv(args, &mut argv)?,
             Args::BuildRequest => build_request_argv(args, &mut argv)?,
+            Args::RunSubmit => run_submit_argv(args, &mut argv)?,
         }
         Ok((argv, wait))
     }
@@ -1209,6 +1347,96 @@ fn build_request_argv(
     argv.extend(["--build-package".to_owned(), package.to_owned()]);
     argv.extend(["--build-profile".to_owned(), profile.to_owned()]);
     Ok(())
+}
+
+/// Checks `console dev runs submit`'s arguments to the CLI's forms and appends `<ds> --scenario <s> --seed <n>
+/// [--run-card <nd>]… [--heartbeat <h>] [--heartbeat-timeout <n>] [--run-cap <n>]`, each option's value as the one word
+/// after it. The seed is a JSON integer, never a float or a string, and goes out as plain decimal digits.
+fn run_submit_argv(args: &Map<String, Value>, argv: &mut Vec<String>) -> Result<(), &'static str> {
+    let ds = session_arg(args)?;
+    let scenario = string_arg(
+        args,
+        "scenario",
+        valid_scenario,
+        "scenario must be <code>/<name>: 1-128 of [a-z0-9._/-] with exactly one /, neither part empty nor starting \
+         with . or -",
+    )?
+    .ok_or("scenario is required")?;
+    let seed = match args.get("seed") {
+        Some(v) => v
+            .as_u64()
+            .ok_or("seed must be an integer from 0 to 18446744073709551615")?,
+        None => return Err("seed is required"),
+    };
+    // absent leaves the console's default, every card of the session; present names 1 to 16
+    let cards = match args.get("cards") {
+        None => Vec::new(),
+        v => strings(v, 1, MAX_RUN_CARDS, |s| valid_id("nd_", s))
+            .ok_or("cards must be an array of 1 to 16 node IDs in the canonical nd_ text form")?,
+    };
+    if has_repeat(&cards) {
+        return Err("cards must be distinct");
+    }
+    let heartbeat = match args.get("heartbeat") {
+        None => None,
+        Some(Value::String(h)) => Some(
+            HEARTBEATS
+                .into_iter()
+                .find(|k| *k == h.as_str())
+                .ok_or("heartbeat must be driver or session")?,
+        ),
+        Some(_) => return Err("heartbeat must be driver or session"),
+    };
+    let timeout = run_seconds(
+        args.get("heartbeat_timeout_s"),
+        "heartbeat_timeout_s must be an integer from 1 to 1800",
+    )?;
+    let cap = run_seconds(
+        args.get("run_cap_s"),
+        "run_cap_s must be an integer from 1 to 1800",
+    )?;
+    argv.push(ds.to_owned());
+    argv.extend(["--scenario".to_owned(), scenario.to_owned()]);
+    argv.extend(["--seed".to_owned(), seed.to_string()]);
+    for c in cards {
+        argv.extend(["--run-card".to_owned(), c.to_owned()]);
+    }
+    if let Some(h) = heartbeat {
+        argv.extend(["--heartbeat".to_owned(), h.to_owned()]);
+    }
+    if let Some(n) = timeout {
+        argv.extend(["--heartbeat-timeout".to_owned(), n.to_string()]);
+    }
+    if let Some(n) = cap {
+        argv.extend(["--run-cap".to_owned(), n.to_string()]);
+    }
+    Ok(())
+}
+
+/// An optional run duration: `None` when absent, the fixed `bad` message unless it is an integer from 1 to 1800.
+fn run_seconds(v: Option<&Value>, bad: &'static str) -> Result<Option<u64>, &'static str> {
+    match v {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=MAX_RUN_SECONDS).contains(n))
+            .map(Some)
+            .ok_or(bad),
+    }
+}
+
+/// A scenario path (the console's and the CLI's `valid_scenario`): `<code>/<name>`, 1-128 bytes of `[a-z0-9._/-]` with
+/// exactly one `/`, neither part empty nor starting with `-` or `.`, so the path never starts with `-`.
+fn valid_scenario(s: &str) -> bool {
+    let part = |p: &str| {
+        p.bytes().next().is_some_and(|b| !matches!(b, b'-' | b'.'))
+            && p.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+    };
+    (1..=MAX_SCENARIO_LEN).contains(&s.len())
+        && s.split_once('/')
+            .is_some_and(|(code, name)| part(code) && part(name))
 }
 
 /// Checks `console dev os-actions report`'s arguments to the CLI's forms (the unit narrowed so it never starts with

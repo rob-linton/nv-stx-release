@@ -160,7 +160,7 @@ fn a_served_put_inspect_gate_sees_the_window_and_refuses_a_forged_or_oversize_on
     // DENY: the gate answers on the bytes it was shown
     let bad: &'static [u8] = b"xx VIRUS! xx";
     assert!(
-        matches!(ask(view(bad, 12, true, sha256(bad))), Ok(GateOutcome::Deny { ref reason }) if reason.as_str().contains("marker")),
+        matches!(ask(view(bad, 12, true, sha256(bad))), Ok(GateOutcome::Deny { ref reason, .. }) if reason.as_str().contains("marker")),
     );
     // DENY: a window whose digest is not its bytes' is refused before the worker sees it, never a pass
     let forged = ask(view(small, 12, true, sha256(bad)));

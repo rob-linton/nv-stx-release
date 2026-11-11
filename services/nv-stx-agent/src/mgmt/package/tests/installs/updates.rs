@@ -179,6 +179,9 @@ fn an_update_records_the_desired_state_and_leaves_the_effective_one() {
     let (restricted, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
     let (id, create_op) = installed_with_op(&h, &admin);
+    // the create's UnitControl Start (S2.2 task 5d-b-1) is taken before the helper goes, so no install worker is left
+    // waiting on it (holding the store) when the test restarts the host
+    assert_eq!(helper.verbs_after(3).len(), 3);
     drop(helper);
     // a settled create is two records: revision 2, ETag "r2"
     assert_eq!(installs(&h).len(), 2);
