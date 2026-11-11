@@ -5057,6 +5057,9 @@ mod delete_spans {
             commit_id: tid(0x62),
             handoff_event_id: tid(0x63),
             now_ns: 0,
+            withdraw: &[],
+            versioning: None,
+            marker_generation: None,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
