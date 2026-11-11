@@ -1104,18 +1104,29 @@ fn names_versions(row: &IssueRow) -> bool {
 
 /// B3, K1: an unresolved `Current` GET binds no generation. Only `ObjectRead` with the context's operation `GetObject`
 /// at `Current` qualifies; anything else without a generation is refused as before.
+///
+/// S6.23 D2-3 (shape A, the XO's GO; SEAM-14 owner's OK with conditions, 10 November 2026): an `ObjectDelete` with
+/// the context's operation `DeleteObject` at `Current` and no generation is the blind DELETE of a key the lb resolved
+/// as absent or as a delete marker. Storage admits it only to withdraw that key's given-up one-sync records; it never
+/// reads, removes or replaces a head (the storage enforcement point). A named version is still refused.
 fn unresolved_current_read(
     req: &IssueRequest<'_>,
     row: &IssueRow,
     target: &ObjectTarget,
 ) -> Result<Bound, Refused> {
     let ctx = req.ctx;
-    // SEAM-14 INV-AUZ-68: the unbound form is an ObjectRead GET only; a HEAD, a DELETE or any other kind without a
-    // generation is refused (the zero generation is refused at decode in every other kind, SEAM-02 INV-DM-32)
-    if row.kind != CapKind::ObjectRead || ctx.operation() != op::GET_OBJECT {
+    // SEAM-14 INV-AUZ-68: the unbound form is an ObjectRead GET or (D2-3) a withdraw-only ObjectDelete DELETE; a HEAD
+    // or any other kind without a generation is refused (the zero generation is refused at decode in every other
+    // kind, SEAM-02 INV-DM-32)
+    let unbound = match row.kind {
+        CapKind::ObjectRead => ctx.operation() == op::GET_OBJECT,
+        CapKind::ObjectDelete => ctx.operation() == op::DELETE_OBJECT,
+        _ => false,
+    };
+    if !unbound {
         return Err(refused("K1", "a resolved kind from an unresolved context"));
     }
-    // SEAM-05 INV-IO-28: a GET naming a versionId always binds its generation; only `Current` is left unbound
+    // SEAM-05 INV-IO-28: a GET or DELETE naming a versionId always binds its generation; only `Current` is unbound
     let ObjectTarget::Unresolved {
         key,
         selector: PublicVersionSelector::Current,

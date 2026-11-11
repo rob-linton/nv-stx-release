@@ -340,6 +340,19 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/support-bundles` (owner ruling G2-R4) with an empty body: no Idempotency-Key, since
+    /// the bundle changes no state.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn support_bundle_head(&self) -> Result<String, RequestError> {
+        self.head(
+            "POST",
+            crate::support_bundle::SUPPORT_BUNDLES_PATH,
+            &[("Content-Length", "0")],
+        )
+    }
+
     /// The head of `POST /v1/system/observability/config/validate` (WP-D3-22 task 3) with a JSON body of `len` bytes;
     /// the candidate document follows it.
     ///

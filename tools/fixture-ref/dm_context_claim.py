@@ -239,7 +239,8 @@ def cases():
     # Enums: code 0x0000 and the first unlisted code, payload unchanged.
     for code, tag in ((0x0000, "0000"), (0x0003, "0003")):
         c.append((f"x-trust-class-{tag}", join(claim(trust=code)), "err=MalformedEncoding"))
-    for code, tag in ((0x0000, "0000"), (0x0006, "0006")):
+    # 0x0006 ExtensionJob (SEAM-02, WP-D2-05 slice 1) is listed, so the first unlisted code is 0x0007
+    for code, tag in ((0x0000, "0000"), (0x0007, "0007")):
         c.append((f"x-principal-kind-{tag}", join(claim(principal=principal_context(kind=code))),
                   "err=MalformedEncoding"))
     for code, tag in ((0x0000, "0000"), (0x0003, "0003")):
