@@ -882,6 +882,22 @@ fn deciding_state(p: &PackageHost, instance: &str) -> Option<InstallationState> 
     f.deciding(instance).map(|(_, r)| r.state)
 }
 
+/// The seq `instance` is bound to in the stop set of `p`'s journal (`provider_run::Fold::stop_set`, S2.2 task 5d-b),
+/// if it is in it.
+fn stop_seq(p: &PackageHost, instance: &str) -> Option<u64> {
+    let j = p.journal.lock().unwrap();
+    let f = provider_run::fold(j.frames().iter().map(|f| {
+        (
+            f.seq,
+            f.record_type,
+            f.payload_version,
+            f.payload.as_slice(),
+        )
+    }))
+    .unwrap();
+    f.stop_set().get(instance).copied()
+}
+
 /// The seq of installation `id`'s latest `0x8032` frame in `h`'s journal.
 fn latest_seq_of(h: &Arc<ClaimHost>, id: &str) -> u64 {
     journal_frames(h)
@@ -962,11 +978,14 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
         Some(InstallationState::Revoked)
     );
     assert!(!boot_start(&p, CP023.instance));
+    // DENY: the stop set binds cp-023 to A's own revoked record's seq, not to the later failed installation's
+    assert_eq!(stop_seq(&p, CP023.instance), Some(latest_seq_of(&h, &id)));
     // ALLOW: the sibling instance is neither, and starts
     assert_eq!(
         deciding_state(&p, CP020.instance),
         Some(InstallationState::Active)
     );
+    assert_eq!(stop_seq(&p, CP020.instance), None);
     assert!(boot_start(&p, CP020.instance));
     // DENY: a provider set reconciled to the journal starts no supervisor for the revoked instance and reports it not
     // installed, though node.toml hosts it
@@ -991,6 +1010,7 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
         deciding_state(&p, CP023.instance),
         Some(InstallationState::Active)
     );
+    assert_eq!(stop_seq(&p, CP023.instance), None);
     assert!(boot_start(&p, CP023.instance));
 }
 
@@ -1129,6 +1149,7 @@ fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
         deciding_state(&p, CP023.instance),
         Some(InstallationState::Active)
     );
+    assert_eq!(stop_seq(&p, CP023.instance), None);
     assert!(boot_start(&p, CP023.instance));
 }
 
