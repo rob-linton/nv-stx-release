@@ -11,9 +11,12 @@
 //!   development artifact outside its epoch is `DEP_DEV_ONLY_ARTIFACT`). The plan is #1473's
 //!   (`PackageHost::plan_core_upgrade`): its expected values against the node's (`ERR_REVISION_CONFLICT`) and the six
 //!   checks; a failing one is its code, with nothing journalled. An all-pass plan journals one `0x8041` `planned`
-//!   record: 201 with the view.
-//! - **Start.** An empty body (or `{}`); #1473's start path for the planned record (`start_planned_upgrade`): 202 with
-//!   the view of the `started` record and exactly one updater request queued.
+//!   record and its `dep.upgrade.planned` audit record (action 77) in one batch: 201 with the view.
+//! - **Start.** An empty body (or `{}`); #1473's start path for the planned record (`start_planned_upgrade`): the
+//!   `started` record and its `dep.upgrade.started` audit record (action 78) in one batch, then 202 with the view and
+//!   exactly one updater request queued.
+//! - **Audit** (WP-D0-10 task 2; `crate::mgmt::upgrade_audit`): the actor is the caller's principal, the origin
+//!   `agent.mgmt` or the console channel; a refusal and a replay write no record.
 //! - **Replays** (SEAM-20 §3.17): an accepted plan or start is kept by (principal, key); the same key and route and
 //!   body answer it again (`Idempotent-Replayed`), anything else under that key is `ERR_IDEMPOTENCY_KEY_REUSED`. A
 //!   refusal is not kept. A restart forgets them (SEAM-17 INV-MGT-10's host-journal record is owed).
@@ -45,6 +48,8 @@ use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal};
 use super::package::{CoreUpdateRefusal, PackageHost, StagedRefusal, idempotency_key};
 use super::session::{Answer, Head, read_body};
+pub(crate) use super::upgrade_audit::Origin;
+use super::upgrade_audit::UpgradeActor;
 use crate::upgrade::reconcile::{MAX_REPLAYS, Replay, state_of};
 use crate::upgrade::start::Planned;
 
@@ -82,17 +87,23 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     let Some(p) = host.packages.as_ref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    serve(s, head, session.principal_id, p, request).await
+    serve(s, head, session.principal_id, Origin::Node, p, request).await
 }
 
-/// The routes for `owner`, once the caller is authorized (module doc).
+/// The routes for `owner`, arrived from `origin`, once the caller is authorized (module doc).
 pub(crate) async fn serve<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
     owner: PrincipalId,
+    origin: Origin,
     p: &Arc<PackageHost>,
     request: &RequestId,
 ) -> Answer {
+    let by = UpgradeActor {
+        principal: owner,
+        origin,
+        request: *request,
+    };
     let refuse = |r: Refusal| Answer::Refused(r);
     let path = head
         .target
@@ -109,7 +120,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
                 Err(r) => return refuse(r),
             };
             match read_body(s, &head, MAX_BODY_BYTES).await {
-                Ok(body) => plan(p, owner, &key, &body, request),
+                Ok(body) => plan(p, &by, &key, &body, request),
                 Err(r) => refuse(r),
             }
         }
@@ -123,7 +134,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
                 Err(r) => return refuse(r),
             };
             match id(u) {
-                Some(u) => start(p, owner, &key, u, &body, request),
+                Some(u) => start(p, &by, &key, u, &body, request),
                 None => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
             }
         }
@@ -210,16 +221,10 @@ fn read_plan(body: &[u8]) -> Result<UpgradePlanRequest, Refusal> {
     Ok(req)
 }
 
-fn plan(
-    p: &PackageHost,
-    owner: PrincipalId,
-    key: &str,
-    body: &[u8],
-    request: &RequestId,
-) -> Answer {
+fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8], request: &RequestId) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
     let mut replays = p.upgrade_replays();
-    let rkey = (owner.to_text(), key.to_owned());
+    let rkey = (by.principal.to_text(), key.to_owned());
     let d = request_digest("plan", body);
     if let Some(a) = replayed(&replays, &rkey, &d) {
         return a;
@@ -256,26 +261,27 @@ fn plan(
         expected_development_epoch: epoch,
         drain,
     };
-    let answer = match p.plan_core_upgrade(&req.staged_artifact_digest, expect, p.upgrade_sources())
-    {
-        Ok(s) => match p
-            .upgrade_facts(&s.upgrade_id)
-            .and_then(|f| view(&f, request))
-        {
-            Ok(v) => json(201, &v),
-            Err(c) => refuse(Refusal::problem(c)),
-        },
-        Err(CoreUpdateRefusal::Code(c) | CoreUpdateRefusal::Plan { code: c, .. }) => {
-            refuse(Refusal::problem(c))
-        }
-    };
+    // SEAM-17 INV-MGT-07: the planned record and its dep.upgrade.planned audit record are one batch, before the 201
+    let answer =
+        match p.plan_core_upgrade(&req.staged_artifact_digest, expect, by, p.upgrade_sources()) {
+            Ok(s) => match p
+                .upgrade_facts(&s.upgrade_id)
+                .and_then(|f| view(&f, request))
+            {
+                Ok(v) => json(201, &v),
+                Err(c) => refuse(Refusal::problem(c)),
+            },
+            Err(CoreUpdateRefusal::Code(c) | CoreUpdateRefusal::Plan { code: c, .. }) => {
+                refuse(Refusal::problem(c))
+            }
+        };
     keep(&mut replays, rkey, d, &answer);
     answer
 }
 
 fn start(
     p: &PackageHost,
-    owner: PrincipalId,
+    by: &UpgradeActor,
     key: &str,
     id: OperationId,
     body: &[u8],
@@ -283,7 +289,7 @@ fn start(
 ) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
     let mut replays = p.upgrade_replays();
-    let rkey = (owner.to_text(), key.to_owned());
+    let rkey = (by.principal.to_text(), key.to_owned());
     let d = request_digest(&format!("start/{}", id.to_text()), body);
     if let Some(a) = replayed(&replays, &rkey, &d) {
         return a;
@@ -295,7 +301,8 @@ fn start(
     if !empty {
         return refuse(Refusal::problem(mgt::MGT_FIELD_INVALID));
     }
-    let answer = match p.start_planned_upgrade(id, p.updater_queue(), p.upgrade_sources()) {
+    // SEAM-17 INV-MGT-07: the started record and its dep.upgrade.started audit record are one batch, before the 202
+    let answer = match p.start_planned_upgrade(id, p.updater_queue(), by, p.upgrade_sources()) {
         Ok(s) => match p
             .upgrade_facts(&s.upgrade_id)
             .and_then(|f| view(&f, request))

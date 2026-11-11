@@ -1,7 +1,9 @@
 //! The broker's allocation-free reader for the bodies a worker sends (SEAM-16 0.13 §3.12.1, §3.12.2; INV-EXT-76).
 //!
-//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG` and `SESSION_ERROR` bodies are read in place: every string and byte field
-//! borrows the receive buffer, and the `extensions` map is counted and evaluated without being materialized. A body
+//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG`, `SESSION_ERROR` and `HOST_CALL` (WP-D2-02 slice 3) bodies, and the
+//! `StateGetArgs`/`StateCasArgs` a `HOST_CALL` carries (slice 5) and its `EmitMetricArgs` (slice 7), are read in
+//! place: every string and byte field borrows the receive buffer, and the `extensions` map is counted and evaluated
+//! without being materialized. A body
 //! with more than [`MAX_WORKER_EXTENSIONS`] `extensions` entries on the wire (duplicates counted) is refused as soon as
 //! the 17th entry is seen, and the critical flag of each entry (INV-EXT-75) is decided on a fixed table of
 //! [`MAX_WORKER_EXTENSIONS`] slots. Reading allocates nothing. Every allocation prost would make for these bodies (a
@@ -82,6 +84,8 @@ pub struct DecisionView<'a> {
     pub kind: i32,
     /// Field 2.
     pub reason: &'a str,
+    /// Field 3 (WP-D2-02 slice 6): the plugin's code, unchecked; the session resolves it against the declared codes.
+    pub code: &'a str,
 }
 
 /// A `WorkerError`, read in place.
@@ -93,22 +97,39 @@ pub struct WorkerErrorView<'a> {
     pub detail: &'a str,
 }
 
-/// A `PrePublish`, read in place: how many `MetadataProposal` entries it carries. Each entry's `name` and `value`
-/// are checked as UTF-8, as prost does; the entries themselves are read by the broker's dispatch of
-/// `object.pre-publish` (WP-D2-03), which this slice does not add.
+/// How many proposed entries a [`PrePublishView`] keeps in place: the SDK's own bound, so an SDK worker's proposal is
+/// always kept whole. The caller refuses a proposal with more entries than it kept.
+pub const MAX_KEPT_PROPOSALS: usize = 16;
+
+/// A `PrePublish`, read in place: how many `MetadataProposal` entries it carries, and the first
+/// [`MAX_KEPT_PROPOSALS`] of them as `(name, value)`, in wire order. Each entry's `name` and `value` are checked as
+/// UTF-8, as prost does. No allocation (INV-EXT-76).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PrePublishView {
+pub struct PrePublishView<'a> {
     /// Proposed entries on the wire, duplicates included.
     pub entries: usize,
+    kept: [(&'a str, &'a str); MAX_KEPT_PROPOSALS],
+}
+
+impl<'a> PrePublishView<'a> {
+    /// The kept entries: all of them when `entries <= MAX_KEPT_PROPOSALS`.
+    pub fn kept(&self) -> &[(&'a str, &'a str)] {
+        self.kept
+            .get(..self.entries.min(MAX_KEPT_PROPOSALS))
+            .unwrap_or(&[])
+    }
 }
 
 /// The `HookResult.result` oneof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// SEAM-16 INV-EXT-76: the reader allocates nothing, so a proposal's (at most 16) kept entries live inline; one view is
+// on the stack per frame read, never stored
+#[allow(clippy::large_enum_variant)]
 pub enum ResultView<'a> {
     /// Tag 1.
     Decision(DecisionView<'a>),
     /// Tag 3, an `object.pre-publish` proposal (WP-D2-02 slice 1).
-    PrePublish(PrePublishView),
+    PrePublish(PrePublishView<'a>),
     /// Tag 5, an observer's `Ack` (it has no fields; unknown ones inside it are skipped, as prost does).
     Ack,
     /// Tag 15.
@@ -149,6 +170,132 @@ pub struct SessionErrorView<'a> {
     pub detail: &'a str,
     /// As [`HelloView::unknown_critical`].
     pub unknown_critical: bool,
+}
+
+/// `HOST_CALL`, read in place (WP-D2-02 slice 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCallView<'a> {
+    /// Field 1.
+    pub invocation_id: &'a [u8],
+    /// Field 2 (u16 range on the wire contract; the low 32 bits of the varint, as prost reads `uint32`).
+    pub method: u32,
+    /// Field 3, the method's encoded arguments, borrowed.
+    pub args: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `HOST_CALL` body.
+pub fn read_host_call(body: &[u8]) -> R<HostCallView<'_>> {
+    let mut v = HostCallView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.invocation_id = c.bytes(wt)?,
+            2 => v.method = c.uint32(wt)?,
+            3 => v.args = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0006 `state_get` (`StateGetArgs`), read in place from a `HOST_CALL`'s `args` (WP-D2-02
+/// slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateGetArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateGetArgs` body.
+pub fn read_state_get_args(body: &[u8]) -> R<StateGetArgsView<'_>> {
+    let mut v = StateGetArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0007 `state_compare_exchange` (`StateCasArgs`), read in place (WP-D2-02 slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateCasArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// Field 2.
+    pub has_expected: bool,
+    /// Field 3.
+    pub expected_version: u64,
+    /// Field 4, the value, borrowed.
+    pub value: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateCasArgs` body.
+pub fn read_state_cas_args(body: &[u8]) -> R<StateCasArgsView<'_>> {
+    let mut v = StateCasArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            2 => v.has_expected = c.bool(wt)?,
+            3 => v.expected_version = c.uint64(wt)?,
+            4 => v.value = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x000A `emit_metric` (`EmitMetricArgs`), read in place (WP-D2-02 slice 7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmitMetricArgsView<'a> {
+    /// Field 1, the metric name, borrowed (UTF-8, as prost requires).
+    pub name: &'a str,
+    /// Field 2, `sint64` (zigzag).
+    pub value: i64,
+    /// Field 3, 1 counter or 2 gauge (any other value is read as sent; the broker refuses it).
+    pub kind: u32,
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads an `EmitMetricArgs` body.
+pub fn read_emit_metric_args(body: &[u8]) -> R<EmitMetricArgsView<'_>> {
+    let mut v = EmitMetricArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.name = c.string(wt)?,
+            2 => v.value = c.sint64(wt)?,
+            3 => v.kind = c.uint32(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
 }
 
 /// Reads a `HELLO` body.
@@ -256,6 +403,10 @@ fn hook_result_field<'a>(
                     d.reason = c.string(wt)?;
                     Ok(())
                 }
+                3 => {
+                    d.code = c.string(wt)?;
+                    Ok(())
+                }
                 _ => c.skip(wt, tag, ctx),
             })?;
             hr.result = Some(ResultView::Decision(d));
@@ -269,10 +420,22 @@ fn hook_result_field<'a>(
             };
             c.message(wt, ctx, |c, tag, wt, ctx| match tag {
                 1 => {
+                    // prost: a string field occurring twice in one entry keeps the last value
+                    let (mut name, mut value) = ("", "");
                     c.message(wt, ctx, |c, tag, wt, ctx| match tag {
-                        1 | 2 => c.string(wt).map(|_| ()),
+                        1 => {
+                            name = c.string(wt)?;
+                            Ok(())
+                        }
+                        2 => {
+                            value = c.string(wt)?;
+                            Ok(())
+                        }
                         _ => c.skip(wt, tag, ctx),
                     })?;
+                    if let Some(slot) = p.kept.get_mut(p.entries) {
+                        *slot = (name, value);
+                    }
                     p.entries += 1;
                     Ok(())
                 }
@@ -451,6 +614,13 @@ impl<'a> Cur<'a> {
             return Err(ReadError::Malformed);
         }
         self.varint()
+    }
+
+    /// prost's `sint64`: a varint, zigzag-decoded (`(n >> 1) ^ -(n & 1)`).
+    #[allow(clippy::cast_possible_wrap)] // zigzag maps every u64 onto one i64; the casts are its definition
+    fn sint64(&mut self, wt: u8) -> R<i64> {
+        self.uint64(wt)
+            .map(|n| ((n >> 1) as i64) ^ -((n & 1) as i64))
     }
 
     #[allow(clippy::cast_possible_truncation)] // prost's `uint32` keeps the varint's low 32 bits

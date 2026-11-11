@@ -573,6 +573,12 @@ pub const WRITER_LOCK_OPERATION_ACQUIRE: u16 = 58;
 pub const WRITER_LOCK_OPERATION_HEARTBEAT: u16 = 59;
 /// SEAM-07 §3.9 `S3OperationId` of WriterLockRelease.
 pub const WRITER_LOCK_OPERATION_RELEASE: u16 = 60;
+/// (S4.6 slice 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of WriterLockReconcile.
+pub const WRITER_LOCK_OPERATION_RECONCILE: u16 = 61;
+/// (S4.6 slice 3) SEAM-07 §3.9 `S3OperationId` of WriterLockBreak.
+pub const WRITER_LOCK_OPERATION_BREAK: u16 = 62;
+/// A break's reason is 1..=1,024 bytes (SEAM-06 §3.11, §3.20).
+pub const LOCK_BREAK_REASON_MAX: usize = 1024;
 /// A SEAM-06 §3.8 lock token is exactly 210 bytes.
 pub const LOCK_TOKEN_LEN: usize = 210;
 
@@ -581,6 +587,11 @@ pub const LOCK_TOKEN_LEN: usize = 210;
 pub const METADATA_OPERATION_PUT_TAGGING: u16 = 27;
 /// SEAM-07 §3.9 `S3OperationId` of DeleteObjectTagging: a `Metadata` Dispatch's `op` for `DELETE_TAGGING`.
 pub const METADATA_OPERATION_DELETE_TAGGING: u16 = 28;
+/// (S4.6 Object Lock slice 1) `S3OperationId` of PutObjectLegalHold: a `Metadata` Dispatch's `op` for
+/// `PUT_LEGAL_HOLD`.
+pub const METADATA_OPERATION_PUT_LEGAL_HOLD: u16 = 44;
+/// `S3OperationId` of GetObjectLegalHold: a `Metadata` Dispatch's `op` for `GET_LEGAL_HOLD`.
+pub const METADATA_OPERATION_GET_LEGAL_HOLD: u16 = 45;
 
 /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateTenantPrincipal: a `Principal` Dispatch's
 /// `op` (2 bytes, big-endian).
@@ -1096,10 +1107,11 @@ pub fn validate_dispatch(
         d.target.as_ref().and_then(|t| t.kind.as_ref())
     {
         // validate_target refused every other op above
-        let want = if m.op == px::METADATA_OP_PUT_TAGGING {
-            METADATA_OPERATION_PUT_TAGGING
-        } else {
-            METADATA_OPERATION_DELETE_TAGGING
+        let want = match m.op {
+            px::METADATA_OP_PUT_TAGGING => METADATA_OPERATION_PUT_TAGGING,
+            px::METADATA_OP_PUT_LEGAL_HOLD => METADATA_OPERATION_PUT_LEGAL_HOLD,
+            px::METADATA_OP_GET_LEGAL_HOLD => METADATA_OPERATION_GET_LEGAL_HOLD,
+            _ => METADATA_OPERATION_DELETE_TAGGING,
         };
         if d.op.as_slice() != want.to_be_bytes() {
             return Err(ExecError::Inconsistent {
@@ -1115,6 +1127,8 @@ pub fn validate_dispatch(
         let want = match w.op {
             px::WRITER_LOCK_OP_ACQUIRE => WRITER_LOCK_OPERATION_ACQUIRE,
             px::WRITER_LOCK_OP_HEARTBEAT => WRITER_LOCK_OPERATION_HEARTBEAT,
+            px::WRITER_LOCK_OP_RECONCILE => WRITER_LOCK_OPERATION_RECONCILE,
+            px::WRITER_LOCK_OP_BREAK => WRITER_LOCK_OPERATION_BREAK,
             _ => WRITER_LOCK_OPERATION_RELEASE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1333,13 +1347,24 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             // absent reads as empty in proto3, so absence is the same refusal and no PUT executes without one
             id(&p.generation, "target.generation")?;
             put_metadata(p)?;
+            // S4.6 slice 3: a writer-lock token is exactly the SEAM-06 §3.8 210 bytes, or absent; its fingerprint and
+            // contents are storage's to check (before anything opens it)
+            if !p.lock_token.is_empty() && p.lock_token.len() != LOCK_TOKEN_LEN {
+                return Err(ExecError::Length {
+                    field: "target.lock_token",
+                });
+            }
             Ok(TargetKind::Put)
         }
         Some(px::target_identity::Kind::Delete(t)) => {
             id(&t.bucket, "target.bucket")?;
             key(&t.key, "target.key")?;
-            // the generation the token binds; absent reads as empty in proto3, so absence is refused
-            id(&t.generation, "target.generation")?;
+            // the generation the token binds. S6.23 D2-3: empty is the blind DELETE of a key the lb resolved as absent
+            // or as a delete marker, which the worker admits only to withdraw the key's given-up records; a present
+            // one is exactly 16 non-zero bytes, as before
+            if !t.generation.is_empty() {
+                id(&t.generation, "target.generation")?;
+            }
             Ok(TargetKind::Delete)
         }
         // pilot multipart (the XO's approved plan): every target names the bucket, key and upload the token binds
@@ -1491,10 +1516,31 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&m.bucket, "target.bucket")?;
             key(&m.key, "target.key")?;
             id(&m.generation, "target.generation")?;
+            // S4.6 Object Lock slice 1: legal_hold is OFF or ON on PUT_LEGAL_HOLD and absent on every other op
+            match (m.op, m.legal_hold) {
+                (px::METADATA_OP_PUT_LEGAL_HOLD, px::LEGAL_HOLD_OFF | px::LEGAL_HOLD_ON) => {}
+                (px::METADATA_OP_PUT_LEGAL_HOLD, code) => {
+                    return Err(ExecError::BadCode {
+                        field: "target.legal_hold",
+                        code,
+                    });
+                }
+                (_, 0) => {}
+                (_, _) => {
+                    return Err(ExecError::Unexpected {
+                        field: "target.legal_hold",
+                    });
+                }
+            }
             match m.op {
                 px::METADATA_OP_PUT_TAGGING => tags(&m.tags)?,
-                px::METADATA_OP_DELETE_TAGGING if m.tags.is_empty() => {}
-                px::METADATA_OP_DELETE_TAGGING => {
+                px::METADATA_OP_DELETE_TAGGING
+                | px::METADATA_OP_PUT_LEGAL_HOLD
+                | px::METADATA_OP_GET_LEGAL_HOLD
+                    if m.tags.is_empty() => {}
+                px::METADATA_OP_DELETE_TAGGING
+                | px::METADATA_OP_PUT_LEGAL_HOLD
+                | px::METADATA_OP_GET_LEGAL_HOLD => {
                     return Err(ExecError::Unexpected {
                         field: "target.tags",
                     });
@@ -1508,18 +1554,22 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             Ok(TargetKind::Metadata)
         }
-        // S4.6 writer locks: the exact key, and a 210-byte lock token exactly for heartbeat and release
+        // S4.6 writer locks: the exact key; a 210-byte lock token exactly for heartbeat, release and reconcile; an
+        // expected counter >= 1 and a reason of 1..=1,024 printable ASCII bytes exactly for break (slice 3)
         Some(px::target_identity::Kind::WriterLock(w)) => {
             id(&w.bucket, "target.bucket")?;
             key(&w.key, "target.key")?;
             match w.op {
-                px::WRITER_LOCK_OP_ACQUIRE if w.lock_token.is_empty() => {}
-                px::WRITER_LOCK_OP_ACQUIRE => {
-                    return Err(ExecError::Unexpected {
-                        field: "target.lock_token",
-                    });
+                px::WRITER_LOCK_OP_ACQUIRE | px::WRITER_LOCK_OP_BREAK => {
+                    if !w.lock_token.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.lock_token",
+                        });
+                    }
                 }
-                px::WRITER_LOCK_OP_HEARTBEAT | px::WRITER_LOCK_OP_RELEASE => {
+                px::WRITER_LOCK_OP_HEARTBEAT
+                | px::WRITER_LOCK_OP_RELEASE
+                | px::WRITER_LOCK_OP_RECONCILE => {
                     if w.lock_token.len() != LOCK_TOKEN_LEN {
                         return Err(ExecError::Length {
                             field: "target.lock_token",
@@ -1532,6 +1582,27 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         code,
                     });
                 }
+            }
+            if w.op == px::WRITER_LOCK_OP_BREAK {
+                nonzero(w.expected_counter, "target.expected_counter")?;
+                if w.reason.is_empty() || w.reason.len() > LOCK_BREAK_REASON_MAX {
+                    return Err(ExecError::Length {
+                        field: "target.reason",
+                    });
+                }
+                if !w.reason.bytes().all(|c| (0x20..=0x7E).contains(&c)) {
+                    return Err(ExecError::Inconsistent {
+                        rule: "a break's reason is printable ASCII",
+                    });
+                }
+            } else if w.expected_counter != 0 {
+                return Err(ExecError::Unexpected {
+                    field: "target.expected_counter",
+                });
+            } else if !w.reason.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.reason",
+                });
             }
             Ok(TargetKind::WriterLock)
         }
@@ -2047,6 +2118,17 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
                 "public_version_id",
             )?;
         }
+        // S4.6 Object Lock slice 1: a GET_LEGAL_HOLD answers the version it read and its hold (the lb takes it only for
+        // the GET it dispatched; a write's Committed and this never stand in for each other there)
+        (Some(px::outcome::Kind::LegalHold(h)), TargetKind::Metadata) => {
+            id(&h.internal_generation, "internal_generation")?;
+            if !matches!(h.status, px::LEGAL_HOLD_OFF | px::LEGAL_HOLD_ON) {
+                return Err(ExecError::BadCode {
+                    field: "legal_hold.status",
+                    code: h.status,
+                });
+            }
+        }
         // pilot multipart: the committed part record, under the Accepted's commit
         (Some(px::outcome::Kind::PartStaged(s)), TargetKind::Part) => {
             id(&s.upload_id, "upload_id")?;
@@ -2080,7 +2162,8 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             validate_principal_done(p)?;
         }
         // S4.6 writer locks: the record's state and fencing values and storage's own commit (unary, no Accepted); the
-        // lb checks that a token is present exactly for its acquire
+        // lb checks the state and that a token is present exactly for its acquire or reconcile (`granted`), since only
+        // it knows which operation it sent
         (Some(px::outcome::Kind::WriterLock(w)), TargetKind::WriterLock) => {
             if !matches!(
                 w.state,

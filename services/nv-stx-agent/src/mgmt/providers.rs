@@ -85,7 +85,23 @@ pub(crate) const CP020: ProviderSpec = ProviderSpec {
     thread: "nvstx-cp020-supervisor",
 };
 
-/// Every instance the agent can supervise, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`).
+/// The reference `AuthenticationProvider` (WP-D3-07 slice 4b), dialled by the node realm's login broker
+/// ([`super::authn`]) on `providers/authn-reference/nvpv.sock`, never by a [`Supervisor`]: it is not in [`HOSTED`].
+/// Its `HELLO` may list only `nv-stx.authn.v1` (nv-stx3's condition 2). Its admitted release follows CP-023's rule:
+/// `installations/authn-reference/active -> ../../releases/<d>`, with `bin/nv-stx-authn-reference` in it.
+// interim until S1.18 slice 3: session-owned liveness
+pub(crate) const AUTHN_REF: ProviderSpec = ProviderSpec {
+    instance: "authn-reference",
+    account: "nvstx-authnreference",
+    family: ("nv-stx.authn.v1", 1),
+    release: ("authn-reference", "nv-stx-authn-reference"),
+    socket: "providers/authn-reference/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-authnref-broker",
+};
+
+/// Every instance the agent supervises, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`, which
+/// also names [`AUTHN_REF`], dialled by the login broker instead).
 pub(crate) const HOSTED: [&ProviderSpec; 2] = [&CP023, &CP020];
 
 /// CP-023's family (the slice 1 name, kept for its tests).
@@ -143,20 +159,36 @@ impl ProviderState {
     }
 }
 
-/// The shared, lock-free view of the supervisor's state that the routes read.
+/// The shared view of the supervisor's state that the routes read: the state (lock-free), and while a session is up
+/// the admitted release digest its handshake was checked against (S2.2 task 5d-a: the one source the agent has for a
+/// provider process running from a release).
 #[derive(Clone, Debug)]
-pub(crate) struct ProviderStatus(Arc<AtomicU8>);
+pub(crate) struct ProviderStatus(Arc<AtomicU8>, Arc<Mutex<Option<[u8; 32]>>>);
 
 impl ProviderStatus {
     /// Nothing hosted.
     pub(crate) fn not_installed() -> Self {
-        Self(Arc::new(AtomicU8::new(ProviderState::NotInstalled.code())))
+        Self(
+            Arc::new(AtomicU8::new(ProviderState::NotInstalled.code())),
+            Arc::new(Mutex::new(None)),
+        )
     }
 
     /// A fixed state, for route tests.
     #[cfg(test)]
     pub(crate) fn fixed(state: ProviderState) -> Self {
-        Self(Arc::new(AtomicU8::new(state.code())))
+        Self(
+            Arc::new(AtomicU8::new(state.code())),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// A running session from release `digest`, for route tests.
+    #[cfg(test)]
+    pub(crate) fn running_from(digest: [u8; 32]) -> Self {
+        let s = Self::fixed(ProviderState::Running);
+        *s.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        s
     }
 
     /// The current state.
@@ -164,8 +196,28 @@ impl ProviderStatus {
         ProviderState::from_code(self.0.load(Ordering::SeqCst))
     }
 
+    /// The admitted release digest of the session up now; `None` without one.
+    pub(crate) fn running_release(&self) -> Option<[u8; 32]> {
+        if self.get() != ProviderState::Running {
+            return None;
+        }
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn set(&self, state: ProviderState) {
         self.0.store(state.code(), Ordering::SeqCst);
+    }
+
+    /// A session came up from release `digest` (the digest first, so a reader that sees `Running` sees it).
+    fn set_running(&self, digest: [u8; 32]) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(digest);
+        self.set(ProviderState::Running);
+    }
+
+    /// The session is gone.
+    fn set_down(&self) {
+        self.set(ProviderState::Unavailable);
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -335,6 +387,21 @@ impl Supervisor {
     }
 }
 
+/// The start set of the supervisors (S2.2 task 5d-a, condition 2): an instance node.toml's `[providers]` hosts
+/// (`hosted`), unless its current installation is `removed` (`removed`) or `revoked` (`revoked`, the XO's security
+/// ruling). A removed or revoked installation's release directory and active link stay in place, and the supervisor
+/// would derive the admitted release from that link and dial the instance's socket (which socket activation would
+/// start): so nothing starts it. Both predicates are pure functions of the journal's `0x8032` records, read once at
+/// start. An instance node.toml hosts with no installation record is neither, and starts. Stopping a provider that is
+/// already running when its installation is revoked is not this function's job.
+pub(crate) fn start_set<'a>(
+    hosted: impl Fn(&str) -> bool + 'a,
+    removed: impl Fn(&str) -> bool + 'a,
+    revoked: impl Fn(&str) -> bool + 'a,
+) -> impl Fn(&str) -> bool + 'a {
+    move |instance| hosted(instance) && !removed(instance) && !revoked(instance)
+}
+
 /// Starts one [`Supervisor`] per entry of [`HOSTED`] that `hosts` names, each with the configuration `cfg` gives
 /// for its spec. Returns every instance's status, in [`HOSTED`] order (CP-023, CP-020), and the running supervisors.
 pub(crate) fn start_hosted(
@@ -369,11 +436,11 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
                     let _ = session.shutdown(Duration::from_secs(1));
                     break;
                 }
-                status.set(ProviderState::Running);
+                status.set_running(digest);
                 delay = cfg.backoff.initial;
                 tracing::info!(provider = instance, admitted_digest = %hex(&digest), "nvpv/1 session up");
                 let why = liveness(watch);
-                status.set(ProviderState::Unavailable);
+                status.set_down();
                 control.set_live(None);
                 if control.stopped() {
                     // agent shutdown: the provider is told, then the session closes
@@ -383,7 +450,7 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
                 tracing::warn!(provider = instance, reason = %why, "nvpv/1 session lost; reconnecting");
             }
             Err(why) => {
-                status.set(ProviderState::Unavailable);
+                status.set_down();
                 tracing::warn!(provider = instance, reason = %why, "provider unavailable");
             }
         }
@@ -395,8 +462,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
 }
 
 /// Derive the admitted release, resolve the account, connect and run the handshake. Nothing is dialled unless the
-/// release is admitted and the account resolves.
-fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), String> {
+/// release is admitted and the account resolves. The login broker runs it on every dial (nv-stx3's condition 2).
+pub(crate) fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), String> {
     let spec = cfg.spec;
     let digest = admitted(cfg)?;
     let uid = provider_uid(&cfg.uid, spec.account)?;
