@@ -413,10 +413,12 @@ pub fn encode_committed(input: CommittedView<'_>, output_allowed: bool) -> Vec<u
     .encode_to_vec()
 }
 
-/// Decodes an `object.committed` request body.
-pub fn decode_committed(body: &[u8]) -> Result<CommittedRequest, ExtError> {
-    // minor 5's `output_allowed` is tag 6, the method's last field
-    fields_at_most(body, 6)?;
+/// Decodes an `object.committed` request body on a channel at `minor`: the provider's offered minor, which bounds
+/// the negotiated one (nvpv/1's HELLO_ACK names no host minor).
+pub fn decode_committed(body: &[u8], minor: u32) -> Result<CommittedRequest, ExtError> {
+    // minor 5's `output_allowed` is tag 6, the method's last field; below minor 5 it is an unknown field, refused
+    // the way older minors refuse later fields (nv-stx6's minor-5 condition 2)
+    fields_at_most(body, if minor >= MINOR_OUTPUT { 6 } else { 5 })?;
     CommittedRequest::decode(body).map_err(|_| ExtError::ProviderUnavailable)
 }
 
@@ -693,7 +695,7 @@ mod tests {
             },
             false,
         );
-        let r = decode_committed(&body).unwrap();
+        let r = decode_committed(&body, MINOR).unwrap();
         assert_eq!(
             (r.bucket.as_slice(), r.key.as_slice(), r.size),
             (&b"b1"[..], &b"k/1"[..], 65536)
@@ -726,6 +728,40 @@ mod tests {
         );
     }
 
+    /// nv-stx6's minor-5 condition 2. ALLOW: tag 6 (`output_allowed`) decodes at minor 5. DENY: at minor 4 it is an
+    /// unknown field, refused the way older minors refuse later fields. PRESERVE: a body without tag 6 decodes at both.
+    #[test]
+    fn tag_6_is_refused_below_minor_5_and_accepted_at_it() {
+        let md: [(&[u8], &[u8]); 0] = [];
+        let view = CommittedView {
+            bucket: b"b1",
+            key: b"k/1",
+            size: 1,
+            content_type: b"",
+            user_metadata: &md,
+        };
+        let with = encode_committed(view, true);
+        assert!(
+            decode_committed(&with, MINOR_OUTPUT)
+                .unwrap()
+                .output_allowed
+        );
+        assert_eq!(
+            decode_committed(&with, MINOR_OUTPUT - 1),
+            Err(ExtError::ProviderUnavailable)
+        );
+        let view = CommittedView {
+            bucket: b"b1",
+            key: b"k/1",
+            size: 1,
+            content_type: b"",
+            user_metadata: &md,
+        };
+        let without = encode_committed(view, false);
+        assert!(decode_committed(&without, MINOR_OUTPUT - 1).is_ok());
+        assert!(decode_committed(&without, MINOR_OUTPUT).is_ok());
+    }
+
     /// Minor 5 (WP-D2-05 slice 1, nv-stx6's conditions 1-3). ALLOW: an ack with an output, on a request that allowed
     /// it, decodes to the checked output. DENY: the same output on a request that did not allow it (a minor-1 channel),
     /// an output beside an author error, and an output out of bounds are each a broken provider, never an ack.
@@ -740,7 +776,7 @@ mod tests {
             user_metadata: &md,
         };
         assert!(
-            decode_committed(&encode_committed(view, true))
+            decode_committed(&encode_committed(view, true), MINOR_OUTPUT)
                 .unwrap()
                 .output_allowed
         );
@@ -869,7 +905,10 @@ mod tests {
         let body = encode_inspect(window(b"abc")).unwrap();
         assert_eq!(decode_request(&body), Err(ExtError::ProviderUnavailable));
         assert_eq!(decode_candidate(&body), Err(ExtError::ProviderUnavailable));
-        assert_eq!(decode_committed(&body), Err(ExtError::ProviderUnavailable));
+        assert_eq!(
+            decode_committed(&body, MINOR),
+            Err(ExtError::ProviderUnavailable)
+        );
         // PRESERVE: their own bodies still decode, and a truncated body is refused
         let md: [(&[u8], &[u8]); 1] = [(b"a", b"1")];
         let own = encode_candidate(CandidateView {
@@ -880,7 +919,7 @@ mod tests {
             user_metadata: &md,
         });
         assert!(decode_candidate(&own).is_ok());
-        assert!(decode_committed(&own).is_ok());
+        assert!(decode_committed(&own, MINOR).is_ok());
         assert_eq!(
             decode_candidate(&own[..own.len() - 1]),
             Err(ExtError::ProviderUnavailable)

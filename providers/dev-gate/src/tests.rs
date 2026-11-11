@@ -254,7 +254,8 @@ fn only_a_minor_5_channel_carries_an_output() {
         // the provider answers an output whatever it was asked, and reports what the request allowed
         let (tx, rx) = std::sync::mpsc::channel();
         let p = provider_at(&sock, DIGEST, minor, move |body| {
-            let req = dev_gate::decode_committed(body).map_err(|_| "EXT_PROVIDER_UNAVAILABLE")?;
+            let req =
+                dev_gate::decode_committed(body, minor).map_err(|_| "EXT_PROVIDER_UNAVAILABLE")?;
             let _ = tx.send(req.output_allowed);
             Ok(dev_gate::encode_committed_output(&o))
         });
