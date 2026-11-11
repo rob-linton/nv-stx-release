@@ -48,6 +48,10 @@ use crate::session::tests::{case, with_streams};
 #[path = "tag_write_tests.rs"]
 mod tag_write_tests;
 
+// S1.23 P11: the front end over a directory from the signed metadata catalog (nv-stx8's F1-F3), reusing these helpers
+#[path = "catalog_tests.rs"]
+mod catalog_tests;
+
 const T: [u8; 16] = [0x11; 16];
 /// The namespace the endpoint binds.
 const A: [u8; 16] = [0x22; 16];
