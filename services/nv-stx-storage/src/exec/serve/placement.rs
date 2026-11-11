@@ -113,7 +113,7 @@ pub(super) enum Refuser {
 
 /// A refused placement, as kept on the allocation and logged on every write it refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Refused {
+pub(crate) struct Refused {
     /// Who refused, and why.
     pub(super) by: Refuser,
     /// The pool's usable bytes when it was refused (0 when unread).
@@ -319,7 +319,7 @@ impl WriteGate {
 
 /// Why a write found no store scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum WriteRefusal {
+pub(crate) enum WriteRefusal {
     /// The open pool holds no allocation of the namespace.
     NoAllocation,
     /// The namespace's allocation is refused for writes.
@@ -328,7 +328,7 @@ pub(super) enum WriteRefusal {
 
 impl WriteRefusal {
     /// The code the write answers.
-    pub(super) fn code(&self) -> ErrorCode {
+    pub(crate) fn code(&self) -> ErrorCode {
         match self {
             Self::NoAllocation => err::ERR_NOT_AVAILABLE,
             Self::Refused(r) => r.code(),

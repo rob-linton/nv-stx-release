@@ -1351,11 +1351,11 @@
       "channel_group": "core_upgrade",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": null,
+      "audit_code": 82,
       "request_schema": "UpgradePlanRequest",
       "response_schema": "UpgradeView",
       "openapi": {
-        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one 0x8041 planned record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
+        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one host-journal batch of the 0x8041 planned record and its dep.upgrade.planned audit record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
         "success": { "status": 201, "description": "Planned (or the replay of the same key and body)" },
         "problems": [400, 401, 403, 409, 422, 500, 503]
       }
@@ -1402,10 +1402,10 @@
       "channel_group": "core_upgrade",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": null,
+      "audit_code": 78,
       "response_schema": "UpgradeView",
       "openapi": {
-        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one 0x8041 started record and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
+        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one host-journal batch of the 0x8041 started record and its dep.upgrade.started audit record, and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
         "success": { "status": 202, "description": "Started (or the replay of the same key)" },
         "problems": [400, 401, 403, 404, 409, 422, 500, 503]
       }
