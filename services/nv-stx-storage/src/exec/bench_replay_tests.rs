@@ -180,6 +180,7 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
             audit_event_id: carried_event(g),
         }),
         part: None,
+        complete: None,
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -262,6 +263,12 @@ struct Md {
     head_fails: Cell<u32>,
     /// Publications still to fail with `ERR_INTERNAL` (an RNG failure inside the publication: the node's fault).
     publish_fails: Cell<u32>,
+    /// q87 MP2b: each Complete carrier's payload by record ID, as the store returns it.
+    carriers: RefCell<HashMap<[u8; 16], Vec<u8>>>,
+    /// q87 MP2b: the root page of each Complete published.
+    completes: RefCell<Vec<Vec<u8>>>,
+    /// q87 MP2b: the upload of each quarantined Complete held.
+    holds: RefCell<Vec<[u8; 16]>>,
     /// S6.23 slice D2-1: the quarantined commits the replay noted for their key's DELETE.
     given_up: super::bench_replay::GivenUp,
     /// Every quarantine audit committed: the lent context's scope and principal, and the draft.
@@ -338,7 +345,24 @@ impl ReplayPort for Md {
             .copied())
     }
 
+    fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
+        self.carriers
+            .borrow()
+            .get(receipt.record_id.as_bytes())
+            .cloned()
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::err::ERR_NOT_AVAILABLE).build())
+    }
+
+    fn hold(&self, ctx: &RequestContext, m: &ObjectMetaV1) -> Result<(), NvStxError> {
+        assert_eq!(*ctx.scope(), ns(NS));
+        self.holds.borrow_mut().push(m.complete.unwrap().upload_id);
+        Ok(())
+    }
+
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        if let Some(c) = &job.complete {
+            self.completes.borrow_mut().push(c.root_page.clone());
+        }
         if self.publish_fails.get() > 0 {
             self.publish_fails.set(self.publish_fails.get() - 1);
             return Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build());
@@ -1074,6 +1098,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,
                 part: job.part.clone(),
+                complete: job.complete.clone(),
             }));
             Ok(())
         }
@@ -2871,4 +2896,62 @@ fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
     };
     publish_settled(&stored, rt.handle(), &job).expect("a stored part settles");
     assert_eq!(stored.seen.lock().unwrap().len(), 1);
+}
+
+/// q87 MP2b: an answered Complete's v4 meta of key `m`, generation `g`, whose carrier (its pinned root page `page`) the
+/// store holds as `stored`.
+fn complete_meta(md: &Md, g: u8, page: &[u8], stored: &[u8]) -> (ObjectMetaV1, DurabilityReceipt) {
+    use nv_stx_format::object_meta::MetaComplete;
+    let (mut m, mut r) = meta(BUCKET, b"m", g, 200);
+    m.complete = Some(MetaComplete {
+        upload_id: [0x55; 16],
+    });
+    m.sha256 = nv_stx_object_io::pipeline::multipart::page_sha256(page);
+    m.logical_length = 10 << 20;
+    r.logical_length = u64::try_from(page.len()).unwrap();
+    r.stored_length = r.logical_length;
+    md.carriers
+        .borrow_mut()
+        .insert(*r.record_id.as_bytes(), stored.to_vec());
+    (m, r)
+}
+
+/// q87 MP2b: an answered Complete the crash left unpublished is published at start from its carrier, its pinned root
+/// page read back and checked against the meta's digest; no head decides it (the ordered publication's fates do).
+#[test]
+fn mp2b_an_answered_complete_is_published_from_its_carriers_root_page() {
+    let md = Md::default();
+    let page = b"the pinned ASSEMBLY root page";
+    let n = run(&md, vec![complete_meta(&md, 7, page, page)]).unwrap();
+    assert_eq!(n.published, 1);
+    assert_eq!(*md.completes.borrow(), vec![page.to_vec()]);
+    assert!(md.holds.borrow().is_empty());
+}
+
+/// q87 MP2b: DENY: a carrier whose payload does not hash to its meta's digest is the record's own fault, never
+/// published; once quarantined, its upload is held (design v2 H3), so an Abort cannot reclaim the parts it names.
+/// ALLOW: the intact Complete beside it publishes.
+#[test]
+fn mp2b_a_corrupt_complete_carrier_is_never_published_and_its_quarantine_holds_the_upload() {
+    let md = Md::default();
+    let page = b"the pinned ASSEMBLY root page";
+    let bad = complete_meta(&md, 7, page, b"the pinned ASSEMBLY root pagE");
+    let at = (bad.1.locator.segment_id, bad.1.locator.offset);
+    let e = run(&md, vec![bad.clone()]).unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    assert!(md.completes.borrow().is_empty() && md.published.borrow().is_empty());
+    let good = {
+        let (mut m, r) = complete_meta(&md, 8, page, page);
+        m.key = b"n".to_vec();
+        (m, r)
+    };
+    let n = run_quarantining(
+        &md,
+        vec![bad, good],
+        &super::bench_replay::Quarantine::from([(at, io::IO_INTEGRITY_FAILURE)]),
+    )
+    .unwrap();
+    assert_eq!((n.quarantined, n.published), (1, 1));
+    assert_eq!(*md.holds.borrow(), vec![[0x55; 16]]);
+    assert_eq!(*md.completes.borrow(), vec![page.to_vec()]);
 }

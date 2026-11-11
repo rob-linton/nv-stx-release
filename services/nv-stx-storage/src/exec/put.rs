@@ -41,7 +41,9 @@ use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz,
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
-use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartFate, PartOutcome};
+use nv_stx_object_io::pipeline::multipart::{
+    CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
+};
 use nv_stx_object_io::pipeline::publication::{
     ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
 };
@@ -95,6 +97,16 @@ pub(crate) trait Publish {
         &self,
         req: &PartCommitRequest<'_>,
     ) -> Result<(PartOutcome, PartFate), NvStxError> {
+        let _ = req;
+        Err(code(err::ERR_UNSUPPORTED))
+    }
+    /// q87 MP2b: an early-answered CompleteMultipartUpload's background publication over its pinned root, ruled by its
+    /// order stamp (`nv_stx_object_io::pipeline::multipart::complete_upload_ordered`); the second value is the
+    /// Abort override. A port without it refuses every Complete.
+    async fn complete_upload_ordered(
+        &self,
+        req: &OrderedComplete<'_>,
+    ) -> Result<(CompleteFate, bool), NvStxError> {
         let _ = req;
         Err(code(err::ERR_UNSUPPORTED))
     }
@@ -440,7 +452,7 @@ thread_local! {
 }
 
 /// The unresolved outcome of a publication, with the reference that resolves it.
-fn commit_ambiguous(commit_id: CommitId) -> NvStxError {
+pub(crate) fn commit_ambiguous(commit_id: CommitId) -> NvStxError {
     // SEAM-20 INV-ERR-13: an unknown outcome is never answered as a definite failure
     NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
         .effect(Effect::Unknown)
@@ -2283,6 +2295,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     },
                 }
             }),
+            // a PUT or a part is never a Complete (q87 MP2b: the Complete's carrier is written by `complete_sync`)
+            complete: None,
         };
         meta.encode().ok()
     }
@@ -2613,6 +2627,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                         outbox_event_id,
                         handoff_event_id,
                         part: job_part,
+                        complete: None,
                     }),
                 )
             }

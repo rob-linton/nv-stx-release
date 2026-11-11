@@ -2516,13 +2516,16 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-journal",
  "nv-stx-kernel-buffers",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
  "nv-stx-s3",
+ "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "rustix",
  "tracing",
 ]
 
