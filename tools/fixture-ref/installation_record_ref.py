@@ -35,6 +35,16 @@ checked right after the key table and before every field rule; a value rule of k
 versions 1..2 and a reader of version 1 only alike (the refuse-reader lines), so a journal holding any removal opens
 ReadOnly on an older core.
 
+payload_version 4 (the revoke writer; the shape the SEAM-16 owner proposed and the SEAM-19 owner ruled) is the revoked
+record with its reason: version 1's keys plus key 25 reason (tstr, 1..256 bytes of UTF-8 with no Unicode Cc or Cf
+character: the SEAM-16 V12 plain-text rule, decided here with Python's unicodedata, never a copied table), required,
+with key 5 = 5 (revoked) and key 7 floor required. Version 3's discipline: key 25 in a version-1, version-2 or version-3
+body is UnknownKey (the refuse-key-25 lines); a version-4 body whose key 5 is anything but 5, without key 7, without key
+25, with key 8 (any value) or with any one of keys 20, 21, 22, 23 or 24 is RevokedShape, checked right after the key
+table and before every field rule; a value rule of keys 7 and 25 is Rule. A version-1 revoked body (no reason) still
+decodes (accept revoked-floor). Older readers refuse every version-4 body as UnknownPayloadVersion(4): readers of
+versions 1..3, 1..2 and 1 alike (the refuse-reader-v4 lines).
+
 The registered names are read from the `name = "..."` rows of schemas/errors/*.v1.toml, and every code name this
 script uses as accepted (or as the unregistered refusal) is asserted present (or absent) there.
 
@@ -48,6 +58,11 @@ Lines:
   refuse-v3 <label> <class> <bytes>         refused as payload_version 3 (class: RemovalShape, UnknownKey, Rule)
   refuse-reader <label> <max> <bytes>       a payload_version 3 body refused as UnknownPayloadVersion(3) by a reader of
                                             versions 1..<max> (an older core)
+  accept-v4 <label> <state-code> <bytes>    decoded as payload_version 4
+  refuse-v4 <label> <class> <bytes>         refused as payload_version 4 (class: RevokedShape, UnknownKey, Rule)
+  refuse-key-25 <label> <payload_version> <bytes>   a body with key 25 refused as UnknownKey under payload_version 1..3
+  refuse-reader-v4 <label> <max> <bytes>    a payload_version 4 body refused as UnknownPayloadVersion(4) by a reader of
+                                            versions 1..<max> (an older core)
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
 Run: python3 -I tools/fixture-ref/installation_record_ref.py [--print | --check]
@@ -58,6 +73,7 @@ import hashlib
 import os
 import re
 import sys
+import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dcbor_ref import enc, head  # noqa: E402  (the independent RFC 8949 hand-encoder)
@@ -283,6 +299,106 @@ REFUSE_READER = [
 ]
 
 
+REASON = "credential leak in release 0.5.0"  # key 25: an operator's reason, as received
+REASON_UTF8 = "révoqué : clé divulguée"  # multi-byte UTF-8, no Cc or Cf character
+FLOOR4 = 6  # key 7 of a version-4 revoked record (the release's security_version 5 + 1)
+
+
+def reason_ok(s):
+    """Key 25's rule, from the text: 1..256 bytes of UTF-8 and no character of Unicode category Cc or Cf."""
+    return 1 <= len(s.encode()) <= 256 and not any(unicodedata.category(c) in ("Cc", "Cf") for c in s)
+
+
+def revoked4(upd=None, state=REVOKED):
+    """A version-4 revoked record: state 5 with key 7 and key 25, then `upd` (None removes a key)."""
+    return rec(state, {7: FLOOR4, 25: REASON, **(upd or {})})
+
+
+# payload_version 4: the revoked record with its reason
+ACCEPT_V4 = [
+    ("revoked-reason", REVOKED, revoked4()),
+    ("revoked-reason-1-byte", REVOKED, revoked4({25: "x"})),
+    ("revoked-reason-256-bytes", REVOKED, revoked4({25: "r" * 256})),
+    ("revoked-reason-utf8", REVOKED, revoked4({25: REASON_UTF8})),
+    ("revoked-reason-cp-023-generation-max", REVOKED, revoked4({2: "cp-023", 4: MAX_GEN, 7: FLOOR})),
+]
+
+# reasons the value rule refuses: (label, text); each is checked against reason_ok below
+BAD_REASONS = [
+    ("reason-empty", ""),
+    ("reason-257-bytes", "r" * 257),
+    ("reason-255-bytes-and-a-2-byte-char", "r" * 255 + "é"),
+    ("reason-nul", "a\x00b"),
+    ("reason-newline", "line\nbreak"),
+    ("reason-tab", "a\tb"),
+    ("reason-del", "a\x7fb"),
+    ("reason-c1-nel", "a\x85b"),
+    # the Cf characters are built from their code points: a literal would hide them in the source
+    ("reason-rlo-u202e", "abc" + chr(0x202E) + "def"),
+    ("reason-zero-width-space", "a" + chr(0x200B) + "b"),
+    ("reason-bom", chr(0xFEFF) + "reason"),
+    ("reason-soft-hyphen", "re" + chr(0x00AD) + "ason"),
+    ("reason-arabic-number-sign", chr(0x0600) + " reason"),
+    ("reason-tag-character", "reason\U000e0041"),
+]
+for _label, _text in BAD_REASONS:
+    assert not reason_ok(_text), _label
+for _label, _code, _value in ACCEPT_V4:
+    assert reason_ok(_value[25]), _label
+
+REFUSE_V4 = [
+    # the exact shape: version 4 holds only a revoked record with its floor and reason, refused before any field rule
+    # (the order pins also break a field rule, which must not win)
+    ("v1-revoked-body-in-v4", "RevokedShape", rec(REVOKED, {7: 2})),
+    ("no-reason", "RevokedShape", revoked4({25: None})),
+    ("no-floor-v4", "RevokedShape", revoked4({7: None})),
+    ("state-active-with-reason", "RevokedShape", revoked4(state=ACTIVE)),
+    ("state-removed-with-reason", "RevokedShape", revoked4(state=REMOVED)),
+    ("state-failed-with-reason", "RevokedShape", revoked4({6: "DEP_HELPER_REFUSED"}, state=FAILED)),
+    ("state-activating-with-reason", "RevokedShape", revoked4(state=ACTIVATING)),
+    ("no-state-with-reason", "RevokedShape", revoked4({5: None})),
+    ("state-text-with-reason", "RevokedShape", revoked4({5: "revoked"})),
+    ("desired-1-in-v4", "RevokedShape", revoked4({8: ENABLED})),
+    ("desired-2-in-v4", "RevokedShape", revoked4({8: DISABLED})),
+    ("desired-3-in-v4", "RevokedShape", revoked4({8: 3})),
+    ("removed-by-in-v4", "RevokedShape", revoked4({20: BY})),
+    ("removal-key-in-v4", "RevokedShape", revoked4({21: KEY})),
+    ("release-files-in-v4", "RevokedShape", revoked4({22: KEPT})),
+    ("teardown-in-v4", "RevokedShape", revoked4({23: DRAIN})),
+    ("prior-state-in-v4", "RevokedShape", revoked4({24: ACTIVE})),
+    ("removal-in-v4", "RevokedShape", revoked4({20: BY, 21: KEY, 22: KEPT, 23: DRAIN, 24: REVOKED})),
+    ("no-reason-floor-0", "RevokedShape", revoked4({7: 0, 25: None})),
+    ("desired-2-reason-empty", "RevokedShape", revoked4({8: DISABLED, 25: ""})),
+    ("no-floor-reason-as-uint", "RevokedShape", revoked4({7: None, 25: 7})),
+    # value rules of keys 7 and 25, and the other keys' rules
+    ("floor-0-v4", "Rule", revoked4({7: 0})),
+    ("floor-as-text-v4", "Rule", revoked4({7: "six"})),
+    ("reason-as-bstr", "Rule", revoked4({25: REASON.encode()})),
+    ("reason-as-uint", "Rule", revoked4({25: 7})),
+    *[(label, "Rule", revoked4({25: text})) for label, text in BAD_REASONS],
+    ("dep-code-on-revoked-v4", "Rule", revoked4({6: "DEP_HELPER_REFUSED"})),
+    ("generation-0-v4", "Rule", revoked4({4: 0})),
+    ("installation-id-zero-v4", "Rule", revoked4({1: bytes(16)})),
+    ("unknown-key-9-in-v4", "UnknownKey", {**revoked4(), 9: 0}),
+    ("unknown-key-19-in-v4", "UnknownKey", {**revoked4(), 19: 0}),
+    ("unknown-key-26-in-v4", "UnknownKey", {**revoked4(), 26: 0}),
+]
+
+# key 25 is version 4's only: an older version refuses it as an unknown key, with a valid version-4 value
+REFUSE_KEY_25 = [
+    ("reason-in-v1", 1, rec(REVOKED, {7: 2, 25: REASON})),
+    ("reason-in-v2", 2, rec(REVOKED, {7: 2, 8: DISABLED, 25: REASON})),
+    ("reason-in-v3", 3, removal({7: FLOOR, 24: REVOKED, 25: REASON})),
+]
+
+# an older core's reader refuses the version-4 revoked record by its version, before reading a byte
+REFUSE_READER_V4 = [
+    ("revoked-reason-on-a-v3-only-reader", 3, revoked4()),
+    ("revoked-reason-on-a-v2-only-reader", 2, revoked4()),
+    ("revoked-reason-on-a-v1-only-reader", 1, revoked4()),
+]
+
+
 def noncanonical():
     good = enc(rec(ACTIVE))
     out = []
@@ -328,7 +444,7 @@ def packed(raw: bytes) -> str:
 
 def render() -> str:
     lines = [
-        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1, v2 and v3: generated by "
+        "# SEAM-19 §3.17/§3.20 0x8032 InstallationRecord payload v1, v2, v3 and v4: generated by "
         "tools/fixture-ref/installation_record_ref.py"
     ]
     for label, code, value in ACCEPT:
@@ -337,8 +453,8 @@ def render() -> str:
         lines.append(f"refuse {label} {cls} {packed(enc(value))}")
     for label, cls, raw in noncanonical():
         lines.append(f"refuse {label} {cls} {packed(raw)}")
-    # A valid v1 body under any payload_version but 1, 2 and 3 is refused by type, before its bytes are read (§5).
-    for version in (0, 4):
+    # A valid v1 body under any payload_version but 1, 2, 3 and 4 is refused by type, before its bytes are read (§5).
+    for version in (0, 5):
         lines.append(f"refuse-version payload-version-{version} {version} {packed(enc(rec(ACTIVE)))}")
     for label, code, value in ACCEPT_V2:
         lines.append(f"accept-v2 {label} {code} {packed(enc(value))}")
@@ -350,6 +466,14 @@ def render() -> str:
         lines.append(f"refuse-v3 {label} {cls} {packed(enc(value))}")
     for label, max_version, value in REFUSE_READER:
         lines.append(f"refuse-reader {label} {max_version} {packed(enc(value))}")
+    for label, code, value in ACCEPT_V4:
+        lines.append(f"accept-v4 {label} {code} {packed(enc(value))}")
+    for label, cls, value in REFUSE_V4:
+        lines.append(f"refuse-v4 {label} {cls} {packed(enc(value))}")
+    for label, version, value in REFUSE_KEY_25:
+        lines.append(f"refuse-key-25 {label} {version} {packed(enc(value))}")
+    for label, max_version, value in REFUSE_READER_V4:
+        lines.append(f"refuse-reader-v4 {label} {max_version} {packed(enc(value))}")
     return "\n".join(lines) + "\n"
 
 

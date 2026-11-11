@@ -52,7 +52,16 @@ fn put(md: &Mem, ctx: &RequestContext, g: u8, c: u8) {
 }
 
 fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxError> {
-    delete_with(md, ctx, g, None, None)
+    delete_full(md, ctx, g, None, None, &[])
+}
+
+fn delete_withdrawing(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    withdraw: &[(CommitId, InternalGenerationId)],
+) -> Result<DeleteOutcome, NvStxError> {
+    delete_full(md, ctx, g, None, None, withdraw)
 }
 
 fn delete_with(
@@ -61,6 +70,17 @@ fn delete_with(
     g: u8,
     versioning: Option<&dyn VersionPolicy>,
     marker: Option<u8>,
+) -> Result<DeleteOutcome, NvStxError> {
+    delete_full(md, ctx, g, versioning, marker, &[])
+}
+
+fn delete_full(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    marker: Option<u8>,
+    withdraw: &[(CommitId, InternalGenerationId)],
 ) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
@@ -73,10 +93,318 @@ fn delete_with(
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            withdraw,
             versioning,
             marker_generation: marker.map(generation),
         },
     ))
+}
+
+/// The marker row of commit `c` (generation `g`'s given-up PUT), as stored: `None` when absent.
+fn marker_row(md: &Mem, ctx: &RequestContext, c: CommitId) -> Option<PublicationMarker> {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let k = MarkerPut::withdrawal_of(
+        bucket_ctx().bucket,
+        ObjectKey::from_wire_bytes(KEY).unwrap(),
+        c,
+        generation(GEN_B),
+    )
+    .key()
+    .encode(&scope)
+    .unwrap();
+    let s = md.0.lock().unwrap();
+    s.rows.get(&k).map(|(b, _)| {
+        nv_stx_metadata::records::publication::decode_body::<PublicationMarker>(b).unwrap()
+    })
+}
+
+fn given_up(c: u8, g: u8) -> (CommitId, InternalGenerationId) {
+    (CommitId::from_bytes([c; 16]).unwrap(), generation(g))
+}
+
+/// S6.23 slice D2-1 (Z′). ALLOW: a DELETE that commits withdraws each given-up PUT of its key in its own transaction:
+/// an `Abandoned` marker under that PUT's CommitId, naming its generation, which a later replay reads and never
+/// publishes over.
+#[test]
+fn d2_allow_a_committed_delete_withdraws_the_keys_given_up_puts() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let commits_before = md.0.lock().unwrap().commits;
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before + 1,
+        "one transaction"
+    );
+    for (c, g) in w {
+        let m = marker_row(&md, &ctx, c).expect("withdrawn");
+        assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
+        assert_eq!(m.generation, g.as_bytes().to_vec());
+        assert_eq!(m.commit_id, c.as_bytes().to_vec());
+    }
+}
+
+/// S6.23 slice D2-1. DENY: a DELETE that does not commit (another generation is current) withdraws nothing, so an
+/// answered PUT is never dropped without a committed DELETE of its key.
+#[test]
+fn d2_deny_a_refused_delete_withdraws_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B)];
+    assert_eq!(
+        delete_withdrawing(&md, &ctx, GEN_B, &w).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert!(marker_row(&md, &ctx, w[0].0).is_none());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+}
+
+/// The marker row of given-up commit `w` (its withdrawal), as an earlier DELETE left it: (key, body).
+fn settled_row(ctx: &RequestContext, w: (CommitId, InternalGenerationId)) -> (Vec<u8>, Vec<u8>) {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let m = MarkerPut::withdrawal_of(
+        bucket_ctx().bucket,
+        ObjectKey::from_wire_bytes(KEY).unwrap(),
+        w.0,
+        w.1,
+    );
+    let mut body = Vec::new();
+    m.body().encode_body(&mut body).unwrap();
+    (m.key().encode(&scope).unwrap(), body)
+}
+
+/// S6.23 slice D2-1 (review HIGH on 7873360b2). A given-up commit whose marker already exists (withdrawn by an earlier
+/// DELETE, then re-quarantined and noted again by a later start) is settled: it is skipped, its marker is never
+/// rewritten (SEAM-03 INV-MD-60), and the DELETE commits, withdrawing the rest of its list.
+#[test]
+fn d2_an_already_settled_given_up_put_is_skipped_and_the_delete_commits() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let (k, body) = settled_row(&ctx, w[0]);
+    md.0.lock()
+        .unwrap()
+        .rows
+        .insert(k.clone(), (body.clone(), 1));
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
+    assert_eq!(
+        md.0.lock().unwrap().rows.get(&k),
+        Some(&(body, 1)),
+        "never rewritten"
+    );
+    let m = marker_row(&md, &ctx, w[1].0).expect("the other one withdrawn");
+    assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+}
+
+/// S6.23 slice D2-1. DENY (SEAM-03 INV-MD-60): a marker that appears between the DELETE's read and its commit fails
+/// that attempt as a whole (expected absent: nothing is overwritten or removed); the retry reads it, skips it and
+/// commits.
+#[test]
+fn d2_a_marker_written_after_the_read_conflicts_and_the_retry_skips_it() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B)];
+    let (k, body) = settled_row(&ctx, w[0]);
+    let first = md.0.lock().unwrap().commits + 1;
+    let (hk, hb) = (k.clone(), body.clone());
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == first {
+            rows.insert(hk.clone(), (hb.clone(), 1));
+        }
+    }));
+    let commits_before = md.0.lock().unwrap().commits;
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before + 2,
+        "one conflict, one retry"
+    );
+    assert_eq!(
+        md.0.lock().unwrap().rows.get(&k),
+        Some(&(body, 1)),
+        "never rewritten"
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+}
+
+fn withdraw_only(
+    md: &Mem,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    withdraw: &[(CommitId, InternalGenerationId)],
+) -> Result<Withdrawn, NvStxError> {
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(withdraw_given_up_only(
+        md,
+        &WithdrawRequest {
+            ctx,
+            bucket,
+            key: &key,
+            withdraw,
+        },
+    ))
+}
+
+/// S6.23 D2-3 (shape A). ALLOW: the blind DELETE of a key with no head withdraws each given-up PUT in one transaction
+/// whose own marker is the first withdrawal (CP-019 needs a marker on a write commit); the bucket's versioning is never
+/// read, so a versioned bucket withdraws too.
+#[test]
+fn d23_allow_a_blind_delete_withdraws_the_keys_given_up_puts() {
+    for versioning in [Versioning::Unversioned, Versioning::Enabled] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, versioning);
+        let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+        let commits_before = md.0.lock().unwrap().commits;
+        let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+        assert_eq!(done.withdrawn, vec![w[0].0, w[1].0]);
+        assert_eq!(
+            md.0.lock().unwrap().commits,
+            commits_before + 1,
+            "one transaction"
+        );
+        for (c, g) in w {
+            let m = marker_row(&md, &ctx, c).expect("withdrawn");
+            assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
+            assert_eq!(m.generation, g.as_bytes().to_vec());
+            assert_eq!(m.commit_id, c.as_bytes().to_vec());
+        }
+        assert!(
+            read::<ObjectHead>(&md, &ctx, &head_key()).is_none(),
+            "no head written"
+        );
+    }
+}
+
+/// S6.23 D2-3 (nv-stx3's #1775 review MED). A key with more given-up commits than one transaction may carry is withdrawn
+/// in batches of at most `WITHDRAW_BATCH`, one transaction each, so no transaction nears SEAM-03's 256-mutation bound:
+/// 300 commits take five transactions and all are withdrawn.
+#[test]
+fn d23_many_given_up_puts_are_withdrawn_in_bounded_batches() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w: Vec<(CommitId, InternalGenerationId)> = (0u16..300)
+        .map(|i| {
+            let mut c = [0xC0; 16];
+            c[..2].copy_from_slice(&i.to_be_bytes());
+            (CommitId::from_bytes(c).unwrap(), generation(GEN_B))
+        })
+        .collect();
+    assert!(WITHDRAW_BATCH * 2 < usize::from(nv_stx_metadata::authority::MAX_MUTATIONS));
+    let commits_before = md.0.lock().unwrap().commits;
+    let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert_eq!(done.withdrawn.len(), 300);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before + 300usize.div_ceil(WITHDRAW_BATCH),
+        "one transaction per batch"
+    );
+    for (c, _) in &w {
+        assert!(marker_row(&md, &ctx, *c).is_some());
+    }
+}
+
+/// S6.23 D2-3. DENY (SEAM-14 INV-AUZ-68, the owner's condition 2): a blind DELETE never touches a live head. A key
+/// whose current version was published after the lb resolved it as absent keeps its head and version; only the
+/// given-up record is withdrawn.
+#[test]
+fn d23_deny_a_blind_delete_never_removes_a_live_head() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let head_before = read::<ObjectHead>(&md, &ctx, &head_key()).expect("a head");
+    let w = [given_up(0xE1, GEN_B)];
+    withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key()),
+        Some(head_before),
+        "head untouched"
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    assert!(marker_row(&md, &ctx, w[0].0).is_some());
+}
+
+/// S6.23 D2-3. DENY: a refused blind DELETE (the context names another bucket) runs no transaction and withdraws
+/// nothing.
+#[test]
+fn d23_deny_a_refused_blind_delete_withdraws_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w = [given_up(0xE1, GEN_B)];
+    let commits_before = md.0.lock().unwrap().commits;
+    let other = BucketId::from_bytes([0x5A; 16]).unwrap();
+    assert_eq!(
+        withdraw_only(&md, &ctx, other, &w).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(md.0.lock().unwrap().commits, commits_before);
+    assert!(marker_row(&md, &ctx, w[0].0).is_none());
+}
+
+/// S6.23 D2-3 (nv-stx5's point 2). Every listed commit settled already: nothing is written and no transaction commits,
+/// so a re-noted record never makes its key's blind DELETEs conflict.
+#[test]
+fn d23_all_settled_writes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w = [given_up(0xE1, GEN_B)];
+    let (k, body) = settled_row(&ctx, w[0]);
+    md.0.lock()
+        .unwrap()
+        .rows
+        .insert(k.clone(), (body.clone(), 1));
+    let commits_before = md.0.lock().unwrap().commits;
+    let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert!(done.withdrawn.is_empty());
+    assert_eq!(md.0.lock().unwrap().commits, commits_before);
+    assert_eq!(md.0.lock().unwrap().rows.get(&k), Some(&(body, 1)));
+}
+
+/// S6.23 D2-3. DENY (SEAM-03 INV-MD-60): a marker written between the blind DELETE's read and its commit fails that
+/// attempt as a whole (the first withdrawal, the transaction's own marker, did not land either); the retry reads it,
+/// skips it and commits the rest, never rewriting it.
+#[test]
+fn d23_a_marker_written_after_the_read_conflicts_and_the_retry_skips_it() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let (k, body) = settled_row(&ctx, w[1]);
+    let first = md.0.lock().unwrap().commits + 1;
+    let (hk, hb) = (k.clone(), body.clone());
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == first {
+            rows.insert(hk.clone(), (hb.clone(), 1));
+        }
+    }));
+    let commits_before = md.0.lock().unwrap().commits;
+    let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert_eq!(done.withdrawn, vec![w[0].0]);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before + 2,
+        "one conflict, one retry"
+    );
+    assert_eq!(
+        md.0.lock().unwrap().rows.get(&k),
+        Some(&(body, 1)),
+        "never rewritten"
+    );
+    assert!(marker_row(&md, &ctx, w[0].0).is_some());
 }
 
 /// Publishes a 5-byte PUT at generation `g` (commit `c`) with `p` bound.
@@ -536,6 +864,7 @@ fn delete_named(
             now_ns: 1_762_000_000_000_000_000,
             versioning,
             marker_generation: Some(generation(MARKER)),
+            withdraw: &[],
         },
     ))
 }

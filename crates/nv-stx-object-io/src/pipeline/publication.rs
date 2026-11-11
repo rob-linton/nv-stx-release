@@ -147,6 +147,12 @@ pub struct PublishRequest<'a> {
     /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
     /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
     pub gate: Option<&'a dyn PublishGate>,
+    /// (WP-D2-05 slice 1; SEAM-16 INV-EXT-33) The extension job a derived-output publication (`PublishDerivedOutput`)
+    /// runs under: its row joins the attempt's lock request, is checked by [`PublishJob::admit`] before the first
+    /// write, and is rewritten in the same transaction. Required exactly when `verdict` is a
+    /// [`super::put::PutReady::kernel_verdict`] (`ERR_INTERNAL` otherwise, before any transaction); `None` for every
+    /// client publication. It also marks the version's `object.committed` event as derived.
+    pub job: Option<&'a dyn PublishJob>,
     /// S4.6 slice 2: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read
     /// ([`super::versioning`]); `None` serves only an unversioned bucket, as before.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
@@ -154,6 +160,99 @@ pub struct PublishRequest<'a> {
     /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
     /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
     pub writer: Option<HeldWriter>,
+}
+
+/// (WP-D2-05 slice 1) The job a derived-output publication runs under (SEAM-16 §3.18.2: the job fence is checked in
+/// the publication's own transaction). Kernel code under SEAM-05 INV-IO-05: [`PublishJob::admit`] reads nothing and
+/// does bounded CPU work; it runs on every attempt, conflict retries included, so a fence that moved or a grant that
+/// was removed refuses the attempt it is seen in.
+pub trait PublishJob: Send + Sync + core::fmt::Debug {
+    /// The job's row key.
+    fn key(&self) -> nv_stx_metadata::authority::JobKey;
+
+    /// (WP-D2-05 slice D; SEAM-14 §3.16) The DestinationGrant `0x44` row that authorises this output. Every attempt
+    /// reads it with `get_for_update` under the publication's namespace scope, after the job row, so a revoke committed
+    /// before the read is seen and one racing it conflicts: a revoked grant never publishes.
+    fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey;
+
+    /// Admits this attempt for the job row and the grant row as the attempt read them (both locked; `None` when absent)
+    /// and returns the job row to write in its place: the caller's fence and grant checks, and the output `generation`
+    /// recorded on the job.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written and the publication ends with it (never `MD_CONFLICT`).
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError>;
+}
+
+/// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantRefusal {
+    /// No grant row under the output's namespace scope: never created, or another tenant's or namespace's (the scoped
+    /// read conceals it, SEAM-03 INV-MD-02).
+    Absent,
+    /// The grant row does not cover the output ([`DestinationGrant::covers`]).
+    ///
+    /// [`DestinationGrant::covers`]: nv_stx_metadata::records::destination_grant::DestinationGrant::covers
+    Denied(nv_stx_metadata::records::destination_grant::GrantDenied),
+}
+
+/// (WP-D2-05 slice D; SEAM-14 §3.16, INV-AUZ-36) The grant rule of a derived publication, for a [`PublishJob::admit`]:
+/// the grant row this attempt read (locked) must exist and cover an output of `release_digest` into `bucket` at
+/// `now_ms`. Fail closed: absent, revoked, expired, another bucket or release, or no `nvstx:derived.create`.
+///
+/// # Errors
+/// The refusal; the caller refuses the attempt with `EXT_CAPABILITY_DENIED`.
+pub fn admit_grant_row(
+    grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+    bucket: nv_stx_types::id::BucketId,
+    release_digest: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), GrantRefusal> {
+    let grant = grant.ok_or(GrantRefusal::Absent)?;
+    grant
+        .covers(bucket.as_bytes(), release_digest, now_ms)
+        .map_err(GrantRefusal::Denied)
+}
+
+/// (WP-D2-05 slice 1) Why [`admit_job_row`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobRowRefusal {
+    /// The job row is gone, not leased or running, or at another fence: cancelled or taken over.
+    Fenced,
+    /// The job already recorded this generation as its output (Job field 19): nothing is published again.
+    Published([u8; 16]),
+}
+
+/// (WP-D2-05 slice 1) The fence and replay rule of a derived publication's job row, for a [`PublishJob::admit`]:
+/// only the lease at `fence` of a leased or running job publishes (SEAM-16 INV-EXT-33), and a job that recorded its
+/// output never publishes again (MKT §10 L499: two deliveries, one version). Otherwise the row to write, with
+/// `generation` recorded as the job's output. A takeover's claim keeps field 19, so a redelivery under a new fence is
+/// still a replay.
+///
+/// # Errors
+/// The refusal; the caller refuses the attempt with it.
+pub fn admit_job_row(
+    row: Option<&nv_stx_metadata::records::job::Job>,
+    fence: u64,
+    generation: InternalGenerationId,
+) -> Result<nv_stx_metadata::records::job::Job, JobRowRefusal> {
+    use nv_stx_metadata::records::job::JobState;
+    let Some(row) = row.filter(|r| {
+        r.fence == fence && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
+    }) else {
+        return Err(JobRowRefusal::Fenced);
+    };
+    if let Ok(done) = <[u8; 16]>::try_from(row.output_generation.as_slice()) {
+        return Err(JobRowRefusal::Published(done));
+    }
+    let mut next = row.clone();
+    next.output_generation = generation.as_bytes().to_vec();
+    Ok(next)
 }
 
 /// The writer lock a publication holds (S4.6 slice 3; SEAM-06 §3.9 rows 4-13): the opened token's fence (its counter,
@@ -452,6 +551,15 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     }
     // SEAM-05 INV-IO-19: G12, the verdict matched for this commit covers exactly the declared length
     if req.verdict.commit_id() != req.commit_id || req.verdict.actual_len() != req.put.len {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // WP-D2-05 slice 1: a kernel verdict (bytes no permit covered) publishes only under a job, and a job only with one,
+    // so a client PUT can never skip its permit match, and a derived output never borrows a client's permit
+    if req.verdict.is_kernel() != req.job.is_some() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // a derived publication writes no chunk sub-manifest (its output is at most one inline page) and runs no gate
+    if req.job.is_some() && (!req.chunks.is_empty() || req.gate.is_some()) {
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-02 INV-DM-22: a generation is never 0
@@ -1285,11 +1393,46 @@ pub(crate) async fn fenced_bucket<T: GuardedTxn>(
 
 /// A [`PublishGate`]'s refusal as the publication's answer; a gate never asks for a retry, so a conflict code from one
 /// is a wiring fault, refused rather than retried.
-fn gate_refused(e: NvStxError) -> NvStxError {
+pub(crate) fn gate_refused(e: NvStxError) -> NvStxError {
     if e.code() == md::MD_CONFLICT {
         return refuse(err::ERR_INTERNAL);
     }
     e
+}
+
+/// (WP-D2-03 task 4) The records a [`PublishGate`] decides on, the bucket's BucketRecord (with the namespace fence) and
+/// NsPolicy stripe 0, read now in a read-only transaction that is rolled back. For a publication that cannot take a
+/// gate inside its own transaction (a chunked PUT stages its chunks first): its caller runs the gate on these just
+/// before publishing, which narrows the window to this read and the commit, never closes it (the same class as the G2
+/// snapshot reads, SEAM-05 OD-IO-05).
+///
+/// # Errors
+/// The transaction's or the reads' (`LK_NAMESPACE_EPOCH_STALE` for a moved namespace epoch).
+pub async fn gate_facts<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: nv_stx_types::id::BucketId,
+) -> Result<(Option<BucketRecord>, Option<PolicyStripe>), NvStxError> {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let read = async {
+        let b = txn
+            .get_fenced::<BucketRecord>(&BucketRecordKey { bucket }, ctx.fencing().namespace_epoch)
+            .await?;
+        let s = txn
+            .get::<PolicyStripe>(&PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            })
+            .await?;
+        Ok::<_, NvStxError>((b.map(|v| v.record), s.map(|v| v.record)))
+    }
+    .await;
+    // read only: nothing to commit, whatever the outcome
+    let _ = txn.rollback().await;
+    read
 }
 
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
@@ -1344,6 +1487,16 @@ async fn attempt<T: GuardedTxn + Send>(
                 .iter()
                 .map(|(k, _)| k as &dyn nv_stx_metadata::authority::RecordKey),
         );
+    }
+    // WP-D2-05 slice 1 (SEAM-16 INV-EXT-33): a derived publication's job row joins the same lock request
+    let job_key = req.job.map(|j| j.key());
+    if let Some(k) = &job_key {
+        ahead.push(k);
+    }
+    // WP-D2-05 slice D (SEAM-14 §3.16): and so does the grant row that authorises its output
+    let grant_key = req.job.map(|j| j.grant());
+    if let Some(k) = &grant_key {
+        ahead.push(k);
     }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
@@ -1404,6 +1557,27 @@ async fn attempt<T: GuardedTxn + Send>(
             .as_ref()
             .map_or(Versioning::Unversioned as i32, |b| b.record.versioning),
     )?;
+    // WP-D2-05 slice 1 (SEAM-16 §3.18.2, INV-EXT-33): the job fence (and the caller's grant) is checked on the locked
+    // job row inside this transaction, before the first write, and the row commits with the version or not at all
+    if let (Some(job), Some(k), Some(g)) = (req.job, &job_key, &grant_key) {
+        let row = txn
+            .get_for_update::<nv_stx_metadata::records::job::Job>(k)
+            .await?;
+        // SEAM-14 INV-AUZ-36: the destination grant row is read locked in this attempt, under the output's own namespace
+        // scope, and checked with the job row before the first write: a revoke committed before this read refuses, one
+        // racing it conflicts, so a revoked grant never publishes (WP-D2-05 slice D, §3.16)
+        let grant = txn
+            .get_for_update::<nv_stx_metadata::records::destination_grant::DestinationGrant>(g)
+            .await?;
+        let next = job
+            .admit(
+                row.as_ref().map(|r| &r.record),
+                grant.as_ref().map(|r| &r.record),
+                req.put.generation,
+            )
+            .map_err(gate_refused)?;
+        txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
+    }
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
@@ -1487,8 +1661,15 @@ async fn attempt<T: GuardedTxn + Send>(
             length: req.put.len,
         };
         events.push(
-            super::committed_event::draft(req.ctx, event_id, req.committed_at_ns, &c)
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            super::committed_event::draft(
+                req.ctx,
+                event_id,
+                req.committed_at_ns,
+                &c,
+                // WP-D2-05 slice 1: the origin marker is set from the job alone, which only the derived path presents
+                req.job.is_some(),
+            )
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
     }
     let mut at = txn.emit_all(events).await?;

@@ -605,11 +605,15 @@ impl core::fmt::Debug for ExecClient {
 pub(crate) struct ExecPool<T = ExecClient> {
     members: std::sync::Arc<[Member<T>]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// E4b: how many storage targets (nodes) the members are spread over; 1 on a single-node bed.
+    targets: usize,
 }
 
 /// One place in the pool: its current session, the relays in flight on that place, and whether its session is lost
 /// (set by `main` when the session ends after READY, cleared when [`ExecPool::replace`] fills the place again).
 struct Member<T> {
+    /// E4b: the storage target (configured socket) this place's sessions dial; re-established on the same one.
+    target: usize,
     now: std::sync::RwLock<std::sync::Arc<T>>,
     load: std::sync::atomic::AtomicUsize,
     lost: std::sync::atomic::AtomicBool,
@@ -631,6 +635,7 @@ impl<T> Clone for ExecPool<T> {
         ExecPool {
             members: std::sync::Arc::clone(&self.members),
             next: std::sync::Arc::clone(&self.next),
+            targets: self.targets,
         }
     }
 }
@@ -664,22 +669,40 @@ impl<T> Drop for Picked<'_, T> {
 }
 
 impl<T> ExecPool<T> {
-    /// The pool over `members`; `None` when there is none.
+    /// The pool over `members`, all on one storage target; `None` when there is none.
+    #[cfg(test)]
     pub(crate) fn new(members: Vec<T>) -> Option<Self> {
+        Self::with_targets(members.into_iter().map(|m| (0, m)).collect())
+    }
+
+    /// E4b: the pool over `members`, each tagged with the storage target it dials; `None` when there is none.
+    pub(crate) fn with_targets(members: Vec<(usize, T)>) -> Option<Self> {
         if members.is_empty() {
             return None;
         }
+        let targets = members
+            .iter()
+            .map(|(t, _)| *t)
+            .max()
+            .map_or(1, |t| t.saturating_add(1));
         Some(ExecPool {
             members: members
                 .into_iter()
-                .map(|m| Member {
+                .map(|(target, m)| Member {
+                    target,
                     now: std::sync::RwLock::new(std::sync::Arc::new(m)),
                     load: std::sync::atomic::AtomicUsize::new(0),
                     lost: std::sync::atomic::AtomicBool::new(false),
                 })
                 .collect(),
             next: std::sync::Arc::default(),
+            targets,
         })
+    }
+
+    /// E4b: how many storage targets the pool spans (1 on a single-node bed, where nothing routes by holder).
+    pub(crate) fn targets(&self) -> usize {
+        self.targets
     }
 
     /// Puts `m` in place `i` (a re-established session in a lost one's place); relays already holding the old member
@@ -727,30 +750,75 @@ impl<T> ExecPool<T> {
     /// the live sessions, never a 503 from the lost one); only when every place is lost is one picked, and its relay
     /// fails (the 503 a request then deserves).
     pub(crate) fn pick(&self) -> Picked<'_, T> {
+        loop {
+            if let Some(p) = self.pick_among(|_| true) {
+                return p;
+            }
+        }
+    }
+
+    /// E4b: [`ExecPool::pick`] among the places of storage target `t` only (multipart on a multi-target pool stays on
+    /// target 0 until the upload names its node, E4b-2); `None` when the pool has no place on `t`.
+    pub(crate) fn pick_target(&self, t: usize) -> Option<Picked<'_, T>> {
+        self.pick_among(|m| m.target == t)
+    }
+
+    /// E4b: [`ExecPool::pick`] among the places whose current session satisfies `f`; `None` when no place does.
+    pub(crate) fn pick_where(&self, f: impl Fn(&T) -> bool) -> Option<Picked<'_, T>> {
+        self.pick_among(|m| f(&m.current()))
+    }
+
+    /// E4b: the session a resolved read runs on. No holder named (a plan with no candidate: SEAM-03 §3.16 lets the lb
+    /// take any eligible worker): the least-loaded of all. A named holder: its least-loaded place (`is` matches a
+    /// member to it), `None` when no place is it (the caller's 503, never another node's read).
+    pub(crate) fn pick_for_holder<W>(
+        &self,
+        holder: Option<W>,
+        is: impl Fn(&T, &W) -> bool,
+    ) -> Option<Picked<'_, T>> {
+        match holder {
+            None => Some(self.pick()),
+            Some(w) => self.pick_where(|m| is(m, &w)),
+        }
+    }
+
+    /// E4b: where a multipart step writes on a multi-target pool: target 0 (sticky until E4b-2 records the upload's
+    /// node); `None` on a single-target pool (the caller keeps the session it has).
+    pub(crate) fn pick_upload_writer(&self) -> Option<Picked<'_, T>> {
+        (self.targets > 1).then(|| self.pick_target(0).unwrap_or_else(|| self.pick()))
+    }
+
+    /// The least-loaded eligible place (lost ones passed over while an eligible one is live), claimed; `None` when no
+    /// place is eligible.
+    fn pick_among(&self, eligible: impl Fn(&Member<T>) -> bool) -> Option<Picked<'_, T>> {
         use std::sync::atomic::Ordering;
         let n = self.members.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         loop {
-            let any_live = self.members.iter().any(|m| !m.lost.load(Ordering::Acquire));
-            let mut best = start;
+            let ok: Vec<bool> = self.members.iter().map(&eligible).collect();
+            let any_live = self
+                .members
+                .iter()
+                .zip(&ok)
+                .any(|(m, ok)| *ok && !m.lost.load(Ordering::Acquire));
+            let mut best = None;
             let mut best_load = usize::MAX;
             for k in 0..n {
                 let i = (start + k) % n;
-                let l = self.members.get(i).map_or(usize::MAX, |m| {
-                    if any_live && m.lost.load(Ordering::Acquire) {
-                        usize::MAX
-                    } else {
-                        m.load.load(Ordering::Acquire)
-                    }
-                });
-                if l < best_load {
-                    best = i;
+                let (Some(m), Some(true)) = (self.members.get(i), ok.get(i)) else {
+                    continue;
+                };
+                let l = if any_live && m.lost.load(Ordering::Acquire) {
+                    usize::MAX
+                } else {
+                    m.load.load(Ordering::Acquire)
+                };
+                if best.is_none() || l < best_load {
+                    best = Some(i);
                     best_load = l;
                 }
             }
-            let Some(member) = self.members.get(best) else {
-                continue;
-            };
+            let member = self.members.get(best?)?;
             let load = &member.load;
             // claimed only if no other relay took it since it was read; otherwise look again
             if load
@@ -764,12 +832,23 @@ impl<T> ExecPool<T> {
             {
                 // Quiet placement (SEAM-19 §3.10): one relay in flight more (a no-op when it is off)
                 nv_stx_runtime::placement::enter();
-                return Picked {
+                return Some(Picked {
                     member: member.current(),
                     load,
-                };
+                });
             }
         }
+    }
+}
+
+impl ExecPool<ExecClient> {
+    /// E4b: [`ExecPool::pick_for_holder`] by the admitted storage instance, the holder a C2 `ResolveRead` named (`None`:
+    /// no candidate, any session); `None` back when no session of the pool is that instance (the caller's 503).
+    pub(crate) fn pick_holder(
+        &self,
+        worker: Option<nv_stx_types::topology::InstanceRef>,
+    ) -> Option<Picked<'_, ExecClient>> {
+        self.pick_for_holder(worker, |c, w| c.peer.storage.instance == *w)
     }
 }
 
@@ -2874,6 +2953,81 @@ mod pool_tests {
             "every place lost: one is still picked"
         );
     }
+
+    /// E4b (multi-node bed): members tagged by target. ALLOW: a pick by target or by member takes only an eligible
+    /// place, least-loaded among them, and a plain pick spans every target. DENY: no eligible place is `None` (the
+    /// relay's 503), never another node's session; a lost eligible place is still the answer when it is the only one
+    /// (its relay fails), never a live place of another target.
+    #[test]
+    fn e4b_a_pick_by_target_or_holder_never_takes_another_nodes_session() {
+        let pool = ExecPool::with_targets(vec![(0, 10_u32), (0, 11), (1, 20), (1, 21)]).unwrap();
+        assert_eq!(pool.targets(), 2);
+        assert_eq!(ExecPool::new(vec![1_u32, 2]).unwrap().targets(), 1);
+        let held: Vec<_> = (0..2).map(|_| pool.pick_target(1).unwrap()).collect();
+        let mut on1: Vec<u32> = held.iter().map(|p| **p).collect();
+        on1.sort_unstable();
+        assert_eq!(on1, vec![20, 21], "least-loaded within target 1 only");
+        drop(held);
+        assert!(pool.pick_target(2).is_none(), "no place on target 2");
+        for _ in 0..6 {
+            assert_eq!(*pool.pick_where(|m| *m == 11).unwrap(), 11);
+        }
+        assert!(pool.pick_where(|m| *m == 99).is_none(), "no holder: None");
+        let all: Vec<_> = (0..4).map(|_| pool.pick()).collect();
+        let mut any: Vec<u32> = all.iter().map(|p| **p).collect();
+        any.sort_unstable();
+        assert_eq!(any, vec![10, 11, 20, 21], "a PUT spans every target");
+        drop(all);
+        assert!(pool.mark_lost(2));
+        assert!(pool.mark_lost(3));
+        assert!(
+            [20, 21].contains(&*pool.pick_target(1).unwrap()),
+            "target 1 all lost: still its own place, never target 0's"
+        );
+        assert!(
+            [10, 11].contains(&*pool.pick()),
+            "a plain pick skips the lost places"
+        );
+    }
+
+    /// E4b-1 review H1/H2. ALLOW: a plan with no candidate (inline, empty, multi-page) is read on any session, never a
+    /// 503; a named holder on its own place. DENY: a holder no place is gives `None` (503). A multipart write (a part
+    /// copy's included) goes to target 0 whichever node held the source; a single-target pool keeps its session.
+    #[test]
+    fn e4b_no_candidate_reads_anywhere_and_a_part_copy_writes_on_target_zero() {
+        let pool = ExecPool::with_targets(vec![(0, 10_u32), (1, 20)]).unwrap();
+        let is = |m: &u32, w: &u32| m == w;
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                pool.pick_for_holder(None, is)
+                    .expect("no candidate: any session")
+            })
+            .collect();
+        let mut any: Vec<u32> = held.iter().map(|p| **p).collect();
+        any.sort_unstable();
+        assert_eq!(any, vec![10, 20], "spread over both targets");
+        drop(held);
+        for _ in 0..4 {
+            assert_eq!(*pool.pick_for_holder(Some(20), is).unwrap(), 20);
+        }
+        assert!(
+            pool.pick_for_holder(Some(99), is).is_none(),
+            "unknown holder: 503"
+        );
+        for _ in 0..4 {
+            let _source = pool.pick_for_holder(Some(20), is).unwrap();
+            assert_eq!(
+                *pool.pick_upload_writer().unwrap(),
+                10,
+                "the part is staged on target 0"
+            );
+        }
+        let one = ExecPool::new(vec![7_u32]).unwrap();
+        assert!(
+            one.pick_upload_writer().is_none(),
+            "one target: the reading session writes"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3358,6 +3512,21 @@ mod peer_fail_tests {
                 err::ERR_RESERVE_EXHAUSTED
             );
         }
+    }
+
+    /// S2.7 card step B (10 November 2026): storage refused a PUT with `FAILED` carrying `EXT_HOOK_DENIED` (its
+    /// `put.admit` gate's veto) and the client saw `403 AccessDenied` with no `x-nv-stx-error-code`. The lb keeps the
+    /// carried code, so CP-021 renders it (its exposed list, `ct_s3_49_error_code_header_names_only_exposed_codes`):
+    /// the code is the gate's, and its S3 answer is the authorization denial's 403 without being that code.
+    #[test]
+    fn a_gate_veto_keeps_ext_hook_denied() {
+        let f = peer_fail(
+            RpcStatus::Failed,
+            carried(nv_stx_errors::ext::EXT_HOOK_DENIED.get()),
+            "refused",
+        );
+        assert_eq!(f.code, nv_stx_errors::ext::EXT_HOOK_DENIED);
+        assert_eq!(s3(f.code), (s3(nv_stx_errors::auz::AUZ_DENIED).0, 403));
     }
 }
 

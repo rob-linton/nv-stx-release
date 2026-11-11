@@ -11,7 +11,7 @@
 use crate::failure::Failure;
 use nv_stx_errors::{ErrorKind, registry};
 use nv_stx_extension::sandbox::local_dev::{
-    self, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
+    self, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError, PrePublishOutcome,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -37,15 +37,19 @@ pub(crate) struct DevArgs {
     pub(crate) worker: Option<PathBuf>,
     pub(crate) meta: BTreeMap<String, String>,
     pub(crate) content_type: String,
-    /// `--invoke object.committed` only: the committed object's bucket, key and length.
+    /// `--invoke object.committed` or `object.pre-publish` only: the object's bucket, key and length.
     pub(crate) object: Option<(String, String, u64)>,
 }
 
 /// The observer hook `--bucket`, `--key` and `--size` describe.
 const COMMITTED: &str = "object.committed";
+/// The candidate gate they describe too (WP-D2-02): the candidate's bucket, key and length.
+const PRE_PUBLISH: &str = "object.pre-publish";
+/// The hooks whose input is an object, not request metadata alone.
+const OBJECT_HOOKS: [&str; 2] = [COMMITTED, PRE_PUBLISH];
 
 /// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... [--content-type <type>]
-/// [--bucket <b> --key <k> --size <n>]` (the last three with `object.committed` only), or
+/// [--bucket <b> --key <k> --size <n>]` (the last three with `object.committed` and `object.pre-publish` only), or
 /// `dev --serve <socket> [--dir <project> | --worker <exe>]`.
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
@@ -127,18 +131,18 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     if dir.is_some() && worker.is_some() {
         return Err("--dir and --worker are exclusive".into());
     }
-    // the committed object is an observer's input; a gate sees request metadata only (INV-EXT-32)
-    let object = match (hook.as_deref() == Some(COMMITTED), bucket, key, size) {
-        (true, Some(b), Some(k), Some(n)) => Some((b, k, n)),
-        (true, ..) => {
-            return Err(format!(
-                "--invoke {COMMITTED} needs --bucket, --key and --size"
-            ));
+    // the committed object is an observer's input and the candidate a pre-publish gate's; put.admit sees request
+    // metadata only (INV-EXT-32)
+    let object_hook = hook.as_deref().filter(|h| OBJECT_HOOKS.contains(h));
+    let object = match (object_hook, bucket, key, size) {
+        (Some(_), Some(b), Some(k), Some(n)) => Some((b, k, n)),
+        (Some(h), ..) => {
+            return Err(format!("--invoke {h} needs --bucket, --key and --size"));
         }
-        (false, None, None, None) => None,
-        (false, ..) => {
+        (None, None, None, None) => None,
+        (None, ..) => {
             return Err(format!(
-                "--bucket, --key and --size go with --invoke {COMMITTED} only"
+                "--bucket, --key and --size go with --invoke {COMMITTED} or {PRE_PUBLISH} only"
             ));
         }
     };
@@ -213,6 +217,32 @@ fn outcome_json(o: &GateOutcome) -> Value {
         GateOutcome::Indeterminate { reason } => ("indeterminate", Some(reason.as_str())),
     };
     json!({ "outcome": name, "reason": why })
+}
+
+/// A pre-publish answer as the run prints it: `publish` with the proposal exactly as the gate answered (storage
+/// prefixes it with `x-nvstx-plugin-<binding>-` and rechecks it before anything is stored), or `deny`/`indeterminate`
+/// with the reason.
+fn prepublish_json(o: &PrePublishOutcome) -> Value {
+    match o {
+        PrePublishOutcome::Publish { metadata } => {
+            let proposal: Vec<Value> = metadata
+                .iter()
+                .map(|(n, v)| {
+                    json!({
+                        "name": String::from_utf8_lossy(n),
+                        "value": String::from_utf8_lossy(v),
+                    })
+                })
+                .collect();
+            json!({ "outcome": "publish", "reason": null, "metadata": proposal })
+        }
+        PrePublishOutcome::Deny { reason } => {
+            json!({ "outcome": "deny", "reason": reason.as_str() })
+        }
+        PrePublishOutcome::Indeterminate { reason } => {
+            json!({ "outcome": "indeterminate", "reason": reason.as_str() })
+        }
+    }
 }
 
 /// A gate failure takes its EXT code's registered kind (`internal` if the code is not registered).
@@ -401,6 +431,20 @@ fn run_invoke(a: &DevArgs, name: &str) -> Result<Value, Failure> {
     let run = (|| {
         let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
         let outcome = match &a.object {
+            // a candidate gate: its proposal, DENY or INDETERMINATE is the answer (an author error, timeout or crash
+            // fails the run, never a publish)
+            Some((bucket, key, size)) if name == PRE_PUBLISH => {
+                let input = local_dev::CandidateInput {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    size: *size,
+                    content_type: a.content_type.clone(),
+                    user_metadata: a.meta.clone(),
+                };
+                worker
+                    .pre_publish(hook, input, INVOKE_DEADLINE)
+                    .map(|o| prepublish_json(&o))
+            }
             // an observer: its Ack is the answer (an author error, timeout or crash fails the run)
             Some((bucket, key, size)) => {
                 let input = local_dev::CommittedInput {
@@ -482,7 +526,29 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.object, Some(("b1".into(), "k/1".into(), 65536)));
+        // WP-D2-02: a candidate gate takes the candidate's bucket, key and size too
+        let pp = parse_dev(&v(&[
+            "--invoke",
+            "object.pre-publish",
+            "--bucket",
+            "b1",
+            "--key",
+            "k/1",
+            "--size",
+            "3",
+        ]))
+        .unwrap();
+        assert_eq!(pp.object, Some(("b1".into(), "k/1".into(), 3)));
         for bad in [
+            &[
+                "--invoke",
+                "object.pre-publish",
+                "--bucket",
+                "b",
+                "--key",
+                "k",
+            ][..],
+            &["--invoke", "object.pre-publish"][..],
             &[
                 "--invoke",
                 "object.committed",

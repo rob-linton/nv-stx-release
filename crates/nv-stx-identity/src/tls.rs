@@ -9,6 +9,12 @@
 //! * a post-handshake check ([`verify_negotiated`]) that both sides run before the first
 //!   application frame; a mismatch is `ID_PROFILE_DOWNGRADE` (SEAM-13 §3.15 check 9).
 //!
+//! With the non-default feature `mgmt-report` (test tooling only: the CT-ID-27 harness; no product package may enable
+//! it, `cargo xtask check-layers`), [`verify_negotiated`] also reports sessions of `mgmt-tls-v1`, whose key exchange is
+//! "hybrid preferred, classical permitted, negotiated group reported" (§3.13; groups [`mgmt::MGMT_KX_GROUPS`]): a
+//! classical group there is accepted and reported with `pq_key_establishment = false` (SEAM-13 INV-ID-29, CT-ID-27),
+//! never as a pass of a profile that requires hybrid.
+//!
 //! All cryptography comes from `aws-lc-rs` through the `rustls` aws-lc-rs provider; no nv-stx code
 //! uses `ring` (operator ruling, 1 November 2026; deny.toml wrappers).
 
@@ -49,12 +55,20 @@ static KMS_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     ],
 };
 
-/// An nv-stx TLS profile (SEAM-13 §3.13). Only `kms-mtls-v1` is implemented in this slice.
+/// An nv-stx TLS profile (SEAM-13 §3.13) whose negotiated security [`verify_negotiated`] checks and reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TlsProfile {
     /// `kms-mtls-v1`: lb/storage ⇄ nv-stx-kms clients and KMS peers under `hybrid-kms@1`.
     KmsMtlsV1,
+    /// `mgmt-tls-v1` REPORTING ONLY, TEST TOOLING: the built-in management host's key exchange (`agent.mgmt`,
+    /// [`mgmt`]), TLS 1.3 only, "hybrid preferred, classical permitted, negotiated group reported" over
+    /// [`mgmt::MGMT_KX_GROUPS`] (§3.13, OD-ID-04). It exists so the CT-ID-27 harness (`crypto-probe negotiated-report`
+    /// and `tests/ct_hybrid_kms_tls.rs`) can report a classical session through [`verify_negotiated`]. Compiled only
+    /// with the non-default feature `mgmt-report`, which no product package may enable (`cargo xtask check-layers`,
+    /// `check_mgmt_report_confined`): no product binary can select it.
+    #[cfg(feature = "mgmt-report")]
+    MgmtTlsV1,
 }
 
 impl TlsProfile {
@@ -62,17 +76,35 @@ impl TlsProfile {
     pub const fn name(self) -> &'static str {
         match self {
             TlsProfile::KmsMtlsV1 => "kms-mtls-v1",
+            #[cfg(feature = "mgmt-report")]
+            TlsProfile::MgmtTlsV1 => "mgmt-tls-v1",
         }
     }
 
-    /// The negotiated values this profile requires exactly.
-    pub const fn required(self) -> RequiredNegotiation {
+    /// The negotiated values this profile requires exactly, or `None` for a profile that permits classical key
+    /// exchange and reports the group it got (`mgmt-tls-v1`, feature `mgmt-report` only).
+    pub const fn required(self) -> Option<RequiredNegotiation> {
         match self {
-            TlsProfile::KmsMtlsV1 => RequiredNegotiation {
+            TlsProfile::KmsMtlsV1 => Some(RequiredNegotiation {
                 tls_version: ProtocolVersion::TLSv1_3,
                 kx_group: NamedGroup::X25519MLKEM768,
                 cipher_suite: CipherSuite::TLS13_AES_256_GCM_SHA384,
-            },
+            }),
+            #[cfg(feature = "mgmt-report")]
+            TlsProfile::MgmtTlsV1 => None,
+        }
+    }
+
+    /// Whether a session of this profile may have negotiated `version` and `group`: the exact required pair, or, for
+    /// a profile with no required negotiation, TLS 1.3 and one of the profile's own groups (every TLS 1.3 suite is an
+    /// AEAD suite, so the suite is reported, not narrowed).
+    fn permits(self, version: ProtocolVersion, suite: CipherSuite, group: NamedGroup) -> bool {
+        match self.required() {
+            Some(r) => version == r.tls_version && suite == r.cipher_suite && group == r.kx_group,
+            None => {
+                version == ProtocolVersion::TLSv1_3
+                    && mgmt::MGMT_KX_GROUPS.iter().any(|g| g.name() == group)
+            }
         }
     }
 }
@@ -319,7 +351,6 @@ pub fn verify_negotiated(
     state: &CommonState,
     profile: TlsProfile,
 ) -> Result<NegotiatedSecurity, TlsProfileError> {
-    let required = profile.required();
     let version = state.protocol_version();
     let suite = state.negotiated_cipher_suite().map(|s| s.suite());
     let group = state.negotiated_key_exchange_group().map(|g| g.name());
@@ -331,10 +362,8 @@ pub fn verify_negotiated(
     else {
         return Err(TlsProfileError::Downgrade(DowngradeDetail::Incomplete));
     };
-    if version != required.tls_version
-        || suite != required.cipher_suite
-        || group != required.kx_group
-    {
+    // SEAM-13 INV-ID-30: `kms-mtls-v1` requires its exact values; `mgmt-tls-v1` accepts only TLS 1.3 and its own groups.
+    if !profile.permits(version, suite, group) {
         return Err(TlsProfileError::Downgrade(DowngradeDetail::Mismatch {
             tls_version: u16::from(version),
             cipher_suite: u16::from(suite),
@@ -492,6 +521,45 @@ mod tests {
         assert_eq!(PeerAuthAlg::from_spki(&p384), PeerAuthAlg::Unknown);
         assert_eq!(PeerAuthAlg::from_spki(&[]), PeerAuthAlg::Unknown);
         assert!(!PeerAuthAlg::EcdsaP256.is_post_quantum());
+    }
+
+    /// CT-ID-27 unit part: `kms-mtls-v1` permits only its exact values.
+    #[test]
+    fn profile_permits_exact_or_own_groups() {
+        let (v13, v12) = (ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2);
+        let (s256, s128) = (
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+        );
+        let kms = TlsProfile::KmsMtlsV1;
+        assert!(kms.permits(v13, s256, NamedGroup::X25519MLKEM768));
+        assert!(!kms.permits(v13, s256, NamedGroup::X25519));
+        assert!(!kms.permits(v13, s128, NamedGroup::X25519MLKEM768));
+        assert!(!kms.permits(v12, s256, NamedGroup::X25519MLKEM768));
+    }
+
+    /// CT-ID-27 unit part, `mgmt-tls-v1` (feature `mgmt-report`): TLS 1.3 with any of its own groups, classical ones
+    /// included, and nothing else.
+    #[cfg(feature = "mgmt-report")]
+    #[test]
+    fn mgmt_report_profile_permits_own_groups() {
+        let (v13, v12) = (ProtocolVersion::TLSv1_3, ProtocolVersion::TLSv1_2);
+        let (s256, s128) = (
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+        );
+        let mgmt = TlsProfile::MgmtTlsV1;
+        assert_eq!(mgmt.name(), "mgmt-tls-v1");
+        assert!(mgmt.required().is_none());
+        for g in [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+        ] {
+            assert!(mgmt.permits(v13, s128, g), "{g:?}");
+            assert!(!mgmt.permits(v12, s128, g), "{g:?} over TLS 1.2");
+        }
+        assert!(!mgmt.permits(v13, s256, NamedGroup::secp384r1));
     }
 
     #[test]
