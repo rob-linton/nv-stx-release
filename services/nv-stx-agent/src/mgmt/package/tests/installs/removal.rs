@@ -681,14 +681,16 @@ fn the_removal_record_holds_the_principal_and_the_key_as_received_within_seam_17
 /// `DEP_ARTIFACT_REVOKED` with nothing journalled: the revoked digest, while its installation is revoked (on its own
 /// instance and on another), and after that installation is removed (the v3 record keeps key 7), whatever generation
 /// the create expects. ALLOW: a newer release of the same package (another digest) installs on the instance, and a
-/// different package installs on the other; the revoked digest is still refused afterwards.
+/// different package installs on the other; the revoked digest is still refused afterwards. The revoke writer's
+/// floor rule applies too: the newer release carries `security_version` 7, equal to the hand-written floor 7, so it is
+/// admitted (the floor rule's own edges are pinned in `installs::revoke`).
 #[test]
 fn a_revoked_release_is_never_installed_again_even_after_its_removal() {
     let d = tmp("install-remove-revoked-reinstall");
     stage(&d.0);
     let newer = stage_provider(
         &d.0,
-        br#"{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","version":"0.4.0"}"#,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","version":"0.4.0","security_version":7}"#,
         "nv-stx-fixture",
         "0.4.0",
     );
@@ -863,13 +865,17 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
     let hosted = |i: &str| i == CP023.instance;
     // ALLOW: disabled, not removed: hosted and started
     assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    assert!(start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
     assert_eq!(s, 200, "{r}");
     // DENY: removed
     assert!(p.instance_removed(CP023.instance));
     assert!(!p.instance_removed(CP020.instance));
-    let start = start_set(hosted, |i| p.instance_removed(i));
+    let start = start_set(hosted, |i| p.instance_removed(i), |i| p.instance_revoked(i));
     assert!(!start(CP023.instance));
     let ([s23, s20], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
     assert!(sups.is_empty());
@@ -930,7 +936,11 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &failed);
     assert_eq!(s, 200, "{r}");
     assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    assert!(start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
     // replaced at generation 2; the first, disabled and removed, leaves the second running
     let second = replaced_by_generation_2(&h);
     let (s, _, r) = patch(
@@ -945,7 +955,11 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0002"), &first);
     assert_eq!(s, 200, "{r}");
     assert!(!p.instance_removed(CP023.instance));
-    assert!(start_set(hosted, |i| p.instance_removed(i))(CP023.instance));
+    assert!(start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
     // DENY: the current installation removed
     let (s, _, r) = patch(
         &h,
@@ -959,9 +973,11 @@ fn removing_a_failed_or_replaced_installation_keeps_the_instance_started() {
     let (s, _, r) = delete(&h, Some(&admin), Some("ik_install_remove_0003"), &second);
     assert_eq!(s, 200, "{r}");
     assert!(p.instance_removed(CP023.instance));
-    assert!(!start_set(hosted, |i| p.instance_removed(i))(
-        CP023.instance
-    ));
+    assert!(!start_set(
+        hosted,
+        |i| p.instance_removed(i),
+        |i| p.instance_revoked(i)
+    )(CP023.instance));
 }
 
 /// Two installations on one instance (pilot review HIGH 2): a desired-state change of a replaced installation never

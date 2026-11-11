@@ -923,7 +923,12 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+mod dev_artifacts;
+mod dev_builds;
+mod dev_bundles;
+mod dev_core_bootstraps;
 mod dev_os_actions;
+mod dev_runs;
 
 const TRUST_VIEW: &str =
     r#"{"generation":"3","policy_class":"pre-release","policy":{"generation":3}}"#;
@@ -1242,6 +1247,7 @@ mod grant_writes;
 mod groups;
 mod import;
 mod jobs;
+mod operations;
 mod sources;
 
 const EG: &str = "eg_00000000000000000000000001";

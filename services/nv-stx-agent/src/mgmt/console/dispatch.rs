@@ -25,7 +25,7 @@
 //!   `installations`) are served by `installations::serve`, the local routes' own handler, as the delegate, with
 //!   origin `console_channel`; the update's `If-Match` is request key 10 ([`super::delegation`]). S2.2 task 5d-a:
 //!   so is `DELETE …/{installation_id}` (group `installations`; check 6 refuses any query, so its teardown is the
-//!   default `drain`).
+//!   default `drain`). The revoke writer: so is `POST …/{installation_id}/revoke` (group `installations`).
 //!   `GET …/{installation_id}` (group `observe`) answers `installations::view`'s body and ETag. The delegate reads
 //!   and updates only an installation its own binding created, checked before the installation is read: another
 //!   binding's or an unknown one is the same concealed 404 (SEAM-17 INV-MGT-09).
@@ -96,7 +96,9 @@ pub(crate) async fn http(
     let installs = installations::is_route(call.method, &call.path)
         || installations::is_item_route(call.method, &call.path)
         // S2.2 task 5d-a: the removal (group installations; check 6 refused any query, so always drain)
-        || installations::is_delete_route(call.method, &call.path);
+        || installations::is_delete_route(call.method, &call.path)
+        // the revoke writer: the revoke (group installations)
+        || installations::is_revoke_route(call.method, &call.path);
     let operation = (call.method == "GET")
         .then(|| call.path.strip_prefix(&format!("{OPERATIONS_PATH}/")))
         .flatten()
@@ -207,7 +209,16 @@ pub(crate) async fn http(
         }
         let (head, body) = channel_head(call);
         let mut reader: &[u8] = &body;
-        let answer = crate::mgmt::upgrades::serve(&mut reader, head, owner, p, &request_id).await;
+        // WP-D0-10 task 2: audited as the binding's console delegate, origin console_channel
+        let answer = crate::mgmt::upgrades::serve(
+            &mut reader,
+            head,
+            owner,
+            crate::mgmt::upgrades::Origin::Channel,
+            p,
+            &request_id,
+        )
+        .await;
         return response(request_id, answer);
     }
     // the kind's group: the reserve's body, else the owner's session (a foreign or absent one is left to the route,
