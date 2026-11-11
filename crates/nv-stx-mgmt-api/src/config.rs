@@ -14,6 +14,12 @@
 //! §3.22's `sections[]` and `provider_view[]` are not sent in v1. Decoding is strict: unknown members, a non-null
 //! `desired`, a non-canonical `generation` and a `development_epoch` outside `development_unsigned_allowed` are
 //! refused by deserialization itself.
+//!
+//! `POST /v1/system/config/export` (§3.22 "Redacted document (secret references only)") answers [`NodeConfigExport`]
+//! v1: `node_id`, `authority_scope`, `generation` and `document`, which is JSON `null` while no desired document has
+//! been applied (nothing can be applied before the apply slice). An export never carries a secret value: once the
+//! apply slice adds the typed document, certificates stay references and every secret field is replaced by its
+//! reference (SEAM-17 INV-MGT-13). It takes no body and has no side effect.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -25,6 +31,28 @@ use crate::meta::AuthorityScopeWire;
 
 /// `GET /v1/system/config` (SEAM-17 §3.22).
 pub const CONFIG_PATH: &str = "/v1/system/config";
+
+/// `POST /v1/system/config/export` (SEAM-17 §3.22).
+pub const CONFIG_EXPORT_PATH: &str = "/v1/system/config/export";
+
+/// The request `nv-stxctl config export` sends: `POST` [`CONFIG_EXPORT_PATH`] with an empty body.
+///
+/// # Errors
+/// [`crate::health::RequestError`] for a token or host that could inject a header.
+pub fn export_request(
+    host_header: &str,
+    bearer: Option<&str>,
+    user_agent: &str,
+) -> Result<String, crate::health::RequestError> {
+    crate::health::request_head(
+        "POST",
+        CONFIG_EXPORT_PATH,
+        host_header,
+        bearer,
+        user_agent,
+        &[("Content-Length", "0")],
+    )
+}
 
 /// The generation reported while no desired document has been applied. Until the apply slice persists
 /// `NodeDesiredConfig` (journal type 0x8081) nothing can have been applied, so this constant is the only value the
@@ -182,6 +210,22 @@ pub struct NodeConfigView {
     pub footprint: serde_json::Map<String, serde_json::Value>,
 }
 
+/// `POST /v1/system/config/export`, body v1: the redacted desired document (SEAM-17 §3.22). It never carries a secret
+/// value (SEAM-17 INV-MGT-13): with the apply slice's typed document, certificates stay references and every secret
+/// field is replaced by its reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeConfigExport {
+    /// This node's SEAM-02 ID text.
+    pub node_id: String,
+    /// `node`: the route has node authority only.
+    pub authority_scope: AuthorityScopeWire,
+    /// The exported document's generation; [`NO_DESIRED_GENERATION`] while none has been applied.
+    pub generation: DesiredGeneration,
+    /// The exported document: always `null` in v1, since nothing can have been applied.
+    pub document: NoDesiredDocument,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -327,5 +371,52 @@ mod tests {
         assert!(refused(r#"{"mode":"development"}"#));
         assert!(refused(r#"{}"#));
         assert!(refused(r#""production_signed""#));
+    }
+
+    const EXPORT: &str = r#"{"node_id":"nd_0000000000000000000000000r","authority_scope":"node","generation":"0","document":null}"#;
+
+    /// The export body v1 round-trips byte for byte with `document` present and `null`; an unknown member, a missing
+    /// or non-null `document` and a non-canonical `generation` are refused.
+    #[test]
+    fn the_config_export_round_trips_and_decodes_strictly() {
+        let e = NodeConfigExport {
+            node_id: "nd_0000000000000000000000000r".to_owned(),
+            authority_scope: AuthorityScopeWire::Node,
+            generation: NO_DESIRED_GENERATION,
+            document: NoDesiredDocument::NONE,
+        };
+        assert_eq!(serde_json::to_string(&e).unwrap(), EXPORT);
+        assert_eq!(serde_json::from_str::<NodeConfigExport>(EXPORT).unwrap(), e);
+        for bad in [
+            EXPORT.replacen(r#""generation""#, r#""x":1,"generation""#, 1),
+            EXPORT.replacen(r#""generation""#, r#""secrets":[],"generation""#, 1),
+            EXPORT.replacen(r#","document":null"#, "", 1),
+            EXPORT.replacen(r#""document":null"#, r#""document":{}"#, 1),
+            EXPORT.replacen(r#""document":null"#, r#""document":{"sections":[]}"#, 1),
+            EXPORT.replacen(r#""generation":"0""#, r#""generation":"00""#, 1),
+            EXPORT.replacen(r#""generation":"0""#, r#""generation":0"#, 1),
+            EXPORT.replacen(r#""node""#, r#""cluster_admin""#, 1),
+        ] {
+            assert_ne!(bad, EXPORT);
+            assert!(
+                serde_json::from_str::<NodeConfigExport>(&bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// `nv-stxctl config export`'s request: `POST` the export path with an empty body and the session token; a token
+    /// that could end the header is refused.
+    #[test]
+    fn the_config_export_request() {
+        let r = export_request("node:7443", Some("nvx1a_abc"), "t/1").unwrap();
+        assert!(r.starts_with("POST /v1/system/config/export HTTP/1.1\r\n"));
+        assert!(r.contains("\r\nAuthorization: Bearer nvx1a_abc\r\n"));
+        assert!(r.contains("\r\nContent-Length: 0\r\n"));
+        assert!(r.ends_with("\r\n\r\n"));
+        assert_eq!(
+            export_request("node", Some("a\r\nX: y"), "t"),
+            Err(crate::health::RequestError::Token)
+        );
     }
 }

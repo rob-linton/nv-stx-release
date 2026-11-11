@@ -23,6 +23,11 @@ owner          = "admin-billing"
 # nv-stx-metadata's record bodies (prost is [library]; pure serialization).
 [dependencies]
 prost = { workspace = true }
+# WP-D3-20 task 1 (SEAM-25 §3.9): the producer module re-exports SEAM-18's ProducerKind and ProducerEpoch (the L1
+# same-layer edge, layers.toml [same-layer] L1) and keys series by SEAM-02 IDs (ProducerId, NamespaceId, BucketId,
+# PrincipalId, BindingId; L0). First-party only.
+nv-stx-telemetry = { workspace = true }
+nv-stx-types = { workspace = true }
 
 # Test-only: tests/ct_bil_meter_catalogue.rs reads schemas/records/bil/meters.v1.toml (tool-class crate, dev only,
 # as in nv-stx-metadata's registry test).
