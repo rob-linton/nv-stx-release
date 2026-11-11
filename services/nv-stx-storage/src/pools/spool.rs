@@ -646,7 +646,7 @@ mod tests {
         let mut line = vec![b'x'; 1023];
         line.push(b'\n');
         let n = 3 * BATCH_BYTES / line.len();
-        let t = Instant::now();
+        let t = std::time::Instant::now();
         for _ in 0..n {
             assert_eq!(w.send(line.clone()), Sent::Queued);
         }
