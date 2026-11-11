@@ -113,6 +113,7 @@ fn cursor(consumer: &str, acked: u64) -> OutboxConsumer {
         acked_order: acked,
         consumer_fence: 1,
         updated_ns: 1,
+        bytes_acked: None,
     }
 }
 fn job_id() -> JobId {

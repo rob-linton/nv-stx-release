@@ -73,7 +73,7 @@
 //!   authority and a node verb only at node authority; `--ca-file` (a node's `MK`) is refused here. With no profile,
 //!   `--authority console --endpoint … --pin …` works on flags alone; without a pin there is no console connection.
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
-//!   [`load_token`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
+//!   [`load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2): the node verbs' rules, run by
 //!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
@@ -99,7 +99,7 @@ use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId};
 use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
-    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_bearer, output,
     parse_endpoint, problem_exit, transport_exit,
 };
 
@@ -989,13 +989,13 @@ pub(crate) fn run(
     let token = match c
         .token_file
         .as_deref()
-        .map(|p| load_token(p, owned))
+        .map(|p| load_bearer(p, owned))
         .transpose()
     {
         Ok(t) => t,
-        Err(e) => {
+        Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
-            return EXIT_USAGE;
+            return code;
         }
     };
     let host = if c.host.contains(':') {
