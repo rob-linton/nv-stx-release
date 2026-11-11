@@ -143,7 +143,8 @@ impl VersionPolicy for Adapter {
 /// # Errors
 /// As object-io's `default_retention_gate`: `LK_TIME_UNQUALIFIED` for a rule (no build has qualified time), and the
 /// fail-closed refusals of a lock-enabled bucket with no, an unavailable or another provider.
-#[cfg(feature = "bed-config-source")]
+// The exec server compiles under `data-path` (main's product default), so W1 does too
+#[cfg(feature = "data-path")]
 pub(crate) fn admit_put_retention(
     policy: Option<&dyn VersionPolicy>,
     view: Option<&super::bed_authority::ExecView>,
