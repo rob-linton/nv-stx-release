@@ -113,6 +113,8 @@ pub(crate) fn complete_early(
                 commit_ts: 0,
                 logical_length: 0,
                 etag,
+                // the one-sync Complete serves only an unversioned bucket, which names no version
+                public_version: None,
             }));
         }
         Ok(CompletePlan::TooManyParts) => {
@@ -227,6 +229,8 @@ pub(crate) fn complete_early(
             commit_ts: 0,
             logical_length,
             etag,
+            // the one-sync Complete serves only an unversioned bucket, which names no version
+            public_version: None,
         },
         Box::new(job),
     )
