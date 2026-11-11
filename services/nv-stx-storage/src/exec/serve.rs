@@ -803,6 +803,75 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// E4c (multi-node bed): a node with no pool row of its own has nothing to replay, so on its own thread it marks the
+    /// start's replay done (META reads of buckets stop refusing) and, on a multi-node bed, starts its window, but only
+    /// once its own NodeWindow row in every namespace of the bed source lists no bucket. A row that still lists buckets
+    /// is a crashed process that had a pool: its answered, unpublished PUTs need that pool's replay, and this node's own
+    /// reads never wait on its own row, so it stays refused (fail closed, one ERROR line) until that pool is back. A
+    /// failed read is retried every second. A node with a pool does all this in `hosted` after its replay.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn start_without_pool(self: &Arc<Self>) {
+        if self.pool_root.is_some() {
+            return;
+        }
+        let host = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("pool-less-start".into())
+            .spawn(move || host.pool_less_ready());
+        if spawned.is_err() {
+            tracing::error!(
+                "E4c: no thread for the pool-less start; META reads of buckets stay refused"
+            );
+        }
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    fn pool_less_ready(&self) {
+        use super::node_window::MdWindow;
+        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+        else {
+            return;
+        };
+        let port = MdWindow {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        };
+        // main's `ExecSource::window_source`: the bed's (holder count, namespaces); a product source keeps no window
+        let window = self.source.window_source();
+        let namespaces = window.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
+        loop {
+            match super::node_window::own_rows_clear(&port, node, &namespaces) {
+                Ok(true) => break,
+                Ok(false) => {
+                    tracing::error!(
+                        "E4c: this node has no pool, but its own window row still lists buckets (a crashed process's \
+                         answered PUTs that need its pool's replay); META reads of buckets stay refused"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(code = %e.code(), "E4c: this node's window rows could not be read; retrying");
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+        // #1870: every node of a multi-holder bed starts its window, a one-sync-off or two-sync node too (review L1)
+        if let Some(b) = self.bench.as_ref()
+            && let Some((holders, namespaces)) = window
+            && super::bench_ack::starts_window(b, holders)
+        {
+            self.start_window(b, namespaces);
+        }
+        if let Some(b) = self.bench.as_ref() {
+            b.mark_replayed();
+        }
+        self.replayed
+            .store(true, std::sync::atomic::Ordering::Release);
+        tracing::info!(
+            "E4c: this node has no pool of its own; it serves META reads (nothing to replay)"
+        );
+    }
+
     /// q90 Q2: this node's NodeWindow rows over the bed metadata: settled for every namespace of the bed source, set on
     /// `bench` (listing from now on) and rewritten by their own thread. A thread that cannot start leaves the rows set
     /// and settled but never rewritten, so their buckets keep waiting elsewhere (fail closed), with one ERROR line.
@@ -2655,7 +2724,7 @@ impl<S: ExecSource> SessionExec<S> {
         use super::writer_lock::is_acquire_denial;
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
-        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe, writer_lock};
+        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe};
         use nv_stx_object_io::pipeline::writer_lock_events::audit_acquire_denied;
         if let Some(refused) = writer_lock_time_gate(self.host.stamp.trusted_time()) {
             tracing::info!(
@@ -2833,32 +2902,31 @@ impl<S: ExecSource> SessionExec<S> {
             #[cfg(not(feature = "bed-file-identity"))]
             occurred_at_ns: 1,
             events,
+            window: None,
         };
-        // S6.25 slice 1 item 2 (note 3): every writer of the key's lock record fences the key first
-        let fenced = fenced_lock_txn(
+        // S6.25 slices 1 and 2b: the local fence, the cross-node barrier and the transaction's window check, in one place
+        // a bed's holders[] (`ExecSource::holder_nodes`); a product source keeps no window and so drains no other node
+        #[cfg(feature = "bed-config-source")]
+        let holders = self.host.source.holder_nodes();
+        #[cfg(not(feature = "bed-config-source"))]
+        let holders: Vec<nv_stx_types::id::NodeId> = Vec::new();
+        // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
+        let own =
+            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
+        let done = match super::writer_lock::lock_change(
+            self.host.meta.authority(),
+            &self.host.rt,
             self.host.bench.as_ref(),
-            bucket,
-            &admitted.key,
+            &holders,
+            own,
             admitted.ctx.deadline(),
-            || {
-                self.host
-                    .rt
-                    .block_on(writer_lock(self.host.meta.authority(), &req, &op))
-            },
-        );
-        let done = match fenced {
+            req,
+            &op,
+        ) {
+            Ok(done) => done,
             Err(e) => {
-                tracing::info!(
-                    op = t.op,
-                    code = %e.code(),
-                    "exec: a writer-lock operation refused: an answered PUT of the key is still being published"
-                );
-                return failure(RpcStatus::AuthorityUnavailable, &e);
-            }
-            Ok(Ok(done)) => done,
-            Ok(Err(e)) => {
                 let status = engine_status(&e);
-                tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
+                tracing::info!(op = t.op, status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
                 // SEAM-06 INV-LK-36: a reconcile or break refused because the lock is still held records what this
                 // process now sees of it, so a first sight starts the clock and a changed seq restarts it
                 if matches!(op, LockOp::Reconcile { .. } | LockOp::Break { .. })
@@ -3829,6 +3897,9 @@ where
 /// transaction begins, so its `order_ts` is below the lock's commit timestamp; every later PUT of the key either is
 /// refused an early place (the mark) and is checked in its own transaction, or reads its permit view after the lock
 /// committed and sees it (item 1, `KeyLock::Refuses`). The publication guard and the answer can never disagree.
+///
+/// S6.25 slice 2b: this is the local part (step 1) of [`super::writer_lock::lock_change`], the handler's one call; with
+/// more than one storage node `txn` is that function's cross-node barrier and window-checked transaction.
 ///
 /// `Err` (outer): the fence was refused (`MD_AUTHORITY_UNAVAILABLE`, retryable 503): `txn` never ran and nothing was
 /// written. `Ok(r)`: the transaction's own result.

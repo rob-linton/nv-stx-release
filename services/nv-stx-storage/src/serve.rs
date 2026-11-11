@@ -1059,7 +1059,10 @@ async fn start_and_serve(
                 },
                 None => host,
             };
-            Some(Arc::new(host))
+            let host = Arc::new(host);
+            // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing
+            host.start_without_pool();
+            Some(host)
         }
         (Some(_), None) => {
             tracing::error!(

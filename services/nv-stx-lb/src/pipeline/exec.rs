@@ -3359,6 +3359,21 @@ mod peer_fail_tests {
             );
         }
     }
+
+    /// S2.7 card step B (10 November 2026): storage refused a PUT with `FAILED` carrying `EXT_HOOK_DENIED` (its
+    /// `put.admit` gate's veto) and the client saw `403 AccessDenied` with no `x-nv-stx-error-code`. The lb keeps the
+    /// carried code, so CP-021 renders it (its exposed list, `ct_s3_49_error_code_header_names_only_exposed_codes`):
+    /// the code is the gate's, and its S3 answer is the authorization denial's 403 without being that code.
+    #[test]
+    fn a_gate_veto_keeps_ext_hook_denied() {
+        let f = peer_fail(
+            RpcStatus::Failed,
+            carried(nv_stx_errors::ext::EXT_HOOK_DENIED.get()),
+            "refused",
+        );
+        assert_eq!(f.code, nv_stx_errors::ext::EXT_HOOK_DENIED);
+        assert_eq!(s3(f.code), (s3(nv_stx_errors::auz::AUZ_DENIED).0, 403));
+    }
 }
 
 #[cfg(test)]

@@ -1028,8 +1028,8 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
 
 /// S6.25 (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never refuses the
 /// start; since slice 1 only the locked keys take two-sync (the permit view's `KeyLock`, `put_tests`
-/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on one storage node (with
-/// more than one, the whole process until slice 2b: `writer_lock_multi_node_fallback`). PRESERVE: both on,
+/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on any number of storage
+/// nodes since slice 2b (`exec::writer_lock::lock_change` drains them all). PRESERVE: both on,
 /// one-sync explicitly or by its q76 default, load; acquire on with one-sync off loads; the default config (acquire off,
 /// one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
