@@ -177,6 +177,42 @@ pub fn parse_tagging(body: &[u8]) -> Result<TagSet, S3Error> {
     Ok(tags)
 }
 
+/// S4.6 Object Lock slice 1: a PutObjectLegalHold body, `<LegalHold><Status>ON|OFF</Status></LegalHold>` (the S3
+/// namespace on the root is accepted, as on `Tagging`); `true` for `ON`. Parsed by the same bounded cursor, so a DTD,
+/// an entity or any other element is refused (SEAM-07 INV-S3-08).
+///
+/// # Errors
+/// `S3_MISSING_BODY` for an empty body; `S3_CONTROL_TOO_LARGE` above [`BODY_MAX`]; `S3_XML_MALFORMED` for a document
+/// outside the shape, or a `Status` other than exactly `ON` or `OFF`.
+pub fn parse_legal_hold(body: &[u8]) -> Result<bool, S3Error> {
+    use crate::complete::Cursor;
+    let malformed = || S3Error::code(codes::S3_XML_MALFORMED);
+    if body.is_empty() {
+        return Err(S3Error::code(codes::S3_MISSING_BODY));
+    }
+    if body.len() > BODY_MAX {
+        return Err(S3Error::code(codes::S3_CONTROL_TOO_LARGE));
+    }
+    let mut c = Cursor::new(body);
+    c.prolog()?;
+    c.open("LegalHold", true)?;
+    c.ws();
+    c.open("Status", false)?;
+    let on = match c.text(3)?.as_slice() {
+        b"ON" => true,
+        b"OFF" => false,
+        _ => return Err(malformed()),
+    };
+    c.close("Status")?;
+    c.ws();
+    c.close("LegalHold")?;
+    c.ws();
+    if !c.at_end() {
+        return Err(malformed());
+    }
+    Ok(on)
+}
+
 /// `application/x-www-form-urlencoded`: `+` is a space, then each `%XX` is decoded exactly once.
 fn form_decode(raw: &[u8]) -> Result<Vec<u8>, S3Error> {
     let spaced: Vec<u8> = raw
@@ -356,5 +392,36 @@ mod tests {
         let mut none = String::new();
         tag_set_xml(&[(b"k", b"\xff")], &mut none);
         assert!(none.is_empty());
+    }
+
+    /// S4.6 Object Lock slice 1. ALLOW: the AWS document, with and without the declaration and namespace, `ON` and
+    /// `OFF`. DENY: an empty body, another root, a missing or repeated `Status`, a status other than `ON`/`OFF` (case
+    /// included), trailing content and a DTD.
+    #[test]
+    fn a_legal_hold_document_is_on_or_off() {
+        let ns = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                  <LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>ON</Status></LegalHold>";
+        assert!(parse_legal_hold(ns.as_bytes()).unwrap());
+        assert!(!parse_legal_hold(b"<LegalHold>\n  <Status>OFF</Status>\n</LegalHold>").unwrap());
+        assert_eq!(
+            parse_legal_hold(b"").unwrap_err().error().code(),
+            codes::S3_MISSING_BODY
+        );
+        for bad in [
+            &b"<Retention><Status>ON</Status></Retention>"[..],
+            b"<LegalHold></LegalHold>",
+            b"<LegalHold><Status>ON</Status><Status>ON</Status></LegalHold>",
+            b"<LegalHold><Status>on</Status></LegalHold>",
+            b"<LegalHold><Status>YES</Status></LegalHold>",
+            b"<LegalHold><Status></Status></LegalHold>",
+            b"<LegalHold><Status>ON</Status></LegalHold>x",
+            b"<!DOCTYPE LegalHold [<!ENTITY s \"ON\">]><LegalHold><Status>&s;</Status></LegalHold>",
+        ] {
+            assert!(
+                parse_legal_hold(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

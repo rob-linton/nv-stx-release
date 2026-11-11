@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 786433, 786434, 983041"
+        tags = "131073, 131074, 131075, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -570,6 +570,15 @@ pub mod audit_details {
         /// 0x00020001 `io.object.published` (SEAM-05; 0.15).
         #[prost(message, tag = "131073")]
         IoObjectPublished(super::IoObjectPublished),
+        /// 0x00020002 `io.replay.record_quarantined` (SEAM-05).
+        #[prost(message, tag = "131074")]
+        IoReplayRecordQuarantined(super::IoReplayRecordQuarantined),
+        /// 0x00020003 `io.publication.superseded` (SEAM-05; an S1 integrity alarm).
+        #[prost(message, tag = "131075")]
+        IoPublicationSuperseded(super::IoPublicationSuperseded),
+        /// 0x00030005 `lk.writer_lock.broken` (SEAM-06; S4.6 slice 3).
+        #[prost(message, tag = "196613")]
+        LkWriterLockBroken(super::LkWriterLockBroken),
         /// 0x00080004 `ext.installation.activating` (SEAM-16).
         #[prost(message, tag = "524292")]
         ExtInstallationActivating(super::ExtInstallationChange),
@@ -579,6 +588,27 @@ pub mod audit_details {
         /// 0x00080006 `ext.installation.failed` (SEAM-16).
         #[prost(message, tag = "524294")]
         ExtInstallationFailed(super::ExtInstallationChange),
+        /// 0x00080007 `ext.installation.disabled` (SEAM-16; S2.2 task 5b).
+        #[prost(message, tag = "524295")]
+        ExtInstallationDisabled(super::ExtInstallationDesired),
+        /// 0x00080008 `ext.installation.enabled` (SEAM-16; S2.2 task 5b).
+        #[prost(message, tag = "524296")]
+        ExtInstallationEnabled(super::ExtInstallationDesired),
+        /// 0x00080009 `ext.package.staged_removed` (SEAM-16; S2.2 task 5c).
+        #[prost(message, tag = "524297")]
+        ExtPackageStagedRemoved(super::ExtPackageStagedRemoved),
+        /// 0x0008000A `ext.installation.removed` (SEAM-16; S2.2 task 5d-a).
+        #[prost(message, tag = "524298")]
+        ExtInstallationRemoved(super::ExtInstallationRemoved),
+        /// 0x0008000B `ext.installation.revoked` (SEAM-16; the revoke writer).
+        #[prost(message, tag = "524299")]
+        ExtInstallationRevoked(super::ExtInstallationRevoked),
+        /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
+        #[prost(message, tag = "655369")]
+        DepUpgradePlanned(super::DepUpgradePlanned),
+        /// 0x000A000A `dep.upgrade.started` (SEAM-19).
+        #[prost(message, tag = "655370")]
+        DepUpgradeStarted(super::DepUpgradeStarted),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -597,6 +627,9 @@ pub mod audit_details {
         /// 0x00070009 `mgt.trust.reprovisioned` (SEAM-17).
         #[prost(message, tag = "458761")]
         MgtTrustReprovisioned(super::MgtTrustReprovisioned),
+        /// 0x0007000C `mgt.recovery.policy_set` (SEAM-17; WP-D1-18 slice 1a).
+        #[prost(message, tag = "458764")]
+        MgtRecoveryPolicySet(super::MgtRecoveryPolicySet),
         /// 0x0007000D `mgt.account.created` (SEAM-17; S0.7 WP-M0-07 task 7).
         #[prost(message, tag = "458765")]
         MgtAccountCreated(super::MgtAccountChanged),
@@ -630,6 +663,39 @@ pub mod audit_details {
         /// 0x000B0013 `con.source.changed` (SEAM-23; WP-D3-29 task 2).
         #[prost(message, tag = "720915")]
         ConSourceChanged(super::ConSourceChanged),
+        /// 0x000B0017 `con.enrollment.requested` (SEAM-23).
+        #[prost(message, tag = "720919")]
+        ConEnrollmentRequested(super::ConEnrollmentRequested),
+        /// 0x000B0018 `con.enrollment.approved` (SEAM-23).
+        #[prost(message, tag = "720920")]
+        ConEnrollmentApproved(super::ConEnrollmentApproved),
+        /// 0x000B0019 `con.enrollment.denied` (SEAM-23).
+        #[prost(message, tag = "720921")]
+        ConEnrollmentDenied(super::ConEnrollmentDenied),
+        /// 0x000B001A `con.enrollment.redeemed` (SEAM-23).
+        #[prost(message, tag = "720922")]
+        ConEnrollmentRedeemed(super::ConEnrollmentRedeemed),
+        /// 0x000B001B `con.device.updated` (SEAM-23).
+        #[prost(message, tag = "720923")]
+        ConDeviceUpdated(super::ConDeviceUpdated),
+        /// 0x000B001C `con.job.created` (SEAM-23).
+        #[prost(message, tag = "720924")]
+        ConJobCreated(super::ConJobCreated),
+        /// 0x000B001D `con.dev_session.created` (SEAM-23).
+        #[prost(message, tag = "720925")]
+        ConDevSessionCreated(super::ConDevSessionCreated),
+        /// 0x000B001E `con.dev_session.operation` (SEAM-23).
+        #[prost(message, tag = "720926")]
+        ConDevSessionOperation(super::ConDevSessionOperation),
+        /// 0x000B001F `con.store.recovered` (SEAM-23).
+        #[prost(message, tag = "720927")]
+        ConStoreRecovered(super::ConStoreRecovered),
+        /// 0x000B0020 `con.enrollment.mismatch` (SEAM-23).
+        #[prost(message, tag = "720928")]
+        ConEnrollmentMismatch(super::ConEnrollmentMismatch),
+        /// 0x000B0021 `con.enrollment.expired` (SEAM-23).
+        #[prost(message, tag = "720929")]
+        ConEnrollmentExpired(super::ConEnrollmentExpired),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -711,6 +777,61 @@ pub struct MgtTrustUpdated {
     /// `production`, `pre-release` or `fixture`.
     #[prost(string, tag = "5")]
     pub policy_class: String,
+}
+
+/// `DepUpgradePlanned` (SEAM-19 §3.18.1, `POST /v1/system/upgrades`): identifiers and digests only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepUpgradePlanned {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the upgrade's `OperationId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upgrade_id: Vec<u8>,
+    /// 32 bytes: the `ArtifactDigest` loaded when planned; all zero = unknown (the bootstrap `from_digest`).
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_digest: Vec<u8>,
+    /// 32 bytes: the staged core's `ArtifactDigest`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_digest: Vec<u8>,
+}
+
+/// `DepUpgradeStarted` (SEAM-19 §3.18.1, `POST /v1/system/upgrades/{upgrade_id}/start`, or the local verb
+/// `local.core.update`): identifiers, digests and the drain flag only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepUpgradeStarted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the upgrade's `OperationId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upgrade_id: Vec<u8>,
+    /// 32 bytes: as [`DepUpgradePlanned::from_digest`].
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_digest: Vec<u8>,
+    /// 32 bytes: the staged core's `ArtifactDigest`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_digest: Vec<u8>,
+    /// The plan's drain is `required`.
+    #[prost(bool, tag = "5")]
+    pub drain_required: bool,
+}
+
+/// `MgtRecoveryPolicySet` (WP-D1-18 slice 1a, D118a-R5): never key bytes, only the keys' SHA-256 digests.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryPolicySet {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced policy's generation; 0 when there was none.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// `from_generation` + 1.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 1..=8 SHA-256 digests of 32 bytes each (the keys' `key_id`s), in policy order.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key_ids: Vec<u8>,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
@@ -969,6 +1090,18 @@ pub struct ConDeviceGroupChanged {
     pub change: u32,
 }
 
+/// `LkWriterLockBroken` (SEAM-06 §3.11, §3.19; the XO's ruling, 9 November 2026): the breaker is the envelope's actor
+/// and the bucket its target; never the key, a lock token, its fingerprint or a hash of either.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LkWriterLockBroken {
+    /// 1-1,024 printable ASCII bytes (0x20-0x7E): the request's reason.
+    #[prost(string, tag = "1")]
+    pub reason: String,
+    /// At least 1: the counter the break named (the record's before the break).
+    #[prost(uint64, tag = "2")]
+    pub expected_fencing_counter: u64,
+}
+
 /// `ConSourceChanged` (SEAM-23 §3.16.1; nv-stx3's ruling, 9 November 2026): identifiers only, never the base URL, the
 /// allowed hosts or the credential reference.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1000,6 +1133,164 @@ pub struct ConAdminRoleChanged {
     pub to_role: Option<u32>,
 }
 
+/// `ConEnrollmentRequested` (SEAM-23 §3.4.2; nv-stx3's shape, 9 November 2026). IDs only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentRequested {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 32 bytes, the card's v1 `NodeFingerprint`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `ConEnrollmentApproved` (SEAM-23 §3.4.3).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentApproved {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 0-8 bytes, the delegated groups' SEAM-23 §3.5.3 codes (1-8), strictly ascending.
+    #[prost(bytes = "vec", tag = "3")]
+    pub action_groups: Vec<u8>,
+    /// 0-16: the distinct delegated names that are not §3.5.3 group names (they grant nothing).
+    #[prost(uint32, tag = "4")]
+    pub unrecognized_count: u32,
+}
+
+/// `ConEnrollmentDenied` (SEAM-23 §3.4.3).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentDenied {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+}
+
+/// `ConEnrollmentRedeemed` (SEAM-23 §3.4.4).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentRedeemed {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 0 or 16 bytes, the `ConsoleBindingId` the console knows (empty until the card's HELLO names it).
+    #[prost(bytes = "vec", tag = "3")]
+    pub binding_id: Vec<u8>,
+    /// 1 first (the consumption), 2 redelivery (the stored credential re-delivered, INV-CON-06).
+    #[prost(uint32, tag = "4")]
+    pub delivery: u32,
+}
+
+/// `ConDeviceUpdated` (SEAM-23 §11 `S/registered-devices` PATCH).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDeviceUpdated {
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// 1-3 bytes, strictly ascending: 1 labels, 2 groups, 3 `delegated_actions`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub changed_fields: Vec<u8>,
+}
+
+/// `ConJobCreated` (SEAM-23 §3.18).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConJobCreated {
+    /// 16 bytes, the `DeploymentJobId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job_id: Vec<u8>,
+    /// 1 stage (the job's action).
+    #[prost(uint32, tag = "2")]
+    pub job_kind: u32,
+    /// At least 1: the job's target cards.
+    #[prost(uint32, tag = "3")]
+    pub device_count: u32,
+}
+
+/// `ConDevSessionCreated` (SEAM-23 §3.20.1).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionCreated {
+    /// 16 bytes, the `DevSessionId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: Vec<u8>,
+    /// 16 bytes per pinned card, 1-16 cards, in the session's order.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_ids: Vec<u8>,
+}
+
+/// `ConDevSessionOperation` (SEAM-23 §3.19, §3.20).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionOperation {
+    /// 16 bytes, the `DevSessionId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: Vec<u8>,
+    /// 1 stop, 2 `os_action`, 3 build, 4 `build_cancel`, 5 artifact, 6 bundle, 7 `core_bootstrap`.
+    #[prost(uint32, tag = "2")]
+    pub op: u32,
+    /// At least 1 when present: the record's seq in the session.
+    #[prost(uint64, optional, tag = "3")]
+    pub seq: Option<u64>,
+    /// 0 or 32 bytes: the SHA-256 artifact digest the record names.
+    #[prost(bytes = "vec", tag = "4")]
+    pub digest: Vec<u8>,
+}
+
+/// `ConStoreRecovered` (SEAM-23; the console store's poison-marker recovery).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConStoreRecovered {
+    /// 16 bytes, the poison marker's `boot_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub poisoned_boot_id: Vec<u8>,
+    /// 16 bytes, the running boot's `boot_id`, never `poisoned_boot_id`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub current_boot_id: Vec<u8>,
+    /// The last C1 index replayed; 0 when none.
+    #[prost(uint64, tag = "3")]
+    pub chain_index: u64,
+}
+
+/// `ConEnrollmentMismatch` (SEAM-23 §3.4.3, §3.4.6; nv-stx3's shape, 9 November 2026). Fingerprints only, never key
+/// bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentMismatch {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// 0 or 32 bytes: the administrator's `expected_fingerprint` as a v1 `NodeFingerprint` (empty when it is not one).
+    #[prost(bytes = "vec", tag = "3")]
+    pub expected_fingerprint: Vec<u8>,
+    /// 32 bytes, the card's v1 `NodeFingerprint`, as presented at create.
+    #[prost(bytes = "vec", tag = "4")]
+    pub presented_fingerprint: Vec<u8>,
+}
+
+/// `ConEnrollmentExpired` (SEAM-23 §3.4.7; nv-stx3's shape, 9 November 2026).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConEnrollmentExpired {
+    /// 16 bytes, the `DeviceAuthorizationId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub authorization_id: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// The route that observed the transition: 1 approve, 2 deny, 3 redeem.
+    #[prost(uint32, tag = "3")]
+    pub observed_by: u32,
+}
+
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConBindingRemoved {
@@ -1012,9 +1303,21 @@ pub struct ConBindingRemoved {
     /// At least 1 (`0x8021` key 6).
     #[prost(uint64, tag = "3")]
     pub binding_generation: u64,
-    /// 1-8, the `0x8023` key 11 claim-cause code.
+    /// 1-8, the `0x8023` key 11 claim-cause code; 0 in the unregister form.
     #[prost(uint32, tag = "4")]
     pub cause: u32,
+    /// The unregister form (SEAM-23 §3.7.3): 1 active, 3 revoked or 4 removed (`0x8021` key 14 before); else 0.
+    #[prost(uint32, tag = "5")]
+    pub from_state: u32,
+    /// The unregister form: `0x8021` key 7, 0 when never established; else 0.
+    #[prost(uint64, tag = "6")]
+    pub credential_generation: u64,
+    /// The unregister form: true exactly when `from_state` is 4 (a no-op, SEAM-13 §3.3 item 8).
+    #[prost(bool, tag = "7")]
+    pub unchanged: bool,
+    /// The unregister form: 1 local; else 0.
+    #[prost(uint32, tag = "8")]
+    pub initiator: u32,
 }
 
 /// `TelAuditRefusalCeilingReached`: the refused sign-in ceiling in force when it tripped.
@@ -1056,6 +1359,45 @@ pub struct IoObjectPublished {
     pub version_seq: u64,
 }
 
+/// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoReplayRecordQuarantined {
+    /// 16 bytes, SEAM-04 `SegmentId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub segment_id: Vec<u8>,
+    /// The record's offset in its segment.
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    /// The quarantined span's length; 0 = to the segment's end.
+    #[prost(uint64, tag = "3")]
+    pub len: u64,
+    /// The SEAM-20 `ErrorCode` that refused it; never 0.
+    #[prost(uint32, tag = "4")]
+    pub reason_code: u32,
+    /// Empty, or 16 bytes, SEAM-02 `CommitId`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub commit_id: Vec<u8>,
+    /// Empty, or 16 bytes, `InternalGenerationId`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub internal_generation: Vec<u8>,
+}
+
+/// `IoPublicationSuperseded` (SEAM-05 content; nv-stx3's rulings of 10 November 2026): an acknowledged PUT whose
+/// publication the writer-lock fence refused afterwards. Its marker stays Absent and its durable OBJECT_META is not
+/// withdrawn; the record never says the version was deleted or abandoned. Nothing of the PUT but its `CommitId`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoPublicationSuperseded {
+    /// 16 bytes, SEAM-02 `CommitId` of the acknowledged PUT; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// The fence refusal's SEAM-20 code name; required, equal to the envelope's denial reason.
+    #[prost(string, tag = "2")]
+    pub refusal_code: String,
+    /// SEAM-18 §3.7 visible loss: occurrences of this commit not admitted since its last admitted event.
+    #[prost(uint32, tag = "3")]
+    pub unadmitted: u32,
+}
+
 /// `ExtInstallationChange` (SEAM-16): the one details shape of `ext.installation.activating`, `.activated` and
 /// `.failed`. The installation is the envelope's target. No paths, no principal-supplied text.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1072,6 +1414,154 @@ pub struct ExtInstallationChange {
     /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
     #[prost(string, tag = "4")]
     pub code: String,
+}
+
+/// `ExtDesiredState` (S2.2 task 5b): the desired state an installation PATCH recorded; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtDesiredState {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `enabled`.
+    Enabled = 1,
+    /// `disabled`.
+    Disabled = 2,
+}
+
+/// `ExtInstallationDesired` (SEAM-16; S2.2 task 5b): the details of `ext.installation.disabled` and `.enabled`, the
+/// desired state a PATCH recorded with the installation's old and new revision (INV-TEL-43). The effective state is
+/// not changed by it. The installation is the envelope's target. No principal-supplied text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationDesired {
+    /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
+    #[prost(string, tag = "1")]
+    pub instance: String,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` of the installation's release.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// At least 1: the installation generation, kept.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// At least 1: the installation's revision the `If-Match` named.
+    #[prost(uint64, tag = "4")]
+    pub old_revision: u64,
+    /// `old_revision + 1`: the installation's revision after this record.
+    #[prost(uint64, tag = "5")]
+    pub new_revision: u64,
+    /// [`ExtDesiredState`]: `Disabled` for `ext.installation.disabled`, `Enabled` for `.enabled`.
+    #[prost(enumeration = "ExtDesiredState", tag = "6")]
+    pub desired_state: i32,
+}
+
+/// `ExtRemovalOrigin` (S2.2 task 5c): where a staged-artifact removal came from; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtRemovalOrigin {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// A node-local session on `agent.mgmt`: `initiator_id` is its principal.
+    Local = 1,
+    /// A console binding's delegate: `initiator_id` is the binding ID.
+    ConsoleChannel = 2,
+}
+
+/// `ExtPackageStagedRemoved` (SEAM-16; S2.2 task 5c, nv-stx6's details): the details of `ext.package.staged_removed`,
+/// a staged artifact no installation references, removed. The staged package is the envelope's target. No path or host
+/// file name; the name and version are the verified manifest's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtPackageStagedRemoved {
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` removed.
+    #[prost(bytes = "vec", tag = "1")]
+    pub artifact_digest: Vec<u8>,
+    /// The staged tree's regular-file bytes reclaimed.
+    #[prost(uint64, tag = "2")]
+    pub size_bytes: u64,
+    /// [`ExtRemovalOrigin`]: `Local` or `ConsoleChannel`.
+    #[prost(enumeration = "ExtRemovalOrigin", tag = "3")]
+    pub origin: i32,
+    /// 16 bytes, never all-zero: the principal (`Local`) or the console binding (`ConsoleChannel`).
+    #[prost(bytes = "vec", tag = "4")]
+    pub initiator_id: Vec<u8>,
+    /// The manifest name, `^[a-z0-9-]{1,64}$`.
+    #[prost(string, tag = "5")]
+    pub package_name: String,
+    /// The manifest version, 5..=128 characters.
+    #[prost(string, tag = "6")]
+    pub package_version: String,
+    /// The first admitted signer's key ID, `^[a-z0-9][a-z0-9._-]{0,63}$`; empty when unsigned.
+    #[prost(string, tag = "7")]
+    pub publisher_key_id: String,
+}
+
+/// `InstallStateCode` (S2.2 task 5d-a, nv-stx6's details): an installation's state, the codes of SEAM-19's `0x8032`
+/// key 5 table; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum InstallStateCode {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// 1: activating.
+    Activating = 1,
+    /// 2: active.
+    Active = 2,
+    /// 3: failed.
+    Failed = 3,
+    /// 4: removed.
+    Removed = 4,
+    /// 5: revoked.
+    Revoked = 5,
+}
+
+/// `ExtTeardownMode` (S2.2 task 5d-a): the `?teardown=` an installation removal was asked for; closed and
+/// append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtTeardownMode {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// 1: drain (the default).
+    Drain = 1,
+    /// 2: cancel.
+    Cancel = 2,
+}
+
+/// `ExtInstallationRemoved` (SEAM-16; S2.2 task 5d-a, nv-stx6's details): the details of `ext.installation.removed`,
+/// an installation that was not running, removed in the batch of its `0x8032` version-3 record. Nothing else.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationRemoved {
+    /// 16 bytes, the SEAM-02 `InstallationId` removed, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` the installation pinned.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact_digest: Vec<u8>,
+    /// [`InstallStateCode`]: the effective state read in the removing transaction.
+    #[prost(enumeration = "InstallStateCode", tag = "3")]
+    pub prior_state: i32,
+    /// [`ExtTeardownMode`]: `Drain` or `Cancel`, as asked for.
+    #[prost(enumeration = "ExtTeardownMode", tag = "4")]
+    pub teardown: i32,
+}
+
+/// `ExtInstallationRevoked` (SEAM-16; the revoke writer): the details of `ext.installation.revoked`, an active
+/// installation revoked in the batch of its `0x8032` `revoked` record, whose key 7 holds `revocation_floor`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationRevoked {
+    /// 16 bytes, the SEAM-02 `InstallationId` revoked, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` the installation pinned.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact_digest: Vec<u8>,
+    /// [`InstallStateCode`]: the effective state read in the revoking transaction (only `Active` is revocable).
+    #[prost(enumeration = "InstallStateCode", tag = "3")]
+    pub prior_state: i32,
+    /// The node-scope revocation floor the record holds (key 7), at least 1.
+    #[prost(uint64, tag = "4")]
+    pub revocation_floor: u64,
+    /// [`ExtTeardownMode`]: the revoke's `mode` as asked for (`Drain` or `Cancel`); recorded only, no stop path yet.
+    #[prost(enumeration = "ExtTeardownMode", tag = "5")]
+    pub mode: i32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

@@ -53,6 +53,9 @@ pub enum Resolution {
     Committed {
         /// The version's own `commit_id` and `version_seq`, read in the same snapshot as the marker.
         version: Option<(CommitId, u64)>,
+        /// S4.6 slice 2: that version has a version ID of its own (`PublicVersionKind::Versioned`), so the answer
+        /// names it, never `null`; `false` when it is `null` or gone.
+        versioned: bool,
     },
     /// An `Abandoned` marker was already there: the commit never happened and never will.
     Abandoned,
@@ -109,8 +112,23 @@ pub async fn marker_state<Md: MetadataAuthority>(
     target: &CommitTarget<'_>,
 ) -> Result<MarkerState, NvStxError> {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    marker_state_in(md, &scope, commit_id, target).await
+}
+
+/// [`marker_state`] under `scope`, within `scope`'s deadline (for a publication owed after its request answered; see
+/// `publication::publish_in`).
+///
+/// # Errors
+/// As [`marker_state`].
+#[cfg(feature = "object-meta")]
+pub async fn marker_state_in<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+) -> Result<MarkerState, NvStxError> {
     let mut txn = md
-        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let marker = txn
         .get::<PublicationMarker>(&PublicationMarkerKey::Object {
@@ -157,6 +175,9 @@ pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
         match attempt(md, &scope, ctx, commit_id, target, &mut cas_sent).await {
             Ok(Step::Done(r)) => {
                 tracing::info!(attempt = n, resolution = ?r, "reconcile: an ambiguous commit is settled");
+                // SEAM-05 OD-IO-05: a settled commit can no longer commit later, so a policy writer's drain (G2)
+                // stops waiting for it
+                md.commit_settled(commit_id);
                 return Ok(r);
             }
             Ok(Step::Again) => {}
@@ -248,7 +269,12 @@ async fn attempt<Md: MetadataAuthority>(
                 })
                 .await;
             let _ = txn.rollback().await;
-            let version = match version? {
+            let version = version?;
+            let versioned = version.as_ref().is_some_and(|v| {
+                v.record.public_version
+                    == nv_stx_metadata::records::publication::PublicVersionKind::Versioned as i32
+            });
+            let version = match version {
                 None => None,
                 Some(v) => {
                     let id: [u8; 16] = v
@@ -263,7 +289,7 @@ async fn attempt<Md: MetadataAuthority>(
                     ))
                 }
             };
-            Ok(Step::Done(Resolution::Committed { version }))
+            Ok(Step::Done(Resolution::Committed { version, versioned }))
         }
         None => {
             // SEAM-05 INV-IO-44: abandonment writes the exclusion key by CAS on absence (CP-019 queues every

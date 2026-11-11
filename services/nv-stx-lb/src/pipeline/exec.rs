@@ -158,9 +158,18 @@ pub(crate) struct PutMetadata {
     user_metadata: Vec<px::UserMetadataEntry>,
     /// S4.6, `PutTarget` field 7: the tag set, ascending by key; empty for none (zero wire bytes).
     tags: Vec<px::Tag>,
+    /// S4.6 slice 3, `PutTarget` field 8: the holder's writer-lock token (210 bytes) the capability's io names; empty
+    /// for none (zero wire bytes).
+    lock_token: Vec<u8>,
 }
 
 impl PutMetadata {
+    /// S4.6 slice 3: the writer-lock token a whole PutObject presents, after `check_plaintext` (`None`: none).
+    pub(crate) fn with_lock_token(mut self, token: Option<Zeroizing<Vec<u8>>>) -> PutMetadata {
+        self.lock_token = token.map(|t| t.to_vec()).unwrap_or_default();
+        self
+    }
+
     /// S4.6: the PutObject's `x-amz-tagging` set, as CP-021's `tagging::put_tagging` parsed, bounded and sorted it.
     pub(crate) fn with_tags(mut self, tags: Vec<(Vec<u8>, Vec<u8>)>) -> PutMetadata {
         self.tags = tags
@@ -168,6 +177,12 @@ impl PutMetadata {
             .map(|(key, value)| px::Tag { key, value })
             .collect();
         self
+    }
+
+    /// What `put.admit` sees of the PUT (S2.7): its `Content-Type` (empty for none) and its `x-amz-meta-*` entries,
+    /// sorted by name, never the tags or the body (SEAM-16 INV-EXT-32).
+    pub(crate) fn gate_view(&self) -> (&[u8], &[px::UserMetadataEntry]) {
+        (&self.content_type, &self.user_metadata)
     }
 
     /// From CP-021's parse (SEAM-07 `PutArgs`). CP-021 has already bounded both and refused over-bound metadata
@@ -191,6 +206,7 @@ impl PutMetadata {
                 .unwrap_or_default(),
             user_metadata,
             tags: Vec::new(),
+            lock_token: Vec::new(),
         }
     }
 
@@ -222,6 +238,8 @@ impl PutMetadata {
                     value: t.value.clone(),
                 })
                 .collect(),
+            // a COPY's destination write presents no lock token (owed; CP-021 refuses one on a COPY)
+            lock_token: Vec::new(),
         }
     }
 }
@@ -495,7 +513,7 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         tokio::time::timeout(idle, async move {
             // R4: the head's own write is the child span `lb.reply_head` (bed_spans); a direct GET's empty head is none
             if let Some(h) = head.filter(|h| !h.is_empty()) {
-                let timer = crate::bed_spans::Timer::start();
+                let timer = crate::spans::Timer::start();
                 let wrote = out.write_all(&h).await;
                 timer.end("lb.reply_head", wrote.is_ok());
                 wrote?;
@@ -646,6 +664,7 @@ impl<T> core::ops::Deref for Picked<'_, T> {
 impl<T> Drop for Picked<'_, T> {
     fn drop(&mut self) {
         self.load.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        nv_stx_runtime::placement::leave();
     }
 }
 
@@ -811,6 +830,8 @@ impl<T> ExecPool<T> {
                 )
                 .is_ok()
             {
+                // Quiet placement (SEAM-19 §3.10): one relay in flight more (a no-op when it is off)
+                nv_stx_runtime::placement::enter();
                 return Some(Picked {
                     member: member.current(),
                     load,
@@ -844,6 +865,11 @@ impl ExecClient {
     /// The session's exec facts (the capability holder, the keys).
     pub(crate) fn peer(&self) -> &ExecPeer {
         &self.peer
+    }
+
+    /// (S4.6 slice 3c) The session negotiated `f` (SEAM-08 §3.6: both peers offered it).
+    pub(crate) fn negotiated(&self, f: nv_stx_rpc::features::Feature) -> bool {
+        self.session.features().contains(f)
     }
 
     /// Takes the session's one exec slot as `wait` says ([`SlotWait`]) and returns it with the header the operation
@@ -1142,6 +1168,8 @@ impl ExecClient {
             content_type: metadata.content_type,
             user_metadata: metadata.user_metadata,
             tags: metadata.tags,
+            // S4.6 slice 3: the token the capability's io fingerprint names; storage compares the two before opening it
+            lock_token: metadata.lock_token,
         });
         self.begin_stream(
             h,
@@ -1191,12 +1219,12 @@ impl ExecClient {
         part: Option<PartPermit>,
     ) -> Result<PutStream, ExecFail> {
         // D37 item C: each step of SEAM-08 §3.14's stream start is a child span (bed_spans)
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let held = self.slot(h, SlotWait::Stream).await;
         timer.end("exec.slot", held.is_ok());
         let held = held?;
         let h = &held.header;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, declared_len).await;
         timer.end("exec.reserve", grant.is_ok());
         let grant = grant?;
@@ -1209,7 +1237,7 @@ impl ExecClient {
         };
         op.early_windows(early)
             .map_err(|_| internal("early windows outside a single-shot PUT"))?;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let dispatched = self.dispatch(h, parts, target, grant, false, early).await;
         timer.end("exec.dispatch", dispatched.is_ok());
         let stream = Owned(dispatched?, None);
@@ -1319,13 +1347,13 @@ impl ExecClient {
     ) -> Result<(), ExecFail> {
         // R4: the GET's stream steps are child spans (bed_spans), as the PUT's stream start; then `exec.accepted`,
         // `exec.stream` and `exec.tail` below
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let held = self.slot(h, SlotWait::Stream).await;
         timer.end("exec.slot", held.is_ok());
         let held = held?;
         let h = &held.header;
         let until = until(h.deadline);
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await;
         timer.end("exec.reserve", grant.is_ok());
         let grant = grant?;
@@ -1339,7 +1367,7 @@ impl ExecClient {
         // the window this GET's plan names (the dispatch's `window_size`): storage serves a declined relay GET inline in
         // windows of this size, so every inline window of this GET is bounded by it, never by the inline plan's
         let window = plan_window(relay, self.peer.relay.as_ref().map(|r| r.slot_size()));
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let dispatched = self
             .dispatch(
                 h,
@@ -1352,9 +1380,9 @@ impl ExecClient {
             .await;
         timer.end("exec.dispatch", dispatched.is_ok());
         // R4: Dispatch sent to `Accepted`, `Accepted` to `StreamEnd`, `StreamEnd` to `Completed` handled
-        let mut to_accepted = Some(crate::bed_spans::Timer::start());
-        let mut to_stream_end: Option<crate::bed_spans::Timer> = None;
-        let mut to_completed: Option<crate::bed_spans::Timer> = None;
+        let mut to_accepted = Some(crate::spans::Timer::start());
+        let mut to_stream_end: Option<crate::spans::Timer> = None;
+        let mut to_completed: Option<crate::spans::Timer> = None;
         let mut stream = Owned(
             dispatched?,
             // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
@@ -1425,7 +1453,7 @@ impl ExecClient {
                             if let Some(t) = to_accepted.take() {
                                 t.end("exec.accepted", true);
                             }
-                            to_stream_end = Some(crate::bed_spans::Timer::start());
+                            to_stream_end = Some(crate::spans::Timer::start());
                             // operator q44 R-E, the size band: storage serves this GET inline, announced before any
                             // window (INV-RPC-04); only a relay plan may be declined
                             relay = relay_after_accepted(relay, a.served_inline)?;
@@ -1548,7 +1576,7 @@ impl ExecClient {
                             if let Some(t) = to_stream_end.take() {
                                 t.end("exec.stream", true);
                             }
-                            to_completed = Some(crate::bed_spans::Timer::start());
+                            to_completed = Some(crate::spans::Timer::start());
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;
@@ -1702,15 +1730,17 @@ impl ExecClient {
 
     /// One key DELETE of `target.generation`, the current version the lb resolved (XO ruling R2): reserve, then a
     /// unary `Dispatch` whose only answer is `Completed`. The pilot never replays it: a lost session or a deadline is a
-    /// retryable refusal, and the client's retry resolves again.
+    /// retryable refusal, and the client's retry resolves again. `Some` is the delete marker's version (S4.6 slice 2),
+    /// which the machine checked is SEAM-02 text.
     pub(crate) async fn delete(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
         target: px::DeleteTarget,
-    ) -> Result<(), ExecFail> {
+    ) -> Result<Option<Vec<u8>>, ExecFail> {
         let op = Operation::delete(h.scope.clone(), target.generation.clone());
-        // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
+        // nv-stx6 #739 LOW-2: the generation it was dispatched for, and a public version only with a delete marker (the
+        // machine's checks)
         match self
             .unary(
                 h,
@@ -1721,7 +1751,7 @@ impl ExecClient {
             )
             .await?
         {
-            px::outcome::Kind::Committed(_) => Ok(()),
+            px::outcome::Kind::Committed(o) => Ok(o.delete_marker.then_some(o.public_version_id)),
             _ => Err(internal("a DELETE Completed outside its shape")),
         }
     }
@@ -1747,7 +1777,32 @@ impl ExecClient {
             .await?
         {
             px::outcome::Kind::Committed(_) => Ok(()),
-            _ => Err(internal("a tag write Completed outside its shape")),
+            // a write's answer is Committed only; a LegalHoldDone never stands in for it
+            _ => Err(internal("a metadata write Completed outside its shape")),
+        }
+    }
+
+    /// (S4.6 Object Lock slice 1) One GetObjectLegalHold of `target.generation`: reserve (read), then a unary
+    /// `Dispatch` whose only answer is `LegalHoldDone` naming that generation; `true` for a hold ON.
+    pub(crate) async fn legal_hold_read(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<bool, ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::LegalHold(done) => Ok(done.status == px::LEGAL_HOLD_ON),
+            _ => Err(internal("a legal-hold read Completed outside its shape")),
         }
     }
 
@@ -1853,7 +1908,14 @@ impl ExecClient {
         let h = &held.header;
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
-        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
+        // S4.6 Object Lock slice 1: a GetObjectLegalHold is a read, paid from a Read grant (storage refuses a Write one)
+        let class = match &target {
+            px::target_identity::Kind::Metadata(m) if m.op == px::METADATA_OP_GET_LEGAL_HOLD => {
+                OP_CLASS_READ
+            }
+            _ => OP_CLASS_WRITE,
+        };
+        let grant = self.reserve(h, &mut op, class, 0).await?;
         let mut stream = Owned(
             self.dispatch(h, parts, target, grant, false, 0).await?,
             None,
@@ -1986,7 +2048,7 @@ impl core::fmt::Debug for PutStream {
 impl PutStream {
     /// Waits for `Accepted`, as the `exec.accepted` child span (D37 item C).
     async fn take_accepted(&mut self) -> Result<(), ExecFail> {
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let accepted = self.accepted().await;
         timer.end("exec.accepted", accepted.is_ok());
         accepted
@@ -2175,7 +2237,7 @@ impl PutStream {
         validated: u32,
     ) -> Result<px::outcome::Kind, ExecFail> {
         // SEAM-09 INV-TR-12: the permit covers what was posted, so the last window is confirmed sent before it
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let settled = self.settle().await;
         timer.end("exec.settle", settled.is_ok());
         settled?;
@@ -2252,7 +2314,7 @@ impl PutStream {
         for (i, e) in events.into_iter().enumerate() {
             send(&self.stream, e, i == last, idle()).await?;
         }
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let completed = self.await_completed().await;
         timer.end("exec.completed", completed.is_ok());
         completed
@@ -3201,7 +3263,7 @@ mod get_out_tests {
     /// owned one.
     #[test]
     fn a_frame_window_is_written_from_its_frame() {
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"H|".to_vec());
@@ -3234,7 +3296,7 @@ mod get_out_tests {
     /// accepted `Completed`). A GET that fails before `finish` has therefore never handed the client its whole body.
     #[test]
     fn a_streamed_body_stays_one_window_behind_and_its_last_window_waits_for_completed() {
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"HEAD\r\n\r\n".to_vec());
@@ -3259,7 +3321,9 @@ mod get_out_tests {
     /// cuObject GET used RDMA. ALLOW: a direct GET's windows go to the client's region through the provider as it does
     /// them (`relay::direct_get`: a `GetOut` with an empty head over a `DirectSink`), each one `rdma.write` (three
     /// windows: `calls` 3), and its empty head is no reply write. DENY: the same windows streamed over the connection
-    /// record no `rdma.write`; their head's write is the one `lb.reply_head`.
+    /// record no `rdma.write`; their head's write is the one `lb.reply_head`. The spans are the bed's (a product build
+    /// records none, `crate::spans`).
+    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn a_direct_get_counts_its_rdma_writes_and_an_inline_get_none() {
         use nv_stx_transport::cuobject::{Descriptor, DirectClientWriter, WriteFuture};
@@ -3273,7 +3337,7 @@ mod get_out_tests {
         const TOKEN: &str =
             "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
         let windows = [&b"w0"[..], b"w1", b"w2"];
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let landed = Arc::new(Landed(StdMutex::new(Vec::new())));
             let region = Descriptor::parse(TOKEN.as_bytes()).expect("descriptor");
             let writer: Arc<dyn DirectClientWriter> = landed.clone();
@@ -3317,7 +3381,7 @@ mod get_out_tests {
     /// without `finish`, and the client holds fewer bytes than the head's `Content-Length`.
     #[test]
     fn a_streamed_get_that_stops_before_completed_never_writes_its_last_window() {
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"H|".to_vec());
@@ -3329,7 +3393,7 @@ mod get_out_tests {
             assert_eq!(tap.seen(), b"H|aabb", "the last window never left");
         });
         // a one-window object: the whole response waits for Completed, so a failure renders a plain error
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
             let mut out = GetOut::new(&mut conn, b"H|".to_vec());
@@ -3350,7 +3414,7 @@ mod get_out_tests {
         use tokio::io::AsyncReadExt as _;
         let idle = Duration::from_millis(300);
         let window = vec![7u8; 32];
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             // a 64-byte pipe drained every 25 ms: each write waits at most one drain
             let (mut conn, mut client) = tokio::io::duplex(64);
             let reader = tokio::spawn(async move {
@@ -3381,7 +3445,7 @@ mod get_out_tests {
             );
             assert_eq!(reader.await.expect("reader"), 2 + 40 * 32);
         });
-        crate::session::tests::rt().block_on(async {
+        crate::session::harness::rt().block_on(async {
             // a client that never reads: the pipe holds two windows, the third write stalls
             let (mut conn, _client) = tokio::io::duplex(64);
             let mut out = GetOut::with_idle(&mut conn, b"H|".to_vec(), idle);
@@ -3448,6 +3512,21 @@ mod peer_fail_tests {
                 err::ERR_RESERVE_EXHAUSTED
             );
         }
+    }
+
+    /// S2.7 card step B (10 November 2026): storage refused a PUT with `FAILED` carrying `EXT_HOOK_DENIED` (its
+    /// `put.admit` gate's veto) and the client saw `403 AccessDenied` with no `x-nv-stx-error-code`. The lb keeps the
+    /// carried code, so CP-021 renders it (its exposed list, `ct_s3_49_error_code_header_names_only_exposed_codes`):
+    /// the code is the gate's, and its S3 answer is the authorization denial's 403 without being that code.
+    #[test]
+    fn a_gate_veto_keeps_ext_hook_denied() {
+        let f = peer_fail(
+            RpcStatus::Failed,
+            carried(nv_stx_errors::ext::EXT_HOOK_DENIED.get()),
+            "refused",
+        );
+        assert_eq!(f.code, nv_stx_errors::ext::EXT_HOOK_DENIED);
+        assert_eq!(s3(f.code), (s3(nv_stx_errors::auz::AUZ_DENIED).0, 403));
     }
 }
 

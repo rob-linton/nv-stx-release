@@ -108,6 +108,7 @@ fn op(method: HttpMethod, path: String, group: ActionGroup, key: Option<String>)
         path,
         group,
         operation_key: key,
+        expected_revision: None,
         headers: Vec::new(),
         body: Vec::new(),
     }

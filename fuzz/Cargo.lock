@@ -397,6 +397,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
  "nv-stx-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -405,9 +406,12 @@ version = "0.1.0"
 dependencies = [
  "crc-fast",
  "nv-stx-errors",
+ "nv-stx-format",
  "nv-stx-telemetry",
  "nv-stx-types",
  "prost",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

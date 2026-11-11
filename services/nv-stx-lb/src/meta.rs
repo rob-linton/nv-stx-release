@@ -162,6 +162,11 @@ impl MetaError {
     /// through; the rest as [`MetaError::policy_code`] (the acceptance, folder and availability codes it shares).
     pub(crate) fn list_code(&self) -> ErrorCode {
         match self {
+            // S4.6 slice 3b review H2: no storage of this pool lists versions yet: 501, as before slice 3b, never a
+            // head page in its place
+            MetaError::Refused { rule, .. } if *rule == LIST_VERSIONS_UNNEGOTIATED => {
+                err::ERR_FEATURE_NOT_INSTALLED
+            }
             MetaError::Peer { error, .. } if LIST_PEER_CODES.contains(&error.code) => error.code,
             other => other.policy_code(),
         }
@@ -284,6 +289,10 @@ fn refused_code(status: RpcStatus) -> ErrorCode {
     }
 }
 
+/// The rule a versions-mode `ListObjects` is refused by on a session without bit 21 `meta.list-versions`.
+pub(crate) const LIST_VERSIONS_UNNEGOTIATED: &str =
+    "a versions-mode ListObjects needs bit 21 meta.list-versions negotiated";
+
 fn refused(status: RpcStatus, rule: &'static str) -> MetaError {
     MetaError::Refused { status, rule }
 }
@@ -348,7 +357,7 @@ fn live_place(turn: usize, n: usize, lost: impl Fn(usize) -> bool) -> usize {
 
 impl MetaClient {
     /// A client on `session` alone.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn new(session: Client) -> MetaClient {
         Self::over(vec![session]).unwrap_or_else(|| unreachable!("one session"))
     }
@@ -445,7 +454,7 @@ impl MetaClient {
             )
         })?;
         // D37 item C: the C2 round trip, session queueing included, as the child span `meta.lookup_credential`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -492,7 +501,7 @@ impl MetaClient {
             )
         })?;
         // D37 item C: as `meta.lookup_credential`, the child span `meta.read_policy_state`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -543,7 +552,7 @@ impl MetaClient {
             )
         })?;
         // R4: as `meta.lookup_credential`, the child span `meta.resolve_read`
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let bytes = self
             .call(
                 h,
@@ -587,11 +596,18 @@ impl MetaClient {
                 "the ListObjects request is outside its SEAM-03 shape",
             )
         })?;
+        // S4.6 slice 3b review H2: the versions mode only on a session that negotiated bit 21 `meta.list-versions`
+        let need = if req.versions.is_some() {
+            FeatureSet::EMPTY.with(Feature::META_LIST_VERSIONS)
+        } else {
+            FeatureSet::EMPTY
+        };
         let bytes = self
-            .call(
+            .call_needing(
                 h,
                 method::LIST_OBJECTS,
                 proto::envelope::Body::ListObjects(body),
+                need,
             )
             .await?;
         let a = wire::decode_list_objects_answer(&bytes).map_err(|_| {
@@ -600,6 +616,19 @@ impl MetaClient {
                 malformed("the ListObjectsAnswer is outside its SEAM-03 shape"),
             )
         })?;
+        // a versions page names every entry's version, and a head page none: any other answer is a peer that read the
+        // request as another, and is never rendered
+        if a.entries
+            .iter()
+            .any(|e| e.version.is_some() != req.versions.is_some())
+        {
+            return Err(fail(
+                method::LIST_OBJECTS,
+                malformed(
+                    "the ListObjectsAnswer's entries do not match the request's versions mode",
+                ),
+            ));
+        }
         // SEAM-07 INV-S3-12: a page larger than the request's max-keys is never rendered
         let items = a.entries.len().saturating_add(a.common_prefixes.len());
         if items > usize::from(req.max_keys) {
@@ -758,8 +787,28 @@ impl MetaClient {
         method: u32,
         body: proto::envelope::Body,
     ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
+        self.call_needing(h, method, body, FeatureSet::EMPTY).await
+    }
+
+    /// [`MetaClient::call`] for a request that needs `need` negotiated on the session it goes out on (and declares it
+    /// required): without it the call is refused here and never sent ([`LIST_VERSIONS_UNNEGOTIATED`]).
+    async fn call_needing(
+        &self,
+        h: &MetaHeader,
+        method: u32,
+        body: proto::envelope::Body,
+        need: FeatureSet,
+    ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
         let session = self.session();
         let negotiated = session.features();
+        // S4.6 slice 3b review H2: a storage that did not negotiate a request's feature would ignore its fields and
+        // answer another request (a head page for a versions page): refused before anything is sent
+        if !need.is_subset_of(negotiated) {
+            return Err(refused(
+                RpcStatus::RequiredFeatureUnknown,
+                LIST_VERSIONS_UNNEGOTIATED,
+            ));
+        }
         // SEAM-20 INV-ERR-19: (#652 review MED-1) the forwarded budget is what is left of the request's deadline after
         // this hop's reserve, sent as a relative budget; too little to forward refuses the call before anything is sent
         let sent_at = std::time::Instant::now();
@@ -772,7 +821,7 @@ impl MetaClient {
                     "the request's deadline leaves no budget to forward",
                 )
             })?;
-        let mut required = FeatureSet::EMPTY.with(Feature::CORE_V1);
+        let mut required = FeatureSet::EMPTY.with(Feature::CORE_V1).union(need);
         if method == method::READ_POLICY_STATE {
             required = required.with(Feature::META_POLICY_STATE);
         }
@@ -893,6 +942,7 @@ impl CredentialFetch for MetaCredentialFetch<'_> {
     }
 }
 
-// The session tests build their envelopes from these tests' golden readers.
+// The session tests build their envelopes from these tests' golden readers (both on the bed's harness).
+#[cfg(feature = "bed-file-identity")]
 #[cfg(test)]
 pub(crate) mod tests;

@@ -49,7 +49,10 @@
 //! to WP-D0-05 S4c-2d), so the fold owner takes effect when it lands; no `0x0040` operation for the 202; the
 //! verification clock is the start-up
 //! system clock plus the monotonic clock, not SEAM-06 trusted time; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
-//! logged with `tracing`, not audited.
+//! logged with `tracing`, not audited. Staging admits a dependency the requester's own verified session supplies
+//! ([`PackageHost::supplied_dependencies`], per the "or supplied" of SEAM-19 §3.15 step 7), but nothing installs yet;
+//! the install path, when it lands, must re-resolve each dependency at its exact digest, against the installed set or a
+//! still verified same-owner session, and fail closed with `DEP_DEPENDENCY_MISSING` (see [`PackageHost::staged_record`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -141,6 +144,7 @@ const VERIFIER_VERSION: &str = concat!("nv-stx-agent/", env!("CARGO_PKG_VERSION"
 /// journalled in, and resumed from, the node's host `journal`. `None`, with a warning, when it cannot be opened: the
 /// agent still serves management, and the upload routes answer dependency_unavailable. `staging_budget` is node.toml's
 /// `[resources] staging_budget_bytes`; the store enforces [`effective_staging_budget`] of it.
+#[allow(clippy::too_many_arguments)] // the agent's one call site names each of the store's inputs
 pub(crate) fn open_for_node(
     bed_state: Option<&Path>,
     platform: PlatformFacts,
@@ -149,6 +153,7 @@ pub(crate) fn open_for_node(
     devmode: Option<Arc<crate::devmode::DevMode>>,
     share: &Path,
     staging_budget: NonZeroU64,
+    retention: super::idempotency::Retention,
 ) -> Option<Arc<PackageHost>> {
     let builtin = share.join(BUILTIN_TRUST_REL);
     let (dir, trust) = bed_state.map_or_else(
@@ -171,7 +176,8 @@ pub(crate) fn open_for_node(
         Ok(p) => Some(Arc::new(
             p.with_devmode(devmode)
                 .with_builtin_trust(builtin)
-                .with_card_sources(&dir),
+                .with_card_sources(&dir)
+                .with_retention(retention),
         )),
         Err(e) => {
             tracing::warn!(
@@ -213,9 +219,14 @@ pub(crate) struct PackageHost {
     /// The latest `0x8011` record the journal holds (S6-R23), folded at start and replaced only after a durable
     /// append ([`PackageHost::set_journal_trust`]).
     journal_trust: Mutex<JournalTrust>,
-    /// The trust PUT's answers by (principal, Idempotency-Key), newest last, at most [`TRUST_REPLAYS`]; held across a
-    /// whole PUT, so two PUTs never both pass the If-Match check (a restart forgets them).
-    trust_updates: Mutex<Vec<TrustReplay>>,
+    /// Held across a whole trust PUT or reprovision, so two never both pass the If-Match check. The PUT's replays are
+    /// the journal's `0x0042` records ([`super::idempotency`]), which a restart keeps.
+    trust_updates: Mutex<()>,
+    /// The boot clock and node the `0x0042` records are stamped with and expire by ([`PackageHost::with_retention`];
+    /// unwired: never stamped, never expired).
+    retention: super::idempotency::Retention,
+    /// The journal's `0x0042` frames, each decoded once ([`super::idempotency::Decoded`]).
+    idem_decoded: super::idempotency::Decoded,
     /// The core upgrade's facts (WP-D1-03 T6a, task 1): the plan checks' sources and the restart reconciliation's. The
     /// agent's store has the card's ([`PackageHost::with_card_sources`], `crate::upgrade::sources::CardSources`); a
     /// store opened without them has [`crate::upgrade::start::NoSources`], which fails every plan closed.
@@ -232,6 +243,10 @@ pub(crate) struct PackageHost {
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
+    /// The hosted provider supervisors' statuses, in `providers::HOSTED` order (S2.2 task 5d-a): which provider
+    /// process has a session up from which admitted release. Set once the supervisors start; unset (a test's store, or
+    /// before they start), no provider process is known to run.
+    providers: std::sync::OnceLock<Vec<(&'static str, super::providers::ProviderStatus)>>,
     /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
     /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
     helper: (PathBuf, PathBuf, std::time::Duration),
@@ -258,15 +273,29 @@ pub(crate) struct ChannelConfig {
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
 }
 
-/// The trust PUT answers kept for replay (SEAM-17 INV-MGT-10); the oldest is forgotten first.
-const TRUST_REPLAYS: usize = 64;
+/// The trust PUT's operation name (route registry `system.trust.update`), the idempotency binding's operation.
+const TRUST_UPDATE_OPERATION: &str = "system.trust.update";
 
-/// One accepted trust PUT: its key, the body's SHA-256 and its `200` answer (body and entity tag).
-struct TrustReplay {
-    key: (String, String),
-    digest: [u8; 32],
-    body: Vec<u8>,
-    tag: String,
+/// The trust PUT's replay renderer for a view over 1 KiB (SEAM-20 §3.16 "digest + resource link"): the view of the
+/// journal's `0x8011` record whose generation the recorded entity tag names, rendered as the PUT rendered it.
+fn trust_replay_body(
+    frames: &[nv_stx_journal::frame::Frame],
+    link: &str,
+    etag: Option<&str>,
+) -> Option<Vec<u8>> {
+    use super::trust_record::{RECORD_TYPE, decode_trust_record};
+    if link != nv_stx_mgmt_api::trust::TRUST_PATH {
+        return None;
+    }
+    let generation: u64 = etag?.strip_prefix('"')?.strip_suffix('"')?.parse().ok()?;
+    let policy = frames
+        .iter()
+        .rev()
+        .filter(|f| f.record_type == RECORD_TYPE)
+        .filter_map(|f| decode_trust_record(&f.payload, f.payload_version).ok())
+        .map(|(_, p)| p)
+        .find(|p| p.generation == generation)?;
+    trust_view((TrustSource::Journal, Some(policy))).and_then(|(v, _)| serde_json::to_vec(&v).ok())
 }
 
 impl std::fmt::Debug for PackageHost {
@@ -275,6 +304,22 @@ impl std::fmt::Debug for PackageHost {
             .field("uploads", &self.uploads)
             .finish_non_exhaustive()
     }
+}
+
+/// The bytes reserved against the staging budget and how many sessions hold them: the sum of `total_size` over the
+/// open and completing sessions. The ONE computation the reserve check enforces and `GET
+/// /v1/system/nodes/{node_id}/reservations` reports (SEAM-17 owner ruling G1-R2), so the two never disagree.
+fn reserved_against_budget(inner: &Inner) -> (u64, usize) {
+    inner
+        .sessions
+        .values()
+        .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
+        .fold((0u64, 0usize), |(bytes, n), u| {
+            (
+                bytes.saturating_add(u.reservation.total_size),
+                n.saturating_add(1),
+            )
+        })
 }
 
 #[derive(Default)]
@@ -355,18 +400,26 @@ pub(crate) struct CoreUpdateStarted {
 
 /// What [`PackageHost::core_upgrade`] is asked for.
 enum CoreAsk<'a> {
-    /// The local `core update` verb (#1473): a fresh upgrade, planned and started at once.
+    /// The local `core update` verb (#1473): a fresh upgrade, planned and started at once, journalled `started` (one
+    /// `0x8041` record, no `planned` one) with node-root `(gid, pid)`'s `dep.upgrade.started` record (action 79).
     Local {
         digest: &'a ArtifactDigest,
         queue: &'a Path,
+        root: (u32, u32),
     },
-    /// `POST /v1/system/upgrades`: a plan for these expected values, journalled `planned`, nothing queued.
+    /// `POST /v1/system/upgrades`: a plan for these expected values, journalled `planned` with `by`'s
+    /// `dep.upgrade.planned` record, nothing queued.
     Plan {
         digest: &'a ArtifactDigest,
         expect: crate::upgrade::start::Planned,
+        by: &'a super::upgrade_audit::UpgradeActor,
     },
-    /// `POST /v1/system/upgrades/{id}/start`.
-    Start { id: OperationId, queue: &'a Path },
+    /// `POST /v1/system/upgrades/{id}/start`: journalled `started` with `by`'s `dep.upgrade.started` record.
+    Start {
+        id: OperationId,
+        queue: &'a Path,
+        by: &'a super::upgrade_audit::UpgradeActor,
+    },
 }
 
 /// Why no core update was queued.
@@ -379,6 +432,34 @@ pub(crate) enum CoreUpdateRefusal {
         code: ErrorCode,
         upgrade_id: OperationId,
     },
+}
+
+/// The seq of an upgrade batch's `0x8041` record, its first frame, from the batch's `last` seq (what `append_batch`
+/// returns) and its `frames`: one batch's frames take consecutive seqs (SEAM-19 §3.20). The updater's request and the
+/// local verb's reply name this record (`CoreUpdateRequest::journal_seq`, "the `0x8041` `Started` record"), never the
+/// audit frame that closes the batch.
+fn record_seq(last: u64, frames: usize) -> u64 {
+    last.saturating_sub(u64::try_from(frames.saturating_sub(1)).unwrap_or(u64::MAX))
+}
+
+/// The refusal of a `0x8041` batch the journal did not take. An audited batch (a route's plan or start, or the local
+/// verb's start) refused at the audit share's floor is `TEL_AUDIT_RESERVE_FULL`, as every audited mutation's; an I/O
+/// error is `ERR_OUTCOME_UNKNOWN`; anything else stays `ERR_PERSISTENCE_FAILED`, #1473's answer.
+fn upgrade_persist_refusal(
+    e: &crate::journal::store::PersistError,
+    audited: bool,
+) -> CoreUpdateRefusal {
+    use crate::journal::store::PersistError;
+    // SEAM-18 INV-TEL-02: the tier is checked before any side effect; the mutation is refused, never done unaudited
+    if audited && matches!(e, PersistError::AuditReserveFull) {
+        return CoreUpdateRefusal::Code(e.code(PersistPhase::Append));
+    }
+    // SEAM-20 INV-ERR-13: a failed write or sync may have left the batch durable, so the answer is unknown, never a
+    // definite failure (a retry would otherwise plan or start twice); the trust and upload paths answer the same
+    if matches!(e, PersistError::Io(_)) {
+        return CoreUpdateRefusal::Code(e.code(PersistPhase::Append));
+    }
+    CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED)
 }
 
 /// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
@@ -581,7 +662,22 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
     }
-    let view = match host.packages.as_deref() {
+    match trust_body(host.packages.as_deref()) {
+        Ok((b, Some(g))) => Answer::Tagged(200, b, format!("\"{g}\"")),
+        Ok((b, None)) => Answer::Json(200, b),
+        Err(code) => Answer::Refused(Refusal::problem(code)),
+    }
+}
+
+/// The `system.trust.get` body and its generation (the ETag), for the local route and the console channel alike
+/// (SEAM-23 §3.12 step 10: a channel request runs the same handler as the route).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the view cannot be built or encoded.
+pub(crate) fn trust_body(
+    packages: Option<&PackageHost>,
+) -> Result<(Vec<u8>, Option<u64>), ErrorCode> {
+    let view = match packages {
         // S6i C5: when the latest 0x8011 record is why no policy is in force, the view names it (reason and seq);
         // it still serves no policy (SEAM-19 INV-DEP-52)
         Some(p) => match trust_view(p.effective_trust()) {
@@ -598,14 +694,9 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         },
         None => Some((nv_stx_mgmt_api::trust::TrustView::unavailable(), None)),
     };
-    let Some((view, generation)) = view else {
-        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
-    };
-    match (serde_json::to_vec(&view), generation) {
-        (Ok(b), Some(g)) => Answer::Tagged(200, b, format!("\"{g}\"")),
-        (Ok(b), None) => Answer::Json(200, b),
-        (Err(_), _) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
-    }
+    let (view, generation) = view.ok_or(err::ERR_INTERNAL)?;
+    let body = serde_json::to_vec(&view).map_err(|_| err::ERR_INTERNAL)?;
+    Ok((body, generation))
 }
 
 /// `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R24), in the ruling's order: node.admin (the session is
@@ -758,12 +849,15 @@ impl PackageHost {
             staging_budget,
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
-            trust_updates: Mutex::new(Vec::new()),
+            trust_updates: Mutex::new(()),
+            retention: super::idempotency::Retention::unwired(),
+            idem_decoded: super::idempotency::Decoded::default(),
             upgrade_sources: Arc::new(crate::upgrade::start::NoSources),
             updater_queue: PathBuf::from(nv_stx_config::core_update::UPDATER_QUEUE_DIR),
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
             channel_config: std::sync::OnceLock::new(),
+            providers: std::sync::OnceLock::new(),
             helper: (
                 PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
                 PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
@@ -994,10 +1088,11 @@ impl PackageHost {
         }
     }
 
-    /// The trust PUT after its head checks (S1.6 S6-R24): replay or conflict on the key, If-Match against the current
-    /// effective policy's ETag (stale when there is none), the body parses, is admissible and keeps the current
-    /// `policy_class`, its generation is strictly greater; then ONE batch of the `0x8011` record and its
-    /// `mgt.trust.updated` audit record, and only once it is durable the new policy takes effect.
+    /// The trust PUT after its head checks (S1.6 S6-R24): replay or conflict on the key (the journal's `0x0042`
+    /// records, [`super::idempotency`]), If-Match against the current effective policy's ETag (stale when there is
+    /// none), the body parses, is admissible and keeps the current `policy_class`, its generation is strictly
+    /// greater; then ONE batch of the `0x8011` record, its `0x0042` idempotency record and its `mgt.trust.updated`
+    /// audit record, and only once it is durable the new policy takes effect.
     pub(crate) fn update_trust(
         &self,
         principal: PrincipalId,
@@ -1006,21 +1101,50 @@ impl PackageHost {
         body: &[u8],
         request: &RequestId,
     ) -> Answer {
+        use super::idempotency::{self as idem, Prior};
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
-        let digest = sha256(body);
-        let idem = (principal.to_text(), key.to_owned());
+        let now = self.wall_origin_ms.saturating_add(self.now_ms());
         // held to the end: the If-Match check and the append are one step for every PUT
-        let mut replays = match self.trust_updates.lock() {
+        let _serial = match self.trust_updates.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        // SEAM-17 INV-MGT-10: the same key and body replay the first answer; another body is a conflict
-        if let Some(r) = replays.iter().find(|r| r.key == idem) {
-            if r.digest != digest {
-                return refuse(err::ERR_IDEMPOTENCY_KEY_REUSED);
+        let binding = {
+            // Per SEAM-20 §3.16, an idempotency store that cannot be read runs nothing
+            let Ok(journal) = self.journal.lock() else {
+                return refuse(err::ERR_IDEMPOTENCY_STORE_UNAVAILABLE);
+            };
+            let Some(node) = journal.node_id() else {
+                return refuse(err::ERR_INTERNAL);
+            };
+            let binding = match idem::Binding::new(
+                node,
+                principal,
+                key,
+                TRUST_UPDATE_OPERATION,
+                nv_stx_mgmt_api::trust::TRUST_PATH,
+                Some(if_match),
+                idem::body_digest(body),
+            ) {
+                Ok(b) => b,
+                Err(c) => return refuse(c),
+            };
+            // SEAM-17 INV-MGT-10: the same key and body replay the first answer, across restarts; another body is a
+            // conflict and nothing runs
+            match idem::prior(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &self.retention.at(Some(node)),
+            ) {
+                Ok(Prior::Fresh) => binding,
+                Ok(Prior::Replay(r)) => {
+                    return idem::replay(&r, journal.frames(), &trust_replay_body);
+                }
+                Ok(Prior::Conflict) => return refuse(err::ERR_IDEMPOTENCY_KEY_REUSED),
+                Err(c) => return refuse(c),
             }
-            return Answer::ReplayedTagged(200, r.body.clone(), r.tag.clone());
-        }
+        };
         let (_, current) = self.effective_trust();
         // Per SEAM-19 §3.15, with no current policy every If-Match is stale (the first comes from operator provisioning)
         // S6i C5: the 412 names why and the recovery verb, so an operator is not left guessing
@@ -1060,9 +1184,15 @@ impl PackageHost {
                 return refuse(err::ERR_LIMIT_EXCEEDED);
             }
         };
-        let Some(at) =
-            super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
-        else {
+        let Some(at) = super::claim_audit::unix_ns(now) else {
+            return refuse(err::ERR_INTERNAL);
+        };
+        // the answer is rendered before the batch, so its idempotency record is in the same batch as the change
+        let generation = next.generation;
+        let tag = format!("\"{generation}\"");
+        let view = trust_view((TrustSource::Journal, Some(next.clone())))
+            .and_then(|(v, _)| serde_json::to_vec(&v).ok());
+        let Some(view) = view else {
             return refuse(err::ERR_INTERNAL);
         };
         {
@@ -1089,12 +1219,40 @@ impl PackageHost {
                     return refuse(err::ERR_INTERNAL);
                 }
             };
+            let Some(audit_ref) = idem::audit_ref(&audit) else {
+                return refuse(err::ERR_INTERNAL);
+            };
+            let outcome = idem::Outcome {
+                status: 200,
+                body: &view,
+                link: nv_stx_mgmt_api::trust::TRUST_PATH,
+                etag: Some(&tag),
+                resource_id: None,
+            };
+            // the boot clock at the terminal outcome: the record's stamp, and the clock the last check runs at
+            let at = self.retention.at(Some(node));
+            let record = match idem::record(&binding, &outcome, audit_ref, now, at.boot) {
+                Ok(r) => r,
+                Err(c) => return refuse(c),
+            };
+            // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
+            if let Err(e) = idem::admit(
+                &self.idem_decoded,
+                journal.frames(),
+                &binding,
+                &at,
+                record.2.len(),
+            ) {
+                return refuse(e.code());
+            }
+            // SEAM-17 INV-MGT-07: the change, its idempotency record and its audit record are one fdatasync'd batch
             let batch = vec![
                 (
                     super::trust_record::RECORD_TYPE,
                     super::trust_record::PAYLOAD_VERSION,
                     payload,
                 ),
+                record,
                 audit,
             ];
             // SEAM-19 INV-DEP-09: one change is one batch, in force only after its fdatasync
@@ -1111,25 +1269,8 @@ impl PackageHost {
                 return refuse(code);
             }
         }
-        let generation = next.generation;
-        self.set_journal_trust(body.to_vec(), next.clone());
-        let tag = format!("\"{generation}\"");
-        let view = trust_view((TrustSource::Journal, Some(next)))
-            .and_then(|(v, _)| serde_json::to_vec(&v).ok());
-        let Some(b) = view else {
-            // in force and journalled; only the view failed to render
-            return refuse(err::ERR_INTERNAL);
-        };
-        if replays.len() >= TRUST_REPLAYS {
-            replays.remove(0);
-        }
-        replays.push(TrustReplay {
-            key: idem,
-            digest,
-            body: b.clone(),
-            tag: tag.clone(),
-        });
-        Answer::Tagged(200, b, tag)
+        self.set_journal_trust(body.to_vec(), next);
+        Answer::Tagged(200, view, tag)
     }
 
     /// The journal's latest `0x8011` record's seq and why it gives no policy (S6i C5), or `None`.
@@ -1273,6 +1414,13 @@ impl PackageHost {
         self
     }
 
+    /// The boot clock and node the trust PUT's `0x0042` records are stamped with and expire by (SEAM-20 §3.16; XO
+    /// ruling, 10 November 2026).
+    pub(crate) fn with_retention(mut self, retention: super::idempotency::Retention) -> Self {
+        self.retention = retention;
+        self
+    }
+
     /// The staged artifacts the journal's `0x8030` records prove ([`fold_staged`]), each served only while its
     /// `staged/<digest>` tree exists. Staging left by an earlier process and every tree no record names are removed.
     fn load_staged(&self) -> io::Result<HashMap<[u8; 32], StagedArtifactRecord>> {
@@ -1317,6 +1465,12 @@ impl PackageHost {
     /// The served `0x8030` record of `digest` (its record and its `staged/<digest>` tree both exist), when it is
     /// eligible under the node's mode now (ruling R2): the one view the install path will read.
     ///
+    /// Staging admits a dependency that is only supplied (see [`PackageHost::supplied_dependencies`]), never installed.
+    /// So the install path that will read this view owes the obligation of SEAM-19 §3.15 step 7: before it installs an
+    /// artifact, it re-resolves each declared dependency at its exact digest, against the installed set or a still
+    /// verified, eligible upload session of the same principal, and fails closed with `DEP_DEPENDENCY_MISSING` when
+    /// neither holds it. A dependency that was supplied at staging time may have been deleted or expired since.
+    ///
     /// # Errors
     /// [`StagedRefusal::NotServed`], or [`StagedRefusal::Ineligible`] with `DEP_DEV_ONLY_ARTIFACT` for a
     /// development-verified record outside `Development` at its epoch.
@@ -1338,16 +1492,29 @@ impl PackageHost {
 
     /// `core update` (WP-D1-03; `crate::upgrade::start`): plans the upgrade to the staged core `digest`, journals its
     /// `0x8041` record, and only when every check passes queues the updater's request in `queue` naming that record.
+    /// Plan and start are one call, so the one record is `started` (never a separate `planned`), and it is journalled
+    /// in one batch with node-root `root` = `(gid, pid)`'s `dep.upgrade.started` audit record (action 79,
+    /// `local.core.update`; `crate::mgmt::upgrade_audit`), before the caller's 202.
     ///
     /// # Errors
-    /// [`CoreUpdateRefusal`]: nothing is queued in any case; a refused plan is journalled first (`Planned`).
+    /// [`CoreUpdateRefusal`]: nothing is queued in any case; a refused plan is journalled first
+    /// (`failed_before_boundary`), without an audit record; a full audit reserve is `TEL_AUDIT_RESERVE_FULL` with
+    /// nothing journalled.
     pub(crate) fn start_core_update(
         &self,
         digest: &ArtifactDigest,
         queue: &Path,
+        root: (u32, u32),
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Local { digest, queue }, sources)
+        self.core_upgrade(
+            CoreAsk::Local {
+                digest,
+                queue,
+                root,
+            },
+            sources,
+        )
     }
 
     /// `POST /v1/system/upgrades` (WP-D1-03 T6a): #1473's plan over the staged core `digest`, for the plan's own
@@ -1358,9 +1525,10 @@ impl PackageHost {
         &self,
         digest: &ArtifactDigest,
         expect: crate::upgrade::start::Planned,
+        by: &super::upgrade_audit::UpgradeActor,
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Plan { digest, expect }, sources)
+        self.core_upgrade(CoreAsk::Plan { digest, expect, by }, sources)
     }
 
     /// `POST /v1/system/upgrades/{id}/start` (WP-D1-03 T6a): the planned upgrade `id` through #1473's start path, for
@@ -1371,9 +1539,10 @@ impl PackageHost {
         &self,
         id: OperationId,
         queue: &Path,
+        by: &super::upgrade_audit::UpgradeActor,
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Start { id, queue }, sources)
+        self.core_upgrade(CoreAsk::Start { id, queue, by }, sources)
     }
 
     /// The one plan-and-start path behind [`Self::start_core_update`], [`Self::plan_core_upgrade`] and
@@ -1391,10 +1560,22 @@ impl PackageHost {
         use crate::upgrade::start::{self, Check, HistoryError, PlanTarget};
         use nv_stx_config::upgrade_record as urec;
         // a start reads its plan first (the journal alone, released before the staged record's lock)
+        // who asked: the route's actor or node-root, whose audit record joins the 0x8041 record's batch
+        let by = match &ask {
+            CoreAsk::Local {
+                root: (gid, pid), ..
+            } => super::upgrade_audit::Asker::LocalRoot {
+                gid: *gid,
+                pid: *pid,
+            },
+            CoreAsk::Plan { by, .. } | CoreAsk::Start { by, .. } => {
+                super::upgrade_audit::Asker::Route(by)
+            }
+        };
         let (digest, planned, queue, starting) = match ask {
-            CoreAsk::Local { digest, queue } => (*digest, None, Some(queue), false),
-            CoreAsk::Plan { digest, expect } => (*digest, Some(expect), None, false),
-            CoreAsk::Start { id, queue } => {
+            CoreAsk::Local { digest, queue, .. } => (*digest, None, Some(queue), false),
+            CoreAsk::Plan { digest, expect, .. } => (*digest, Some(expect), None, false),
+            CoreAsk::Start { id, queue, .. } => {
                 let found = {
                     let j = self
                         .journal
@@ -1530,9 +1711,11 @@ impl PackageHost {
             }
             let payload =
                 urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
-            let seq = j
-                .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
-                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+            let batch = self.upgrade_batch(payload, Some(by), node, &record, mode)?;
+            let last = j
+                .append_batch(&batch)
+                .map_err(|e| upgrade_persist_refusal(&e, true))?;
+            let seq = record_seq(last, batch.len());
             self.upgrade_touched(&upgrade_id, true);
             tracing::info!(
                 f.upgrade_id = %upgrade_id.to_text(),
@@ -1548,9 +1731,15 @@ impl PackageHost {
         };
         let payload =
             urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
-        let seq = j
-            .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
-            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+        // a failing check journals `failed_before_boundary` and is a refusal: no audit record (the trust pattern); a
+        // route's start and the local verb otherwise write their `dep.upgrade.started` record in this batch
+        let audited = failure.is_none().then_some(by);
+        let batch = self.upgrade_batch(payload, audited, node, &record, mode)?;
+        let last = j
+            .append_batch(&batch)
+            .map_err(|e| upgrade_persist_refusal(&e, audited.is_some()))?;
+        // the updater's request names the started record, never the audit frame that closes its batch
+        let seq = record_seq(last, batch.len());
         self.upgrade_touched(&upgrade_id, !starting);
         if let Some(code) = failure {
             tracing::warn!(
@@ -1593,6 +1782,115 @@ impl PackageHost {
                 Err(CoreUpdateRefusal::Code(err::ERR_INTERNAL))
             }
         }
+    }
+
+    /// The batch of a `0x8041` record `payload`: the record, then, when `by` is audited (a route's caller or the local
+    /// verb's node-root, never a refusal), its `dep.upgrade.*` audit record (WP-D0-10 task 2), so both are durable by
+    /// one `fdatasync` or neither is.
+    fn upgrade_batch(
+        &self,
+        payload: Vec<u8>,
+        by: Option<super::upgrade_audit::Asker<'_>>,
+        node: [u8; 16],
+        record: &nv_stx_config::upgrade_record::CoreUpgradeRecord,
+        mode: ModeState,
+    ) -> Result<Vec<(u16, u16, Vec<u8>)>, CoreUpdateRefusal> {
+        use nv_stx_config::upgrade_record as urec;
+        let mut batch = vec![(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)];
+        if let Some(by) = by {
+            let at = super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+                .ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+            // SEAM-17 INV-MGT-07: the audit record is in the record's own batch, before the 2xx
+            // SEAM-18 INV-TEL-02: no 2xx unless the record's A1 audit event is durable with it
+            let audit =
+                super::upgrade_audit::audit_record(node, at, by, record, mode).map_err(|e| {
+                    tracing::warn!(error = %e, "core upgrade: no audit record; nothing journalled");
+                    CoreUpdateRefusal::Code(err::ERR_INTERNAL)
+                })?;
+            batch.push(audit);
+        }
+        Ok(batch)
+    }
+
+    /// The dependency digests `owner`'s own upload sessions supply to a staging verification, the "or supplied" of
+    /// SEAM-19 §3.15 step 7 (rulings R1 and R2 of the XO and the seam's co-owner). A session other than `except` counts
+    /// only when all of these hold:
+    /// - it is `verified`: an open, completing, failed, aborted or expired session never supplies anything;
+    /// - it belongs to `owner`: another principal's session counts as absent, like an absent one;
+    /// - it is not past its expiry, which a verified session keeps until it is forgotten;
+    /// - it is bound to the node's mode and epoch now, and the record it staged as is still eligible (a
+    ///   development-verified one only in its own development epoch);
+    /// - its artifact's `0x8030` record is still served.
+    ///
+    /// The digest is the session's verified one, never the reservation's expected digest, so step 7's exact-digest
+    /// match sees only what was verified. Supplying installs nothing (INV-DEP-07, in prose): this set is computed per
+    /// request, passed in a copy of the platform facts, and never joins `PackageHost.platform`, the installed basis the
+    /// node view and the footprint report show. Called under `inner`; the mode is read after it (crate::devmode "Lock
+    /// order").
+    fn supplied_dependencies(
+        &self,
+        inner: &Inner,
+        owner: PrincipalId,
+        except: &str,
+    ) -> Vec<ArtifactDigest> {
+        let now = self.now_ms();
+        let mode = self.mode_now();
+        let mut out: Vec<ArtifactDigest> = inner
+            .sessions
+            .iter()
+            .filter(|(id, u)| {
+                id.as_str() != except
+                    && u.owner == owner
+                    && u.state == UploadState::Verified
+                    && now < u.expires_ms
+                    && u.bound.is_some()
+                    && u.bound == mode
+                    && u.staged_as.is_some_and(|(m, e)| eligible(m, e, mode))
+            })
+            .filter_map(|(_, u)| u.verification.as_ref().map(|v| v.artifact_digest))
+            .filter(|d| inner.staged.contains_key(&d.0))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Re-checks a staged outcome's dependencies under `inner`, just before its verified outcome is journalled: the
+    /// verifier ran without the lock, so a supplying session may have been deleted, aborted or expired meanwhile. Each
+    /// declared dependency must still be installed or in `supplied` (computed under this lock); otherwise the outcome
+    /// is `DEP_DEPENDENCY_MISSING` at step 7, and a tree this verification created is removed unless an eligible
+    /// record already serves it (INV-DEP-13, in prose).
+    fn recheck_supplied(
+        &self,
+        s: Staged,
+        supplied: &[ArtifactDigest],
+        staged: &HashMap<[u8; 32], StagedArtifactRecord>,
+    ) -> Result<Staged, UploadFailure> {
+        let missing = s.verified.manifest.dependencies.iter().find(|d| {
+            !ArtifactDigest::from_str(&d.artifact_digest).is_ok_and(|x| {
+                self.platform.installed_dependencies.contains(&x) || supplied.contains(&x)
+            })
+        });
+        let Some(d) = missing else {
+            return Ok(s);
+        };
+        let digest = s.verified.artifact_digest;
+        let recorded = staged
+            .get(&digest.0)
+            .is_some_and(|r| eligible(r.mode, r.development_epoch, self.mode_now()));
+        if s.created && !recorded {
+            let _ = fs::remove_dir_all(self.staged.join(digest.to_string()));
+        }
+        tracing::warn!(
+            f.artifact_digest = %digest,
+            f.dependency = %d.name,
+            "package staging: a supplied dependency is gone before the outcome is journalled"
+        );
+        Err(UploadFailure {
+            code: name(dep::DEP_DEPENDENCY_MISSING),
+            step: Some(7),
+            detail: d.name.clone(),
+        })
     }
 
     /// The card's core-upgrade sources (WP-D1-03 task 1, `crate::upgrade::sources`): this store's admitted platform
@@ -1694,6 +1992,88 @@ impl PackageHost {
     /// The node and footprint host the channel's `GET /v1/system/config` reads (set once, at agent start).
     pub(crate) fn set_channel_config(&self, c: ChannelConfig) {
         let _ = self.channel_config.set(c);
+    }
+
+    /// The hosted provider supervisors' statuses by instance (S2.2 task 5d-a), set once after they start.
+    pub(crate) fn set_providers(
+        &self,
+        statuses: Vec<(&'static str, super::providers::ProviderStatus)>,
+    ) {
+        let _ = self.providers.set(statuses);
+    }
+
+    /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
+    /// `RevocationFloor`); `None` when the manifest is gone, unreadable or holds no `u32` `security_version`. Callers
+    /// fail closed on `None`.
+    pub(crate) fn release_security_version(&self, digest: &ArtifactDigest) -> Option<u32> {
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        u32::try_from(manifest.get("security_version")?.as_u64()?).ok()
+    }
+
+    /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
+    /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
+    pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {
+        self.providers
+            .get()?
+            .iter()
+            .find(|(i, _)| *i == instance)
+            .and_then(|(_, s)| s.running_release())
+    }
+
+    /// Whether any hosted provider has a session up from release `digest` (S2.2 task 5c-1, "mapped"; it holds even
+    /// after the installation that started it is gone).
+    pub(crate) fn release_running(&self, digest: &[u8; 32]) -> bool {
+        self.providers.get().is_some_and(|ps| {
+            ps.iter()
+                .any(|(_, s)| s.running_release().as_ref() == Some(digest))
+        })
+    }
+
+    /// Whether `instance` is removed (S2.2 task 5d-a, condition 2: the supervisor start set leaves it out): its current
+    /// installation ([`super::installations::current_installation`]) is removed, or, when none of its installations
+    /// was ever active, every one of them is. Removing a failed or a replaced installation leaves the instance's
+    /// current one running. A record that does not decode counts as removed (fail closed: nothing starts what may be
+    /// removed); an instance with no record is not removed.
+    pub(crate) fn instance_removed(&self, instance: &str) -> bool {
+        use nv_stx_config::installation_record::InstallationState;
+        let Ok(j) = self.journal.lock() else {
+            return true;
+        };
+        let Ok(records) = super::installations::indexed_records(j.frames()) else {
+            return true;
+        };
+        let mine: Vec<_> = records
+            .iter()
+            .map(|(_, r)| r)
+            .filter(|r| r.instance.as_str() == instance)
+            .collect();
+        let removed = |id| {
+            mine.iter()
+                .rev()
+                .find(|r| r.installation_id == id)
+                .is_some_and(|r| r.state == InstallationState::Removed)
+        };
+        match super::installations::current_installation(mine.iter().copied(), instance) {
+            Some((current, _)) => removed(current),
+            None => !mine.is_empty() && mine.iter().all(|r| removed(r.installation_id)),
+        }
+    }
+
+    /// Whether `instance` is revoked (the XO's security ruling: a revoked installation never starts at boot, so the
+    /// supervisor start set leaves it out): [`super::installations::instance_revoked`] over the journal's `0x8032`
+    /// records, read once at start like [`Self::instance_removed`]. A journal that cannot be read, or a record that does
+    /// not decode, counts as revoked (fail closed: nothing starts what may be revoked); an instance with no record is
+    /// not revoked.
+    pub(crate) fn instance_revoked(&self, instance: &str) -> bool {
+        let Ok(j) = self.journal.lock() else {
+            return true;
+        };
+        let Ok(records) = super::installations::indexed_records(j.frames()) else {
+            return true;
+        };
+        let all: Vec<_> = records.iter().map(|(_, r)| r).collect();
+        super::installations::instance_revoked(&all, instance)
     }
 
     /// See [`Self::set_channel_config`].
@@ -2195,11 +2575,8 @@ impl PackageHost {
                 tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package staging: no 0x8030 record");
                 failed(err::ERR_INTERNAL, "the 0x8030 record breaks its rules")
             })?;
-            batch.push((
-                staged_rec::RECORD_TYPE,
-                staged_rec::PAYLOAD_VERSION,
-                payload,
-            ));
+            // the version is the record's own: a staged record is version 1 (only `removed` is ever version 2)
+            batch.push((staged_rec::RECORD_TYPE, rec.payload_version(), payload));
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
@@ -2375,6 +2752,18 @@ impl PackageHost {
             .map(|u| u.reservation.artifact_kind)
     }
 
+    /// The kind of the served staged artifact `digest` when `owner` staged it (S2.2 task 5c fix: the console
+    /// channel's staged removal takes the group its upload chose by kind); `None` for another owner's, an unknown or a
+    /// malformed digest, which the route answers with the concealed 404.
+    pub(crate) fn staged_kind(&self, owner: PrincipalId, digest: &str) -> Option<ArtifactKind> {
+        let d = ArtifactDigest::from_str(digest).ok()?;
+        self.lock()
+            .staged
+            .get(&d.0)
+            .filter(|r| r.owner == owner)
+            .map(|r| r.kind)
+    }
+
     /// `POST .../uploads`.
     fn reserve(&self, owner: PrincipalId, key: &str, body: &[u8]) -> Answer {
         let refuse = |r: Refusal| Answer::Refused(r);
@@ -2436,12 +2825,7 @@ impl PackageHost {
         if inner.sessions.len() >= MAX_SESSIONS {
             self.forget_settled(&mut inner);
         }
-        let reserved: u64 = inner
-            .sessions
-            .values()
-            .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
-            .map(|u| u.reservation.total_size)
-            .sum();
+        let (reserved, _) = reserved_against_budget(&inner);
         // `after_change`, not `no`: the refusal clears after a change. The byte sum frees when an open session
         // completes, aborts or expires. The session count frees when a session settles and is forgotten (above), and a
         // live verified one frees at its expiry or DELETE. So the answer is ERR_RESERVE_EXHAUSTED. A reservation
@@ -2522,6 +2906,16 @@ impl PackageHost {
         inner.keys.insert(idem, (digest, id.clone()));
         inner.sessions.insert(id, u);
         answer
+    }
+
+    /// The node's staging reservations (SEAM-17 owner ruling G1-R2): the enforced staging budget, and the bytes and
+    /// session count [`reserved_against_budget`] gives after the same expiry the reserve check runs first, read under
+    /// one lock, so the view is the state a reserve would be checked against.
+    pub(crate) fn reservations(&self) -> (NonZeroU64, u64, usize) {
+        let mut inner = self.lock();
+        self.expire(&mut inner);
+        let (bytes, sessions) = reserved_against_budget(&inner);
+        (self.staging_budget, bytes, sessions)
     }
 
     /// `GET .../uploads/{id}`.
@@ -2853,12 +3247,22 @@ impl PackageHost {
 
     /// Verifies the complete upload `id` and settles its session.
     fn verify(&self, id: &str) {
-        let Some(reservation) = self.lock().sessions.get(id).map(|u| u.reservation.clone()) else {
+        // the reservation, its owner and the dependencies the owner's sessions supply, read under one lock
+        let first = {
+            let inner = self.lock();
+            inner.sessions.get(id).map(|u| {
+                let supplied = self.supplied_dependencies(&inner, u.owner, id);
+                (u.reservation.clone(), u.owner, supplied)
+            })
+        };
+        let Some((reservation, owner, supplied)) = first else {
             return;
         };
-        let outcome = self.verify_and_stage(id, &reservation);
+        let outcome = self.stage_with(id, &reservation, &supplied);
         let _ = fs::remove_dir_all(self.dir_of(id));
         let mut inner = self.lock();
+        // check, then use: the supplied set again, under the lock the verified outcome is journalled under
+        let supplied_now = self.supplied_dependencies(&inner, owner, id);
         let Inner {
             sessions,
             staged,
@@ -2868,6 +3272,9 @@ impl PackageHost {
         let Some(u) = sessions.get_mut(id) else {
             return;
         };
+        // a dependency supplied when the verifier ran must still be supplied now (SEAM-19 §3.15 step 7); if not, the
+        // outcome takes the failed path below
+        let outcome = outcome.and_then(|s| self.recheck_supplied(s, &supplied_now, &*staged));
         // the upload's bytes are gone, so an unjournalled outcome leaves nothing a restart could resume; a verified
         // outcome that is not durable is never shown as verified
         let outcome = match outcome {
@@ -2918,10 +3325,23 @@ impl PackageHost {
         }
     }
 
+    /// [`PackageHost::stage_with`] with nothing supplied.
+    #[cfg(test)]
     fn verify_and_stage(
         &self,
         id: &str,
         reservation: &UploadReservation,
+    ) -> Result<Staged, UploadFailure> {
+        self.stage_with(id, reservation, &[])
+    }
+
+    /// Verifies the complete upload `id` and stages its tree; `supplied` is what the requester's own sessions supply
+    /// ([`PackageHost::supplied_dependencies`]).
+    fn stage_with(
+        &self,
+        id: &str,
+        reservation: &UploadReservation,
+        supplied: &[ArtifactDigest],
     ) -> Result<Staged, UploadFailure> {
         let internal = |detail: &str| UploadFailure {
             code: name(err::ERR_INTERNAL),
@@ -2942,10 +3362,19 @@ impl PackageHost {
         // SEAM-19 INV-DEP-14: the mode comes only from the persisted node mode (Development { epoch } only in
         // Development), never from the request; journal_verified re-checks the epoch before the outcome is durable
         let mode = self.admission_mode();
+        // For this verification only, the verifier's `installed_dependencies` holds the node's installed set together
+        // with what the requester's own verified sessions supply (SEAM-19 §3.15 step 7 "or supplied"); the verifier
+        // keeps the field's name. `self.platform` stays the installed basis, which nothing here changes
+        let mut platform = self.platform.clone();
+        for d in supplied {
+            if !platform.installed_dependencies.contains(d) {
+                platform.installed_dependencies.push(*d);
+            }
+        }
         let policy = VerificationPolicy {
             mode,
             trust: trust.as_ref(),
-            platform: &self.platform,
+            platform: &platform,
             // ruling R2: staging checks the platform release's host ABIs (a worker plugin stages on a core-only node)
             abi_basis: self.abi_basis(),
             staging_budget_bytes: self.staging_budget.get(),
@@ -3223,8 +3652,10 @@ fn reservation_modes(
 }
 
 /// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still
-/// names it) is never served; a record that names no digest is skipped with a warning. Returns the served records and
-/// every digest any record names (whose trees the store keeps).
+/// names it) is never served; a record that names no digest is skipped with a warning. A digest whose last record is
+/// `removed` (S2.2 task 5c, [`staged_remove`]) is neither served nor kept, so its tree is removed at start; a later
+/// `staged` record of it (a re-upload) serves it again. Returns the served records and every digest whose tree the
+/// store keeps.
 fn fold_staged<'a>(
     frames: impl IntoIterator<Item = &'a Frame>,
 ) -> (HashMap<[u8; 32], StagedArtifactRecord>, HashSet<[u8; 32]>) {
@@ -3235,7 +3666,11 @@ fn fold_staged<'a>(
     {
         match staged_rec::decode(&f.payload, f.payload_version) {
             Ok(rec) => {
-                if !matches!(last.get(&rec.artifact), Some(None)) {
+                if matches!(last.get(&rec.artifact), Some(None)) {
+                    // never served again once a record of it did not decode
+                } else if rec.staged_state == StagedState::Removed {
+                    last.remove(&rec.artifact);
+                } else {
                     last.insert(rec.artifact, Some(rec));
                 }
             }
@@ -3303,6 +3738,7 @@ fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord>
         upload_id: u.upload_id,
         owner: u.owner,
         release_id: m.release_id.clone(),
+        removal: None,
     })
 }
 
@@ -3583,6 +4019,7 @@ pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
 }
 
 pub(crate) mod staged_manifest;
+pub(crate) mod staged_remove;
 
 #[cfg(test)]
 mod tests;

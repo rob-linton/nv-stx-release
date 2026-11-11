@@ -438,8 +438,9 @@ fn pinned_manifest_checks_like_the_verified_one() {
 }
 
 /// SEAM-19 §3.16 and INV-DEP-49 (XO ruling on #1318 M1): in /usr/lib/systemd/system/ only the producer's unit types.
-/// The producer ships `nv-stx-provider@.socket` since #1383 (§3.9 core-list text owed), so `.socket` is one of them; a timer, a
-/// mount, a drop-in directory and a unit with an empty stem stay refused.
+/// The producer ships `nv-stx-provider@.socket` since #1383 (§3.9 core-list text owed), so that one socket unit is one of
+/// them. DENY: any other socket name (another `nv-stx-*.socket`, an instance of the template), a timer, a mount, a drop-in
+/// directory and a unit with an empty stem stay refused.
 #[test]
 fn only_the_producers_unit_types_are_installed() {
     let base: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
@@ -467,6 +468,9 @@ fn only_the_producers_unit_types_are_installed() {
         ".service",
         ".socket",
         "nv-stx-x",
+        "nv-stx-x.socket",
+        "nv-stx-provider@cp-023.socket",
+        "nv-stx-provider-mgmt@.socket",
     ] {
         let (code, detail) = code_and_detail(core_deb(&base, vec![unit(name)]));
         assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{name}: {detail}");
