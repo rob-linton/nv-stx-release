@@ -8853,6 +8853,7 @@ fn blind_delete_script(s: &StorageId, d: &Arc<Double>, seen: BlindSeen) -> Scrip
                                     public_version_id: Vec::new(),
                                     etag: Vec::new(),
                                     commit_id: vec![0x7D; 16],
+                                    delete_marker: false,
                                 })),
                             }),
                             audit: Some(px::AuditEvidence {
