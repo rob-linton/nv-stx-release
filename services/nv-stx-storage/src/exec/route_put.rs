@@ -295,6 +295,16 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         out
     }
 
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = multipart::commit_part_ordered(self.0, req).await;
+        t.end("cp019.commit_part", out.is_ok());
+        out
+    }
+
     async fn reconcile(
         &self,
         ctx: &RequestContext,
@@ -410,6 +420,13 @@ impl MdBackground {
 impl Publish for MdBackground {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        self.port().commit_part_ordered(req).await
     }
 
     async fn reconcile(
@@ -753,9 +770,13 @@ where
             // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
             // its place), then the PUT is a key writer on the normal path below (fence: orders after the key's earlier
             // answered publications) and takes two-sync once
+            // q87 MP1: or a part whose upload the view did not find Initiated (or another checksum algorithm): its
+            // two-sync commit refuses it as before (not a pre-TSO head, so not counted as one)
             Early::Normal => {
                 drop(slot);
-                bench.ack.pre_tso_two_sync();
+                if !put.is_part() {
+                    bench.ack.pre_tso_two_sync();
+                }
             }
             // S6.25 slice 1 item 1: a writer lock on the key at this PUT's T; the slot is dropped (nothing published,
             // its place released), then the PUT is a key writer on the normal path below, whose publication guard

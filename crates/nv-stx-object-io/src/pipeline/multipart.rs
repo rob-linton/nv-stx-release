@@ -157,7 +157,8 @@ pub struct PartCommitRequest<'a> {
 /// A committed part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartOutcome {
-    /// The part generation committed: 1, or the replaced part's + 1.
+    /// The part generation committed: 1, or the replaced part's + 1; an order-ruled part's
+    /// ([`commit_part_ordered`]) is its order stamp.
     pub part_generation: u64,
     /// The commit timestamp.
     pub commit_ts: u64,
@@ -466,6 +467,44 @@ pub async fn commit_part<Md: MetadataAuthority>(
     md: &Md,
     req: &PartCommitRequest<'_>,
 ) -> Result<PartOutcome, NvStxError> {
+    commit_part_with(md, req, false).await.map(|(o, _)| o)
+}
+
+/// What an order-ruled part commit ([`commit_part_ordered`]) did with its part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartFate {
+    /// The part row now names this part (its `part_generation` is its order stamp).
+    Stored,
+    /// A part of this number with a later or equal order stamp is stored: only the marker committed, and this part's
+    /// records are unreferenced staging (CP-017's).
+    Superseded,
+    /// The upload is absent, another key's, or no longer `Initiated` (aborted or completed before this publication):
+    /// only the marker committed, the part is never visible, and its records are unreferenced staging (CP-017's).
+    Orphaned,
+}
+
+/// q87 MP1, one-sync UploadPart (answered before this publication): [`commit_part`] ruled by order, never by arrival.
+/// The part's `part_generation` is its order stamp `staged.committed_at_ns` (a raw TSO, `uploaded_ns`), and it
+/// replaces a stored part of its number only when that stamp is later than the stored one, so a re-uploaded part wins
+/// by its order whichever publication lands first. An answered part is never refused for what changed after its answer:
+/// an upload no longer `Initiated` makes it [`PartFate::Orphaned`], a later stored part [`PartFate::Superseded`]; both
+/// commit the marker alone, so the publication settles and is never retried.
+///
+/// # Errors
+/// As [`commit_part`], less the upload's concealed miss and the checksum-algorithm mismatch (both are
+/// [`PartFate::Orphaned`]: checked before the answer, they can only be found here after it).
+pub async fn commit_part_ordered<Md: MetadataAuthority>(
+    md: &Md,
+    req: &PartCommitRequest<'_>,
+) -> Result<(PartOutcome, PartFate), NvStxError> {
+    commit_part_with(md, req, true).await
+}
+
+async fn commit_part_with<Md: MetadataAuthority>(
+    md: &Md,
+    req: &PartCommitRequest<'_>,
+    by_order: bool,
+) -> Result<(PartOutcome, PartFate), NvStxError> {
     let staged = req.staged;
     // SEAM-05 INV-IO-19: the part is committed only for the verdict matched to this commit and length (G12), with the
     // publication's namespace, security-domain and record checks
@@ -506,6 +545,7 @@ pub async fn commit_part<Md: MetadataAuthority>(
     let key = &staged.put.key;
     let marker = marker(bucket, key, staged.put.generation, staged.commit_id);
     let mut part_generation = 0u64;
+    let mut fate = PartFate::Stored;
     let site = Site {
         op: "upload_part",
         upload: req.upload_id,
@@ -521,11 +561,26 @@ pub async fn commit_part<Md: MetadataAuthority>(
         // reader of a part reads its upload first and refuses one that is not Initiated (S3 says the same of parts in
         // flight during an Abort). A part that begins after the Abort or Complete commits is refused. A re-upload
         // locks the upload below.
-        let upload = initiated_upload(txn, &upload_key, key, UploadRead::Snapshot).await?;
+        // every attempt decides afresh (a conflict retry re-reads everything)
+        fate = PartFate::Stored;
+        part_generation = 0;
+        let upload = match initiated_upload(txn, &upload_key, key, UploadRead::Snapshot).await {
+            Ok(u) => u,
+            // q87 MP1: an answered part whose upload closed before its publication is an orphan, never a failure
+            Err(e) if by_order && e.code() == err::ERR_CONCEALED_NOT_FOUND => {
+                fate = PartFate::Orphaned;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         // a part whose checksum names another algorithm than the upload requested at Create is refused, never stored
         // under the upload (S3: the upload's checksum type is fixed at Create)
         let wanted = upload.record.checksum_alg;
         if req.checksum_alg != 0 && wanted != 0 && req.checksum_alg != wanted {
+            if by_order {
+                fate = PartFate::Orphaned;
+                return Ok(());
+            }
             return Err(refuse(s3::S3_CHECKSUM_MISMATCH));
         }
         let previous = txn.get_for_update::<MultipartPart>(&part_key).await?;
@@ -534,9 +589,36 @@ pub async fn commit_part<Md: MetadataAuthority>(
         // and is refused once the upload is no longer Initiated. Re-uploads are rare, so the common path stays
         // lock-free.
         if previous.is_some() {
-            initiated_upload(txn, &upload_key, key, UploadRead::ForUpdate).await?;
+            match initiated_upload(txn, &upload_key, key, UploadRead::ForUpdate).await {
+                Ok(_) => {}
+                Err(e) if by_order && e.code() == err::ERR_CONCEALED_NOT_FOUND => {
+                    fate = PartFate::Orphaned;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if by_order {
+            // q87 MP1: the part generation is the order stamp, and the later stamp wins whatever lands first
+            if let Some(p) = &previous {
+                if p.record.part_number != u32::from(req.part_number) {
+                    tracing::error!(
+                        request_id = %staged.ctx.request_id(),
+                        origin = ORIGIN,
+                        "io.multipart: a stored part names another part number than its key; refused"
+                    );
+                    return Err(refuse(io::IO_INTEGRITY_FAILURE));
+                }
+                if p.record.part_generation >= uploaded_ns {
+                    fate = PartFate::Superseded;
+                    part_generation = uploaded_ns;
+                    return Ok(());
+                }
+            }
         }
         let (generation, base) = match &previous {
+            Some(p) if by_order => (uploaded_ns, Some(p.revision)),
+            None if by_order => (uploaded_ns, None),
             None => (1, None),
             Some(p) => {
                 // SEAM-03 INV-MD-38: a stored part body names the part number of the key it is stored under
@@ -591,10 +673,13 @@ pub async fn commit_part<Md: MetadataAuthority>(
         Ok(())
     })
     .await?;
-    Ok(PartOutcome {
-        part_generation,
-        commit_ts,
-    })
+    Ok((
+        PartOutcome {
+            part_generation,
+            commit_ts,
+        },
+        fate,
+    ))
 }
 
 /// The smallest non-final part (MVP §8 L578; SEAM-05 §3.17 limits).

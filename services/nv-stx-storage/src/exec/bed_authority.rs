@@ -17,8 +17,9 @@
 //! bed file's in a `bed-config-source` build, the signed catalog's (`ProductStandIns`) in a product one (P3b-2 S4).
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, HeadOrder, KeyLock, ObjectPrime, exec_facts_of, read_exec_facts,
-    read_exec_facts_at, read_exec_facts_held, read_put_facts_at,
+    ExecFacts, GetHints, HeadOrder, KeyLock, ObjectPrime, PartUploadFacts, exec_facts_of,
+    read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_part_facts_at,
+    read_put_facts_at,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -133,6 +134,36 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             ts,
             order,
             lock,
+        ))
+    }
+
+    /// [`Self::view_at`] for a one-sync UploadPart of `upload` under `key` (q87 MP1): also the upload, read in the same
+    /// snapshot at the part's `T` (`None` when it is absent, another key's, not `Initiated` or does not read: the part
+    /// then takes two-sync, whose commit refuses it as before).
+    ///
+    /// # Errors
+    /// As [`Self::view`].
+    pub(crate) async fn view_for_part(
+        &self,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: BucketId,
+        key: &nv_stx_types::name::ObjectKey,
+        upload: nv_stx_types::id::UploadId,
+    ) -> Result<(ExecView, Option<u64>, Option<PartUploadFacts>), ReadFailed> {
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
+        if !peer.authorizes(&scope.namespace) {
+            return Ok((ExecView::empty(scope, peer, peer_admission), None, None));
+        }
+        let (facts, ts, upload) =
+            read_part_facts_at(&self.store, &self.stand_ins, &scope, bucket, key, upload)
+                .await
+                .map_err(|e| read_failed(&e, &scope))?;
+        Ok((
+            ExecView::from_facts(scope, Some(bucket), peer, peer_admission, facts),
+            ts,
+            upload,
         ))
     }
 
