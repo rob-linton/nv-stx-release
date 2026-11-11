@@ -27,6 +27,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::process::{
@@ -175,6 +176,14 @@ const LANDLOCK_RULE_PATH_BENEATH: c_long = 1;
 const SECCOMP_SET_MODE_FILTER: c_long = 1;
 /// Source fds are moved at or above this number before `clone3`, so moving them onto 0-5 never clobbers one.
 const HIGH_FD: RawFd = 100;
+
+/// The spawn window: from the creation of a spawn's exec-status pipe until the parent has dropped the child's copies
+/// after clone3. A sibling cloned inside another spawn's window inherits that pipe's child end and keeps it until its
+/// own exec; if the sibling stalls before exec it keeps it until its deadline kills it, and the other spawn sees no
+/// EOF and reports a healthy child as `ExecTimeout` (`a_stalled_sibling_never_delays_a_healthy_spawn`). Every spawn of
+/// this process therefore holds this lock across its window. The child never touches it: it diverges into
+/// `child_main`. A fork or clone made outside this module is not covered.
+static SPAWN_WINDOW: Mutex<()> = Mutex::new(());
 
 fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -491,6 +500,8 @@ pub fn spawn(
         .write(true)
         .open("/dev/null")
         .map_err(|e| SpawnError::Setup(e.kind()))?;
+    // held until the child's copies are dropped below (a poisoned lock still serialises: it guards no data)
+    let window = SPAWN_WINDOW.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut err_parent, err_child) =
         UnixStream::pair().map_err(|e| SpawnError::Setup(e.kind()))?;
     let devnull_h = dup_high(devnull.as_fd())?;
@@ -544,6 +555,7 @@ pub fn spawn(
     drop((
         devnull_h, worker_h, err_h, exe_h, ruleset_h, err_child, worker_end, ruleset, devnull,
     ));
+    drop(window);
     // Bounded wait (design note §3.5 step 4): a child that stalls before exec must not block the supervisor. At the
     // deadline the child is killed through its pidfd and reaped, and no half-started worker is returned.
     let deadline = Instant::now() + plan.exec_deadline;

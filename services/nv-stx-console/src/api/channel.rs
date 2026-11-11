@@ -50,6 +50,9 @@
 //!   `delivered`. On a session with the bit, a receipt still due is sent after the first delegation change, and a
 //!   `PUT …/desired-state` hands the next one to the live session ([`Channels::send_receipt`]); the card's 200 or
 //!   refusal is stored for that revision and binding generation, an overdue or unknown outcome leaves it pending.
+//! - **Role facts** (WP-D3-29 t6b; SEAM-23 owner rulings RE-1, RE-6 of 10 November 2026). HELLO key 20.3's known
+//!   `DeploymentRole` names and key 20.4 `role_assignment` are stored on the record (`observed_roles`,
+//!   `role_assignment`, `roles_as_of_unix_ms`) in the binding write, only when they changed. Display and selection only.
 //! - **View** (R-C8): the in-memory [`Channels`] table, never persisted, feeds `channel {state, session_id?,
 //!   connected_at?}` in the registered-devices views.
 //!
@@ -95,6 +98,7 @@ use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{
     ChannelSessionId, ConsoleBindingId, DevSessionId, NodeId, OperationId, PrincipalId, RequestId,
 };
+use nv_stx_types::topology::DeploymentRole;
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::ClientCertVerifier;
 use serde::Serialize;
@@ -918,6 +922,24 @@ fn hello_revision_ok(revision: u64, d: &RegisteredDevice) -> bool {
             .is_some_and(|p| p.proposed == revision)
 }
 
+/// The role facts of `hello` (SEAM-23 owner ruling RE-1): the key 20.3 role names that are SEAM-11 `DeploymentRole`
+/// text forms, each once, in code order (a name this console does not know is left out), and key 20.4. Display and
+/// selection only (§3.7 DeviceObserved).
+pub(crate) fn hello_role_facts(hello: &Hello) -> (Vec<String>, bool) {
+    let mut roles: Vec<DeploymentRole> = hello
+        .readiness
+        .roles
+        .iter()
+        .filter_map(|r| r.role.parse::<DeploymentRole>().ok())
+        .collect();
+    roles.sort_by_key(|r| r.code());
+    roles.dedup();
+    (
+        roles.into_iter().map(|r| r.as_str().to_owned()).collect(),
+        hello.readiness.role_assignment,
+    )
+}
+
 /// The card's binding ID: equal to the one the record holds, or learned now (one durable write) when the record of this
 /// binding generation has none. A different one is `CON_BINDING_STALE`. The credential generation is checked again
 /// on the record read here (RN-6), and the first session at the current generation ends the previous generation's
@@ -956,6 +978,19 @@ fn pin_binding(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
         // T5 (§3.15.3): HELLO key 24 is the card's last accepted revision (its binding's key 19); one equal to the
         // current revision settles that revision's receipt delivered (its answer was lost), so it is not sent again
         next.desired_state_revision_seen = hello.desired_state_revision_seen;
+        // WP-D3-29 t6b (RE-1, RE-6): the card's role facts, written only when this HELLO changes them
+        let (roles, assignment) = hello_role_facts(hello);
+        if roles != d.observed_roles || assignment != d.role_assignment {
+            tracing::info!(
+                f.node_id = %d.node_id,
+                f.role_assignment = assignment,
+                f.roles = roles.len(),
+                "console: the card's HELLO changed its role facts"
+            );
+            next.observed_roles = roles;
+            next.role_assignment = assignment;
+            next.roles_as_of_unix_ms = Some(now_ms);
+        }
         if let (Some(seen), Some(s)) = (hello.desired_state_revision_seen, &d.desired)
             && seen == s.revision
             && super::desired::receipt_due(d)
@@ -2255,6 +2290,9 @@ impl Console {
             desired: None,
             desired_receipt: None,
             desired_state_revision_seen: None,
+            observed_roles: Vec::new(),
+            role_assignment: false,
+            roles_as_of_unix_ms: None,
         };
         // the redeemed authorization the device came from, as a consuming redeem leaves it; it requested every action
         // group, so these channel tests may delegate any set (the PATCH ceiling reads `requested_actions` from it)

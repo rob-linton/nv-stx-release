@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use super::cache_evict::CacheEviction;
 use super::groups::{self, DeviceGroup};
+use super::import_op::{self, ImportOperation};
 use super::sources::{self, PackageSource};
 use super::{
     REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT,
     REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_RUN, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
-    REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_OS_ACTION, REC_PACKAGE_CACHE,
-    REC_PACKAGE_SOURCE, REC_REGISTERED_DEVICE,
+    REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_IMPORT_OPERATION,
+    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -165,6 +166,20 @@ pub(crate) struct RegisteredDevice {
     /// `desired_state_revision_seen`). Absent while no HELLO carried it, and left out of the JSON while absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) desired_state_revision_seen: Option<u64>,
+    /// The roles the card's last admitted HELLO reported (key 20.3), the SEAM-11 `DeploymentRole` text forms it named
+    /// that this console knows, deduplicated, in code order (WP-D3-29 t6b; SEAM-23 owner rulings RE-1, RE-5, RE-6 of
+    /// 10 November 2026). Display and selection only, never authority (§3.7 DeviceObserved). Written when an accepted
+    /// HELLO changes it; left out of the JSON while empty, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) observed_roles: Vec<String>,
+    /// HELLO key 20.4 as last reported: whether the card has a role-assignment source (so that `observed_roles` is its
+    /// assignment). Deployment-job role eligibility keys off this field only (RE-3). Left out of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) role_assignment: bool,
+    /// When the console last stored a change of `observed_roles` or `role_assignment`, Unix milliseconds. Absent while
+    /// no HELLO reported a role fact, and left out of the JSON while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) roles_as_of_unix_ms: Option<u64>,
 }
 
 /// What became of a desired-state receipt (WP-D1-01 T5).
@@ -634,6 +649,8 @@ pub(crate) enum Rec {
     InterimAudit(AuditRecord),
     /// A package source (`0xC012`, [`sources`]).
     Source(PackageSource),
+    /// A package import operation (`0xC015`, [`import_op`]).
+    ImportOp(ImportOperation),
 }
 
 /// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
@@ -720,6 +737,7 @@ impl Rec {
             // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
             Self::Audit(_) | Self::C1(_) => None,
             Self::Source(x) => Some((REC_PACKAGE_SOURCE, serde_json::to_vec(x).ok()?)),
+            Self::ImportOp(x) => Some((REC_IMPORT_OPERATION, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -753,6 +771,11 @@ impl Rec {
             REC_DEVICE_ROLLOUT => serde_json::from_slice(payload).ok().map(Self::Rollout),
             REC_CACHE_EVICTED => CacheEviction::decode(payload).map(Self::CacheEvicted),
             REC_PACKAGE_SOURCE => serde_json::from_slice(payload).ok().map(Self::Source),
+            // a record whose state and outcome disagree is damage, never an import to show
+            REC_IMPORT_OPERATION => serde_json::from_slice::<ImportOperation>(payload)
+                .ok()
+                .filter(ImportOperation::valid)
+                .map(Self::ImportOp),
             _ => None,
         }
     }
@@ -860,6 +883,53 @@ pub(crate) struct DeploymentJob {
     /// administrator with the same body answers this job; another body is `ERR_IDEMPOTENCY_KEY_REUSED`.
     pub(crate) idempotency_key: String,
     pub(crate) request_sha256: String,
+    /// The resolved targets the create excluded, each with its reason, in resolution order (SEAM-23 §3.18.1 "Target
+    /// resolution at create", INV-CON-45; WP-D3-29 task 6). Frozen at create; left out of the JSON while empty, so a
+    /// record written before the field decodes and re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) excluded: Vec<ExcludedTarget>,
+    /// The offline-safety verdict recorded at create (SEAM-23 §3.18.3, INV-CON-27): `not_applicable` for a job whose
+    /// action affects active roles (`core_upgrade`) on a console with no cluster association; absent for `stage` and
+    /// for records written before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) offline_safety: Option<String>,
+    /// The eligible targets whose role eligibility the create could not check, each with its reason
+    /// (`roles_unreported`: the card never reported a role-assignment source), in resolution order (WP-D3-29 t6b;
+    /// SEAM-23 owner ruling RE-3, RE-7). Frozen at create; a card is never both here and in `excluded`. Not
+    /// `warnings` (§3.18.1 reserves that for the plugin-change warning). Left out of the JSON while empty, so a record
+    /// written before the field decodes and re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) target_warnings: Vec<TargetWarning>,
+    /// How many resolved targets the create excluded, written only when that is more than `excluded` lists (the list
+    /// keeps the first `MAX_LISTED_TARGETS` in resolution order, so the record stays inside one journal frame); 0,
+    /// and left out, while the list is complete.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) excluded_total: u64,
+    /// The same for `target_warnings`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) target_warnings_total: u64,
+}
+
+/// One eligible target a deployment job could not check for role eligibility at create, and why (RE-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TargetWarning {
+    /// `nd_…`.
+    pub(crate) device: String,
+    /// `roles_unreported`.
+    pub(crate) reason: String,
+}
+
+/// One resolved target a deployment job excluded at create, and why (SEAM-23 INV-CON-45: listed, never dropped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExcludedTarget {
+    /// `nd_…`.
+    pub(crate) device: String,
+    /// `target_ineligible` (not registered, removed or revoked) | `action_not_delegated` (the artifact kind's channel
+    /// group is not delegated) | `role_ineligible` (the card reported a role-assignment source and none of its roles
+    /// may execute the artifact's kind, WP-D3-29 t6b RE-3).
+    pub(crate) reason: String,
 }
 
 /// One card's rollout in a job (SEAM-23 §3.18.2; `0xC00F`).
@@ -987,6 +1057,8 @@ pub(crate) struct Enrollment {
     pub(crate) refusal_ceiling_reached: bool,
     /// The package sources, tombstones included ([`sources`]).
     pub(crate) package_sources: Vec<PackageSource>,
+    /// The live import operations, at most 64 ([`import_op`]).
+    pub(crate) import_operations: Vec<ImportOperation>,
 }
 
 impl Enrollment {
@@ -1137,6 +1209,7 @@ impl Enrollment {
             }
             Rec::CacheEvicted(x) => x.apply(&mut self.cache),
             Rec::Source(x) => sources::apply(&mut self.package_sources, x),
+            Rec::ImportOp(x) => import_op::apply(&mut self.import_operations, x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

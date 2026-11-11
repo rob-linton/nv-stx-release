@@ -244,24 +244,10 @@ pub(crate) async fn build(
         "the bed source",
         true,
     );
-    // S6.25 slice 1 replaces the interim's process-wide two-sync under writer-lock acquire (XO ruling, 9 November 2026)
-    // with the locked keys only, on ONE storage node: a one-sync PUT reads its key's lock in its permit view
-    // (`KeyLock`), and every lock transaction fences the key's answered PUTs first (`exec::serve::fenced_lock_txn`).
-    // With more than one storage node the fence reaches only this node, so the whole process stays two-sync under
-    // acquire until slice 2b; kept apart from the single-node rule above so that q90 (#1830) lifting that one keeps it
-    if one_sync_fallback.process.is_none()
-        && crate::exec::bench_ack::writer_lock_multi_node_fallback(
-            cfg.object_meta_one_sync,
-            cfg.writer_lock_acquire,
-            source.holder_count(),
-        )
-    {
-        one_sync_fallback.process = Some(format!(
-            "{} on with {} storage nodes: a lock fences only its own node's answered PUTs until S6.25 slice 2b",
-            crate::config::WRITER_LOCK_ACQUIRE_KEY,
-            source.holder_count()
-        ));
-    }
+    // S6.25 slices 1 and 2b replace the interim's process-wide two-sync under writer-lock acquire (XO ruling, 9 November
+    // 2026) with the locked keys only, on any number of storage nodes: a one-sync PUT reads its key's lock in its permit
+    // view (`KeyLock`), and every lock change fences the key's answered PUTs on this node, then drains the other nodes'
+    // windows for the bucket and checks their rows inside its transaction (`exec::writer_lock::lock_change`)
     // the private meta-plane key passes storage's own owner and mode rule (`read_identity_file`, private) before
     // CP-019's TiKV client re-opens it by path
     drop(

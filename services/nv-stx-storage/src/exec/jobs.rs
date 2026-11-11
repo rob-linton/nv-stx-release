@@ -194,6 +194,7 @@ impl Jobs {
             idempotency_key: input.idempotency.to_vec(),
             exhausted: false,
             replays: 0,
+            output_generation: Vec::new(),
         };
         let idem = JobIdempotencyKey {
             key: input.idempotency,

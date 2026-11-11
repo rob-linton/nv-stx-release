@@ -443,6 +443,13 @@ struct DeviceView {
     /// A delegation change sent to the card or waiting for it, whose answer is not stored (R-C3-2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_delegation: Option<PendingDelegation>,
+    /// The roles the card's last HELLO reported and whether it has a role-assignment source (WP-D3-29 t6b, RE-5):
+    /// display and selection only, never authority (§3.7 DeviceObserved).
+    roles: Vec<String>,
+    role_assignment: bool,
+    /// When those facts were last stored; absent while no HELLO reported one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    roles_as_of: Option<Rfc3339Millis>,
 }
 
 #[derive(Debug, Serialize)]
@@ -479,6 +486,11 @@ fn device_view(d: &RegisteredDevice, channels: &Channels) -> DeviceView {
         groups: d.groups.clone(),
         revision: d.revision(),
         pending_delegation: d.pending_delegation.clone(),
+        roles: d.observed_roles.clone(),
+        role_assignment: d.role_assignment,
+        roles_as_of: d
+            .roles_as_of_unix_ms
+            .and_then(Rfc3339Millis::from_unix_millis),
     }
 }
 
@@ -1477,6 +1489,10 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         // a new binding has accepted no receipt: the revision's receipt is due again (§3.15.3)
                         desired_receipt: None,
                         desired_state_revision_seen: None,
+                        // role facts come from the new binding's first HELLO (RE-6), never from the old record
+                        observed_roles: Vec::new(),
+                        role_assignment: false,
+                        roles_as_of_unix_ms: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,

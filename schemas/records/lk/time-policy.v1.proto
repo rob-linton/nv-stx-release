@@ -1,0 +1,62 @@
+// x-nv-stx-seam: SEAM-06
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-06 §3.15.2 `time-policy.v1`: the value body of SEAM-03 TimePolicy `0x0F` (infrastructure domain, SEAM-03
+// §3.4.5), `schema_id` 0x0603, `schema_version` 1. SEAM-06 owns the meaning of every field; SEAM-03 owns the key, the
+// §3.5 value header and the bytes rules (R4: one canonical encoding, an unknown field refused). It is the persisted,
+// quorum-backed time policy of MVP §7 L552: never node configuration. Rust: `nv_stx_metadata::records::time_state`
+// (hand-written from this file); golden cases from `tools/fixture-ref/lk_time_state.py`.
+//
+// Rules (`TimePolicy::check`):
+// - `generation` >= 1.
+// - `sources` holds 1..=16 entries with unique `id`s of 1..=64 bytes from [a-z0-9._-]; each `kind` is listed.
+//   An `nts` source names `endpoint_ref` and `trust_anchor_ref` (1..=255 bytes each); a `development_test_clock`
+//   source names neither.
+// - `min_agreeing_sources` is 1..=len(sources).
+// - `max_uncertainty_ms` 1..=60,000; `drift_bound_ppm` 1..=1,000; `sample_interval_ms` 1,000..=3,600,000;
+//   `evidence_max_age_ms` from `sample_interval_ms` to 86,400,000; `max_forward_step_ms`, `max_peer_disagreement_ms`
+//   and `block_view_max_age_ms` >= 1; `rollback_tolerance_ms` <= 60,000.
+// - `hardening` is listed (never read as a default).
+// Production (`TimePolicy::check_production`, every non-bed reader): no `development_test_clock` source and
+// `min_agreeing_sources` >= 2 (§3.15.2: 1 only in single-node development).
+syntax = "proto3";
+
+package nvstx.lk.v1;
+
+enum TimeSourceKind {
+  TIME_SOURCE_KIND_UNSPECIFIED = 0;
+  // Authenticated NTP (RFC 8915), the only kind that qualifies production time.
+  TIME_SOURCE_KIND_NTS = 1;
+  // The scripted development test clock (§3.15.6); bed and development only.
+  TIME_SOURCE_KIND_DEVELOPMENT_TEST_CLOCK = 2;
+}
+
+enum RetentionHardening {
+  RETENTION_HARDENING_UNSPECIFIED = 0;
+  RETENTION_HARDENING_BASELINE = 1;
+  RETENTION_HARDENING_STRICT = 2;
+}
+
+message TimePolicySource {
+  string id = 1;
+  TimeSourceKind kind = 2;
+  // host:port of the NTS-KE server.
+  string endpoint_ref = 3;
+  // The pinned CA bundle the NTS-KE certificate is verified against.
+  string trust_anchor_ref = 4;
+}
+
+message TimePolicy {
+  uint64 generation = 1;
+  repeated TimePolicySource sources = 2;
+  uint32 min_agreeing_sources = 3;
+  uint32 max_uncertainty_ms = 4;
+  uint32 drift_bound_ppm = 5;
+  uint32 sample_interval_ms = 6;
+  uint32 evidence_max_age_ms = 7;
+  uint32 max_forward_step_ms = 8;
+  uint32 rollback_tolerance_ms = 9;
+  uint32 max_peer_disagreement_ms = 10;
+  uint32 block_view_max_age_ms = 11;
+  RetentionHardening hardening = 12;
+}
