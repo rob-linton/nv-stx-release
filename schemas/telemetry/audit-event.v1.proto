@@ -299,6 +299,7 @@ message AuditDetails {
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
+    IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
     LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
@@ -332,6 +333,7 @@ message AuditDetails {
     ConEnrollmentExpired con_enrollment_expired = 720929;             // 0x000B0021, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
+    TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
 }
@@ -690,6 +692,17 @@ message TelAuditRefusalCeilingReached {
   uint64 ceiling = 1;                           // >= 1
 }
 
+// tel.observability.config_changed (S4.22 S1): the node's export-sink configuration replaced through
+// PUT /v1/system/observability/config, in the batch of its 0x80B0 record. Never a sink's name or endpoint (class S3).
+message TelObservabilityConfigChanged {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // the replaced configuration's generation; 0 when none existed
+  uint64 to_generation = 3;                     // > from_generation
+  string document_sha256 = 4;                   // 64 lowercase hex: SHA-256 of the new document's exact JSON bytes
+  uint32 sink_count = 5;                        // 0..=16
+  uint32 audit_sink_count = 6;                  // the sinks carrying the audit plane, <= sink_count
+}
+
 // --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---
 
 // io.object.published (SEAM-05 E11): the publication's T1 record. No object key or payload digest: the bucket is
@@ -722,6 +735,17 @@ message IoPublicationSuperseded {
   bytes commit_id = 1;                          // 16 B, SEAM-02 CommitId of the acknowledged PUT; required
   string refusal_code = 2;                      // the fence refusal's SEAM-20 code name; required
   uint32 unadmitted = 3;                        // SEAM-18 §3.7 visible loss: occurrences not admitted since the last
+}
+
+// io.object.withdrawn (S6.23 D2-2; 0x00020004, field 131076 by the SEAM-18 owner ruling of 11 November 2026): a
+// given-up one-sync PUT withdrawn by a DELETE of its key (its `Abandoned` marker, written in the transaction that
+// carries this record). No object key, as IoObjectPublished.
+message IoObjectWithdrawn {
+  bytes commit_id = 1;                          // 16 B, the withdrawn PUT's CommitId; required
+  bytes internal_generation = 2;                // 16 B, the withdrawn PUT's InternalGenerationId; required
+  bytes withdrawn_by = 3;                       // optional: absent iff a blind withdraw-only DELETE (S6.23 D2-3) made
+                                                // the withdrawal (request_id ties it to that DELETE); present, 16 B,
+                                                // the DELETE's own CommitId, never commit_id
 }
 
 // --- SEAM-16 members ---

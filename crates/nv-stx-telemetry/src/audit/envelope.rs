@@ -303,6 +303,7 @@ const DETAILS: Shape = Shape {
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
+        (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
@@ -345,6 +346,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_ENROLLMENT_EXPIRED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
+        (kinds::TEL_OBSERVABILITY_CONFIG_CHANGED, &MGT_MEMBER),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
 };
@@ -401,6 +403,7 @@ fn member_number(d: &Details) -> u32 {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
+        Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
@@ -443,6 +446,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConEnrollmentExpired(_) => kinds::CON_ENROLLMENT_EXPIRED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
+        Details::TelObservabilityConfigChanged(_) => kinds::TEL_OBSERVABILITY_CONFIG_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
 }
@@ -1233,6 +1237,23 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )
         }
         Details::TelAuditRefusalCeilingReached(c) => ensure(c.ceiling >= 1, "details.ceiling"),
+        Details::TelObservabilityConfigChanged(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(m.to_generation > m.from_generation, "details.to_generation")?;
+            ensure(
+                m.document_sha256.len() == 64
+                    && m.document_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "details.document_sha256",
+            )?;
+            // at most 16 sinks per document (SEAM-18 §3.29, `export::sink::MAX_SINKS`)
+            ensure(m.sink_count <= 16, "details.sink_count")?;
+            ensure(
+                m.audit_sink_count <= m.sink_count,
+                "details.audit_sink_count",
+            )
+        }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {
                 !matches!(
@@ -1260,6 +1281,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.public_version_id",
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::IoObjectWithdrawn(w) => {
+            ensure(id16(&w.commit_id), "details.commit_id")?;
+            ensure(id16(&w.internal_generation), "details.internal_generation")?;
+            // SEAM-18 INV-TEL-54: `withdrawn_by` is absent iff a blind withdraw-only DELETE (S6.23 D2-3) withdrew it (the
+            // request ID ties the record to that DELETE); present, it is the DELETE's own commit, never the withdrawn
+            // PUT's (the SEAM-18 owner's rule, 10 November 2026)
+            ensure(
+                w.withdrawn_by.is_empty()
+                    || (id16(&w.withdrawn_by) && w.withdrawn_by != w.commit_id),
+                "details.withdrawn_by",
+            )
         }
         Details::IoReplayRecordQuarantined(q) => {
             ensure(id16(&q.segment_id), "details.segment_id")?;
