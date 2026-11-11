@@ -185,11 +185,42 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
         let _ = self.replayed.set(replayed);
     }
 
+    /// S4.2: the same host whose broker search admits the linked CP-018 for namespaces that select exactly `release`
+    /// (`authz.cp018_provider`). `None` admits nothing, so a namespace that selects a provider stays 503
+    /// `AUZ_EVALUATOR_UNAVAILABLE` in CP-019, as before.
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[must_use]
+    pub(crate) fn with_cp018(
+        mut self,
+        release: Option<nv_stx_types::profile::ProviderRef>,
+    ) -> Self {
+        if let Some(release) = release {
+            self.adapter = self.adapter.with_authz_providers(cp018_providers(release));
+        }
+        self
+    }
+
     /// The adapter (its ports, for the bed host's tests).
     #[cfg(all(test, feature = "bed-config-source"))]
     pub(crate) fn adapter(&self) -> &LbAdapter<E, S, P, G, O, K, R, H> {
         &self.adapter
     }
+}
+
+/// S4.2: the broker's admitted authorization providers: CP-018's product evaluator exactly when the namespace's
+/// selected `ProviderRef` is `release`, and nothing for any other selection (the lb's admission rule,
+/// `pipeline::authz::admitted`). A stand-in for SEAM-16 package admission.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+pub(crate) fn cp018_providers(
+    release: nv_stx_types::profile::ProviderRef,
+) -> nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders {
+    Arc::new(move |selected: &nv_stx_types::profile::ProviderRef| {
+        // SEAM-14 INV-AUZ-62: only the exact release this storage admitted decides; never a default evaluator
+        (*selected == release).then(|| {
+            Arc::new(nv_stx_cp_018_authz::bucket_policy::ProductPolicyEvaluator)
+                as Arc<dyn nv_stx_auth::decision::AuthorizationEvaluator>
+        })
+    })
 }
 
 impl<E, S, P, G, O, K, R, H> MetaServe for MetaHost<E, S, P, G, O, K, R, H>
