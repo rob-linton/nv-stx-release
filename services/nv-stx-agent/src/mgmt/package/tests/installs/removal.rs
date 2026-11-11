@@ -877,7 +877,7 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
     assert!(!p.instance_removed(CP020.instance));
     let start = start_set(hosted, |i| p.instance_removed(i), |i| p.instance_revoked(i));
     assert!(!start(CP023.instance));
-    let ([s23, s20], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
+    let ([s23, s20, _], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
     assert!(sups.is_empty());
     assert_eq!(
         (s23.get(), s20.get()),

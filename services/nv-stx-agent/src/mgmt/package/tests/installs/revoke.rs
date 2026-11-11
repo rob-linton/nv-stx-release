@@ -926,7 +926,7 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
         |i| p.instance_removed(i),
         |i| p.instance_revoked(i),
     );
-    let ([s23, _], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
+    let ([s23, _, _], sups) = start_hosted(start, |spec| SupervisorConfig::bed(&d.0, 0, spec));
     assert!(sups.is_empty());
     assert_eq!(
         s23.get(),
