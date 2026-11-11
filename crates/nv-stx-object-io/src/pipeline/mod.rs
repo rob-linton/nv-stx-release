@@ -51,6 +51,7 @@ pub mod stage;
 pub mod tagging;
 // S4.6 slice 2: the publication coupling of a bucket's versioning (SEAM-05 destructive_gate)
 pub mod versioning;
+pub(crate) mod withdrawn_audit;
 pub mod write;
 pub mod writer_lock;
 pub mod writer_lock_events;

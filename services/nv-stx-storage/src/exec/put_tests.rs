@@ -6224,6 +6224,7 @@ mod bed_rerun {
                             now_ns: 0,
                             removed_event_id: None,
                             withdraw: &[],
+                            withdraw_ids: &[],
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
