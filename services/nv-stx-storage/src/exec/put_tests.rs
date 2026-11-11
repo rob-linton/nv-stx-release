@@ -5601,6 +5601,7 @@ mod bed_rerun {
                         quota: None,
                         hold: None,
                         part: None,
+                        complete: None,
                     }
                 }
 
@@ -5640,6 +5641,7 @@ mod bed_rerun {
                         quota: None,
                         hold: None,
                         part: None,
+                        complete: None,
                     }
                 }
             }

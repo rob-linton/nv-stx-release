@@ -1823,7 +1823,7 @@ fn a_superseded_version_with_lock_state_is_never_retired() {
 fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     use crate::pipeline::gc_handoff::{Handoff, partition};
     use crate::pipeline::multipart::tests::{
-        E1, E2, T0, head_current, ordered, plan, two_parts, upload_id,
+        E1, E2, T0, head_current, ordered, plan, plan_as, two_parts, upload_id,
     };
     use crate::pipeline::publication::tests::handoffs;
     use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
@@ -1831,7 +1831,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     let md = Mem::default();
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let second = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let second = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
     let case = Case::new(0x43, 0x83, &[5]);
     let mut p = case.req(&ctx);

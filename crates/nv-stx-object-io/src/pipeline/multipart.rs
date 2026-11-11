@@ -1407,6 +1407,15 @@ pub async fn complete_upload<Md: MetadataAuthority>(
     })
 }
 
+/// q87 MP2b: the SHA-256 of a pinned ASSEMBLY root page, as an ordered Complete records it (the carrier record's
+/// OBJECT_META `sha256`, checked again by the crash replay before it publishes).
+#[must_use]
+pub fn page_sha256(page: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&sha256(page));
+    out
+}
+
 /// q87 MP2: an upload's completion record.
 fn completion_of(
     commit_id: CommitId,
@@ -1424,6 +1433,43 @@ fn completion_of(
     }
 }
 
+/// q87 MP2 (review M1): the recorded completion of the upload whose root page lists exactly `entries` (each part's
+/// manifest, range and root digest), if any. Storage mints a fresh `ManifestId` for every Complete, so two Completes
+/// of one list never share root bytes: the parts they name are what makes one a repeat of the other. Each completion's
+/// root page is read in `txn` and must hash to its recorded digest before its entries are compared (SEAM-04
+/// INV-PF-33); a page no longer there matches nothing.
+async fn repeat_of<'u, T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    key: &ObjectKey,
+    completions: &'u [UploadCompletion],
+    entries: &[PartEntry],
+) -> Result<Option<&'u UploadCompletion>, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    for c in completions {
+        let id = <[u8; 16]>::try_from(c.manifest_id.as_slice()).map_err(|_| bad())?;
+        let manifest = ManifestId::from_bytes(id).map_err(|_| bad())?;
+        let page_key = ManifestPageKey {
+            bucket,
+            key: key.clone(),
+            manifest,
+            page: 0,
+        };
+        let Some(page) = txn.get::<ManifestPageBody>(&page_key).await? else {
+            continue;
+        };
+        let bytes = page.record.as_bytes();
+        if sha256(bytes) != c.root_sha256 {
+            return Err(bad());
+        }
+        let root = decode_manifest_page(bytes, AuthTagPolicy::Absent).map_err(|_| bad())?;
+        if matches!(&root.entries, Entries::Part(p) if p.as_slice() == entries) {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
+
 /// q87 MP2: what a one-sync Complete's read-only assembly found, before its answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompletePlan {
@@ -1434,9 +1480,12 @@ pub enum CompletePlan {
         logical_length: u64,
         etag: Vec<u8>,
     },
-    /// The upload is `Completed` by a Complete of this very list (the same root): S3's repeated Complete, answered 200
-    /// with this ETag and never published again.
-    Repeated { etag: Vec<u8> },
+    /// The upload is `Completed` by a Complete of this very list (the same parts, [`repeat_of`]): S3's repeated
+    /// Complete, answered 200 with this ETag and the generation that completion published, never published again.
+    Repeated {
+        etag: Vec<u8>,
+        generation: InternalGenerationId,
+    },
     /// More than 509 parts: the Complete takes the two-sync path (`complete_upload`), counted.
     TooManyParts,
 }
@@ -1493,22 +1542,29 @@ pub async fn plan_complete<Md: MetadataAuthority>(
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
         let a = assemble(&mut txn, req, true).await?;
-        let (page_bytes, children, _) = assembly_pages(req, a.total, a.entries)?;
         if state == UploadState::Completed {
-            // S3's repeated Complete: the same list pins the same root (its parts' manifests and digests); another
-            // list is NoSuchUpload, never a second completion
-            let digest = sha256(&page_bytes);
-            return if upload
-                .record
-                .completions
-                .iter()
-                .any(|c| c.root_sha256 == digest)
-            {
-                Ok(CompletePlan::Repeated { etag: a.etag })
-            } else {
-                Err(refuse(err::ERR_CONCEALED_NOT_FOUND))
+            // S3's repeated Complete: the same list names the same parts (manifests, ranges and digests; review M1);
+            // another list is NoSuchUpload, never a second completion
+            let repeat = repeat_of(
+                &mut txn,
+                req.bucket,
+                req.key,
+                &upload.record.completions,
+                &a.entries,
+            )
+            .await?;
+            return match repeat {
+                Some(c) => Ok(CompletePlan::Repeated {
+                    etag: a.etag,
+                    generation: <[u8; 16]>::try_from(c.generation.as_slice())
+                        .ok()
+                        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+                        .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                }),
+                None => Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
             };
         }
+        let (page_bytes, children, _) = assembly_pages(req, a.total, a.entries)?;
         if !children.is_empty() {
             return Ok(CompletePlan::TooManyParts);
         }
@@ -1591,6 +1647,30 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         generation: req.generation,
     };
     let root_sha256 = sha256(req.root_page);
+    // review M2: the pinned page is this Complete's own ASSEMBLY root (its manifest, this namespace, one level-0 page
+    // of part entries, the assembled length), never another page a caller pinned by mistake
+    let own = ctx.scope();
+    let pinned = decode_manifest_page(req.root_page, AuthTagPolicy::Absent)
+        .map_err(|_| integrity(ctx, "an acked Complete's pinned page does not decode"))?;
+    let Entries::Part(entries) = &pinned.entries else {
+        return Err(integrity(
+            ctx,
+            "an acked Complete's pinned page lists no parts",
+        ));
+    };
+    if !pinned.root
+        || !pinned.assembly
+        || pinned.page_level != 0
+        || pinned.manifest_id != *req.manifest_id.as_bytes()
+        || pinned.tenant_id != *own.tenant.as_bytes()
+        || pinned.namespace_id != *own.namespace.as_bytes()
+        || pinned.object_logical_length != req.logical_length
+    {
+        return Err(integrity(
+            ctx,
+            "an acked Complete's pinned page is not its own root",
+        ));
+    }
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
     let site = Site {
         op: "complete_ordered",
@@ -1623,11 +1703,16 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             // Complete reads its upload Initiated at its T_c, so it is earlier than the Abort's commit
             UploadState::Aborted => true,
             UploadState::Completed => {
-                if upload
-                    .record
-                    .completions
-                    .iter()
-                    .any(|c| c.root_sha256 == root_sha256)
+                // review M1: a repeat names the same parts, whatever manifest ID its own Complete minted
+                if repeat_of(
+                    txn,
+                    req.bucket,
+                    req.key,
+                    &upload.record.completions,
+                    entries,
+                )
+                .await?
+                .is_some()
                 {
                     out = (CompleteFate::Repeated, false);
                     return Ok(());
@@ -1658,13 +1743,23 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         let mut completed = upload.record.clone();
         completed.state = UploadState::Completed as i32;
         completed.abort_ts = 0;
-        if newer {
-            out = (CompleteFate::Superseded, overrode);
-            txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
-            return Ok(());
-        }
         if completed.completions.len() >= MAX_UPLOAD_COMPLETIONS {
             return Err(integrity(ctx, "an upload is at its completion bound"));
+        }
+        if newer {
+            // nv-stx8's MP2c review MED: a superseded Complete still records its completion, so the upload is never
+            // `Completed` with an empty set (which the upload-level gate keeps whole, as a pre-MP2 upload); its version
+            // is never written, so the gate finds that completion dead and reclaims the parts no live one names
+            out = (CompleteFate::Superseded, overrode);
+            completed.completions.push(completion_of(
+                req.commit_id,
+                req.generation,
+                req.order_ns,
+                req.manifest_id,
+                root_sha256.clone(),
+            ));
+            txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
+            return Ok(());
         }
         let root = ManifestRootRef {
             manifest_id: req.manifest_id.as_bytes().to_vec(),

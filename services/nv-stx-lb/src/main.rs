@@ -236,8 +236,8 @@ fn config_refused(e: &config::LbConfigError) -> u8 {
 struct Loaded {
     /// The lb's verified identity: the bed's `identity.files`, or a product build's `identity.store`.
     id: admission::Identity,
-    /// The storage session's inputs.
-    inputs: session::Inputs,
+    /// The storage sessions' inputs, one per storage target (E4b); a product start has one.
+    targets: Vec<session::Inputs>,
     /// The `lb.s3` inputs: the bed resolver's certificate, or a product build's endpoint certificate.
     listener: serve::Inputs,
     /// The S3 front end's inputs.
@@ -264,11 +264,12 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let id = loaded(cfg, start.session.uids).map_err(|e| config_refused(&e))?;
     #[cfg(feature = "provider-cp-021")]
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
-    let inputs = session::Inputs::load(cfg).map_err(|e| config_refused(&e))?;
+    // E4b: one set of inputs per storage target (node)
+    let targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
     let listener = listener_inputs(serve::Inputs::load(cfg, id.admission_ref.service.node))?;
     Ok(Loaded {
         id,
-        inputs,
+        targets,
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
@@ -347,7 +348,8 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         .map_err(|e| config_refused(&e))?;
     #[cfg(not(feature = "provider-cp-021"))]
     let _ = bundle;
-    let inputs = session::Inputs::product(cfg, anchors, storage_uid);
+    // E4b: a product start dials its one storage target
+    let targets = vec![session::Inputs::product(cfg, anchors, storage_uid)];
     let listener = listener_inputs(serve::Inputs::endpoint(
         cfg,
         id.admission_ref.service.node,
@@ -355,7 +357,7 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     ))?;
     Ok(Loaded {
         id,
-        inputs,
+        targets,
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
@@ -410,13 +412,17 @@ fn storage_account(
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let Loaded {
         id,
-        inputs,
+        targets,
         listener,
         #[cfg(feature = "provider-cp-021")]
         front,
     } = match load(cfg, start) {
         Ok(l) => l,
         Err(code) => return code,
+    };
+    // E4b: one set of inputs per storage target (node); target 0's also carries the META-only sessions
+    let Some(inputs) = targets.first() else {
+        return EXIT_SOFTWARE;
     };
     let notifier = match nv_stx_runtime::notify::Notifier::from_env() {
         Ok(n) => n,
@@ -457,7 +463,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         let mut meta_only = Vec::new();
         let ready = loop {
             let established = tokio::select! {
-                r = session::establish(&id, &inputs, &start.session) => r,
+                r = session::establish(&id, inputs, &start.session) => r,
                 () = stopped(&mut signals) => {
                     notify_stopping(&notifier);
                     tracing::info!("stop signal before the storage session formed");
@@ -481,22 +487,30 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 permit_key_generation = ?ready.permit_key_generation(),
                 "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
             );
+            // E4b: `exec_sessions` sessions on every target (target 0's first is `ready`)
             #[cfg(feature = "provider-cp-021")]
-            for _ in 1..cfg.exec_sessions {
-                match session::establish(&id, &inputs, &start.session).await {
-                    Ok(r) => more.push(r),
-                    Err(e) => {
-                        e.log("start (exec pool)");
-                        return e.exit_code();
+            for (t, ins) in targets.iter().enumerate() {
+                let n = if t == 0 { 1 } else { 0 };
+                for _ in n..cfg.exec_sessions {
+                    match session::establish(&id, ins, &start.session).await {
+                        Ok(r) => more.push((t, r)),
+                        Err(e) => {
+                            e.log("start (exec pool)");
+                            return e.exit_code();
+                        }
                     }
                 }
             }
             #[cfg(feature = "provider-cp-021")]
-            for _ in 0..meta_sessions(cfg.exec_sessions) {
-                match session::establish_as(&id, &inputs, &start.session, session::SessionKind::Meta)
+            // E4b: the META-only sessions spread over every target in turn (any node serves META once E4c lets a
+            // pool-less node do so), so one node down leaves META on the others
+            for m in 0..meta_sessions(cfg.exec_sessions) as usize {
+                let t = m % targets.len().max(1);
+                let ins = targets.get(t).unwrap_or(inputs);
+                match session::establish_as(&id, ins, &start.session, session::SessionKind::Meta)
                     .await
                 {
-                    Ok(r) => meta_only.push(r),
+                    Ok(r) => meta_only.push((t, r)),
                     Err(e) => {
                         e.log("start (META sessions)");
                         return e.exit_code();
@@ -579,32 +593,36 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 let _ = rx.wait_for(|s| *s).await;
             };
             let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
-            let mut members = vec![pipeline::exec::ExecClient::new(client.clone(), exec)];
+            let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
             let mut metas = vec![client];
+            // E4b: each session task's target, so a lost session is re-established on its own node
+            let mut task_target = vec![0];
             // each session's task on the runtime's workers (b1 GET c32: polled inline here, all 32 shared this one
             // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
             let mut tasks = vec![tokio::spawn(task)];
-            for r in more {
+            for (target, r) in more {
                 let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
-                members.push(pipeline::exec::ExecClient::new(c.clone(), e));
+                members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
                 metas.push(c);
                 tasks.push(tokio::spawn(t));
+                task_target.push(target);
             }
-            let Some(pool) = pipeline::exec::ExecPool::new(members) else {
+            let Some(pool) = pipeline::exec::ExecPool::with_targets(members) else {
                 return EXIT_SOFTWARE;
             };
-            tracing::info!(sessions = pool.len(), "exec pool serving");
+            tracing::info!(sessions = pool.len(), targets = pool.targets(), "exec pool serving");
             // META calls are spread over the META-only sessions in turn (over every session when there are none):
             // storage answers them one at a time per session
             let n_exec = pool.len();
             let shared = meta_only.is_empty();
             if !shared {
                 metas = Vec::with_capacity(meta_only.len());
-                for r in meta_only {
+                for (target, r) in meta_only {
                     // a META-only session's exec keys are never used
                     let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                     metas.push(c);
                     tasks.push(tokio::spawn(t));
+                    task_target.push(target);
                 }
             }
             tracing::info!(sessions = metas.len(), shared, "META sessions serving");
@@ -626,7 +644,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 Some(front),
                 &mut connections,
             );
-            let (me, ins, params) = (&id, &inputs, &start.session);
+            let (me, ins, params) = (&id, &targets, &start.session);
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
             // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place;
@@ -697,7 +715,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         tokio::select! {
                             r = tokio::time::timeout(
                                 SESSION_ATTEMPT_BUDGET,
-                                session::establish_as(me, ins, params, kind),
+                                session::establish_as(
+                                    me,
+                                    task_target.get(i).and_then(|t| ins.get(*t)).unwrap_or(inputs),
+                                    params,
+                                    kind,
+                                ),
                             ) => match r {
                                 Ok(Ok(r)) => break Some(r),
                                 Ok(Err(e)) => e.log("re-establish"),
