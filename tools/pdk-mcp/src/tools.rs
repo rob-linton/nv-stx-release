@@ -1,10 +1,13 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
-//! Exactly three tools write: `dev_sessions_create` and `dev_sessions_stop`, which create and stop a development session
-//! on the PDK console (`/dev/v1/sessions`, per SEAM-17 §3.18.5), and `dev_os_actions_report`, which appends an OS-action
-//! record to a session (`/dev/v1/sessions/{ds}/os-actions`, per SEAM-23 §3.20.4). That record only states what the
-//! tooling already did over SSH: the console never reaches the card for it, and the tool performs nothing on the card.
-//! Every other tool is read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
+//! Exactly eight tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
+//! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_os_actions_report`,
+//! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record` and `dev_builds_request` add a record to a
+//! session; `dev_builds_cancel` marks a build record cancelled. Those records only state what the tooling already did,
+//! or what it asks the off-card runner to do: the console never reaches a card for them, and no tool builds, captures,
+//! bootstraps or performs anything on a card. `dev_core_bootstraps_record` takes no credential: no key, password or
+//! token argument exists. Every other tool is read-only. No tool may log in, log out, change mode, deliver or reach
+//! anything over SSH.
 //! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
 //! validated, typed fields: an argument can never become an option or a second word of the command line, and no value
 //! the adapter passes can start with `-`.
@@ -35,6 +38,34 @@ const MAX_UNIT_LEN: usize = 256;
 const UNIT_PATTERN: &str = r"^[A-Za-z0-9:_.@\\][A-Za-z0-9:_.@\\-]{0,255}$";
 /// The OS actions `console dev os-actions report` records (the console's `OsActionKind` names).
 const OS_ACTIONS: [&str; 2] = ["inspect", "restart"];
+/// The largest record sequence number (bundles, core bootstraps, builds): the console's `seq` is a `u32` numbered
+/// from 1, and the CLI's text form is 1-10 digits without a leading zero, at most `u32::MAX`.
+const MAX_SEQ: u32 = u32::MAX;
+/// The one canonical `ArtifactDigest` text form (its `FromStr`): `sha256:` and 64 lowercase hex.
+const DIGEST_PATTERN: &str = "^sha256:[0-9a-f]{64}$";
+/// A source or symbol digest (the console's `valid_digest`): 64 lowercase hex.
+const HEX64_PATTERN: &str = "^[0-9a-f]{64}$";
+/// A Cargo package (the console's and the CLI's `valid_package`): 1-64 of `[A-Za-z0-9_-]`, a letter first.
+const PACKAGE_PATTERN: &str = "^[A-Za-z][A-Za-z0-9_-]{0,63}$";
+const MAX_PACKAGE_LEN: usize = 64;
+/// An OpenSSH SHA-256 host key fingerprint (the console's `valid_host_key_fingerprint`): `SHA256:` and 43 unpadded
+/// base64 characters.
+const HOST_KEY_PATTERN: &str = "^SHA256:[A-Za-z0-9+/]{43}$";
+const HOST_KEY_B64_LEN: usize = 43;
+/// A login name (the console's `valid_account`): 1-32 of `[a-z0-9_-]`, a lowercase letter or `_` first.
+const ACCOUNT_PATTERN: &str = "^[a-z_][a-z0-9_-]{0,31}$";
+const MAX_ACCOUNT_LEN: usize = 32;
+/// The console's `BootstrapVerification` names; a `verified` core names 1-8 trust anchors, a development core none.
+const VERIFIED: &str = "verified";
+const VERIFICATIONS: [&str; 2] = [VERIFIED, "not_required_development"];
+const MAX_TRUST_ANCHORS: usize = 8;
+/// The console's `BuildProfile` names.
+const BUILD_PROFILES: [&str; 2] = ["dev", "release"];
+/// `console dev bundles create`'s bounds: cards and artifacts per bundle, and the console's 16 KiB request body, which
+/// about 220 digests fill, so it binds before the 256.
+const MAX_BUNDLE_CARDS: usize = 16;
+const MAX_BUNDLE_ARTIFACTS: usize = 256;
+const MAX_CONSOLE_BODY: usize = 16 * 1024;
 
 /// The arguments a tool takes besides `profile`, and how they become argv.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,8 +74,24 @@ enum Args {
     Bare,
     /// `op_id` (required) and `wait_s` (optional): `operations show <op_id> [--wait=<n>]`.
     Operation,
-    /// `session_id` (required): `console dev sessions show|stop <ds>` and `console dev os-actions list <ds>`.
+    /// `session_id` (required): `console dev sessions show|stop <ds>` and `console dev
+    /// os-actions|artifacts|bundles|core-bootstraps|builds list <ds>`.
     Session,
+    /// `session_id` and `seq` (required): `console dev bundles|core-bootstraps|builds show <ds> <seq>` and `console dev
+    /// builds cancel <ds> <seq>`.
+    SessionSeq,
+    /// `session_id` and `artifact_digest` (required): `console dev artifacts show <ds> <digest>`.
+    SessionDigest,
+    /// `console dev artifacts record <ds> --artifact-digest … --package … --artifact-target … --abi …
+    /// [--source-digest …] [--symbol-digest …] [--build-seq …]`.
+    ArtifactRecord,
+    /// `console dev bundles create <ds> --bundle-label … [--bundle-card …]… [--bundle-artifact …]…`.
+    BundleCreate,
+    /// `console dev core-bootstraps record <ds> --host-key … --bootstrap-account … --bootstrap-artifact …
+    /// --verification … [--trust-anchor …]…`.
+    CoreBootstrapRecord,
+    /// `console dev builds request <ds> --build-package … --build-profile …`.
+    BuildRequest,
     /// `cards`, `workspace`, `operations` (required), `endpoints` and `ttl_s` (optional): `console dev sessions create
     /// --card … --workspace … --operations a,b [--endpoint-allow …]… [--ttl …]`.
     Create,
@@ -69,6 +116,36 @@ impl Args {
                 "ttl_s",
             ],
             Self::OsReport => &["profile", "session_id", "card", "action", "unit"],
+            Self::SessionSeq => &["profile", "session_id", "seq"],
+            Self::SessionDigest => &["profile", "session_id", "artifact_digest"],
+            Self::ArtifactRecord => &[
+                "profile",
+                "session_id",
+                "artifact_digest",
+                "package",
+                "target",
+                "abi",
+                "source_digest",
+                "symbol_digest",
+                "build_seq",
+            ],
+            Self::BundleCreate => &[
+                "profile",
+                "session_id",
+                "label",
+                "cards",
+                "artifact_digests",
+            ],
+            Self::CoreBootstrapRecord => &[
+                "profile",
+                "session_id",
+                "host_key_fingerprint",
+                "account",
+                "artifact_digest",
+                "verification",
+                "trust_anchors",
+            ],
+            Self::BuildRequest => &["profile", "session_id", "package", "build_profile"],
         }
     }
 }
@@ -84,6 +161,9 @@ enum Effect {
     Stop,
     /// Appends a record and changes nothing else; a repeat appends another.
     Record,
+    /// Adds a record keyed by its value and changes nothing else; a repeat answers the first record and writes nothing
+    /// (`dev_artifacts_record`: the console answers a digest the session already holds with its first record).
+    RecordOnce,
 }
 
 /// One tool: its MCP name, its fixed description, the `nv-stxctl` words it runs and the arguments it takes.
@@ -202,12 +282,172 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         args: Args::OsReport,
         effect: Effect::Record,
     },
+    ToolSpec {
+        name: "dev_artifacts_record",
+        description: "WRITES. Runs `nv-stxctl console dev artifacts record <session_id> --artifact-digest <sha256:…> \
+                      --package <package> --artifact-target <target> --abi <abi> [--source-digest <hex>] \
+                      [--symbol-digest <hex>] [--build-seq <build_seq>] --output json` (POST \
+                      /dev/v1/sessions/{session_id}/artifacts on the PDK console): RECORDS, in one of the caller's \
+                      development sessions, an artifact the off-card tooling already built. It builds, uploads and \
+                      delivers nothing and touches no card. A digest the session already holds answers its first \
+                      record and writes nothing, so a repeat is safe. Needs a console-authority profile. A session \
+                      not permitted artifacts is permission_denied (exit 4); a session that is not the caller's, \
+                      stopped or expired, or a build_seq naming no build of it, is not_found (exit 5); a build_seq \
+                      whose build already carries another digest is a conflict (exit 6). A lost answer is an error \
+                      with kind outcome_unknown (exit 12): run dev_artifacts_show to see.",
+        words: &["console", "dev", "artifacts", "record"],
+        args: Args::ArtifactRecord,
+        effect: Effect::RecordOnce,
+    },
+    ToolSpec {
+        name: "dev_artifacts_list",
+        description: "Runs `nv-stxctl console dev artifacts list <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/artifacts on the PDK console): the artifact records of one of \
+                      the caller's development sessions; another administrator's session, or none, is not_found \
+                      (exit 5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "artifacts", "list"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_artifacts_show",
+        description: "Runs `nv-stxctl console dev artifacts show <session_id> <artifact_digest> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/artifacts/{artifact_digest} on the PDK console): one artifact \
+                      record of one of the caller's development sessions; another administrator's session, or none, \
+                      is not_found (exit 5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "artifacts", "show"],
+        args: Args::SessionDigest,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_bundles_create",
+        description: "WRITES. Runs `nv-stxctl console dev bundles create <session_id> --bundle-label <label> \
+                      [--bundle-card <nd_…>]… [--bundle-artifact <sha256:…>]… --output json` (POST \
+                      /dev/v1/sessions/{session_id}/bundles on the PDK console): RECORDS a reproduction-bundle \
+                      request in one of the caller's development sessions. The bundle stays requested: nothing \
+                      captures it, and the tool touches no card. Without cards it names every card of the session. \
+                      Each call records another bundle. Needs a console-authority profile. A card the session did not \
+                      pin, or a session not permitted bundles, is permission_denied (exit 4); a session that is not \
+                      the caller's, stopped or expired, or an artifact digest the session has not recorded, is \
+                      not_found (exit 5). A lost answer is an error with kind outcome_unknown (exit 12): the bundle \
+                      may have been recorded, so run dev_bundles_list before creating another.",
+        words: &["console", "dev", "bundles", "create"],
+        args: Args::BundleCreate,
+        effect: Effect::Record,
+    },
+    ToolSpec {
+        name: "dev_bundles_list",
+        description: "Runs `nv-stxctl console dev bundles list <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/bundles on the PDK console): the reproduction-bundle records of \
+                      one of the caller's development sessions; another administrator's session, or none, is \
+                      not_found (exit 5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "bundles", "list"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_bundles_show",
+        description: "Runs `nv-stxctl console dev bundles show <session_id> <seq> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/bundles/{seq} on the PDK console): one reproduction-bundle \
+                      record; another administrator's session, or a seq naming no bundle, is not_found (exit 5). \
+                      Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "bundles", "show"],
+        args: Args::SessionSeq,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_core_bootstraps_record",
+        description: "WRITES. Runs `nv-stxctl console dev core-bootstraps record <session_id> --host-key \
+                      <host_key_fingerprint> --bootstrap-account <account> --bootstrap-artifact <sha256:…> \
+                      --verification verified|not_required_development [--trust-anchor <t>]… --output json` (POST \
+                      /dev/v1/sessions/{session_id}/core-bootstraps on the PDK console): RECORDS, in one of the \
+                      caller's development sessions, what an SSH core bootstrap already did: the card's host key \
+                      fingerprint, the login account, the core artifact and how it was verified. It performs no \
+                      bootstrap, touches no card, creates no binding and is not enrollment. It takes no credential: \
+                      no key, password or token argument exists. verified needs 1-8 trust_anchors; \
+                      not_required_development takes none. Each call records another bootstrap. Needs a \
+                      console-authority profile. A session not permitted core_bootstraps is permission_denied (exit \
+                      4); a session that is not the caller's, stopped or expired, or an artifact digest the session \
+                      has not recorded, is not_found (exit 5). A lost answer is an error with kind outcome_unknown \
+                      (exit 12): run dev_core_bootstraps_list before recording it again.",
+        words: &["console", "dev", "core-bootstraps", "record"],
+        args: Args::CoreBootstrapRecord,
+        effect: Effect::Record,
+    },
+    ToolSpec {
+        name: "dev_core_bootstraps_list",
+        description: "Runs `nv-stxctl console dev core-bootstraps list <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/core-bootstraps on the PDK console): the core-bootstrap records \
+                      of one of the caller's development sessions; another administrator's session, or none, is \
+                      not_found (exit 5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "core-bootstraps", "list"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_core_bootstraps_show",
+        description: "Runs `nv-stxctl console dev core-bootstraps show <session_id> <seq> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/core-bootstraps/{seq} on the PDK console): one core-bootstrap \
+                      record; another administrator's session, or a seq naming no record, is not_found (exit 5). \
+                      Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "core-bootstraps", "show"],
+        args: Args::SessionSeq,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_builds_request",
+        description: "WRITES. Runs `nv-stxctl console dev builds request <session_id> --build-package <package> \
+                      --build-profile dev|release --output json` (POST /dev/v1/sessions/{session_id}/builds on the \
+                      PDK console): RECORDS a build request (state requested) in one of the caller's development \
+                      sessions, for the off-card runner to move on. This tool builds nothing, produces no artifact \
+                      and touches no card. Each call records another build. Needs a console-authority profile. A \
+                      session not permitted builds is permission_denied (exit 4); a session that is not the \
+                      caller's, stopped or expired, is not_found (exit 5). A lost answer is an error with kind \
+                      outcome_unknown (exit 12): the build may have been requested, so run dev_builds_list before \
+                      requesting it again.",
+        words: &["console", "dev", "builds", "request"],
+        args: Args::BuildRequest,
+        effect: Effect::Record,
+    },
+    ToolSpec {
+        name: "dev_builds_list",
+        description: "Runs `nv-stxctl console dev builds list <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/builds on the PDK console): the build records of one of the \
+                      caller's development sessions; another administrator's session, or none, is not_found (exit \
+                      5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "builds", "list"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_builds_show",
+        description: "Runs `nv-stxctl console dev builds show <session_id> <seq> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/builds/{seq} on the PDK console): one build record; another \
+                      administrator's session, or a seq naming no build, is not_found (exit 5). Needs a \
+                      console-authority profile. Read-only.",
+        words: &["console", "dev", "builds", "show"],
+        args: Args::SessionSeq,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_builds_cancel",
+        description: "WRITES. Runs `nv-stxctl console dev builds cancel <session_id> <seq> --output json` (POST \
+                      /dev/v1/sessions/{session_id}/builds/{seq}/cancel on the PDK console): marks a requested or \
+                      running build record cancelled; a repeat answers the cancelled record unchanged. It stops no \
+                      process and touches no card. A succeeded or failed build is a conflict (exit 6); a session \
+                      that is not the caller's, stopped or expired, or a seq naming no build, is not_found (exit 5). \
+                      Needs a console-authority profile. A lost answer is an error with kind outcome_unknown (exit \
+                      12): run dev_builds_show to see.",
+        words: &["console", "dev", "builds", "cancel"],
+        args: Args::SessionSeq,
+        effect: Effect::Stop,
+    },
 ];
 
 /// The `profile` property every tool takes: an `nv-stxctl` profile name.
 const PROFILE_DESCRIPTION: &str = "The nv-stxctl profile (from $XDG_CONFIG_HOME/nv-stxctl/config.toml) to run under; \
-                                   absent means the file's default_profile. The dev_sessions_* and dev_os_actions_* \
-                                   tools need a profile of authority console.";
+                                   absent means the file's default_profile. Every dev_* tool needs a profile of \
+                                   authority console.";
 
 /// The tool named `name`, if one is served.
 pub(crate) fn find(name: &str) -> Option<&'static ToolSpec> {
@@ -223,6 +463,24 @@ fn id_schema(prefix: &str, what: &str) -> Value {
             "The {what} in its canonical SEAM-02 text form ({prefix} and 26 lowercase Crockford base32 digits)."
         ),
     })
+}
+
+/// The schema of a string matching `pattern`.
+fn pattern_schema(pattern: &str, description: &str) -> Value {
+    json!({"type": "string", "pattern": pattern, "description": description})
+}
+
+/// The schema of a record sequence number, 1 to `u32::MAX`.
+fn seq_schema(description: &str) -> Value {
+    json!({"type": "integer", "minimum": 1, "maximum": MAX_SEQ, "description": description})
+}
+
+/// The schema of an artifact digest in its one canonical text form.
+fn digest_schema(description: &str) -> Value {
+    pattern_schema(
+        DIGEST_PATTERN,
+        &format!("{description}: sha256: and 64 lowercase hex digits."),
+    )
 }
 
 impl ToolSpec {
@@ -347,10 +605,200 @@ impl ToolSpec {
                 );
                 &["session_id", "card", "action", "unit"]
             }
+            Args::SessionSeq => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "seq".to_owned(),
+                    seq_schema("The record's sequence number in the session, from 1."),
+                );
+                &["session_id", "seq"]
+            }
+            Args::SessionDigest => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "artifact_digest".to_owned(),
+                    digest_schema("The artifact's digest"),
+                );
+                &["session_id", "artifact_digest"]
+            }
+            Args::ArtifactRecord => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "artifact_digest".to_owned(),
+                    digest_schema("The artifact's digest (--artifact-digest)"),
+                );
+                props.insert(
+                    "package".to_owned(),
+                    pattern_schema(
+                        PACKAGE_PATTERN,
+                        "The Cargo package it was built from (--package): 1-64 of [A-Za-z0-9_-], a letter first.",
+                    ),
+                );
+                props.insert(
+                    "target".to_owned(),
+                    pattern_schema(
+                        NAME_PATTERN,
+                        "The target triple (--artifact-target): 1-64 of [a-z0-9._-], not starting with -.",
+                    ),
+                );
+                props.insert(
+                    "abi".to_owned(),
+                    pattern_schema(
+                        NAME_PATTERN,
+                        "The ABI (--abi): 1-64 of [a-z0-9._-], not starting with -.",
+                    ),
+                );
+                props.insert(
+                    "source_digest".to_owned(),
+                    pattern_schema(
+                        HEX64_PATTERN,
+                        "The source tree's SHA-256 (--source-digest): 64 lowercase hex digits.",
+                    ),
+                );
+                props.insert(
+                    "symbol_digest".to_owned(),
+                    pattern_schema(
+                        HEX64_PATTERN,
+                        "The symbol file's SHA-256 (--symbol-digest): 64 lowercase hex digits.",
+                    ),
+                );
+                props.insert(
+                    "build_seq".to_owned(),
+                    seq_schema(
+                        "The session's build this artifact came from (--build-seq), from 1.",
+                    ),
+                );
+                &["session_id", "artifact_digest", "package", "target", "abi"]
+            }
+            Args::BundleCreate => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "label".to_owned(),
+                    pattern_schema(
+                        NAME_PATTERN,
+                        "The bundle's label (--bundle-label): 1-64 of [a-z0-9._-], not starting with -.",
+                    ),
+                );
+                props.insert(
+                    "cards".to_owned(),
+                    json!({
+                        "type": "array",
+                        "items": id_schema("nd_", "node ID of a card the session pinned,"),
+                        "minItems": 1,
+                        "maxItems": MAX_BUNDLE_CARDS,
+                        "uniqueItems": true,
+                        "description": "The cards, 1 to 16 distinct node IDs the session pinned (one --bundle-card \
+                                        each, in this order); absent means every card of the session.",
+                    }),
+                );
+                props.insert(
+                    "artifact_digests".to_owned(),
+                    json!({
+                        "type": "array",
+                        "items": digest_schema("An artifact digest the session recorded"),
+                        "maxItems": MAX_BUNDLE_ARTIFACTS,
+                        "uniqueItems": true,
+                        "description": "The artifacts, at most 256 distinct digests the session recorded (one \
+                                        --bundle-artifact each, in this order), and fewer when the console's 16 KiB \
+                                        request body binds first (about 220).",
+                    }),
+                );
+                &["session_id", "label"]
+            }
+            Args::CoreBootstrapRecord => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "host_key_fingerprint".to_owned(),
+                    pattern_schema(
+                        HOST_KEY_PATTERN,
+                        "The card's OpenSSH SHA-256 host key fingerprint (--host-key): SHA256: and 43 unpadded \
+                         base64 characters. A fingerprint, never a key.",
+                    ),
+                );
+                props.insert(
+                    "account".to_owned(),
+                    pattern_schema(
+                        ACCOUNT_PATTERN,
+                        "The login account the bootstrap used (--bootstrap-account): 1-32 of [a-z0-9_-], a \
+                         lowercase letter or _ first.",
+                    ),
+                );
+                props.insert(
+                    "artifact_digest".to_owned(),
+                    digest_schema("The installed core package, an artifact the session recorded (--bootstrap-artifact)"),
+                );
+                props.insert(
+                    "verification".to_owned(),
+                    json!({
+                        "type": "string",
+                        "enum": VERIFICATIONS,
+                        "description": "How the core was verified (--verification): verified (then 1-8 \
+                                        trust_anchors) or not_required_development (then none).",
+                    }),
+                );
+                props.insert(
+                    "trust_anchors".to_owned(),
+                    json!({
+                        "type": "array",
+                        "items": {"type": "string", "pattern": NAME_PATTERN},
+                        "maxItems": MAX_TRUST_ANCHORS,
+                        "uniqueItems": true,
+                        "description": "The trust anchors a verified core was checked against, 1-8 distinct names \
+                                        of 1-64 [a-z0-9._-], none starting with - (one --trust-anchor each); none \
+                                        for not_required_development.",
+                    }),
+                );
+                &[
+                    "session_id",
+                    "host_key_fingerprint",
+                    "account",
+                    "artifact_digest",
+                    "verification",
+                ]
+            }
+            Args::BuildRequest => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "package".to_owned(),
+                    pattern_schema(
+                        PACKAGE_PATTERN,
+                        "The Cargo package to build (--build-package): 1-64 of [A-Za-z0-9_-], a letter first.",
+                    ),
+                );
+                props.insert(
+                    "build_profile".to_owned(),
+                    json!({
+                        "type": "string",
+                        "enum": BUILD_PROFILES,
+                        "description": "The Cargo build profile (--build-profile): dev or release. Not the \
+                                        nv-stxctl profile, which is profile.",
+                    }),
+                );
+                &["session_id", "package", "build_profile"]
+            }
         };
         let (read_only, destructive, idempotent) = match self.effect {
             Effect::Read => (true, false, true),
             Effect::Create | Effect::Record => (false, false, false),
+            Effect::RecordOnce => (false, false, true),
             Effect::Stop => (false, true, true),
         };
         json!({
@@ -429,37 +877,344 @@ impl ToolSpec {
                     },
                 }
             }
-            Args::Session => match args.get("session_id") {
-                // the ds_ form has no `/`, `.` or `-`, so it can neither reshape /dev/v1/sessions/{ds} nor be an
-                // option
-                Some(Value::String(id)) if valid_id("ds_", id) => argv.push(id.clone()),
-                Some(_) => {
-                    return Err(
-                        "session_id must be the canonical ds_ text form (ds_ and 26 base32 digits)",
-                    );
-                }
-                None => return Err("session_id is required"),
-            },
+            Args::Session => argv.push(session_arg(args)?.to_owned()),
+            Args::SessionSeq => {
+                let ds = session_arg(args)?;
+                let seq = seq_arg(args.get("seq"))
+                    .ok_or("seq must be an integer from 1 to 4294967295")?
+                    .ok_or("seq is required")?;
+                // decimal digits without a leading zero: the CLI's `seq` text form, never an option
+                argv.extend([ds.to_owned(), seq.to_string()]);
+            }
+            Args::SessionDigest => {
+                let ds = session_arg(args)?;
+                let d = string_arg(
+                    args,
+                    "artifact_digest",
+                    valid_digest,
+                    "artifact_digest must be sha256: and 64 lowercase hex digits",
+                )?
+                .ok_or("artifact_digest is required")?;
+                argv.extend([ds.to_owned(), d.to_owned()]);
+            }
             Args::Create => create_argv(args, &mut argv)?,
             Args::OsReport => os_report_argv(args, &mut argv)?,
+            Args::ArtifactRecord => artifact_record_argv(args, &mut argv)?,
+            Args::BundleCreate => bundle_create_argv(args, &mut argv)?,
+            Args::CoreBootstrapRecord => core_bootstrap_record_argv(args, &mut argv)?,
+            Args::BuildRequest => build_request_argv(args, &mut argv)?,
         }
         Ok((argv, wait))
     }
 }
 
+/// The `session_id` every session tool takes: the canonical `ds_` text form. It has no `/`, `.` or `-`, so it can
+/// neither reshape `/dev/v1/sessions/{ds}/…` nor be an option.
+fn session_arg(args: &Map<String, Value>) -> Result<&str, &'static str> {
+    string_arg(
+        args,
+        "session_id",
+        |s| valid_id("ds_", s),
+        "session_id must be the canonical ds_ text form (ds_ and 26 base32 digits)",
+    )?
+    .ok_or("session_id is required")
+}
+
+/// The string at `key`: `None` when absent, the fixed `bad` message when it is not a string passing `ok`.
+fn string_arg<'a>(
+    args: &'a Map<String, Value>,
+    key: &str,
+    ok: fn(&str) -> bool,
+    bad: &'static str,
+) -> Result<Option<&'a str>, &'static str> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) if ok(s) => Ok(Some(s.as_str())),
+        Some(_) => Err(bad),
+    }
+}
+
+/// A record sequence number: `Some(None)` when absent, `None` when it is not an integer from 1 to `u32::MAX` (so a
+/// float, a string, 0 or a negative number never passes).
+fn seq_arg(v: Option<&Value>) -> Option<Option<u32>> {
+    match v {
+        None => Some(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n >= 1)
+            .map(Some),
+    }
+}
+
+/// The one canonical `ArtifactDigest` text form: `sha256:` and 64 lowercase hex.
+fn valid_digest(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(valid_hex64)
+}
+
+/// 64 lowercase hex digits (a SHA-256).
+fn valid_hex64(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A Cargo package (the console's `valid_package`): 1-64 of `[A-Za-z0-9_-]`, a letter first, so never `-` first.
+fn valid_package(s: &str) -> bool {
+    (1..=MAX_PACKAGE_LEN).contains(&s.len())
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// An OpenSSH SHA-256 host key fingerprint (the console's `valid_host_key_fingerprint`).
+fn valid_host_key(s: &str) -> bool {
+    s.strip_prefix("SHA256:").is_some_and(|b| {
+        b.len() == HOST_KEY_B64_LEN
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    })
+}
+
+/// A login name (the console's `valid_account`): 1-32 of `[a-z0-9_-]`, a lowercase letter or `_` first.
+fn valid_account(s: &str) -> bool {
+    (1..=MAX_ACCOUNT_LEN).contains(&s.len())
+        && s.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Whether `items` holds a repeat (the console refuses a repeated card, digest or trust anchor).
+fn has_repeat(items: &[&str]) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .any(|(i, x)| items[..i].contains(x))
+}
+
+/// Checks `console dev artifacts record`'s arguments to the CLI's forms (the target and ABI narrowed so they never
+/// start with `-`) and appends `<ds> --artifact-digest <d> --package <p> --artifact-target <t> --abi <a>
+/// [--source-digest <hex>] [--symbol-digest <hex>] [--build-seq <n>]`, each option's value as the one word after it.
+fn artifact_record_argv(
+    args: &Map<String, Value>,
+    argv: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    let ds = session_arg(args)?;
+    let digest = string_arg(
+        args,
+        "artifact_digest",
+        valid_digest,
+        "artifact_digest must be sha256: and 64 lowercase hex digits",
+    )?
+    .ok_or("artifact_digest is required")?;
+    let package = string_arg(
+        args,
+        "package",
+        valid_package,
+        "package must be 1-64 of [A-Za-z0-9_-], a letter first",
+    )?
+    .ok_or("package is required")?;
+    let target = string_arg(
+        args,
+        "target",
+        valid_name,
+        "target must be 1-64 of [a-z0-9._-], not starting with -",
+    )?
+    .ok_or("target is required")?;
+    let abi = string_arg(
+        args,
+        "abi",
+        valid_name,
+        "abi must be 1-64 of [a-z0-9._-], not starting with -",
+    )?
+    .ok_or("abi is required")?;
+    let source = string_arg(
+        args,
+        "source_digest",
+        valid_hex64,
+        "source_digest must be 64 lowercase hex digits",
+    )?;
+    let symbol = string_arg(
+        args,
+        "symbol_digest",
+        valid_hex64,
+        "symbol_digest must be 64 lowercase hex digits",
+    )?;
+    let build_seq = seq_arg(args.get("build_seq"))
+        .ok_or("build_seq must be an integer from 1 to 4294967295")?;
+    argv.push(ds.to_owned());
+    argv.extend(["--artifact-digest".to_owned(), digest.to_owned()]);
+    argv.extend(["--package".to_owned(), package.to_owned()]);
+    argv.extend(["--artifact-target".to_owned(), target.to_owned()]);
+    argv.extend(["--abi".to_owned(), abi.to_owned()]);
+    if let Some(s) = source {
+        argv.extend(["--source-digest".to_owned(), s.to_owned()]);
+    }
+    if let Some(s) = symbol {
+        argv.extend(["--symbol-digest".to_owned(), s.to_owned()]);
+    }
+    if let Some(n) = build_seq {
+        argv.extend(["--build-seq".to_owned(), n.to_string()]);
+    }
+    Ok(())
+}
+
+/// Checks `console dev bundles create`'s arguments to the CLI's bounds (the label narrowed so it never starts with `-`)
+/// and appends `<ds> --bundle-label <l> [--bundle-card <nd>]… [--bundle-artifact <d>]…`.
+fn bundle_create_argv(
+    args: &Map<String, Value>,
+    argv: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    let ds = session_arg(args)?;
+    let label = string_arg(
+        args,
+        "label",
+        valid_name,
+        "label must be 1-64 of [a-z0-9._-], not starting with -",
+    )?
+    .ok_or("label is required")?;
+    // absent leaves the console's default, every card of the session; present names 1 to 16
+    let cards = match args.get("cards") {
+        None => None,
+        v => Some(
+            strings(v, 1, MAX_BUNDLE_CARDS, |s| valid_id("nd_", s)).ok_or(
+                "cards must be an array of 1 to 16 node IDs in the canonical nd_ text form",
+            )?,
+        ),
+    };
+    if cards.as_deref().is_some_and(has_repeat) {
+        return Err("cards must be distinct");
+    }
+    let digests = match args.get("artifact_digests") {
+        None => Vec::new(),
+        v => strings(v, 0, MAX_BUNDLE_ARTIFACTS, valid_digest).ok_or(
+            "artifact_digests must be an array of at most 256 digests, each sha256: and 64 lowercase hex digits",
+        )?,
+    };
+    if has_repeat(&digests) {
+        return Err("artifact_digests must be distinct");
+    }
+    // the CLI's own body check: the body it would send must fit the console's 16 KiB request bound
+    let mut body = Map::new();
+    body.insert("label".to_owned(), json!(label));
+    if let Some(c) = &cards {
+        body.insert("cards".to_owned(), json!(c));
+    }
+    body.insert("artifact_digests".to_owned(), json!(digests));
+    if Value::Object(body).to_string().len() > MAX_CONSOLE_BODY {
+        return Err(
+            "the request body would exceed the console's 16 KiB bound: name fewer artifact_digests",
+        );
+    }
+    argv.push(ds.to_owned());
+    argv.extend(["--bundle-label".to_owned(), label.to_owned()]);
+    for c in cards.unwrap_or_default() {
+        argv.extend(["--bundle-card".to_owned(), c.to_owned()]);
+    }
+    for d in digests {
+        argv.extend(["--bundle-artifact".to_owned(), d.to_owned()]);
+    }
+    Ok(())
+}
+
+/// Checks `console dev core-bootstraps record`'s arguments to the CLI's forms (the trust anchors narrowed so they never
+/// start with `-`) and appends `<ds> --host-key <fp> --bootstrap-account <a> --bootstrap-artifact <d> --verification
+/// <v> [--trust-anchor <t>]…`. No argument is a credential: the record never holds one.
+fn core_bootstrap_record_argv(
+    args: &Map<String, Value>,
+    argv: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    let ds = session_arg(args)?;
+    let host_key = string_arg(
+        args,
+        "host_key_fingerprint",
+        valid_host_key,
+        "host_key_fingerprint must be SHA256: and 43 unpadded base64 characters",
+    )?
+    .ok_or("host_key_fingerprint is required")?;
+    let account = string_arg(
+        args,
+        "account",
+        valid_account,
+        "account must be 1-32 of [a-z0-9_-], a lowercase letter or _ first",
+    )?
+    .ok_or("account is required")?;
+    let digest = string_arg(
+        args,
+        "artifact_digest",
+        valid_digest,
+        "artifact_digest must be sha256: and 64 lowercase hex digits",
+    )?
+    .ok_or("artifact_digest is required")?;
+    let verification = match args.get("verification") {
+        Some(Value::String(v)) => VERIFICATIONS
+            .into_iter()
+            .find(|k| *k == v.as_str())
+            .ok_or("verification must be verified or not_required_development")?,
+        Some(_) => return Err("verification must be verified or not_required_development"),
+        None => return Err("verification is required"),
+    };
+    let anchors = match args.get("trust_anchors") {
+        None => Vec::new(),
+        v => strings(v, 0, MAX_TRUST_ANCHORS, valid_name).ok_or(
+            "trust_anchors must be an array of at most 8 names, each 1-64 of [a-z0-9._-], not starting with -",
+        )?,
+    };
+    if has_repeat(&anchors) {
+        return Err("trust_anchors must be distinct");
+    }
+    // a signed core names the trust anchors it was verified against, a development core none
+    if verification == VERIFIED && anchors.is_empty() {
+        return Err("verification verified needs 1 to 8 trust_anchors");
+    }
+    if verification != VERIFIED && !anchors.is_empty() {
+        return Err("verification not_required_development takes no trust_anchors");
+    }
+    argv.push(ds.to_owned());
+    argv.extend(["--host-key".to_owned(), host_key.to_owned()]);
+    argv.extend(["--bootstrap-account".to_owned(), account.to_owned()]);
+    argv.extend(["--bootstrap-artifact".to_owned(), digest.to_owned()]);
+    argv.extend(["--verification".to_owned(), verification.to_owned()]);
+    for t in anchors {
+        argv.extend(["--trust-anchor".to_owned(), t.to_owned()]);
+    }
+    Ok(())
+}
+
+/// Checks `console dev builds request`'s arguments to the CLI's forms and appends `<ds> --build-package <p>
+/// --build-profile <dev|release>`.
+fn build_request_argv(
+    args: &Map<String, Value>,
+    argv: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    let ds = session_arg(args)?;
+    let package = string_arg(
+        args,
+        "package",
+        valid_package,
+        "package must be 1-64 of [A-Za-z0-9_-], a letter first",
+    )?
+    .ok_or("package is required")?;
+    let profile = match args.get("build_profile") {
+        Some(Value::String(p)) => BUILD_PROFILES
+            .into_iter()
+            .find(|k| *k == p.as_str())
+            .ok_or("build_profile must be dev or release")?,
+        Some(_) => return Err("build_profile must be dev or release"),
+        None => return Err("build_profile is required"),
+    };
+    argv.push(ds.to_owned());
+    argv.extend(["--build-package".to_owned(), package.to_owned()]);
+    argv.extend(["--build-profile".to_owned(), profile.to_owned()]);
+    Ok(())
+}
+
 /// Checks `console dev os-actions report`'s arguments to the CLI's forms (the unit narrowed so it never starts with
 /// `-`) and appends `<ds> --card <nd> --action <a> --unit <u>`, each option's value as the one word after it.
 fn os_report_argv(args: &Map<String, Value>, argv: &mut Vec<String>) -> Result<(), &'static str> {
-    // the ds_ form has no `/`, `.` or `-`, so it can neither reshape /dev/v1/sessions/{ds}/os-actions nor be an option
-    let ds = match args.get("session_id") {
-        Some(Value::String(id)) if valid_id("ds_", id) => id.as_str(),
-        Some(_) => {
-            return Err(
-                "session_id must be the canonical ds_ text form (ds_ and 26 base32 digits)",
-            );
-        }
-        None => return Err("session_id is required"),
-    };
+    let ds = session_arg(args)?;
     let card = match args.get("card") {
         Some(Value::String(id)) if valid_id("nd_", id) => id.as_str(),
         Some(_) => {
@@ -520,11 +1275,7 @@ fn create_argv(args: &Map<String, Value>, argv: &mut Vec<String>) -> Result<(), 
     let cards = strings(args.get("cards"), 1, MAX_CARDS, |s| valid_id("nd_", s))
         .ok_or("cards must be an array of 1 to 16 node IDs in the canonical nd_ text form")?;
     // the canonical text form is unique per ID, so equal text is the same card
-    if cards
-        .iter()
-        .enumerate()
-        .any(|(i, c)| cards[..i].contains(c))
-    {
+    if has_repeat(&cards) {
         return Err("cards must be distinct");
     }
     let workspace = match args.get("workspace") {

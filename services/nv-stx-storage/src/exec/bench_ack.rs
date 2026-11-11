@@ -142,6 +142,74 @@ struct State {
     next: u64,
 }
 
+/// S6.23 (q81, eventual cross-node visibility): the publication lag, from a one-sync PUT's answer to its background
+/// publication's commit, over every committed publication since the start. Bounded and lock-free: power-of-two
+/// buckets of microseconds (bucket `i` counts lags below `2^(i+1)` µs and at least `2^i`, bucket 0 everything under 2
+/// µs, the last everything from `2^(LAG_BUCKETS-1)` µs, about 36 min, up), so a quantile is answered as its bucket's
+/// upper bound (at most 2x high, never low). Read through `BenchAck::log_counts`'s `lag_*` fields.
+#[derive(Debug, Default)]
+pub(crate) struct PublicationLag {
+    buckets: [AtomicU64; LAG_BUCKETS],
+    max_us: AtomicU64,
+}
+
+/// The buckets of [`PublicationLag`].
+const LAG_BUCKETS: usize = 32;
+
+impl PublicationLag {
+    /// Counts one publication that became visible `lag` after its answer.
+    pub(crate) fn record(&self, lag: Duration) {
+        let us = u64::try_from(lag.as_micros()).unwrap_or(u64::MAX);
+        let i = (u64::BITS - us.leading_zeros()).saturating_sub(1) as usize;
+        self.buckets[i.min(LAG_BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// How many publications were counted.
+    pub(crate) fn count(&self) -> u64 {
+        self.buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The largest lag counted, in µs.
+    pub(crate) fn max_us(&self) -> u64 {
+        self.max_us.load(Ordering::Relaxed)
+    }
+
+    /// An upper bound, in µs, of the `permille`/1000 quantile (500 the median, 990 p99): the upper edge of the bucket
+    /// holding it, capped at [`PublicationLag::max_us`]. `None` before any publication.
+    pub(crate) fn quantile_us(&self, permille: u64) -> Option<u64> {
+        let counts: Vec<u64> = self
+            .buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        let n = counts.iter().copied().fold(0, u64::saturating_add);
+        if n == 0 {
+            return None;
+        }
+        // the rank of the quantile, 1-based: ceil(n * permille / 1000), at least 1
+        let rank = (u128::from(n) * u128::from(permille.min(1000)))
+            .div_ceil(1000)
+            .max(1);
+        let mut seen = 0u128;
+        for (i, c) in counts.iter().enumerate() {
+            seen += u128::from(*c);
+            if seen >= rank {
+                let upper = if i + 1 >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << (i + 1)) - 1
+                };
+                return Some(upper.min(self.max_us()));
+            }
+        }
+        Some(self.max_us())
+    }
+}
+
 impl State {
     /// Records `stamp` as an answered stamp of `k` (its highest one is kept), then evicts down to [`ANSWERED_STAMPS`]
     /// keys, oldest-entered first, never a key that still has a place or a writer (those are re-queued).
@@ -179,6 +247,9 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
+    /// S6.23 (q81): how long each committed background publication took from its PUT's answer, the time another node
+    /// may still miss the write (the "small delay" q81 accepts).
+    lag: PublicationLag,
     /// E3b-2 HIGH safety net: answered PUTs whose live publication found a newer version current (superseded after
     /// their answer). On a single node each is also an integrity alarm ([`publish_answered`]), unreachable while every
     /// key writer takes [`fence_key_writer`]; the name stays generic because a cluster build (S6.23) makes it a
@@ -744,6 +815,10 @@ impl BenchAck {
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
+            lag_n = self.lag.count(),
+            lag_p50_us = self.lag.quantile_us(500).unwrap_or(0),
+            lag_p99_us = self.lag.quantile_us(990).unwrap_or(0),
+            lag_max_us = self.lag.max_us(),
             answered_publications_superseded = self
                 .answered_publications_superseded
                 .load(Ordering::Relaxed),
@@ -754,6 +829,12 @@ impl BenchAck {
                 .load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
+    }
+
+    /// S6.23 (q81): the publication lag so far (cumulative since the start).
+    #[cfg(test)]
+    pub(crate) fn lag(&self) -> &PublicationLag {
+        &self.lag
     }
 
     /// E3b-2 HIGH safety net: the answered PUTs whose live publication was superseded after their answer (on a single
@@ -2071,7 +2152,8 @@ impl core::fmt::Debug for BenchPut {
 /// publishes nothing and the place is released.
 #[derive(Debug)]
 pub(crate) struct Slot {
-    jobs: mpsc::SyncSender<(Box<Job>, Pending)>,
+    /// The job, with the instant it was handed over (its PUT's answer, S6.23 publication lag) and its place.
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
     /// E3b-2 HIGH fix: the request holds its key's place until the job is handed to the thread, so a dead thread
     /// never lets the place go before the inline fallback has published ([`Unsent`]).
     place: Pending,
@@ -2092,8 +2174,8 @@ impl Slot {
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
         self.jobs
-            .send((job, self.place))
-            .map_err(|mpsc::SendError((job, place))| Unsent { job, place })
+            .send((Instant::now(), job, self.place))
+            .map_err(|mpsc::SendError((_, job, place))| Unsent { job, place })
     }
 }
 
@@ -2169,7 +2251,7 @@ impl BenchPut {
         #[cfg(not(feature = "bed-config-source"))]
         let _ = scope;
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
-        let (jobs, rx) = mpsc::sync_channel::<(Box<Job>, Pending)>(1);
+        let (jobs, rx) = mpsc::sync_channel::<(Instant, Box<Job>, Pending)>(1);
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
@@ -2179,8 +2261,10 @@ impl BenchPut {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
                 let _hold = live.as_ref().map(|r| r.live().hold(lease));
                 let _ = held_tx.send(());
-                // the place arrives with the job; a slot dropped without one released it already
-                let Ok((job, pending)) = rx.recv() else {
+                // the job is handed over as its PUT is answered (`route_put`), stamped on the sending side, so the lag
+                // runs from the answer, never from this thread's wake-up; the place arrives with the job, and a slot
+                // dropped without one released it already
+                let Ok((answered, job, pending)) = rx.recv() else {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
@@ -2189,6 +2273,8 @@ impl BenchPut {
                 let published = publish_answered(&*publisher, &rt, &job, &pending.ack);
                 match published {
                     Ok(()) => {
+                        // S6.23 (q81): visible on every node from now on
+                        pending.ack.lag.record(answered.elapsed());
                         let n = pending
                             .ack
                             .published

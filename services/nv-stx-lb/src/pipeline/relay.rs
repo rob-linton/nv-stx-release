@@ -846,30 +846,32 @@ impl<C: MonotonicClock> Pipeline<C> {
                         .render_success(SuccessOutcome::DeleteObject, &r.header.request_id),
                 )
             };
-            let plan = match self.meta.resolve_read(&eh, &resolve).await {
-                Ok(plan) => plan,
+            let current = match self.meta.resolve_read(&eh, &resolve).await {
+                // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
+                Ok(plan) if plan.kind == VersionKind::DeleteMarker => None,
+                Ok(plan) => Some(plan.generation),
                 // XO ruling R2 (SEAM-07 §3.19): a DELETE of a key with no current version answers 204 after
-                // authentication and authorization, with no dispatch
-                Err(e) if e.is_not_found() => return Ok(deleted()),
+                // authentication and authorization
+                Err(e) if e.is_not_found() => None,
                 Err(e) => {
                     tracing::debug!(class = e.class(), "ResolveRead refused");
                     // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
                     return Err(code(e.resolve_code()));
                 }
             };
-            if plan.kind == VersionKind::DeleteMarker {
-                // a current marker has no object to remove, and storage writes no second marker over one (S4.6 slice 2)
-                return Ok(deleted());
-            }
             // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits only
-            // while it is still current, on an unversioned bucket
+            // while it is still current, on an unversioned bucket. S6.23 D2-3 (shape A): with no current version (a
+            // miss or a current marker) the DELETE is still dispatched, blind: an unresolved ObjectDelete token and an
+            // empty generation, which storage admits only to withdraw the key's given-up one-sync records, never to
+            // touch a head; it answers IO_NOT_FOUND, the 204 below, whether or not it withdrew anything. The
+            // authorization above (s3:DeleteObject on the key) ran first, as for a resolved DELETE
             let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
+            let token = issue_with(None, current, range, CapKind::ObjectDelete)?;
             parts.capability = Zeroizing::new(token.into_token());
             let target = px::DeleteTarget {
                 bucket: bucket.bucket.as_bytes().to_vec(),
                 key: key_bytes.to_vec(),
-                generation: plan.generation.as_bytes().to_vec(),
+                generation: current.map(|g| g.as_bytes().to_vec()).unwrap_or_default(),
             };
             return match exec.delete(&eh, parts, target).await {
                 Ok(None) => Ok(deleted()),

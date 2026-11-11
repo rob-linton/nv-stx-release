@@ -216,6 +216,7 @@ fn o5_body(t: FrameType, body: &[u8]) {
                 (Some(Some(hook_result::Result::Ack(_))), Some(Some(ResultView::Ack))) => true,
                 (Some(Some(hook_result::Result::Prepublish(p))), Some(Some(ResultView::PrePublish(x)))) => {
                     p.metadata.len() == x.entries
+                        && p.metadata.iter().take(16).map(|m| (m.name.as_str(), m.value.as_str())).eq(x.kept().iter().copied())
                 }
                 (Some(Some(hook_result::Result::Decision(d))), Some(Some(ResultView::Decision(x)))) => {
                     (d.kind, d.reason.as_str()) == (x.kind, x.reason)
