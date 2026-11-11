@@ -70,7 +70,10 @@ pub fn check_settings(settings: &[u8], schema_digest: &[u8]) -> Result<(), MdCod
     }
     let mut p = Canonical {
         s: text.as_bytes(),
+        t: text,
         i: 0,
+        #[cfg(test)]
+        decoded: 0,
     };
     p.value(0)?;
     if p.i != p.s.len() {
@@ -97,9 +100,16 @@ pub fn check_caps(required_caps: &[u16], has_settings: Option<bool>) -> Result<(
 /// UTF-16 code-unit order and no duplicate, arrays, strings in JCS escaping, `true`, `false`, `null`, and integers in
 /// shortest form within ±(2^53 - 1). No whitespace. A fraction or an exponent is refused: the admission subset has no
 /// `number` type (SEAM-17 PCFG V9 subset), so no admitted value carries one.
+///
+/// `t` is the text `check_settings` validated as UTF-8 once, and `s` its bytes; `i` stays on a character boundary,
+/// so the reader takes each string character from `t` in one linear pass.
 struct Canonical<'a> {
     s: &'a [u8],
+    t: &'a str,
     i: usize,
+    /// Bytes the per-character string step decoded, for the linear-work test.
+    #[cfg(test)]
+    decoded: usize,
 }
 
 impl Canonical<'_> {
@@ -230,9 +240,16 @@ impl Canonical<'_> {
                     self.i = self.i.saturating_add(len);
                 }
                 _ => {
-                    let rest = core::str::from_utf8(self.s.get(self.i..).ok_or_else(not)?)
-                        .map_err(|_| not())?;
-                    let ch = rest.chars().next().ok_or_else(not)?;
+                    // the text is UTF-8 already: take one character, never re-validate the rest
+                    let ch = self
+                        .t
+                        .get(self.i..)
+                        .and_then(|rest| rest.chars().next())
+                        .ok_or_else(not)?;
+                    #[cfg(test)]
+                    {
+                        self.decoded = self.decoded.saturating_add(ch.len_utf8());
+                    }
                     text.push(ch);
                     self.i = self.i.saturating_add(ch.len_utf8());
                 }
@@ -354,6 +371,39 @@ mod tests {
         );
         assert!(!is_configless(real.as_ref()));
         check_settings(br#"{"mode":"enforce"}"#, real.as_ref()).unwrap();
+    }
+
+    /// The string scan does linear work: a string-heavy object at the 16,384-byte limit decodes each byte once, where
+    /// the old reader re-validated the rest of the document per character (about n²/2 bytes, 134 MB at the limit).
+    /// Both an ASCII and a two-byte-character body are accepted, and the counter stays within 4·n.
+    #[test]
+    fn c2_settings_string_scan_is_linear() {
+        let n = MAX_SETTINGS_LEN;
+        let body = n.saturating_sub(8);
+        let ascii = format!("{{\"a\":\"{}\"}}", "x".repeat(body));
+        let wide = format!("{{\"a\":\"{}\"}}", "\u{e9}".repeat(body / 2));
+        let bound = n.saturating_mul(4);
+        let quadratic = n.saturating_mul(n) / 2;
+        // the bound is three orders of magnitude below what the quadratic reader visits at this size
+        assert_eq!(quadratic, 134_217_728);
+        assert!(
+            bound.saturating_mul(1000) < quadratic,
+            "{bound} vs {quadratic}"
+        );
+        for text in [ascii, wide] {
+            assert_eq!(text.len(), n);
+            ok(&text);
+            let mut p = Canonical {
+                s: text.as_bytes(),
+                t: &text,
+                i: 0,
+                decoded: 0,
+            };
+            p.value(0).unwrap();
+            assert_eq!(p.i, n);
+            assert!(p.decoded >= body, "decoded {} < body {body}", p.decoded);
+            assert!(p.decoded <= bound, "decoded {} > 4n = {bound}", p.decoded);
+        }
     }
 
     /// The configless digest constants against an independent SHA-256 of the literal bytes they name: the scopes
