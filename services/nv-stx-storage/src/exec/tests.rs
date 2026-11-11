@@ -4151,6 +4151,10 @@ mod put_admit_gate {
             placement_generation: 1,
             handoff_event_id: tid(0x74),
             committed_event_id: None,
+            audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+                audit_event_id: tid(0xA7),
+                outbox_event_id: tid(0xA8),
+            },
             metadata: None,
             gated: None,
             gate: None,

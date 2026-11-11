@@ -246,13 +246,13 @@ fn e3b3_a_place_of_a_bucket_the_reserve_never_saw_counts_at_once() {
 }
 
 /// S6.20 E3b-3 (SEAM-03 co-owner): the exec Complete arm's reserve step after its commit (`serve::complete_committed`)
-/// moves the namespace's reading by the Complete's upper bound at once, with no sealer pass: 1 (its gc.handoff) when no
-/// `object.committed` ID was minted, 2 when one was. Limit: the Complete's commit itself (`complete_upload`, concrete
+/// moves the namespace's reading by the Complete's upper bound at once, with no sealer pass: 2 (its gc.handoff and, since
+/// S6.25, its T1 io.object.published record) when no `object.committed` ID was minted, 3 when one was. Limit: the Complete's commit itself (`complete_upload`, concrete
 /// over TiKV in the arm) is not driven here; no in-memory Complete harness exists.
 #[test]
 fn e3b3_a_complete_counts_its_upper_bound_before_any_seal() {
     let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap();
-    for (minted, expected) in [(false, 1u64), (true, 2)] {
+    for (minted, expected) in [(false, 2u64), (true, 3)] {
         let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
         sealer.reserve().preload(0);
         sealer.reserve().note(&ctx(), bucket());
@@ -363,93 +363,157 @@ fn ordered<'a>(
         etag: &[],
         handoff_event_id: OutboxEventId::from_bytes([0x35; 16]).unwrap(),
         committed_event_id: committed_event.then(|| OutboxEventId::from_bytes([0x36; 16]).unwrap()),
+        audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0x37; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x38; 16]).unwrap(),
+        },
     }
 }
 
-/// An outbox event of `class` at `(partition, order)`, as the Complete's publication committed it.
-fn complete_event(
+/// S6.25: commits into the double, in one transaction with its marker (as the publication's emit; the double's
+/// outbox and partition head are what the sealer and the reserve's load read), the outbox events object-io's
+/// `multipart::complete_events` builds for Complete `n` of `key`: the builder BOTH Complete paths call
+/// (`complete_upload`, `complete_upload_ordered`). Every Complete here overwrites (its gc.handoff) and has a consumer
+/// (its object.committed), so the reserve's upper bound (`serve::complete_committed`) is exact. Answers its partition.
+fn commit_complete_events(
     mem: &Mem,
-    partition: u16,
-    order: u64,
-    class: nv_stx_metadata::outbox::EventClass,
-) {
-    use nv_stx_metadata::authority::OutboxEventKey;
-    use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
-    let id = nv_stx_types::id::OutboxEventId::from_bytes([u8::try_from(order).unwrap() + 0x40; 16])
-        .unwrap();
-    let k = OutboxEventKey {
-        partition,
-        commit_order: order,
-        event: id,
-    };
-    let e = OutboxEvent {
-        bytes_through: None,
-        id: id.as_bytes().to_vec(),
-        r#type: event_type(class),
-        time_ns: 1,
-        partition: u32::from(partition),
-        commit_order: order,
-        commit_id: Vec::new(),
-        policy_generation: 1,
-        trace_id: Vec::new(),
-        data: vec![7; 40],
-    };
-    mem.outbox
-        .lock()
-        .unwrap()
-        .insert((partition, order), (k, e));
+    c: &nv_stx_types::context::RequestContext,
+    key: &nv_stx_types::name::ObjectKey,
+    n: u8,
+) -> u16 {
+    use nv_stx_object_io::pipeline::multipart::{CompleteAudit, CompleteEvents, complete_events};
+    use nv_stx_types::id::{AuditEventId, CommitId, InternalGenerationId, OutboxEventId};
+    let drafts = complete_events(&CompleteEvents {
+        ctx: c,
+        bucket: bucket(),
+        key,
+        generation: InternalGenerationId::from_bytes([n; 16]).unwrap(),
+        commit_id: CommitId::from_bytes([n | 0x80; 16]).unwrap(),
+        at_ns: 1_000 + i64::from(n),
+        version_seq: u64::from(n),
+        length: 7,
+        superseded: Some(InternalGenerationId::from_bytes([0x5A; 16]).unwrap()),
+        handoff_event_id: OutboxEventId::from_bytes([n | 0x40; 16]).unwrap(),
+        committed_event_id: Some(OutboxEventId::from_bytes([n | 0x20; 16]).unwrap()),
+        audit: CompleteAudit {
+            audit_event_id: AuditEventId::from_bytes([n | 0x10; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([n | 0xC0; 16]).unwrap(),
+        },
+    })
+    .unwrap();
+    let p = drafts[0].partition;
+    let s = scope(c);
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.emit_all(drafts).await.unwrap();
+        // as the Complete's own commit: its object marker (SEAM-20 INV-ERR-13)
+        let marker = nv_stx_metadata::authority::MarkerPut::object_of(
+            bucket(),
+            key.clone(),
+            CommitId::from_bytes([n | 0x80; 16]).unwrap(),
+            nv_stx_metadata::records::publication::PublicationMarker {
+                commit_id: Vec::new(),
+                outcome: nv_stx_metadata::records::publication::MarkerOutcome::Committed as i32,
+                bucket_id: Vec::new(),
+                key: Vec::new(),
+                generation: vec![n; 16],
+                expires_after_ns: 0,
+            },
+        );
+        t.commit(Some(marker)).await.unwrap();
+    });
+    p
 }
 
-/// B8 for Complete, ALLOW (nv-stx6's finding: #1804's background publication never fed the sealer): the one-sync
-/// Complete's publication reports to the sealer through `route_put::complete_ordered_to_sealer`, the step
-/// `MdPublisher::complete_upload_ordered` runs after its commit. Committed, its events count in the namespace's
-/// reserve at once (1: its gc.handoff; 2 with a minted object.committed), and its partition is queued. The reserve's
-/// acks are the sealer's committed cursor alone (INV-TEL-02), which moves only with a sealed batch ending at an
-/// `audit.required` event; a Complete writes none, so its events are acked by the seal of the next audit event in its
-/// partition (here a later PUT's, which lands in the same object partition): after that pass the reading is 0.
-/// Limit (reported, not encoded here): with no later audit event in that partition the Complete's events stay counted.
+/// S6.25 (nv-stx2's finding (2) on #1946), a multipart-only namespace (budget 10, mutation-floor at 9): twenty one-sync
+/// Completes of one key in a row, each counted in the reserve by its publication's hook
+/// (`route_put::complete_ordered_to_sealer`), its events committed as object-io builds them, then one sealer pass.
+/// Every Complete must still go on one-sync: the sealer's batch ends at the Complete's own `io.object.published`
+/// record, last in its partition, so it acks every event the Complete wrote and the reading drains to 0. RED before
+/// S6.25 (no record: the Complete's gc.handoff and object.committed were never acked, the reading climbed, and the
+/// fifth Complete met the floor and was refused).
 #[test]
-fn b8_a_one_sync_completes_publication_counts_in_the_reserve_and_is_sealed() {
-    use nv_stx_metadata::outbox::EventClass;
+fn s625_a_multipart_only_namespace_drains_its_reserve_and_never_reaches_the_floor() {
     use nv_stx_object_io::pipeline::multipart::CompleteFate;
+    let (mem, c) = (Mem::default(), ctx());
+    let ns = ns_key(&c);
+    let (ack, sealer) = complete_start(Some(0));
+    sealer.reserve().note(&c, bucket());
     let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap();
-    for minted in [false, true] {
-        let (mem, c) = (Mem::default(), ctx());
-        let s = scope(&c);
-        let ns = ns_key(&c);
-        let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
-        sealer.reserve().set_budget(10);
-        sealer.reserve().preload(0);
-        sealer.reserve().note(&c, bucket());
-        let p = nv_stx_object_io::pipeline::committed_event::partition_of(bucket(), &key);
-        let req = ordered(&c, &key, minted);
+    for n in 1..=20u8 {
+        let gate = complete_gate(&ack, &c, bucket());
+        assert!(
+            matches!(gate, CompleteGate::OneSync),
+            "Complete {n} of a multipart-only namespace: {gate:?} at reading {:?}",
+            sealer.reserve().unsealed(ns)
+        );
+        commit_complete_events(&mem, &c, &key, n);
         crate::exec::route_put::complete_ordered_to_sealer(
             &sealer,
-            &req,
+            &ordered(&c, &key, true),
             &Ok((CompleteFate::Published, false)),
         );
-        let n = 1 + u64::from(minted);
         assert_eq!(
             sealer.reserve().unsealed(ns),
-            Some(n),
-            "the Complete's publication (object.committed minted: {minted}) did not count in the reserve"
+            Some(3),
+            "Complete {n} counted"
         );
-        complete_event(&mem, p, 1, EventClass::GcHandoff);
-        if minted {
-            complete_event(&mem, p, 2, EventClass::ObjectCommitted);
-        }
-        // a later PUT's audit event in the same partition, noted by its own hook
-        mem.publish(p, n + 1);
-        sealer.committed(&c, bucket(), p);
-        assert_eq!(sealer.reserve().unsealed(ns), Some(n + 1));
-        head(&mem, &s, p, n + 2);
         let run = block_on(sealer.run_once(&mem));
-        assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+        assert_eq!(run.failed, 0);
         assert_eq!(
             sealer.reserve().unsealed(ns),
             Some(0),
-            "the sealer's pass did not ack the Complete's events (minted: {minted})"
+            "Complete {n}'s events were not acked by the sealer"
         );
+    }
+    assert_eq!(ack.fallbacks(), 0);
+}
+
+/// S6.25 (nv-stx2's finding (1) on #1946; SEAM-05 E11, SEAM-18 T1): a Complete's T1 `io.object.published` record, as
+/// object-io's builder commits it, is sealed by the audit sealer into its partition's T1 chain and readable there: the
+/// sealed batch's one event is the record (its kind, event ID, commit and generation).
+#[test]
+fn s625_a_completes_io_object_published_record_is_sealed() {
+    use crate::exec::audit_sealer::STREAM_T1;
+    use nv_stx_metadata::authority::AuditBatchKey;
+    use nv_stx_metadata::records::audit_batch::AuditBatchBody;
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap();
+    let p = commit_complete_events(&mem, &c, &key, 3);
+    sealer.committed(&c, bucket(), p);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    let body = mem
+        .get::<AuditBatchBody>(
+            &scope(&c),
+            &AuditBatchKey {
+                stream_kind: STREAM_T1,
+                partition: p,
+                batch_seq: 1,
+            },
+        )
+        .expect("the partition's first sealed T1 batch");
+    let batch = nv_stx_telemetry::audit::batch::decode_batch(body.as_bytes()).unwrap();
+    assert_eq!(batch.events.len(), 1);
+    let ev = nv_stx_telemetry::audit::decode(&batch.events[0]).unwrap();
+    let e = ev.event();
+    assert_eq!(
+        e.kind_code,
+        nv_stx_telemetry::audit::kinds::IO_OBJECT_PUBLISHED
+    );
+    assert_eq!(e.event_id, vec![3 | 0x10; 16]);
+    match e.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::IoObjectPublished(d)) => {
+            assert_eq!(d.commit_id, vec![3 | 0x80; 16]);
+            assert_eq!(d.internal_generation, vec![3; 16]);
+            assert_eq!(d.version_seq, 3);
+        }
+        other => panic!("not io.object.published: {other:?}"),
     }
 }
 
