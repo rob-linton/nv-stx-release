@@ -195,7 +195,7 @@ message_id     = "lk.time_unqualified"
 message        = "This change needs qualified trusted time, which this node does not have; nothing was changed."
 status         = "active"
 since          = "1.0"
-source         = "[PROPOSED]; SEAM-06 §6.2 row 17, §3.14.2 (a change whose validity needs now, time unqualified) and OD-LK-07; SEAM-20 §3.6 LK row (freshness_unavailable, backoff with a long hint)"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 17, §3.14.2 (the retention change rules, and a default retention is qualified.upper + period) and OD-LK-07 (interim: reject while time is unqualified); SEAM-20 §3.6 LK row (freshness_unavailable, backoff); MVP §7 L552. One entry for both uses (S4.6 retention route A and Object Lock slice 2's default retention; nv-stx7 and nv-stx8, 11 November 2026)"
 
 # §6.2 has no row for a retain-until date that is not in the future (its 23 rows end with LK_FRESHNESS_UNAVAILABLE),
 # so this one is appended after them (pilot: contracts follow code; the §6.2 row is owed to the daily docs PR).
