@@ -2014,6 +2014,7 @@ dependencies = [
  "http",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-authn-reference",
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
@@ -2104,6 +2105,8 @@ name = "nv-stx-billing"
 version = "0.1.0"
 dependencies = [
  "nv-stx-errors",
+ "nv-stx-telemetry",
+ "nv-stx-types",
  "prost 0.14.4",
  "toml",
 ]
@@ -2432,6 +2435,7 @@ dependencies = [
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
+ "serde_json",
 ]
 
 [[package]]
@@ -2513,13 +2517,16 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-journal",
  "nv-stx-kernel-buffers",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
  "nv-stx-s3",
+ "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "rustix",
  "tracing",
 ]
 
@@ -2699,6 +2706,7 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
@@ -2905,6 +2913,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "md-5",
  "nv-stx-alloc-count",
+ "nv-stx-config",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
@@ -2964,6 +2973,7 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "nv-stx-version-lifecycle-reference",
  "prost 0.14.4",
  "rcgen",
  "rustix",
@@ -3053,6 +3063,15 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "nv-stx-version-lifecycle-reference"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-errors",
+ "nv-stx-extension-api",
+ "nv-stx-types",
 ]
 
 [[package]]
@@ -5005,6 +5024,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "nv-stx-build",
  "nv-stx-package",
  "nv-stx-testkit",

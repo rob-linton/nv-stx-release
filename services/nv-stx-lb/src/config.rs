@@ -71,6 +71,11 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     exec_sessions: Option<u32>,
+    /// E4b (bed only): the storage nodes' 0x0021 sockets, absolute, one per node (a multi-node bed); absent means the
+    /// one registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    storage_targets: Option<Vec<PathBuf>>,
     /// WP-D0-17 task 1 (bed only, with CP-018 linked): which namespace authorization selection this lb's linked CP-018
     /// answers to. Absent: no provider is admitted, and a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
@@ -81,6 +86,110 @@ pub(crate) struct Values {
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     #[serde(default)]
     cuobject: Option<CuObject>,
+    /// S2.7 (bed only, `dev-worker` builds): the plugin worker the lb's supervisor runs PutObject's `put.admit` on.
+    #[cfg(feature = "dev-worker")]
+    #[serde(default)]
+    dev_worker: Option<DevWorkerValues>,
+    /// WP-D3-20 task 1 (bed only, XO GO; the stage-meter bed-key precedent): this lb's SEAM-18 producer assignment, a
+    /// stand-in for the installed telemetry assignment (SEAM-03 `0x11`) that the product path does not have yet.
+    /// Absent: no producer is built and nothing is counted (SEAM-25 owner ruling B2). Refused outside a dev trust
+    /// domain at load.
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    metering: Option<Metering>,
+}
+
+/// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
+/// worker supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the
+/// release digest its bytes must have. Absent: the zero-plugin gate. Present: every PutObject runs `put.admit` on that
+/// worker before its Dispatch and its first body byte; a worker that cannot run refuses the PUT (INV-EXT-18). The
+/// shape of nv-stx-storage's table, with the lb's own slots.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevWorkerValues {
+    /// The worker executable (an SDK worker binary); absolute.
+    exe: String,
+    /// The worker's scratch directory; absolute.
+    scratch: String,
+    /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
+    release_digest: String,
+    /// An lb worker slot uid (OD-EXT-04 (a), [1065536, 1069631]). Present: the worker runs as
+    /// `nvstx-lbworker@<slot_uid>.service`, started through systemd and the polkit rule `51-nv-stx-lbworker.rules`
+    /// (SEAM-16 §12.2), not under the local-development launch, and `scratch` is not used. Absent: the
+    /// local-development launch. A storage slot is refused.
+    #[serde(default)]
+    slot_uid: Option<u32>,
+}
+
+/// The validated `[dev_worker]` table.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWorkerConfig {
+    /// The worker executable.
+    pub(crate) exe: PathBuf,
+    /// The worker's scratch directory.
+    pub(crate) scratch: PathBuf,
+    /// The digest the executed bytes must have.
+    pub(crate) release_digest: [u8; 32],
+    /// The lb worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::LbSlotUid>,
+}
+
+/// The validated `[dev_worker]` table: absolute paths, a 64-digit lower-case hex digest and, if any, an lb slot.
+#[cfg(feature = "dev-worker")]
+fn dev_worker(v: Option<DevWorkerValues>) -> Result<Option<DevWorkerConfig>, LbConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let (exe, scratch) = (PathBuf::from(v.exe), PathBuf::from(v.scratch));
+    if !exe.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            "dev_worker",
+            "exe and scratch must be absolute paths",
+        ));
+    }
+    let lower = v
+        .release_digest
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    let release_digest = hex32(&v.release_digest).filter(|_| lower).ok_or(field(
+        "dev_worker",
+        "release_digest must be 64 lower-case hex digits",
+    ))?;
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::LbSlotUid::new(uid).ok_or(field(
+                "dev_worker",
+                "slot_uid must be an lb worker slot uid (SEAM-16 OD-EXT-04 (a))",
+            ))?,
+        ),
+    };
+    Ok(Some(DevWorkerConfig {
+        exe,
+        scratch,
+        release_digest,
+        slot,
+    }))
+}
+
+/// WP-D3-20 task 1: `metering.producer_id` (the canonical `tp_` text of a SEAM-02 `ProducerId`, minted by the bed's
+/// seed tool from OS entropy, never derived) and `metering.producer_index` (the SEAM-18 index, 0-65535).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metering {
+    producer_id: String,
+    producer_index: u32,
+}
+
+/// The validated `metering` table.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeteringConfig {
+    /// The SEAM-18 `ProducerId` of this lb's `LbRelay` producer.
+    pub(crate) producer_id: nv_stx_types::id::ProducerId,
+    /// Its SEAM-18 index on the node.
+    pub(crate) producer_index: u16,
 }
 
 /// RDMA R2: `cuobject.device` (the RDMA device name, 1-64 bytes), `cuobject.port` (1-255) and `cuobject.gid_index`
@@ -108,6 +217,10 @@ struct Authz {
 /// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`). A product build always opens this many (S1.23: the
 /// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
+
+/// E4b: the most storage targets (nodes) one lb dials.
+#[cfg(feature = "bed-file-identity")]
+pub(crate) const MAX_STORAGE_TARGETS: usize = 4;
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys, as the HELLO carries them.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -432,12 +545,21 @@ pub(crate) struct LbConfig {
     /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
     /// is always [`MAX_EXEC_SESSIONS`]).
     pub(crate) exec_sessions: u32,
+    /// E4b (bed only): the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) storage_targets: Vec<PathBuf>,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     pub(crate) cuobject: Option<nv_stx_cuobject_rdma::Config>,
+    /// S2.7: the supervised `put.admit` worker (`dev_worker`), if any.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) dev_worker: Option<DevWorkerConfig>,
+    /// WP-D3-20 task 1: the bed's producer assignment (`metering`), if any.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) metering: Option<MeteringConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -449,6 +571,16 @@ impl LbConfig {
     /// 0x0021's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
     pub(crate) fn storage_rpc_socket(&self) -> PathBuf {
         self.runtime_dir.join(self.storage_rpc_rel)
+    }
+
+    /// E4b: every storage target's 0x0021 socket: `storage_targets`, or the one registry socket.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) fn storage_rpc_sockets(&self) -> Vec<PathBuf> {
+        if self.storage_targets.is_empty() {
+            vec![self.storage_rpc_socket()]
+        } else {
+            self.storage_targets.clone()
+        }
     }
 
     /// 0x0022's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
@@ -739,6 +871,28 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
         Some(_) => return Err(field("exec_sessions", "must be 1-32")),
     };
+    #[cfg(feature = "bed-file-identity")]
+    let storage_targets = match v.storage_targets {
+        None => Vec::new(),
+        Some(t) => {
+            const K: &str = "storage_targets";
+            if t.is_empty() || t.len() > MAX_STORAGE_TARGETS {
+                return Err(field(K, "must list 1-4 sockets"));
+            }
+            if t.iter().any(|p| {
+                !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir)
+            }) {
+                return Err(field(K, "each must be an absolute path with no `..`"));
+            }
+            if t.iter()
+                .enumerate()
+                .any(|(i, p)| t.iter().skip(i + 1).any(|q| q == p))
+            {
+                return Err(field(K, "must not repeat a socket"));
+            }
+            t
+        }
+    };
     #[cfg(not(feature = "bed-file-identity"))]
     let exec_sessions = MAX_EXEC_SESSIONS;
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
@@ -761,6 +915,28 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             c.port,
             c.gid_index,
         )),
+    };
+    #[cfg(feature = "dev-worker")]
+    let dev_worker = dev_worker(v.dev_worker)?;
+    #[cfg(feature = "bed-file-identity")]
+    let metering = match v.metering {
+        None => None,
+        Some(m) => {
+            // SEAM-25 INV-BIL-30: the ProducerId is taken as assigned, a canonical SEAM-02 `tp_` ID, never derived
+            let producer_id =
+                nv_stx_types::id::ProducerId::parse_text(&m.producer_id).map_err(|_| {
+                    field(
+                        "metering.producer_id",
+                        "must be a canonical ProducerId (tp_ + 26 base32)",
+                    )
+                })?;
+            let producer_index = u16::try_from(m.producer_index)
+                .map_err(|_| field("metering.producer_index", "must be 0-65535"))?;
+            Some(MeteringConfig {
+                producer_id,
+                producer_index,
+            })
+        }
     };
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(LbConfig {
@@ -789,10 +965,16 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         catalog,
         topology,
         exec_sessions,
+        #[cfg(feature = "bed-file-identity")]
+        storage_targets,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
+        #[cfg(feature = "dev-worker")]
+        dev_worker,
+        #[cfg(feature = "bed-file-identity")]
+        metering,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,

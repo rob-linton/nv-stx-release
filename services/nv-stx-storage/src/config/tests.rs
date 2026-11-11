@@ -734,13 +734,41 @@ fn the_bed_admission_files_and_topology_are_required_and_checked() {
     assert!(parse_t(&file(v, ROLE)).is_ok());
 }
 
-/// A production build refuses the bed-only topology table as an unknown key (it is sent only in the bed's HELLO_ACK).
+/// S1.23 P3b (replaces D9-1b's "a production build refuses the topology table": the product acceptor's HELLO_ACK now
+/// carries it). ALLOW: a production build takes `[topology]` with its three labels; absent, there is none (the start
+/// refuses a product identity without it). DENY: an unknown topology key, an empty and a 64-byte label.
 #[cfg(not(feature = "bed-file-identity"))]
 #[test]
-fn a_production_build_refuses_the_topology_table() {
+fn a_production_build_takes_the_topology_table_under_the_label_rules() {
     let mut v = values("prod-topo");
-    v["topology"] = json!({ "site": "bed", "rack": "bed", "server": "s" });
-    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    let c = parse_t(&file(v.clone(), ROLE)).expect("valid");
+    assert_eq!(
+        c.topology.as_ref().map(|t| t.server.as_str()),
+        Some("storage-0")
+    );
+    assert!(valid_config("prod-topo-none").topology.is_none());
+    let mut bad = v.clone();
+    bad["topology"]["power_domain"] = json!("pd-1");
+    assert_eq!(refused(bad).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut bad = v.clone();
+    bad["topology"]["rack"] = json!("");
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.rack",
+            rule: "must be 1-63 bytes"
+        }
+    );
+    let mut bad = v;
+    bad["topology"]["site"] = json!("s".repeat(64));
+    assert_eq!(
+        refused(bad),
+        StorageConfigError::Field {
+            key: "topology.site",
+            rule: "must be 1-63 bytes"
+        }
+    );
 }
 
 /// The socket paths come from nv-stx-net's generated registry and the types from storage's binder; SEAM-12 §3.3 is the
@@ -1000,8 +1028,8 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
 
 /// S6.25 (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never refuses the
 /// start; since slice 1 only the locked keys take two-sync (the permit view's `KeyLock`, `put_tests`
-/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on one storage node (with
-/// more than one, the whole process until slice 2b: `writer_lock_multi_node_fallback`). PRESERVE: both on,
+/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on any number of storage
+/// nodes since slice 2b (`exec::writer_lock::lock_change` drains them all). PRESERVE: both on,
 /// one-sync explicitly or by its q76 default, load; acquire on with one-sync off loads; the default config (acquire off,
 /// one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
@@ -1025,32 +1053,38 @@ fn s625_writer_lock_acquire_with_one_sync_on_starts() {
     assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
 }
 
-/// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
-/// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
-/// refused (exit 78), never clamped.
-#[cfg(feature = "bed-config-source")]
+/// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
+/// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
+/// key `bed_small_record_lanes` is an unknown key.
 #[test]
-fn pilot_the_bed_build_takes_the_small_record_lane_count() {
+fn the_storage_config_takes_the_small_record_lane_count() {
     for n in [1u8, 2, 8] {
         let mut v = values("lanes");
-        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        v["metadata"]["small_record_lanes"] = json!(n);
         assert_eq!(
             parse_t(&file(v, ROLE)).expect("valid").small_record_lanes,
-            n
+            Some(n)
         );
     }
     assert_eq!(
         parse_t(&file(values("lanes-absent"), ROLE))
             .expect("valid")
             .small_record_lanes,
-        4,
-        "absent: CP-014's default, four lanes per key"
+        None,
+        "absent: each pool's media-class default"
     );
     for n in [0u8, 9] {
         let mut v = values("lanes-bad");
-        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        v["metadata"]["small_record_lanes"] = json!(n);
         assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{n}");
     }
+    let mut v = values("lanes-old");
+    v["metadata"]["bed_small_record_lanes"] = json!(2);
+    assert_eq!(
+        refused(v).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "the old bed-only key"
+    );
 }
 
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
@@ -1169,7 +1203,7 @@ fn the_bench_build_takes_the_bench_ceiling_key() {
 #[test]
 fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
-    if cfg!(not(feature = "bed-config-source")) {
+    if cfg!(not(feature = "data-path")) {
         keys.push("object_meta_one_sync");
     }
     for on in [true, false] {
@@ -1184,7 +1218,7 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
 
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
 /// (9 November 2026): absent is ON; only an explicit `false` turns it off.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 #[test]
 fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     let mut v = values("ometa");
@@ -1200,8 +1234,9 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
 }
 
 /// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
-/// one-sync under the cross-node window (never a refused start), and a single node needs no window.
-#[cfg(feature = "bed-config-source")]
+/// one-sync under the cross-node window (never a refused start), and a single node needs no window. (A product start
+/// keeps no window: its multi-holder fallback is `bench_ack_tests`'.)
+#[cfg(feature = "data-path")]
 #[test]
 fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     let on = parse_t(&file(values("ometa-absent"), ROLE))
@@ -1210,6 +1245,30 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_keeps_one_sync_under_the_window() {
     assert!(on, "q76: absent is on");
     assert!(crate::exec::bench_ack::cluster_window(on, 2));
     assert!(!crate::exec::bench_ack::cluster_window(on, 1));
+}
+
+/// S1.23 P3b-2 S6, ALLOW: a product build (`default`, `generic`: `data-path` without the bed's file identity) takes
+/// `object_meta_one_sync` beside `[identity.store]`, `[topology]` and the signed catalog, ON when absent (q76, as on the
+/// bed) and off only for an explicit `false`; its multi-node and versioning fallbacks are the start's
+/// (`bench_ack::catalog_fallback`), never a refused parse. The DENY half (a build without the data path refuses the key)
+/// is `the_old_bench_object_meta_keys_are_unknown_keys_in_every_build`.
+#[cfg(all(feature = "data-path", not(feature = "bed-file-identity")))]
+#[test]
+fn product_config_accepts_object_meta_one_sync_default_on() {
+    let product = |tag: &str, one_sync: Option<bool>| {
+        let mut v = with_catalog(tag, json!(3), "/var/lib/nv-stx/storage/catalog.floor");
+        v["identity"] = json!({ "store": store_values() });
+        v["topology"] = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+        if let Some(on) = one_sync {
+            v[OBJECT_META_ONE_SYNC_KEY] = json!(on);
+        }
+        parse_t(&file(v, ROLE)).expect("a valid product config")
+    };
+    let absent = product("p-1sync-absent", None);
+    assert!(absent.identity_store.is_some() && absent.catalog.is_some());
+    assert!(absent.object_meta_one_sync, "q76: absent is on in product");
+    assert!(product("p-1sync-on", Some(true)).object_meta_one_sync);
+    assert!(!product("p-1sync-off", Some(false)).object_meta_one_sync);
 }
 
 fn with_catalog(tag: &str, min: Value, floor: &str) -> Value {
@@ -1400,4 +1459,78 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
         matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
         "both gates were accepted"
     );
+}
+
+/// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
+/// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
+/// whole config (exit 78).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
+    let gate = |grant: Option<&str>| DevGateValues {
+        socket: "/run/x.sock".into(),
+        release_digest: "ab".repeat(32),
+        provider_uid: 1000,
+        pre_publish: false,
+        buckets: None,
+        get_admit: false,
+        put_inspect: false,
+        part_ready: false,
+        optional: Vec::new(),
+        binding_generation: None,
+        receipt_reuse_ms: None,
+        output_grant: grant.map(str::to_owned),
+    };
+    let id = "000000000000000000000000000000d8";
+    let g = super::output_grant(Some(&gate(Some(id))))
+        .expect("valid")
+        .expect("named");
+    let mut want = [0u8; 16];
+    want[15] = 0xd8;
+    assert_eq!(*g.as_bytes(), want);
+    assert!(
+        super::output_grant(Some(&gate(None)))
+            .expect("valid")
+            .is_none()
+    );
+    assert!(super::output_grant(None).expect("valid").is_none());
+    for bad in [
+        &id[1..],
+        "000000000000000000000000000000D8",
+        "00000000000000000000000000000000",
+    ] {
+        assert!(
+            super::output_grant(Some(&gate(Some(bad)))).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no
+/// list at all (every gate required), are accepted (ALLOW).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_optional_names_only_known_gates_once() {
+    let values = |optional: Value| -> DevGateValues {
+        serde_json::from_value(json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+            "optional": optional,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        optional_gates(Some(&values(json!(["get.admit", "put.inspect"])))).unwrap(),
+        vec!["get.admit", "put.inspect"]
+    );
+    assert!(optional_gates(Some(&values(json!([])))).unwrap().is_empty());
+    assert!(optional_gates(None).unwrap().is_empty());
+    for bad in [
+        json!(["object.committed"]),
+        json!(["put.admitx"]),
+        json!(["get.admit", "get.admit"]),
+    ] {
+        assert!(optional_gates(Some(&values(bad.clone()))).is_err(), "{bad}");
+    }
 }

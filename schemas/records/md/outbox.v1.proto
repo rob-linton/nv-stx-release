@@ -27,12 +27,16 @@ message OutboxEvent {
   bytes trace_id = 8;             // empty or 16 B
   reserved 9;                     // touched_keys: broker-filled from the write set (§3.6.6, SEAM-24 OD-BAK-07); not in v1
   bytes data = 10;                // the class's payload, <= 16384 B, namespace-private
+  optional uint64 bytes_through = 11; // the partition head's bytes_emitted after this event (>= 1); absent = emitted
+                                      // before the head counted bytes (outbox byte budget, PR-1)
 }
 
 // 0x0310, family 0x71.
 message OutboxPartitionHead {
   uint64 next_order = 1;          // the commit_order the partition's next event takes, >= 1 (§3.12: starts at 1)
   bytes last_event_id = 2;        // OutboxEventId of the event at next_order - 1, 16 B; empty only while next_order = 1
+  optional uint64 bytes_emitted = 3; // >= 1: the outbox::event_bytes of every event emitted since the head began
+                                     // counting; absent = not counted yet (a pre-PR head, or no event since)
 }
 
 // 0x0311, family 0x72, keyed by `consumer_id:esc, partition:u16` (§3.6.5; WP-D0-11 (e) slice 2): one consumer's
@@ -47,4 +51,6 @@ message OutboxConsumer {
   uint64 acked_order = 5;         // the last commit_order consumed in this partition; 0 = nothing consumed
   uint64 consumer_fence = 6;      // >= 1; a consumer instance writes only under the fence it holds
   int64 updated_ns = 7;           // advisory wall clock of the last write
+  optional uint64 bytes_acked = 8; // >= 1: the bytes_through of the event at acked_order; absent = unknown (that
+                                   // event carries none, or the consumer does not count: optional consumers)
 }

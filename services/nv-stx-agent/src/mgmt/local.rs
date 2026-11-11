@@ -90,6 +90,9 @@ pub(crate) const DEVELOPMENT_STATUS_PATH: &str = "/local/v1/development";
 /// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
 const FACTOR_LOCAL_PEER: u16 = 1 << 3;
 
+/// SEAM-14 §3.6 `FactorSet` bit 1, `public_key` (the bit the reference provider reports, `nv_stx_auth::provider`).
+const FACTOR_PUBLIC_KEY: u16 = 1 << 1;
+
 /// What `GET /v1/system/nodes/{node_id}/topology` reads (SEAM-11 §3.6): node.toml's `instance_id` and `[topology]`
 /// table, as loaded at start, and the build's deployment profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +135,10 @@ pub(crate) struct ClaimHost {
     /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-19 §3.10); `None` until attached, and the route answers
     /// 503, never invented values.
     pub(crate) resource_policy: Option<nv_stx_config::bootstrap::Resources>,
+    /// The startup facts behind `GET /v1/system/nodes/{node_id}/inventory` (owner ruling G2-R3): the one probe
+    /// snapshot plus its MemTotal and interface-name probes and the journal head, taken once at startup and held;
+    /// nothing is probed at request time (SEAM-11 INV-TOP-43). `None` until attached, and the route answers 503.
+    pub(crate) inventory: Option<super::inventory::InventoryFacts>,
     /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
     /// a supervisor is attached.
     pub(crate) provider: super::providers::ProviderStatus,
@@ -146,6 +153,14 @@ pub(crate) struct ClaimHost {
     /// The CP-019 broker client behind `POST /v1/search` (SEAM-03 OD-MD-09, `storage.broker.local`); `None` until
     /// attached, and the route answers 503.
     pub(crate) broker: Option<Arc<dyn super::search::BrokerClient>>,
+    /// The node realm's provider-mechanism login broker behind `POST /v1/auth/challenges` (WP-D3-07 slice 4b); `None`
+    /// when node.toml does not host `authn-reference`, and the routes then offer no mechanism.
+    pub(crate) authn: Option<Arc<super::authn::AuthnBroker>>,
+    /// The agent's log directory ([`crate::log_sink`]) behind `GET /v1/system/logs`; `None` until attached, and the
+    /// route answers 503, never an empty list.
+    pub(crate) log_dir: Option<std::path::PathBuf>,
+    /// The open `GET /v1/events` streams and their clocks (SEAM-17 owner rulings G1-R7, G1-R8).
+    pub(crate) event_streams: super::events::EventStreams,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -159,6 +174,8 @@ pub(crate) struct ClaimHost {
     /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
     login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    /// A `complete` refused because the authentication provider was unavailable (WP-D3-07 slice 4b).
+    login_unavailable: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     /// The development-route attempts' fold on this socket, keyed by (uid, action) (WP-D1-04 task 6).
     dev_refusals: Mutex<super::claim_audit::RefusalFold<(u32, u32)>>,
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
@@ -269,11 +286,17 @@ impl ClaimHost {
                 ownership: None,
                 topology: None,
                 resource_policy: None,
+                inventory: None,
                 provider: super::providers::ProviderStatus::not_installed(),
                 cp020: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
                 broker: None,
+                authn: None,
+                log_dir: None,
+                event_streams: super::events::EventStreams::new(
+                    super::events::StreamTiming::PRODUCTION,
+                ),
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
@@ -282,6 +305,7 @@ impl ClaimHost {
                 recovery,
                 login_failed: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
+                login_unavailable: Mutex::new(super::claim_audit::RefusalFold::default()),
                 dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
                 account_replays: super::accounts::Replays::new().ok_or(HostError::Entropy)?,
@@ -368,6 +392,29 @@ impl ClaimHost {
         self
     }
 
+    /// The host with the startup inventory facts behind `GET /v1/system/nodes/{node_id}/inventory` (owner ruling
+    /// G2-R3).
+    pub(crate) fn with_inventory(
+        mut self,
+        facts: Option<super::inventory::InventoryFacts>,
+    ) -> Self {
+        self.inventory = facts;
+        self
+    }
+
+    /// The host serving the agent's log directory at `GET /v1/system/logs` (SEAM-17 owner ruling G1-R3).
+    pub(crate) fn with_log_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.log_dir = dir;
+        self
+    }
+
+    /// The host with `GET /v1/events` streams on other clocks (a test shortens them).
+    #[cfg(test)]
+    pub(crate) fn with_event_timing(mut self, timing: super::events::StreamTiming) -> Self {
+        self.event_streams = super::events::EventStreams::new(timing);
+        self
+    }
+
     /// The host reporting the CP-023 supervisor's state (S1.18 slice 1).
     pub(crate) fn with_provider(mut self, provider: super::providers::ProviderStatus) -> Self {
         self.provider = provider;
@@ -421,6 +468,12 @@ impl ClaimHost {
         broker: Option<Arc<dyn super::search::BrokerClient>>,
     ) -> Self {
         self.broker = broker;
+        self
+    }
+
+    /// The host with its provider-mechanism login broker (WP-D3-07 slice 4b).
+    pub(crate) fn with_authn(mut self, authn: Option<Arc<super::authn::AuthnBroker>>) -> Self {
+        self.authn = authn;
         self
     }
 
@@ -548,6 +601,7 @@ impl ClaimHost {
         for r in [
             super::session_audit::LoginRefusal::Failed,
             super::session_audit::LoginRefusal::Throttled,
+            super::session_audit::LoginRefusal::ProviderUnavailable,
         ] {
             let held = self
                 .login_fold(r)
@@ -577,6 +631,7 @@ impl ClaimHost {
         match r {
             super::session_audit::LoginRefusal::Failed => &self.login_failed,
             super::session_audit::LoginRefusal::Throttled => &self.login_throttled,
+            super::session_audit::LoginRefusal::ProviderUnavailable => &self.login_unavailable,
         }
     }
 
@@ -864,6 +919,8 @@ pub(crate) enum Factor {
     Password,
     /// Bit 3, a uid-0 peer on `agent.mgmt.local`.
     LocalPeer,
+    /// Bit 1, a verified key-pair proof from an authentication provider (SEAM-14 §3.6 `FactorSet` `public_key`).
+    PublicKey,
 }
 
 impl Factor {
@@ -871,6 +928,7 @@ impl Factor {
         match self {
             Self::Password => 1,
             Self::LocalPeer => FACTOR_LOCAL_PEER,
+            Self::PublicKey => FACTOR_PUBLIC_KEY,
         }
     }
     /// The factor's name in `SessionView.assurance`.
@@ -878,11 +936,12 @@ impl Factor {
         match self {
             Self::Password => "password",
             Self::LocalPeer => "local_peer",
+            Self::PublicKey => "public_key",
         }
     }
     /// The factors of a session's bits, by name.
     pub(crate) fn names(bits: u16) -> Vec<String> {
-        [Self::Password, Self::LocalPeer]
+        [Self::Password, Self::PublicKey, Self::LocalPeer]
             .into_iter()
             .filter(|f| bits & f.bit() != 0)
             .map(|f| f.name().to_owned())
@@ -1434,9 +1493,11 @@ async fn read_request<S: AsyncRead + Unpin>(
     Ok(Input::Claim(ClaimInput { admin, password }))
 }
 
-/// SEAM-20 §3.16: 16-128 bytes of `[A-Za-z0-9._~-]`.
+/// SEAM-20 §3.16: 16-128 bytes (SEAM-17's bound, `nv_stx_mgmt_api::operation`'s `MIN_IDEMPOTENCY_KEY_BYTES` and
+/// `MAX_IDEMPOTENCY_KEY_BYTES`) of `[A-Za-z0-9._~-]`. A key outside it is refused, never truncated.
 pub(crate) fn valid_idempotency_key(k: &str) -> bool {
-    (16..=128).contains(&k.len())
+    use nv_stx_mgmt_api::operation::{MAX_IDEMPOTENCY_KEY_BYTES, MIN_IDEMPOTENCY_KEY_BYTES};
+    (MIN_IDEMPOTENCY_KEY_BYTES..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&k.len())
         && k.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }
@@ -1640,6 +1701,11 @@ pub(crate) fn problem_body_reconciled(
                             "the digest of a verified core artifact staged on this node".to_owned()
                         }
                         "artifact_kind" => "\"core\"".to_owned(),
+                        // S2.2 task 5d-a: the installation removal's query
+                        "teardown" => {
+                            "at most one teardown=drain or teardown=cancel, nothing else in the query"
+                                .to_owned()
+                        }
                         "drain" => {
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()

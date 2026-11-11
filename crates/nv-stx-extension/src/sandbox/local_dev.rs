@@ -15,7 +15,9 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 use nv_stx_extension_api::nvwk::RPC_VERSION;
+use nv_stx_types::id::BindingId;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
 use super::peer::ExpectedPeer;
@@ -28,10 +30,21 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
+/// The declarations [`LocalDevWorker::set_metrics`] takes (WP-D2-02 slice 7).
+pub use crate::broker::metrics::{DeclaredMetric, DeclaredMetrics, MetricKind, MetricSetError};
+/// One binding's in-memory state, which [`LocalDevWorker::set_state_store`] gives the worker's session (WP-D2-02
+/// slice 5); a clone shares it, so every worker of one `dev` run sees the same state.
+pub use crate::broker::state::MemoryStateStore;
+/// The binding's settings [`launch_configured`] sends, and their bound.
+pub use crate::rpc::hello::{BindingConfigOffer, ConfigRefusal, MAX_SETTINGS_JSON};
+/// What [`LocalDevWorker::pre_publish`] shows an `object.pre-publish` gate.
+pub use crate::rpc::proto::CandidateInput;
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
 pub use crate::rpc::proto::CommittedInput;
+/// An `object.pre-publish` gate's answer.
+pub use nv_stx_extension_api::dispatch::PrePublishOutcome;
 pub use nv_stx_extension_api::errors::ExtError;
-pub use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+pub use nv_stx_extension_api::hooks::{DenyCode, GateOutcome, HookId};
 
 /// Why a local-development worker did not start.
 #[derive(Debug)]
@@ -128,6 +141,23 @@ pub fn launch_pinned(
     scratch: &Path,
     pinned: Option<[u8; 32]>,
 ) -> Result<LocalDevWorker, LaunchError> {
+    launch_configured(exe, scratch, pinned, &BindingConfigOffer::default())
+}
+
+/// [`launch_pinned`], with `config` as the binding's settings the worker gets in `HELLO_ACK` (WP-D2-02 slice 4; the
+/// others launch with `{}`). `nv-stx-plugin dev --config` passes the author's file here, canonicalised (RFC 8785).
+/// Settings outside the broker's bounds (`BindingConfigOffer::check`) are refused before the spawn:
+/// `LaunchError::Hello(StartFailure::Config(_))`, and nothing is executed.
+pub fn launch_configured(
+    exe: &Path,
+    scratch: &Path,
+    pinned: Option<[u8; 32]>,
+    config: &BindingConfigOffer,
+) -> Result<LocalDevWorker, LaunchError> {
+    // the session would refuse them at start; refusing here runs nothing
+    config
+        .check()
+        .map_err(|r| LaunchError::Hello(StartFailure::Config(r)))?;
     let package = exe
         .parent()
         .ok_or_else(|| {
@@ -166,6 +196,7 @@ pub fn launch_pinned(
         pinned_digest: digest,
         launched_digest: digest,
         spawn_nonce: nonce,
+        config: config.clone(),
     };
     let (broker_end, worker_end) = socketpair(
         AddressFamily::UNIX,
@@ -223,8 +254,47 @@ impl LocalDevWorker {
         self.digest
     }
 
+    /// Sets the codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6; `nv-stx-plugin dev` reads
+    /// them through V12): a `Deny` with one of them reports it, any other code `ERR_PLUGIN_CODE_UNDECLARED`. Without
+    /// this call every code is undeclared.
+    pub fn set_declared_codes(&mut self, codes: Vec<String>) {
+        self.session.set_declared_codes(codes);
+    }
+
+    /// Grants the capabilities the package requests (`nv-stx-plugin.toml`'s `[capabilities]`, WP-D2-02 slice 5), as
+    /// far as local development implements them: [`DEV_PLATFORM_CAPABILITIES`]. Each invocation's allowlist is then
+    /// computed for its own hook (the hook mask applies). A name outside that set, or not a capability name, is never
+    /// granted, so a call it gates is `EXT_CAPABILITY_DENIED` as on a card. Without this call every host call is denied.
+    pub fn grant_requested(&mut self, requested: &[String]) {
+        // SEAM-16 INV-EXT-14: the grant is the intersection of what the package requests and what this platform
+        // offers; no input adds a capability
+        let granted = requested
+            .iter()
+            .filter(|n| DEV_PLATFORM_CAPABILITIES.contains(&n.as_str()))
+            .filter_map(|n| CapabilityName::new(n).ok());
+        self.session
+            .set_host_capabilities(CapabilitySet::from_names(granted));
+    }
+
+    /// Gives the worker's session `store` as its binding's state (WP-D2-02 slice 5). Pass a clone of one store to every
+    /// worker of a `dev` run, so state persists across its invocations and its replacement workers. Without a store the
+    /// state methods answer `EXT_UNSUPPORTED`.
+    pub fn set_state_store(&mut self, store: MemoryStateStore) {
+        self.session.set_state_store(Box::new(store));
+    }
+
+    /// Gives the worker's session the package's declared metrics (`nv-stx-plugin.toml`'s `[[metrics]]`, WP-D2-02 slice
+    /// 7) as its binding's approved set ([`dev_metrics`]). Each accepted `emit_metric` is then one event with target
+    /// `nvstx.plugin.metric` naming [`DEV_BINDING`]. Without this call, or with no declaration, the method answers
+    /// `EXT_UNSUPPORTED`.
+    pub fn set_metrics(&mut self, metrics: DeclaredMetrics) {
+        self.session.set_metrics(metrics);
+    }
+
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
-    /// failure (timeout, hook error or crash), never a pass.
+    /// failure (timeout, hook error or crash), never a pass. The invocation's correlation is 16 fresh random bytes (a
+    /// local run gates no operation with a `ReconcileRef`); if the system random source fails, the gate fails with
+    /// `EXT_DEPENDENCY_UNAVAILABLE` and nothing is sent.
     pub fn invoke(
         &mut self,
         hook: HookId,
@@ -239,6 +309,7 @@ impl LocalDevWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
+            correlation: fresh_correlation()?,
         };
         let input = proto::MetadataInput {
             user_metadata,
@@ -247,8 +318,73 @@ impl LocalDevWorker {
         self.session.invoke(hook, context, input, deadline)
     }
 
+    /// Runs one `object.pre-publish` gate on `input` within `deadline` (WP-D2-02 slice 2). `Ok` is the worker's
+    /// answer, its proposal unchecked; an `Err` (a typed author error or a wrong-kind answer as `HookError`, a timeout
+    /// or a crash) is never a publish.
+    pub fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: proto::CandidateInput,
+        deadline: Duration,
+    ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: fresh_correlation()?,
+        };
+        self.session.pre_publish(hook, context, input, deadline)
+    }
+
+    /// Runs one `put.inspect` gate on one window within `deadline` (WP-D2-03 task 3): the window goes to the worker
+    /// as `INVOKE_EVENT` and `DATA` frames (SEAM-16 §3.12). The answer maps as a metadata gate's.
+    pub fn inspect(
+        &mut self,
+        hook: HookId,
+        input: proto::InspectInput,
+        window: proto::StreamWindow,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: fresh_correlation()?,
+        };
+        self.session
+            .inspect(hook, context, input, window, bytes, deadline)
+    }
+
+    /// Runs one `multipart.part-ready` gate on one UploadPart within `deadline` (WP-D2-03 task 3; M1: no part bytes).
+    /// The answer maps as a metadata gate's.
+    pub fn part_ready(
+        &mut self,
+        hook: HookId,
+        input: proto::PartInput,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: fresh_correlation()?,
+        };
+        self.session.part_ready(hook, context, input, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline`. `Ok` is the worker's `Ack`; an `Err` (a typed
-    /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24).
+    /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24). The
+    /// correlation is as for [`Self::invoke`].
     pub fn notify(
         &mut self,
         hook: HookId,
@@ -262,6 +398,7 @@ impl LocalDevWorker {
             hook: 0,
             binding_set_generation: 0,
             deadline_ms: 0,
+            correlation: fresh_correlation()?,
         };
         self.session.notify(hook, context, input, deadline)
     }
@@ -286,6 +423,42 @@ impl LocalDevWorker {
         self.reaped = exit.is_ok();
         exit
     }
+}
+
+/// The capabilities local development implements and so can grant (WP-D2-02 slice 5): `log.emit` (0x000B, slice 3),
+/// `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`) and `metric.emit` (0x000A, slice 7, against
+/// the package's declared metrics).
+pub const DEV_PLATFORM_CAPABILITIES: [&str; 3] = ["log.emit", "state.private", "metric.emit"];
+
+/// The binding a local-development run's metric events name (WP-D2-02 slice 7). SEAM-02 §3.2 refuses the all-zero
+/// ID, so the dev binding is the smallest valid one, bytes `00…01`, text `bd_00000000000000000000000001`. No card
+/// mints it: a card's IDs are random 128-bit values.
+pub const DEV_BINDING: BindingId = match BindingId::from_bytes(DEV_BINDING_BYTES) {
+    Ok(b) => b,
+    // a non-zero constant is a valid ID; a zero one would fail to compile here
+    Err(_) => unreachable!(),
+};
+const DEV_BINDING_BYTES: [u8; 16] = {
+    let mut b = [0u8; 16];
+    b[15] = 1;
+    b
+};
+
+/// A local-development run's approved metric set: `metrics` under [`DEV_BINDING`]. A set the verifier would refuse (a
+/// duplicate, a reserved or malformed name, more than 64) is refused here too.
+pub fn dev_metrics(metrics: Vec<DeclaredMetric>) -> Result<DeclaredMetrics, MetricSetError> {
+    DeclaredMetrics::new(DEV_BINDING, metrics)
+}
+
+/// 16 bytes from the system random source, never all zero: a local invocation's correlation.
+fn fresh_correlation() -> Result<Vec<u8>, ExtError> {
+    let mut c = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut c).map_err(|_| ExtError::DependencyUnavailable)?;
+    // all zero names no ReconcileRef (the session refuses it); a source that returns it is not working
+    if c.iter().all(|b| *b == 0) {
+        return Err(ExtError::DependencyUnavailable);
+    }
+    Ok(c.to_vec())
 }
 
 /// How a `dev --serve` session ended, and why one failed (the provider SDK's own types).
@@ -361,10 +534,12 @@ pub fn serve_dev_gate(
             }
         }
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
-        let answered = if hook.name() == "object.committed" {
-            serve_committed(worker, hook, body)
-        } else {
-            serve_gate(worker, hook, body)
+        let answered = match hook.name() {
+            "object.committed" => serve_committed(worker, hook, body),
+            "object.pre-publish" => serve_pre_publish(worker, hook, body),
+            "put.inspect" => serve_inspect(worker, hook, body),
+            "multipart.part-ready" => serve_part(worker, hook, body),
+            _ => serve_gate(worker, hook, body),
         };
         answered.map_err(|f| match f {
             Served::BadRequest => UNAVAILABLE,
@@ -416,12 +591,10 @@ fn serve_gate(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<
     }
     let outcome = worker
         .invoke(hook, metadata, &content_type, SERVE_INVOKE_DEADLINE)
-        .map_err(|e| {
-            if e == ExtError::HookError {
-                Served::BadRequest
-            } else {
-                worker_failed(&e)
-            }
+        .map_err(|e| match e {
+            // a typed author error, or no correlation to send (nothing was sent): the worker is not at fault
+            ExtError::HookError | ExtError::DependencyUnavailable => Served::BadRequest,
+            _ => worker_failed(&e),
         })?;
     dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
 }
@@ -429,6 +602,8 @@ fn serve_gate(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<
 /// One served `object.committed` event (family minor 1): the worker's `Ack` is `COMMITTED_ACK`; its typed author
 /// error is `COMMITTED_ERROR` with the error's detail as the reason. A body that does not decode, text that is not
 /// UTF-8, a timeout or a dead worker answers no event: `EXT_PROVIDER_UNAVAILABLE`.
+/// (family minor 5) The request's `output_allowed` (tag 6) decodes at the offered minor; the reply never carries an
+/// output, since the local-dev worker proposes none.
 #[cfg(feature = "local-launch")]
 fn serve_committed(
     worker: &mut LocalDevWorker,
@@ -437,7 +612,7 @@ fn serve_committed(
 ) -> Result<Vec<u8>, Served> {
     use nv_stx_extension_api::provider_channel::dev_gate;
     let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
-    let req = dev_gate::decode_committed(body).map_err(|_| Served::BadRequest)?;
+    let req = dev_gate::decode_committed(body, dev_gate::MINOR).map_err(|_| Served::BadRequest)?;
     let mut user_metadata = BTreeMap::new();
     for e in req.user_metadata {
         user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
@@ -454,8 +629,116 @@ fn serve_committed(
         Err(ExtError::HookError) => Ok(dev_gate::encode_committed_reply(Err(
             "the observer answered an error",
         ))),
+        // no correlation to send: nothing was sent, and the worker is not at fault
+        Err(ExtError::DependencyUnavailable) => Err(Served::BadRequest),
         Err(e) => Err(worker_failed(&e)),
     }
+}
+
+/// One served `object.pre-publish` gate (family minor 2): the worker's proposal, DENY or INDETERMINATE as the reply's
+/// outcome, and its typed author error (or a wrong-kind answer) as `PREPUBLISH_ERROR`. A body that does not decode or
+/// text that is not UTF-8 is `EXT_PROVIDER_UNAVAILABLE`; a missed deadline or a dead worker is its typed status
+/// (`EXT_HOOK_TIMEOUT`, `EXT_WORKER_CRASHED`), as for a metadata gate. Never a publish on its own: the host rechecks.
+#[cfg(feature = "local-launch")]
+fn serve_pre_publish(
+    worker: &mut LocalDevWorker,
+    hook: HookId,
+    body: &[u8],
+) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_candidate(body).map_err(|_| Served::BadRequest)?;
+    let mut user_metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let input = proto::CandidateInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        size: req.size,
+        content_type: utf8(req.content_type)?,
+        user_metadata,
+    };
+    match worker.pre_publish(hook, input, SERVE_INVOKE_DEADLINE) {
+        Ok(answer) => Ok(dev_gate::encode_prepublish_reply(Ok(&answer))),
+        Err(ExtError::HookError) => Ok(dev_gate::encode_prepublish_reply(Err(
+            "the gate answered an author error or an answer of the wrong kind",
+        ))),
+        Err(e) => Err(worker_failed(&e)),
+    }
+}
+
+/// One served `put.inspect` gate (family minor 3, WP-D2-03 task 3): the window is checked against its bound, length
+/// and SHA-256 before the worker sees a byte, then sent as `INVOKE` + `INVOKE_EVENT` + `DATA`; the worker's decision
+/// is the reply. A body that fails any check, or text that is not UTF-8, is `EXT_PROVIDER_UNAVAILABLE`; a missed
+/// deadline or a dead worker is its typed status, as for a metadata gate.
+#[cfg(feature = "local-launch")]
+fn serve_inspect(
+    worker: &mut LocalDevWorker,
+    hook: HookId,
+    body: &[u8],
+) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_inspect(body).map_err(|_| Served::BadRequest)?;
+    if sha256(&req.window).as_slice() != req.window_sha256.as_slice() {
+        return Err(Served::BadRequest);
+    }
+    let mut user_metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let input = proto::InspectInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        size: req.size,
+        content_type: utf8(req.content_type)?,
+        user_metadata,
+    };
+    let window = proto::StreamWindow {
+        offset: req.offset,
+        len: req.len,
+        eos: req.eos,
+        extensions: Default::default(),
+    };
+    let outcome = worker
+        .inspect(hook, input, window, &req.window, SERVE_INVOKE_DEADLINE)
+        .map_err(|e| {
+            if e == ExtError::HookError {
+                Served::BadRequest
+            } else {
+                worker_failed(&e)
+            }
+        })?;
+    dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
+}
+
+/// One served `multipart.part-ready` gate (family minor 4, WP-D2-03 task 3): the part's identity goes to the worker
+/// and its decision is the reply. A body that does not decode (a field the method does not define included), a part
+/// number outside 1..=10000 or text that is not UTF-8 is `EXT_PROVIDER_UNAVAILABLE`; a missed deadline or a dead
+/// worker is its typed status, as for a metadata gate.
+#[cfg(feature = "local-launch")]
+fn serve_part(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_part(body).map_err(|_| Served::BadRequest)?;
+    let input = proto::PartInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        upload_id: utf8(req.upload_id)?,
+        part_number: req.part_number,
+        size: req.size,
+    };
+    let outcome = worker
+        .part_ready(hook, input, SERVE_INVOKE_DEADLINE)
+        .map_err(|e| {
+            if e == ExtError::HookError {
+                Served::BadRequest
+            } else {
+                worker_failed(&e)
+            }
+        })?;
+    dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -498,5 +781,21 @@ mod pin_tests {
         );
         drop(pinned);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WP-D2-02 slice 7: the dev binding's text form (computed outside the code, in Python, from the SEAM-02 §3.2
+    /// rule), and the dev set refuses what the verifier refuses.
+    #[test]
+    fn the_dev_binding_is_the_smallest_valid_id_and_dev_metrics_are_checked() {
+        assert_eq!(DEV_BINDING.to_string(), "bd_00000000000000000000000001");
+        let decl = |n: &str| DeclaredMetric {
+            name: n.to_owned(),
+            kind: MetricKind::Counter,
+        };
+        let set = dev_metrics(vec![decl("rows_seen")]).unwrap();
+        assert_eq!(set.binding(), DEV_BINDING);
+        assert!(set.lookup("rows_seen").is_some());
+        assert!(dev_metrics(vec![decl("nvstx_rows")]).is_err());
+        assert!(dev_metrics(vec![decl("a"), decl("a")]).is_err());
     }
 }

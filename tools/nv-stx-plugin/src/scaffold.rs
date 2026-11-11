@@ -535,6 +535,357 @@ pub(crate) fn write_project(
     Ok(target)
 }
 
+/// Where `new` puts a project: standalone (its own lockfile, toolchain pin and git repository), or as a member of the
+/// cargo workspace whose root is `--dir`, such as the first-party `plugins/` (WP-D2-01 task 2; SEAM-01 §3.1,
+/// OD-WS-05 (a): one lockfile and one pin for every member).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Placement {
+    Standalone,
+    Member { workspace: PathBuf, sdk: SdkPath },
+}
+
+/// The cargo workspace that encloses `dir`: the nearest of `dir` and its ancestors whose `Cargo.toml` has a
+/// `[workspace]` table.
+fn enclosing_workspace(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|d| {
+            std::fs::read_to_string(d.join("Cargo.toml"))
+                .ok()
+                .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
+                .is_some_and(|v| v.get("workspace").is_some())
+        })
+        .map(Path::to_path_buf)
+}
+
+/// Decides the placement before anything is written. Outside every workspace the project is standalone, as before.
+/// Inside one, it becomes a member only when `--dir` is that workspace's root, the SDK comes by path (`--sdk-path`)
+/// and the workspace is not the nv-stx root workspace (a plugin is never its member, SEAM-01 §3.1, INV-WS-17); every
+/// other case is refused with what to run instead, never written into a directory cargo will not build.
+pub(crate) fn placement(parent: &Path, sdk: Option<&SdkPath>) -> Result<Placement, Failure> {
+    let Ok(canon) = std::fs::canonicalize(parent) else {
+        // a missing `--dir` is reported by `write_project`, as before
+        return Ok(Placement::Standalone);
+    };
+    let Some(workspace) = enclosing_workspace(&canon) else {
+        return Ok(Placement::Standalone);
+    };
+    if workspace != canon {
+        return Err(Failure::usage(format!(
+            "{} is inside the cargo workspace {} but is not its root: pass --dir {} to add a member, or a \
+             directory outside every workspace",
+            canon.display(),
+            workspace.display(),
+            workspace.display()
+        )));
+    }
+    let Some(sdk) = sdk else {
+        return Err(Failure::usage(format!(
+            "{} is a cargo workspace: its new member takes the SDK by path, so pass --sdk-path <nv-stx \
+             checkout>/crates/nv-stx-plugin-sdk",
+            workspace.display()
+        )));
+    };
+    if sdk.root_lock.parent() == Some(workspace.as_path()) {
+        return Err(Failure::usage(format!(
+            "{} is the nv-stx root workspace, which never has a plugin member (SEAM-01 §3.1); use its plugins/ \
+             workspace",
+            workspace.display()
+        )));
+    }
+    Ok(Placement::Member {
+        workspace,
+        sdk: sdk.clone(),
+    })
+}
+
+/// `to` relative to the directory `from`; both absolute.
+fn relative(from: &Path, to: &Path) -> PathBuf {
+    let (f, t): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let common = f.iter().zip(&t).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in common..f.len() {
+        out.push("..");
+    }
+    for c in &t[common..] {
+        out.push(c);
+    }
+    out
+}
+
+/// What a member takes from its workspace instead of from the template: each `[workspace.package]` key the template
+/// sets and `[workspace.lints]`, so the workspace's stricter lints are never silently dropped; and, when the
+/// workspace is the SDK checkout's own `plugins/`, the crate metadata every first-party package carries (SEAM-01
+/// §3.8, INV-WS-30: `xtask check-seams` loads the nested workspace and refuses a member without it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Inherit {
+    pub(crate) edition: bool,
+    pub(crate) rust_version: bool,
+    pub(crate) lints: bool,
+    pub(crate) first_party: bool,
+}
+
+impl Inherit {
+    /// Read from the canonical workspace root `ws` (as `placement` returns it).
+    pub(crate) fn of(ws: &Path, sdk: &SdkPath) -> Result<Inherit, Failure> {
+        let p = ws.join("Cargo.toml");
+        let text = std::fs::read_to_string(&p).map_err(|e| Failure::io(&p, &e))?;
+        let v: toml::Value =
+            toml::from_str(&text).map_err(|e| Failure::invalid(format!("{}: {e}", p.display())))?;
+        let w = v.get("workspace");
+        let pkg = |k: &str| {
+            w.and_then(|w| w.get("package"))
+                .and_then(|p| p.get(k))
+                .is_some()
+        };
+        Ok(Inherit {
+            edition: pkg("edition"),
+            rust_version: pkg("rust-version"),
+            lints: w.and_then(|w| w.get("lints")).is_some(),
+            first_party: sdk.root_lock.parent().map(|r| r.join("plugins")).as_deref() == Some(ws),
+        })
+    }
+}
+
+/// The crate metadata of a first-party plugin (SEAM-01 §3.8, `crate-metadata.v1`): the block
+/// `plugins/cp-007-validator` carries, without its `cp` (a new member has no CP number until one is assigned).
+pub(crate) const FIRST_PARTY_METADATA: &str = "
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = [\"SEAM-16\"]
+layer          = \"plugin\"
+role           = \"plugin\"
+unsafe-policy  = \"forbid\"
+unsafe-modules = []
+targets        = [\"card\"]
+owner          = \"framework\"
+link-mode      = \"process\"
+";
+
+/// The member form of the template's `Cargo.toml` text up to (without) `[profile.release]`: the inherited
+/// `[package]` keys become `<key>.workspace = true`, the `[lints.*]` tables become `[lints] workspace = true`, and a
+/// first-party member gains its crate metadata. Each rewrite must find exactly what it replaces, or the template has
+/// changed under the tool and nothing is written.
+fn member_manifest(head: &str, inherit: Inherit) -> Result<String, Failure> {
+    let changed = |what: &str| {
+        Failure::internal(format!(
+            "the Cargo.toml template's {what} is not where expected"
+        ))
+    };
+    let mut out = String::new();
+    let mut section = "";
+    let mut lints_at = None;
+    let (mut edition, mut rust_version) = (false, false);
+    for line in head.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            section = t;
+            if inherit.lints && t.starts_with("[lints") && lints_at.is_none() {
+                lints_at = Some(out.len());
+            }
+        }
+        let key = line.split('=').next().map(str::trim);
+        if section == "[package]" && inherit.edition && key == Some("edition") {
+            out.push_str("edition.workspace = true\n");
+            edition = true;
+        } else if section == "[package]" && inherit.rust_version && key == Some("rust-version") {
+            out.push_str("rust-version.workspace = true\n");
+            rust_version = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if edition != inherit.edition {
+        return Err(changed("[package] edition"));
+    }
+    if rust_version != inherit.rust_version {
+        return Err(changed("[package] rust-version"));
+    }
+    if inherit.lints {
+        let at = lints_at.ok_or_else(|| changed("[lints.*]"))?;
+        // only `[lints.*]` tables may follow: everything from the first one on is replaced
+        if out[at..]
+            .lines()
+            .any(|l| l.trim().starts_with('[') && !l.trim().starts_with("[lints"))
+        {
+            return Err(changed("[lints.*]"));
+        }
+        out.truncate(at);
+        out.push_str("[lints]\nworkspace = true\n");
+    }
+    if inherit.first_party {
+        out.push_str(FIRST_PARTY_METADATA);
+    }
+    Ok(out)
+}
+
+/// A member's files: the standalone render without the toolchain pin (the workspace's is the one, OD-WS-05 (a)) and
+/// without `[profile.release]` (cargo reads profiles only at the workspace root), with the SDK path relative to the
+/// project, so the committed manifest builds from any checkout, and with what `inherit` names taken from the
+/// workspace.
+pub(crate) fn as_member(
+    files: Vec<(PathBuf, Vec<u8>)>,
+    project: &Path,
+    sdk: &SdkPath,
+    inherit: Inherit,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, Failure> {
+    let abs = format!("path = \"{}\"", sdk.dir.display());
+    let rel = relative(project, &sdk.dir);
+    let rel = rel
+        .to_str()
+        .filter(|s| !s.chars().any(|c| c == '"' || c == '\\' || c.is_control()))
+        .ok_or_else(|| {
+            Failure::usage("the SDK path relative to the project is not a plain TOML string")
+        })?;
+    let mut out = Vec::new();
+    for (p, bytes) in files {
+        if p == Path::new("rust-toolchain.toml") {
+            continue;
+        }
+        if p == Path::new("Cargo.toml") {
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Failure::internal("Cargo.toml is not UTF-8"))?;
+            let cut = text
+                .find("\n[profile.release]\n")
+                .filter(|_| text.matches("\n[profile.release]\n").count() == 1)
+                .ok_or_else(|| {
+                    Failure::internal(
+                        "the Cargo.toml template's [profile.release] is not where expected",
+                    )
+                })?;
+            if text[cut + 1..].matches("\n[").count() != 0 || text.matches(&abs).count() != 1 {
+                return Err(Failure::internal(
+                    "the Cargo.toml template does not end with [profile.release] or lacks the SDK path",
+                ));
+            }
+            let member = member_manifest(&text[..=cut], inherit)?
+                .replace(&abs, &format!("path = \"{rel}\""));
+            out.push((p, member.into_bytes()));
+            continue;
+        }
+        out.push((p, bytes));
+    }
+    Ok(out)
+}
+
+/// `manifest` with `rel` appended to its `[workspace] members`. The edit is textual so comments and layout survive,
+/// and the result is re-parsed: unless the members are exactly the old ones plus `rel`, the edit is refused and the
+/// author adds the line by hand.
+pub(crate) fn add_member(manifest: &str, rel: &str) -> Result<String, String> {
+    let members = |t: &str| -> Option<Vec<String>> {
+        let v: toml::Value = toml::from_str(t).ok()?;
+        v.get("workspace")?
+            .get("members")?
+            .as_array()?
+            .iter()
+            .map(|m| m.as_str().map(str::to_owned))
+            .collect()
+    };
+    let old = members(manifest).ok_or("the [workspace] table has no members list")?;
+    if old.iter().any(|m| m.trim_end_matches('/') == rel) {
+        return Err(format!("{rel} is already a workspace member"));
+    }
+    let key = "members = [";
+    if manifest.matches(key).count() != 1 {
+        return Err(format!("expected one `{key}` line"));
+    }
+    let open = manifest
+        .find(key)
+        .map(|i| i + key.len())
+        .ok_or("no members list")?;
+    let close = open
+        + manifest[open..]
+            .find(']')
+            .ok_or("the members list is not closed")?;
+    let body = &manifest[open..close];
+    // multi-line: a new line before the closing bracket's line; single line: before the bracket. The previous entry
+    // may or may not end in a comma, so the edit is tried without one, then with one, and only a result whose
+    // members are exactly the old ones plus `rel` is kept (a comma never lands inside a comment unnoticed)
+    let (at, head) = if body.contains('\n') {
+        let line = open + body.rfind('\n').map_or(0, |i| i + 1);
+        (line, manifest[..line].trim_end())
+    } else {
+        (close, manifest[..close].trim_end())
+    };
+    let mut want = old;
+    want.push(rel.to_owned());
+    for sep in ["", ","] {
+        let out = if body.contains('\n') {
+            format!("{head}{sep}\n  \"{rel}\",\n{}", &manifest[at..])
+        } else {
+            let sep = if sep.is_empty() { "" } else { ", " };
+            format!("{head}{sep}\"{rel}\"{}", &manifest[at..])
+        };
+        if members(&out).as_ref() == Some(&want) {
+            return Ok(out);
+        }
+    }
+    Err("the members list is not in a form the tool can extend; add the member by hand".into())
+}
+
+/// Makes the written `project` a member of `ws`: appends it to the workspace's `members`, then lets cargo add it to
+/// the workspace lockfile offline (`cargo metadata` resolves only what is missing and moves no existing pin). Every
+/// package the lockfile gained is checked against the checkout's root lock, as a standalone lockfile is. On any
+/// failure the workspace manifest and lockfile are put back byte for byte; the caller removes the project.
+pub(crate) fn join_workspace(ws: &Path, name: &str, sdk: &SdkPath) -> Result<(), Failure> {
+    let unavailable = |d: String| Failure::new(ErrorKind::DependencyUnavailable, d);
+    let (manifest_path, lock_path) = (ws.join("Cargo.toml"), ws.join("Cargo.lock"));
+    let manifest =
+        std::fs::read_to_string(&manifest_path).map_err(|e| Failure::io(&manifest_path, &e))?;
+    let lock = std::fs::read_to_string(&lock_path).ok();
+    let restore = || {
+        let _ = std::fs::write(&manifest_path, &manifest);
+        match &lock {
+            Some(l) => {
+                let _ = std::fs::write(&lock_path, l);
+            }
+            None => {
+                let _ = std::fs::remove_file(&lock_path);
+            }
+        }
+    };
+    let joined = add_member(&manifest, name)
+        .map_err(|e| Failure::invalid(format!("{}: {e}", manifest_path.display())))?;
+    std::fs::write(&manifest_path, joined).map_err(|e| Failure::io(&manifest_path, &e))?;
+    let result = (|| -> Result<(), Failure> {
+        let out = std::process::Command::new("cargo")
+            .args([
+                "metadata",
+                "--offline",
+                "--format-version",
+                "1",
+                "--manifest-path",
+            ])
+            .arg(&manifest_path)
+            .current_dir(ws)
+            .env_remove("CARGO_TARGET_DIR")
+            .stdout(std::process::Stdio::null())
+            .output()
+            .map_err(|e| unavailable(format!("cargo metadata could not run: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let start = err.len().saturating_sub(1200);
+            return Err(unavailable(format!(
+                "cargo metadata --offline failed: {}",
+                err.get(start..).unwrap_or(&err).trim()
+            )));
+        }
+        let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| Failure::io(p, &e));
+        let new = parse_lock(&read(&lock_path)?).map_err(Failure::internal)?;
+        let old = match &lock {
+            Some(l) => parse_lock(l).map_err(Failure::invalid)?,
+            None => Vec::new(),
+        };
+        let added: Vec<LockPkg> = new.into_iter().filter(|p| !old.contains(p)).collect();
+        let root = parse_lock(&read(&sdk.root_lock)?).map_err(Failure::invalid)?;
+        check_lock(&added, &root, name).map_err(Failure::invalid)
+    })();
+    if result.is_err() {
+        restore();
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,14 +896,16 @@ mod tests {
     }
 
     /// WP-D2-01 task 2 ("keep the generated manifest and descriptor; do not hand-write what the template generates"):
-    /// the first-party CP-007 validator's source, author manifest and descriptor are byte for byte what `new` renders
-    /// for its name. Its `Cargo.toml` and toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
+    /// the first-party CP-007 validator's author manifest and descriptor are byte for byte what `new` renders for its
+    /// name. Its source is the author's (WP-D2-08 grows the template's hook bodies into CP-007's schema check), so it
+    /// is held only to the template's hooks: every `#[hook(…)]` the render declares is still declared. Its `Cargo.toml`
+    /// and toolchain pin are the nested workspace's shape (SEAM-01 §3.1), not compared.
     #[test]
     fn the_cp007_validator_is_what_the_template_renders() {
         let name = "nv-stx-cp-007-validator";
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/cp-007-validator");
         let f = render(name, TEMPLATE, None).unwrap();
-        for rel in ["src/main.rs", "nv-stx-plugin.toml", "config.schema.json"] {
+        for rel in ["nv-stx-plugin.toml", "config.schema.json"] {
             let checked_in = std::fs::read(dir.join(rel)).unwrap();
             assert_eq!(
                 std::str::from_utf8(&checked_in).unwrap(),
@@ -560,6 +913,22 @@ mod tests {
                 "plugins/cp-007-validator/{rel} differs from the template's render"
             );
         }
+        let source = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+        let hooks = |text: &str| -> std::collections::BTreeSet<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("#[hook("))
+                .map(str::to_owned)
+                .collect()
+        };
+        let rendered = hooks(file(&f, "src/main.rs"));
+        assert!(!rendered.is_empty(), "harness: the template declares hooks");
+        // exactly the template's hooks: none dropped, and none the manifest does not list
+        assert_eq!(
+            hooks(&source),
+            rendered,
+            "plugins/cp-007-validator/src/main.rs declares other hooks than the template's"
+        );
     }
 
     #[test]
@@ -921,5 +1290,173 @@ name = \"nv-stx-plugin-sdk\"\nversion = \"0.1.0\"\ndependencies = [\n \"bytes\",
         );
         // only Cargo.toml differs
         assert_eq!(with[1..], without[1..]);
+    }
+
+    /// WP-D2-01 task 2: `add_member` appends exactly one member in both list forms and keeps every other byte;
+    /// a list it cannot extend exactly, or a name already listed, is refused.
+    #[test]
+    fn add_member_appends_one_member_or_refuses() {
+        // the plugins/ shape: multi-line, trailing comma, a comment above
+        let plugins = "# c\n[workspace]\nresolver = \"3\"\nmembers = [\n  \"a\", \"b\",\n  \"c\",   # note\n]\n\n[x]\ny = 1\n";
+        let got = add_member(plugins, "probe").unwrap();
+        assert_eq!(
+            got,
+            "# c\n[workspace]\nresolver = \"3\"\nmembers = [\n  \"a\", \"b\",\n  \"c\",   # note\n  \"probe\",\n]\n\n[x]\ny = 1\n"
+        );
+        // multi-line without a trailing comma, and an empty list
+        assert_eq!(
+            add_member("[workspace]\nmembers = [\n  \"a\"\n]\n", "p").unwrap(),
+            "[workspace]\nmembers = [\n  \"a\",\n  \"p\",\n]\n"
+        );
+        assert_eq!(
+            add_member("[workspace]\nmembers = [\n]\n", "p").unwrap(),
+            "[workspace]\nmembers = [\n  \"p\",\n]\n"
+        );
+        // single line, empty or not
+        assert_eq!(
+            add_member("[workspace]\nmembers = [\"a\"]\n", "p").unwrap(),
+            "[workspace]\nmembers = [\"a\", \"p\"]\n"
+        );
+        assert_eq!(
+            add_member("[workspace]\nmembers = []\n", "p").unwrap(),
+            "[workspace]\nmembers = [\"p\"]\n"
+        );
+        // DENY: already a member, no members list, a list the textual edit would break
+        assert!(add_member("[workspace]\nmembers = [\"p/\"]\n", "p").is_err());
+        assert!(add_member("[workspace]\nresolver = \"3\"\n", "p").is_err());
+        assert!(add_member("[workspace]\nmembers = [\n  \"a\" # no comma\n]\n", "p").is_err());
+    }
+
+    /// A member's files: no toolchain pin, no `[profile.release]`, the SDK by a path relative to the project.
+    #[test]
+    fn a_member_render_drops_the_pin_and_profile_and_takes_a_relative_sdk_path() {
+        assert_eq!(
+            relative(
+                Path::new("/r/plugins/probe"),
+                Path::new("/r/crates/nv-stx-plugin-sdk")
+            ),
+            PathBuf::from("../../crates/nv-stx-plugin-sdk")
+        );
+        let sdk = SdkPath {
+            dir: PathBuf::from("/r/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/r/Cargo.lock"),
+        };
+        let standalone = render("probe", TEMPLATE, Some(&sdk)).unwrap();
+        let member = as_member(
+            standalone.clone(),
+            Path::new("/r/plugins/probe"),
+            &sdk,
+            Inherit::default(),
+        )
+        .unwrap();
+        let names: Vec<_> = member
+            .iter()
+            .map(|(p, _)| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Cargo.toml",
+                "src/main.rs",
+                "nv-stx-plugin.toml",
+                "config.schema.json"
+            ]
+        );
+        let cargo = file(&member, "Cargo.toml");
+        assert!(cargo.contains(&format!(
+            "nv-stx-plugin-sdk = {{ path = \"../../crates/nv-stx-plugin-sdk\", version = \"={SDK_VERSION}\" }}"
+        )));
+        assert!(
+            !cargo.contains("[profile") && !cargo.contains("/r/crates"),
+            "{cargo}"
+        );
+        assert!(file(&standalone, "Cargo.toml").contains("[profile.release]"));
+        // the rest is the standalone render, byte for byte
+        for f in ["src/main.rs", "nv-stx-plugin.toml", "config.schema.json"] {
+            assert_eq!(file(&member, f), file(&standalone, f));
+        }
+    }
+
+    /// A member of the checkout's own `plugins/` takes the workspace's edition, rust-version and lints and carries
+    /// the first-party crate metadata. The oracle is the checked-in `plugins/cp-007-validator/Cargo.toml`, a member
+    /// `xtask check-seams` and `check-layers` pass on every train run: the generated metadata equals its block
+    /// without `cp`, and the inherited keys have its exact shape.
+    #[test]
+    fn a_first_party_member_inherits_the_workspace_and_carries_the_crate_metadata() {
+        let sdk = SdkPath {
+            dir: PathBuf::from("/r/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/r/Cargo.lock"),
+        };
+        let all = Inherit {
+            edition: true,
+            rust_version: true,
+            lints: true,
+            first_party: true,
+        };
+        let member = as_member(
+            render("probe", TEMPLATE, Some(&sdk)).unwrap(),
+            Path::new("/r/plugins/probe"),
+            &sdk,
+            all,
+        )
+        .unwrap();
+        let ours: toml::Value = toml::from_str(file(&member, "Cargo.toml")).unwrap();
+        let cp007: toml::Value =
+            toml::from_str(include_str!("../../../plugins/cp-007-validator/Cargo.toml")).unwrap();
+        let mut want = cp007["package"]["metadata"]["nv-stx"].clone();
+        want.as_table_mut().unwrap().remove("cp");
+        assert_eq!(ours["package"]["metadata"]["nv-stx"], want);
+        for k in ["edition", "rust-version"] {
+            assert_eq!(ours["package"][k], cp007["package"][k], "{k}");
+        }
+        assert_eq!(ours["lints"], cp007["lints"]);
+        assert_eq!(ours["package"]["name"].as_str(), Some("probe"));
+        assert!(
+            ours["dependencies"]["nv-stx-plugin-sdk"]["path"].as_str()
+                == Some("../../crates/nv-stx-plugin-sdk")
+        );
+        // the metadata only in the checkout's own plugins/; each inheritance only where the workspace defines it
+        let sdk_dir = std::env::temp_dir().join(format!("nvstx-inherit-{}", rand_suffix()));
+        let ws = sdk_dir.join("plugins");
+        std::fs::create_dir_all(&ws).unwrap();
+        let other = SdkPath {
+            dir: sdk_dir.join("crates/nv-stx-plugin-sdk"),
+            root_lock: sdk_dir.join("Cargo.lock"),
+        };
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n[workspace.package]\nedition = \"2024\"\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+        )
+        .unwrap();
+        let got = Inherit::of(&ws, &other).unwrap();
+        assert_eq!(
+            got,
+            Inherit {
+                edition: true,
+                rust_version: false,
+                lints: true,
+                first_party: true
+            }
+        );
+        let elsewhere = SdkPath {
+            dir: PathBuf::from("/elsewhere/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/elsewhere/Cargo.lock"),
+        };
+        assert!(!Inherit::of(&ws, &elsewhere).unwrap().first_party);
+        let plain = as_member(
+            render("probe", TEMPLATE, Some(&sdk)).unwrap(),
+            Path::new("/r/plugins/probe"),
+            &sdk,
+            Inherit {
+                first_party: false,
+                rust_version: false,
+                ..all
+            },
+        )
+        .unwrap();
+        let plain: toml::Value = toml::from_str(file(&plain, "Cargo.toml")).unwrap();
+        assert!(plain["package"].get("metadata").is_none());
+        assert_eq!(plain["package"]["rust-version"].as_str(), Some("1.98"));
+        std::fs::remove_dir_all(&sdk_dir).unwrap();
     }
 }

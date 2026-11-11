@@ -501,7 +501,7 @@ fn public_nts_two_independent_operators() {
         );
         samples.push(s);
     }
-    // SEAM-06 §3.15.4 step 3 in miniature: carry the first interval to the second receipt (plus local drift) and
+    // §3.15.4 step 3 (SEAM-06) in miniature: carry the first interval to the second receipt (plus local drift) and
     // require the two operators to agree
     let (a, b) = (samples[0], samples[1]);
     let dt = i64::try_from(b.boottime_ns - a.boottime_ns).unwrap();

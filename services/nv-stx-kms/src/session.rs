@@ -231,6 +231,22 @@ pub(crate) fn wall_clock_ms() -> Result<i64, String> {
     i64::try_from(d.as_millis()).map_err(|_| "the wall clock is out of range".to_owned())
 }
 
+/// The revocation feed client's clock (`FeedClientConfig::now_ms`, SEAM-13 §3.16 rule 3 on `QualifiedNow.upper`): the
+/// upper edge of [`qualified_now`]'s stand-in interval. A clock that cannot be read gives 0, so every feed message is
+/// then future-dated and refused (fail closed), never accepted.
+pub(crate) fn feed_clock_ms() -> u64 {
+    wall_clock_ms()
+        .ok()
+        .and_then(|ms| u64::try_from(ms.saturating_add(CLOCK_UNCERTAINTY_MS)).ok())
+        .unwrap_or(0)
+}
+
+/// The time of `backup restore`'s entries: the same wall-clock stand-in as a session's, labelled with the all-ones
+/// node, since a restore has no requesting node. Used only to expire, never to extend.
+pub(crate) fn restore_now() -> Result<QualifiedNow, String> {
+    qualified_now(NodeId::from_bytes([0xff; 16]).map_err(|e| format!("node: {e:?}"))?)
+}
+
 pub(crate) fn qualified_now(node: NodeId) -> Result<QualifiedNow, String> {
     let ms = wall_clock_ms()?;
     QualifiedNow::new(

@@ -44,6 +44,17 @@ async fn ask(
     addr: SocketAddr,
     req: String,
 ) -> Option<(u16, String)> {
+    let (status, _, body) = ask_typed(c, addr, req).await?;
+    Some((status, body))
+}
+
+/// One request; the status, the one `content-type` header's value (empty if none) and the body (or `None` if no TLS
+/// session was established).
+async fn ask_typed(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    req: String,
+) -> Option<(u16, String, String)> {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let mut tls = c
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -54,8 +65,19 @@ async fn ask(
     let _ = tls.read_to_end(&mut out).await;
     let text = String::from_utf8(out).unwrap();
     let status = text.get(9..12)?.parse().ok()?;
-    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned())?;
-    Some((status, body))
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let types: Vec<&str> = head
+        .split("\r\n")
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    let content_type = match types.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        more => panic!("{} content-type headers", more.len()),
+    };
+    Some((status, content_type, body.to_owned()))
 }
 
 fn login(user: &str, password: &str) -> String {
@@ -432,6 +454,8 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
 }
 
 mod admins;
+mod audit_lookup;
+mod c1_sites;
 mod cache_evict;
 mod channel;
 mod custody;
@@ -441,6 +465,8 @@ mod dev_openapi;
 mod enroll;
 mod grants;
 mod groups;
+mod import;
+mod import_op;
 mod keys;
 mod local;
 mod outcome;

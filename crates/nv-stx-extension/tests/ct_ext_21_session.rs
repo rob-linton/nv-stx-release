@@ -5,6 +5,30 @@
 //! test helper; the library has no such constructor since SEAM-16 0.23), and `hello_from_unexpected_peer_is_refused`
 //! shows the check refuses another pid.
 //!
+//! WP-D2-02 slice 3 adds the host calls (`inv_ext_14_*`; SEAM-16 §10 gives the host-call allowlist no CT of its own, so
+//! they are named after INV-EXT-14): a handler's `log` through the real SDK worker is emitted only when the session's
+//! host policy holds `log.emit`, a denial is answered `EXT_CAPABILITY_DENIED` and the third ends the session, and a
+//! scripted peer's calls with a wrong invocation, a wrong stream or an out-of-bounds record are refused.
+//!
+//! WP-D2-02 slice 4 adds the binding's settings in `HELLO_ACK` (`wp_d2_02_*`): the real SDK worker's handler sees
+//! exactly the offered settings and their SHA-256, settings outside the broker's bounds do not start the session, and
+//! the broker's `HELLO_ACK` is the golden fixture `hello-ack-config.hex`.
+//!
+//! WP-D2-02 slice 6 adds a plugin-declared error code on a Deny (`wp_d2_02_*code*`): a declared code reaches
+//! `GateOutcome::Deny`, an undeclared or malformed one is the `ERR_PLUGIN_CODE_UNDECLARED` marker, no code is `None`,
+//! and the SDK's and broker's copies of V12's code rule agree with the shared vectors.
+//!
+//! WP-D2-02 slice 5 adds binding state (`wp_d2_02_state_*` and the rest after it): the real SDK worker's
+//! `state_get`/`state_compare_exchange` against a `MemoryStateStore` (versions, mismatches, `state.private`, the
+//! per-invocation and per-store limits), a scripted worker's out-of-bound calls, the per-hook allowlist of
+//! `set_host_capabilities`, the golden exchange, and `InvocationContext.correlation` reaching `correlation_key()`.
+//!
+//! WP-D2-02 slice 7 adds plugin metrics (`wp_d2_02_*metric*`): the real SDK worker's `emit_counter`/`emit_metric`
+//! emit one `nvstx.plugin.metric` event each with the declared name and the typed binding text; without `metric.emit`
+//! they are denied and without an approved set unsupported; a scripted worker's undeclared names (the third ends the
+//! session), kind mismatches, negative counter deltas and bound violations are refused and counted into the next event;
+//! the 65th call of an invocation and the 257th event of a window are refused, and the drop is carried.
+//!
 //! Not proven here: spawn and sandboxing of a real worker, and fd 3 adoption under a supervisor (`sandbox::spawn`
 //! tests prove spawn and the per-process credential check; the full worker under every control is slice 4 on the
 //! card).
@@ -12,20 +36,33 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixDatagram;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use nv_stx_extension::rpc::hello::{BrokerOffer, HelloRefusal};
+use nv_stx_extension::broker::allowlist::Allowlist;
+use nv_stx_extension::broker::metrics::{
+    DeclaredMetric, DeclaredMetrics, METRIC_TARGET, METRIC_WINDOW, MetricKind,
+};
+use nv_stx_extension::broker::state::{MEMORY_MAX_KEYS, MemoryStateStore, StateStore};
+use nv_stx_extension::gate::{self, GateDecision};
+use nv_stx_extension::rpc::hello::{
+    BindingConfigOffer, BrokerOffer, ConfigRefusal, HelloRefusal, MAX_SETTINGS_JSON,
+};
 use nv_stx_extension::rpc::proto as bp;
 use nv_stx_extension::rpc::recv;
 use nv_stx_extension::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 use nv_stx_extension::sandbox::peer::ExpectedPeer;
+use nv_stx_extension_api::capability::{CapabilityName, CapabilitySet};
 use nv_stx_extension_api::errors::ExtError;
-use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+use nv_stx_extension_api::hooks::{
+    BoundedReason, DenyCode, FailurePolicy, GateOutcome, HookId, PluginCode,
+};
 use nv_stx_plugin_sdk::prelude::*;
 use nv_stx_plugin_sdk_rt::frame::{FrameHeader, FrameType, decode_header, encode_header};
 use nv_stx_plugin_sdk_rt::proto as wp;
 use nv_stx_plugin_sdk_rt::session::{self, Exit, SessionFault, WorkerConfig};
+use nv_stx_types::id::BindingId;
 use prost::Message;
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
@@ -89,6 +126,7 @@ fn offer() -> BrokerOffer {
         pinned_digest: DIGEST,
         launched_digest: DIGEST,
         spawn_nonce: NONCE,
+        config: Default::default(),
     }
 }
 
@@ -111,6 +149,7 @@ fn ctx() -> bp::InvocationContext {
         hook: 0,
         binding_set_generation: 7,
         deadline_ms: 0,
+        correlation: Vec::new(),
     }
 }
 
@@ -203,7 +242,7 @@ fn ct_ext_21_session_end_to_end() {
     let (b, w) = pair();
     let worker = thread::spawn(move || {
         session::run(
-            &w,
+            w,
             &[
                 sample::require_dataset_id::ENTRY,
                 sample::hide_embargoed::ENTRY,
@@ -217,7 +256,8 @@ fn ct_ext_21_session_end_to_end() {
     assert_eq!(
         s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)),
         Ok(GateOutcome::Deny {
-            reason: BoundedReason::new("dataset-id metadata is required")
+            reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None
         })
     );
     // ... and lets the request with it continue (the paired positive)
@@ -285,7 +325,7 @@ fn ext_worker_crash_is_fail_closed() {
         let (h, _) = read(s).unwrap();
         let d = wp::Decision {
             kind: wp::decision::Kind::Continue as i32,
-            reason: String::new(),
+            ..Default::default()
         };
         s.send(&result_frame(
             h.stream_id,
@@ -313,7 +353,7 @@ fn ext_hook_timeout_is_fail_closed() {
     let (b, w) = pair();
     let worker = thread::spawn(move || {
         session::run(
-            &w,
+            w,
             &[sample::require_dataset_id::ENTRY, slow_get::ENTRY],
             &cfg(),
         )
@@ -363,15 +403,17 @@ fn unspecified_decision_is_indeterminate() {
         let replies = [
             R::Decision(wp::Decision {
                 kind: 1,
-                reason: String::new(),
+                ..Default::default()
             }),
             R::Decision(wp::Decision {
                 kind: 0,
                 reason: "unset".to_owned(),
+                ..Default::default()
             }),
             R::Decision(wp::Decision {
                 kind: 99,
                 reason: "unknown".to_owned(),
+                ..Default::default()
             }),
             // a pre-publish proposal answering a metadata gate (WP-D2-02 slice 1)
             R::Prepublish(wp::PrePublish {
@@ -486,7 +528,7 @@ fn ct_ext_21_direction_and_stream_rules_broker() {
         let (h, _) = read(s).unwrap();
         let d = wp::Decision {
             kind: 1,
-            reason: String::new(),
+            ..Default::default()
         };
         s.send(&result_frame(
             h.stream_id + 2,
@@ -520,8 +562,14 @@ fn handshake(b: &UnixDatagram) {
         (hello.spawn_nonce, hello.release_digest),
         (NONCE.to_vec(), DIGEST.to_vec())
     );
+    // a configless binding's settings: since WP-D2-02 slice 4 the worker refuses a HELLO_ACK without them
     let ack = wp::HelloAck {
         rpc_version: 1,
+        config: Some(wp::BindingConfig {
+            settings_json: b"{}".to_vec(),
+            config_digest: nv_stx_plugin_sdk_rt::config::EMPTY_SETTINGS_DIGEST.to_vec(),
+            extensions: Default::default(),
+        }),
         ..Default::default()
     };
     b.send(&frame(FrameType::HelloAck, 0, &ack.encode_to_vec()))
@@ -590,7 +638,7 @@ fn ct_ext_21_direction_and_stream_rules_worker() {
     for (case, script) in cases {
         let (b, w) = pair();
         let worker =
-            thread::spawn(move || session::run(&w, &[sample::require_dataset_id::ENTRY], &cfg()));
+            thread::spawn(move || session::run(w, &[sample::require_dataset_id::ENTRY], &cfg()));
         script(&b);
         expect_session_error(&b);
         let r = worker.join().unwrap();
@@ -599,7 +647,7 @@ fn ct_ext_21_direction_and_stream_rules_worker() {
     // paired positive: the normal sequence on the same worker loop
     let (b, w) = pair();
     let worker =
-        thread::spawn(move || session::run(&w, &[sample::require_dataset_id::ENTRY], &cfg()));
+        thread::spawn(move || session::run(w, &[sample::require_dataset_id::ENTRY], &cfg()));
     handshake(&b);
     b.send(&invoke_frame(1)).unwrap();
     let (h, body) = read(&b).unwrap();
@@ -630,7 +678,7 @@ fn worker_ping_is_answered_during_an_invocation() {
         assert_eq!(wp::Ping::decode(body.as_slice()).unwrap().nonce, 42);
         let d = wp::Decision {
             kind: 1,
-            reason: String::new(),
+            ..Default::default()
         };
         s.send(&result_frame(
             inv.stream_id,
@@ -685,6 +733,7 @@ fn call(
             hook,
             binding_set_generation: 7,
             deadline_ms: 2_000,
+            correlation: Vec::new(),
         }),
         input: Some(wp::HookInput { input: Some(input) }),
         extensions: Default::default(),
@@ -729,7 +778,7 @@ fn wp_d2_02_pre_publish_gate_end_to_end() {
     let (b, w) = pair();
     let worker = thread::spawn(move || {
         session::run(
-            &w,
+            w,
             &[stamp_schema::ENTRY, sample::require_dataset_id::ENTRY],
             &cfg(),
         )
@@ -753,12 +802,11 @@ fn wp_d2_02_pre_publish_gate_end_to_end() {
         .map(|m| (m.name.as_str(), m.value.as_str()))
         .collect();
     assert_eq!(got, [("schema-version", "3"), ("dataset", "ds-42")]);
-    assert_eq!(
-        v,
-        Some(recv::ResultView::PrePublish(recv::PrePublishView {
-            entries: 2
-        }))
-    );
+    let Some(recv::ResultView::PrePublish(view)) = v else {
+        panic!("the reader's view, got {v:?}")
+    };
+    assert_eq!(view.entries, 2);
+    assert_eq!(view.kept(), [("schema-version", "3"), ("dataset", "ds-42")]);
 
     // deny: no dataset-id
     let (p, v) = call(&b, 3, 0x0006, candidate("b1", "k/1", 65_536, &[]));
@@ -819,5 +867,1656 @@ fn wp_d2_02_pre_publish_gate_end_to_end() {
     );
 
     drop(b);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+// ---- WP-D2-02 slice 3: host calls (HOST_CALL / HOST_RESULT, method 0x000B log) ----
+
+/// A gate that logs once and reports the outcome as its decision: `Continue` when the log was accepted, otherwise a
+/// DENY whose reason is the host error's code.
+#[hook("mutation.admit")]
+fn log_once(ctx: &MetadataContext) -> Decision {
+    match ctx.log_fields(Level::Info, "row 7 accepted", &[("rows", "7")]) {
+        Ok(()) => Decision::Continue,
+        Err(e) => Decision::deny(e.code()),
+    }
+}
+
+/// A gate that logs 40 times and reports the first refusal as "<index> <code>".
+#[hook("list.admit")]
+fn log_flood(ctx: &MetadataContext) -> Decision {
+    for i in 0..40 {
+        if let Err(e) = ctx.log(Level::Debug, &format!("line {i}")) {
+            return Decision::deny(&format!("{i} {}", e.code()));
+        }
+    }
+    Decision::Continue
+}
+
+/// An `object.committed` observer that logs a warning.
+#[hook("object.committed")]
+fn observe_logs(ev: &CommittedEvent) -> Result<(), Reason> {
+    ev.log(Level::Warn, "seen a commit")
+        .map_err(|e| Reason::new(e.code()))
+}
+
+/// One event the broker emitted.
+#[derive(Clone, Debug)]
+struct Captured {
+    target: String,
+    level: tracing::Level,
+    fields: BTreeMap<String, String>,
+}
+
+/// A minimal `tracing` subscriber that keeps every event (this crate may not take `tracing-subscriber`).
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<Captured>>>);
+
+impl Capture {
+    fn plugin_events(&self) -> Vec<Captured> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.target == "nvstx_plugin")
+            .cloned()
+            .collect()
+    }
+}
+
+struct Fields<'a>(&'a mut BTreeMap<String, String>);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        self.0.insert(f.name().to_owned(), format!("{v:?}"));
+    }
+    fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+        self.0.insert(f.name().to_owned(), v.to_owned());
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut fields = BTreeMap::new();
+        e.record(&mut Fields(&mut fields));
+        self.0.lock().unwrap().push(Captured {
+            target: e.metadata().target().to_owned(),
+            level: *e.metadata().level(),
+            fields,
+        });
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn grant(names: &[&str]) -> Allowlist {
+    Allowlist::compute(
+        &CapabilitySet::from_names(names.iter().map(|n| CapabilityName::new(n).unwrap())),
+        false,
+    )
+}
+
+fn deny_reason(r: &str) -> Result<GateOutcome, ExtError> {
+    Ok(GateOutcome::Deny {
+        reason: BoundedReason::new(r),
+        code: None,
+    })
+}
+
+/// INV-EXT-14 ALLOW and DENY with the real SDK worker. Allow: with `log.emit` in the host policy the handler's `log`
+/// is `Ok` and the broker emits exactly one `nvstx_plugin` event with the in-flight context, the untrusted marker and
+/// the record. Deny: with the default (empty) policy the same call is `EXT_CAPABILITY_DENIED` and nothing is emitted;
+/// denials count per session, and the third ends it (the gate fails closed, the worker is replaced).
+#[test]
+fn inv_ext_14_host_call_log_allowed_and_denied() {
+    let cap = Capture::default();
+    let (b, w) = pair();
+    let worker = thread::spawn(move || {
+        session::run(
+            w,
+            &[log_once::ENTRY, log_flood::ENTRY, observe_logs::ENTRY],
+            &cfg(),
+        )
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    let ctx = || bp::InvocationContext {
+        invocation_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        hook: 0,
+        binding_set_generation: 7,
+        deadline_ms: 0,
+        correlation: Vec::new(),
+    };
+    let t = Duration::from_secs(2);
+    tracing::subscriber::with_default(cap.clone(), || {
+        // DENY first: the default policy is the empty allowlist (one denial)
+        assert_eq!(
+            s.invoke(hook("mutation.admit"), ctx(), md(&[]), t),
+            deny_reason("EXT_CAPABILITY_DENIED")
+        );
+        assert!(cap.plugin_events().is_empty(), "a denied log emits nothing");
+        // ALLOW: log.emit granted
+        s.set_host_policy(grant(&["log.emit"]));
+        assert_eq!(
+            s.invoke(hook("mutation.admit"), ctx(), md(&[]), t),
+            Ok(GateOutcome::Continue)
+        );
+        let ev = cap.plugin_events();
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        let e = &ev[0];
+        assert_eq!(e.level, tracing::Level::INFO);
+        let f = |k: &str| e.fields.get(k).map(String::as_str);
+        assert_eq!(f("message"), Some("row 7 accepted"));
+        assert_eq!(f("hook"), Some("mutation.admit"));
+        assert_eq!(f("invocation"), Some("deadbeef"));
+        assert_eq!(f("binding_set_generation"), Some("7"));
+        assert_eq!(f("plugin_untrusted"), Some("true"));
+        assert_eq!(f("plugin_fields"), Some(r#"{"rows": "7"}"#));
+        // the per-invocation rate: 32 calls are served, the 33rd is refused and emits nothing
+        assert_eq!(
+            s.invoke(hook("list.admit"), ctx(), md(&[]), t),
+            deny_reason("32 EXT_WORKER_RESOURCE_EXCEEDED")
+        );
+        assert_eq!(cap.plugin_events().len(), 1 + 32);
+        // the observer's context logs too, at its own level
+        assert_eq!(
+            s.notify(
+                hook("object.committed"),
+                ctx(),
+                bp::CommittedInput::default(),
+                t
+            ),
+            Ok(())
+        );
+        let last = cap.plugin_events().pop().unwrap();
+        assert_eq!(
+            (last.level, last.fields.get("message").map(String::as_str)),
+            (tracing::Level::WARN, Some("seen a commit"))
+        );
+        // DENY again, with the policy withdrawn: the second denial is answered, the third ends the session
+        s.set_host_policy(Allowlist::default());
+        assert_eq!(
+            s.invoke(hook("mutation.admit"), ctx(), md(&[]), t),
+            deny_reason("EXT_CAPABILITY_DENIED")
+        );
+        assert!(!s.is_closed());
+        assert_eq!(
+            s.invoke(hook("mutation.admit"), ctx(), md(&[]), t),
+            Err(ExtError::WorkerCrashed)
+        );
+        assert!(s.is_closed());
+    });
+    assert_eq!(
+        cap.plugin_events().len(),
+        1 + 32 + 1,
+        "no denied call emitted"
+    );
+    drop(s);
+    // the worker answered its handler, then read the broker's SESSION_ERROR (or found the socket gone)
+    let r = worker.join().unwrap();
+    assert!(
+        matches!(r, Err(SessionFault::PeerError(_) | SessionFault::Io(_))),
+        "{r:?}"
+    );
+}
+
+/// Host calls a scripted worker sends: (stream, `HOST_CALL` body).
+type Calls = Vec<(u64, Vec<u8>)>;
+
+/// A scripted worker that sends `calls` (stream, HOST_CALL body) after the INVOKE and reads each HOST_RESULT's status
+/// (`None` once the broker answers with SESSION_ERROR), then answers CONTINUE if the session is still open.
+fn host_call_peer(calls: Calls) -> (UnixDatagram, thread::JoinHandle<Vec<Option<String>>>) {
+    host_call_peer_with(calls, |body| wp::HostResult::decode(body).unwrap().status)
+}
+
+/// [`host_call_peer`], reading each HOST_RESULT body with `read_result` (WP-D2-02 slice 5: the state methods' values).
+fn host_call_peer_with<T: Send + 'static>(
+    calls: Calls,
+    read_result: fn(&[u8]) -> T,
+) -> (UnixDatagram, thread::JoinHandle<Vec<Option<T>>>) {
+    let (b, w) = pair();
+    let fake = thread::spawn(move || {
+        let (h, body) = read(&w).unwrap();
+        assert_eq!(h.frame_type, FrameType::Launch);
+        let launch = wp::Launch::decode(body.as_slice()).unwrap();
+        w.send(&good_hello(&launch)).unwrap();
+        consume_ack(&w);
+        let (inv, _) = read(&w).unwrap();
+        let mut statuses = Vec::new();
+        for (stream, call) in calls {
+            w.send(&frame(FrameType::HostCall, stream, &call)).unwrap();
+            let (h, body) = read(&w).unwrap();
+            match h.frame_type {
+                FrameType::HostResult => {
+                    assert_eq!(h.stream_id, stream, "HOST_RESULT on the call's stream");
+                    statuses.push(Some(read_result(&body)));
+                }
+                FrameType::SessionError => {
+                    statuses.push(None);
+                    return statuses;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let d = wp::Decision {
+            kind: 1,
+            ..Default::default()
+        };
+        w.send(&result_frame(
+            inv.stream_id,
+            wp::hook_result::Result::Decision(d),
+        ))
+        .unwrap();
+        statuses
+    });
+    (b, fake)
+}
+
+fn host_call(id: &[u8], method: u32, args: Vec<u8>) -> Vec<u8> {
+    wp::HostCall {
+        invocation_id: id.to_vec(),
+        method,
+        args,
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+fn record(level: u32, message: &str, fields: &[(&str, &str)]) -> Vec<u8> {
+    wp::LogRecord {
+        level,
+        message: message.to_owned(),
+        fields: fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+/// INV-EXT-14 with a scripted peer (the SDK refuses these records before sending, so only a hostile worker sends
+/// them). Every record over a bound is refused `EXT_WORKER_RESOURCE_EXCEEDED` and emits nothing; an allowed method
+/// with no implementation is `EXT_UNSUPPORTED`, never a fake success; a good record in the same invocation is still
+/// emitted, and the invocation's result still counts.
+#[test]
+fn inv_ext_14_out_of_bounds_records_are_refused() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let mut crit = wp::LogRecord {
+        level: 3,
+        message: "x".to_owned(),
+        ..Default::default()
+    };
+    crit.extensions.insert(
+        "x".to_owned(),
+        wp::Extension {
+            critical: true,
+            value: Vec::new(),
+        },
+    );
+    let seventeen: Vec<(String, &str)> = (0..17).map(|i| (format!("k{i}"), "v")).collect();
+    let seventeen: Vec<(&str, &str)> = seventeen.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let big_value = "v".repeat(257);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("over 4 KiB", vec![0x0A; 4097]),
+        ("undecodable", vec![0x0A, 0x7F]),
+        ("level 0", record(0, "x", &[])),
+        ("level 5", record(5, "x", &[])),
+        ("message over 1024 bytes", record(3, &"x".repeat(1025), &[])),
+        ("control character", record(3, "a\u{1b}[2J", &[])),
+        ("17 fields", record(3, "x", &seventeen)),
+        ("upper-case key", record(3, "x", &[("Rows", "7")])),
+        ("value over 256 bytes", record(3, "x", &[("k", &big_value)])),
+        ("control in a value", record(3, "x", &[("k", "a\nb")])),
+        ("critical extension", crit.encode_to_vec()),
+    ];
+    let mut calls: Calls = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (_, args))| (2 * (i as u64 + 1), host_call(&ID, 0x000B, args.clone())))
+        .collect();
+    let n = calls.len() as u64;
+    // allowed by the policy (metadata.read), not implemented in this slice
+    calls.push((2 * (n + 1), host_call(&ID, 0x0002, Vec::new())));
+    // paired positive: a record at every bound is emitted
+    let key = format!("a{}", "b".repeat(31));
+    calls.push((
+        2 * (n + 2),
+        host_call(
+            &ID,
+            0x000B,
+            record(1, &"y".repeat(1024), &[(key.as_str(), "z")]),
+        ),
+    ));
+    let (b, fake) = host_call_peer(calls);
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_policy(grant(&["log.emit", "metadata.read"]));
+    let cap = Capture::default();
+    let ctx = bp::InvocationContext {
+        invocation_id: ID.to_vec(),
+        ..ctx()
+    };
+    let got = tracing::subscriber::with_default(cap.clone(), || {
+        s.invoke(hook("put.admit"), ctx, md(&[]), Duration::from_secs(2))
+    });
+    assert_eq!(got, Ok(GateOutcome::Continue));
+    let statuses = fake.join().unwrap();
+    for ((case, _), st) in cases.iter().zip(&statuses) {
+        assert_eq!(
+            st.as_deref(),
+            Some("EXT_WORKER_RESOURCE_EXCEEDED"),
+            "{case}"
+        );
+    }
+    assert_eq!(
+        statuses[cases.len()..],
+        [Some("EXT_UNSUPPORTED".to_owned()), Some(String::new())]
+    );
+    let ev = cap.plugin_events();
+    assert_eq!(ev.len(), 1, "only the record within its bounds: {ev:?}");
+    assert_eq!(ev[0].level, tracing::Level::ERROR);
+    assert!(!s.is_closed());
+}
+
+/// §3.12.2 stream and invocation rules for HOST_CALL: another invocation's id, an empty id, an odd stream, a reused
+/// stream and a method outside the u16 range are each a protocol violation (SESSION_ERROR, session closed, the gate
+/// fails closed). Paired positive: the same call on a new even stream with the in-flight id is answered.
+#[test]
+fn inv_ext_14_host_call_stream_and_invocation_rules() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let ok = || host_call(&ID, 0x000B, record(3, "x", &[]));
+    let cases: Vec<(&str, Calls)> = vec![
+        (
+            "another invocation",
+            vec![(2, host_call(&[9, 9, 9, 9], 0x000B, record(3, "x", &[])))],
+        ),
+        (
+            "no invocation id",
+            vec![(2, host_call(&[], 0x000B, record(3, "x", &[])))],
+        ),
+        ("odd stream", vec![(3, ok())]),
+        ("reused stream", vec![(2, ok()), (2, ok())]),
+        ("lower stream", vec![(4, ok()), (2, ok())]),
+        (
+            "method above u16",
+            vec![(2, host_call(&ID, 0x1_000B, Vec::new()))],
+        ),
+    ];
+    for (case, calls) in cases {
+        let k = calls.len();
+        let (b, fake) = host_call_peer(calls);
+        let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+        s.set_host_policy(grant(&["log.emit"]));
+        let ctx = bp::InvocationContext {
+            invocation_id: ID.to_vec(),
+            ..ctx()
+        };
+        assert_eq!(
+            s.invoke(hook("put.admit"), ctx, md(&[]), Duration::from_secs(2)),
+            Err(ExtError::WorkerCrashed),
+            "{case}"
+        );
+        assert!(s.is_closed(), "{case}");
+        let statuses = fake.join().unwrap();
+        assert_eq!(statuses.len(), k, "{case}: {statuses:?}");
+        assert_eq!(
+            statuses.last(),
+            Some(&None),
+            "{case}: ends with SESSION_ERROR"
+        );
+    }
+    // paired positive
+    let (b, fake) = host_call_peer(vec![(2, ok()), (4, ok())]);
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_policy(grant(&["log.emit"]));
+    let ctx = bp::InvocationContext {
+        invocation_id: ID.to_vec(),
+        ..ctx()
+    };
+    assert_eq!(
+        s.invoke(hook("put.admit"), ctx, md(&[]), Duration::from_secs(2)),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(
+        fake.join().unwrap(),
+        [Some(String::new()), Some(String::new())]
+    );
+}
+
+// ---- WP-D2-02 slice 4: the binding's settings in HELLO_ACK ----
+
+/// A gate that denies with its binding's settings as the reason (or their length, past the 256-byte reason bound).
+#[hook("put.admit")]
+fn echo_settings(ctx: &MetadataContext) -> Decision {
+    match ctx.config_json() {
+        j if j.len() <= 200 => Decision::deny(j),
+        j => Decision::deny(&format!("len={}", j.len())),
+    }
+}
+
+/// A gate that denies with its binding's settings digest, in lowercase hex.
+#[hook("head.admit")]
+fn echo_digest(ctx: &MetadataContext) -> Decision {
+    let hex: String = ctx
+        .config_digest()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Decision::deny(&hex)
+}
+
+/// `{"required":"dataset-id"}` and its SHA-256, computed outside the code under test
+/// (`printf '{"required":"dataset-id"}' | sha256sum`; the golden fixture `hello-ack-config.hex` carries the same).
+const SETTINGS: &[u8] = br#"{"required":"dataset-id"}"#;
+const SETTINGS_SHA256: &str = "581cbb749034f3d0fed7046c6416a063256c198eebc0325e9a9edcc4b73d363b";
+/// `printf '{}' | sha256sum`.
+const EMPTY_SHA256: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+fn configured(settings: &[u8]) -> BrokerOffer {
+    BrokerOffer {
+        config: BindingConfigOffer {
+            settings_json: settings.to_vec(),
+        },
+        ..offer()
+    }
+}
+
+/// The two echo gates' answers in one session with `offer`.
+fn echoed(offer: &BrokerOffer) -> (Result<GateOutcome, ExtError>, Result<GateOutcome, ExtError>) {
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[echo_settings::ENTRY, echo_digest::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, offer, HELLO_DEADLINE, &this_process()).unwrap();
+    let t = Duration::from_secs(2);
+    let settings = s.invoke(hook("put.admit"), ctx(), md(&[]), t);
+    let digest = s.invoke(hook("head.admit"), ctx(), md(&[]), t);
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+    (settings, digest)
+}
+
+/// ALLOW: the real SDK worker's handler sees exactly the offered settings and their SHA-256 (independent oracle:
+/// sha256sum), in every invocation of the session; the default offer is a configless binding's `{}`, whose digest
+/// the SDK's fixture constant and the broker agree on. Exactly 32 KiB is delivered whole.
+#[test]
+fn wp_d2_02_the_worker_sees_exactly_the_offered_settings() {
+    assert_eq!(
+        echoed(&configured(SETTINGS)),
+        (
+            deny_reason(std::str::from_utf8(SETTINGS).unwrap()),
+            deny_reason(SETTINGS_SHA256)
+        )
+    );
+    assert_eq!(
+        echoed(&offer()),
+        (deny_reason("{}"), deny_reason(EMPTY_SHA256))
+    );
+    assert_eq!(
+        BindingConfigOffer::default().digest(),
+        nv_stx_plugin_sdk_rt::config::EMPTY_SETTINGS_DIGEST
+    );
+    let mut full = vec![b' '; MAX_SETTINGS_JSON - 2];
+    full.extend_from_slice(b"{}");
+    let (settings, _) = echoed(&configured(&full));
+    assert_eq!(settings, deny_reason(&format!("len={MAX_SETTINGS_JSON}")));
+}
+
+/// DENY: settings over 32 KiB, not UTF-8 or not a JSON object do not start the session (`EXT_BINDING_INVALID`), and
+/// the broker sends nothing, not even `LAUNCH`: they are never truncated or passed on.
+#[test]
+fn wp_d2_02_settings_outside_the_bounds_do_not_start_the_session() {
+    let mut over = vec![b' '; MAX_SETTINGS_JSON - 1];
+    over.extend_from_slice(b"{}");
+    for (case, settings, want) in [
+        ("over 32 KiB", over, ConfigRefusal::TooLarge),
+        (
+            "not UTF-8",
+            b"{\"\xff\":1}".to_vec(),
+            ConfigRefusal::NotUtf8,
+        ),
+        ("an array", b"[1,2]".to_vec(), ConfigRefusal::NotAnObject),
+    ] {
+        let (b, w) = pair();
+        let err = BrokerSession::start(b, &configured(&settings), HELLO_DEADLINE, &this_process())
+            .err()
+            .unwrap_or_else(|| panic!("{case}: the session started"));
+        assert_eq!(err, StartFailure::Config(want), "{case}");
+        assert_eq!(err.ext_error(), ExtError::BindingInvalid, "{case}");
+        // the broker's end was dropped with the refused session: end of file, so nothing was sent
+        assert!(read(&w).is_none(), "{case}: the broker sent a frame");
+    }
+}
+
+/// The `HELLO_ACK` the broker sends for `{"required":"dataset-id"}` is the hand-assembled golden fixture
+/// `hello-ack-config.hex`, byte for byte (F24: the fixture is independent of the codec, its digest from sha256sum).
+#[test]
+fn wp_d2_02_the_broker_hello_ack_is_the_golden_fixture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/rpc/fixtures/ext-worker/messages.v1/hello-ack-config.hex");
+    let golden: Vec<u8> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace())
+        .map(|t| u8::from_str_radix(t, 16).unwrap())
+        .collect();
+    let (b, w) = pair();
+    // the fixture agrees feature 1: the fake worker offers it and the broker knows it
+    let hello = |l: &wp::Launch| {
+        let h = wp::Hello {
+            sdk_version: "fake".to_owned(),
+            rpc_min: 1,
+            rpc_max: 1,
+            release_digest: l.release_digest.clone(),
+            entry: "fake".to_owned(),
+            features: 1,
+            features_required: 0,
+            spawn_nonce: l.spawn_nonce.clone(),
+            extensions: Default::default(),
+        };
+        frame(FrameType::Hello, 0, &h.encode_to_vec())
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fake = fake_worker(w, hello, move |s| {
+        let (h, body) = read(s).expect("HELLO_ACK");
+        assert_eq!(h.frame_type, FrameType::HelloAck);
+        tx.send(body).unwrap();
+    });
+    let offer = BrokerOffer {
+        known_features: 1,
+        ..configured(SETTINGS)
+    };
+    let s = BrokerSession::start(b, &offer, HELLO_DEADLINE, &this_process()).unwrap();
+    fake.join().unwrap();
+    assert_eq!(
+        rx.recv().unwrap(),
+        golden,
+        "the broker's HELLO_ACK differs from hello-ack-config.hex"
+    );
+    drop(s);
+}
+
+// ---- WP-D2-02 slice 6: a plugin-declared error code on a Deny ----
+
+/// A gate that denies naming the code in its `code` metadata, or denies without a code when there is none.
+#[hook("get.prepare")]
+fn deny_coded(ctx: &MetadataContext) -> Decision {
+    match ctx.user_metadata("code") {
+        Some(c) => Decision::deny_with_code(c, "dataset-id metadata is required"),
+        None => Decision::deny("dataset-id metadata is required"),
+    }
+}
+
+/// The package's declared codes in the slice 6 tests.
+fn declared() -> Vec<String> {
+    vec![
+        "missing-dataset-id".to_owned(),
+        "dataset.too-old".to_owned(),
+    ]
+}
+
+fn deny_with(code: Option<DenyCode>) -> Result<GateOutcome, ExtError> {
+    Ok(GateOutcome::Deny {
+        reason: BoundedReason::new("dataset-id metadata is required"),
+        code,
+    })
+}
+
+/// WP-D2-02 slice 6 with the real SDK worker. ALLOW: a declared code reaches `GateOutcome::Deny` as written; a deny
+/// without a code has none. DENY: a code the package does not declare is the undeclared marker
+/// (`ERR_PLUGIN_CODE_UNDECLARED`), never the plugin's string, and the decision stays Deny; a code without V12's syntax
+/// is still a Deny marked undeclared, never an author error, and it denies under every failure policy, required or
+/// optional (SEAM-16 INV-EXT-18); a session with no declared codes reports every code undeclared.
+#[test]
+fn wp_d2_02_a_declared_deny_code_reaches_the_gate_outcome() {
+    let (b, w) = pair();
+    let worker = thread::spawn(move || session::run(w, &[deny_coded::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    fn go(
+        s: &mut BrokerSession<UnixDatagram>,
+        code: Option<&str>,
+    ) -> Result<GateOutcome, ExtError> {
+        let meta: Vec<(&str, &str)> = code.map(|c| ("code", c)).into_iter().collect();
+        s.invoke(
+            hook("get.prepare"),
+            ctx(),
+            md(&meta),
+            Duration::from_secs(2),
+        )
+    }
+    // before the declared codes are set, a code is undeclared
+    assert_eq!(
+        go(&mut s, Some("missing-dataset-id")),
+        deny_with(Some(DenyCode::Undeclared))
+    );
+    s.set_declared_codes(declared());
+    for code in ["missing-dataset-id", "dataset.too-old"] {
+        assert_eq!(
+            go(&mut s, Some(code)),
+            deny_with(PluginCode::new(code).map(DenyCode::Declared)),
+            "{code}"
+        );
+    }
+    assert_eq!(go(&mut s, None), deny_with(None));
+    assert_eq!(
+        go(&mut s, Some("other-code")),
+        deny_with(Some(DenyCode::Undeclared))
+    );
+    // SEAM-16 INV-EXT-18: a code without V12's syntax still denies, marked undeclared (nv-stx6's HIGH on #1836). It is
+    // never an author error (EXT_HOOK_ERROR), which an optional skip-on-timeout gate's failure policy would skip, so
+    // the veto would fail open. DENY under every policy, required or optional, including skip-on-timeout.
+    for bad in ["Missing-Dataset-Id", "x", "ERR_PLUGIN_CODE_UNDECLARED"] {
+        let got = go(&mut s, Some(bad));
+        assert_eq!(got, deny_with(Some(DenyCode::Undeclared)), "{bad}");
+        for required in [true, false] {
+            for policy in [
+                FailurePolicy::Deny,
+                FailurePolicy::Queue,
+                FailurePolicy::SkipOnTimeout,
+                FailurePolicy::RetryThenDeadLetter,
+                FailurePolicy::BestEffort,
+            ] {
+                assert!(
+                    matches!(
+                        gate::decide(got.clone(), required, policy),
+                        GateDecision::Deny {
+                            code: ExtError::HookDenied,
+                            ..
+                        }
+                    ),
+                    "{bad} required={required} {policy:?}"
+                );
+            }
+        }
+    }
+    // the session survives the refused codes
+    assert_eq!(
+        go(&mut s, Some("missing-dataset-id")),
+        deny_with(PluginCode::new("missing-dataset-id").map(DenyCode::Declared))
+    );
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+/// WP-D2-02 slice 6 with a scripted worker that bypasses the SDK. DENY: a code without V12's syntax on the wire, a
+/// declared code with a trailing byte, and an over-long one are the undeclared marker (the decision stays Deny). A
+/// code on any other kind is ignored: Continue stays Continue (never a veto, never a grant) and Indeterminate stays
+/// Indeterminate. ALLOW: a declared code on the wire is carried.
+#[test]
+fn wp_d2_02_wire_codes_are_resolved_by_the_broker() {
+    use wp::decision::Kind;
+    let replies: Vec<(i32, String)> = vec![
+        (Kind::Deny as i32, "missing-dataset-id".to_owned()),
+        (Kind::Deny as i32, "Bad Code".to_owned()),
+        (Kind::Deny as i32, "missing-dataset-id ".to_owned()),
+        (Kind::Deny as i32, format!("a{}", "b".repeat(64))),
+        (Kind::Continue as i32, "missing-dataset-id".to_owned()),
+        (Kind::Indeterminate as i32, "missing-dataset-id".to_owned()),
+    ];
+    let n = replies.len();
+    let (b, w) = pair();
+    let fake = fake_worker(w, good_hello, move |s| {
+        consume_ack(s);
+        for (kind, code) in replies {
+            let (h, _) = read(s).unwrap();
+            let d = wp::Decision {
+                kind,
+                reason: "dataset-id metadata is required".to_owned(),
+                code,
+            };
+            s.send(&result_frame(
+                h.stream_id,
+                wp::hook_result::Result::Decision(d),
+            ))
+            .unwrap();
+        }
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_declared_codes(declared());
+    let got: Vec<_> = (0..n)
+        .map(|_| s.invoke(hook("put.admit"), ctx(), md(&[]), Duration::from_secs(2)))
+        .collect();
+    fake.join().unwrap();
+    assert_eq!(
+        got,
+        [
+            deny_with(PluginCode::new("missing-dataset-id").map(DenyCode::Declared)),
+            deny_with(Some(DenyCode::Undeclared)),
+            deny_with(Some(DenyCode::Undeclared)),
+            deny_with(Some(DenyCode::Undeclared)),
+            Ok(GateOutcome::Continue),
+            Ok(GateOutcome::Indeterminate {
+                reason: BoundedReason::new("dataset-id metadata is required")
+            }),
+        ]
+    );
+}
+
+/// The hand-written code-syntax vectors (`schemas/records/fixtures/ext/plugin-code-syntax.v1.txt`), which
+/// `nv-stx-plugin`'s dev tests also hold V12 to.
+fn code_vectors() -> Vec<(bool, String)> {
+    include_str!("../../../schemas/records/fixtures/ext/plugin-code-syntax.v1.txt")
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let (verdict, quoted) = l.split_once(' ').unwrap();
+            let code = quoted.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+            (verdict == "valid", code.to_owned())
+        })
+        .collect()
+}
+
+/// WP-D2-02 slice 6: the SDK's copy of V12's code rule (`code_syntax_ok` and what `deny_with_code` puts on the wire)
+/// and the broker's (`PluginCode`) agree with the hand-written vectors; V12 itself is held to the same file in
+/// `nv-stx-plugin` (`v12_and_the_broker_agree_on_the_code_vectors`). Non-vacuous: both verdicts and both edges occur.
+#[test]
+fn wp_d2_02_the_sdk_and_broker_code_rules_agree_on_the_vectors() {
+    use nv_stx_plugin_sdk::decision::code_syntax_ok;
+    let vectors = code_vectors();
+    assert!(vectors.iter().filter(|(v, _)| *v).count() >= 8);
+    assert!(vectors.iter().filter(|(v, _)| !*v).count() >= 15);
+    assert!(vectors.iter().any(|(v, c)| *v && c.len() == 64));
+    assert!(vectors.iter().any(|(v, c)| !*v && c.len() == 65));
+    let (b, w) = pair();
+    let worker = thread::spawn(move || session::run(w, &[deny_coded::ENTRY], &cfg()));
+    handshake(&b);
+    let mut stream = 1;
+    for (valid, code) in &vectors {
+        assert_eq!(code_syntax_ok(code), *valid, "SDK on {code:?}");
+        assert_eq!(
+            PluginCode::new(code).is_some(),
+            *valid,
+            "broker on {code:?}"
+        );
+        // the SDK's wire answer is always DENY (SEAM-16 INV-EXT-18): the code itself when valid, the refused-code
+        // marker otherwise, never an author error that a failure policy could skip; the broker then reads the marker
+        // as undeclared
+        let input = wp::hook_input::Input::Metadata(wp::MetadataInput {
+            user_metadata: [("code".to_owned(), code.clone())].into_iter().collect(),
+            content_type: String::new(),
+        });
+        let (p, _) = call(&b, stream, 0x000A, input);
+        stream += 2;
+        match p {
+            Some(wp::hook_result::Result::Decision(d)) => {
+                let want = if *valid { code.as_str() } else { "!" };
+                assert_eq!(
+                    (d.kind, d.code.as_str()),
+                    (wp::decision::Kind::Deny as i32, want),
+                    "SDK on {code:?}"
+                );
+                assert!(*valid || PluginCode::new(&d.code).is_none());
+            }
+            other => panic!("{code:?}: {other:?}"),
+        }
+    }
+    drop(b);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+// ---- WP-D2-02 slice 5: binding state (0x0006 state_get, 0x0007 state_compare_exchange) and the correlation ----
+
+/// What the state gate's last call answered, as text: "absent", "<version>:<value>", "ok <version>", "mismatch
+/// <current>" or the host error's code.
+fn state_text(r: Result<String, HostError>) -> String {
+    match r {
+        Ok(s) => s,
+        Err(e) if e.is_version_mismatch() => format!("mismatch {:?}", e.current_version()),
+        Err(e) => e.code().to_owned(),
+    }
+}
+
+/// A gate driven by its metadata: `op` is `get`, `create:<value>`, `replace:<version>:<value>`, `flood` (65 gets,
+/// reporting "<index> <code>" of the first refusal) or `corr` (the correlation key in hex, or "none"); `key` is the
+/// binding key (default `counter`). It denies with the answer as the reason.
+#[hook("put.admit")]
+fn state_ops(ctx: &MetadataContext) -> Decision {
+    let key = BindingKey::new(ctx.user_metadata("key").unwrap_or("counter")).unwrap();
+    let op = ctx.user_metadata("op").unwrap_or("");
+    let text = match op.split(':').collect::<Vec<_>>().as_slice() {
+        ["get"] => state_text(ctx.state_get(&key).map(|v| match v {
+            None => "absent".to_owned(),
+            Some((version, value)) => format!("{version}:{}", String::from_utf8_lossy(&value)),
+        })),
+        ["create", value] => state_text(
+            ctx.state_compare_exchange(&key, None, value.as_bytes())
+                .map(|v| format!("ok {v}")),
+        ),
+        ["replace", version, value] => state_text(
+            ctx.state_compare_exchange(&key, Some(version.parse().unwrap()), value.as_bytes())
+                .map(|v| format!("ok {v}")),
+        ),
+        ["flood"] => {
+            let mut t = "all served".to_owned();
+            for i in 0..65 {
+                if let Err(e) = ctx.state_get(&key) {
+                    t = format!("{i} {}", e.code());
+                    break;
+                }
+            }
+            t
+        }
+        ["corr"] => ctx.correlation_key().map_or("none".to_owned(), |k| {
+            k.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+        }),
+        other => format!("unknown op {other:?}"),
+    };
+    Decision::deny(&text)
+}
+
+/// The same answers from an `object.committed` observer, which reports through its typed error (WP-D2-02 slice 5:
+/// every context has the state methods).
+#[hook("object.committed")]
+fn state_observer(ev: &CommittedEvent) -> Result<(), Reason> {
+    let key = BindingKey::new("seen").unwrap();
+    let next = match ev.state_get(&key) {
+        Ok(None) => ev.state_compare_exchange(&key, None, b"1"),
+        Ok(Some((v, _))) => ev.state_compare_exchange(&key, Some(v), b"n"),
+        Err(e) => Err(e),
+    };
+    match next {
+        Ok(_) => Ok(()),
+        Err(e) => Err(Reason::new(e.code())),
+    }
+}
+
+fn caps(names: &[&str]) -> CapabilitySet {
+    CapabilitySet::from_names(names.iter().map(|n| CapabilityName::new(n).unwrap()))
+}
+
+/// A session with the state gate and observer, `caps` as the binding generation's capabilities and `store` (if any) as
+/// the binding's state.
+fn state_session(
+    caps_held: &[&str],
+    store: Option<&MemoryStateStore>,
+) -> (
+    BrokerSession<UnixDatagram>,
+    thread::JoinHandle<Result<Exit, SessionFault>>,
+) {
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[state_ops::ENTRY, state_observer::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(caps_held));
+    if let Some(store) = store {
+        s.set_state_store(Box::new(store.clone()));
+    }
+    (s, worker)
+}
+
+/// One `put.admit` of the state gate with `pairs` as metadata; the reason it denied with.
+fn op(s: &mut BrokerSession<UnixDatagram>, pairs: &[(&str, &str)]) -> Result<String, ExtError> {
+    op_with(s, pairs, ctx())
+}
+
+fn op_with(
+    s: &mut BrokerSession<UnixDatagram>,
+    pairs: &[(&str, &str)],
+    context: bp::InvocationContext,
+) -> Result<String, ExtError> {
+    match s.invoke(
+        hook("put.admit"),
+        context,
+        md(pairs),
+        Duration::from_secs(5),
+    )? {
+        GateOutcome::Deny { reason, .. } => Ok(reason.as_str().to_owned()),
+        other => panic!("the state gate always denies: {other:?}"),
+    }
+}
+
+/// ALLOW (the plan's sequence, through the real SDK worker and broker): get on an absent key is `None`; create gives
+/// version 1; get returns (1, value); a replace at 1 gives 2. DENY: a replace at the stale version 1 and a create on
+/// the existing key are mismatches carrying the current version 2, and the stored value is unchanged (read back through
+/// the store itself, an oracle outside the wire). The observer's context reaches the same binding's state.
+#[test]
+fn wp_d2_02_state_get_and_compare_exchange_allow_and_mismatch() {
+    let store = MemoryStateStore::new();
+    let (mut s, worker) = state_session(&["state.private"], Some(&store));
+    assert_eq!(op(&mut s, &[("op", "get")]).unwrap(), "absent");
+    assert_eq!(op(&mut s, &[("op", "create:a")]).unwrap(), "ok 1");
+    assert_eq!(op(&mut s, &[("op", "get")]).unwrap(), "1:a");
+    assert_eq!(op(&mut s, &[("op", "replace:1:b")]).unwrap(), "ok 2");
+    // DENY: a stale version and "create only" on an existing key
+    assert_eq!(
+        op(&mut s, &[("op", "replace:1:stale")]).unwrap(),
+        "mismatch Some(2)"
+    );
+    assert_eq!(
+        op(&mut s, &[("op", "create:again")]).unwrap(),
+        "mismatch Some(2)"
+    );
+    assert_eq!(
+        op(&mut s, &[("op", "replace:1:x"), ("key", "never-made")]).unwrap(),
+        "mismatch None",
+        "a version for an absent key: the current version is none"
+    );
+    assert_eq!(op(&mut s, &[("op", "get")]).unwrap(), "2:b");
+    assert_eq!(store.get(b"counter"), Ok(Some((2, b"b".to_vec()))));
+    assert_eq!(store.get(b"never-made"), Ok(None));
+    // the observer's context reads and writes the same binding's state, twice
+    for _ in 0..2 {
+        assert_eq!(
+            s.notify(
+                hook("object.committed"),
+                ctx(),
+                bp::CommittedInput::default(),
+                Duration::from_secs(5)
+            ),
+            Ok(())
+        );
+    }
+    assert_eq!(store.get(b"seen"), Ok(Some((2, b"n".to_vec()))));
+    assert!(!s.is_closed());
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+/// DENY: without `state.private` (only `log.emit` granted) every state call is `EXT_CAPABILITY_DENIED`, nothing is
+/// stored, and the third denial in the session ends it (the existing `CallGate`; the gate fails closed).
+#[test]
+fn wp_d2_02_state_without_state_private_is_denied_and_the_third_denial_ends_the_session() {
+    let store = MemoryStateStore::new();
+    let (mut s, worker) = state_session(&["log.emit"], Some(&store));
+    assert_eq!(
+        op(&mut s, &[("op", "get")]).unwrap(),
+        "EXT_CAPABILITY_DENIED"
+    );
+    assert_eq!(
+        op(&mut s, &[("op", "create:a")]).unwrap(),
+        "EXT_CAPABILITY_DENIED"
+    );
+    assert!(!s.is_closed());
+    assert_eq!(
+        op(&mut s, &[("op", "create:a")]),
+        Err(ExtError::WorkerCrashed)
+    );
+    assert!(s.is_closed());
+    assert!(store.is_empty(), "a denied call stores nothing");
+    drop(s);
+    let r = worker.join().unwrap();
+    assert!(
+        matches!(r, Err(SessionFault::PeerError(_) | SessionFault::Io(_))),
+        "{r:?}"
+    );
+}
+
+/// DENY: the 65th state call in one invocation is `EXT_WORKER_RESOURCE_EXCEEDED` (64 are served); the count is per
+/// invocation, so the next invocation is served 64 again. Paired positive: the 64 before it were served.
+#[test]
+fn wp_d2_02_the_65th_state_call_in_an_invocation_is_refused() {
+    let store = MemoryStateStore::new();
+    let (mut s, worker) = state_session(&["state.private"], Some(&store));
+    for _ in 0..2 {
+        assert_eq!(
+            op(&mut s, &[("op", "flood")]).unwrap(),
+            "64 EXT_WORKER_RESOURCE_EXCEEDED"
+        );
+    }
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+/// DENY: with 1,024 keys stored, a new key is `EXT_WORKER_RESOURCE_EXCEEDED` and is not stored; paired positive: a
+/// stored key can still be replaced.
+#[test]
+fn wp_d2_02_the_1025th_key_is_refused() {
+    let store = MemoryStateStore::new();
+    for i in 0..MEMORY_MAX_KEYS {
+        store
+            .compare_exchange(format!("k{i}").as_bytes(), None, b"")
+            .unwrap();
+    }
+    let (mut s, worker) = state_session(&["state.private"], Some(&store));
+    assert_eq!(
+        op(&mut s, &[("op", "create:a")]).unwrap(),
+        "EXT_WORKER_RESOURCE_EXCEEDED"
+    );
+    assert_eq!(store.get(b"counter"), Ok(None));
+    assert_eq!(store.len(), MEMORY_MAX_KEYS);
+    assert_eq!(
+        op(&mut s, &[("op", "replace:1:v"), ("key", "k7")]).unwrap(),
+        "ok 2"
+    );
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+fn get_args(key: &[u8]) -> Vec<u8> {
+    wp::StateGetArgs {
+        key: key.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+fn cas_args(key: &[u8], expected: Option<u64>, value: &[u8]) -> Vec<u8> {
+    wp::StateCasArgs {
+        key: key.to_vec(),
+        has_expected: expected.is_some(),
+        expected_version: expected.unwrap_or(0),
+        value: value.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+/// A session whose scripted worker sends `calls` in one `put.admit`, with `caps` and `store`; the HOST_RESULT bodies,
+/// and the invocation's result.
+fn scripted_state(
+    calls: Calls,
+    caps_held: &[&str],
+    store: Option<&MemoryStateStore>,
+    hook_name: &str,
+) -> (Vec<Option<Vec<u8>>>, Result<GateOutcome, ExtError>, bool) {
+    let (b, fake) = host_call_peer_with(calls, |body| body.to_vec());
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(caps_held));
+    if let Some(store) = store {
+        s.set_state_store(Box::new(store.clone()));
+    }
+    let r = s.invoke(hook(hook_name), ctx(), md(&[]), Duration::from_secs(5));
+    let closed = s.is_closed();
+    (fake.join().unwrap(), r, closed)
+}
+
+fn status(body: &Option<Vec<u8>>) -> Option<String> {
+    body.as_ref()
+        .map(|b| wp::HostResult::decode(b.as_slice()).unwrap().status)
+}
+
+/// DENY with a scripted (hostile) worker, which the SDK's own checks do not stop: a 257-byte or empty key, a
+/// 257-byte key in an exchange, args with a critical extension and args that do not decode are each
+/// `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored. PRESERVE in the same invocation: a 256-byte key with a value
+/// of exactly the cap, 61,440 bytes (SEAM-16 §3.12.4, the owner's ruling of 10 November 2026), is stored.
+#[test]
+fn wp_d2_02_state_calls_over_a_bound_are_refused_and_store_nothing() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let long = vec![b'k'; 257];
+    let max_key = vec![b'k'; 256];
+    let mut critical = wp::StateCasArgs {
+        key: b"counter".to_vec(),
+        value: b"v".to_vec(),
+        ..Default::default()
+    };
+    critical.extensions.insert(
+        "x".to_owned(),
+        wp::Extension {
+            critical: true,
+            value: Vec::new(),
+        },
+    );
+    let refused: Vec<(&str, u32, Vec<u8>)> = vec![
+        ("get, 257-byte key", 0x0006, get_args(&long)),
+        ("get, empty key", 0x0006, get_args(b"")),
+        (
+            "exchange, 257-byte key",
+            0x0007,
+            cas_args(&long, None, b"v"),
+        ),
+        ("exchange, empty key", 0x0007, cas_args(b"", None, b"v")),
+        ("critical extension", 0x0007, critical.encode_to_vec()),
+        ("undecodable", 0x0006, vec![0x0A, 0x7F]),
+    ];
+    let mut calls: Calls = refused
+        .iter()
+        .enumerate()
+        .map(|(i, (_, m, a))| (2 * (i as u64 + 1), host_call(&ID, *m, a.clone())))
+        .collect();
+    let n = calls.len() as u64;
+    calls.push((
+        2 * (n + 1),
+        host_call(
+            &ID,
+            0x0007,
+            cas_args(
+                &max_key,
+                None,
+                &vec![7; nv_stx_extension_api::nvwk::STATE_VALUE_MAX],
+            ),
+        ),
+    ));
+    let store = MemoryStateStore::new();
+    let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");
+    assert_eq!(r, Ok(GateOutcome::Continue));
+    assert!(!closed);
+    for ((case, ..), b) in refused.iter().zip(&bodies) {
+        assert_eq!(
+            status(b).as_deref(),
+            Some("EXT_WORKER_RESOURCE_EXCEEDED"),
+            "{case}"
+        );
+    }
+    let last = wp::HostResult::decode(bodies[refused.len()].as_ref().unwrap().as_slice()).unwrap();
+    assert_eq!(last.status, "");
+    let v = wp::StateCasValue::decode(last.value.as_slice()).unwrap();
+    assert_eq!((v.swapped, v.version), (true, 1));
+    assert_eq!(store.len(), 1, "only the call within its bounds stored");
+    assert_eq!(
+        store.get(&max_key).unwrap().map(|(v, b)| (v, b.len())),
+        Some((1, nv_stx_extension_api::nvwk::STATE_VALUE_MAX))
+    );
+}
+
+/// SEAM-16 §3.12.4 (owner's ruling, 10 November 2026: value ≤ 61,440 B). DENY over the wire, from a hostile worker the
+/// SDK's own check does not stop: a 61,441-byte value (the cap + 1) with the longest key fits one control frame, so the
+/// broker reads it and refuses it itself, `EXT_WORKER_RESOURCE_EXCEEDED`. The session stays open, and nothing is
+/// stored.
+#[test]
+fn wp_d2_02_a_value_one_over_the_cap_is_refused_by_the_broker_and_stores_nothing() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let max_key = vec![b'k'; 256];
+    let calls: Calls = vec![(
+        2,
+        host_call(
+            &ID,
+            0x0007,
+            cas_args(
+                &max_key,
+                None,
+                &vec![7; nv_stx_extension_api::nvwk::STATE_VALUE_MAX + 1],
+            ),
+        ),
+    )];
+    let store = MemoryStateStore::new();
+    let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");
+    assert_eq!(r, Ok(GateOutcome::Continue));
+    assert!(!closed, "a refused call keeps the session");
+    assert_eq!(
+        status(&bodies[0]).as_deref(),
+        Some("EXT_WORKER_RESOURCE_EXCEEDED")
+    );
+    assert!(store.is_empty());
+}
+
+/// DENY: a HOST_CALL over the session's 64 KiB `max_control_body` (here a 65,600-byte value) cannot travel at all: it
+/// is a §3.12.2 violation that ends the session (the gate fails closed), and nothing is stored.
+#[test]
+fn wp_d2_02_a_host_call_over_one_control_frame_ends_the_session_and_stores_nothing() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let calls: Calls = vec![(
+        2,
+        host_call(&ID, 0x0007, cas_args(b"counter", None, &vec![7; 65_600])),
+    )];
+    let store = MemoryStateStore::new();
+    let (bodies, r, closed) = scripted_state(calls, &["state.private"], Some(&store), "put.admit");
+    assert_eq!(r, Err(ExtError::WorkerCrashed));
+    assert!(closed);
+    assert_eq!(bodies, [None], "answered with SESSION_ERROR");
+    assert!(store.is_empty());
+}
+
+/// DENY: with `state.private` granted but no store the state methods are `EXT_UNSUPPORTED`, never a fake success.
+/// Paired positive: the same calls with a store are answered OK.
+#[test]
+fn wp_d2_02_without_a_store_the_state_methods_are_unsupported() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let calls = || -> Calls {
+        vec![
+            (2, host_call(&ID, 0x0006, get_args(b"counter"))),
+            (4, host_call(&ID, 0x0007, cas_args(b"counter", None, b"v"))),
+        ]
+    };
+    let (bodies, r, _) = scripted_state(calls(), &["state.private"], None, "put.admit");
+    assert_eq!(r, Ok(GateOutcome::Continue));
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [
+            Some("EXT_UNSUPPORTED".to_owned()),
+            Some("EXT_UNSUPPORTED".to_owned())
+        ]
+    );
+    let store = MemoryStateStore::new();
+    let (bodies, _, _) = scripted_state(calls(), &["state.private"], Some(&store), "put.admit");
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [Some(String::new()), Some(String::new())]
+    );
+    assert_eq!(store.get(b"counter"), Ok(Some((1, b"v".to_vec()))));
+}
+
+/// INV-EXT-14/INV-EXT-32 with `set_host_capabilities` (the review's M1: the allowlist is per (binding generation,
+/// hook), computed per exchange): with `source.read` and `state.private` held, a `put.admit` (no byte access) may call
+/// state_get but not read_range (`EXT_CAPABILITY_DENIED`, masked away); a `put.inspect` (byte hook) may call read_range
+/// (allowed, then `EXT_UNSUPPORTED`: not implemented yet).
+#[test]
+fn wp_d2_02_host_capabilities_are_masked_for_each_hook() {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let store = MemoryStateStore::new();
+    let held = ["source.read", "state.private"];
+    let (bodies, _, _) = scripted_state(
+        vec![
+            (2, host_call(&ID, 0x0001, Vec::new())),
+            (4, host_call(&ID, 0x0006, get_args(b"counter"))),
+        ],
+        &held,
+        Some(&store),
+        "put.admit",
+    );
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [
+            Some("EXT_CAPABILITY_DENIED".to_owned()),
+            Some(String::new())
+        ]
+    );
+    let (bodies, _, _) = scripted_state(
+        vec![(2, host_call(&ID, 0x0001, Vec::new()))],
+        &held,
+        Some(&store),
+        "put.inspect",
+    );
+    assert_eq!(
+        bodies.iter().map(status).collect::<Vec<_>>(),
+        [Some("EXT_UNSUPPORTED".to_owned())]
+    );
+}
+
+/// The golden pair: with `counter` at version 1, the broker answers `host-call-state-cas.hex` (sent by the scripted
+/// worker for the invocation DE AD BE EF) with exactly `host-result-state-cas.hex`, and the store holds version 2.
+#[test]
+fn wp_d2_02_the_state_exchange_answer_is_the_golden_host_result() {
+    let fixture = |name: &str| -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/rpc/fixtures/ext-worker/messages.v1")
+            .join(name);
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split('#').next().unwrap_or("").split_whitespace())
+            .map(|t| u8::from_str_radix(t, 16).unwrap())
+            .collect()
+    };
+    let store = MemoryStateStore::new();
+    store.compare_exchange(b"counter", None, b"1").unwrap();
+    let (b, fake) = host_call_peer_with(vec![(2, fixture("host-call-state-cas.hex"))], |body| {
+        body.to_vec()
+    });
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(&["state.private"]));
+    s.set_state_store(Box::new(store.clone()));
+    let context = bp::InvocationContext {
+        invocation_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        ..ctx()
+    };
+    assert_eq!(
+        s.invoke(hook("put.admit"), context, md(&[]), Duration::from_secs(5)),
+        Ok(GateOutcome::Continue)
+    );
+    assert_eq!(
+        fake.join().unwrap(),
+        [Some(fixture("host-result-state-cas.hex"))]
+    );
+    assert_eq!(store.get(b"counter"), Ok(Some((2, b"2".to_vec()))));
+}
+
+/// ALLOW: a 16-byte correlation reaches the handler's `correlation_key()`; an empty one is `None`. DENY: the broker
+/// refuses to send a correlation of 15 or 17 bytes, or 16 zero bytes (`EXT_HOOK_ERROR`, nothing sent, the session
+/// stays open), and the next invocation is answered as usual.
+#[test]
+fn wp_d2_02_the_correlation_reaches_correlation_key() {
+    let (mut s, worker) = state_session(&["state.private"], None);
+    let with = |c: Vec<u8>| bp::InvocationContext {
+        correlation: c,
+        ..ctx()
+    };
+    let id: Vec<u8> = (0x10..0x20).collect();
+    assert_eq!(
+        op_with(&mut s, &[("op", "corr")], with(id)).unwrap(),
+        "101112131415161718191a1b1c1d1e1f"
+    );
+    assert_eq!(
+        op_with(&mut s, &[("op", "corr")], with(Vec::new())).unwrap(),
+        "none"
+    );
+    for bad in [vec![0x10; 15], vec![0x10; 17], vec![0; 16]] {
+        let n = bad.len();
+        assert_eq!(
+            op_with(&mut s, &[("op", "corr")], with(bad)),
+            Err(ExtError::HookError),
+            "{n} bytes"
+        );
+        assert!(!s.is_closed(), "{n} bytes: nothing was sent");
+    }
+    let mut one = vec![0u8; 16];
+    one[0] = 1;
+    assert_eq!(
+        op_with(&mut s, &[("op", "corr")], with(one)).unwrap(),
+        "01000000000000000000000000000000"
+    );
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+// ---- WP-D2-02 slice 7: plugin metrics, host method 0x000A emit_metric ----
+
+/// The binding the metric tests serve: 16 bytes of 0x5A. Its SEAM-02 text form, computed outside the code under test
+/// (Crockford base32 of the 130-bit value, by hand in Python), is [`METRIC_BINDING_TEXT`].
+const METRIC_BINDING: [u8; 16] = [0x5A; 16];
+const METRIC_BINDING_TEXT: &str = "bd_2tb9d5mpjtb9d5mpjtb9d5mpjt";
+
+/// The approved set: the counter `rows_seen` and the gauge `queue_depth`.
+fn metric_set() -> DeclaredMetrics {
+    DeclaredMetrics::new(
+        BindingId::from_bytes(METRIC_BINDING).unwrap(),
+        vec![
+            DeclaredMetric {
+                name: "rows_seen".to_owned(),
+                kind: MetricKind::Counter,
+            },
+            DeclaredMetric {
+                name: "queue_depth".to_owned(),
+                kind: MetricKind::Gauge,
+            },
+        ],
+    )
+    .unwrap()
+}
+
+/// A gate that adds 3 to the counter and sets the gauge to -5, and denies with "<first> <second>", each "ok" or the
+/// host error's code.
+#[hook("head.admit")]
+fn metric_pair(ctx: &MetadataContext) -> Decision {
+    let r = |x: Result<(), HostError>| x.map_or_else(|e| e.code().to_owned(), |()| "ok".to_owned());
+    let a = r(ctx.emit_counter("rows_seen", 3));
+    let b = r(ctx.emit_metric("queue_depth", -5));
+    Decision::deny(&format!("{a} {b}"))
+}
+
+/// A gate that adds 1 to the counter 64 times (the per-invocation cap) and denies with "<index> <code>" at the first
+/// refusal, or continues.
+#[hook("put.admit")]
+fn metric_burst(ctx: &MetadataContext) -> Decision {
+    for i in 0..64 {
+        if let Err(e) = ctx.emit_counter("rows_seen", 1) {
+            return Decision::deny(&format!("{i} {}", e.code()));
+        }
+    }
+    Decision::Continue
+}
+
+impl Capture {
+    /// The metric events (target `nvstx.plugin.metric`), in order.
+    fn metric_events(&self) -> Vec<Captured> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.target == METRIC_TARGET)
+            .cloned()
+            .collect()
+    }
+}
+
+/// A session serving the metric gates, with `caps_held` and, when `with_set`, the approved set.
+fn metric_session(
+    caps_held: &[&str],
+    with_set: bool,
+) -> (
+    BrokerSession<UnixDatagram>,
+    thread::JoinHandle<Result<Exit, SessionFault>>,
+) {
+    let (b, w) = pair();
+    let worker =
+        thread::spawn(move || session::run(w, &[metric_pair::ENTRY, metric_burst::ENTRY], &cfg()));
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(caps_held));
+    if with_set {
+        s.set_metrics(metric_set());
+    }
+    (s, worker)
+}
+
+fn metric_gate(s: &mut BrokerSession<UnixDatagram>, h: &str) -> Result<GateOutcome, ExtError> {
+    s.invoke(hook(h), ctx(), md(&[]), Duration::from_secs(5))
+}
+
+/// ALLOW (the real SDK worker): with `metric.emit` and the approved set, a counter delta of 3 and a gauge of -5 are
+/// answered OK and emit exactly one `nvstx.plugin.metric` event each, at INFO, with the DECLARED name, the kind, the
+/// value, the typed binding text, zero dropped and refused counts and the untrusted marker; no `help` and no hook or
+/// invocation field. DENY: without `metric.emit` both calls are `EXT_CAPABILITY_DENIED` and nothing is emitted; with
+/// `metric.emit` but no approved set both are `EXT_UNSUPPORTED` and nothing is emitted.
+#[test]
+fn wp_d2_02_declared_metrics_are_emitted_with_the_declared_name_and_the_binding() {
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&["metric.emit"], true);
+    let got = tracing::subscriber::with_default(cap.clone(), || metric_gate(&mut s, "head.admit"));
+    assert_eq!(got, deny_reason("ok ok"));
+    let ev = cap.metric_events();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    for (e, (name, kind, value)) in ev.iter().zip([
+        ("rows_seen", "counter", "3"),
+        ("queue_depth", "gauge", "-5"),
+    ]) {
+        assert_eq!(e.level, tracing::Level::INFO);
+        let want: BTreeMap<String, String> = [
+            ("name", name),
+            ("kind", kind),
+            ("value", value),
+            ("binding", METRIC_BINDING_TEXT),
+            ("dropped", "0"),
+            ("refused", "0"),
+            ("plugin_untrusted", "true"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        assert_eq!(e.fields, want, "exactly these fields");
+    }
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+    // DENY: no metric.emit (two denials; the session stays open)
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&[], true);
+    let got = tracing::subscriber::with_default(cap.clone(), || metric_gate(&mut s, "head.admit"));
+    assert_eq!(
+        got,
+        deny_reason("EXT_CAPABILITY_DENIED EXT_CAPABILITY_DENIED")
+    );
+    assert!(!s.is_closed());
+    assert!(cap.metric_events().is_empty());
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+    // DENY: metric.emit, but no approved set
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&["metric.emit"], false);
+    let got = tracing::subscriber::with_default(cap.clone(), || metric_gate(&mut s, "head.admit"));
+    assert_eq!(got, deny_reason("EXT_UNSUPPORTED EXT_UNSUPPORTED"));
+    assert!(cap.metric_events().is_empty());
+    drop(s);
+    assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
+}
+
+fn emit_args(name: &str, value: i64, kind: u32) -> Vec<u8> {
+    wp::EmitMetricArgs {
+        name: name.to_owned(),
+        value,
+        kind,
+        extensions: Default::default(),
+    }
+    .encode_to_vec()
+}
+
+/// What [`scripted_metrics`] observed: the statuses (`None` once the session ended), the outcome, the metric events,
+/// and whether the session is closed.
+type Scripted = (
+    Vec<Option<String>>,
+    Result<GateOutcome, ExtError>,
+    Vec<Captured>,
+    bool,
+);
+
+/// One invocation of a scripted worker's metric calls (the SDK refuses most of these before sending, so only a hostile
+/// worker sends them), with `metric.emit` and the approved set.
+fn scripted_metrics(args: Vec<Vec<u8>>) -> Scripted {
+    const ID: [u8; 4] = [1, 2, 3, 4];
+    let calls: Calls = args
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| (2 * (i as u64 + 1), host_call(&ID, 0x000A, a)))
+        .collect();
+    let (b, fake) = host_call_peer(calls);
+    let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
+    s.set_host_capabilities(caps(&["metric.emit"]));
+    s.set_metrics(metric_set());
+    let cap = Capture::default();
+    let context = bp::InvocationContext {
+        invocation_id: ID.to_vec(),
+        ..ctx()
+    };
+    let got = tracing::subscriber::with_default(cap.clone(), || {
+        s.invoke(hook("put.admit"), context, md(&[]), Duration::from_secs(5))
+    });
+    let statuses = fake.join().unwrap();
+    (statuses, got, cap.metric_events(), s.is_closed())
+}
+
+/// The SEAM-18 owner's conditions. DENY, each refused with no event of its own: an undeclared name
+/// (`EXT_CAPABILITY_DENIED`), a counter sent as a gauge and a negative counter delta (`EXT_WORKER_RESOURCE_EXCEEDED`, not
+/// denials). ALLOW: the next accepted call emits one event with the declared name and `refused = 3`; after two more
+/// bound refusals (args over 128 bytes, refused before they are read; a critical extension) the next event carries
+/// `refused = 2`. The session stays open, and no event names the undeclared string.
+#[test]
+fn wp_d2_02_refused_metric_calls_are_counted_into_the_next_event() {
+    let mut crit = wp::EmitMetricArgs {
+        name: "rows_seen".to_owned(),
+        value: 1,
+        kind: 1,
+        ..Default::default()
+    };
+    crit.extensions.insert(
+        "x".to_owned(),
+        wp::Extension {
+            critical: true,
+            value: Vec::new(),
+        },
+    );
+    let (statuses, got, ev, closed) = scripted_metrics(vec![
+        emit_args("not_declared", 1, 1),
+        emit_args("rows_seen", 1, 2),
+        emit_args("rows_seen", -1, 1),
+        emit_args("queue_depth", 7, 2),
+        vec![0x0A; 129],
+        crit.encode_to_vec(),
+        emit_args("rows_seen", 1, 1),
+    ]);
+    let s = |x: &str| Some(x.to_owned());
+    assert_eq!(
+        statuses,
+        [
+            s("EXT_CAPABILITY_DENIED"),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s(""),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s("EXT_WORKER_RESOURCE_EXCEEDED"),
+            s(""),
+        ]
+    );
+    assert_eq!(got, Ok(GateOutcome::Continue));
+    assert!(!closed);
+    let f = |e: &Captured, k: &str| e.fields.get(k).cloned().unwrap_or_default();
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert_eq!(
+        (
+            f(&ev[0], "name"),
+            f(&ev[0], "value"),
+            f(&ev[0], "refused"),
+            f(&ev[0], "dropped")
+        ),
+        (
+            "queue_depth".to_owned(),
+            "7".to_owned(),
+            "3".to_owned(),
+            "0".to_owned()
+        )
+    );
+    assert_eq!(
+        (f(&ev[1], "name"), f(&ev[1], "refused")),
+        ("rows_seen".to_owned(), "2".to_owned())
+    );
+    assert!(
+        ev.iter()
+            .all(|e| !format!("{:?}", e.fields).contains("not_declared"))
+    );
+}
+
+/// DENY: three undeclared names in one session: the first two are `EXT_CAPABILITY_DENIED` and the session goes on, the
+/// third is answered and ends the session (the gate fails closed, the worker is replaced); nothing is emitted.
+#[test]
+fn wp_d2_02_the_third_undeclared_metric_name_ends_the_session() {
+    let (statuses, got, ev, closed) = scripted_metrics(vec![
+        emit_args("a", 1, 1),
+        emit_args("b", 1, 1),
+        emit_args("nvstx_rows", 1, 1),
+    ]);
+    assert_eq!(statuses, vec![Some("EXT_CAPABILITY_DENIED".to_owned()); 3]);
+    assert_eq!(got, Err(ExtError::WorkerCrashed));
+    assert!(closed);
+    assert!(ev.is_empty());
+}
+
+/// DENY: the 65th metric call of one invocation is `EXT_WORKER_RESOURCE_EXCEEDED`; PRESERVE: the 64 before it each
+/// emitted one event, and the session stays open.
+#[test]
+fn wp_d2_02_the_65th_metric_call_in_an_invocation_is_refused() {
+    let (statuses, got, ev, closed) =
+        scripted_metrics((0..65).map(|_| emit_args("rows_seen", 1, 1)).collect());
+    assert_eq!(statuses.len(), 65);
+    assert!(statuses[..64].iter().all(|x| x.as_deref() == Some("")));
+    assert_eq!(
+        statuses[64].as_deref(),
+        Some("EXT_WORKER_RESOURCE_EXCEEDED")
+    );
+    assert_eq!(got, Ok(GateOutcome::Continue));
+    assert!(!closed);
+    assert_eq!(ev.len(), 64);
+}
+
+/// The SEAM-16 owner's clarification (10 November 2026), with the real SDK worker: four invocations of 64 counter calls
+/// are 256 events in one window; the 257th call, in the fifth invocation, is answered `EXT_WORKER_RESOURCE_EXCEEDED` and
+/// the session stays open (not a denial; nothing logged for it). After the window, the next event carries
+/// `dropped = 1`.
+#[test]
+fn wp_d2_02_the_257th_metric_event_in_a_window_is_refused_and_counted() {
+    let cap = Capture::default();
+    let (mut s, worker) = metric_session(&["metric.emit"], true);
+    tracing::subscriber::with_default(cap.clone(), || {
+        let start = std::time::Instant::now();
+        for _ in 0..4 {
+            assert_eq!(metric_gate(&mut s, "put.admit"), Ok(GateOutcome::Continue));
+        }
+        assert_eq!(
+            metric_gate(&mut s, "put.admit"),
+            deny_reason("0 EXT_WORKER_RESOURCE_EXCEEDED")
+        );
+        let took = start.elapsed();
+        assert!(
+            took < METRIC_WINDOW,
+            "harness: 257 calls took {took:?}, longer than the window (NO DATA, not a verdict)"
+        );
+        assert!(!s.is_closed());
+        assert_eq!(cap.metric_events().len(), 256);
+        thread::sleep(METRIC_WINDOW + Duration::from_millis(50));
+        assert_eq!(metric_gate(&mut s, "put.admit"), Ok(GateOutcome::Continue));
+    });
+    let ev = cap.metric_events();
+    assert_eq!(ev.len(), 256 + 64);
+    let f = |e: &Captured, k: &str| e.fields.get(k).cloned().unwrap_or_default();
+    assert!(ev[..256].iter().all(|e| f(e, "dropped") == "0"));
+    assert_eq!(
+        (f(&ev[256], "dropped"), f(&ev[256], "refused")),
+        ("1".to_owned(), "0".to_owned())
+    );
+    assert_eq!(f(&ev[257], "dropped"), "0", "carried once");
+    drop(s);
     assert_eq!(worker.join().unwrap(), Ok(Exit::PeerClosed));
 }
