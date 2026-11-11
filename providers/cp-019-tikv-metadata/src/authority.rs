@@ -45,28 +45,29 @@ use std::time::{Duration, Instant};
 
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
-use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
-    AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
-    MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
-    ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, ScanKey,
-    ScanRows, ScopedRange, TxnOptions, VersionRecordView, Versioned, WriterLockKey,
-    ambiguous_commit, audit_batch_range, check_outbox_run, check_scan_limit, check_withdrawal,
-    conflict, feed_gap, heads_after_range, index_definitions_after_range, outbox_after_range,
-    outbox_leading_gap,
+    AuditBatchKey, CommitOutcome, FAMILY_OBJECT_HEAD, FAMILY_PLUGIN_BINDING, Guard, GuardedTxn,
+    HeadCondition, IndexDefinitionKey, MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority,
+    MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector, ObjectVersionKey,
+    OutboxEventKey, Record, RecordKey, ScanKey, ScanRows, ScopedRange, TxnOptions,
+    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
+    check_outbox_run, check_scan_limit, check_withdrawal, conflict, feed_gap, heads_after_range,
+    index_definitions_after_range, outbox_after_range, outbox_leading_gap,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
+use nv_stx_metadata::records::binding_settings::{BINDING_SETTINGS_CAP, check_caps};
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_metadata::records::plugin_binding::{PLUGIN_BINDING_SCHEMA_ID, PluginBinding};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
 };
@@ -451,7 +452,6 @@ pub struct BindingWrite<'a> {
 pub fn check_plugin_binding_coupling<'a>(
     writes: impl IntoIterator<Item = BindingWrite<'a>>,
 ) -> Result<(), MdError> {
-    use nv_stx_metadata::authority::FAMILY_PLUGIN_BINDING;
     use nv_stx_metadata::records::plugin_binding::{
         BINDING_SET_HEAD_SCHEMA_ID, BindingSetHead, PLUGIN_BINDING_SCHEMA_ID, PluginBinding,
     };
@@ -730,12 +730,46 @@ fn answer_locks(e: &tikv_client::Error) -> Vec<&tikv_client::ProtoLockInfo> {
     }
 }
 
+/// The record family byte of an encoded key, or -1 when it does not decode: the only part of a key a log line carries
+/// (SEAM-03 INV-MD-41: never key bytes).
+fn key_family(k: &[u8]) -> i32 {
+    read_header(k).map_or(-1, |(h, _)| i32::from(h.record_family))
+}
+
+/// `(family, primary family, reason)` of the first write conflict in a TiKV answer, else `None`. XO order of 11 Nov
+/// 2026: which family concurrent PUTs collide on (the optimistic card arm's 242 prewrite write conflicts named none).
+fn conflict_families(e: &tikv_client::Error) -> Option<(i32, i32, i32)> {
+    key_errors(e).into_iter().find_map(|k| {
+        k.conflict
+            .as_ref()
+            .map(|c| (key_family(&c.key), key_family(&c.primary), c.reason))
+    })
+}
+
+/// The lock-wait observer CP-019 registers with the TiKV client (vendored patch 0008): one debug line (target
+/// `cp019.lockwait`) per lock a request waited on, with the lock's family and its primary's, the wait from meeting the
+/// locks to the request's retry, and whether they were live (the client backed off) or resolved. Families only.
+fn observe_lock_wait(met: &[tikv_client::nvstx_hooks::LockWaitKey], waited: Duration, live: bool) {
+    let wait_us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+    for (k, p) in met {
+        tracing::debug!(
+            target: "cp019.lockwait",
+            family = key_family(k),
+            primary_family = key_family(p),
+            wait_us,
+            live,
+            locks = met.len(),
+            "cp-019: a request waited on a lock"
+        );
+    }
+}
+
 /// The facts of each lock behind an `MD_CONFLICT`, for the crash-replay finding of 8 November 2026 (#1503 c1 kill 2:
 /// "other-key-error"; instrument before a fix). Numbers and record-family bytes only, never key bytes (SEAM-18): the
 /// lock's TSO `lock_version` and its physical part (no wall clock is read here), `lock_ttl`, the lock type and
 /// the family of the locked key and of its primary.
 fn log_lock_facts(e: &tikv_client::Error) {
-    let fam = |k: &[u8]| read_header(k).map_or(-1, |(h, _)| i32::from(h.record_family));
+    let fam = key_family;
     for l in answer_locks(e).into_iter().take(4) {
         tracing::warn!(
             lock.version = l.lock_version,
@@ -778,8 +812,13 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
         | E::DuplicateKeyInsertion => {
             // which TiKV answer became MD_CONFLICT (the concurrent-UploadPart conflicts of 7 November 2026 could not be
             // told apart without it); the kind only, never key bytes (they carry object keys, SEAM-18)
+            // the conflicting key's record family (and its primary's), never the key: -1 when the answer names none
+            let (family, primary_family, reason) = conflict_families(e).unwrap_or((-1, -1, -1));
             tracing::warn!(
                 tikv.conflict = conflict_kind(e),
+                conflict.family = family,
+                conflict.primary_family = primary_family,
+                conflict.reason = reason,
                 "cp-019: MD_CONFLICT from a TiKV key error"
             );
             log_lock_facts(e);
@@ -976,7 +1015,7 @@ fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
 
 /// The value header a write of `R` carries under `scope`, its revision set at commit. A system-scope administrative
 /// record (the `ClusterBootstrap` scope's latch) carries the all-zero owner §3.5 requires; every other scope stamps its
-/// own tenant and namespace.
+/// own tenant and namespace. The writer sets `required_caps` to the body's own ([`Record::required_caps`]; C2).
 fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
     let (t, n) = match (scope.domain(), scope.tenant_id(), scope.namespace_id()) {
         // SEAM-03 INV-MD-05: a system administrative value's owner is all-zero, which the read path checks against
@@ -1011,6 +1050,25 @@ fn check_header_rules(family: u8, record_revision: u64, body: &[u8]) -> Result<(
     if family == FAMILY_OBJECT_HEAD {
         decode_object_head(body, record_revision)?;
     }
+    Ok(())
+}
+
+/// C2, checked on every write and every read beside [`check_header_rules`]: the header requires
+/// `md.binding-settings` exactly when the body is a PluginBinding that carries settings.
+fn check_caps_rule(header: &ValueHeader, body: &[u8]) -> Result<(), MdError> {
+    let has_settings =
+        if header.family == FAMILY_PLUGIN_BINDING && header.schema_id == PLUGIN_BINDING_SCHEMA_ID {
+            Some(
+                PluginBinding::decode_body(body, header.schema_version)?
+                    .settings
+                    .is_some(),
+            )
+        } else {
+            None
+        };
+    // SEAM-03 INV-MD-39: the capability travels with the field it guards, so a reader that predates the field
+    // refuses the record instead of running a binding without its settings (C2 condition 1)
+    check_caps(&header.required_caps, has_settings)?;
     Ok(())
 }
 
@@ -1082,7 +1140,7 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     // SEAM-03 INV-MD-05: decode_value refuses a value whose owner stamp differs from the key it was read
     // under (MD_OWNERSHIP_MISMATCH), before any field is used
     let (kh, _) = validate_key(key)?;
-    let v = decode_value(&kh, bytes, &[])?;
+    let v = decode_value(&kh, bytes, KNOWN_CAPS)?;
     if v.header.family != R::FAMILY || v.header.schema_id != R::SCHEMA_ID {
         return Err(malformed());
     }
@@ -1092,6 +1150,7 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
         return Err(unsupported());
     }
     check_header_rules(v.header.family, v.header.record_revision, &v.body)?;
+    check_caps_rule(&v.header, &v.body)?;
     let record = R::decode_body(&v.body, v.header.schema_version)?;
     check_self_key_in(&kh, &record, key)?;
     Ok(Versioned {
@@ -1448,8 +1507,13 @@ impl TikvAuthority {
 /// The stored revision of `key` (any record type), validating the value it reads.
 fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     let (kh, _) = validate_key(key)?;
-    Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
+    Ok(decode_value(&kh, bytes, KNOWN_CAPS)?.header.record_revision)
 }
+
+/// The SEAM-02 §3.12 capabilities this broker implements, so the only `required_caps` codes a record it reads may
+/// name (§3.5; INV-MD-39): `md.binding-settings` (C2). A record requiring any other code is unreadable here, never
+/// stripped or downgraded.
+pub const KNOWN_CAPS: &[u16] = &[BINDING_SETTINGS_CAP];
 
 /// BED ONLY (q90 Q3): one NodeWindow scan page ([`TikvAuthority::bed_node_windows`]).
 #[cfg(feature = "bed-config-source")]
@@ -1997,6 +2061,8 @@ fn census(locks: &[tikv_client::ProtoLockInfo], start: &[u8], end: &[u8]) -> Vec
 impl TikvAuthority {
     /// An authority over `client`, built from `client::client_config` (mTLS only, INV-MD-01).
     pub fn new(client: TransactionClient) -> Self {
+        // once per process (the first registration stays): lock waits by record family, at debug (cp019.lockwait)
+        let _ = tikv_client::nvstx_hooks::set_lock_wait_observer(observe_lock_wait);
         Self {
             client,
             one_pc: OnePcGate::default(),
@@ -2707,6 +2773,16 @@ impl TikvTxn<'_> {
             match self.txn.batch_get_for_update(keys.clone()).await {
                 Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
                     RETAKEN.note(asked.elapsed());
+                    // the family whose newer write made the lock be taken again (a c32 wait the observer misses)
+                    let (family, primary_family, _) = conflict_families(&e).unwrap_or((-1, -1, -1));
+                    tracing::debug!(
+                        target: "cp019.lockwait",
+                        family,
+                        primary_family,
+                        wait_us = us_since(asked),
+                        retaken = true,
+                        "cp-019: a lock was taken again after a newer write"
+                    );
                     tries += 1;
                 }
                 r => break r,
@@ -2753,7 +2829,10 @@ impl TikvTxn<'_> {
                 let size = key.len().saturating_add(body.len());
                 (
                     Op::Put {
-                        header: header_of::<R>(&self.scope)?,
+                        header: ValueHeader {
+                            required_caps: v.required_caps(),
+                            ..header_of::<R>(&self.scope)?
+                        },
                         body,
                     },
                     size,
@@ -2908,6 +2987,7 @@ impl TikvTxn<'_> {
                     header.record_revision = next;
                     // §3.6.11 R8 (SEAM-03): the head body must carry the revision this commit assigns
                     check_header_rules(header.family, next, &body)?;
+                    check_caps_rule(&header, &body)?;
                     let (kh, _) = validate_key(&m.key)?;
                     let bytes = encode_value(&kh, &header, &body)?;
                     if insert {

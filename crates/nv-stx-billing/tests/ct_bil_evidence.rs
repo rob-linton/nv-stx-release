@@ -416,3 +416,44 @@ fn refusals() {
     });
     assert!(encode(&widest).unwrap().len() <= MAX_EVIDENCE_BYTES);
 }
+
+/// CT-BIL-06 (SEAM-25 owner ruling STOP-1, nv-stx3, 9 November 2026): every body's `time_quality` is a SEAM-06 code.
+/// DENY: 0 (no quality, never read as Qualified), 4 and `u32::MAX` are `BIL_EVIDENCE_REJECTED` by encode and decode
+/// alike, in every body that carries one. ALLOW: 1 (Qualified), 2 (Unqualified) and 3 (test clock) encode and decode.
+#[test]
+fn ct_bil_06_time_quality_must_be_a_seam_06_code() {
+    fn set(e: &MeteringEvidence, tq: u32) -> MeteringEvidence {
+        let mut e = e.clone();
+        match e.body.as_mut().unwrap() {
+            Body::Lifecycle(l) => l.time_quality = tq,
+            Body::Counter(c) => c.time_quality = tq,
+            Body::Transfer(t) => t.time_quality = tq,
+            Body::Boundary(b) => b.time_quality = tq,
+            Body::Reconcile(r) => r.time_quality = tq,
+        }
+        e
+    }
+    let samples = samples();
+    assert_eq!(samples.len(), 7, "every body kind is covered");
+    for (name, sample) in &samples {
+        for bad in [0, 4, u32::MAX] {
+            let e = set(sample, bad);
+            assert_eq!(
+                encode(&e).unwrap_err().code(),
+                "BIL_EVIDENCE_REJECTED",
+                "{name} {bad}"
+            );
+            let bytes = prost::Message::encode_to_vec(&e);
+            assert_eq!(
+                decode(&bytes).unwrap_err().code(),
+                "BIL_EVIDENCE_REJECTED",
+                "{name} {bad}"
+            );
+        }
+        for good in 1..=3 {
+            let e = set(sample, good);
+            let bytes = encode(&e).unwrap_or_else(|x| panic!("{name} {good}: {x:?}"));
+            assert_eq!(decode(&bytes).unwrap(), e, "{name} {good}");
+        }
+    }
+}

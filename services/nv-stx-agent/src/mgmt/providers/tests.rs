@@ -1913,6 +1913,365 @@ fn s22_5db_a_disabled_current_installation_is_stopped_and_an_enable_starts_it_ag
     }
 }
 
+// S2.2 M3: the revoke's mode on the stop path (drain: SHUTDOWN, the grace, then the Stop; cancel or no mode: at once).
+
+/// What a mode test saw, in order: a frame type the stub provider read, or the seq of a Stop the stopper was asked
+/// (cp-023 is the only instance in these journals).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Frame(u8),
+    Stop(u64),
+}
+
+type SeenLog = Arc<Mutex<Vec<(Seen, Instant)>>>;
+
+/// A stub CP-023 at the bed's `nvpv.sock`: each session sends a `HELLO` hand-encoded with CP-023's admitted digest and
+/// family ([`hello_body`]), then logs the type of every frame it reads. With `closes` it ends the session when it reads
+/// `SHUTDOWN`; otherwise it never closes, and holds the session until the host closes it. One session at a time.
+struct StubSession {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StubSession {
+    fn start(b: &Bed, closes: bool, log: &SeenLog) -> Self {
+        use nv_stx_extension_api::provider_channel::frame::{FrameType, HELLO_MAX};
+        use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
+        let path = b.0.join("run").join(SOCKET);
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, l) = (Arc::clone(&stop), Arc::clone(log));
+        let body = hello_body(
+            &exe_digest(),
+            &[(CP023.family.0, u8::try_from(CP023.family.1).unwrap())],
+        );
+        let thread = std::thread::spawn(move || {
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut c, _)) = listener.accept() else {
+                    continue;
+                };
+                if s.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                if write_frame(&mut c, FrameType::Hello, 0, 0, &body).is_err() {
+                    continue;
+                }
+                c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                while let Ok((h, _)) = read_frame(&mut c, HELLO_MAX) {
+                    let t = h.frame_type as u8;
+                    l.lock().unwrap().push((Seen::Frame(t), Instant::now()));
+                    if closes && t == FrameType::Shutdown as u8 {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            path,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.path);
+        self.thread.take().unwrap().join().unwrap();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A stopper that logs the seq it was asked into `log` and answers executed.
+fn seen_stopper(log: &SeenLog) -> Stopper {
+    let l = Arc::clone(log);
+    Arc::new(move |instance: HostedInstance, seq: u64| {
+        assert_eq!(instance.as_str(), "cp-023");
+        l.lock().unwrap().push((Seen::Stop(seq), Instant::now()));
+        true
+    })
+}
+
+/// When `log` first holds `want`, polling up to `within`.
+fn seen_at(log: &SeenLog, want: Seen, within: Duration) -> Option<Instant> {
+    let until = Instant::now() + within;
+    loop {
+        if let Some((_, t)) = log.lock().unwrap().iter().find(|(s, _)| *s == want) {
+            return Some(*t);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The seqs of every Stop in `log`, in order.
+fn stops_in(log: &SeenLog) -> Vec<u64> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(s, _)| match s {
+            Seen::Stop(q) => Some(*q),
+            Seen::Frame(_) => None,
+        })
+        .collect()
+}
+
+/// A provider set over the stub, with `grace` and the logging stopper, and CP-023 running from its active record at
+/// seq 4 (no ticker: each test reconciles by hand). The journal's frames, the journal and CP-023's status.
+#[allow(clippy::type_complexity)] // the test's three handles
+fn running_from_seq_4(
+    b: &Bed,
+    grace: Duration,
+    log: &SeenLog,
+) -> (
+    ProviderSet,
+    Arc<Mutex<Frames>>,
+    Arc<Mutex<dyn Journal>>,
+    ProviderStatus,
+) {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let set = provider_set(b, own_uid(b), &[])
+        .with_restart_timing(Duration::from_millis(300), Duration::from_millis(10))
+        .with_drain_grace(grace);
+    set.set_stopper(seen_stopper(log));
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![install_frame(4, "cp-023", Active, 1)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    set.reconcile(&journal);
+    let [s23, _] = set.statuses();
+    assert!(
+        wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
+        "harness: the stub's hand-encoded HELLO is admitted"
+    );
+    (set, frames, journal, s23)
+}
+
+/// ALLOW (drain): CP-023 runs from seq 4; its revoke at seq 9 with mode `drain` is handed to the set. The reconcile
+/// returns at once (it never waits on the provider) and ends supervision; the stub reads `SHUTDOWN` first, and the
+/// Stop bound to seq 9 follows. A provider that never closes is stopped by the grace bound (an injected 500 ms: no
+/// sooner than the grace after `SHUTDOWN`, and within it plus slack); one that closes at `SHUTDOWN` is stopped well
+/// before its (4 s) grace. One Stop each, never asked again, and the mode is spent.
+#[test]
+fn a_drain_revoke_shuts_the_session_down_before_its_stop() {
+    use nv_stx_config::installation_record::InstallationState::Revoked;
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let shutdown = Seen::Frame(FrameType::Shutdown as u8);
+    for (closes, grace) in [
+        (false, Duration::from_millis(500)),
+        (true, Duration::from_secs(4)),
+    ] {
+        let b = bed("drain");
+        let log: SeenLog = Arc::default();
+        let stub = StubSession::start(&b, closes, &log);
+        let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+        frames
+            .lock()
+            .unwrap()
+            .0
+            .push(install_frame(9, "cp-023", Revoked, 1));
+        set.note_revoke("cp-023", 9, Teardown::Drain);
+        let t0 = Instant::now();
+        set.reconcile(&journal);
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "closes {closes}: the reconcile waited {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(s23.get(), ProviderState::NotInstalled);
+        let stop = seen_at(&log, Seen::Stop(9), grace + Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("closes {closes}: no Stop: {:?}", log.lock().unwrap()));
+        let sd = seen_at(&log, shutdown, Duration::ZERO)
+            .unwrap_or_else(|| panic!("closes {closes}: no SHUTDOWN: {:?}", log.lock().unwrap()));
+        assert!(sd <= stop, "closes {closes}: SHUTDOWN after the Stop");
+        if closes {
+            assert!(
+                stop.duration_since(t0) < grace / 2,
+                "the closed session's Stop waited {:?}",
+                stop.duration_since(t0)
+            );
+        } else {
+            assert!(
+                stop.duration_since(sd) >= grace.saturating_sub(Duration::from_millis(50)),
+                "the Stop came {:?} after SHUTDOWN, inside the {grace:?} grace",
+                stop.duration_since(sd)
+            );
+            assert!(
+                stop.duration_since(t0) < grace + Duration::from_secs(2),
+                "the Stop came {:?} after the reconcile",
+                stop.duration_since(t0)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        set.reconcile(&journal);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(stops_in(&log), [9], "closes {closes}");
+        assert_eq!(set.pending_revoke("cp-023"), None);
+        set.stop_all();
+        stub.finish();
+    }
+}
+
+/// ALLOW (cancel): the same revoke at seq 9 with mode `cancel` stops at once (well inside a 4 s grace) and the stub
+/// reads no `SHUTDOWN`: the session closes without one. DENY: no second Stop; the mode is spent.
+#[test]
+fn a_cancel_revoke_stops_at_once_without_shutdown() {
+    use nv_stx_config::installation_record::InstallationState::Revoked;
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let grace = Duration::from_secs(4);
+    let b = bed("cancel");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-023", Revoked, 1));
+    set.note_revoke("cp-023", 9, Teardown::Cancel);
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
+    assert!(
+        stop.duration_since(t0) < Duration::from_secs(1),
+        "the cancel waited {:?}",
+        stop.duration_since(t0)
+    );
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(300));
+    set.reconcile(&journal);
+    assert_eq!(
+        seen_at(&log, Seen::Frame(FrameType::Shutdown as u8), Duration::ZERO),
+        None,
+        "a cancel sends no SHUTDOWN: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(stops_in(&log), [9]);
+    assert_eq!(set.pending_revoke("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+}
+
+/// No mode in this process means cancel (fail closed). The restart case: a fresh set over a journal that already
+/// holds CP-023's revoke (active at seq 4, revoked at seq 9), its socket unit live, and no mode handed over. Nothing
+/// is supervised or dialled (the stub sees no session) and the Stop bound to seq 9 is queued at once (inside a 4 s
+/// grace). The live case: a revoke appended with no mode handed over (a revoke older than this code) is stopped at once
+/// too, never after the grace.
+#[test]
+fn a_revoke_without_an_in_process_mode_is_cancelled() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Revoked};
+    let grace = Duration::from_secs(4);
+    // restart
+    let b = bed("nomode-restart");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let set = provider_set(&b, own_uid(&b), &[]).with_drain_grace(grace);
+    set.set_stopper(seen_stopper(&log));
+    let journal = journal_of(
+        vec![
+            install_frame(4, "cp-023", Active, 1),
+            install_frame(9, "cp-023", Revoked, 1),
+        ],
+        false,
+    );
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
+    assert!(stop.duration_since(t0) < Duration::from_secs(1));
+    let [s23, _] = set.statuses();
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .all(|(s, _)| matches!(s, Seen::Stop(_))),
+        "no session was opened: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(set.pending_revoke("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+    // live, no mode handed over
+    let b = bed("nomode-live");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-023", Revoked, 1));
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
+    assert!(
+        stop.duration_since(t0) < Duration::from_secs(2),
+        "the Stop with no mode waited {:?}",
+        stop.duration_since(t0)
+    );
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    assert_eq!(stops_in(&log), [9]);
+    set.stop_all();
+    stub.finish();
+}
+
+/// DENY: a drain pending on CP-023's revoked record (seq 9; the stub never closes, 800 ms grace) while a newer
+/// installation activates at seq 12 (generation 2) is never re-bound to it: the only Stop is bound to seq 9, none to
+/// seq 12, which runs (CP-023 is supervised again). The reconcile at seq 12 returns at once. A mode handed over for a
+/// record that is not the deciding one (seq 20, while seq 12 decides) is dropped unused, and stops nothing.
+#[test]
+fn a_pending_drain_never_rebinds_to_a_newer_record() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Revoked};
+    let grace = Duration::from_millis(800);
+    let b = bed("drain-rebind");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-023", Revoked, 1));
+    set.note_revoke("cp-023", 9, Teardown::Drain);
+    set.reconcile(&journal);
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    // the drain is pending: a re-install activates at generation 2
+    assert!(stops_in(&log).is_empty());
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(record_frame(12, &install_record(0xb2, 2, "cp-023", Active)));
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    assert!(t0.elapsed() < Duration::from_millis(250));
+    assert!(seen_at(&log, Seen::Stop(9), grace + Duration::from_secs(5)).is_some());
+    std::thread::sleep(grace);
+    set.reconcile(&journal);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(stops_in(&log), [9], "never re-bound to seq 12");
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    // a mode for a record that does not decide is dropped, and stops nothing
+    set.note_revoke("cp-023", 20, Teardown::Drain);
+    set.reconcile(&journal);
+    assert_eq!(set.pending_revoke("cp-023"), None);
+    // past the grace a drain would have waited: no Stop, and the supervisor of seq 12 keeps its session
+    std::thread::sleep(grace + Duration::from_millis(400));
+    assert_eq!(stops_in(&log), [9]);
+    assert_eq!(s23.get(), ProviderState::Running);
+    set.stop_all();
+    stub.finish();
+}
+
 // S2.2 task 5d-b-1 fix 2 (fsp01, 11 November 2026): a socket file a stopped unit left in /run refused every dial with
 // ECONNREFUSED, which was never read as missing, so the owed Start was never re-issued.
 

@@ -128,6 +128,11 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "one_sync_audit_reserve_default")]
     one_sync_audit_reserve_events: u64,
+    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): only a data-path build
+    /// (`bed-config-source`) accepts `[billing]` (every other build: unknown key, exit 78); absent or `false` is off.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    billing: BillingValues,
     /// S4.2 (bed only, with CP-018 linked): which namespace authorization selection the broker's linked CP-018 answers
     /// to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search in a namespace that selects one is
     /// 503 (SEAM-14 INV-AUZ-62).
@@ -175,6 +180,21 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     r.finish().ok()?;
     Some(p)
 }
+
+/// `[billing]` (bed only, `bed-config-source` builds): SEAM-25's node switches.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BillingValues {
+    /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
+    /// development-only lifecycle evidence (no consumer, no trimmer; one WARN at start).
+    #[serde(default)]
+    metering_enabled: bool,
+}
+
+/// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
@@ -1040,6 +1060,10 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
+    /// metering evidence.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
     #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
@@ -1569,6 +1593,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "bed-config-source")]
+        metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
         cp018_provider,
         #[cfg(feature = "dev-gate")]
