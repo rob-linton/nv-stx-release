@@ -462,31 +462,36 @@ pub(super) fn issue_object_ops(
     io: Option<&[u8]>,
 ) -> Result<capability::IssuedCapability, S3Error> {
     // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
-    capability::issue(
-        &IssueRequest {
-            ctx,
-            accepted: &decided.accepted,
-            authority,
-            write_generation: write,
-            read_generation: read,
-            range,
-            kind,
-            ops,
-            holder: holder(peer),
-            issuer: peer.own,
-            provider_profile: decided.view.storage_provider_profile_generation,
-            plugin_binding: None,
-            // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
-            issued_at_ms: 0,
-            // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
-            // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
-            ttl_ms: Some(DATA_TOKEN_TTL_MS),
-            io,
-        },
-        capability_id,
-        &peer.cap_key,
-    )
-    .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
+    let req = IssueRequest {
+        ctx,
+        accepted: &decided.accepted,
+        authority,
+        write_generation: write,
+        read_generation: read,
+        range,
+        kind,
+        ops,
+        holder: holder(peer),
+        issuer: peer.own,
+        provider_profile: decided.view.storage_provider_profile_generation,
+        plugin_binding: None,
+        // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
+        issued_at_ms: 0,
+        // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
+        // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
+        ttl_ms: Some(DATA_TOKEN_TTL_MS),
+        io,
+    };
+    // S4.6 Object Lock slice 2: the bypass bit only with the accepted second decision, which the kernel checks again
+    let issued = if ops.contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS) {
+        let Some(bypass) = decided.bypass_governance.as_ref() else {
+            return Err(code(auz::AUZ_CAPABILITY_INVALID));
+        };
+        capability::issue_governance_bypass(&req, bypass, capability_id, &peer.cap_key)
+    } else {
+        capability::issue(&req, capability_id, &peer.cap_key)
+    };
+    issued.map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
 }
 
 /// The capability holder: the session's storage worker, as verified at HELLO_ACK (SEAM-14 §3.15, K3).

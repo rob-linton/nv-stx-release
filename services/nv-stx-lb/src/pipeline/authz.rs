@@ -1017,9 +1017,10 @@ pub(crate) struct Decided {
     /// Only GetBucketVersioning renders it.
     pub(crate) bucket_versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
     /// S4.6 Object Lock slice 2: the request asked for the GOVERNANCE bypass AND the second decision
-    /// ([`governance_bypass_allowed`]) allowed `s3:BypassGovernanceRetention` on the same snapshot; only then is the
-    /// write's token issued with `RETENTION_BYPASS`. False for every other request.
-    pub(crate) bypass_governance: bool,
+    /// ([`governance_bypass_allowed`]) allowed `s3:BypassGovernanceRetention` on the same snapshot: the kernel's
+    /// acceptance of that decision. Only with it is the write's token issued with `RETENTION_BYPASS`
+    /// (the kernel issuer's `issue_governance_bypass`, which checks it again, in the relay). `None` for every other request.
+    pub(crate) bypass_governance: Option<AcceptedDecision>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -1126,15 +1127,19 @@ pub(crate) fn decide(
     let accepted =
         accept_decision(&input, &snap.guards, &target, &action, &decision).map_err(accept_code)?;
     // S4.6 Object Lock slice 2 (the SEAM-14 owner's Q2 conditions): the bypass is a second decision, only when asked
-    let bypass_governance = parts.bypass_requested
-        && parts.op == S3OperationId::PutObjectRetention
-        && governance_bypass_allowed(
-            evaluator.as_ref(),
-            parts.restriction,
-            &req,
-            &snap,
-            &decision,
-        );
+    let bypass_governance =
+        if parts.bypass_requested && parts.op == S3OperationId::PutObjectRetention {
+            governance_bypass_allowed(
+                evaluator.as_ref(),
+                parts.restriction,
+                &input,
+                &req,
+                &snap,
+                &decision,
+            )
+        } else {
+            None
+        };
     Ok(Decided {
         bypass_governance,
         accepted,
@@ -1157,17 +1162,20 @@ pub(crate) fn decide(
 /// when it allows, at that policy generation, having consumed exactly the primary decision's guards. Anything else (a
 /// deny, a restricted key without the action, an evaluator error, a different guard set) is no bypass. That is never an
 /// error and never a 403 by itself: storage then refuses only a weakening, `LK_BYPASS_NOT_PERMITTED` (condition 3).
+/// An allowed decision is returned as the kernel accepted it (`accept_decision` over the same input and snapshot), the
+/// evidence the kernel issuer requires before it sets the bypass bit.
 pub(crate) fn governance_bypass_allowed(
     evaluator: &dyn AuthorizationEvaluator,
     restriction: Option<&CredentialRestrictionView>,
+    input: &S3AuthorityInput,
     primary_req: &AuthzRequest,
     snap: &PolicySnapshot,
     primary: &nv_stx_auth::decision::AuthzDecision,
-) -> bool {
+) -> Option<AcceptedDecision> {
     const BYPASS: &str = "s3:BypassGovernanceRetention";
     let bucket = match &primary_req.target {
         AuthzTarget::Object(b, _) => *b,
-        _ => return false,
+        _ => return None,
     };
     // SEAM-14 INV-AUZ-62: a restricted key holds the bypass only when its restriction names the action
     if !within_restriction(restriction, &[(Some(&bucket), BYPASS)]) {
@@ -1176,26 +1184,32 @@ pub(crate) fn governance_bypass_allowed(
             why = "restriction",
             "authz: GOVERNANCE bypass decision"
         );
-        return false;
+        return None;
     }
     let Ok(action) = ActionId::from_str(BYPASS) else {
-        return false;
+        return None;
     };
     let req = AuthzRequest {
         action,
         ..primary_req.clone()
     };
-    let allowed = match evaluate(evaluator, &req, snap) {
-        Ok(d) => {
-            d.effect == nv_stx_auth::decision::DecisionEffect::Allow
+    let accepted = match evaluate(evaluator, &req, snap) {
+        Ok(d)
+            if d.effect == nv_stx_auth::decision::DecisionEffect::Allow
                 && d.binding.policy_generation == primary.binding.policy_generation
-                && d.binding.guards == primary.binding.guards
+                && d.binding.guards == primary.binding.guards =>
+        {
+            // SEAM-14 INV-AUZ-21: the kernel accepts the second decision as it accepted the primary
+            accept_decision(input, &snap.guards, &req.target, &req.action, &d).ok()
         }
-        Err(_) => false,
+        _ => None,
     };
     // SEAM-14 condition 3: the second decision is recorded either way, beside the request's primary decision
-    tracing::info!(allowed, "authz: GOVERNANCE bypass decision");
-    allowed
+    tracing::info!(
+        allowed = accepted.is_some(),
+        "authz: GOVERNANCE bypass decision"
+    );
+    accepted
 }
 
 /// One evaluation; an evaluator error is the 503 `AUZ_EVALUATOR_UNAVAILABLE`, logged.

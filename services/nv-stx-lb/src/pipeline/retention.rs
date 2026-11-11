@@ -108,7 +108,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 (0, 0),
             )
         };
-        let bypass = put && r.decided.bypass_governance;
+        let bypass = put && r.decided.bypass_governance.is_some();
         let peer = exec.peer();
         let scope = *r.authority.scope();
         let eh = MetaHeader {
