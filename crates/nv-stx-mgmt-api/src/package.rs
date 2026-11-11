@@ -19,6 +19,8 @@ use crate::meta::Rfc3339Millis;
 
 /// The uploads collection (SEAM-17 §3.14.2).
 pub const UPLOADS_PATH: &str = "/v1/system/plugin-packages/uploads";
+/// The staged artifacts (S2.2 task 5c): `DELETE …/staged/{artifact_digest}` removes one no installation references.
+pub const STAGED_PATH: &str = "/v1/system/plugin-packages/staged";
 /// The chunk digest header: the lowercase hex SHA-256 of the chunk's bytes.
 pub const CHUNK_SHA256_HEADER: &str = "nv-stx-chunk-sha256";
 /// The largest `total_size` (SEAM-17 §3.14.2, §3.27).
@@ -335,6 +337,19 @@ impl UploadClient<'_> {
                 ("Content-Type", "application/json"),
                 ("Content-Length", &len),
             ],
+        )
+    }
+
+    /// The head of `POST /v1/system/support-bundles` (owner ruling G2-R4) with an empty body: no Idempotency-Key, since
+    /// the bundle changes no state.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn support_bundle_head(&self) -> Result<String, RequestError> {
+        self.head(
+            "POST",
+            crate::support_bundle::SUPPORT_BUNDLES_PATH,
+            &[("Content-Length", "0")],
         )
     }
 

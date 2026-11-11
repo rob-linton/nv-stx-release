@@ -66,14 +66,23 @@
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
 //!   further. A lost channel alone invalidates nothing. No queued `dev.*` work or debug grant exists yet to discard.
 //!
+//! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
+//!   in one batch.
+//! - Planned rows ([`planned`]; nv-stx3's rulings of 10 November 2026, INV-MGT-34, and (a) on #1798): every operation
+//!   `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` ([`planned_rows`] reads the list from
+//!   the document; the `debug-sessions` family is retired, not planned) answers `ERR_FEATURE_PLANNED` (501
+//!   `unsupported_feature`), after the router's session, action and owner checks: no session is the 401, a role
+//!   without console.admin the 403, another creator's or an unknown session the concealed 404, and an unknown path
+//!   stays the concealed 404.
+//!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): no `stop`/`reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! 404. Interim (PR body): no `reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
 //! 9 November 2026).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err};
@@ -174,10 +183,13 @@ struct SessionView {
     expires_at: Option<Rfc3339Millis>,
 }
 
+/// One card's pinned epoch. `development_epoch` is a generation, so it travels as its canonical decimal string (SEAM-17
+/// §3.4, nv-stx3's ruling of 10 November 2026), the form `nv_stx_mgmt_api::config::EpochText` renders; the stored
+/// record keeps the number.
 #[derive(Debug, Serialize)]
 struct EpochPin {
     node_id: String,
-    development_epoch: u64,
+    development_epoch: String,
 }
 
 fn view(x: &DevSession) -> SessionView {
@@ -189,7 +201,7 @@ fn view(x: &DevSession) -> SessionView {
             .iter()
             .map(|(n, e)| EpochPin {
                 node_id: n.clone(),
-                development_epoch: *e,
+                development_epoch: e.to_string(),
             })
             .collect(),
         workspace: x.workspace.clone(),
@@ -259,6 +271,55 @@ const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE,
 /// `/dev/v1` exists only on a `pdk` console.
 fn pdk(console: &Console) -> bool {
     console.store.identity().role == ROLE_PDK
+}
+
+/// The `/dev/v1` schema document (SEAM-17 §3.18.5, §3.26). Its `x-nv-stx-stage` markers are the planned rows, so the
+/// code's list and the document cannot drift (nv-stx3's ruling (a) on #1798, 10 November 2026).
+const DEV_V1_DOC: &str = include_str!("../../../../schemas/openapi/nv-stx-dev.v1.openapi.json");
+
+/// The planned `D/…` rows, read once from [`DEV_V1_DOC`].
+static PLANNED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| planned_rows(DEV_V1_DOC));
+
+/// Every operation of `doc` that carries `x-nv-stx-stage` (planned, not served), as (METHOD, pattern) with each
+/// `{name}` segment a `*` (one non-empty segment, [`super::actions::matches`]). An unreadable document lists none, so
+/// each of its paths stays the unknown path's concealed 404 (the document is compiled in, and the console's tests read
+/// the same file). The whole `debug-sessions` family is retired (q78; nv-stx3's ruling with docs PR #1637) and is not
+/// in the document, so its paths are unknown, never planned.
+pub(crate) fn planned_rows(doc: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(doc) else {
+        return Vec::new();
+    };
+    let Some(paths) = v.get("paths").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (path, item) in paths {
+        let Some(item) = item.as_object() else {
+            continue;
+        };
+        for (method, op) in item {
+            if method != "parameters" && op.get("x-nv-stx-stage").is_some() {
+                let pattern = path
+                    .split('/')
+                    .map(|s| if s.starts_with('{') { "*" } else { s })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((method.to_ascii_uppercase(), pattern));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `method` `target` is a planned row ([`PLANNED`]). The router answers one `ERR_FEATURE_PLANNED` (INV-MGT-34:
+/// a planned feature is `unsupported_feature`, never a concealed 404 or a silent no-op), only after the session (401),
+/// the action gate (403: a planned row has no gate row, so it needs console.admin) and the session's owner check (the
+/// concealed 404) have passed, so a caller without them never learns the planned surface exists.
+pub(crate) fn planned(method: &str, target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    PLANNED
+        .iter()
+        .any(|(m, p)| m == method && super::actions::matches(p, path))
 }
 
 /// `POST /dev/v1/sessions`.

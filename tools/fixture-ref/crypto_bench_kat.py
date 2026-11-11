@@ -20,9 +20,14 @@
    - CRC-32C (iSCSI, polynomial 0x82F63B78 reflected): a bit-serial reference written here, versus `crc32c` and
      `crc-fast`. Check value "123456789" and RFC 3720 §B.4 (32 x 0x00, 32 x 0xFF, bytes 0x00..0x1F).
 
+3. SEAM-15 OD-KEY-11 (S0.19): the `aes256-kwp-ctx-v1` wrap (§3.7.3 wrap alg 0x0001) of the bench DEK, with Python
+   `cryptography` (OpenSSL HKDF-SHA-384 and AES key wrap with padding), versus the driver's aws-lc-rs composition:
+   kek' = HKDF-SHA-384(salt "NVSTX-KEY-WRAP-v1", ikm 32 x 0x42, info bytes 0x00..0x67, L 32); wrapped =
+   AES-256-KWP(kek', 32 x 0x5a). Public test inputs only.
+
 Run: python3 -I tools/fixture-ref/crypto_bench_kat.py [--check]
   --check: every known-answer constant in crates/nv-stx-identity/examples/crypto-bench.rs (SIGV4_CHAIN_KAT, the
-           ARGON2ID_/MD5_/CRC32C_ constants) must be present and equal the value computed here.
+           ARGON2ID_/MD5_/CRC32C_ constants, KWP_CTX_V1_WRAPPED_KAT) must be present and equal the value computed here.
 """
 
 import hashlib
@@ -68,6 +73,19 @@ def argon2id_rfc9106() -> str:
     return kdf.derive(b"\x01" * 32).hex()
 
 
+def kwp_ctx_v1_wrapped() -> str:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    from cryptography.hazmat.primitives.keywrap import aes_key_unwrap_with_padding, aes_key_wrap_with_padding
+
+    iwk, ctx, dek = b"\x42" * 32, bytes(range(104)), b"\x5a" * 32
+    kek = HKDF(algorithm=hashes.SHA384(), length=32, salt=b"NVSTX-KEY-WRAP-v1", info=ctx).derive(iwk)
+    wrapped = aes_key_wrap_with_padding(kek, dek)
+    if len(wrapped) != 40 or aes_key_unwrap_with_padding(kek, wrapped) != dek:
+        raise SystemExit("crypto_bench_kat: KWP self-check failed")
+    return wrapped.hex()
+
+
 def crc32c(data: bytes) -> int:
     c = 0xFFFFFFFF
     for b in data:
@@ -89,6 +107,7 @@ def expected() -> dict:
         "CRC32C_RFC3720_ZEROS_KAT": crc32c(b"\x00" * 32),
         "CRC32C_RFC3720_ONES_KAT": crc32c(b"\xff" * 32),
         "CRC32C_RFC3720_INC_KAT": crc32c(bytes(range(32))),
+        "KWP_CTX_V1_WRAPPED_KAT": kwp_ctx_v1_wrapped(),
     }
 
 

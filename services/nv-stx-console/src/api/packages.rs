@@ -45,14 +45,16 @@ use nv_stx_package::{
     AdmissionMode, DepCode, DiscardSink, PrecheckPolicy, StepResult, VerifyError,
     verify_target_independent,
 };
+use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::PackageUploadId;
 use serde::Serialize;
 
 use super::enroll::{json, now_ms};
 use super::{Answer, Console, Head, entropy};
-use nv_stx_auth::local::StoreError;
 
-use crate::store::{CacheEntry, CacheStep, ConsoleStore, CorePrecheck, Enrollment, ROLE_PDK, Rec};
+use crate::store::{
+    CacheEntry, CacheStep, ConsoleStore, CorePrecheck, Enrollment, ROLE_PDK, Rec, TxnError,
+};
 
 /// The console's package cache (SEAM-23 §3.22).
 pub(crate) const PACKAGE_CACHE_PATH: &str = "/v1/system/package-cache";
@@ -275,6 +277,18 @@ fn answer(status: u16, id: &str, u: &Upload) -> Answer {
     })
 }
 
+/// OD-CON-17's capacity rule: `size` more bytes fit when the `cached` bytes, every live reservation and `size` stay
+/// within [`CACHE_CAPACITY_BYTES`]. A reservation and an import's cache commit both ask it.
+fn fits(inner: &Inner, cached: u64, size: u64) -> bool {
+    let reserved: u64 = inner
+        .sessions
+        .values()
+        .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
+        .map(|u| u.reservation.total_size)
+        .sum();
+    cached.saturating_add(reserved).saturating_add(size) <= CACHE_CAPACITY_BYTES
+}
+
 /// Settles every session past its expiry: `expired`, its bytes removed.
 fn expire(p: &Packages, inner: &mut Inner, now: u64) {
     for (id, u) in &mut inner.sessions {
@@ -330,15 +344,12 @@ fn reserve(c: &Console, owner: &str, key: &str, body: &[u8]) -> Answer {
             }
         }
     }
-    let live: Vec<&Upload> = inner
+    let live = inner
         .sessions
         .values()
         .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
-        .collect();
-    let reserved: u64 = live.iter().map(|u| u.reservation.total_size).sum();
-    if live.len() >= MAX_SESSIONS
-        || cached.saturating_add(reserved).saturating_add(r.total_size) > CACHE_CAPACITY_BYTES
-    {
+        .count();
+    if live >= MAX_SESSIONS || !fits(&inner, cached, r.total_size) {
         return Answer::Problem(err::ERR_LIMIT_EXCEEDED, None);
     }
     let Ok(id) = PackageUploadId::generate(&mut entropy()) else {
@@ -500,9 +511,37 @@ fn failure(code: &str, step: Option<u8>, detail: impl Into<String>) -> UploadFai
     }
 }
 
+/// What the precheck expects of the bytes it reads (WP-D3-29 slice 3b, nv-stx3's D329h-R1): their artifact digest and
+/// exact size, and for an upload the reserved release the verified manifest must be (`None` for an import, which
+/// names a digest only).
+pub(super) struct Expected<'a> {
+    pub(super) digest: ArtifactDigest,
+    pub(super) total_size: u64,
+    pub(super) release: Option<&'a UploadReservation>,
+}
+
 /// The precheck's outcome for `u`'s bytes at `path`: the cache entry, or why it failed.
 fn precheck(now: u64, path: &Path, u: &Upload, pdk: bool) -> Result<CacheEntry, UploadFailure> {
-    let total = u.reservation.total_size;
+    let x = Expected {
+        digest: u.reservation.expected_digest,
+        total_size: u.reservation.total_size,
+        release: Some(&u.reservation),
+    };
+    verify(now, path, &x, pdk, "upload", &u.owner)
+}
+
+/// The console precheck of the bytes at `path` against `x`, in this console role's mode (`pdk`: `Development` with the
+/// first epoch, else `Production`): the cache entry it would commit, with `source` and `by` (the principal's text) as
+/// given, or why it failed. Uploads and imports share it.
+pub(super) fn verify(
+    now: u64,
+    path: &Path,
+    x: &Expected<'_>,
+    pdk: bool,
+    source: &str,
+    by: &str,
+) -> Result<CacheEntry, UploadFailure> {
+    let total = x.total_size;
     let file = File::open(path).map_err(|_| failure("ERR_INTERNAL", None, "the upload is gone"))?;
     let mut rd = Hashing {
         inner: BufReader::new(file),
@@ -521,7 +560,7 @@ fn precheck(now: u64, path: &Path, u: &Upload, pdk: bool) -> Result<CacheEntry, 
         // interim: no console trust policy yet (S/trust), so production refuses at step 10
         trust: None,
         now_unix_s: None,
-        expected_digest: Some(u.reservation.expected_digest),
+        expected_digest: Some(x.digest),
         max_bytes: total,
     };
     let pc = match verify_target_independent(&mut rd, &policy, &mut DiscardSink) {
@@ -557,11 +596,12 @@ fn precheck(now: u64, path: &Path, u: &Upload, pdk: bool) -> Result<CacheEntry, 
         ));
     }
     // the verified manifest is the reserved release (SEAM-17 §3.14.2, step 1)
-    let (m, want) = (&pc.manifest, &u.reservation);
-    if m.artifact_kind != want.artifact_kind
-        || m.name != want.release.package_id
-        || m.release_id != want.release.release_id
-        || m.version != want.release.version
+    let m = &pc.manifest;
+    if let Some(want) = x.release
+        && (m.artifact_kind != want.artifact_kind
+            || m.name != want.release.package_id
+            || m.release_id != want.release.release_id
+            || m.version != want.release.version)
     {
         return Err(failure(
             "DEP_UPLOAD_UNBOUND",
@@ -613,8 +653,8 @@ fn precheck(now: u64, path: &Path, u: &Upload, pdk: bool) -> Result<CacheEntry, 
         }
         .to_owned(),
         pinned_by: Vec::new(),
-        source: "upload".to_owned(),
-        uploaded_by: u.owner.clone(),
+        source: source.to_owned(),
+        uploaded_by: by.to_owned(),
         imported_at_unix_ms: now,
         last_used_at_unix_ms: now,
     })
@@ -623,20 +663,47 @@ fn precheck(now: u64, path: &Path, u: &Upload, pdk: bool) -> Result<CacheEntry, 
 /// Makes `part` the cached bytes of `entry` and commits the entry; an entry already cached for the digest keeps its
 /// bytes (a resume needs identical bytes), and the upload's are dropped.
 fn cache(c: &Console, part: &Path, entry: CacheEntry) -> Result<CacheEntry, UploadFailure> {
-    let unavailable = || {
+    cache_with(c, part, entry, false, &|_| Vec::new()).map_err(|_| {
         failure(
             "ERR_DEPENDENCY_UNAVAILABLE",
             None,
             "the cache could not be written",
         )
-    };
+    })
+}
+
+/// Why [`cache_with`] cached nothing.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum NotCached {
+    /// Refused before any record was written, with its registered code: the capacity (`ERR_LIMIT_EXCEEDED`), or the
+    /// cache file step (`ERR_DEPENDENCY_UNAVAILABLE`).
+    Refused(&'static str),
+    /// The store did not take the batch; its outcome may be unknown.
+    Unavailable,
+}
+
+/// The cache commit uploads and imports share (WP-D3-29 slice 3b, D329h-R4), under `cache_lock`:
+/// - the entry decision: an entry already cached for the digest with its file at its size is kept with its bytes, and
+///   `part` is dropped; otherwise `part` is fsynced, renamed to `cache/<hex>.nvx` and the cache directory fsynced;
+/// - with `check_capacity`, a new entry must first [`fits`] beside the other entries and the live reservations;
+/// - one store batch: the new entry (when there is one), then the records `also` builds from the entry that is cached.
+///
+/// A crash between the rename and the batch leaves a file with no entry, which the next start removes.
+pub(super) fn cache_with(
+    c: &Console,
+    part: &Path,
+    entry: CacheEntry,
+    check_capacity: bool,
+    also: &dyn Fn(&CacheEntry) -> Vec<Rec>,
+) -> Result<CacheEntry, NotCached> {
+    let unavailable = NotCached::Refused("ERR_DEPENDENCY_UNAVAILABLE");
     let Some(h) = digest_hex(&entry.artifact) else {
-        return Err(unavailable());
+        return Err(unavailable);
     };
     let dst = c.packages.cache.join(format!("{h}.nvx"));
     // WP-D3-29: held across this commit so an eviction's commit and unlink never interleave with it
     let Ok(_cache_lock) = c.packages.cache_lock.lock() else {
-        return Err(unavailable());
+        return Err(unavailable);
     };
     let done = c.store.transact(|e: &Enrollment| {
         // an entry is kept only with its file at its size; an entry whose file is gone takes these bytes and a new
@@ -644,7 +711,23 @@ fn cache(c: &Console, part: &Path, entry: CacheEntry) -> Result<CacheEntry, Uplo
         if let Some(have) = e.cache.iter().find(|x| x.artifact == entry.artifact)
             && fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == have.size)
         {
-            return Ok::<_, StoreError>((Vec::new(), have.clone()));
+            return Ok((also(have), have.clone()));
+        }
+        if check_capacity {
+            // the entry this one replaces (its file gone) is not counted twice
+            let cached: u64 = e
+                .cache
+                .iter()
+                .filter(|x| x.artifact != entry.artifact)
+                .map(|x| x.size)
+                .sum();
+            let Ok(mut inner) = c.packages.inner.lock() else {
+                return Err(unavailable);
+            };
+            expire(&c.packages, &mut inner, now_ms());
+            if !fits(&inner, cached, entry.size) {
+                return Err(NotCached::Refused("ERR_LIMIT_EXCEEDED"));
+            }
         }
         // the bytes first, durable, then the entry: a crash between leaves a file with no entry, removed at start
         let synced = File::open(part)
@@ -652,14 +735,19 @@ fn cache(c: &Console, part: &Path, entry: CacheEntry) -> Result<CacheEntry, Uplo
             .and_then(|()| fs::rename(part, &dst))
             .and_then(|()| File::open(&c.packages.cache).and_then(|d| d.sync_all()));
         if synced.is_err() {
-            return Err(StoreError::Unavailable);
+            return Err(unavailable);
         }
-        Ok((vec![Rec::Cache(entry.clone())], entry.clone()))
+        let mut recs = vec![Rec::Cache(entry.clone())];
+        recs.extend(also(&entry));
+        Ok((recs, entry.clone()))
     });
     // the cached file is never removed here: after an outcome-unknown the entry may be durable and needs its bytes;
     // if it is not, the file has no entry and the next start removes it
     let _ = fs::remove_file(part);
-    done.map_err(|_| unavailable())
+    done.map_err(|e| match e {
+        TxnError::Refused(n) => n,
+        TxnError::Store(_) => NotCached::Unavailable,
+    })
 }
 
 fn complete(c: &Console, owner: &str, id: &str) -> Answer {

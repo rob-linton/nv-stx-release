@@ -10,6 +10,10 @@ publish.workspace = true
 # SEAM-12 0.5 INV-NET-37: the file-backed endpoint CertResolver (src/tls/bed_file.rs) of the bed and development
 # profile only. Never in a `default` or `generic` feature set; nv-stx-lb's own `bed-file-identity` forwards it.
 bed-file-identity = ["dep:zeroize"]
+# SEAM-06 §3.15 kind `nts` (CT-LK-45): the NTS-KE TLS 1.3 client session (src/tls/nts_ke.rs) over a caller-connected
+# stream; the exported AEAD keys are zeroized. Off by default; nv-stx-storage's time sampler enables it (SEAM-01 owners'
+# placement, 10 November 2026: the KE session lives with rustls here, nv-stx-locks stays sans-I/O).
+nts = ["dep:zeroize"]
 
 # WP-D0-16 P4a: SEAM-02 identity, generation and role types and the SEAM-20 NET_* codes (L2 -> L0, SEAM-01 §3.3).
 [dependencies]
@@ -23,7 +27,8 @@ nv-stx-peer-seal = { workspace = true }
 rustix = { workspace = true, features = ["net", "fs"] }
 # src/tls.rs: listener rustls ServerConfig builders (SEAM-12 §3.19), aws-lc-rs provider only (SEAM-01 INV-WS-52)
 rustls = { workspace = true }
-# src/tls/bed_file.rs only: the PEM key buffer is zeroized on drop (feature `bed-file-identity`)
+# src/tls/bed_file.rs: the PEM key buffer is zeroized on drop (feature `bed-file-identity`); src/tls/nts_ke.rs: the
+# NTS-KE exporter keys (feature `nts`)
 zeroize = { workspace = true, optional = true }
 
 # Test-only: tests/ct_net_05_listener_registry.rs reads schemas/config/net-listeners.v1.toml itself, beside the
@@ -36,7 +41,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-12"]
-seams-consumed = ["SEAM-02", "SEAM-11", "SEAM-13", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-21", "SEAM-26"]
+seams-consumed = ["SEAM-02", "SEAM-06", "SEAM-11", "SEAM-13", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-21", "SEAM-26"]
 layer          = "contract"
 role           = "library"
 unsafe-policy  = "forbid"

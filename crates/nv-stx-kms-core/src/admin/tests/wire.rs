@@ -272,7 +272,10 @@ fn allow_a_verified_request_gives_the_context_and_op_and_reaches_the_handler() {
         retention_strict: false,
     };
     assert_eq!(verified.ctx(), &expected);
-    assert_eq!(verified.op(), &request_op(1, COOLING_DAYS_DEFAULT));
+    assert_eq!(
+        verified.op(),
+        &AdminAction::Destroy(request_op(1, COOLING_DAYS_DEFAULT))
+    );
     // the assertion's issued_at + ttl (the leaf and the dev root end later)
     assert_eq!(verified.expires_ms(), NOW_MS + auz::MAX_TTL_MS);
     assert_eq!(replay.len(), 1);
@@ -618,4 +621,250 @@ fn deny_a_signer_that_is_not_a_storage_leaf_or_a_principal_without_the_role() {
     let err = refused(&request(sign(&pki.key, pki.chain(), &reader), body(1)), &e);
     assert_eq!(err, AdminRefusal::Assertion(AssertionRefusal::RoleMissing));
     assert_eq!(err.code(), Some("AUZ_DENIED"));
+}
+
+/// Op 0x0222 through the same verifier (SEAM-22 §3.7 "Revoke"). DENY: an assertion minted for op 0x0225 over the very
+/// same body bytes, attached to a 0x0222 request, is `OpMismatch` (the assertion binds the op, not only the body).
+/// ALLOW: the assertion minted for 0x0222 verifies to [`AdminAction::Revoke`] with the body's key, version and reason,
+/// and [`handle_admin`] revokes the active v3 at `RevocationSeq + 1`.
+#[test]
+fn a_revoke_request_verifies_to_its_op_and_revokes_and_an_assertion_for_another_op_is_refused() {
+    let mut bed = Bed::new("wire-revoke");
+    let pki = Pki::storage("wire-revoke-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let revoke_body = wire::RevokeKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        version: 3,
+        reason: 2,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let revoke_request = |signed: Vec<u8>| {
+        let mut m = request_msg(signed, revoke_body.clone(), scope_a());
+        m.op = wire::OP_REVOKE_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+
+    // DENY: bound to 0x0225
+    let destroy_bound = sign(&pki.key, pki.chain(), &assertion(&revoke_body));
+    refused_as(
+        verify_admin_request(&revoke_request(destroy_bound), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::OpMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Active);
+
+    // ALLOW
+    let mut a = assertion(&revoke_body);
+    a.op = 0x0222;
+    let verified = verify_admin_request(
+        &revoke_request(sign(&pki.key, pki.chain(), &a)),
+        &e,
+        &mut replay,
+    )
+    .unwrap();
+    assert_eq!(
+        verified.op(),
+        &AdminAction::Revoke(RevokeOp {
+            key: KeyVersionTarget {
+                key_id: kid_a(),
+                version: v(3),
+            },
+            reason: RevocationReason::KeyCompromised,
+        })
+    );
+    assert_eq!(
+        handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap(),
+        AdminOutcome::Revoked {
+            revocation_seq: RevocationSeq(2)
+        }
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Revoked);
+}
+
+/// Op 0x0220 through the same verifier (SEAM-22 §3.7 "Generate / Rotate"). DENY: a 0x0222 assertion over the same
+/// rotate body bytes is `OpMismatch`. ALLOW: the assertion minted for 0x0220 verifies to [`AdminAction::Rotate`] for
+/// the body's lineage, and [`handle_admin`] makes v4 `Active` and v3 `DecryptOnly`.
+#[test]
+fn a_rotate_request_verifies_to_its_op_and_rotates_and_an_assertion_for_another_op_is_refused() {
+    let mut bed = Bed::new("wire-rotate");
+    let pki = Pki::storage("wire-rotate-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let rotate_body = wire::RotateKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        sub_op: wire::ROTATE_SUB_OP_ROTATE,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let rotate_request = |a: &KmsAdminAssertion| {
+        let mut m = request_msg(
+            sign(&pki.key, pki.chain(), a),
+            rotate_body.clone(),
+            scope_a(),
+        );
+        m.op = wire::OP_ROTATE_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+
+    // DENY: bound to 0x0222
+    let mut revoke_bound = assertion(&rotate_body);
+    revoke_bound.op = 0x0222;
+    refused_as(
+        verify_admin_request(&rotate_request(&revoke_bound), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::OpMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+
+    // ALLOW
+    let mut a = assertion(&rotate_body);
+    a.op = 0x0220;
+    let verified = verify_admin_request(&rotate_request(&a), &e, &mut replay).unwrap();
+    assert_eq!(
+        verified.op(),
+        &AdminAction::Rotate(RotateOp { key_id: kid_a() })
+    );
+    assert_eq!(
+        handle_admin(bed.store.as_mut().unwrap(), verified, &fresh_software).unwrap(),
+        AdminOutcome::Rotated {
+            active: kref(scope_a(), kid_a(), 4),
+            previous: v(3),
+        }
+    );
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    assert_eq!(bed.rec(3).state, KeyVersionState::DecryptOnly);
+}
+
+/// Op 0x0228 through the same verifier (SEAM-22 §3.19, read-only). DENY: a 0x0220 assertion over the same `GetKey`
+/// body bytes is `OpMismatch` (a read assertion never becomes a write, nor the reverse). ALLOW: the assertion minted
+/// for 0x0228 verifies to [`AdminAction::GetKey`] with the body's lineage and page, and [`handle_admin`] answers the
+/// lineage with no version changed.
+#[test]
+fn a_get_key_request_verifies_to_its_op_and_reads_and_an_assertion_for_another_op_is_refused() {
+    let mut bed = Bed::new("wire-get-key");
+    let pki = Pki::storage("wire-get-key-pki");
+    let cas = [pki.root.certificate()];
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let mut replay = ReplayCache::new(64);
+    let get_body = wire::GetKeyBody {
+        key_id: kid_a().as_bytes().to_vec(),
+        after_version: 1,
+    }
+    .encode_body()
+    .unwrap()
+    .to_vec();
+    let get_request = |a: &KmsAdminAssertion| {
+        let mut m = request_msg(sign(&pki.key, pki.chain(), a), get_body.clone(), scope_a());
+        m.op = wire::OP_GET_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+
+    // DENY: bound to 0x0220
+    let mut rotate_bound = assertion(&get_body);
+    rotate_bound.op = 0x0220;
+    refused_as(
+        verify_admin_request(&get_request(&rotate_bound), &e, &mut replay),
+        AdminRefusal::Assertion(AssertionRefusal::OpMismatch),
+        "AUZ_TOKEN_INVALID",
+    );
+
+    // ALLOW
+    let mut a = assertion(&get_body);
+    a.op = 0x0228;
+    let verified = verify_admin_request(&get_request(&a), &e, &mut replay).unwrap();
+    assert_eq!(
+        verified.op(),
+        &AdminAction::GetKey(GetKeyOp {
+            key_id: kid_a(),
+            after_version: 1,
+        })
+    );
+    let before = bed.rec(3);
+    let AdminOutcome::Key(view) =
+        handle_admin(bed.store.as_mut().unwrap(), verified, &fresh_software).unwrap()
+    else {
+        panic!("not a key view");
+    };
+    assert_eq!(
+        view.versions,
+        vec![
+            (v(2), KeyVersionState::Revoked),
+            (v(3), KeyVersionState::Active)
+        ]
+    );
+    assert_eq!(bed.rec(3), before);
+}
+
+/// Op 0x0222's admitted nonce is persisted on both paths (SEAM-14 OD-AUZ-27, owner decision 9 Nov 2026, amended):
+/// with the revocation's own transaction when it is applied, and in the one separate write when the handler refuses
+/// (here v1, `Retired`: `KMS_STATE_CONFLICT`). After the store is reopened, the replay cache seeded from it
+/// ([`open_admin_replay`]) holds both nonces and refuses each request's exact bytes `AUZ_REPLAY`, so neither can be
+/// replayed across a restart. PRESERVE: a fresh assertion still verifies after the reopen.
+#[test]
+fn inproc_revoke_nonce_persisted_with_the_op_and_on_a_refusal_replay_refused_after_reopen() {
+    let mut bed = Bed::new("wire-revoke-nonce");
+    let pki = Pki::storage("wire-revoke-nonce-pki");
+    let cas = [pki.root.certificate()];
+    let revoke = |n: u64, nonce: [u8; 16]| -> Vec<u8> {
+        let body = wire::RevokeKeyBody {
+            key_id: kid_a().as_bytes().to_vec(),
+            version: n,
+            reason: 2,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = assertion(&body);
+        a.op = 0x0222;
+        a.nonce = nonce;
+        let mut m = request_msg(sign(&pki.key, pki.chain(), &a), body, scope_a());
+        m.op = wire::OP_REVOKE_KEY;
+        m.encode_body().unwrap().to_vec()
+    };
+    let applied = revoke(3, [0x31; 16]);
+    let refused_op = revoke(1, [0x32; 16]);
+
+    let mut replay = open_admin_replay(bed.store()).unwrap();
+    assert!(replay.is_empty());
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let verified = verify_admin_request(&applied, &e, &mut replay).unwrap();
+    assert_eq!(
+        handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap(),
+        AdminOutcome::Revoked {
+            revocation_seq: RevocationSeq(2)
+        }
+    );
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    let verified = verify_admin_request(&refused_op, &e, &mut replay).unwrap();
+    let err = handle_admin(bed.store.as_mut().unwrap(), verified, &no_successor).unwrap_err();
+    assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{err:?}");
+
+    bed.reopen();
+    let mut restored = open_admin_replay(bed.store()).unwrap();
+    assert_eq!(
+        restored.len(),
+        2,
+        "the applied op's nonce and the refused op's nonce"
+    );
+    let f = facts(&bed);
+    let e = env(&cas, pki.root.trust_domain(), &f);
+    for bytes in [&applied, &refused_op] {
+        refused_as(
+            verify_admin_request(bytes, &e, &mut restored),
+            AdminRefusal::Assertion(AssertionRefusal::Replay),
+            "AUZ_REPLAY",
+        );
+    }
+    // PRESERVE: a fresh assertion verifies after the reopen
+    assert!(verify_admin_request(&revoke(1, [0x33; 16]), &e, &mut restored).is_ok());
 }
