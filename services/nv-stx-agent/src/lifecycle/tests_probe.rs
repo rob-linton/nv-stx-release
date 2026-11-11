@@ -400,6 +400,78 @@ fn os_release_unquotes_falls_back_and_refuses_duplicates_and_bad_forms() {
     let _ = std::fs::remove_dir_all(r);
 }
 
+/// Owner ruling G2-R3: MemTotal from `<root>/proc/meminfo`. ALLOW: the one `MemTotal: <n> kB` line is n × 1024
+/// bytes, whatever the other lines say. DENY: no file is absent; no such line, two of them, another unit, a non-decimal,
+/// zero, a trailing word and a product over `u64` are each unreadable, never a default.
+#[test]
+fn mem_total_is_parsed_and_a_malformed_or_missing_line_is_refused() {
+    let r = root("meminfo");
+    let p = PlatformProber::uninjected_for_test(&r);
+    assert_eq!(p.mem_total_bytes(), Err(ProbeError::Absent));
+    put(
+        &r,
+        "proc/meminfo",
+        b"MemTotal:       16303472 kB\nMemFree:          123 kB\nMemAvailable:   9 kB\n",
+    );
+    assert_eq!(p.mem_total_bytes(), Ok(16_303_472 * 1024));
+    let max_kb = u64::MAX / 1024;
+    put(
+        &r,
+        "proc/meminfo",
+        format!("MemTotal: {max_kb} kB\n").as_bytes(),
+    );
+    assert_eq!(p.mem_total_bytes(), Ok(max_kb * 1024));
+    for bad in [
+        "MemFree: 1 kB\n".to_owned(),
+        "MemTotal: 1 kB\nMemTotal: 1 kB\n".to_owned(),
+        "MemTotal: 1 MB\n".to_owned(),
+        "MemTotal: 1\n".to_owned(),
+        "MemTotal: -1 kB\n".to_owned(),
+        "MemTotal: 0x10 kB\n".to_owned(),
+        "MemTotal: 0 kB\n".to_owned(),
+        "MemTotal: 1 kB extra\n".to_owned(),
+        format!("MemTotal: {} kB\n", max_kb + 1),
+        String::new(),
+    ] {
+        put(&r, "proc/meminfo", bad.as_bytes());
+        assert_eq!(p.mem_total_bytes(), Err(ProbeError::Unreadable), "{bad:?}");
+    }
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// Owner ruling G2-R3: the interface names of `<root>/sys/class/net`. ALLOW: sorted, whatever the directory order;
+/// exactly `MAX_NICS` passes. DENY: no directory or an empty one is absent; one more than `MAX_NICS`, or a name with a
+/// control character, whitespace or `=`, makes the whole fact unreadable, never a shortened list.
+#[test]
+fn the_interface_names_are_sorted_bounded_and_checked() {
+    use nv_stx_topology::report::MAX_NICS;
+    let r = root("net");
+    let p = PlatformProber::uninjected_for_test(&r);
+    assert_eq!(p.nic_names(), Err(ProbeError::Absent));
+    let net = r.join("sys/class/net");
+    std::fs::create_dir_all(&net).unwrap();
+    assert_eq!(p.nic_names(), Err(ProbeError::Absent));
+    for n in ["pf0hpf", "p0", "tmfifo_net0", "lo", "oob_net0"] {
+        std::fs::create_dir_all(net.join(n)).unwrap();
+    }
+    assert_eq!(
+        p.nic_names().unwrap(),
+        ["lo", "oob_net0", "p0", "pf0hpf", "tmfifo_net0"]
+    );
+    for bad in ["bad\u{1}name", "has space", "p=1"] {
+        std::fs::create_dir_all(net.join(bad)).unwrap();
+        assert_eq!(p.nic_names(), Err(ProbeError::Unreadable), "{bad:?}");
+        std::fs::remove_dir(net.join(bad)).unwrap();
+    }
+    for i in 5..MAX_NICS {
+        std::fs::create_dir_all(net.join(format!("eth{i:03}"))).unwrap();
+    }
+    assert_eq!(p.nic_names().unwrap().len(), MAX_NICS);
+    std::fs::create_dir_all(net.join("zz_one_more")).unwrap();
+    assert_eq!(p.nic_names(), Err(ProbeError::Unreadable));
+    let _ = std::fs::remove_dir_all(r);
+}
+
 #[test]
 fn an_oversized_source_is_refused_unread() {
     let r = root("k");
