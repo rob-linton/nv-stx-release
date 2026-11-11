@@ -141,7 +141,12 @@ fn fake_helper(
                         String::new()
                     },
                 };
-                std::fs::write(results.join(req.file_name()), res.to_json()).unwrap();
+                // as the helper does (`write_atomic`): the result appears whole, through a rename, never as the
+                // empty file a plain `fs::write` shows between its create and its write (the agent then reads 0
+                // bytes, "the result does not read": the flake seen under full-suite load)
+                let tmp = results.join(format!("{}.tmp", req.file_name()));
+                std::fs::write(&tmp, res.to_json()).unwrap();
+                std::fs::rename(&tmp, results.join(req.file_name())).unwrap();
             }
             std::thread::sleep(Duration::from_millis(5));
         }
