@@ -574,6 +574,25 @@ impl Flat {
                     f.t(&format!("{p}unchanged"), x.unchanged);
                     f.u(&format!("{p}initiator"), u64::from(x.initiator));
                 }
+                Some(Details::DepUpgradePlanned(x)) => {
+                    let p = f.m("details.dep_upgrade_planned");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}upgrade_id"), &x.upgrade_id);
+                    f.b(&format!("{p}from_digest"), &x.from_digest);
+                    f.b(&format!("{p}to_digest"), &x.to_digest);
+                }
+                Some(Details::DepUpgradeStarted(x)) => {
+                    let p = f.m("details.dep_upgrade_started");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}upgrade_id"), &x.upgrade_id);
+                    f.b(&format!("{p}from_digest"), &x.from_digest);
+                    f.b(&format!("{p}to_digest"), &x.to_digest);
+                    f.t(&format!("{p}drain_required"), x.drain_required);
+                }
                 Some(Details::MgtTrustUpdated(x)) => {
                     let p = f.m("details.mgt_trust_updated");
                     if let Some(c) = &x.common {
@@ -648,6 +667,12 @@ impl Flat {
                     f.b(&format!("{p}commit_id"), &x.commit_id);
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                 }
+                Some(Details::IoPublicationSuperseded(x)) => {
+                    let p = f.m("details.io_publication_superseded");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.s(&format!("{p}refusal_code"), &x.refusal_code);
+                    f.u(&format!("{p}unadmitted"), u64::from(x.unadmitted));
+                }
                 Some(Details::ExtInstallationActivating(x)) => {
                     let p = f.m("details.ext_installation_activating");
                     f.s(&format!("{p}instance"), &x.instance);
@@ -696,6 +721,14 @@ impl Flat {
                     f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
                     f.e(&format!("{p}prior_state"), x.prior_state);
                     f.e(&format!("{p}teardown"), x.teardown);
+                }
+                Some(Details::ExtInstallationRevoked(x)) => {
+                    let p = f.m("details.ext_installation_revoked");
+                    f.b(&format!("{p}installation_id"), &x.installation_id);
+                    f.b(&format!("{p}artifact_digest"), &x.artifact_digest);
+                    f.e(&format!("{p}prior_state"), x.prior_state);
+                    f.u(&format!("{p}revocation_floor"), x.revocation_floor);
+                    f.e(&format!("{p}mode"), x.mode);
                 }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");

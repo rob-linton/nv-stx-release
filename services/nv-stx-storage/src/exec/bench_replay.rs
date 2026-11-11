@@ -205,6 +205,16 @@ pub(crate) trait ReplayPort {
     fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// S6.23 slice D2-1: a quarantined meta's commit of (`bucket`, `key`), for a later DELETE of the key to withdraw
+    /// ([`GivenUp`]). A port without a registry keeps nothing.
+    fn given_up(
+        &self,
+        _bucket: BucketId,
+        _key: &ObjectKey,
+        _commit: CommitId,
+        _generation: InternalGenerationId,
+    ) {
+    }
     /// Commits `draft` (one `io.replay.record_quarantined` audit event, [`quarantine_draft`]) in a transaction of its
     /// own under the scope of `scope_ctx`, which lends the namespace only, never an actor. A port without one answers
     /// an error, and the start attempt fails (fail closed: a quarantine is never silent).
@@ -486,6 +496,74 @@ fn hex16(id: &[u8; 16]) -> String {
 /// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
 pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 
+/// S6.23 slice D2-1 (Z′): the answered PUTs this process's start replay gave up on (quarantined), per key. A DELETE of
+/// the key that commits withdraws them in its own transaction (their `Abandoned` markers), so a later start whose
+/// replay would now succeed never publishes one over the DELETE. In memory: every start's replay quarantines the
+/// same records again (their segments stay off the replay floor), even one a DELETE already withdrew, because the
+/// intrinsic checks run before its marker read; the DELETE skips a commit whose marker exists.
+#[derive(Default)]
+pub(crate) struct GivenUp(std::sync::Mutex<GivenUpMap>);
+
+/// (bucket, key bytes) → the key's given-up `(CommitId, generation)`s, in the order noted.
+type GivenUpMap =
+    std::collections::BTreeMap<([u8; 16], Vec<u8>), Vec<(CommitId, InternalGenerationId)>>;
+
+impl GivenUp {
+    /// Notes `commit` (generation `generation`) of (`bucket`, `key`) as given up; noting it again changes nothing.
+    pub(crate) fn note(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: CommitId,
+        generation: InternalGenerationId,
+    ) {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let v = m
+            .entry((*bucket.as_bytes(), key.as_bytes().to_vec()))
+            .or_default();
+        if !v.iter().any(|(c, _)| c == &commit) {
+            v.push((commit, generation));
+        }
+    }
+
+    /// The given-up commits of (`bucket`, `key`), in the order noted.
+    pub(crate) fn of(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Vec<(CommitId, InternalGenerationId)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(*bucket.as_bytes(), key.as_bytes().to_vec()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Forgets `withdrawn` (a committed DELETE's list) of (`bucket`, `key`); a commit noted since stays.
+    pub(crate) fn withdrawn(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        withdrawn: &[(CommitId, InternalGenerationId)],
+    ) {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let k = (*bucket.as_bytes(), key.as_bytes().to_vec());
+        if let Some(v) = m.get_mut(&k) {
+            v.retain(|(c, _)| !withdrawn.iter().any(|(w, _)| w == c));
+            if v.is_empty() {
+                m.remove(&k);
+            }
+        }
+    }
+}
+
 fn integrity() -> NvStxError {
     NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()
 }
@@ -650,6 +728,10 @@ pub(crate) fn replay_namespace_quarantining(
                  attempts; never published, its bytes kept, the replay goes on (reported at every start)"
             );
             out.quarantined = out.quarantined.saturating_add(1);
+            // S6.23 slice D2-1: a later DELETE of its key withdraws it (a meta whose IDs do not decode names no key)
+            if let Ok(n) = named(&m) {
+                port.given_up(n.bucket, &n.key, n.commit_id, n.generation);
+            }
             audits.push(QuarantineAudit {
                 at,
                 len: u64::from(receipt.locator.span_len),
@@ -728,7 +810,8 @@ fn classify(
         let mut keys = Vec::with_capacity(chunk.len());
         for (i, (m, _)) in chunk.iter().enumerate() {
             let Ok(n) = named(m) else { continue };
-            if !live.buckets.contains_key(&n.bucket) {
+            // q87 MP1: a part's meta is settled by its marker, never by a head (the per-object step)
+            if m.part.is_some() || !live.buckets.contains_key(&n.bucket) {
                 continue;
             }
             at.push(c * FAST_CHUNK + i);
@@ -807,12 +890,29 @@ fn replay_one(
             return Ok(());
         }
     };
-    match decide(
-        m.generation,
-        m.committed_at_ns,
-        port.head(&ctx, n.bucket, &n.key)
-            .map_err(|e| step_failed("head", e))?,
-    ) {
+    // q87 MP1: an UploadPart's meta (v3) is never a version: no head decides it, its marker does (below), and its
+    // publication is the order-ruled part commit (a part whose upload closed meanwhile is an orphan, never visible)
+    let part = match &m.part {
+        None => None,
+        Some(p) => Some(super::bench_ack::JobPart {
+            upload_id: nv_stx_types::id::UploadId::from_bytes(p.upload_id)
+                .map_err(|_| own(integrity()))?,
+            part_number: u16::try_from(p.part_number).map_err(|_| own(integrity()))?,
+            checksum_alg: p.checksum_alg,
+            checksum: (!p.checksum.is_empty()).then(|| p.checksum.clone()),
+        }),
+    };
+    let decision = if part.is_some() {
+        Decision::Publish
+    } else {
+        decide(
+            m.generation,
+            m.committed_at_ns,
+            port.head(&ctx, n.bucket, &n.key)
+                .map_err(|e| step_failed("head", e))?,
+        )
+    };
+    match decision {
         Decision::Current => out.current = out.current.saturating_add(1),
         Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
         Decision::Publish => {
@@ -870,6 +970,7 @@ fn replay_one(
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
+                part,
             };
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {
@@ -884,7 +985,9 @@ fn replay_one(
                         // exec put also withdraws the mark of a PUT REFUSED after it was durable (its warn names the
                         // same commit_id): that one is not a loss
                         also = "or a PUT refused after its mark was durable (exec put's withdrawn warn)",
-                        "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
+                        "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned: an older \
+                         build's background arm, or a later DELETE of its key after the replay gave it up); it can \
+                         never be published: a named loss unless that DELETE's WARN names its commit"
                     );
                     out.withdrawn = out.withdrawn.saturating_add(1);
                 }
@@ -960,9 +1063,20 @@ pub(crate) struct MdReplay {
     pub(crate) rt: tokio::runtime::Handle,
     /// The lock sweeps' bound, taken before anything is served (`None`: no settle).
     pub(crate) upto: Option<u64>,
+    /// S6.23 slice D2-1: where a quarantined meta's commit is noted for its key's DELETE.
+    pub(crate) given_up: std::sync::Arc<GivenUp>,
 }
 
 impl ReplayPort for MdReplay {
+    fn given_up(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: CommitId,
+        generation: InternalGenerationId,
+    ) {
+        self.given_up.note(bucket, key, commit, generation);
+    }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         let Some(upto) = self.upto else {
             return Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build());

@@ -235,24 +235,25 @@ pub(crate) fn refusal_fields(
 }
 
 /// The row a configured mount opens with, or why it opens with none (§7 M4, fail closed). `own_node` is storage's
-/// verified node (its admission decision): a row naming another node is refused, so the row's `node` is checked
-/// against a source independent of the operator-written `POOL.desc` (plan §10 MED-3).
+/// verified node (its admission decision): only a row naming it opens, so the row's `node` is checked against a source
+/// independent of the operator-written `POOL.desc` (plan §10 MED-3). Rows of other nodes (E4: a multi-node bed lists
+/// every node's pools) are not this node's: a mount only they name is `foreign-node`.
 fn row_for<'a>(
     mount: &Path,
     rows: &'a [ConfiguredRow],
     own_node: [u8; 16],
 ) -> Result<&'a ConfiguredRow, &'static str> {
-    let mut it = rows.iter().filter(|r| r.mount == mount);
+    let mut it = rows
+        .iter()
+        .filter(|r| r.mount == mount && r.node_id == own_node);
     let row = match (it.next(), it.next()) {
+        (None, _) if rows.iter().any(|r| r.mount == mount) => return Err("foreign-node"),
         (None, _) => return Err("no-registration-row"),
         (Some(_), Some(_)) => return Err("duplicate-mount"),
         (Some(r), None) => r,
     };
     if rows.iter().filter(|r| r.pool_id == row.pool_id).count() > 1 {
         return Err("duplicate-pool");
-    }
-    if row.node_id != own_node {
-        return Err("foreign-node");
     }
     Ok(row)
 }
@@ -838,13 +839,26 @@ impl<L: PoolLifecycle, D: Discover, H: Host<L::Pool>> OpenDriver for Opening<L, 
     }
 }
 
+/// D36 lane fan-out (`[metadata] small_record_lanes`): a configured count for every pool; `None` leaves each pool
+/// its media-class default (CP-014 `default_small_record_lanes`).
+#[cfg(feature = "provider-cp-014")]
+fn with_lanes(
+    lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
+    n: Option<u8>,
+) -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle {
+    match n {
+        Some(n) => lc.with_small_record_lanes(n),
+        None => lc,
+    }
+}
+
 /// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
 /// `TikvAuthority`. Called after `READY=1`: the first pass is spawned on `read` here.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn bed_opening(
     mounts: &[PathBuf],
     plain_pools: bool,
-    small_record_lanes: u8,
+    small_record_lanes: Option<u8>,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
@@ -878,8 +892,7 @@ pub(crate) fn bed_opening(
     } else {
         (XfsLifecycle::new(lcc), None)
     };
-    // D36 lane fan-out (`[metadata] bed_small_record_lanes`; 1 keeps one lane per key)
-    let lc = lc.with_small_record_lanes(small_record_lanes);
+    let lc = with_lanes(lc, small_record_lanes);
     Opening {
         opener: Opener::start(
             lc,
@@ -931,6 +944,7 @@ pub(crate) fn product_opening(
     rt: Handle,
     rows: CatalogPoolRows,
     own_node: Option<[u8; 16]>,
+    small_record_lanes: Option<u8>,
     host: ProductHost,
 ) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, ProductHost> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
@@ -950,7 +964,7 @@ pub(crate) fn product_opening(
     };
     Opening {
         opener: Opener::start(
-            XfsLifecycle::new(lcc),
+            with_lanes(XfsLifecycle::new(lcc), small_record_lanes),
             HostDiscovery { cluster },
             mounts.to_vec(),
             rows,

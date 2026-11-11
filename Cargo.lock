@@ -2434,6 +2434,7 @@ dependencies = [
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
+ "serde_json",
 ]
 
 [[package]]
@@ -2515,13 +2516,16 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-journal",
  "nv-stx-kernel-buffers",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
  "nv-stx-s3",
+ "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "rustix",
  "tracing",
 ]
 
@@ -2677,6 +2681,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
  "nv-stx-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -2912,6 +2917,7 @@ dependencies = [
  "nv-stx-cp-012-ec",
  "nv-stx-cuobject-rdma",
  "nv-stx-extension",
+ "nv-stx-locks",
  "nv-stx-net",
  "nv-stx-provider-abi",
  "nv-stx-testkit",
@@ -5016,6 +5022,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "nv-stx-build",
  "nv-stx-package",
  "nv-stx-testkit",

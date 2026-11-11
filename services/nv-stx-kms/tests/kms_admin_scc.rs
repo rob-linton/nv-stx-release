@@ -65,8 +65,8 @@ use nv_stx_kms_core::seal::unseal::{UnsealedStore, open_store};
 use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord, NamespaceKeyDomainRecord};
 use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
 use nv_stx_kms_proto::admin::{
-    self as wire, Body as _, DestroySubOp, KeyDestructionBody, RevokeKeyBody, RotateKeyBody,
-    STATUS_OK, STATUS_REFUSED,
+    self as wire, Body as _, DestroySubOp, GetKeyAnswer, GetKeyBody, KeyDestructionBody,
+    KeyVersionInfo, RevokeKeyBody, RotateKeyBody, STATUS_OK, STATUS_REFUSED,
 };
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
@@ -640,6 +640,31 @@ impl Bed {
         let signed = self.sign_with(&self.signer_key, &a);
         let mut m = request_msg(signed, op_body, scope);
         m.op = wire::OP_ROTATE_KEY;
+        m.encode_body().unwrap().to_vec()
+    }
+
+    /// A signed op 0x0228 `GetKey` request for lineage `key_id` in `scope`, listing the versions above
+    /// `after_version`, with `tweak` applied to the assertion first.
+    fn get_key_request(
+        &self,
+        key_id: KeyId,
+        after_version: u64,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = GetKeyBody {
+            key_id: key_id.as_bytes().to_vec(),
+            after_version,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0228;
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_GET_KEY;
         m.encode_body().unwrap().to_vec()
     }
 }
@@ -1493,6 +1518,63 @@ fn binary_rotate_over_scc_wraps_a_fresh_kek_under_the_nrk() {
     assert_eq!(version_of(&opened, &b.fixture, 4), None);
 }
 
+/// `GetKey` (op 0x0228) over the SCC on the real binary: a key admin reads the genesis lineage's version numbers and
+/// states (v1 `Revoked`, v2 `Active`), in one page and from `after_version` 1; nothing of the material is in the answer.
+///
+/// - DENY: an assertion without `namespace.key-admin` is `AUZ_DENIED`; the genesis lineage named from another tenant's
+///   namespace is `AUZ_NOT_FOUND`, the same packet bytes as an unknown lineage in the caller's own namespace.
+/// - ALLOW: status 0 with the `GetKeyAnswer` body.
+///
+/// The oracle beside the answers is the state store opened after serve stopped: every version record unchanged, and
+/// one entry (its nonce) per request admitted past verification. The role refusal is made in verification (the
+/// assertion must name the op's role), before any nonce is admitted, so it writes nothing.
+#[test]
+fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
+    let mut b = bed("scc-get-key");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    let key = b.fixture.key_id;
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.get_key_request(key, 0, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: the genesis lineage from another tenant's namespace answers as an unknown lineage, byte for byte
+    let (f_bytes, f) = a.admin(&b.get_key_request(key, 0, scope_b(), |_| {}));
+    refused(&f, "AUZ_NOT_FOUND");
+    let unknown = KeyId::from_bytes(random16()).unwrap();
+    let (u_bytes, _) = a.admin(&b.get_key_request(unknown, 0, b.fixture.scope, |_| {}));
+    assert_eq!(f_bytes, u_bytes, "the same packet bytes");
+
+    // ALLOW: the whole lineage, then the page above v1
+    let (_, r) = a.admin(&b.get_key_request(key, 0, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+    let all = GetKeyAnswer::decode_body(&r.body).unwrap();
+    let info = |version, state| KeyVersionInfo { version, state };
+    assert_eq!(
+        all,
+        GetKeyAnswer {
+            key_id: key.as_bytes().to_vec(),
+            current_active: 2,
+            next_version: 3,
+            versions: vec![info(1, 4), info(2, 1)],
+            more: false,
+        }
+    );
+    let (_, r) = a.admin(&b.get_key_request(key, 1, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let page = GetKeyAnswer::decode_body(&r.body).unwrap();
+    assert_eq!(page.versions, vec![info(2, 1)]);
+    assert!(!page.more);
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 4,
+        "the two refusals past verification and the two reads each wrote their nonce, no key state",
+    );
+}
+
 /// A recursive copy of a state directory (directories 0700, files keep their mode).
 fn copy_dir(from: &Path, to: &Path) {
     fs::DirBuilder::new().mode(0o700).create(to).unwrap();
@@ -1509,4 +1591,236 @@ fn copy_dir(from: &Path, to: &Path) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// slice 3c: the feed from verifier.api (SEAM-13's FeedClient), against a stub verifier.api server
+
+/// A `verifier.api` stand-in: the real server TLS (`verifier_api_server_config`, the real `MkPinnedClientVerifier`
+/// with the KMS node associated, under the bed's development root), answering `GetRevocationSnapshot` with `feed` and
+/// holding a `WatchRevocations` open without a message. It counts the snapshots it served.
+struct StubVerifier {
+    addr: std::net::SocketAddr,
+    feed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StubVerifier {
+    fn start(b: &Bed, feed: Vec<u8>) -> StubVerifier {
+        use nv_stx_identity::node::NodeFingerprint;
+        use nv_stx_identity::tls::mgmt::MgmtPin;
+        use nv_stx_identity::tls::verifier_api::{
+            MkPinnedClientVerifier, verifier_api_crypto_provider, verifier_api_server_config,
+        };
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let host = NodeId::from_bytes(VERIFIER_HOST).unwrap();
+        let (der, _, pkcs8) = leaf(&b.root, &host, ServiceRole::Verifier);
+        let key = verifier_api_crypto_provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)))
+            .unwrap();
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from(der)],
+            key,
+        ));
+        let pin = MgmtPin {
+            node_id: b.node(),
+            fingerprint: NodeFingerprint::compute(b.node().as_bytes(), b"stub mk spki").unwrap(),
+        };
+        let clients = MkPinnedClientVerifier::new(vec![pin])
+            .with_agent_root(&b.root.certificate(), b.root.trust_domain())
+            .unwrap();
+        let config = Arc::new(verifier_api_server_config(certified, Arc::new(clients)).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed = Arc::new(Mutex::new(feed));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (f, s) = (Arc::clone(&feed), Arc::clone(&served));
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(tcp) = tcp else { return };
+                let (config, f, s) = (Arc::clone(&config), Arc::clone(&f), Arc::clone(&s));
+                std::thread::spawn(move || {
+                    use nv_stx_identity::verifier_rpc::{
+                        FrameHeader, HEADER_LEN, Message, RevocationFeedMessage, decode_body,
+                        encode_frame,
+                    };
+                    use std::io::{Read, Write};
+                    let Ok(conn) = rustls::ServerConnection::new(config) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    loop {
+                        let mut head = [0u8; HEADER_LEN];
+                        if tls.read_exact(&mut head).is_err() {
+                            return;
+                        }
+                        let Ok(h) = FrameHeader::decode(&head) else {
+                            return;
+                        };
+                        let mut body = vec![0u8; usize::try_from(h.body_len).unwrap()];
+                        if tls.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        match decode_body(&h, &body) {
+                            Ok(Message::GetRevocationSnapshot(_)) => {
+                                let feed = f.lock().unwrap().clone();
+                                let m = Message::RevocationFeed(RevocationFeedMessage { feed });
+                                let frame = encode_frame(h.request_id, &m).unwrap();
+                                if tls.write_all(&frame).and_then(|()| tls.flush()).is_err() {
+                                    return;
+                                }
+                                s.fetch_add(1, Ordering::SeqCst);
+                            }
+                            // the watch: nothing new; the session stays open until the client drops it
+                            Ok(Message::WatchRevocations(_)) => {}
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+        StubVerifier { addr, feed, served }
+    }
+
+    fn set_feed(&self, bytes: Vec<u8>) {
+        *self.feed.lock().unwrap() = bytes;
+    }
+
+    /// Waits until the stub has served at least `n` snapshots in all.
+    fn wait_served(&self, n: usize) {
+        let started = Instant::now();
+        while self.served.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "harness: the feed client fetched no snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Bed {
+    /// A snapshot signed by `signer`, issued now.
+    fn snapshot_by(&self, signer: &AdmissionSigner<Ty>, generation: u64) -> Vec<u8> {
+        signer
+            .sign_feed(&RevocationFeed {
+                cluster_id: *self.cluster().as_bytes(),
+                trust_domain: self.root.trust_domain().to_owned(),
+                generation,
+                base_generation: 0,
+                issued_at_ms: now_ms(),
+                entries: Vec::new(),
+                trust_bundle_generation: 1,
+                heartbeat: true,
+            })
+            .unwrap()
+    }
+
+    /// Swaps the feed file for the verifier.api source at `addr`: a `kms` `svc` leaf of this node, its key in a
+    /// 0700 role key store as `kms-service.p8`.
+    fn use_verifier(&mut self, addr: std::net::SocketAddr) {
+        let dir = self.scratch.0.clone();
+        let (der, _, pkcs8) = leaf(&self.root, &self.node(), ServiceRole::Kms);
+        let chain = dir.join("svc-chain.pem");
+        write_file(&chain, pem("CERTIFICATE", &der).as_bytes(), 0o644);
+        let keys = dir.join("svc-keys");
+        fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
+        write_file(&keys.join("kms-service.p8"), &pkcs8, 0o600);
+        let at = self
+            .base_args
+            .iter()
+            .position(|a| a == "--feed-file")
+            .expect("harness: the bed has a feed file");
+        self.base_args.splice(
+            at..at + 2,
+            [
+                OsString::from("--verifier-api"),
+                OsString::from(addr.to_string()),
+                // the node the stub's verifier leaf names (StubVerifier::start), checked at each handshake
+                OsString::from("--verifier-node"),
+                OsString::from(
+                    VERIFIER_HOST
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                ),
+                OsString::from("--svc-cert-chain"),
+                chain.into_os_string(),
+                OsString::from("--svc-key-dir"),
+                keys.into_os_string(),
+            ],
+        );
+    }
+
+    /// Sends fresh requests until one is answered other than `ID_REVOCATION_FEED_STALE` (the client applies a snapshot
+    /// a moment after the stub sends it); a refusal at the feed check writes nothing.
+    fn admin_until_feed_fresh(&self, a: &Agent) -> wire::KmsAdminResult {
+        let started = Instant::now();
+        loop {
+            let r = a.admin(&self.request()).1;
+            if r.detail != "ID_REVOCATION_FEED_STALE" {
+                return r;
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "the feed never became fresh: {r:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// DENY then ALLOW (real binary, SEAM-13 §3.16 over `verifier.api`): serve's feed client authenticates to the
+/// verifier with the KMS's own `kms` `svc` leaf (accepted as a feed reader). While the verifier serves a snapshot that
+/// no configured member signed, every `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE`, after the client has fetched
+/// that snapshot more than once (it refused it and reconnected). Once the verifier serves a member-signed snapshot,
+/// the client applies it and the same kind of request reaches the handler (`KMS_RETENTION_BLOCKED`, guard 2). Only
+/// that request changed the store.
+#[test]
+fn binary_feed_client_refuses_a_foreign_snapshot_then_a_member_signed_one_reaches_the_handler() {
+    let mut b = bed("scc-feedclient");
+    let (stranger, _) = feed_signer();
+    let stub = StubVerifier::start(&b, b.snapshot_by(&stranger, 1));
+    b.use_verifier(stub.addr);
+    b.start(launch());
+    let a = b.scc();
+    // the client connected with the kms leaf and was served (a TLS refusal would serve nothing), and it refetched,
+    // so it refused the first snapshot
+    stub.wait_served(2);
+    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+
+    // PRESERVE
+    stub.set_feed(b.snapshot_by(&b.feed, 2));
+    let r = b.admin_until_feed_fresh(&a);
+    refused(&r, "KMS_RETENTION_BLOCKED");
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 1,
+        "only the request after the member-signed snapshot reached the handler",
+    );
+}
+
+/// DENY (real binary): with `--verifier-api` naming a port nothing listens on, serve starts and every `KmsAdmin` is
+/// refused `ID_REVOCATION_FEED_STALE`; no feed file stands in. The store is unchanged.
+#[test]
+fn binary_feed_client_without_a_verifier_refuses_id_revocation_feed_stale() {
+    let mut b = bed("scc-feedclient-none");
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    b.write_feed(1, now_ms());
+    b.use_verifier(closed);
+    b.start(launch());
+    let a = b.scc();
+    for _ in 0..3 {
+        refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drop(a);
+    b.assert_state(GENESIS_ENTRIES, "nothing reached the handler");
 }

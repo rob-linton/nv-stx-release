@@ -3,4 +3,5 @@
 
 pub mod allowlist;
 pub mod handles;
+pub mod receipts;
 pub mod webhook;
