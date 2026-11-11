@@ -7,11 +7,14 @@ use nv_stx_metadata::authority::{BucketRecordKey, Record, RecordKey};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_types::Cbe;
 
-use crate::pipeline::publication::publish;
+use crate::pipeline::publication::tests::handoffs;
 use crate::pipeline::publication::tests::{
     Case, KEY, Mem, block_on, bucket_ctx, context, head_key, read, seed_fence,
 };
+use crate::pipeline::publication::{PublishRequest, publish};
+use crate::pipeline::versioning::tests::Aws;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
+use nv_stx_metadata::records::policy_state::Versioning;
 
 const GEN_A: u8 = 0x31;
 const GEN_B: u8 = 0x32;
@@ -49,6 +52,16 @@ fn put(md: &Mem, ctx: &RequestContext, g: u8, c: u8) {
 }
 
 fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxError> {
+    delete_with(md, ctx, g, None, None)
+}
+
+fn delete_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    marker: Option<u8>,
+) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
         md,
@@ -60,8 +73,42 @@ fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxE
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            versioning,
+            marker_generation: marker.map(generation),
         },
     ))
+}
+
+/// Publishes a 5-byte PUT at generation `g` (commit `c`) with `p` bound.
+fn put_with(md: &Mem, ctx: &RequestContext, g: u8, c: u8, p: &dyn VersionPolicy) {
+    let case = Case::new(g, c, &[5]);
+    let req = PublishRequest {
+        versioning: Some(p),
+        ..case.req(ctx)
+    };
+    block_on(publish(md, &req)).unwrap();
+}
+
+/// Writes the bucket's 16 PolicyStripe rows at `generation`, as a policy or versioning commit does.
+fn seed_stripes(md: &Mem, ctx: &RequestContext, generation: u64) {
+    use nv_stx_metadata::authority::{PolicyStripeKey, STRIPES, StripeScope};
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    for stripe in 0..STRIPES {
+        let key = PolicyStripeKey {
+            scope: StripeScope::Bucket(bucket_ctx().bucket),
+            stripe,
+        }
+        .encode(&scope)
+        .unwrap();
+        let mut body = Vec::new();
+        PolicyStripe {
+            policy_generation: generation,
+        }
+        .encode_body(&mut body)
+        .unwrap();
+        md.0.lock().unwrap().rows.insert(key, (body, 1));
+    }
 }
 
 fn version_key(g: u8) -> ObjectVersionKey {
@@ -188,7 +235,7 @@ fn r2_put_then_delete_commits_while_another_keys_delete_holds_the_bucket() {
     // one transaction, one commit: no conflict retry
     assert_eq!(md.0.lock().unwrap().commits, 2);
 
-    // the same held locks on a versioned bucket: still refused, removing nothing
+    // the same held locks on a versioned bucket with no provider: still refused, removing nothing
     let ctx = context();
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
@@ -199,7 +246,7 @@ fn r2_put_then_delete_commits_while_another_keys_delete_holds_the_bucket() {
         .insert(BucketRecordKey { bucket }.encode(&scope).unwrap());
     assert_eq!(
         delete(&md2, &ctx, GEN_A).unwrap_err().code(),
-        err::ERR_UNSUPPORTED
+        err::ERR_FEATURE_NOT_INSTALLED
     );
 }
 
@@ -222,20 +269,176 @@ fn r2_a_put_after_overwrite_and_delete_publishes() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_C)).is_some());
 }
 
-/// DENY (R2): a DELETE on a versioning-enabled bucket is refused `ERR_UNSUPPORTED` and removes nothing, so no token
-/// ever creates a delete marker.
+/// DENY (S4.6 slice 2, fail closed): with no provider, a DELETE on an Enabled or Suspended bucket is refused
+/// `ERR_FEATURE_NOT_INSTALLED` (S3 501) and removes nothing, so no default ever decides a versioned DELETE.
 #[test]
-fn r2_deny_versioned_bucket_is_unsupported_and_removes_nothing() {
+fn with_no_provider_a_versioned_bucket_answers_501_and_removes_nothing() {
     for v in [Versioning::Enabled, Versioning::Suspended] {
         let ctx = context();
         let md = Mem::default();
-        seed_bucket(&md, &ctx, v);
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
         put(&md, &ctx, GEN_A, 0x41);
+        seed_bucket(&md, &ctx, v);
         let e = delete(&md, &ctx, GEN_A).unwrap_err();
-        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{v:?}");
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED, "{v:?}");
         assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_some());
         assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
     }
+}
+
+const MARKER: u8 = 0x51;
+
+/// ALLOW (S4.6 slice 2): with the provider bound, an Enabled bucket's DELETE removes nothing. A versioned delete
+/// marker becomes current (version, order row of kind DeleteMarker and release row), the previous version stays
+/// noncurrent with its null version unchanged, and nothing goes to reclamation.
+#[test]
+fn an_enabled_delete_writes_a_versioned_marker_and_removes_nothing() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let o = delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    assert_eq!(
+        o.marker,
+        Some(WrittenMarker {
+            generation: generation(MARKER),
+            version: PublicVersion::Versioned,
+        })
+    );
+    assert!(o.manifest_root.is_none());
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![MARKER; 16]);
+    assert_eq!(head.current_kind, EntryKind::DeleteMarker as i32);
+    assert_eq!(head.null_version, vec![GEN_A; 16]);
+    assert_eq!(head.last_version_seq, 2);
+    let m = read::<ObjectVersion>(&md, &ctx, &version_key(MARKER))
+        .unwrap()
+        .record;
+    assert_eq!(m.kind, EntryKind::DeleteMarker as i32);
+    assert_eq!(m.public_version, PublicVersionKind::Versioned as i32);
+    assert!(m.manifest_root.is_none() && m.provider_attachment.is_empty());
+    let order = ObjectVersionOrderKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        version_seq: 2,
+    };
+    assert_eq!(
+        read::<ObjectVersionOrder>(&md, &ctx, &order)
+            .unwrap()
+            .record
+            .kind,
+        EntryKind::DeleteMarker as i32
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    assert!(handoffs(&md, &ctx).is_empty());
+}
+
+/// ALLOW (nv-stx5's ruling): a Suspended bucket's DELETE writes a `null` marker that replaces the key's null version,
+/// and hands over ONLY that old null version; a Versioned noncurrent version stays.
+#[test]
+fn a_suspended_delete_writes_a_null_marker_and_hands_over_only_the_old_null() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    put_with(&md, &ctx, GEN_B, 0x42, &p);
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let before = handoffs(&md, &ctx).len();
+    let o = delete_with(&md, &ctx, GEN_B, Some(&p), Some(MARKER)).unwrap();
+    assert_eq!(o.marker.unwrap().version, PublicVersion::Null);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![MARKER; 16]);
+    assert_eq!(head.null_version, vec![MARKER; 16]);
+    let after = handoffs(&md, &ctx);
+    assert_eq!(after.len(), before + 1);
+    assert!(matches!(
+        &after.last().unwrap().2,
+        Handoff::Superseded { generation: g, .. } if *g == generation(GEN_A)
+    ));
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).is_some());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+}
+
+/// S4.6 slice 3a (2a's M1): `If-None-Match: *` (G3) treats a key whose current version is a delete marker as absent,
+/// as S3 does. DENY: over a current object version it is `IO_PRECONDITION_FAILED`. ALLOW: once a DELETE made a marker
+/// current, the same conditional PUT publishes and becomes current.
+#[test]
+fn if_none_match_any_writes_over_a_current_delete_marker_only() {
+    use crate::pipeline::engine::PutCondition;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let conditional = |g: u8, c: u8| {
+        let case = Case::new(g, c, &[5]).with(PutCondition::IfNoneMatchAny);
+        let req = PublishRequest {
+            versioning: Some(&p),
+            ..case.req(&ctx)
+        };
+        block_on(publish(&md, &req))
+    };
+    let e = conditional(GEN_B, 0x42).unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+    delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    conditional(GEN_B, 0x43).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_B; 16]);
+    assert_eq!(head.current_kind, EntryKind::Object as i32);
+}
+
+/// DENY (the F5 race): a versioning change that committed after the DELETE's snapshot (its stripes newer than the
+/// BucketRecord the DELETE decided on) conflicts every attempt, and the DELETE never removes a version. PRESERVE: the
+/// same DELETE with the stripes at the record's generation removes the current version of the unversioned bucket.
+#[test]
+fn a_delete_racing_a_versioning_change_conflicts_and_removes_nothing() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_stripes(&md, &ctx, 2);
+    let e = delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_A; 16]
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(MARKER)).is_none());
+
+    seed_stripes(&md, &ctx, 1);
+    let o = delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    assert!(o.marker.is_none());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+}
+
+/// DENY: a marker disposition without a kernel-minted marker generation is a wiring fault, and writes nothing.
+#[test]
+fn a_marker_without_its_generation_is_internal() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let e = delete_with(&md, &ctx, GEN_A, Some(&p), None).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_A; 16]
+    );
 }
 
 /// DENY (R2): once a later PUT made another generation current, a DELETE bound to the old one is refused
@@ -300,4 +503,487 @@ fn a_delete_is_refused_by_a_stale_or_inactive_fence() {
         let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
         assert_eq!(head.record.current, vec![GEN_A; 16], "the object stays");
     }
+}
+
+// ---------------------------------------------------------------- S4.6 slice 3c: DELETE naming a version
+
+const GEN_C: u8 = 0x33;
+
+/// The selector `versionId=<g's token>`.
+fn id_of(g: u8) -> PublicVersionSelector {
+    PublicVersionSelector::Id(nv_stx_types::version::VersionToken::of(generation(g)))
+}
+
+/// A DELETE whose context names `selector`, bound to generation `g`, under a commit ID of its own (`g ^ 0x80`), so
+/// several on one store never collide on their PublicationMarker.
+fn delete_named(
+    md: &Mem,
+    selector: PublicVersionSelector,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+) -> Result<DeleteOutcome, NvStxError> {
+    let ctx = crate::pipeline::publication::tests::context_naming(selector);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(delete_current(
+        md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([g ^ 0x80; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([g ^ 0x40; 16]).unwrap(),
+            now_ns: 1_762_000_000_000_000_000,
+            versioning,
+            marker_generation: Some(generation(MARKER)),
+        },
+    ))
+}
+
+/// An unversioned PUT of A (the null version), then Enabled and versioned PUTs of `more`, with the provider bound.
+fn versioned_key(md: &Mem, ctx: &RequestContext, p: &dyn VersionPolicy, more: &[(u8, u8)]) {
+    seed_bucket(md, ctx, Versioning::Unversioned);
+    put(md, ctx, GEN_A, 0x41);
+    seed_bucket(md, ctx, Versioning::Enabled);
+    for &(g, c) in more {
+        put_with(md, ctx, g, c, p);
+    }
+}
+
+/// Every row of `g`'s version is present (version, order and release) or every one is gone.
+fn version_rows(md: &Mem, ctx: &RequestContext, g: u8) -> (bool, bool, bool) {
+    let v = read::<ObjectVersion>(md, ctx, &version_key(g));
+    let seq = v.as_ref().map_or(0, |v| v.record.version_seq);
+    let order = read::<ObjectVersionOrder>(
+        md,
+        ctx,
+        &ObjectVersionOrderKey {
+            bucket: bucket_ctx().bucket,
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            version_seq: seq,
+        },
+    );
+    let release = read::<VersionReleaseRow>(
+        md,
+        ctx,
+        &VersionReleaseRowKey {
+            bucket: bucket_ctx().bucket,
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            generation: generation(g),
+        },
+    );
+    (v.is_some(), order.is_some(), release.is_some())
+}
+
+/// ALLOW: in an Enabled bucket, `versionId=null` removes the noncurrent null version A (its version, order and release
+/// rows, its manifest handed to reclamation) and nothing else: B stays current, the head names no null version and its
+/// revision moves. No marker is written, whatever the provider decides for a key DELETE.
+#[test]
+fn a_named_delete_of_a_noncurrent_version_removes_only_it() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    let before = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    let handoffs_before = handoffs(&md, &ctx).len();
+    let o = delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&p)).unwrap();
+    assert_eq!(o.generation, generation(GEN_A));
+    assert!(o.marker.is_none() && o.manifest_root.is_some());
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(MARKER)).is_none());
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.current, vec![GEN_B; 16]);
+    assert!(head.record.null_version.is_empty());
+    assert_eq!(head.revision, before.revision + 1);
+    assert_eq!(head.record.summary, before.record.summary);
+    let h = handoffs(&md, &ctx);
+    assert_eq!(h.len(), handoffs_before + 1);
+    assert!(matches!(
+        &h.last().unwrap().2,
+        Handoff::Deleted { generation: g, .. } if *g == generation(GEN_A)
+    ));
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+}
+
+/// ALLOW: removing the current version makes the newest live older one current, with its own kind, summary and
+/// manifest. C, then B, then A (the null version): each predecessor becomes current in turn, and the last removal
+/// leaves a head with no current version that keeps `last_version_seq`. A delete marker's removal re-exposes the
+/// version it hid.
+#[test]
+fn a_named_delete_of_the_current_version_makes_its_predecessor_current() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42), (GEN_C, 0x43)]);
+    let b = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B))
+        .unwrap()
+        .record;
+    delete_named(&md, id_of(GEN_C), GEN_C, Some(&p)).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_B; 16]);
+    assert_eq!(head.current_kind, EntryKind::Object as i32);
+    assert_eq!(head.manifest_root, b.manifest_root);
+    let s = head.summary.unwrap();
+    assert_eq!(
+        (s.logical_length, s.etag, s.last_modified_ns),
+        (b.logical_length, b.etag, b.committed_at_ns)
+    );
+    assert_eq!(head.null_version, vec![GEN_A; 16]);
+    assert_eq!(head.last_version_seq, 3);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_A; 16], "the null version is live");
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&p)).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert!(head.current.is_empty() && head.null_version.is_empty() && head.summary.is_none());
+    assert_eq!(head.last_version_seq, 3);
+
+    // a marker hides A; removing the marker by its own ID makes A current again
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[]);
+    delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    let before = handoffs(&md, &ctx).len();
+    let o = delete_named(&md, id_of(MARKER), MARKER, Some(&p)).unwrap();
+    assert!(o.manifest_root.is_none() && o.marker.is_none());
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_A; 16]);
+    assert_eq!(head.current_kind, EntryKind::Object as i32);
+    assert_eq!(version_rows(&md, &ctx, MARKER), (false, false, false));
+    assert_eq!(
+        handoffs(&md, &ctx).len(),
+        before,
+        "a marker has no manifest"
+    );
+}
+
+/// DENY (fail closed): with no provider, an Enabled or Suspended bucket refuses a DELETE naming a version
+/// `ERR_FEATURE_NOT_INSTALLED`, and one whose provider cannot answer `ERR_PROVIDER_UNAVAILABLE`; nothing is removed.
+/// PRESERVE: an unversioned bucket's `versionId=null` removes its null version with no provider.
+#[test]
+fn a_named_delete_needs_the_provider_on_a_versioned_bucket() {
+    let p = Aws { attachment: false };
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let ctx = context();
+        let md = Mem::default();
+        versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+        seed_bucket(&md, &ctx, v);
+        let e = delete_named(&md, id_of(GEN_B), GEN_B, None).unwrap_err();
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED, "{v:?}");
+        let down = crate::pipeline::versioning::tests::Down;
+        let e = delete_named(&md, id_of(GEN_B), GEN_B, Some(&down)).unwrap_err();
+        assert_eq!(e.code(), err::ERR_PROVIDER_UNAVAILABLE, "{v:?}");
+        assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    }
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, None).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+}
+
+/// ALLOW (#1665's rule on DELETE ?versionId, recut review R-M1): a named DELETE removes the version's ObjectTags `0x15`
+/// row with it, in an unversioned bucket (`versionId=null`, no provider) and in an Enabled one (`Id`), so no tag row
+/// outlives its version. PRESERVE: the other version's tag row of the same key stays.
+#[test]
+fn a_named_delete_removes_the_versions_tags_row() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_tags(&md, &ctx, GEN_A);
+    seed_tags(&md, &ctx, GEN_B);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, None).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_A)).is_none(),
+        "A's tag row is gone"
+    );
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_B)).is_some(),
+        "B's tag row stays"
+    );
+
+    let p = Aws { attachment: false };
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    seed_tags(&md, &ctx, GEN_A);
+    seed_tags(&md, &ctx, GEN_B);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_B)).is_none(),
+        "B's tag row is gone"
+    );
+    assert!(
+        read::<ObjectTags>(&md, &ctx, &tags_key(GEN_A)).is_some(),
+        "A's tag row stays"
+    );
+}
+
+/// DENY: the version must be one the client can see, as the request named it. A token naming the null version's
+/// generation (`Id`, but the version is `null`), `null` bound to a generation that is not the head's null version, and
+/// an absent version are each `IO_NOT_FOUND`, removing nothing.
+#[test]
+fn a_named_delete_removes_only_the_version_the_selector_names() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    for (selector, g) in [
+        (id_of(GEN_A), GEN_A),
+        (PublicVersionSelector::Null, GEN_B),
+        (id_of(GEN_C), GEN_C),
+    ] {
+        let e = delete_named(&md, selector, g, Some(&p)).unwrap_err();
+        assert_eq!(e.code(), io::IO_NOT_FOUND, "{selector:?}");
+    }
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+}
+
+/// The 3c lock condition, security-relevant. DENY: a version carrying a provider attachment (R5, where Object Lock and
+/// retention state live) is not removed with no provider bound, with one that declares no attachments, with one that
+/// cannot answer, or with a declaring one (core refuses every declaring provider until R5's provider path exists,
+/// `versioning::bound`). ALLOW: the same version without the attachment is removed.
+#[test]
+fn a_version_with_provider_state_is_removed_only_while_its_provider_answers() {
+    use nv_stx_types::id::{PackageId, ReleaseId};
+    use nv_stx_types::{ArtifactDigest, ProviderAttachment, ProviderRef};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    // the version as a lock provider would have written it: field 64 holds its retention state
+    let provider = ProviderRef {
+        package: PackageId::from_bytes([1; 16]).unwrap(),
+        release: ReleaseId::from_bytes([2; 16]).unwrap(),
+        release_digest: ArtifactDigest::from_cbe([0x5A; 32]),
+    };
+    let mut v = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A))
+        .unwrap()
+        .record;
+    v.provider_attachment = ProviderAttachment::new(provider, 1, vec![0x42])
+        .unwrap()
+        .to_cbe_vec();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let write = |v: &ObjectVersion| {
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        md.0.lock()
+            .unwrap()
+            .rows
+            .insert(version_key(GEN_A).encode(&scope).unwrap(), (body, 1));
+    };
+    write(&v);
+    let plain = Aws { attachment: false };
+    let declaring = Aws { attachment: true };
+    let down = crate::pipeline::versioning::tests::Down;
+    for (versioning, want) in [
+        (Some(&declaring as &dyn VersionPolicy), err::ERR_INTERNAL),
+        (None, err::ERR_FEATURE_NOT_INSTALLED),
+        (
+            Some(&plain as &dyn VersionPolicy),
+            err::ERR_FEATURE_NOT_INSTALLED,
+        ),
+        (
+            Some(&down as &dyn VersionPolicy),
+            err::ERR_PROVIDER_UNAVAILABLE,
+        ),
+    ] {
+        let e = delete_named(&md, PublicVersionSelector::Null, GEN_A, versioning).unwrap_err();
+        assert_eq!(e.code(), want);
+        assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    }
+    // ALLOW: without its provider state the version is removed, with or without the (non-declaring) provider
+    v.provider_attachment.clear();
+    write(&v);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&plain)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+}
+
+// ---- S4.6 Object Lock slice 1: legal hold (legal_hold.rs) and the destructive gates ----
+
+use crate::pipeline::legal_hold::{LegalHoldRequest, get_legal_hold, put_legal_hold};
+use crate::pipeline::versioning::LegalHold;
+use crate::pipeline::versioning::tests::{Locking, held_field64};
+
+/// A legal-hold write of `hold` on generation `g` as the request named it (`selector`), under a fresh commit ID.
+fn hold_with(
+    md: &Mem,
+    selector: PublicVersionSelector,
+    g: u8,
+    hold: LegalHold,
+    versioning: Option<&dyn VersionPolicy>,
+) -> Result<(), NvStxError> {
+    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x01);
+    let c = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ctx = crate::pipeline::publication::tests::context_naming(selector);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(put_legal_hold(
+        md,
+        &LegalHoldRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([0xE0, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap(),
+            versioning,
+        },
+        hold,
+    ))
+    .map(|_| ())
+}
+
+fn hold(md: &Mem, selector: PublicVersionSelector, g: u8, h: LegalHold) -> Result<(), NvStxError> {
+    hold_with(md, selector, g, h, Some(&Locking))
+}
+
+fn hold_of(md: &Mem, selector: PublicVersionSelector, g: u8) -> Result<LegalHold, NvStxError> {
+    let ctx = crate::pipeline::publication::tests::context_naming(selector);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(get_legal_hold(
+        md,
+        &LegalHoldRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([0xEF; 16]).unwrap(),
+            versioning: Some(&Locking),
+        },
+    ))
+}
+
+/// The XO's slice-1 pair. DENY: while version B's legal hold is ON, DELETE ?versionId of exactly B is refused
+/// `LK_LEGAL_HOLD_ACTIVE` and every row of B stays; so is the noncurrent null version A's with `versionId=null`, and
+/// the current version B is untouched by A's hold. ALLOW: once OFF, the same DELETE removes B. GetObjectLegalHold
+/// reads ON, then OFF.
+#[test]
+fn a_legal_hold_refuses_the_version_delete_until_it_is_off() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::Off);
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::On);
+    let e = delete_named(&md, id_of(GEN_B), GEN_B, Some(&Locking)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    // the null version, held by name; the current version is another
+    hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap();
+    let e = delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&Locking)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_B; 16]
+    );
+    // OFF: the same DELETE succeeds
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::Off);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&Locking)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+}
+
+/// SEAM-03 R5 conditions 2 and 4: a hold write rewrites only field 64 of the version row, at its revision + 1, every
+/// other field byte-identical; ON writes exactly one valid attachment and OFF removes it (never zero bytes). An OFF on
+/// a version with no lock state writes no row.
+#[test]
+fn a_legal_hold_write_changes_only_field_64() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    let before = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    assert_eq!(
+        read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B))
+            .unwrap()
+            .revision,
+        before.revision,
+        "OFF with no lock state writes nothing"
+    );
+    hold(&md, PublicVersionSelector::Current, GEN_B, LegalHold::On).unwrap();
+    let on = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert_eq!(on.revision, before.revision + 1);
+    assert_eq!(on.record.provider_attachment, held_field64());
+    assert_eq!(
+        ObjectVersion {
+            provider_attachment: Vec::new(),
+            ..on.record.clone()
+        },
+        before.record
+    );
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    let off = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert_eq!(off.revision, before.revision + 2);
+    assert_eq!(off.record, before.record);
+}
+
+/// DENY, each with nothing written: a hold outside an Enabled bucket (`LK_OBJECT_LOCK_NOT_ENABLED`); no provider
+/// keeping lock state (none bound, or a versioning-only one: `ERR_FEATURE_NOT_INSTALLED`); at `Current`, a generation
+/// that is no longer current (`IO_PUBLISH_CONFLICT`); a named version that does not exist, and a delete marker
+/// (`IO_NOT_FOUND`).
+#[test]
+fn a_legal_hold_is_refused_where_it_cannot_apply() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let e = hold(&md, PublicVersionSelector::Current, GEN_A, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
+        let e = hold_with(&md, id_of(GEN_B), GEN_B, LegalHold::On, p).unwrap_err();
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
+    }
+    let e = hold(&md, PublicVersionSelector::Current, GEN_A, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    let e = hold(&md, id_of(0x3F), 0x3F, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    // a key DELETE writes a marker over B; the marker holds no lock state
+    delete_with(&md, &ctx, GEN_B, Some(&Locking), Some(MARKER)).unwrap();
+    let e = hold(&md, id_of(MARKER), MARKER, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    assert!(
+        read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B))
+            .unwrap()
+            .record
+            .provider_attachment
+            .is_empty()
+    );
+}
+
+/// SEAM-03 R5 condition 3 on the paths that displace the null version. DENY: with the null version A held, a
+/// Suspended PUT (which would hand A off) and a Suspended key DELETE (whose `null` marker would) are refused
+/// `LK_LEGAL_HOLD_ACTIVE`, and A stays the null version. ALLOW: once A's hold is OFF, the Suspended PUT commits (clearing a hold is admitted in any bucket; placing one only in an Enabled one).
+#[test]
+fn a_held_null_version_is_never_displaced() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap();
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let case = Case::new(0x33, 0x43, &[5]);
+    let req = PublishRequest {
+        versioning: Some(&Locking),
+        ..case.req(&ctx)
+    };
+    let e = block_on(publish(&md, &req)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    let e = delete_with(&md, &ctx, GEN_B, Some(&Locking), Some(MARKER)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.null_version, vec![GEN_A; 16]);
+    assert_eq!(head.record.current, vec![GEN_B; 16]);
+    // OFF is admitted in the Suspended bucket (only placing a hold needs an Enabled one), and then the PUT commits
+    hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::Off).unwrap();
+    let e = hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
+    block_on(publish(&md, &req)).unwrap();
 }

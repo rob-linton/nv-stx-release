@@ -298,6 +298,7 @@ message AuditDetails {
     MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
+    LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
     ExtInstallationChange ext_installation_failed = 524294;           // 0x00080006, SEAM-16
@@ -616,6 +617,16 @@ message ConEnrollmentExpired {
   bytes authorization_id = 1;                   // 16 B (dz)
   bytes node_id = 2;                            // 16 B
   uint32 observed_by = 3;                       // the route that observed it: 1 approve, 2 deny, 3 redeem
+}
+
+// --- SEAM-06 members ---
+
+// lk.writer_lock.broken: an administrative break of an orphaned writer lock (SEAM-06 §3.11, §3.19; the XO's ruling, 9
+// November 2026). The breaker is the envelope's actor and the bucket its target; never the key, a lock token, its
+// fingerprint or a hash of either.
+message LkWriterLockBroken {
+  string reason = 1;                            // 1-1,024 printable ASCII bytes (0x20-0x7E), the request's reason
+  uint64 expected_fencing_counter = 2;          // >= 1, the counter the break named (the record's before the break)
 }
 
 // --- SEAM-18 members ---
