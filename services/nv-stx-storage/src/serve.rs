@@ -449,11 +449,12 @@ fn read_runtime_wanted(cfg: &StorageConfig) -> bool {
         .is_some_and(|s| s.meta.is_some())
 }
 
-/// The launcher prints the stderr tail on a refused start (nv-stx2's T1 contract); with no tracing subscriber installed
-/// yet (SEAM-18), the reason is written there as one line.
+/// The launcher prints the stderr tail on a refused start (nv-stx2's T1 contract): the reason is written there as one
+/// plain line, beside the `nvstx.log.v1` record of the refusal event that every build's subscriber (`crate::log`)
+/// writes.
 #[allow(
     clippy::print_stderr,
-    reason = "the one start-refusal line the launcher reads; no subscriber yet"
+    reason = "the one plain start-refusal line the launcher reads (its contract), beside the nvstx.log.v1 record"
 )]
 fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");

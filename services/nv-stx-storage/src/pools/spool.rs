@@ -24,11 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
 
 use nv_stx_object_io::pipeline::export::{StageLineExporter, StageSource};
-use nv_stx_telemetry::log::{Producer, encode_event};
 use nv_stx_telemetry::stage::RunLabel;
+
+use crate::log::{LineSink, Stderr};
 
 /// The spool subtree under a pool mount (SEAM-19 0.46 §3.9 spool rule).
 pub(crate) const SPOOL_SUBTREE: &str = "nv-stx-spool/storage";
@@ -371,7 +372,7 @@ impl LogSink {
         Self(Mutex::new(None))
     }
 
-    fn write_line(&self, line: &[u8]) {
+    fn write_line_or_stderr(&self, line: &[u8]) {
         let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(w) = writer.as_ref() {
             match w.send(line.to_vec()) {
@@ -380,7 +381,7 @@ impl LogSink {
             }
         }
         drop(writer);
-        let _ = io::stderr().write_all(line);
+        Stderr.write_line(line);
     }
 
     /// Sends the following lines to the log file in `dir`.
@@ -425,7 +426,13 @@ impl LogSink {
     }
 }
 
-/// The process's log sink, which the bed build's subscriber writes through.
+impl LineSink for LogSink {
+    fn write_line(&self, line: &[u8]) {
+        self.write_line_or_stderr(line);
+    }
+}
+
+/// The process's log sink, which the bed build's subscriber (`crate::log::install`) writes through.
 pub(crate) static LOG: LogSink = LogSink::new();
 
 /// Sends the process's log lines to the spool of the pool at `mount`.
@@ -434,41 +441,6 @@ pub(crate) static LOG: LogSink = LogSink::new();
 /// The spool cannot be opened; the lines stay on stderr.
 pub(crate) fn attach_log(mount: &Path) -> io::Result<()> {
     LOG.attach(&spool_dir(mount))
-}
-
-/// The bed build's subscriber layer: each event as one `nvstx.log.v1` line into a [`LogSink`] (SEAM-18 §3.4; the
-/// encoder and its sensitivity filter are `nv_stx_telemetry::log`).
-#[derive(Debug)]
-pub(crate) struct LogLayer {
-    sink: &'static LogSink,
-    start: Instant,
-}
-
-impl LogLayer {
-    pub(crate) fn new(sink: &'static LogSink) -> Self {
-        Self {
-            sink,
-            start: Instant::now(),
-        }
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "SEAM-18 §3.4 `ts` is the producer's wall clock, informational: the bed-only record says `clk` unqualified; SEAM-06 TrustedTime is not wired to the log"
-    )]
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let producer = Producer {
-            svc: "storage",
-            boot: 0,
-        };
-        let mono = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mut line = String::with_capacity(512);
-        encode_event(&mut line, event, producer, SystemTime::now(), mono);
-        line.push('\n');
-        self.sink.write_line(line.as_bytes());
-    }
 }
 
 /// Starts the stage-line exporter of `sources` into the spool of the pool at `mount`, every `interval`.
@@ -561,7 +533,7 @@ mod tests {
         let mount = scratch("log");
         let sink: &'static LogSink = Box::leak(Box::new(LogSink::new()));
         sink.attach(&spool_dir(&mount)).unwrap();
-        let sub = tracing_subscriber::registry().with(LogLayer::new(sink));
+        let sub = tracing_subscriber::registry().with(crate::log::LogLayer::new(sink));
         tracing::subscriber::with_default(sub, || {
             tracing::warn!(
                 error = "disk full",
@@ -674,7 +646,7 @@ mod tests {
         let mut line = vec![b'x'; 1023];
         line.push(b'\n');
         let n = 3 * BATCH_BYTES / line.len();
-        let t = Instant::now();
+        let t = std::time::Instant::now();
         for _ in 0..n {
             assert_eq!(w.send(line.clone()), Sent::Queued);
         }

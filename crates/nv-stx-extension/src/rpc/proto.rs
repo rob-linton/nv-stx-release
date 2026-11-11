@@ -193,6 +193,153 @@ pub struct CandidateInput {
     pub user_metadata: BTreeMap<String, String>,
 }
 
+/// The prospective scope the broker derived (`config-callback.proto` `DerivedScope`, SEAM-17 §3.16.7).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DerivedScope {
+    /// SEAM-02 `AuthorityScope` ordinal; 0 = not stated.
+    #[prost(uint32, tag = "1")]
+    pub authority: u32,
+    /// 16 bytes or empty.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes or empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub namespace_id: Vec<u8>,
+    /// 16 bytes or empty.
+    #[prost(bytes = "vec", tag = "4")]
+    pub bucket_id: Vec<u8>,
+}
+
+/// One declared dependency field of the draft and its value as JSON text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Dependency {
+    /// Field ID.
+    #[prost(string, tag = "1")]
+    pub field_id: String,
+    /// The draft value as JSON text.
+    #[prost(string, tag = "2")]
+    pub value_json: String,
+}
+
+/// `ConfigCallbackRequest` (SEAM-17 §3.16.7), carried in `HookInput.config_callback`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConfigCallbackRequest {
+    /// [`CallbackKind`].
+    #[prost(enumeration = "CallbackKind", tag = "1")]
+    pub kind: i32,
+    /// 32 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub release_digest: Vec<u8>,
+    /// 32 bytes or empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub schema_digest: Vec<u8>,
+    /// Broker-derived scope.
+    #[prost(message, optional, tag = "4")]
+    pub scope: Option<DerivedScope>,
+    /// Parent-policy generation.
+    #[prost(uint64, tag = "5")]
+    pub policy_generation: u64,
+    /// SEAM-02 `DevelopmentEpoch`; 0 = not stated.
+    #[prost(uint64, tag = "6")]
+    pub development_epoch: u64,
+    /// `OPTIONS`: the field being resolved.
+    #[prost(string, tag = "7")]
+    pub field_id: String,
+    /// Declared dependency fields only.
+    #[prost(message, repeated, tag = "8")]
+    pub dependencies: Vec<Dependency>,
+    /// `VALIDATE`: the full candidate as JSON text.
+    #[prost(string, tag = "9")]
+    pub candidate_json: String,
+    /// Empty = no search.
+    #[prost(string, tag = "10")]
+    pub search: String,
+    /// Empty = first page.
+    #[prost(string, tag = "11")]
+    pub cursor: String,
+    /// 1..200.
+    #[prost(uint32, tag = "12")]
+    pub page_size: u32,
+    /// `VALIDATE`: the candidate's field values, each as JSON text.
+    #[prost(message, repeated, tag = "13")]
+    pub candidate_values: Vec<Dependency>,
+}
+
+/// `CallbackKind` (SEAM-17 §3.16.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CallbackKind {
+    /// Unset: refused.
+    Unspecified = 0,
+    /// `config.validate`.
+    Validate = 1,
+    /// `config.options`.
+    Options = 2,
+}
+
+/// One choice: its stable wire value, a label, and whether the caller may choose it now.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OptionItem {
+    /// Stable wire value.
+    #[prost(string, tag = "1")]
+    pub value: String,
+    /// Label.
+    #[prost(string, tag = "2")]
+    pub label: String,
+    /// Whether it may be chosen now.
+    #[prost(bool, tag = "3")]
+    pub available: bool,
+    /// Why not, when unavailable.
+    #[prost(string, tag = "4")]
+    pub reason: String,
+}
+
+/// `Verdict` (`config-callback.proto`): whether a `VALIDATE` answer accepts the candidate; unspecified is never valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Verdict {
+    /// No verdict: refused.
+    Unspecified = 0,
+    /// The candidate passes; no field errors.
+    Valid = 1,
+    /// The candidate fails; one or more field errors.
+    Invalid = 2,
+}
+
+/// One field-scoped finding of a `VALIDATE` answer.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FieldError {
+    /// The field the finding is about.
+    #[prost(string, tag = "1")]
+    pub field_id: String,
+    /// The author's code.
+    #[prost(string, tag = "2")]
+    pub code: String,
+    /// What is wrong.
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+/// `ConfigCallbackResponse` (SEAM-17 §3.16.7), carried in `HookResult.config_callback`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConfigCallbackResponse {
+    /// `VALIDATE`: the findings, in order.
+    #[prost(message, repeated, tag = "1")]
+    pub field_errors: Vec<FieldError>,
+    /// `VALIDATE`: [`Verdict`].
+    #[prost(enumeration = "Verdict", tag = "2")]
+    pub verdict: i32,
+    /// The page's choices, in order.
+    #[prost(message, repeated, tag = "3")]
+    pub options: Vec<OptionItem>,
+    /// Empty = last page.
+    #[prost(string, tag = "4")]
+    pub next_cursor: String,
+    /// 0 = not stated.
+    #[prost(uint64, tag = "5")]
+    pub options_revision: u64,
+}
+
 /// What a `put.inspect` gate sees of the PUT besides its window bytes (WP-D2-03 task 3, M1 bounded inspection).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InspectInput {
@@ -255,7 +402,7 @@ pub struct StreamWindow {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookInput {
     /// The input.
-    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3, 4, 5, 6")]
     pub input: Option<hook_input::Input>,
 }
 
@@ -279,6 +426,9 @@ pub mod hook_input {
         /// `multipart.part-ready` gates.
         #[prost(message, tag = "5")]
         Part(super::PartInput),
+        /// Configuration callbacks (`config.validate`, `config.options`).
+        #[prost(message, tag = "6")]
+        ConfigCallback(super::ConfigCallbackRequest),
     }
 }
 
@@ -369,7 +519,7 @@ pub struct PrePublish {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookResult {
     /// The result.
-    #[prost(oneof = "hook_result::Result", tags = "1, 3, 5, 15")]
+    #[prost(oneof = "hook_result::Result", tags = "1, 3, 5, 6, 15")]
     pub result: Option<hook_result::Result>,
 }
 
@@ -387,6 +537,9 @@ pub mod hook_result {
         /// An observer's acknowledgement.
         #[prost(message, tag = "5")]
         Ack(super::Ack),
+        /// A configuration callback's answer.
+        #[prost(message, tag = "6")]
+        ConfigCallback(super::ConfigCallbackResponse),
         /// A typed author error.
         #[prost(message, tag = "15")]
         Error(super::WorkerError),
