@@ -60,6 +60,8 @@
     "state_schemas": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/state_schema_id"}},
     "failure_modes": {"type": "array", "maxItems": 26, "items": {"$ref": "#/$defs/failure_mode"}},
     "errors": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/error_decl"}},
+    "metrics": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/metric_decl"},
+                "description": "optional (WP-D2-02 slice 7): the approved set host method 0x000A emits from; names unique and not nvstx_-prefixed, and present non-empty exactly when metric.emit is requested (V10); absent when the package declares none, so its manifest bytes are unchanged"},
     "compatible_profiles": {
       "type": "object", "additionalProperties": false, "required": ["security", "transport"],
       "properties": {
@@ -229,6 +231,14 @@
                           "dependency_unavailable", "overloaded", "deadline_exceeded", "internal"]},
         "retry": {"enum": ["no", "after_change", "backoff", "reselect", "refresh", "reconcile", "client_restart"]},
         "message": {"type": "string", "maxLength": 256, "description": "plain text, at most 256 UTF-8 bytes (V12)"}
+      }
+    },
+    "metric_decl": {
+      "type": "object", "additionalProperties": false, "required": ["name", "kind", "help"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"},
+        "kind": {"enum": ["counter", "gauge"]},
+        "help": {"type": "string", "maxLength": 256, "description": "plain text, at most 256 UTF-8 bytes (V12, the errors[].message rule); never emitted"}
       }
     },
     "profile_ref": {

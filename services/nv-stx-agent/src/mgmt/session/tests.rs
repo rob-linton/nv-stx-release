@@ -964,10 +964,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
     // 46 = S2.2 task 5d-a's DELETE /v1/system/plugin-installations/{installation_id} (45 + 1)
     // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
-    // 53 = the previous PR's six routes (47 + 6)
-    // 55 = S4.22 S1's GET and PUT /v1/system/observability/config (53 + 2)
-    // 56 = S4.22 S6's GET /v1/system/observability/alerts (55 + 1)
-    assert_eq!(ops.len(), 56, "the routes this host serves: {ops:?}");
+    // 53 = S1.6 task 5's six routes (47 + 6)
+    // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
+    // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
+    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
+    assert_eq!(ops.len(), 58, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
@@ -1284,6 +1285,8 @@ fn every_served_row_enforces_the_roles_it_declares() {
             r.class != RouteClass::LocalOnly
                 && !matches!(r.class, RouteClass::Recovery { .. })
                 && (r.method.as_str(), r.path_template) != ("POST", SESSIONS_PATH)
+                // WP-D3-07 slice 4b: the challenge login's two entry points take no session either
+                && !(r.method.as_str() == "POST" && crate::mgmt::authn::is_route(r.path_template))
         })
         .collect();
     // logout revokes the bearer, so it runs last
@@ -2758,6 +2761,10 @@ fn status_started_says_what_agent_mgmt_serves() {
         "{STATUS_STARTED}"
     );
     assert!(
+        STATUS_STARTED.contains("provider-mechanism login at POST /v1/auth/challenges"),
+        "{STATUS_STARTED}"
+    );
+    assert!(
         STATUS_STARTED
             .contains("any other well-formed request without a valid session bearer is 401"),
         "{STATUS_STARTED}"
@@ -2779,6 +2786,10 @@ fn status_started_says_what_agent_mgmt_serves() {
                 continue;
             }
             let m = method.to_uppercase();
+            // WP-D3-07 slice 4b: the challenge login's two entry points take no bearer (their own tests)
+            if m == "POST" && crate::mgmt::authn::is_route(path) {
+                continue;
+            }
             if format!("{m} {path}") != login_route {
                 // a templated segment gets a placeholder: authentication comes before any path parameter
                 let p: String = path

@@ -7,6 +7,8 @@ pub(crate) mod admin;
 // S4.22 S6: GET /v1/system/observability/alerts, the built-in alerts
 pub(crate) mod alerts;
 pub(crate) mod audit_read;
+// WP-D3-07 slice 4b: the node realm's provider-mechanism login broker (POST /v1/auth/challenges)
+pub(crate) mod authn;
 pub(crate) mod claim_audit;
 pub(crate) mod console;
 pub(crate) mod console_audit;
@@ -44,6 +46,7 @@ pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
 pub(crate) mod trust_record;
+pub(crate) mod unit_requests;
 // WP-D0-10 task 2: the J1 audit records of the core-upgrade plan and start (dep.upgrade.planned, dep.upgrade.started)
 pub(crate) mod upgrade_audit;
 // WP-D1-03 T6a: the core-upgrade routes (plan, start, view) on agent.mgmt and over the console channel

@@ -12,6 +12,30 @@ field by field. They are not produced by the codec under test (M0 rule F24). Eac
   the same message at the cap;
 - hex bytes, with `#` comments.
 
+`host-call-log.hex`, `host-result-ok.hex` (an empty body: every field at its default) and `host-result-denied.hex`
+are the `HOST_CALL`/`HOST_RESULT` pair of WP-D2-02 slice 3, with a `log` (0x000B) `LogRecord` as the call's `args`.
+
+`hello-ack-config.hex` is `hello-ack.hex` with field 6, the binding's settings (WP-D2-02 slice 4): JCS bytes
+`{"required":"dataset-id"}` and their SHA-256, computed with `sha256sum` (the comment in the file). It is also the exact
+`HELLO_ACK` the broker sends for those settings (`ct_ext_21_session`). `hello-ack.hex` keeps its meaning as a body
+without config, which a worker now refuses as a protocol violation.
+
+`invoke-result-deny-code.hex` is `invoke-result-deny.hex` with `Decision` field 3, a plugin-declared error code
+(`missing-dataset-id`, WP-D2-02 slice 6); the worker's mirror encodes the same values to the same bytes.
+
+`host-call-state-get.hex` (0x0006 `state_get`, args a `StateGetArgs` with the key `counter`), `host-call-state-cas.hex`
+(0x0007 `state_compare_exchange`, args a `StateCasArgs`: key `counter`, expected version 1, value `2`) and
+`host-result-state-cas.hex` (the OK answer to that call, value a `StateCasValue`: swapped, version 2) are the binding
+state calls of WP-D2-02 slice 5. The worker's runtime sends exactly the two `HOST_CALL` bodies for those calls
+(`nv-stx-plugin-sdk-rt` host tests). The broker's reader reads the same key, version and value from their `args` as
+prost does, and the broker answers that exchange with exactly the `HOST_RESULT` bytes (`ct_ext_21_session`).
+
+`host-call-emit-metric.hex` (0x000A `emit_metric`, args an `EmitMetricArgs`: the declared gauge `queue_depth`, value -5
+as a `sint64` zigzag 9, kind 2) is the plugin-metric call of WP-D2-02 slice 7. The worker's runtime sends exactly these
+bytes for `emit_gauge("queue_depth", -5)` (`nv-stx-plugin-sdk-rt` host tests), and the broker's reader reads the same
+name, value and kind as prost does, allocating nothing (`ct_ext_84_extensions_cap`). Its OK answer is
+`host-result-ok.hex` (an empty value).
+
 `ct_ext_21_message_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture and checks the
 annotated field values. For the bodies a worker sends, it also holds the broker's allocation-free reader
 (`nv-stx-extension::rpc::recv`, SEAM-16 0.13) to the same bytes: the reader agrees with prost on every field and on the
