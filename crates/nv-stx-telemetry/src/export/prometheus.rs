@@ -165,7 +165,9 @@ fn label_block(d: &MetricDesc, labels: &[(&'static str, String)], le: Option<&st
     }
 }
 
-fn check(scope: &ExportScope, f: &Family) -> Result<(), RenderError> {
+/// The scope and row checks every family passes before anything of it is rendered; `export::otlp` applies the same
+/// checks for the system scope.
+pub(super) fn check(scope: &ExportScope, f: &Family) -> Result<(), RenderError> {
     let d = f.desc;
     if !d.allows(scope.class()) {
         return Err(RenderError::ScopeNotExported { metric: d.name });

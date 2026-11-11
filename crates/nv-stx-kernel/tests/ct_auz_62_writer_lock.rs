@@ -14,10 +14,11 @@
 use nv_stx_auth::capability::{
     BucketAdminBinding, BucketAdminTarget, BucketBodyClaim, BucketCurrencyCheck, BucketMintRequest,
     BucketRequestFacts, CapHeader, CapOps, HolderBinding, HolderContext, OP_WRITER_LOCK_ACQUIRE,
-    OP_WRITER_LOCK_HEARTBEAT, OP_WRITER_LOCK_RELEASE, Refusal, SeenTable, SessionCapKey,
-    WriterLockBinding, WriterLockBodyClaim, WriterLockCurrencyCheck, WriterLockMintRequest,
-    WriterLockRequestFacts, device_context_digest, mint_bucket_admin, mint_writer_lock,
-    verify_bucket_admin, verify_writer_lock,
+    OP_WRITER_LOCK_BREAK, OP_WRITER_LOCK_HEARTBEAT, OP_WRITER_LOCK_RECONCILE,
+    OP_WRITER_LOCK_RELEASE, Refusal, SeenTable, SessionCapKey, WriterLockBinding,
+    WriterLockBodyClaim, WriterLockCurrencyCheck, WriterLockMintRequest, WriterLockRequestFacts,
+    device_context_digest, mint_bucket_admin, mint_writer_lock, verify_bucket_admin,
+    verify_writer_lock,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{AdmissionRef, OperationCode};
@@ -60,8 +61,17 @@ fn binding(op: u16, fp: Option<[u8; 32]>) -> WriterLockBinding {
         key: b"logs/a.bin".to_vec(),
         operation: OperationCode(op),
         token_fp: fp,
+        expected_fencing_counter: None,
         worker: storage(),
         policy: PolicyGeneration::new(9).unwrap(),
+    }
+}
+
+/// A break's binding (op 62): no fingerprint, the expected fencing counter `c`.
+fn break_binding(c: Option<u64>) -> WriterLockBinding {
+    WriterLockBinding {
+        expected_fencing_counter: c,
+        ..binding(OP_WRITER_LOCK_BREAK, None)
     }
 }
 
@@ -158,6 +168,19 @@ fn check(
     op: u16,
     fp: Option<&[u8; 32]>,
 ) -> Result<WriterLockBodyClaim, Refusal> {
+    check_counter(t, ns, b, k, op, fp, None)
+}
+
+/// As [`check`], with the request's expected fencing counter (a break's).
+fn check_counter(
+    t: &[u8],
+    ns: u8,
+    b: u8,
+    k: &[u8],
+    op: u16,
+    fp: Option<&[u8; 32]>,
+    expected: Option<u64>,
+) -> Result<WriterLockBodyClaim, Refusal> {
     let key = key();
     let mut seen = SeenTable::new(8);
     verify_writer_lock(
@@ -169,6 +192,7 @@ fn check(
             key: k,
             operation: OperationCode(op),
             token_fp: fp,
+            expected_fencing_counter: expected,
         },
         &Authority,
         &mut seen,
@@ -262,7 +286,7 @@ fn ct_auz_62_writer_lock_deny_another_namespace_bucket_key_or_operation_at_step_
 }
 
 /// The SEAM-14 owner's condition (b): the fingerprint's presence follows the operation, and an operation outside
-/// 58-60 is refused, at mint.
+/// 58-62 is refused, at mint.
 #[test]
 fn ct_auz_62_writer_lock_mint_refuses_a_fingerprint_that_does_not_fit_the_operation() {
     // PRESERVE
@@ -276,8 +300,10 @@ fn ct_auz_62_writer_lock_mint_refuses_a_fingerprint_that_does_not_fit_the_operat
         ),
         (OP_WRITER_LOCK_HEARTBEAT, None, "heartbeat without one"),
         (OP_WRITER_LOCK_RELEASE, None, "release without one"),
-        (57, None, "an operation outside 58-60"),
-        (61, Some(FP_A), "an operation outside 58-60"),
+        (57, None, "an operation outside 58-62"),
+        (63, Some(FP_A), "an operation outside 58-62"),
+        (OP_WRITER_LOCK_RECONCILE, None, "reconcile without one"),
+        (OP_WRITER_LOCK_BREAK, Some(FP_A), "break with one"),
     ] {
         assert_eq!(
             mint(&binding(op, fp)).unwrap_err(),
@@ -288,6 +314,114 @@ fn ct_auz_62_writer_lock_mint_refuses_a_fingerprint_that_does_not_fit_the_operat
     let mut empty = binding(OP_WRITER_LOCK_ACQUIRE, None);
     empty.key.clear();
     assert_eq!(mint(&empty).unwrap_err(), AuthError::CapabilityInvalid);
+}
+
+/// S4.6 slice 3, the fingerprint rule of ops 61 and 62: ALLOW a reconcile token binding the old token's fingerprint
+/// verifies for exactly that token, and a break token (no fingerprint) for exactly its expected counter. DENY: a
+/// reconcile token with another token, or none; a break token presented with a token; a reconcile token as a heartbeat
+/// (another operation).
+#[test]
+fn ct_auz_62_writer_lock_reconcile_binds_its_token_and_break_binds_none() {
+    let rec = mint(&binding(OP_WRITER_LOCK_RECONCILE, Some(FP_A))).unwrap();
+    let body =
+        check(&rec, 2, 3, K, OP_WRITER_LOCK_RECONCILE, Some(&FP_A)).expect("reconcile verifies");
+    assert_eq!(body.binding.token_fp, Some(FP_A));
+    assert_eq!(body.binding.expected_fencing_counter, None);
+    for (op, fp, why) in [
+        (
+            OP_WRITER_LOCK_RECONCILE,
+            Some(&FP_B),
+            "another token's fingerprint",
+        ),
+        (OP_WRITER_LOCK_RECONCILE, None, "no token"),
+        (OP_WRITER_LOCK_HEARTBEAT, Some(&FP_A), "another operation"),
+    ] {
+        assert_eq!(
+            code(check(&rec, 2, 3, K, op, fp)),
+            AuthError::CapabilityInvalid,
+            "{why}"
+        );
+    }
+    let brk = mint(&break_binding(Some(4))).unwrap();
+    let body =
+        check_counter(&brk, 2, 3, K, OP_WRITER_LOCK_BREAK, None, Some(4)).expect("break verifies");
+    assert_eq!(body.binding.token_fp, None);
+    assert_eq!(body.binding.expected_fencing_counter, Some(4));
+    assert_eq!(
+        code(check_counter(
+            &brk,
+            2,
+            3,
+            K,
+            OP_WRITER_LOCK_BREAK,
+            Some(&FP_A),
+            Some(4)
+        )),
+        AuthError::CapabilityInvalid,
+        "a break presented with a token"
+    );
+}
+
+/// The SEAM-14 owner's ruling of 9 November 2026: a break capability binds its expected fencing counter, so it never
+/// acts on another incarnation of the lock. DENY at step 5: a request with another (stale) counter or none; at mint: a
+/// break without a counter or with 0, and a counter on any other operation. PRESERVE: the matching counter verifies.
+#[test]
+fn ct_auz_62_writer_lock_deny_a_break_with_a_stale_expected_counter() {
+    let brk = mint(&break_binding(Some(7))).unwrap();
+    assert!(check_counter(&brk, 2, 3, K, OP_WRITER_LOCK_BREAK, None, Some(7)).is_ok());
+    for (expected, why) in [
+        (Some(6), "a stale counter"),
+        (Some(8), "a later counter"),
+        (None, "none"),
+    ] {
+        assert_eq!(
+            code(check_counter(
+                &brk,
+                2,
+                3,
+                K,
+                OP_WRITER_LOCK_BREAK,
+                None,
+                expected
+            )),
+            AuthError::CapabilityInvalid,
+            "{why}"
+        );
+    }
+    for (b, why) in [
+        (break_binding(None), "a break without a counter"),
+        (break_binding(Some(0)), "a break with counter 0"),
+        (
+            WriterLockBinding {
+                expected_fencing_counter: Some(7),
+                ..binding(OP_WRITER_LOCK_RECONCILE, Some(FP_A))
+            },
+            "a reconcile with a counter",
+        ),
+        (
+            WriterLockBinding {
+                expected_fencing_counter: Some(7),
+                ..binding(OP_WRITER_LOCK_ACQUIRE, None)
+            },
+            "an acquire with a counter",
+        ),
+    ] {
+        assert_eq!(mint(&b).unwrap_err(), AuthError::CapabilityInvalid, "{why}");
+    }
+    // a heartbeat token never serves a request that carries a counter
+    let hb = mint(&binding(OP_WRITER_LOCK_HEARTBEAT, Some(FP_A))).unwrap();
+    assert_eq!(
+        code(check_counter(
+            &hb,
+            2,
+            3,
+            K,
+            OP_WRITER_LOCK_HEARTBEAT,
+            Some(&FP_A),
+            Some(7)
+        )),
+        AuthError::CapabilityInvalid
+    );
 }
 
 /// Kind confusion: a `BucketAdmin` token never verifies as a `WriterLock` and the reverse.

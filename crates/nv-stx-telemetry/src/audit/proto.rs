@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
+        tags = "131073, 131074, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -573,6 +573,9 @@ pub mod audit_details {
         /// 0x00020002 `io.replay.record_quarantined` (SEAM-05).
         #[prost(message, tag = "131074")]
         IoReplayRecordQuarantined(super::IoReplayRecordQuarantined),
+        /// 0x00030005 `lk.writer_lock.broken` (SEAM-06; S4.6 slice 3).
+        #[prost(message, tag = "196613")]
+        LkWriterLockBroken(super::LkWriterLockBroken),
         /// 0x00080004 `ext.installation.activating` (SEAM-16).
         #[prost(message, tag = "524292")]
         ExtInstallationActivating(super::ExtInstallationChange),
@@ -1038,6 +1041,18 @@ pub struct ConDeviceGroupChanged {
     /// 1-3: 1 created, 2 renamed, 3 deleted.
     #[prost(uint32, tag = "1")]
     pub change: u32,
+}
+
+/// `LkWriterLockBroken` (SEAM-06 §3.11, §3.19; the XO's ruling, 9 November 2026): the breaker is the envelope's actor
+/// and the bucket its target; never the key, a lock token, its fingerprint or a hash of either.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LkWriterLockBroken {
+    /// 1-1,024 printable ASCII bytes (0x20-0x7E): the request's reason.
+    #[prost(string, tag = "1")]
+    pub reason: String,
+    /// At least 1: the counter the break named (the record's before the break).
+    #[prost(uint64, tag = "2")]
+    pub expected_fencing_counter: u64,
 }
 
 /// `ConSourceChanged` (SEAM-23 §3.16.1; nv-stx3's ruling, 9 November 2026): identifiers only, never the base URL, the
