@@ -55,11 +55,17 @@ pub const OP_KEY_DESTRUCTION: u32 = 0x0225;
 /// The op code of `RevokeKey` (§3.19 op table; §3.7 "Revoke").
 pub const OP_REVOKE_KEY: u32 = 0x0222;
 /// The op code of `GenerateKey` / `RotateKey` (§3.19 op table; §3.7 "Generate / Rotate"); this version carries the
-/// rotate step only ([`ROTATE_SUB_OP_ROTATE`]). With [`OP_KEY_DESTRUCTION`] and [`OP_REVOKE_KEY`], the ops this version
-/// carries.
+/// rotate step only ([`ROTATE_SUB_OP_ROTATE`]). With [`OP_KEY_DESTRUCTION`], [`OP_REVOKE_KEY`] and [`OP_GET_KEY`], the
+/// ops this version carries.
 pub const OP_ROTATE_KEY: u32 = 0x0220;
+/// The op code of `ListKeys` / `GetKey` (§3.19 op table: namespace scope, key-admin, read-only, no state change); this
+/// version carries `GetKey` only ([`GetKeyBody`], answered with [`GetKeyAnswer`]).
+pub const OP_GET_KEY: u32 = 0x0228;
 /// `RotateKeyBody.sub_op` of `RotateKey`: the lineage's next version becomes `Active`, the previous one `DecryptOnly`.
 pub const ROTATE_SUB_OP_ROTATE: u32 = 1;
+/// The most versions one [`GetKeyAnswer`] lists ([PROPOSED]): 128 entries of at most 15 bytes keep the answer far
+/// below [`MAX_OP_BODY`]; a longer lineage is read in pages through `GetKeyBody.after_version`.
+pub const GET_KEY_MAX_VERSIONS: usize = 128;
 /// The largest request, refused before decoding ([PROPOSED]: the 8 KiB assertion cap, a 4 KiB body and the rest).
 pub const MAX_REQUEST: usize = 16_384;
 /// The largest `authorization_assertion` (SEAM-14 CDDL, [PROPOSED]).
@@ -301,7 +307,10 @@ impl Body for KmsAdminRequest {
             "authorization_assertion",
         )?;
         self.scope_typed()?;
-        if !matches!(self.op, OP_KEY_DESTRUCTION | OP_REVOKE_KEY | OP_ROTATE_KEY) {
+        if !matches!(
+            self.op,
+            OP_KEY_DESTRUCTION | OP_REVOKE_KEY | OP_ROTATE_KEY | OP_GET_KEY
+        ) {
             return Err(FrameError::Method(self.op));
         }
         ensure((1..=MAX_OP_BODY).contains(&self.op_body.len()), "op_body")?;
@@ -568,6 +577,91 @@ impl Body for RotateKeyBody {
         self.key_id_typed()?;
         // SEAM-22 INV-KMS-34: an unknown step is refused before anything is issued
         ensure(self.sub_op == ROTATE_SUB_OP_ROTATE, "sub_op")
+    }
+}
+
+/// `GetKeyBody`: op `0x0228`'s `op_body` (`GetKey`): one lineage of the request's namespace and its versions above
+/// `after_version`, at most [`GET_KEY_MAX_VERSIONS`] of them.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct GetKeyBody {
+    /// 16-byte `KeyId` of the lineage.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// List the versions above this one: 0 from the first, or the last version of the previous page.
+    #[prost(uint64, tag = "2")]
+    pub after_version: u64,
+}
+
+impl GetKeyBody {
+    /// The typed lineage.
+    ///
+    /// # Errors
+    /// `Field("key_id")`.
+    pub fn key_id_typed(&self) -> Result<KeyId, FrameError> {
+        id16(&self.key_id, KeyId::from_bytes, "key_id")
+    }
+}
+
+impl Body for GetKeyBody {
+    fn check(&self) -> Result<(), FrameError> {
+        self.key_id_typed().map(|_| ())
+    }
+}
+
+/// One version in a [`GetKeyAnswer`]: its number and §3.7 state, nothing of its material.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct KeyVersionInfo {
+    /// The version, non-zero.
+    #[prost(uint64, tag = "1")]
+    pub version: u64,
+    /// The SEAM-22 §3.7 state code: 1 `Active`, 2 `DecryptOnly`, 3 `Retired`, 4 `Revoked`, 5 `DestroyPending`,
+    /// 6 `Destroyed`.
+    #[prost(uint32, tag = "2")]
+    pub state: u32,
+}
+
+/// `GetKeyAnswer`: the `KmsAdminResult.body` of a successful op `0x0228` `GetKey`. It carries version numbers and
+/// states only: no material, wrap or provider reference.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct GetKeyAnswer {
+    /// 16-byte `KeyId` of the lineage.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The lineage's one `Active` version, 0 when it has none.
+    #[prost(uint64, tag = "2")]
+    pub current_active: u64,
+    /// The next version the lineage will create (above every existing one).
+    #[prost(uint64, tag = "3")]
+    pub next_version: u64,
+    /// The versions above the request's `after_version`, ascending, at most [`GET_KEY_MAX_VERSIONS`].
+    #[prost(message, repeated, tag = "4")]
+    pub versions: Vec<KeyVersionInfo>,
+    /// More versions follow the last one listed: ask again with it as `after_version`.
+    #[prost(bool, tag = "5")]
+    pub more: bool,
+}
+
+impl Body for GetKeyAnswer {
+    /// `versions` (field 4) is the one repeated field.
+    const REPEATED: &'static [u32] = &[4];
+
+    fn check(&self) -> Result<(), FrameError> {
+        id16(&self.key_id, KeyId::from_bytes, "key_id")?;
+        ensure(self.next_version >= 1, "next_version")?;
+        ensure(self.current_active < self.next_version, "current_active")?;
+        ensure(self.versions.len() <= GET_KEY_MAX_VERSIONS, "versions")?;
+        let ascending = self
+            .versions
+            .iter()
+            .zip(self.versions.iter().skip(1))
+            .all(|(a, b)| a.version < b.version);
+        ensure(
+            ascending
+                && self.versions.iter().all(|v| {
+                    (1..self.next_version).contains(&v.version) && (1..=6).contains(&v.state)
+                }),
+            "versions",
+        )
     }
 }
 

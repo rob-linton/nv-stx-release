@@ -64,8 +64,8 @@ use nv_stx_kms_core::seal::unseal::{UnsealedStore, open_store};
 use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
 use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
 use nv_stx_kms_proto::admin::{
-    self as wire, Body as _, DestroySubOp, KeyDestructionBody, RevokeKeyBody, RotateKeyBody,
-    STATUS_OK, STATUS_REFUSED,
+    self as wire, Body as _, DestroySubOp, GetKeyAnswer, GetKeyBody, KeyDestructionBody,
+    KeyVersionInfo, RevokeKeyBody, RotateKeyBody, STATUS_OK, STATUS_REFUSED,
 };
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
@@ -626,6 +626,31 @@ impl Bed {
         let signed = self.sign_with(&self.signer_key, &a);
         let mut m = request_msg(signed, op_body, scope);
         m.op = wire::OP_ROTATE_KEY;
+        m.encode_body().unwrap().to_vec()
+    }
+
+    /// A signed op 0x0228 `GetKey` request for lineage `key_id` in `scope`, listing the versions above
+    /// `after_version`, with `tweak` applied to the assertion first.
+    fn get_key_request(
+        &self,
+        key_id: KeyId,
+        after_version: u64,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = GetKeyBody {
+            key_id: key_id.as_bytes().to_vec(),
+            after_version,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0228;
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_GET_KEY;
         m.encode_body().unwrap().to_vec()
     }
 }
@@ -1395,6 +1420,63 @@ fn binary_rotate_over_scc_gives_the_new_version_and_the_old_is_decrypt_only() {
     let v2 = version_of(&opened, &b.fixture, 2).unwrap();
     assert_eq!(v2.state, KeyVersionState::DecryptOnly);
     assert_eq!(version_of(&opened, &b.fixture, 4), None);
+}
+
+/// `GetKey` (op 0x0228) over the SCC on the real binary: a key admin reads the genesis lineage's version numbers and
+/// states (v1 `Revoked`, v2 `Active`), in one page and from `after_version` 1; nothing of the material is in the answer.
+///
+/// - DENY: an assertion without `namespace.key-admin` is `AUZ_DENIED`; the genesis lineage named from another tenant's
+///   namespace is `AUZ_NOT_FOUND`, the same packet bytes as an unknown lineage in the caller's own namespace.
+/// - ALLOW: status 0 with the `GetKeyAnswer` body.
+///
+/// The oracle beside the answers is the state store opened after serve stopped: every version record unchanged, and
+/// one entry (its nonce) per request admitted past verification. The role refusal is made in verification (the
+/// assertion must name the op's role), before any nonce is admitted, so it writes nothing.
+#[test]
+fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
+    let mut b = bed("scc-get-key");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    let key = b.fixture.key_id;
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.get_key_request(key, 0, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: the genesis lineage from another tenant's namespace answers as an unknown lineage, byte for byte
+    let (f_bytes, f) = a.admin(&b.get_key_request(key, 0, scope_b(), |_| {}));
+    refused(&f, "AUZ_NOT_FOUND");
+    let unknown = KeyId::from_bytes(random16()).unwrap();
+    let (u_bytes, _) = a.admin(&b.get_key_request(unknown, 0, b.fixture.scope, |_| {}));
+    assert_eq!(f_bytes, u_bytes, "the same packet bytes");
+
+    // ALLOW: the whole lineage, then the page above v1
+    let (_, r) = a.admin(&b.get_key_request(key, 0, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+    let all = GetKeyAnswer::decode_body(&r.body).unwrap();
+    let info = |version, state| KeyVersionInfo { version, state };
+    assert_eq!(
+        all,
+        GetKeyAnswer {
+            key_id: key.as_bytes().to_vec(),
+            current_active: 2,
+            next_version: 3,
+            versions: vec![info(1, 4), info(2, 1)],
+            more: false,
+        }
+    );
+    let (_, r) = a.admin(&b.get_key_request(key, 1, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let page = GetKeyAnswer::decode_body(&r.body).unwrap();
+    assert_eq!(page.versions, vec![info(2, 1)]);
+    assert!(!page.more);
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 4,
+        "the two refusals past verification and the two reads each wrote their nonce, no key state",
+    );
 }
 
 /// A recursive copy of a state directory (directories 0700, files keep their mode).
