@@ -81,11 +81,6 @@ pub(crate) fn object_partition(bucket: BucketId, key: &ObjectKey) -> u16 {
     outbox_partition_from_digest(&d)
 }
 
-/// The `io.object.published` event of `req` at version `version_seq`, in outbox `partition`, unencoded.
-pub(crate) fn event(req: &PublishRequest<'_>, partition: u16, version_seq: u64) -> AuditEvent {
-    event_of(&Published::of_put(req), partition, version_seq)
-}
-
 /// The `io.object.published` event of `p` at version `version_seq`, in outbox `partition`, unencoded.
 pub(crate) fn event_of(p: &Published<'_>, partition: u16, version_seq: u64) -> AuditEvent {
     let ctx = p.ctx;

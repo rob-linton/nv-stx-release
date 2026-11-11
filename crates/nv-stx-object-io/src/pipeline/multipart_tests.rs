@@ -2529,9 +2529,12 @@ fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
 #[path = "multipart_mp2c_tests.rs"]
 mod mp2c;
 
+/// S6.25: a stored outbox event as (partition, commit order, type, outbox event ID, payload).
+type StoredEvent = (u16, u64, String, Vec<u8>, Vec<u8>);
+
 /// S6.25: every outbox event in the store as (partition, commit order, type, outbox event ID, payload), in key order,
 /// read back through SEAM-03's outbox codec.
-fn outbox_events(md: &Mem, ctx: &RequestContext) -> Vec<(u16, u64, String, Vec<u8>, Vec<u8>)> {
+fn outbox_events(md: &Mem, ctx: &RequestContext) -> Vec<StoredEvent> {
     use nv_stx_metadata::records::outbox::OutboxEvent;
     let s = md.0.lock().unwrap();
     let mut out = Vec::new();
