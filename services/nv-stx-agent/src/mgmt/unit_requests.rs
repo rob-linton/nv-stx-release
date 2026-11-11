@@ -220,6 +220,9 @@ pub(crate) fn run(
 /// record's release and the record's seq (the helper's A2 binding).
 pub(crate) type Bound = (&'static InterimProviderUnit, UnitOp, ArtifactDigest, u64);
 
+/// One planned `UnitControl` of the node.toml rule ([`plan`]): the row, the op and the admitted release.
+pub(crate) type Planned = (&'static InterimProviderUnit, UnitOp, ArtifactDigest);
+
 /// The merged rule (XO, 11 November 2026) over this start's requests:
 /// - a row whose instance `journal` has never recorded keeps `plan`'s request (#1808's node.toml-hosted rule);
 /// - a journal-decided instance the provider set supervises ([`super::providers::HOSTED`]) is dropped, since the
@@ -232,15 +235,9 @@ pub(crate) type Bound = (&'static InterimProviderUnit, UnitOp, ArtifactDigest, u
 /// A read-only journal, or one holding a `0x8032` frame that does not decode: which instances it decides is unknown
 /// (the text names why).
 pub(crate) fn route(
-    plan: Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
+    plan: Vec<Planned>,
     journal: &dyn crate::bootstrap_store::Journal,
-) -> Result<
-    (
-        Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
-        Vec<Bound>,
-    ),
-    String,
-> {
+) -> Result<(Vec<Planned>, Vec<Bound>), String> {
     // SEAM-19 INV-DEP-07: only a cleanly replayed journal says which instances it decides
     if journal.read_only() {
         return Err(
@@ -290,17 +287,6 @@ pub(crate) fn route(
         })
         .collect();
     Ok((kept, bound))
-}
-
-/// The rows of `plan` whose instance `journal` has never recorded ([`route`]'s first half).
-///
-/// # Errors
-/// As [`route`].
-pub(crate) fn undecided(
-    plan: Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>,
-    journal: &dyn crate::bootstrap_store::Journal,
-) -> Result<Vec<(&'static InterimProviderUnit, UnitOp, ArtifactDigest)>, String> {
-    route(plan, journal).map(|(kept, _)| kept)
 }
 
 /// Runs `bound` one request at a time, each under its own record's seq, as [`run`] runs a plan (one retry after a
