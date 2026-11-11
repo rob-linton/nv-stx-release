@@ -24,6 +24,13 @@ pub const MAX_PENDING: usize = 1024;
 /// How many finished transactions are remembered, so that a reused transaction ID is refused.
 pub const MAX_SEEN: usize = 4096;
 
+/// The public key an unknown subject is verified against (RFC 8032 §7.1 test 1's): a valid point, so the verify does
+/// the same work as for a configured subject. Its result never counts: an unknown subject is always refused.
+const DUMMY_KEY: [u8; 32] = [
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+];
+
 /// The status a body that does not decode, or names no usable invocation, is answered with.
 pub const MALFORMED: &str = "ERR_MALFORMED_MESSAGE";
 
@@ -194,11 +201,11 @@ impl Mechanism {
         let Ok(msg) = wire::ref_keypair_message(inv, &p.challenge) else {
             return failed(FailureKind::InvalidCredentials);
         };
-        // one answer for an unknown subject and a wrong signature
-        let ok = self
-            .keys
-            .get(subject)
-            .is_some_and(|k| wire::verify_ref_keypair(k, &msg, sig));
+        // one answer, and one Ed25519 verify, for an unknown subject and a wrong signature: an unknown subject is
+        // verified against a fixed dummy key and refused whatever that gives, so its timing tells nothing (#1785 M1)
+        let key = self.keys.get(subject);
+        let verified = wire::verify_ref_keypair(key.unwrap_or(&DUMMY_KEY), &msg, sig);
+        let ok = key.is_some() && verified;
         if !ok {
             return failed(FailureKind::InvalidCredentials);
         }

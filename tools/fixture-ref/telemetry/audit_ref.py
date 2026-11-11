@@ -412,10 +412,41 @@ def validate(ev):
 
 K_REJECTED = 0x000F0001
 FORGED_PEER = 5
+K_SUPERSEDED = 0x00020003  # io.publication.superseded (SEAM-05 details; nv-stx3's rulings, 10 November 2026)
+
+
+def superseded_rules(ev):
+    """io.publication.superseded (nv-stx3's rulings D2/D4 of 10 November 2026; SEAM-05 details, nv-stx's OK): a
+    system-only integrity alarm on S1. Node-scope stream and target, no partition and no resource, outcome denied
+    with the details' refusal_code, the storage service as the system actor, nothing of the PUT but its RequestId
+    (optional: the settler may not hold it) and its CommitId (INV-TEL-55)."""
+    node = lambda s: s is not None and s.get("kind", 0) == 2  # noqa: E731
+    st = ev.get("stream", {})
+    need(node(st.get("scope")), "stream.scope")
+    need(st.get("stream_kind", 0) == 3, "stream.stream_kind")
+    need(not st.get("partition", b""), "stream.partition")
+    t = ev.get("target", {})
+    need(node(t.get("scope")), "target.scope")
+    need(not t.get("resource_kind", "") and not t.get("resource_id", b""), "target.resource")
+    need("denied" in ev.get("outcome", {}), "outcome")
+    need(not ev.get("trace_id", b"") and not ev.get("operation_id", b"") and not ev.get("idempotency_digest", b""),
+         "correlation")
+    need(not ev.get("reason", "") and all(ev.get(f) is None for f in
+                                          ("diff", "revisions", "effective_permissions", "extension")),
+         "io.publication.superseded fields")
+    s = ev.get("details", {}).get("io_publication_superseded")
+    if s is None:
+        raise Reject("Missing(details)")
+    need(ev["outcome"]["denied"].get("reason", "") == s.get("refusal_code", ""), "outcome.reason")
+    a = ev.get("actor", {})
+    need("system" in a and a["system"].get("service", "") == "nv-stx-storage", "actor")
 
 
 def kind_rules(ev):
     """0.15: rpc.request.rejected names nothing of the refused request beyond its RequestId (INV-TEL-55)."""
+    if ev.get("kind_code") == K_SUPERSEDED:
+        superseded_rules(ev)
+        return
     if ev.get("kind_code") != K_REJECTED:
         return
     node = lambda s: s is not None and s.get("kind", 0) == 2  # noqa: E731
@@ -491,6 +522,12 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+    elif name in ("dep_upgrade_planned", "dep_upgrade_started"):
+        # WP-D0-10 task 2: the OperationId and the two digests; from_digest all zero = the bootstrap's unknown core
+        common_ok(m.get("common"))
+        need(id16(m.get("upgrade_id", b"")), "details.upgrade_id")
+        need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
+        need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
     elif name == "mgt_trust_updated":
         common_ok(m.get("common"))
         f, t = m.get("from_generation", 0), m.get("to_generation", 0)
@@ -558,6 +595,13 @@ def validate_member(name, m):
         need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
         need(m.get("prior_state", 0) in INSTALL_STATES, "details.prior_state")
         need(m.get("teardown", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.teardown")
+    elif name == "ext_installation_revoked":
+        # the revoke writer: the installation, its artifact, the prior state (active only) and the floor (>= 1)
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
+        need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
+        need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
+        need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
@@ -636,6 +680,9 @@ def validate_member(name, m):
     elif name == "con_source_changed":
         need(id16(m.get("source_id", b"")), "details.source_id")
         need(m.get("change", 0) in (1, 2, 3), "details.change")
+    elif name == "io_publication_superseded":
+        need(id16(m.get("commit_id", b"")), "details.commit_id")
+        need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", m.get("refusal_code", "")) is not None, "details.refusal_code")
     elif name == "con_admin_role_changed":
         need(id16(m.get("actor", b"")), "details.actor")
         need(id16(m.get("target", b"")), "details.target")
@@ -840,12 +887,22 @@ PLUGIN_INSTALLATIONS_DELETE = 76
 INSTALL_STATES = (1, 2, 3, 4, 5)  # InstallStateCode: the 0x8032 key 5 table
 STATE_ACTIVE, STATE_FAILED = 2, 3
 TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
+# the revoke writer: POST /v1/system/plugin-installations/{installation_id}/revoke revoked an active installation
+# (ExtInstallationRevoked); action 77 = system.plugin_installations.revoke; the target is the installation
+K_INST_REVOKED = 0x0008000B
+PLUGIN_INSTALLATIONS_REVOKE = 77
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
 K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
+# WP-D0-10 task 2: the core-upgrade routes' J1 records, in the batch of their 0x8041 record; actions 82 =
+# system.upgrades.create and 78 = system.upgrades.start (SEAM-17 MGT audit_code; SEAM-17 owner ruling: create 77->82,
+# 77 taken by #1909)
+K_UPGRADE_PLANNED, K_UPGRADE_STARTED = 0x000A0009, 0x000A000A
+SYSTEM_UPGRADES_CREATE, SYSTEM_UPGRADES_START = 82, 78
+TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
 K_CON_REQUESTED = 0x000B0001
@@ -1048,6 +1105,22 @@ def goldens():
     ev = _copy(g["kind-rpc-request-rejected"])
     ev.update(event_id=eid(23), occurred_unix_ns=T0 + 23, actor={"system": {"service": "nv-stx-storage"}})
     g["rpc-request-rejected-storage-peer"] = ev
+    # io.publication.superseded: an acknowledged PUT whose publication the writer-lock fence refused afterwards; its
+    # marker stays Absent and its durable OBJECT_META is not withdrawn (SEAM-05). Storage's system actor, S1, node
+    # scope, the EXEC Dispatch that carried the PUT, outcome denied with the fence code, the PUT's RequestId
+    ev = base(24, K_SUPERSEDED)
+    ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "nv-stx-storage"}}, target={"scope": dict(NODE_SCOPE)},
+              action=EXEC_DISPATCH, outcome={"denied": {"reason": "LK_FENCED"}},
+              details={"io_publication_superseded": {"commit_id": COMMIT, "refusal_code": "LK_FENCED",
+                                                     "unadmitted": 0}})
+    g["kind-io-publication-superseded"] = ev
+    # the settler holds no RequestId, and two earlier occurrences of the key were not admitted (§3.7 visible loss)
+    ev = _copy(g["kind-io-publication-superseded"])
+    ev.update(event_id=eid(25), occurred_unix_ns=T0 + 25, request_id=b"")
+    ev["details"]["io_publication_superseded"].update(unadmitted=2)
+    g["io-publication-superseded-no-request"] = ev
     # WP-D0-11 (d): dep.core.enabled, written by the agent with the first floors; `nv-stxctl core enable` as a system
     # actor, action 1 = core.enable, RuntimeObserved, no details member
     ev = base(24, K_CORE_ENABLED)
@@ -1140,6 +1213,17 @@ def goldens():
                   "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
                   "teardown": TEARDOWN_CANCEL}})
     g["kind-ext-installation-removed"] = ev
+    # the revoke writer: node-root revoked an active installation in the batch of its 0x8032 revoked record, whose
+    # key 7 holds the floor 6 (the release's security_version 5 + 1); action 77; mode cancel as asked for (the reason
+    # stays in the record, never in the audit details)
+    ev = base(69, K_INST_REVOKED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_REVOKE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_revoked": {
+                  "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
+                  "revocation_floor": 6, "mode": TEARDOWN_CANCEL}})
+    g["kind-ext-installation-revoked"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -1308,6 +1392,27 @@ def goldens():
     ev["details"] = {"mgt_account_disabled": {
         "common": common("system.accounts.disable", origin=1), "principal_id": ACCOUNT, "role_set": ROLE_READ_ONLY}}
     g["kind-mgt-account-disabled"] = ev
+    # WP-D0-10 task 2: a node.admin session plans a core upgrade on a node whose loaded core is unknown (the bootstrap
+    # from_digest, all zero), then the binding's console delegate starts it over the channel (origin console_channel,
+    # accepted async: the 202 names the operation) with a drain; the upgrade's OperationId is the target and the
+    # operation, the staged core's digest the destination
+    ev = base(50, K_UPGRADE_PLANNED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_UPGRADES_CREATE, operation_id=OPER, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "core_upgrade", "resource_id": OPER})
+    ev["details"] = {"dep_upgrade_planned": {
+        "common": common("system.upgrades.create", origin=1), "upgrade_id": OPER, "from_digest": bytes(32),
+        "to_digest": TO_CORE}}
+    g["kind-dep-upgrade-planned"] = ev
+    ev = base(51, K_UPGRADE_STARTED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_UPGRADES_START, operation_id=OPER, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "core_upgrade", "resource_id": OPER},
+              mode={"development": {"epoch": 2, "signature_policy": 2}})
+    ev["details"] = {"dep_upgrade_started": {
+        "common": common("system.upgrades.start", origin=4, accepted_async=True), "upgrade_id": OPER,
+        "from_digest": ARTIFACT, "to_digest": TO_CORE, "drain_required": True}}
+    g["kind-dep-upgrade-started"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -1703,6 +1808,33 @@ def refusals(g):
            lambda e: e["details"][irn].update(teardown=0))
     mutate("refuse-installation-removed-teardown-3", irm, "Invalid(details.teardown)",
            lambda e: e["details"][irn].update(teardown=3))
+    # WP-D0-10 task 2: the upgrade's OperationId is 16 non-zero bytes, each digest 32 bytes, and the common block is
+    # required
+    planned, started = "kind-dep-upgrade-planned", "kind-dep-upgrade-started"
+    mutate("refuse-upgrade-id-zero", planned, "Invalid(details.upgrade_id)",
+           lambda e: e["details"]["dep_upgrade_planned"].update(upgrade_id=bytes(16)))
+    mutate("refuse-upgrade-to-digest-31", planned, "Invalid(details.to_digest)",
+           lambda e: e["details"]["dep_upgrade_planned"].update(to_digest=TO_CORE[:31]))
+    mutate("refuse-upgrade-from-digest-missing", started, "Invalid(details.from_digest)",
+           lambda e: e["details"]["dep_upgrade_started"].pop("from_digest"))
+    mutate("refuse-upgrade-started-no-common", started, "Missing(details.common)",
+           lambda e: e["details"]["dep_upgrade_started"].pop("common"))
+    # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
+    irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
+    mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",
+           lambda e: e["details"][irw].update(installation_id=bytes(16)))
+    mutate("refuse-installation-revoked-digest-31", irv, "Invalid(details.artifact_digest)",
+           lambda e: e["details"][irw].update(artifact_digest=ARTIFACT[:31]))
+    mutate("refuse-installation-revoked-prior-failed", irv, "Invalid(details.prior_state)",
+           lambda e: e["details"][irw].update(prior_state=STATE_FAILED))
+    mutate("refuse-installation-revoked-prior-unspecified", irv, "Invalid(details.prior_state)",
+           lambda e: e["details"][irw].update(prior_state=0))
+    mutate("refuse-installation-revoked-floor-zero", irv, "Invalid(details.revocation_floor)",
+           lambda e: e["details"][irw].update(revocation_floor=0))
+    mutate("refuse-installation-revoked-mode-unspecified", irv, "Invalid(details.mode)",
+           lambda e: e["details"][irw].update(mode=0))
+    mutate("refuse-installation-revoked-mode-3", irv, "Invalid(details.mode)",
+           lambda e: e["details"][irw].update(mode=3))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
@@ -1910,6 +2042,32 @@ def refusals(g):
            lambda e: e["details"]["io_replay_record_quarantined"].update(reason_code=0))
     mutate("refuse-quarantined-commit-without-generation", q, "Invalid(details.commit_id)",
            lambda e: e["details"]["io_replay_record_quarantined"].update(internal_generation=b""))
+    sup = "kind-io-publication-superseded"
+    ns_scope = {"kind": 4, "tenant_id": TENANT, "namespace_id": NAMESPACE}
+    # never a namespace or tenant stream (integrity alarm: system-only, never fanned out)
+    mutate("refuse-superseded-namespace-stream", sup, "Invalid(stream.scope)",
+           lambda e: e["stream"].update(scope=dict(ns_scope)))
+    mutate("refuse-superseded-namespace-target", sup, "Invalid(target.scope)",
+           lambda e: e["target"].update(scope=dict(ns_scope)))
+    mutate("refuse-superseded-t2-stream", sup, "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=2, partition=b"\x00\x01"))
+    mutate("refuse-superseded-partition", sup, "Invalid(stream.partition)",
+           lambda e: e["stream"].update(partition=b"\x00\x01"))
+    mutate("refuse-superseded-target-resource", sup, "Invalid(target.resource)",
+           lambda e: e["target"].update(resource_kind="bucket", resource_id=BUCKET))
+    mutate("refuse-superseded-succeeded", sup, "Invalid(outcome)", lambda e: e.update(outcome={"succeeded": {}}))
+    mutate("refuse-superseded-trace-id", sup, "Invalid(correlation)", lambda e: e.update(trace_id=REQ))
+    mutate("refuse-superseded-reason-text", sup, "Invalid(io.publication.superseded fields)",
+           lambda e: e.update(reason="the object key"))
+    mutate("refuse-superseded-no-details", sup, "Missing(details)", lambda e: e.pop("details"))
+    mutate("refuse-superseded-code-mismatch", sup, "Invalid(outcome.reason)",
+           lambda e: e.update(outcome={"denied": {"reason": "LK_LOCK_HELD"}}))
+    mutate("refuse-superseded-lb-actor", sup, "Invalid(actor)",
+           lambda e: e.update(actor={"system": {"service": "nv-stx-lb"}}))
+    mutate("refuse-superseded-principal-actor", sup, "Invalid(actor)",
+           lambda e: e.update(actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3"}}))
+    mutate("refuse-superseded-commit-id-short", sup, "Invalid(details.commit_id)",
+           lambda e: e["details"]["io_publication_superseded"].update(commit_id=bytes([1] * 15)))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64
