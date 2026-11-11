@@ -25,6 +25,11 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+/// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
+mod g1;
+/// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
+mod g2;
+
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
 
@@ -822,6 +827,8 @@ fn served_host_on(
             .0
             .with_packages(Some(Arc::new(store)))
             .with_console(Some(Arc::new(console)))
+            // an accepted GET /v1/events stream ends within a quarter second, so a test reading to the end returns
+            .with_event_timing(FAST_EVENTS)
             // the metrics route answers its documented 200 from a wired source, not the 503 of a host without one
             .with_metrics(Some(Arc::new(
                 super::super::metrics_read::HostMetrics::new(SmapsText(SMAPS_BOTH)),
@@ -829,6 +836,13 @@ fn served_host_on(
     );
     (poll_rt, h, journal)
 }
+
+/// Event-stream clocks short enough for a test to read a stream to its end.
+const FAST_EVENTS: super::super::events::StreamTiming = super::super::events::StreamTiming {
+    poll: std::time::Duration::from_millis(20),
+    heartbeat: std::time::Duration::from_millis(100),
+    max: std::time::Duration::from_millis(250),
+};
 
 /// CT-MGT-35 (SEAM-17 §3.26 rule 3): every row of the compiled route registry (`nv_stx_mgmt_api::ROUTES`, the
 /// source the OpenAPI document is generated from) that has a handler today reaches it, never the concealed 404 an
@@ -865,8 +879,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         .flat_map(|item| item.as_object().unwrap().values())
         .filter_map(|op| op["operationId"].as_str())
         .collect();
+    let mut recovery: Vec<(String, String)> = Vec::new();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Recovery { .. }) {
+            // agent.recovery.local's: ABSENT from the network document, under its path and its operation name
+            assert!(doc["paths"].get(path).is_none(), "{method} {path}");
+            assert!(
+                !documented_ops.contains(&r.operation.0),
+                "{}",
+                r.operation.0
+            );
+            recovery.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::LocalOnly) {
             // ABSENT from the network document, under its path's method and under its operation name (the path itself
             // may carry a network row of another method: the console-binding item's GET beside the local DELETE)
@@ -915,16 +941,40 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
+    // 48 = S1.6 task 5's six (42 + 6): POST /v1/system/config/export, group 2's inventory and support bundle, group 1's
+    // reservations, logs and events
+    // 41 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (39 + 2) beside local.node.claim
     // 36 = S1.7 PR-2's POST /v1/system/plugin-installations (35 + 1; without a key it answers its documented 400)
     // beside WP-D3-22 task 3's POST /v1/system/observability/config/validate (34 + 1) beside S4.22 step 2's GET
     // /v1/system/metrics (33 + 1) beside WP-D1-03 T6a's core-upgrade plan, view and start (30 + 3) beside S4.2 c's POST /v1/search (30), S5c's GET
     // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
     // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
-    // 40 = WP-D1-01 S2.1's LocalOnly DELETE /v1/system/console-bindings/{binding_id} (39 + 1)
-    assert_eq!(ops.len(), 40, "the routes this host serves: {ops:?}");
+    // 42 = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
+    // DELETE /v1/system/console-bindings/{binding_id} (39 + 3)
+    // 44 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (42 + 2)
+    // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
+    // 46 = S2.2 task 5d-a's DELETE /v1/system/plugin-installations/{installation_id} (45 + 1)
+    // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
+    // 53 = this PR's six routes (47 + 6)
+    assert_eq!(ops.len(), 53, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
-    assert_eq!(local_only.len(), 2, "the LocalOnly rows: {local_only:?}");
+    assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
+    // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
+    // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
+    assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
+    for (method, path) in &recovery {
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+        );
+        let (status, _, body) = ask(&h, req.as_bytes());
+        assert_eq!(status, 421, "{method} {path}: {body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "MGT_AUTHORITY_MISMATCH",
+            "{body}"
+        );
+    }
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -1067,6 +1117,37 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if path.contains("{installation_id}") {
+            // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
+            // and the update reaches its own checks (here: no Idempotency-Key, 400)
+            use nv_stx_config::installation_record as irec;
+            let id: nv_stx_types::id::InstallationId =
+                "in_01h00000000000000000000035".parse().unwrap();
+            if method == "GET" {
+                let r = irec::InstallationRecord {
+                    installation_id: id,
+                    instance: "cp-023".parse().unwrap(),
+                    artifact: [9; 32],
+                    generation: 1,
+                    state: irec::InstallationState::Active,
+                    dep_code: None,
+                    floor: None,
+                    desired: irec::DesiredState::Enabled,
+                    removal: None,
+                    reason: None,
+                };
+                journal
+                    .lock()
+                    .unwrap()
+                    .append_batch(&[(
+                        irec::RECORD_TYPE,
+                        r.payload_version(),
+                        irec::encode(&r).unwrap(),
+                    )])
+                    .unwrap();
+            }
+            let target = path.replace("{installation_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{operation_id}") {
             // a completed one-byte upload mints an operation this caller initiated (an unknown ID is the concealed 404)
             let op = complete_one_byte(&h, &bearer, &reserve, 900);
@@ -1188,8 +1269,10 @@ fn every_served_row_enforces_the_roles_it_declares() {
         .iter()
         .filter(|r| {
             // reached at node authority by a verified session: not the login entry point, not a LocalOnly row (uid 0
-            // on agent.mgmt.local, no session)
+            // on agent.mgmt.local, no session), not a Recovery row (agent.recovery.local's, off the network document;
+            // a node session gets 421 MGT_AUTHORITY_MISMATCH, checked in ct_mgt_35_every_documented_operation_is_routed)
             r.class != RouteClass::LocalOnly
+                && !matches!(r.class, RouteClass::Recovery { .. })
                 && (r.method.as_str(), r.path_template) != ("POST", SESSIONS_PATH)
         })
         .collect();
@@ -3073,7 +3156,11 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
     }
     // 7: S1.7 PR-2's installation create needs the packages store too
-    assert_eq!(table.len(), 7);
+    // 8 and 9: S2.2 task 5b's installation update (PATCH) and view (GET) need it as well
+    // 10: S2.2 task 5c's staged-artifact removal
+    // 11: S2.2 task 5d-a's installation removal
+    // 12: the revoke writer's installation revoke
+    assert_eq!(table.len(), 12);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
@@ -3283,6 +3370,114 @@ fn the_system_config_reports_the_development_policy() {
     assert!(v["desired"].is_null());
 }
 
+/// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1), sent as `nv-stxctl config export` sends it
+/// (`config::export_request`). DENY: no session is 401; the claim's restricted session and a full session of a
+/// `node.read-only` account get the refusal `GET /v1/system/config` gives them (403 `AUZ_DENIED`) with no document;
+/// a body with a member is 422 `MGT_FIELD_INVALID`; a GET of the export path is the router's concealed 404. ALLOW:
+/// node.admin gets 200 and the body decodes strictly as `NodeConfigExport` with this node's ID, generation `"0"` and
+/// document `null`, the same for `{}`, and the export changes nothing (a second export is byte-equal).
+#[test]
+fn the_config_export_needs_node_admin_and_serves_the_redacted_document() {
+    use nv_stx_mgmt_api::config::{
+        CONFIG_EXPORT_PATH, CONFIG_PATH, NodeConfigExport, export_request,
+    };
+    let d = tmp("cfg-export");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(26).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let export = |h: &Arc<ClaimHost>, t: Option<&str>| {
+        ask(h, export_request("node", t, "t/1").unwrap().as_bytes())
+    };
+    // a refusal with no document, the same one GET /v1/system/config gives
+    let refused = |h: &Arc<ClaimHost>, who: &str, t: &str| {
+        let (status, _, body) = export(h, Some(t));
+        assert_eq!(status, 403, "{who}: {body}");
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{who}: {body}"
+        );
+        assert!(!body.contains("document"), "{who}: no document: {body}");
+        let (gs, _, gbody) = ask(
+            h,
+            &with_auth("GET", CONFIG_PATH, Some(&format!("Bearer {t}"))),
+        );
+        assert_eq!((status, detail(&body)), (gs, detail(&gbody)), "{who}");
+    };
+
+    // DENY: no session
+    let (status, _, body) = export(&h, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the claim's restricted session
+    let restricted = claim(&h, "admin");
+    refused(&h, "the restricted session", &restricted);
+    // DENY: a full session of a node.read-only account
+    seed_account(&j, "reader", &["node.read-only"], 0x61);
+    // the restart folds the new account
+    drop(h);
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let reader = login(&h, "reader");
+    refused(&h, "node.read-only", &reader);
+
+    let admin = login(&h, "admin");
+    let export_with = |body: &str| {
+        let req = format!(
+            "POST {CONFIG_EXPORT_PATH} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        ask(&h, req.as_bytes())
+    };
+    // DENY: the export takes no member
+    let (status, _, body) = export_with(r#"{"include_secrets":true}"#);
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    // DENY: a GET of the export path has no registry row: the router's concealed not_found
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", CONFIG_EXPORT_PATH, Some(&format!("Bearer {admin}"))),
+    );
+    assert_eq!(status, 404, "{body}");
+    assert!(json(&body).get("detail_code").is_none(), "concealed");
+
+    // ALLOW: node.admin, an empty body
+    let (status, _, body) = export(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let typed: NodeConfigExport = serde_json::from_str(&body).expect("the strict decode");
+    assert_eq!(typed.generation.get(), 0);
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": node(26).to_text(),
+            "authority_scope": "node",
+            "generation": "0",
+            "document": null,
+        })
+    );
+    assert!(
+        body.contains(r#""document":null"#),
+        "document is sent: {body}"
+    );
+    // ALLOW: `{}` is no member too; no side effect, so the answer is the same
+    let (status, _, again) = export_with("{}");
+    assert_eq!((status, &again), (200, &body));
+}
+
 /// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
 /// unassigned, nothing installed. Without a development state machine the mode reads `production`/`1`; with one it
 /// is that machine's mode and epoch, and `agent.admin.local` is listed.
@@ -3342,6 +3537,43 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
     }
 }
 
+/// `GET /v1/readiness` lists `agent.recovery.local` only once the recovery socket is bound (WP-D1-18 slice 1b):
+/// DENY: before the bind (or when it failed: no group) it is absent; ALLOW: after `set_bound` it is listed, and the
+/// other listeners are unchanged.
+#[test]
+fn readiness_lists_the_recovery_socket_only_once_it_is_bound() {
+    let d = tmp("ready-rec");
+    let h = host(&d.0, 21);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let listeners = |h: &Arc<ClaimHost>| {
+        let (status, _, body) = ask(h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Readiness>(&body)
+            .unwrap()
+            .management
+            .listeners
+    };
+    let before = listeners(&h);
+    assert!(
+        !before.iter().any(|l| l == "agent.recovery.local"),
+        "{before:?}"
+    );
+    h.recovery.login.set_bound();
+    let after = listeners(&h);
+    assert!(
+        after.iter().any(|l| l == "agent.recovery.local"),
+        "{after:?}"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|l| *l != "agent.recovery.local")
+            .collect::<Vec<_>>(),
+        before.iter().collect::<Vec<_>>()
+    );
+}
+
 /// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
 /// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
 /// neither its operation nor any `/local/v1` path is in the network document.
@@ -3360,13 +3592,13 @@ fn openapi_json_serves_only_the_non_planned_operations() {
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
-        } else if matches!(r.class, RouteClass::LocalOnly) {
+        } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
             local_only += 1;
             // no operation under its path and method (the path may carry a network row of another method: the
             // console-binding item's GET beside the local DELETE); its operation name is checked below
             assert!(
                 op.is_null(),
-                "{} is LocalOnly but in the network document",
+                "{} is LocalOnly or Recovery but in the network document",
                 r.operation.0
             );
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);

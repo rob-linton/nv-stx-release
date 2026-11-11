@@ -283,7 +283,7 @@ pub fn leaf_serial(cert_der: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The 65-byte uncompressed point of a P-256 SubjectPublicKeyInfo, or `BadSpki`.
-fn p256_point(spki: &[u8]) -> Result<&[u8], CertError> {
+pub(crate) fn p256_point(spki: &[u8]) -> Result<&[u8], CertError> {
     if spki.len() != P256_SPKI_LEN || spki[..P256_SPKI_PREFIX.len()] != P256_SPKI_PREFIX {
         return Err(CertError::BadSpki);
     }

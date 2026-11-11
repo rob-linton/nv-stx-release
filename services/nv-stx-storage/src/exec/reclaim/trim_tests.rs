@@ -1,0 +1,275 @@
+//! SEAM-03 §3.12 outbox retention over the audit sealer's in-memory metadata double (test-only, never integration
+//! evidence): the reclaimer's trim pass (object-io `trim_outbox`) and an optional consumer's reset past a trimmed
+//! prefix. The XO's four cases first (9 November 2026), then an absent mandatory row, a clock that has issued nothing,
+//! and the reset.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use nv_stx_metadata::authority::{OutboxConsumerKey, Record, RecordKey, TxnOptions};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::outbox::OutboxConsumer;
+use nv_stx_metadata::records::outbox::event_type;
+use nv_stx_types::id::OutboxEventId;
+
+use super::*;
+use crate::exec::audit_sealer::CONSUMER as SEALER;
+use crate::exec::audit_sealer::run_tests::{Mem, block_on, ctx, scope};
+
+const P: u16 = 9;
+const HOUR: i64 = 3_600 * 1_000_000_000;
+const NOW: i64 = 1_000 * HOUR;
+/// Past the 24 h window.
+const OLD: i64 = NOW - 25 * HOUR;
+/// Inside it.
+const FRESH: i64 = NOW - HOUR;
+
+fn event(mem: &Mem, order: u64, time_ns: i64) {
+    let mut id = [0x50; 16];
+    id[8..].copy_from_slice(&order.to_be_bytes());
+    let id = OutboxEventId::from_bytes(id).unwrap();
+    let k = OutboxEventKey {
+        partition: P,
+        commit_order: order,
+        event: id,
+    };
+    let e = OutboxEvent {
+        bytes_through: None,
+        id: id.as_bytes().to_vec(),
+        r#type: event_type(EventClass::AuditRequired),
+        time_ns,
+        partition: u32::from(P),
+        commit_order: order,
+        commit_id: Vec::new(),
+        policy_generation: 1,
+        trace_id: Vec::new(),
+        data: vec![1; 8],
+    };
+    mem.outbox.lock().unwrap().insert((P, order), (k, e));
+}
+
+fn cursor(mem: &Mem, consumer: &str, acked: u64) {
+    let c = ctx();
+    let key = OutboxConsumerKey {
+        consumer_id: consumer.into(),
+        partition: P,
+    }
+    .encode(&scope(&c))
+    .unwrap();
+    let mut body = Vec::new();
+    OutboxConsumer {
+        bytes_acked: None,
+        consumer_id: consumer.into(),
+        mandatory: true,
+        class_filter: Vec::new(),
+        max_evidence_version: 0,
+        acked_order: acked,
+        consumer_fence: 1,
+        updated_ns: 1,
+    }
+    .encode_body(&mut body)
+    .unwrap();
+    mem.rows.lock().unwrap().insert(key, (1, body));
+}
+
+fn retained(mem: &Mem) -> Vec<u64> {
+    mem.outbox
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|(p, _)| *p == P)
+        .map(|(_, o)| *o)
+        .collect()
+}
+
+fn trim(mem: &Mem, r: &Reclaimer, now_ns: i64) -> usize {
+    block_on(r.trim(mem, &ctx(), now_ns))
+}
+
+#[test]
+fn an_event_acked_by_every_mandatory_consumer_and_older_than_24_h_is_trimmed() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=3 {
+        event(&mem, o, OLD);
+    }
+    cursor(&mem, SEALER, 3);
+    cursor(&mem, RECLAIM_CONSUMER, 3);
+    assert_eq!(trim(&mem, &r, NOW), 3);
+    assert!(retained(&mem).is_empty());
+    assert_eq!((r.trimmed(), r.trim_held()), (3, 0));
+    // one commit, under its own marker
+    assert_eq!(mem.markers.lock().unwrap().len(), 1);
+    // a second pass has nothing to do and commits nothing
+    let _ = mem.counts();
+    assert_eq!(trim(&mem, &r, NOW), 0);
+    assert_eq!(mem.counts().1, 0);
+}
+
+#[test]
+fn an_event_unacked_by_any_mandatory_consumer_is_kept() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=3 {
+        event(&mem, o, OLD);
+    }
+    // reclaim passed all three, the sealer only the first
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 3);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(retained(&mem), vec![2, 3]);
+}
+
+#[test]
+fn an_event_inside_24_h_is_kept() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    event(&mem, 1, OLD);
+    event(&mem, 2, OLD);
+    event(&mem, 3, FRESH);
+    cursor(&mem, SEALER, 3);
+    cursor(&mem, RECLAIM_CONSUMER, 3);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    assert_eq!(retained(&mem), vec![3]);
+    assert_eq!(r.trim_held(), 0, "a fresh event is not held by anyone");
+}
+
+#[test]
+fn a_mandatory_consumer_that_lags_holds_the_trim_and_is_counted() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=4 {
+        event(&mem, o, OLD);
+    }
+    cursor(&mem, SEALER, 4);
+    cursor(&mem, RECLAIM_CONSUMER, 1);
+    assert_eq!(trim(&mem, &r, NOW), 1);
+    assert_eq!(retained(&mem), vec![2, 3, 4]);
+    assert_eq!(r.trim_held(), 1);
+    // object-io names the consumer that held it
+    let c = ctx();
+    let t = block_on(trim_outbox(
+        &mem,
+        &scope(&c),
+        P,
+        &MANDATORY_CONSUMERS,
+        crate::exec::audit_sealer::run_tests::bucket(),
+        NOW,
+        mint,
+    ))
+    .unwrap();
+    assert_eq!(t.trimmed, 0);
+    assert_eq!(t.held_by.as_deref(), Some(RECLAIM_CONSUMER));
+    // once it catches up, the rest goes
+    cursor(&mem, RECLAIM_CONSUMER, 4);
+    assert_eq!(trim(&mem, &r, NOW), 3);
+    assert!(retained(&mem).is_empty());
+}
+
+#[test]
+fn a_mandatory_consumer_with_no_cursor_row_holds_the_trim() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    event(&mem, 1, OLD);
+    cursor(&mem, SEALER, 1);
+    assert_eq!(trim(&mem, &r, NOW), 0);
+    assert_eq!(retained(&mem), vec![1]);
+    assert_eq!(r.trim_held(), 1);
+}
+
+#[test]
+fn nothing_is_trimmed_before_the_commit_clock_has_issued_a_time() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    event(&mem, 1, OLD);
+    cursor(&mem, SEALER, 1);
+    cursor(&mem, RECLAIM_CONSUMER, 1);
+    assert_eq!(trim(&mem, &r, i64::MIN), 0);
+    assert_eq!(retained(&mem), vec![1]);
+}
+
+#[test]
+fn an_optional_consumer_behind_a_trim_resets_to_the_first_retained_event() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=3 {
+        event(&mem, o, OLD);
+    }
+    event(&mem, 4, FRESH);
+    cursor(&mem, SEALER, 2);
+    cursor(&mem, RECLAIM_CONSUMER, 2);
+    assert_eq!(trim(&mem, &r, NOW), 2);
+    let c = ctx();
+    let s = scope(&c);
+    let mut t = block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+    // a consumer at 1 is behind the trimmed prefix (1..=2): MD_FEED_GAP, and the reset reads from order 3
+    let e = block_on(t.outbox_after(P, 1, MAX_OUTBOX_READ)).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_FEED_GAP);
+    let before = feed_gap_resets();
+    let rows = block_on(outbox_after_or_reset(
+        &mut t,
+        "test.optional",
+        P,
+        1,
+        MAX_OUTBOX_READ,
+    ))
+    .unwrap();
+    assert_eq!(
+        rows.iter().map(|(k, _)| k.commit_order).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    assert!(feed_gap_resets() > before);
+    // a consumer at the trim point reads on as before
+    let rows = block_on(t.outbox_after(P, 2, MAX_OUTBOX_READ)).unwrap();
+    assert_eq!(rows.len(), 2);
+    let _ = block_on(t.rollback());
+}
+
+/// Review HIGH-1: one trim transaction deletes at most `TRIM_BATCH` (255) events, so its write set with the marker
+/// stays within CP-019's `MAX_MUTATIONS` (256); the reclaimer's pass takes the rest in further transactions.
+#[test]
+fn one_trim_transaction_stays_within_the_mutation_bound_and_the_pass_takes_the_rest() {
+    let (mem, r) = (
+        Mem::default(),
+        Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY),
+    );
+    for o in 1..=600 {
+        event(&mem, o, OLD);
+    }
+    cursor(&mem, SEALER, 600);
+    cursor(&mem, RECLAIM_CONSUMER, 600);
+    let c = ctx();
+    let t = block_on(trim_outbox(
+        &mem,
+        &scope(&c),
+        P,
+        &MANDATORY_CONSUMERS,
+        crate::exec::audit_sealer::run_tests::bucket(),
+        NOW,
+        mint,
+    ))
+    .unwrap();
+    assert_eq!(t.trimmed, TRIM_BATCH as usize);
+    assert!(TRIM_BATCH < u32::from(nv_stx_metadata::authority::MAX_MUTATIONS));
+    let _ = mem.counts();
+    assert_eq!(trim(&mem, &r, NOW), 600 - TRIM_BATCH as usize);
+    assert!(retained(&mem).is_empty());
+    assert_eq!(mem.counts().1, 2, "two more transactions (255 + 90)");
+}

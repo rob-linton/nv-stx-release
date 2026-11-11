@@ -273,7 +273,8 @@ impl HostFacts {
 
 /// The host dependency a registry row's handler needs (S4-R4): exactly the operations whose agent handler answers
 /// `ERR_DEPENDENCY_UNAVAILABLE` when the packages store did not open (the upload routes, the trust update and, since
-/// S1.7 PR-2, the installation create).
+/// S1.7 PR-2, the installation create; since S2.2 task 5b, its update; since 5c, the staged-artifact removal; since
+/// 5d-a, the installation removal; since the revoke writer, the installation revoke).
 #[must_use]
 pub fn row_dependency(operation: &str) -> Option<HostDependency> {
     match operation {
@@ -282,8 +283,13 @@ pub fn row_dependency(operation: &str) -> Option<HostDependency> {
         | "system.plugin_packages.uploads.delete"
         | "system.plugin_packages.uploads.chunks.update"
         | "system.plugin_packages.uploads.complete"
+        | "system.plugin_packages.staged.delete"
         | "system.trust.update"
-        | "system.plugin_installations.create" => Some(HostDependency::PackagesStore),
+        | "system.plugin_installations.create"
+        | "system.plugin_installations.update"
+        | "system.plugin_installations.delete"
+        | "system.plugin_installations.revoke"
+        | "system.plugin_installations.get" => Some(HostDependency::PackagesStore),
         _ => None,
     }
 }
@@ -885,8 +891,9 @@ mod tests {
             .filter(|r| row_dependency(r.operation.0).is_some())
             .map(|r| r.operation.0)
             .collect();
-        // 7: S1.7 PR-2 adds system.plugin_installations.create
-        assert_eq!(named.len(), 7, "{named:?}");
+        // 7: S1.7 PR-2 adds system.plugin_installations.create; 8 and 9: S2.2 task 5b its update and its view;
+        // 10: 5c the staged-artifact removal; 11: 5d-a the installation removal; 12: the installation revoke
+        assert_eq!(named.len(), 12, "{named:?}");
         // the served document keeps an unavailable feature's operations (S4-R6)
         let doc = served_document().unwrap();
         assert_eq!(
@@ -971,10 +978,19 @@ mod tests {
             let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
             if matches!(r.class, RouteClass::Reserved { .. }) {
                 assert!(op.is_null(), "{} is Reserved", r.operation.0);
-            } else if matches!(r.class, RouteClass::LocalOnly) {
-                // served on agent.mgmt.local only: the network document has no operation for it (its path may still
-                // carry a network row of another method, as the console-binding item's GET beside its local DELETE)
-                assert!(op.is_null(), "{} is LocalOnly", r.operation.0);
+            } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
+                // served on agent.mgmt.local or agent.recovery.local only: the network document has no operation for
+                // it (its path may still carry a network row of another method, as the console-binding item's GET
+                // beside its local DELETE)
+                assert!(op.is_null(), "{} is LocalOnly or Recovery", r.operation.0);
+                if r.path_template.starts_with("/local/") {
+                    // a `/local/` path never appears in the network document at all
+                    assert!(
+                        doc["paths"].get(r.path_template).is_none(),
+                        "{}",
+                        r.operation.0
+                    );
+                }
             } else {
                 assert_eq!(op["operationId"], r.operation.0);
             }

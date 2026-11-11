@@ -5,7 +5,9 @@
 //! 1. decode (`ERR_MALFORMED_MESSAGE`);
 //! 2. the acceptance rule of item (c): the Lb role, the endpoint at its current generation, `ctx.scope` equal to the
 //!    endpoint's scope, the assignment (one uniform `AUZ_SERVICE_NOT_ASSIGNED`);
-//! 3. the selector `Current` only (`ERR_FEATURE_DISABLED`, OD-MD-29);
+//! 3. the selector: S4.6 slice 3a resolves every one. `Current` reads the head's current version, `Null` the head's
+//!    null version (on a never-versioned bucket that is the current version: the warp-mixed fix of 10 November 2026,
+//!    which #1705 first gated on an Unversioned BucketRecord), and `Id` the named version under this exact key;
 //! 4. the context guard kinds: `Folder` is `ERR_FEATURE_DISABLED`, an administrative kind or an `NsPolicy` stripe ≥ 16
 //!    `ERR_MALFORMED_MESSAGE`;
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
@@ -19,8 +21,9 @@ use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
-    ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey,
-    PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
+    BucketRecordKey, ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectTagsKey,
+    ObjectVersionKey, PolicyStripeKey, RecordDirectoryKey, STRIPES, StripeScope,
+    VersionReleaseRowKey,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -29,6 +32,7 @@ use nv_stx_metadata::lb_adapter::{
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
 use nv_stx_metadata::records::object_tags::ObjectTags;
+use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     EntryKind, ObjectHead, ObjectVersion, PolicyStripe, PublicVersionKind, VersionReleaseRow,
 };
@@ -64,7 +68,21 @@ async fn prime_resolve<P: PolicySnapshot>(
     // D37 item 3: owned keys, so no borrowing iterator is held across a read and the future stays `Send`; bounded by
     // MAX_POLICY_GUARDS (1,024)
     let guard_keys: Vec<PolicyGuardKey> = req.ctx.guards.pairs().map(|(k, _)| k.clone()).collect();
-    prime_object_read(snap, scope, req.bucket, key, None, &guard_keys, Vec::new()).await
+    // S4.6 slice 3a: a named version's rows are known up front; `Current` and `Null` go through the head
+    let generation = match req.version {
+        PublicVersionSelector::Id(t) => Some(t.generation()),
+        PublicVersionSelector::Current | PublicVersionSelector::Null => None,
+    };
+    prime_object_read(
+        snap,
+        scope,
+        req.bucket,
+        key,
+        generation,
+        &guard_keys,
+        Vec::new(),
+    )
+    .await
 }
 
 /// D37, S6.11: primes `snap` with what one object read reads before its manifest, in two batch rounds. Round 1 is the
@@ -222,7 +240,7 @@ where
     ///   stripe ≥ 16 (before any read).
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
-    /// - `ERR_FEATURE_DISABLED`: a selector other than `Current`, a `Folder` context guard (before any read); a
+    /// - `ERR_FEATURE_DISABLED`: a `Folder` context guard (before any read); a
     ///   manifest of more than one page, an assembly's parts included (OD-MD-29). A one-page assembly (multipart) root
     ///   resolves, its holders those of its parts' records, each part root verified through its entry (SEAM-04
     ///   `verify_part`); a part root that fails that check is `MD_VALUE_MALFORMED`.
@@ -243,10 +261,8 @@ where
         let req =
             wire::decode_resolve_read(request).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
         let scope = self.accept_context(peer, &req.ctx)?;
-        // SEAM-03 INV-MD-34 OD-MD-29: the skeleton resolves the current version only (versioning is a plugin, D37)
-        if req.version != PublicVersionSelector::Current {
-            return Err(disabled());
-        }
+        // S4.6 slice 3a: every selector resolves (versioning is the provider's to decide; reading a version is not);
+        // `build_plan` reads a named version under this exact key only (SEAM-02 INV-DM-06)
         screen_guards(&req.ctx)?;
         // SEAM-14 OD-AUZ-05: the token's expiry is on trusted time, never the local wall clock (lane nv-stx's A2 on #565)
         let now = self
@@ -292,22 +308,50 @@ where
     ) -> Result<LbReadPlan, MdError> {
         // (i) the context, at the snapshot's timestamp (SEAM-14 §3.11 step 3)
         self.check_context(snap, scope, &req.ctx).await?;
-        // (ii) the head: absent, or no current version, is the concealed answer (INV-MD-34, as `resolve`)
-        let head = read_record::<ObjectHead, _>(
-            snap,
-            ObjectHeadKey {
-                bucket: req.bucket,
-                key: key.clone(),
+        // (ii) the head: absent, or no selected version, is the concealed answer (INV-MD-34, as `resolve`). S4.6 slice
+        // 3a: `Null` selects the head's null version; a named version (`Id`) needs no head: its token is a candidate
+        // generation, read below under this request's own (scope, bucket, exact key), so a token copied from another
+        // key, bucket or namespace finds no version and is concealed alike (SEAM-02 INV-DM-06)
+        let generation = match req.version {
+            PublicVersionSelector::Id(t) => t.generation(),
+            PublicVersionSelector::Current | PublicVersionSelector::Null => {
+                let head = read_record::<ObjectHead, _>(
+                    snap,
+                    ObjectHeadKey {
+                        bucket: req.bucket,
+                        key: key.clone(),
+                    }
+                    .encode_in(scope)?,
+                )
+                .await?
+                .ok_or_else(concealed)?;
+                let selected = if req.version != PublicVersionSelector::Null {
+                    head.current
+                } else if !head.null_version.is_empty() {
+                    head.null_version
+                } else {
+                    // SEAM-03 INV-MD-34: a head written before slice 3a set `null_version` on a never-versioned bucket
+                    // (#1705's served case): there every version is the null version, so it is the current one. The
+                    // record is read in this snapshot; versioning never returns to Unversioned. On any other bucket
+                    // the empty null version stays concealed
+                    let record = read_record::<BucketRecord, _>(
+                        snap,
+                        BucketRecordKey { bucket: req.bucket }.encode_in(scope)?,
+                    )
+                    .await?
+                    .ok_or_else(concealed)?;
+                    if record.versioning == Versioning::Unversioned as i32 {
+                        head.current
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if selected.is_empty() {
+                    return Err(concealed());
+                }
+                InternalGenerationId::from_bytes(id16(&selected)?).map_err(|_| malformed())?
             }
-            .encode_in(scope)?,
-        )
-        .await?
-        .ok_or_else(concealed)?;
-        if head.current.is_empty() {
-            return Err(concealed());
-        }
-        let generation =
-            InternalGenerationId::from_bytes(id16(&head.current)?).map_err(|_| malformed())?;
+        };
         // (iii) the version: absent answers as `resolve` does (M3; INV-MD-34)
         let version = read_record::<ObjectVersion, _>(
             snap,
@@ -336,6 +380,17 @@ where
             .ok()
             .and_then(|c| release_state_from_code(c).ok())
             .ok_or_else(malformed)?;
+        // SEAM-03 INV-MD-34: S4.6 (the XO's fail-closed ruling, 9 November 2026): a version named by its token must be
+        // one a client can see. Only a `Versioned` version has a token; a null version's public ID is `null` (read
+        // through the head above), and a superseded null version is gone to clients while its rows await reclamation.
+        // So `Id(t)` naming a null version, current or superseded, is concealed exactly as an absent one (a version a
+        // DELETE removed has no row and is concealed above), never served
+        if matches!(req.version, PublicVersionSelector::Id(_))
+            && PublicVersionKind::try_from(version.public_version)
+                != Ok(PublicVersionKind::Versioned)
+        {
+            return Err(concealed());
+        }
         // M6: the public version from the stored kind; the ID derives from the generation
         let public_version = match PublicVersionKind::try_from(version.public_version) {
             Ok(PublicVersionKind::Versioned) => {

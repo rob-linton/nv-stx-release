@@ -1,7 +1,7 @@
 //! `cargo xtask check-layers` (SEAM-01 §3.3, §3.5, §3.6, §3.21; INV-WS-07, -08, -09, -17, -18, -19, -33, -40, -41).
 
 use crate::util::{Findings, map_rust_whitespace, read, strip_rust_noncode, walk};
-use crate::workspace::{DepKind, Pkg, Workspace};
+use crate::workspace::{Dep, DepKind, Pkg, Workspace};
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -24,6 +24,81 @@ pub struct Forbidden {
     /// Packages exempt from this rule.
     #[serde(default)]
     pub except: Vec<String>,
+    /// (0.77) The one optional edge the row admits: `package` may name a `to` crate only through an optional normal
+    /// dependency that `feature` alone enables, and only `grantees` may enable that feature (INV-WS-61's
+    /// feature-resolved form; `cargo xtask check-deps` checks the resolved graphs).
+    #[serde(default)]
+    pub optional_via: Option<OptionalVia>,
+}
+
+/// A `[[forbidden]]` row's admitted optional edge (SEAM-01 0.77).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionalVia {
+    /// The package whose optional edge is admitted.
+    pub package: String,
+    /// The one feature of `package` that enables the edge.
+    pub feature: String,
+    /// The only packages that may enable `package/feature`.
+    pub grantees: Vec<String>,
+}
+
+/// The features of `p` whose own list enables dependency `dep` (`dep:x`, `x/f`, `x?/f` or a bare `x`).
+fn features_enabling(p: &Pkg, dep: &str) -> BTreeSet<String> {
+    p.features
+        .iter()
+        .filter(|(_, vals)| {
+            vals.iter().any(|v| {
+                v.strip_prefix("dep:") == Some(dep)
+                    || v == dep
+                    || v.split_once('/')
+                        .is_some_and(|(d, _)| d.trim_end_matches('?') == dep)
+            })
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+/// Whether `q -> d` is the row's admitted optional edge: `q` is the named package, the edge is optional, and the named
+/// feature is the only feature that enables it.
+fn admitted_optional_edge(q: &Pkg, d: &Dep, v: &OptionalVia) -> bool {
+    q.name == v.package
+        && d.optional
+        && features_enabling(q, &d.name) == BTreeSet::from([v.feature.clone()])
+}
+
+/// The grant half of an `optional_via` row: no other feature of the package chains to the admitted feature, and no
+/// package but a grantee enables it on a normal or build edge or from its own `[features]`.
+fn check_optional_via_grant(ws: &Workspace, rule: &str, v: &OptionalVia, f: &mut Findings) {
+    if let Some(owner) = ws.pkgs.get(&v.package) {
+        for name in owner.features.keys().filter(|k| **k != v.feature) {
+            if feature_closure(owner, name).contains(&v.feature) {
+                f.err(format!(
+                    "{rule}: {}'s feature {name} enables {}, which only {:?} may enable",
+                    v.package, v.feature, v.grantees
+                ));
+            }
+        }
+    }
+    for p in ws
+        .pkgs
+        .values()
+        .filter(|p| p.name != v.package && !v.grantees.contains(&p.name))
+    {
+        let on_edge = p.deps.iter().any(|d| {
+            d.kind != DepKind::Dev && d.name == v.package && d.features.contains(&v.feature)
+        });
+        let in_features = p.features.values().flatten().any(|x| {
+            x.split_once('/')
+                .is_some_and(|(d, feat)| d.trim_end_matches('?') == v.package && feat == v.feature)
+        });
+        if on_edge || in_features {
+            f.err(format!(
+                "{rule}: {} enables {}/{}, which only {:?} may enable",
+                p.name, v.package, v.feature, v.grantees
+            ));
+        }
+    }
 }
 
 /// One `[kms-providers]` entry.
@@ -215,7 +290,7 @@ impl Layers {
             .find(|(_, v)| v.iter().any(|x| x == name))
             .map(|(k, _)| k.as_str())
     }
-    fn members(&self, sel: &str) -> Vec<String> {
+    pub(crate) fn members(&self, sel: &str) -> Vec<String> {
         match sel.strip_prefix('@') {
             Some(l) => self.layers.get(l).cloned().unwrap_or_default(),
             None => vec![sel.to_owned()],
@@ -335,7 +410,7 @@ fn rank(layer: &str) -> u8 {
     }
 }
 
-fn glob_match(pat: &str, name: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, name: &str) -> bool {
     match pat.strip_suffix('*') {
         Some(prefix) => name.starts_with(prefix),
         None => pat == name,
@@ -475,14 +550,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             }
         }
         if l6(layers, &p.name) {
-            for d in p.deps.iter().filter(|d| d.first_party) {
-                if d.name != "nv-stx-plugin-sdk" && d.name != "nv-stx-plugin-sdk-macros" {
-                    f.err(format!(
-                        "INV-WS-17: plugin {} depends on first-party {}",
-                        p.name, d.name
-                    ));
-                }
-            }
+            f.extend(check_plugin_purity(ws, p));
         }
     }
     // 3. cycles
@@ -510,6 +578,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_core_plugin_boundary(ws, layers));
     // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open (SEAM-16 CT-EXT-95)
     f.extend(check_cabi_prototype_absent(ws, layers));
+    // 4d''. the mgmt-tls-v1 reporting variant stays test tooling: no product package enables it (S0.19, XO 10 Nov 2026)
+    f.extend(check_mgmt_report_confined(ws));
     // 4d'. the local-development launch is compiled only for nv-stx-plugin (SEAM-16 §3.21; SEAM-01 §3.6, 1.0)
     f.extend(check_local_launch_confined(ws));
     f.extend(check_dev_gate_confined(ws));
@@ -769,6 +839,68 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
 
 fn l6(layers: &Layers, name: &str) -> bool {
     layers.layer_of(name) == Some("L6")
+}
+
+/// The only crates a plugin may name (INV-WS-17).
+const PLUGIN_DIRECT: [&str; 2] = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+/// The only first-party crates a plugin's graph may reach: the SDK and its runtime (the SDK depends on no internal
+/// crate, OD-WS-06's working assumption).
+const PLUGIN_REACHABLE: [&str; 3] = [
+    "nv-stx-plugin-sdk",
+    "nv-stx-plugin-sdk-macros",
+    "nv-stx-plugin-sdk-rt",
+];
+
+/// Plugin purity (CT-WS-12).
+/// - Every dependency of a plugin, of every kind (normal, build and dev; a proc macro is a normal edge), that is
+///   first-party or has an `nv-stx*` name from any source (a registry or git crate of that name included) is one of
+///   [`PLUGIN_DIRECT`], taken by path.
+/// - The first-party graph those reach over normal and build edges (what `cargo tree -e normal,build` prints; a
+///   dependency's dev edges are never linked) holds only [`PLUGIN_REACHABLE`]. A reached crate that is not a
+///   workspace package fails closed.
+fn check_plugin_purity(ws: &Workspace, p: &Pkg) -> Findings {
+    let mut f = Findings::default();
+    let internal = |d: &crate::workspace::Dep| d.first_party || d.name.starts_with("nv-stx");
+    let mut todo = Vec::new();
+    for d in p.deps.iter().filter(|d| internal(d)) {
+        if PLUGIN_DIRECT.contains(&d.name.as_str()) && d.first_party {
+            todo.push(d.name.clone());
+        } else {
+            f.err(format!(
+                "INV-WS-17: plugin {} depends on {} ({:?} edge); a plugin names only nv-stx-plugin-sdk and \
+                 nv-stx-plugin-sdk-macros, by path",
+                p.name, d.name, d.kind
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let Some(q) = ws.pkgs.get(&n) else {
+            f.err(format!(
+                "INV-WS-17: plugin {} reaches {n}, which is not a workspace package, so its graph cannot be checked",
+                p.name
+            ));
+            continue;
+        };
+        for d in q
+            .deps
+            .iter()
+            .filter(|d| d.kind != DepKind::Dev && internal(d))
+        {
+            if PLUGIN_REACHABLE.contains(&d.name.as_str()) && d.first_party {
+                todo.push(d.name.clone());
+            } else {
+                f.err(format!(
+                    "INV-WS-17: plugin {} reaches {} through {n} ({:?} edge); the SDK depends on no internal crate",
+                    p.name, d.name, d.kind
+                ));
+            }
+        }
+    }
+    f
 }
 
 /// One `include!` or `#[path]` site of a source file (SEAM-01 0.43, follow-up G).
@@ -1525,6 +1657,9 @@ pub fn check_allowlist_cycles(layers: &Layers) -> Findings {
 fn check_forbidden(ws: &Workspace, layers: &Layers) -> Findings {
     let mut f = Findings::default();
     for rule in &layers.forbidden {
+        if let Some(v) = &rule.optional_via {
+            check_optional_via_grant(ws, &rule.rule, v, &mut f);
+        }
         let froms: BTreeSet<String> = rule.from.iter().flat_map(|s| layers.members(s)).collect();
         for from in froms.iter().filter(|x| !rule.except.contains(x)) {
             let Some(p) = ws.pkgs.get(from) else { continue };
@@ -1538,6 +1673,14 @@ fn check_forbidden(ws: &Workspace, layers: &Layers) -> Findings {
             };
             for q in scope {
                 for d in q.deps.iter().filter(|d| d.kind == DepKind::Normal) {
+                    // SEAM-01 INV-WS-61: the admitted optional edge is checked by its grant and the resolved graphs
+                    if rule
+                        .optional_via
+                        .as_ref()
+                        .is_some_and(|v| admitted_optional_edge(q, d, v))
+                    {
+                        continue;
+                    }
                     if rule.to.iter().any(|t| glob_match(t, &d.name)) && d.name != *from {
                         let via = if q.name == *from {
                             String::new()
@@ -1705,20 +1848,85 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
     f
 }
 
+/// The feature of `nv-stx-identity` that compiles `tls::TlsProfile::MgmtTlsV1`, the `mgmt-tls-v1` reporting variant of
+/// `verify_negotiated` (S0.19 CT-ID-27 harness, XO condition of 10 November 2026).
+const MGMT_REPORT: &str = "mgmt-report";
+
+/// S0.19 (XO condition, 10 November 2026): the `mgmt-tls-v1` reporting variant accepts and reports a classical key
+/// exchange, so it is test tooling no product binary may select. No package other than `nv-stx-identity` enables
+/// `nv-stx-identity/mgmt-report` on a normal or build edge, or through any of its own features (`<dep>/mgmt-report` or
+/// `<dep>?/mgmt-report`, whatever the dependency key, so a renamed edge is caught too; no other package has a feature
+/// of that name). A dev-dependency edge is allowed: it never enters a release graph. And no other feature of
+/// `nv-stx-identity` itself chains to `mgmt-report` (a product edge enabling, say, `endpoint` would otherwise pull it
+/// in with no manifest naming it). Its own `[[example]]`/test `required-features` are not features and stay allowed.
+fn check_mgmt_report_confined(ws: &Workspace) -> Findings {
+    let mut f = Findings::default();
+    let forwards = |v: &str| {
+        v.strip_suffix(MGMT_REPORT)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    if let Some(id) = ws.pkgs.get("nv-stx-identity") {
+        for (feat, vals) in id.features.iter().filter(|(k, _)| *k != MGMT_REPORT) {
+            if vals.iter().any(|v| v == MGMT_REPORT || forwards(v)) {
+                f.err(format!(
+                    "S0.19 mgmt-report: nv-stx-identity feature `{feat}` enables {MGMT_REPORT}; the mgmt-tls-v1 \
+                     reporting variant stays a feature of its own, which no other feature enables"
+                ));
+            }
+        }
+    }
+    for p in ws.pkgs.values().filter(|p| p.name != "nv-stx-identity") {
+        if p.deps.iter().any(|d| {
+            d.name == "nv-stx-identity"
+                && d.kind != DepKind::Dev
+                && d.features.iter().any(|x| x == MGMT_REPORT)
+        }) {
+            f.err(format!(
+                "S0.19 mgmt-report: {} enables nv-stx-identity/{MGMT_REPORT} on its dependency edge; the mgmt-tls-v1 \
+                 reporting variant is test tooling (dev-dependencies and nv-stx-identity's own examples only)",
+                p.name
+            ));
+        }
+        for (feat, vals) in &p.features {
+            if vals.iter().any(|v| forwards(v)) {
+                f.err(format!(
+                    "S0.19 mgmt-report: {} feature `{feat}` enables nv-stx-identity/{MGMT_REPORT}; the mgmt-tls-v1 \
+                     reporting variant is test tooling (dev-dependencies and nv-stx-identity's own examples only)",
+                    p.name
+                ));
+            }
+        }
+    }
+    f
+}
+
 /// The feature of `nv-stx-extension` that compiles the local-development launch (SEAM-16 §3.21, SEAM-01 1.0).
 const LOCAL_LAUNCH: &str = "local-launch";
 /// The one package that may enable it (`dev --invoke`).
 const LOCAL_LAUNCH_HOLDER: &str = "nv-stx-plugin";
-/// WP-D1-07 task 2 t2b: the one service that may forward it, and only from a bed feature (`dev-worker`).
-const LOCAL_LAUNCH_BED_HOLDER: &str = "nv-stx-storage";
+/// The services that may forward it, each only from a feature whose closure reaches its bed feature (`dev-worker`):
+/// nv-stx-storage (WP-D1-07 task 2 t2b) and nv-stx-lb (S2.7, its put.admit gate; SEAM-16 OD-EXT-04 (a)).
+const LOCAL_LAUNCH_BED_HOLDERS: &[(&str, &str)] = &[
+    ("nv-stx-storage", "bed-config-source"),
+    ("nv-stx-lb", "bed-file-identity"),
+];
+
+/// The bed feature `name` may forward the local-development launch from, if it is a bed holder.
+fn local_launch_bed_feature(name: &str) -> Option<&'static str> {
+    LOCAL_LAUNCH_BED_HOLDERS
+        .iter()
+        .find(|(p, _)| *p == name)
+        .map(|(_, f)| *f)
+}
 
 /// SEAM-16 §3.21 "Local development launch" (SEAM-01 §3.6, 1.0): `SpawnPlan::local_dev` runs a worker with no
 /// namespace, mount, uid map or cgroup, so it is compiled only into nv-stx-plugin. No package but nv-stx-plugin
 /// enables `nv-stx-extension/local-launch`, on a normal or build edge or through a feature forward (`<dep>/…` or
 /// `<dep>?/…`, any dependency key), and no other feature of `nv-stx-extension` chains to it (the services enable
-/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. One exception (WP-D1-07
-/// task 2 t2b): nv-stx-storage may forward it from a feature whose closure includes `bed-config-source` (its
-/// `dev-worker`, the supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
+/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. The exceptions
+/// ([`LOCAL_LAUNCH_BED_HOLDERS`]): nv-stx-storage may forward it from a feature whose closure includes
+/// `bed-config-source`, and nv-stx-lb from one whose closure includes `bed-file-identity` (each its `dev-worker`, the
+/// supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
 fn check_local_launch_confined(ws: &Workspace) -> Findings {
     let mut f = Findings::default();
     let forwards = |v: &str| {
@@ -1749,29 +1957,35 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
         }
         for (feat, vals) in &p.features {
             if vals.iter().any(|v| forwards(v)) {
-                let bed_only = p.name == LOCAL_LAUNCH_BED_HOLDER
-                    && feat != "default"
-                    && feat != "generic"
-                    && feature_closure(p, feat).contains(DEV_GATE_BED_FEATURE);
+                let bed_only = local_launch_bed_feature(&p.name).is_some_and(|bed| {
+                    feat != "default" && feat != "generic" && feature_closure(p, feat).contains(bed)
+                });
                 if !bed_only {
                     f.err(format!(
                         "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
-                         {LOCAL_LAUNCH_HOLDER} may, and {LOCAL_LAUNCH_BED_HOLDER} from a {DEV_GATE_BED_FEATURE} \
-                         feature",
-                        p.name
+                         {LOCAL_LAUNCH_HOLDER} may, and a bed holder ({}) from its bed feature",
+                        p.name,
+                        LOCAL_LAUNCH_BED_HOLDERS
+                            .iter()
+                            .map(|(p, b)| format!("{p}: {b}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
             }
         }
     }
-    // the bed holder's release sets never reach the forward through another feature
-    if let Some(p) = ws.pkgs.get(LOCAL_LAUNCH_BED_HOLDER) {
+    // a bed holder's release sets never reach the forward through another feature
+    for (holder, _) in LOCAL_LAUNCH_BED_HOLDERS {
+        let Some(p) = ws.pkgs.get(*holder) else {
+            continue;
+        };
         for root in ["default", "generic"] {
             if p.features.contains_key(root) && feature_closure(p, root).iter().any(|v| forwards(v))
             {
                 f.err(format!(
-                    "SEAM-16 §3.21: {LOCAL_LAUNCH_BED_HOLDER}'s `{root}` feature set enables \
-                     nv-stx-extension/{LOCAL_LAUNCH}; the local-development launch stays out of every release graph"
+                    "SEAM-16 §3.21: {holder}'s `{root}` feature set enables nv-stx-extension/{LOCAL_LAUNCH}; the \
+                     local-development launch stays out of every release graph"
                 ));
             }
         }
@@ -6934,11 +7148,54 @@ mod tests {
             f.has("SEAM-16 §3.21: nv-stx-storage's `default` feature set enables"),
             "{f:?}"
         );
-        let mut lb = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
-        lb.name = "nv-stx-lb".into();
-        let f = check_local_launch_confined(&ws(vec![lb]));
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): lb is a bed holder too, from a feature whose closure reaches bed-file-identity
+        let bed_lb = |feat: &str, vals: &[&str]| {
+            let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+            p.features.insert("bed-file-identity".into(), vec![]);
+            p.features
+                .insert(feat.into(), vals.iter().map(|v| (*v).into()).collect());
+            p
+        };
+        // PRESERVE: lb's dev-worker, through bed-file-identity
+        let ok = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        assert!(check_local_launch_confined(&ws(vec![ok])).ok());
+        // DENY: an lb feature that does not reach its bed feature, and lb's `default` naming it
+        for (feat, vals) in [
+            ("dev-worker", vec!["nv-stx-extension/local-launch"]),
+            (
+                "default",
+                vec!["bed-file-identity", "nv-stx-extension/local-launch"],
+            ),
+        ] {
+            let f = check_local_launch_confined(&ws(vec![bed_lb(feat, &vals)]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-lb feature `{feat}` enables"
+                )),
+                "{feat}: {f:?}"
+            );
+        }
+        let mut reach = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        reach
+            .features
+            .insert("generic".into(), vec!["dev-worker".into()]);
+        let f = check_local_launch_confined(&ws(vec![reach]));
         assert!(
-            f.has("SEAM-16 §3.21: nv-stx-lb feature `dev-worker` enables"),
+            f.has("SEAM-16 §3.21: nv-stx-lb's `generic` feature set enables"),
+            "{f:?}"
+        );
+        // DENY: a service that is no bed holder, with storage's shape
+        let mut kms = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        kms.name = "nv-stx-kms".into();
+        let f = check_local_launch_confined(&ws(vec![kms]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-kms feature `dev-worker` enables"),
             "{f:?}"
         );
         // DENY: nv-stx-extension's own `full` chaining to it
@@ -7048,23 +7305,95 @@ mod tests {
         }
     }
 
+    /// CT-WS-12 plugin purity (WP-D2-01 §3). DENY: a plugin's normal path edge to nv-stx-kernel, its build edge to
+    /// nv-stx-types, its dev edge to nv-stx-testkit, a registry crate named nv-stx-kernel (not a path), and an SDK
+    /// crate that itself reaches nv-stx-types (the `cargo tree | grep` check). PRESERVE: the SDK's real shape, the
+    /// plugin -> sdk + macros, sdk -> sdk-rt + macros, sdk-rt -> prost, with a dev edge of the SDK left unfollowed.
     #[test]
     fn ct_ws_12_plugin_purity() {
+        let plugin = |deps: &[&str], kind: DepKind| {
+            let mut p = test_pkg("nv-stx-cp-007-validator", meta(Some("process")), deps);
+            for d in &mut p.deps {
+                if !PLUGIN_DIRECT.contains(&d.name.as_str()) {
+                    d.kind = kind;
+                }
+            }
+            p
+        };
+        let sdk = |extra: &[&str]| {
+            let mut deps = vec!["nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"];
+            deps.extend_from_slice(extra);
+            test_pkg("nv-stx-plugin-sdk", json!({}), &deps)
+        };
+        let mut rt = test_pkg("nv-stx-plugin-sdk-rt", json!({}), &["prost"]);
+        rt.deps[0].first_party = false;
+        let macros = test_pkg("nv-stx-plugin-sdk-macros", json!({}), &[]);
+        let purity = |pkgs: Vec<Pkg>| {
+            let w = ws(pkgs);
+            check_plugin_purity(&w, &w.pkgs["nv-stx-cp-007-validator"])
+        };
+        let direct = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+        let base = || vec![sdk(&[]), rt.clone(), macros.clone()];
+        // PRESERVE: the real shape passes, and the SDK's own dev edge to an internal crate is not followed
+        let mut sdk_dev = sdk(&["nv-stx-testkit"]);
+        sdk_dev.deps[2].kind = DepKind::Dev;
+        let mut pkgs = vec![sdk_dev, rt.clone(), macros.clone()];
+        pkgs.push(plugin(&direct, DepKind::Normal));
+        let f = purity(pkgs);
+        assert!(f.ok(), "{f:?}");
+        // DENY: each direct kind
+        for (dep, kind) in [
+            ("nv-stx-kernel", DepKind::Normal),
+            ("nv-stx-types", DepKind::Build),
+            ("nv-stx-testkit", DepKind::Dev),
+        ] {
+            let mut pkgs = base();
+            pkgs.push(plugin(&[direct[0], direct[1], dep], kind));
+            let f = purity(pkgs);
+            assert!(
+                f.has(&format!("depends on {dep} ({kind:?} edge)")),
+                "{dep}: {f:?}"
+            );
+        }
+        // DENY: an nv-stx-* name from a registry, not a path, is still refused
+        let mut squat = plugin(&[direct[0], direct[1], "nv-stx-kernel"], DepKind::Normal);
+        squat.deps[2].first_party = false;
+        let mut pkgs = base();
+        pkgs.push(squat);
+        assert!(purity(pkgs).has("depends on nv-stx-kernel"));
+        // DENY: the SDK reaching an internal crate (normal or build edge) taints every plugin
+        for kind in [DepKind::Normal, DepKind::Build] {
+            let mut bad_sdk = sdk(&["nv-stx-types"]);
+            bad_sdk.deps[2].kind = kind;
+            let f = purity(vec![
+                bad_sdk,
+                rt.clone(),
+                macros.clone(),
+                plugin(&direct, DepKind::Normal),
+            ]);
+            assert!(
+                f.has("reaches nv-stx-types through nv-stx-plugin-sdk"),
+                "{f:?}"
+            );
+        }
+        // DENY: a reached crate that is not a workspace package fails closed
+        let f = purity(vec![
+            sdk(&[]),
+            macros.clone(),
+            plugin(&direct, DepKind::Normal),
+        ]);
+        assert!(f.has("reaches nv-stx-plugin-sdk-rt, which is not a workspace package"));
+        // and the rule is wired into check() for every L6 package
         let l = layers();
-        let bad = ws(vec![test_pkg(
-            "nv-stx-cp-007-validator",
-            meta(Some("process")),
-            &["nv-stx-kernel"],
-        )]);
-        let mut f = only_edges(&bad, &l);
-        f.extend(check(&bad, &l));
-        assert!(f.has("nv-stx-kernel"));
-        let good = ws(vec![test_pkg(
-            "nv-stx-cp-007-validator",
-            meta(Some("process")),
-            &["nv-stx-plugin-sdk"],
-        )]);
-        assert!(only_edges(&good, &l).ok());
+        let mut pkgs = base();
+        pkgs.push(plugin(
+            &[direct[0], direct[1], "nv-stx-kernel"],
+            DepKind::Normal,
+        ));
+        assert!(
+            check(&ws(pkgs), &l)
+                .has("INV-WS-17: plugin nv-stx-cp-007-validator depends on nv-stx-kernel")
+        );
     }
 
     #[test]
@@ -8812,16 +9141,112 @@ mod tests {
         assert!(f.has("kernel feature object"));
     }
 
-    /// A temporary package directory with `files` written (path relative to it, text).
-    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-23-g-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+    /// A temporary package directory with `files` written (path relative to it, text). The package is `pkg/` inside a
+    /// directory of this run's own, so its parent (where a test puts an out-of-package target such as `elsewhere.rs`)
+    /// is private to the run: never the shared temp root, where another lane's run on the same builder could write or
+    /// delete the same name mid-test.
+    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> PkgDir {
+        let root = RunDir::new(&format!("nvstx-ct-ws-23-g-{tag}"));
+        let path = root.0.join("pkg");
         for (rel, text) in files {
-            let p = d.join(rel);
+            let p = path.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
         }
-        d
+        PkgDir { _root: root, path }
+    }
+
+    /// A directory this run created (`create_dir`, which fails on an existing path, so it is never another run's) and
+    /// the only path it ever removes: on drop, its own stored path, never one derived from a parent.
+    struct RunDir(PathBuf);
+
+    /// The suffix counter of [`RunDir::new`] (one per process).
+    static RUN_DIR_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    impl RunDir {
+        /// A fresh directory under the temp root. A leftover of an earlier process with the same pid (pid wrap on a
+        /// long-lived builder /tmp) is never adopted or removed: the next suffix is tried, up to 64 times, then it fails.
+        fn new(prefix: &str) -> RunDir {
+            for _ in 0..64 {
+                let n = RUN_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let p = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return RunDir(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", p.display()),
+                }
+            }
+            panic!(
+                "no free {prefix}-{}-<n> under the temp root in 64 tries",
+                std::process::id()
+            )
+        }
+
+        fn create(p: PathBuf) -> RunDir {
+            std::fs::create_dir(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            RunDir(p)
+        }
+    }
+
+    impl Drop for RunDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A `pkg_dir` package: `pkg/` inside its own `RunDir`, removed with it.
+    struct PkgDir {
+        _root: RunDir,
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for PkgDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl PkgDir {
+        /// The package path for a caller that keeps it past this value (stored in a `Pkg`): the run directory is then
+        /// left in place (still private to the run, never the temp root), as these callers did before.
+        fn keep(self) -> PathBuf {
+            std::mem::ManuallyDrop::new(self).path.clone()
+        }
+    }
+
+    impl AsRef<Path> for PkgDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    /// A leftover directory with the next suffix (an earlier process with the same pid) is skipped, neither adopted
+    /// nor removed, and `new` still returns a fresh directory (review M1 of #1904).
+    #[test]
+    fn ct_ws_23_run_dir_skips_a_leftover_name() {
+        let prefix = "nvstx-ct-ws-23-g-wrap";
+        let next = RUN_DIR_N.load(std::sync::atomic::Ordering::Relaxed);
+        // the leftovers are this test's own directories (create, never adopt), removed by their own drop
+        let leftovers: Vec<RunDir> = (next..next + 4)
+            .map(|n| {
+                RunDir::create(
+                    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id())),
+                )
+            })
+            .collect();
+        let fresh = RunDir::new(prefix);
+        assert!(fresh.0.is_dir());
+        assert!(leftovers.iter().all(|l| l.0 != fresh.0 && l.0.is_dir()));
+    }
+
+    /// DENY: a `RunDir` never adopts an existing directory, the shared temp root included: creating one there panics
+    /// before a `RunDir` exists, so nothing is owned and nothing is removed.
+    #[test]
+    #[should_panic(expected = "File exists")]
+    fn ct_ws_23_run_dir_never_adopts_an_existing_directory() {
+        // ManuallyDrop: even if creation ever succeeded, this RunDir must never drop and remove the temp root
+        let _never_dropped = std::mem::ManuallyDrop::new(RunDir::create(std::env::temp_dir()));
     }
 
     /// What `check-layers` reports for `entry` of a package at `dir` (SEAM-01 0.43): the follow refusals plus the
@@ -8903,8 +9328,37 @@ mod tests {
             let e = scan_with_includes(&d, entry, true);
             assert!(e.iter().any(|x| x.contains(needle)), "{entry}: {e:?}");
         }
-        let _ = std::fs::remove_file(&elsewhere);
-        let _ = std::fs::remove_dir_all(&d);
+        // `d`'s RunDir removes the package and `elsewhere.rs` with it on drop
+    }
+
+    /// The out-of-package target of CT-WS-23 is private to the run. Two lanes' runs share one builder and one temp
+    /// root, and the target once sat at `<temp root>/elsewhere.rs`, where another run's cleanup deleted it mid-test
+    /// (the refusal then read "names no readable file"). Deleting that shared name, as another run does, must leave
+    /// this run's target and its "reaches outside the package" refusal untouched.
+    #[test]
+    fn ct_ws_23_out_of_package_target_is_private_to_the_run() {
+        let d = pkg_dir(
+            "private",
+            &[(
+                "src/outside.rs",
+                "#[path = \"../../elsewhere.rs\"]\nmod m;\n",
+            )],
+        );
+        let parent = d.parent().unwrap();
+        assert_ne!(
+            parent,
+            std::env::temp_dir().as_path(),
+            "the package's parent is the shared temp root"
+        );
+        let elsewhere = parent.join("elsewhere.rs");
+        // never the shared name another lane's run writes and deletes (this test touches nothing outside its RunDir)
+        assert_ne!(elsewhere, std::env::temp_dir().join("elsewhere.rs"));
+        std::fs::write(&elsewhere, "fn clean() {}\n").unwrap();
+        let e = scan_with_includes(&d, "src/outside.rs", true);
+        assert!(
+            e.iter().any(|x| x.contains("reaches outside the package")),
+            "{e:?}"
+        );
     }
 
     /// PRESERVE: a clean included file, an out-of-package `#[path]` from test code, `include_str!` of text naming the
@@ -10375,6 +10829,76 @@ mod tests {
         }
     }
 
+    /// S0.19 (XO condition, 10 November 2026), DENY: a fixture manifest enabling `nv-stx-identity/mgmt-report` is
+    /// refused on a normal edge, a build edge, a plain, weak or renamed feature forward, and through a chain from
+    /// another nv-stx-identity feature.
+    #[test]
+    fn mgmt_report_enabled_by_a_product_manifest_is_refused() {
+        let edge = ws(vec![test_pkg(
+            "nv-stx-lb",
+            meta(None),
+            &["nv-stx-identity/endpoint,mgmt-report"],
+        )]);
+        let f = check_mgmt_report_confined(&edge);
+        assert!(
+            f.has("S0.19 mgmt-report: nv-stx-lb enables nv-stx-identity/mgmt-report on its dependency edge"),
+            "{f:?}"
+        );
+        let mut build = test_pkg("nv-stx-agent", meta(None), &["nv-stx-identity/mgmt-report"]);
+        build.deps[0].kind = DepKind::Build;
+        let f = check_mgmt_report_confined(&ws(vec![build]));
+        assert!(
+            f.has("S0.19 mgmt-report: nv-stx-agent enables nv-stx-identity/mgmt-report"),
+            "build edge: {f:?}"
+        );
+        for fwd in [
+            "nv-stx-identity/mgmt-report",
+            "nv-stx-identity?/mgmt-report",
+            "id?/mgmt-report",
+        ] {
+            let mut p = test_pkg("nv-stx-storage", meta(None), &["nv-stx-identity"]);
+            p.features.insert("default".into(), vec![fwd.into()]);
+            let f = check_mgmt_report_confined(&ws(vec![p]));
+            assert!(
+                f.has("S0.19 mgmt-report: nv-stx-storage feature `default` enables"),
+                "{fwd}: {f:?}"
+            );
+        }
+        let mut id = service_from_manifest(
+            "nv-stx-identity",
+            include_str!("../../../crates/nv-stx-identity/Cargo.toml"),
+        );
+        id.features
+            .insert("endpoint".into(), vec![MGMT_REPORT.into()]);
+        let lb = test_pkg("nv-stx-lb", meta(None), &["nv-stx-identity/endpoint"]);
+        let f = check_mgmt_report_confined(&ws(vec![id, lb]));
+        assert!(
+            f.has("S0.19 mgmt-report: nv-stx-identity feature `endpoint` enables mgmt-report"),
+            "chain: {f:?}"
+        );
+    }
+
+    /// S0.19 (XO condition, 10 November 2026), ALLOW: the real tree passes (nv-stx-identity declares `mgmt-report`
+    /// and its crypto-probe example requires it), and a dev-dependency edge enabling it is allowed.
+    #[test]
+    fn mgmt_report_real_tree_and_dev_edge_pass() {
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let id = real.pkgs.get("nv-stx-identity").expect("nv-stx-identity");
+        assert!(
+            id.features.contains_key(MGMT_REPORT),
+            "harness: the real feature is parsed"
+        );
+        let f = check_mgmt_report_confined(&real);
+        assert!(f.ok(), "the real tree: {f:?}");
+        let mut dev = test_pkg(
+            "nv-stx-scenarios",
+            meta(None),
+            &["nv-stx-identity/mgmt-report"],
+        );
+        dev.deps[0].kind = DepKind::Dev;
+        assert!(check_mgmt_report_confined(&ws(vec![dev])).ok());
+    }
+
     /// CT-WS-60 R1, erasure coding (operator, 3 November 2026: "erasure coding is a plugin"): no EC or Galois-field
     /// library in the core or named by a data service; CP-012 keeps its own, and storage reaches it only through CP-012.
     #[test]
@@ -10610,6 +11134,121 @@ mod tests {
             "{f:?}"
         );
         assert!(!f.has("nv-stx-journal"), "{f:?}");
+    }
+
+    /// CT-WS-61, the admitted optional edge (SEAM-01 0.77; nv-stx's OK of 10 November 2026): the kernel names
+    /// `nv-stx-journal` only optionally, under `audit-spool` alone, and only nv-stx-storage enables that feature.
+    /// PRESERVE: lb and storage over such a kernel pass, and storage may enable it. DENY: a non-optional kernel edge,
+    /// a second kernel feature naming the journal, a kernel feature chaining to `audit-spool`, a non-grantee (lb, or a
+    /// crate in its closure) enabling it on an edge or from its `[features]`; storage's direct edge still fails.
+    #[test]
+    fn ct_ws_61_kernel_journal_edge_only_through_storage_audit_spool() {
+        let l = layers();
+        let row = l
+            .forbidden
+            .iter()
+            .find(|r| r.rule == "INV-WS-61")
+            .expect("the INV-WS-61 row");
+        let v = row.optional_via.as_ref().expect("the row's optional_via");
+        assert_eq!(
+            (
+                v.package.as_str(),
+                v.feature.as_str(),
+                v.grantees.as_slice()
+            ),
+            (
+                "nv-stx-kernel",
+                "audit-spool",
+                ["nv-stx-storage".to_owned()].as_slice()
+            )
+        );
+        let journal = || test_pkg("nv-stx-journal", meta(None), &[]);
+        let kernel = |optional: bool, extra: &[(&str, &[&str])]| {
+            let mut k = test_pkg("nv-stx-kernel", meta(None), &["nv-stx-journal"]);
+            k.deps[0].optional = optional;
+            k.features.insert(
+                "audit-spool".into(),
+                vec!["buffers".into(), "dep:nv-stx-journal".into()],
+            );
+            k.features.insert("buffers".into(), vec![]);
+            for (name, vals) in extra {
+                k.features.insert(
+                    (*name).into(),
+                    vals.iter().map(|s| (*s).to_owned()).collect(),
+                );
+            }
+            k
+        };
+        let run = |pkgs: Vec<Pkg>| check_forbidden(&ws(pkgs), &l);
+        // PRESERVE
+        let f = run(vec![
+            test_pkg("nv-stx-storage", meta(None), &["nv-stx-kernel/audit-spool"]),
+            test_pkg("nv-stx-lb", meta(None), &["nv-stx-kernel/buffers"]),
+            kernel(true, &[]),
+            journal(),
+        ]);
+        assert!(f.ok(), "{f:?}");
+        // DENY: the edge is not optional
+        let f = run(vec![
+            test_pkg("nv-stx-lb", meta(None), &["nv-stx-kernel"]),
+            kernel(false, &[]),
+            journal(),
+        ]);
+        assert!(
+            f.has("INV-WS-61: nv-stx-lb must never depend on nv-stx-journal (via nv-stx-kernel)"),
+            "{f:?}"
+        );
+        // DENY: a second kernel feature names the journal
+        let f = run(vec![
+            test_pkg("nv-stx-lb", meta(None), &["nv-stx-kernel"]),
+            kernel(true, &[("journal-too", &["dep:nv-stx-journal"])]),
+            journal(),
+        ]);
+        assert!(
+            f.has("INV-WS-61: nv-stx-lb must never depend on nv-stx-journal (via nv-stx-kernel)"),
+            "{f:?}"
+        );
+        // DENY: a kernel feature chains to audit-spool
+        let f = run(vec![
+            kernel(true, &[("default", &["audit-spool"])]),
+            journal(),
+        ]);
+        assert!(
+            f.has("INV-WS-61: nv-stx-kernel's feature default enables audit-spool"),
+            "{f:?}"
+        );
+        // DENY: lb enables it on its edge; a crate in lb's closure enables it from its [features]
+        let f = run(vec![
+            test_pkg("nv-stx-lb", meta(None), &["nv-stx-kernel/audit-spool"]),
+            kernel(true, &[]),
+            journal(),
+        ]);
+        assert!(
+            f.has("INV-WS-61: nv-stx-lb enables nv-stx-kernel/audit-spool"),
+            "{f:?}"
+        );
+        let mut via = test_pkg("nv-stx-object-io", meta(None), &["nv-stx-kernel"]);
+        via.features
+            .insert("spool".into(), vec!["nv-stx-kernel/audit-spool".into()]);
+        let f = run(vec![via, kernel(true, &[]), journal()]);
+        assert!(
+            f.has("INV-WS-61: nv-stx-object-io enables nv-stx-kernel/audit-spool"),
+            "{f:?}"
+        );
+        // DENY: the grant never admits storage's own direct edge
+        let f = run(vec![
+            test_pkg(
+                "nv-stx-storage",
+                meta(None),
+                &["nv-stx-journal", "nv-stx-kernel/audit-spool"],
+            ),
+            kernel(true, &[]),
+            journal(),
+        ]);
+        assert!(
+            f.has("INV-WS-61: nv-stx-storage must never depend on nv-stx-journal"),
+            "{f:?}"
+        );
     }
 
     /// CT-WS-62 (SEAM-01 0.46; SEAM-02 0.27 INV-DM-32): the source half of the MintToken seal.
@@ -10978,7 +11617,7 @@ mod tests {
                 walked.push((rel, text));
             }
         }
-        (d, walked)
+        (d.keep(), walked)
     }
 
     /// The CT-WS-64 finding text for `at` (from the repository root), as `proc_self_reader_findings` writes it.
@@ -11523,7 +12162,7 @@ mod tests {
     /// (`test_pkg` has no source directory; plan-check L5).
     fn src_pkg(name: &str, tag: &str, files: &[(&str, &str)]) -> Pkg {
         let mut p = test_pkg(name, meta(None), &[]);
-        p.dir = pkg_dir(&format!("ws63-{tag}"), files);
+        p.dir = pkg_dir(&format!("ws63-{tag}"), files).keep();
         p
     }
 
@@ -12001,7 +12640,7 @@ mod tests {
             "nv-stx-verifier",
             include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
         );
-        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]);
+        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]).keep();
         let topology = src_pkg(
             "nv-stx-topology",
             "p-topology",

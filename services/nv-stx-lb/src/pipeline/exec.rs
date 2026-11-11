@@ -158,9 +158,18 @@ pub(crate) struct PutMetadata {
     user_metadata: Vec<px::UserMetadataEntry>,
     /// S4.6, `PutTarget` field 7: the tag set, ascending by key; empty for none (zero wire bytes).
     tags: Vec<px::Tag>,
+    /// S4.6 slice 3, `PutTarget` field 8: the holder's writer-lock token (210 bytes) the capability's io names; empty
+    /// for none (zero wire bytes).
+    lock_token: Vec<u8>,
 }
 
 impl PutMetadata {
+    /// S4.6 slice 3: the writer-lock token a whole PutObject presents, after `check_plaintext` (`None`: none).
+    pub(crate) fn with_lock_token(mut self, token: Option<Zeroizing<Vec<u8>>>) -> PutMetadata {
+        self.lock_token = token.map(|t| t.to_vec()).unwrap_or_default();
+        self
+    }
+
     /// S4.6: the PutObject's `x-amz-tagging` set, as CP-021's `tagging::put_tagging` parsed, bounded and sorted it.
     pub(crate) fn with_tags(mut self, tags: Vec<(Vec<u8>, Vec<u8>)>) -> PutMetadata {
         self.tags = tags
@@ -168,6 +177,12 @@ impl PutMetadata {
             .map(|(key, value)| px::Tag { key, value })
             .collect();
         self
+    }
+
+    /// What `put.admit` sees of the PUT (S2.7): its `Content-Type` (empty for none) and its `x-amz-meta-*` entries,
+    /// sorted by name, never the tags or the body (SEAM-16 INV-EXT-32).
+    pub(crate) fn gate_view(&self) -> (&[u8], &[px::UserMetadataEntry]) {
+        (&self.content_type, &self.user_metadata)
     }
 
     /// From CP-021's parse (SEAM-07 `PutArgs`). CP-021 has already bounded both and refused over-bound metadata
@@ -191,6 +206,7 @@ impl PutMetadata {
                 .unwrap_or_default(),
             user_metadata,
             tags: Vec::new(),
+            lock_token: Vec::new(),
         }
     }
 
@@ -222,6 +238,8 @@ impl PutMetadata {
                     value: t.value.clone(),
                 })
                 .collect(),
+            // a COPY's destination write presents no lock token (owed; CP-021 refuses one on a COPY)
+            lock_token: Vec::new(),
         }
     }
 }
@@ -641,6 +659,7 @@ impl<T> core::ops::Deref for Picked<'_, T> {
 impl<T> Drop for Picked<'_, T> {
     fn drop(&mut self) {
         self.load.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        nv_stx_runtime::placement::leave();
     }
 }
 
@@ -743,6 +762,8 @@ impl<T> ExecPool<T> {
                 )
                 .is_ok()
             {
+                // Quiet placement (SEAM-19 §3.10): one relay in flight more (a no-op when it is off)
+                nv_stx_runtime::placement::enter();
                 return Picked {
                     member: member.current(),
                     load,
@@ -765,6 +786,11 @@ impl ExecClient {
     /// The session's exec facts (the capability holder, the keys).
     pub(crate) fn peer(&self) -> &ExecPeer {
         &self.peer
+    }
+
+    /// (S4.6 slice 3c) The session negotiated `f` (SEAM-08 §3.6: both peers offered it).
+    pub(crate) fn negotiated(&self, f: nv_stx_rpc::features::Feature) -> bool {
+        self.session.features().contains(f)
     }
 
     /// Takes the session's one exec slot as `wait` says ([`SlotWait`]) and returns it with the header the operation
@@ -1063,6 +1089,8 @@ impl ExecClient {
             content_type: metadata.content_type,
             user_metadata: metadata.user_metadata,
             tags: metadata.tags,
+            // S4.6 slice 3: the token the capability's io fingerprint names; storage compares the two before opening it
+            lock_token: metadata.lock_token,
         });
         self.begin_stream(
             h,
@@ -1623,15 +1651,17 @@ impl ExecClient {
 
     /// One key DELETE of `target.generation`, the current version the lb resolved (XO ruling R2): reserve, then a
     /// unary `Dispatch` whose only answer is `Completed`. The pilot never replays it: a lost session or a deadline is a
-    /// retryable refusal, and the client's retry resolves again.
+    /// retryable refusal, and the client's retry resolves again. `Some` is the delete marker's version (S4.6 slice 2),
+    /// which the machine checked is SEAM-02 text.
     pub(crate) async fn delete(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
         target: px::DeleteTarget,
-    ) -> Result<(), ExecFail> {
+    ) -> Result<Option<Vec<u8>>, ExecFail> {
         let op = Operation::delete(h.scope.clone(), target.generation.clone());
-        // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
+        // nv-stx6 #739 LOW-2: the generation it was dispatched for, and a public version only with a delete marker (the
+        // machine's checks)
         match self
             .unary(
                 h,
@@ -1642,7 +1672,7 @@ impl ExecClient {
             )
             .await?
         {
-            px::outcome::Kind::Committed(_) => Ok(()),
+            px::outcome::Kind::Committed(o) => Ok(o.delete_marker.then_some(o.public_version_id)),
             _ => Err(internal("a DELETE Completed outside its shape")),
         }
     }
@@ -1668,7 +1698,32 @@ impl ExecClient {
             .await?
         {
             px::outcome::Kind::Committed(_) => Ok(()),
-            _ => Err(internal("a tag write Completed outside its shape")),
+            // a write's answer is Committed only; a LegalHoldDone never stands in for it
+            _ => Err(internal("a metadata write Completed outside its shape")),
+        }
+    }
+
+    /// (S4.6 Object Lock slice 1) One GetObjectLegalHold of `target.generation`: reserve (read), then a unary
+    /// `Dispatch` whose only answer is `LegalHoldDone` naming that generation; `true` for a hold ON.
+    pub(crate) async fn legal_hold_read(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<bool, ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::LegalHold(done) => Ok(done.status == px::LEGAL_HOLD_ON),
+            _ => Err(internal("a legal-hold read Completed outside its shape")),
         }
     }
 
@@ -1774,7 +1829,14 @@ impl ExecClient {
         let h = &held.header;
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
-        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
+        // S4.6 Object Lock slice 1: a GetObjectLegalHold is a read, paid from a Read grant (storage refuses a Write one)
+        let class = match &target {
+            px::target_identity::Kind::Metadata(m) if m.op == px::METADATA_OP_GET_LEGAL_HOLD => {
+                OP_CLASS_READ
+            }
+            _ => OP_CLASS_WRITE,
+        };
+        let grant = self.reserve(h, &mut op, class, 0).await?;
         let mut stream = Owned(
             self.dispatch(h, parts, target, grant, false, 0).await?,
             None,
@@ -3296,6 +3358,21 @@ mod peer_fail_tests {
                 err::ERR_RESERVE_EXHAUSTED
             );
         }
+    }
+
+    /// S2.7 card step B (10 November 2026): storage refused a PUT with `FAILED` carrying `EXT_HOOK_DENIED` (its
+    /// `put.admit` gate's veto) and the client saw `403 AccessDenied` with no `x-nv-stx-error-code`. The lb keeps the
+    /// carried code, so CP-021 renders it (its exposed list, `ct_s3_49_error_code_header_names_only_exposed_codes`):
+    /// the code is the gate's, and its S3 answer is the authorization denial's 403 without being that code.
+    #[test]
+    fn a_gate_veto_keeps_ext_hook_denied() {
+        let f = peer_fail(
+            RpcStatus::Failed,
+            carried(nv_stx_errors::ext::EXT_HOOK_DENIED.get()),
+            "refused",
+        );
+        assert_eq!(f.code, nv_stx_errors::ext::EXT_HOOK_DENIED);
+        assert_eq!(s3(f.code), (s3(nv_stx_errors::auz::AUZ_DENIED).0, 403));
     }
 }
 

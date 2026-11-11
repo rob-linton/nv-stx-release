@@ -11,6 +11,8 @@
 //! [`profile`]); local verbs ignore profiles.
 //! WP-D1-14 adds the console authority's `console devices list` (SEAM-23 §3.23; [`console`]), through a console
 //! profile or `--authority console --pin`.
+//! WP-D2-05 task 2 adds `grant create|revoke` ([`s3`]): a bucket owner's destination grant over S3 (SigV4), not the
+//! management API.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
@@ -20,8 +22,11 @@ mod core_update;
 mod development;
 mod local;
 mod profile;
+// WP-D1-18 slice 1a: `recovery policy set|show` over agent.mgmt.local
+mod recovery;
 mod remote;
 mod reprovision;
+mod s3;
 mod sys;
 
 use std::io::Write;
@@ -74,6 +79,10 @@ fn main() -> ExitCode {
     if let Some(argv) = argv.as_deref().filter(|a| reprovision::is_reprovision(a)) {
         return ExitCode::from(reprovision::cli(argv, &mut stdout, &mut stderr));
     }
+    // WP-D1-18 slice 1a: `recovery policy set|show`, agent.mgmt.local only (no remote form)
+    if let Some(argv) = argv.as_deref().filter(|a| recovery::is_recovery(a)) {
+        return ExitCode::from(recovery::cli(argv, &mut stdout, &mut stderr));
+    }
     // WP-D0-05 S1.5 PR-2: `node claim` and `node claim-info` are the agent.mgmt.local path, and (WP-D1-01 S2.1)
     // `console unregister`
     if let Some(argv) = argv.as_deref().filter(|a| local::is_local(a)) {
@@ -84,6 +93,10 @@ fn main() -> ExitCode {
                 ExitCode::from(remote::EXIT_USAGE)
             }
         };
+    }
+    // WP-D2-05 task 2: `grant create|revoke`, an S3 request to the bucket's endpoint (no management API, no profile)
+    if let Some(argv) = argv.as_deref().filter(|a| s3::is_grant(a)) {
+        return ExitCode::from(s3::cli(argv, &mut stdout, &mut stderr));
     }
     // S1.6 task 7: the profile verbs, or a remote command with its profile applied; the environment is read only here
     let env = |k: &str| std::env::var_os(k);

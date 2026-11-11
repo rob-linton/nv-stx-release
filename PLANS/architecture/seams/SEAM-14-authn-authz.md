@@ -2596,6 +2596,53 @@ Derived data, retrieval and context caches (AUZ rules; mechanisms in SEAM-16 and
 | Platform-derived cache entries carry broker-issued provenance a caller cannot strip or convert into a direct-entry grant; opaque external tensors default to private session scope | FPC §5 L92 [ARCH] |
 | Dataset pins are retention references, not preserved ACLs; each read/preparation step enforces current rights; source references never cross namespaces | FPC §6 L106 [ARCH] |
 
+#### 3.16.1 Outbox scan grant (storage-internal, no principal)
+
+[PROPOSED] (S6.25 (F) rulings 1-3 of the SEAM-14 owner, nv-stx7, 9-10 November 2026; on main through #1745 at
+ab7a80547, row text nv-stx7's)
+
+- `OutboxScanGrant` is a sealed type in `nv_stx_types::context`, built only with the kernel seal (the
+  `RequestContext::mint` pattern) and re-exported as `nv_stx_kernel::authority::OutboxScanGrant`. It is never a
+  `RequestContext` and never a `PrincipalKind`, so no authorization, capability, KMS or data path takes it. Its fields
+  are private; it has no public constructor, is not `Clone` and not serialisable; its `Debug` prints the namespace and
+  epoch only.
+- It is minted only under the kernel feature `outbox-scan-mint`, whose only enabler is nv-stx-storage (SEAM-01
+  `[kernel-features]`); on main storage enables it only through `bed-config-source`, whose committed feed is its one
+  caller. The mint reads the live view: the instance must be an admitted storage instance now, its admission service
+  the issuer, and the namespace `Active`. Otherwise the refusal is `ScopeMismatch` (concealed), or `StaleGeneration`
+  for a stale admission.
+- It is revalidated before every page: the namespace epoch and policy generation must be unchanged and the namespace
+  still `Active`. Otherwise the namespace's scan stops and the grant is dropped; it is never widened.
+- It stamps no principal. Logs and audit name the storage service instance (`minted_by`) as the actor.
+- Two metadata purposes come from the one grant (SEAM-03 owns the scope type and the family gate,
+  `crates/nv-stx-metadata/src/scope_gate.rs`):
+  - `ScopePurpose::OutboxScan` (`MetadataScope::for_outbox_scan`), read-only: the grant namespace's outbox partitions
+    (`0x70`) and every feed consumer's cursor row (`0x72`) in that namespace.
+  - `ScopePurpose::FeedDelivery` (`MetadataScope::for_feed_delivery`), built per page only after that page's
+    revalidation and never stored. It admits those reads; get and put of Job `0x82` and `JobIdempotencyIndex` `0x86`;
+    `JobQueueIndex` `0x83` as a job row, delete included; compare-and-set of the feed's own consumer cursor rows,
+    forward only from the value read on the same page; reads (never writes or deletes) of `BucketRecord` `0x03` and
+    `ObjectVersion` `0x11` (ruling 2, so a grant delivery builds the same event as a live one); and `PublicationMarker`
+    `0x16` only as the commit's own marker in a transaction that also wrote an admitted row. It also admits get and
+    range reads (never writes) of `PluginBinding` `0x80` (#1359, WP-D1-07 task 3 part 2), so a grant delivery
+    follows the same binding plan as a live one. The gate cannot narrow by bucket, so it admits every `0x80` row of
+    the grant's namespace, not only the event bucket's; delivery reads only the event bucket's binding head and rows
+    (SEAM-03 §3.3, "The outbox-grant purposes as built").
+  - Under either purpose every other family, any outbox write or delete, lock-ahead, guards, fenced reads, `resolve`
+    and read snapshots are `MD_SCOPE_VIOLATION`, checked at the one typed-op choke point before the store is asked.
+  - `MetadataScope::principal()` returns `Option`; a caller that needs a principal (CP-019 `bucket_admin`) refuses a
+    grant scope.
+- A job enqueued under a grant equals one enqueued on the live path field by field (no principal, nothing set from
+  the grant). The index feed (`0x50`/`0x51` writes) stays commit-driven, outside both purposes; its idle-gap latency is
+  a named residual.
+- Residual (#1745 review M4, kept MED by the owner's ruling of 10 November 2026): in the bed,
+  `RecoveryLive::admission` returns the local admission, so the mint's "admitted now" check cannot fail there (main's
+  `mint_recovery_context` has the same gap). The epoch and policy-generation checks still bind the grant. The product
+  exec path (P3) must read the live admission view, so a revoked or expired storage admission refuses the mint.
+- Tests (CT rows when numbered): the ruling's (a)-(j), the job-equality test, and the family × purpose × op table test
+  against a hand-written allow-list; `bucket_admin` refuses a grant scope (deny) while a principal scope still works
+  (allow).
+
 ### 3.17 Additional denials and step-up from security signals
 
 [ARCH] `SecuritySignalSource`, `RuntimePolicyAdvisor` and `EnforcementProposal` give scoped observations and
@@ -3876,4 +3923,9 @@ follow the same append-only rule.
 | 1.0 | 8 November 2026 | #1099 (B3, lane nv-stx7, owner text): §3.15 after the holder verification table, step 6 for an unresolved `Current` GET (storage re-reads every carried `policy_guards` pair in the held snapshot it resolves in, `HeldSnapshot::guards_current`, `check_context`'s rules; a moved or unknown guard is `AUZ_STALE_GENERATION` and the lb evicts its cached decision; a failed read `AUZ_DEPENDENCY_UNAVAILABLE`; the resolved paths unchanged); Issuer K1 "An unresolved `Current` read" (`ObjectRead` with no `read_generation`, step 5 compares the generation only when bound, the holder pins its step-6 resolve, single use, the token binds [0, u64::MAX) and never `range_spec` (served range in `HeadConfirm.served`), K8 applies, a cached decision is redone uncached on `STALE_GENERATION`). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | #1140 (q40 B, lane nv-stx7): INV-AUZ-29 gains the operator's lease rule as an [ARCH] amendment citing q40 B (7 November 2026, 17:56 AEDT), in q40 B's words only ("a storage-local version-head cache with lease invalidation; writers revoke in-commit; a cached guard decision never outlives a revocation"), plus a [PROPOSED] sentence pointing to SEAM-03 INV-MD-62's #1140 clauses (i)-(iv). Clarified in place at 1.0. |
 | 1.0 | 8 November 2026 | #1330 (lane nv-stx4): §3.9 lists the console roles `console.admin` and `console.read-only`; §3.19 "Console administrator roles" states the owners' four conditions (the role byte on every `0xC002` write, legacy = admin, unknown = nothing; explicit read flags, deny by default; the role read live at every request, `AUZ_DENIED`; last-admin lockout and the `con.*` role-change audit owed with the first role-change route) and the rollback note (an older console fails closed on the role byte). No new INV, CT, OD or error code; clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1669 (WP-D2-05 task 2 PR-1): §3.16 "DestinationGrant as built": the body is SEAM-03 family `0x44`, pilot `schema_id` `0x0321`; release-digest named until PluginBinding, `folder_prefix` reserved; `covers()` fails closed in the order `Revoked`, `Expired`, `OtherBucket`, `OtherRelease`, `NoAction`, and an unknown state never decodes. INV-AUZ-29: the q40 B lease rule covers cached views of mutable records, every SEAM-03 leased family (operator ruling q52, 8 November 2026), as SEAM-03 INV-MD-62 now states. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1545 (CT-AUZ-15): §3.9's delegation rule states the implemented condition direction. Every condition of the granter's covering delegable binding must appear on the new binding; otherwise the grant refuses with `ConditionsDropped` → `AUZ_ESCALATION_REJECTED`, which the earlier "condition set is not a subset" wording read inverted. The role's bindable scope kind (`system_only`, a data role only at `Prefix`) is recorded as owed (#1545 review M1). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1545 (CT-AUZ-15, `nv_stx_auth::rbac::may_grant`): §3.9 delegation "As built" names the code's rule numbering 1-6 (`Escalation`) and the precedence within rule 6, the covering-binding check, as built: `NonDelegableSource` > `WiderScope` > `ConditionsDropped` > `ActionsNotCovered` (the fallback). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 9 November 2026 | Merged #1682 (WP-D2-05 task 2 PR-2): §3.10 action map row Create/RevokeDestinationGrant (56, 57) → `nvstx:CreateDestinationGrant` / `nvstx:RevokeDestinationGrant` on the bucket target, on `OWNER_BUCKET_ACTIONS` and owner-pinned in CP-018; §3.16 "DestinationGrant writes as built": owner only (deny `NotOwner`, `OwnerUnknown`, `ActionNotPermitted`), a create writes one `0x44` grant for the context's bucket (`Active`, generation 1, `nvstx:derived.create`, storage-minted ID), a revoke sets `Revoked` and advances the generation, another bucket's grant is concealed as absent, a revoked grant stays as it is (INV-AUZ-36). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110 (SEAM-14 owner nv-stx7's S6.25 (F) rulings 1-3, 9-10 November 2026; code on main through #1745, ab7a80547). New §3.16.1 "Outbox scan grant (storage-internal, no principal)": the sealed, kernel-minted `OutboxScanGrant` (never a `RequestContext` or `PrincipalKind`; feature `outbox-scan-mint`, storage only), its live-view mint and per-page revalidation, no principal (actor `minted_by`), and the two metadata purposes `OutboxScan` and `FeedDelivery` with their family sets as ruled (SEAM-03 owns the scope type and gate, §3.3), plus `FeedDelivery`'s get and range reads of `PluginBinding` 0x80 (#1359, 362aca993), namespace-wide because the gate cannot narrow by bucket. Residual #1745 M4 recorded. No new INV, CT or OD; clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

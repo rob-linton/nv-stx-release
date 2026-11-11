@@ -47,6 +47,9 @@ pub(crate) struct Values {
     net: Net,
     #[serde(default)]
     runtime_dir: Option<String>,
+    /// Quiet placement (SEAM-19 §3.10, fragment 1.0-15); absent = off.
+    #[serde(default)]
+    placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
@@ -78,6 +81,110 @@ pub(crate) struct Values {
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     #[serde(default)]
     cuobject: Option<CuObject>,
+    /// S2.7 (bed only, `dev-worker` builds): the plugin worker the lb's supervisor runs PutObject's `put.admit` on.
+    #[cfg(feature = "dev-worker")]
+    #[serde(default)]
+    dev_worker: Option<DevWorkerValues>,
+    /// WP-D3-20 task 1 (bed only, XO GO; the stage-meter bed-key precedent): this lb's SEAM-18 producer assignment, a
+    /// stand-in for the installed telemetry assignment (SEAM-03 `0x11`) that the product path does not have yet.
+    /// Absent: no producer is built and nothing is counted (SEAM-25 owner ruling B2). Refused outside a dev trust
+    /// domain at load.
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    metering: Option<Metering>,
+}
+
+/// `[dev_worker]` (bed only, `dev-worker` builds; S2.7, SEAM-16 OD-EXT-04 (a)): the plugin worker executable the lb's
+/// worker supervisor starts under the local-development launch (SEAM-16 §3.21, never isolation evidence), and the
+/// release digest its bytes must have. Absent: the zero-plugin gate. Present: every PutObject runs `put.admit` on that
+/// worker before its Dispatch and its first body byte; a worker that cannot run refuses the PUT (INV-EXT-18). The
+/// shape of nv-stx-storage's table, with the lb's own slots.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevWorkerValues {
+    /// The worker executable (an SDK worker binary); absolute.
+    exe: String,
+    /// The worker's scratch directory; absolute.
+    scratch: String,
+    /// The SHA-256 of `exe`'s bytes: 64 lower-case hex digits.
+    release_digest: String,
+    /// An lb worker slot uid (OD-EXT-04 (a), [1065536, 1069631]). Present: the worker runs as
+    /// `nvstx-lbworker@<slot_uid>.service`, started through systemd and the polkit rule `51-nv-stx-lbworker.rules`
+    /// (SEAM-16 §12.2), not under the local-development launch, and `scratch` is not used. Absent: the
+    /// local-development launch. A storage slot is refused.
+    #[serde(default)]
+    slot_uid: Option<u32>,
+}
+
+/// The validated `[dev_worker]` table.
+#[cfg(feature = "dev-worker")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevWorkerConfig {
+    /// The worker executable.
+    pub(crate) exe: PathBuf,
+    /// The worker's scratch directory.
+    pub(crate) scratch: PathBuf,
+    /// The digest the executed bytes must have.
+    pub(crate) release_digest: [u8; 32],
+    /// The lb worker slot of the systemd unit route; `None` is the local-development launch.
+    pub(crate) slot: Option<nv_stx_config::worker_slots::LbSlotUid>,
+}
+
+/// The validated `[dev_worker]` table: absolute paths, a 64-digit lower-case hex digest and, if any, an lb slot.
+#[cfg(feature = "dev-worker")]
+fn dev_worker(v: Option<DevWorkerValues>) -> Result<Option<DevWorkerConfig>, LbConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let (exe, scratch) = (PathBuf::from(v.exe), PathBuf::from(v.scratch));
+    if !exe.is_absolute() || !scratch.is_absolute() {
+        return Err(field(
+            "dev_worker",
+            "exe and scratch must be absolute paths",
+        ));
+    }
+    let lower = v
+        .release_digest
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    let release_digest = hex32(&v.release_digest).filter(|_| lower).ok_or(field(
+        "dev_worker",
+        "release_digest must be 64 lower-case hex digits",
+    ))?;
+    let slot = match v.slot_uid {
+        None => None,
+        Some(uid) => Some(
+            nv_stx_config::worker_slots::LbSlotUid::new(uid).ok_or(field(
+                "dev_worker",
+                "slot_uid must be an lb worker slot uid (SEAM-16 OD-EXT-04 (a))",
+            ))?,
+        ),
+    };
+    Ok(Some(DevWorkerConfig {
+        exe,
+        scratch,
+        release_digest,
+        slot,
+    }))
+}
+
+/// WP-D3-20 task 1: `metering.producer_id` (the canonical `tp_` text of a SEAM-02 `ProducerId`, minted by the bed's
+/// seed tool from OS entropy, never derived) and `metering.producer_index` (the SEAM-18 index, 0-65535).
+#[cfg(feature = "bed-file-identity")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metering {
+    producer_id: String,
+    producer_index: u32,
+}
+
+/// The validated `metering` table.
+#[cfg(feature = "bed-file-identity")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeteringConfig {
+    /// The SEAM-18 `ProducerId` of this lb's `LbRelay` producer.
+    pub(crate) producer_id: nv_stx_types::id::ProducerId,
+    /// Its SEAM-18 index on the node.
+    pub(crate) producer_index: u16,
 }
 
 /// RDMA R2: `cuobject.device` (the RDMA device name, 1-64 bytes), `cuobject.port` (1-255) and `cuobject.gid_index`
@@ -403,6 +510,8 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// Quiet placement (SEAM-19 §3.10); `None` = off.
+    pub(crate) placement: Option<nv_stx_config::placement::QuietPlacement>,
     /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
     pub(crate) storage_rpc_rel: &'static str,
     /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
@@ -433,6 +542,12 @@ pub(crate) struct LbConfig {
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
     pub(crate) cuobject: Option<nv_stx_cuobject_rdma::Config>,
+    /// S2.7: the supervised `put.admit` worker (`dev_worker`), if any.
+    #[cfg(feature = "dev-worker")]
+    pub(crate) dev_worker: Option<DevWorkerConfig>,
+    /// WP-D3-20 task 1: the bed's producer assignment (`metering`), if any.
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) metering: Option<MeteringConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -757,7 +872,31 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             c.gid_index,
         )),
     };
+    #[cfg(feature = "dev-worker")]
+    let dev_worker = dev_worker(v.dev_worker)?;
+    #[cfg(feature = "bed-file-identity")]
+    let metering = match v.metering {
+        None => None,
+        Some(m) => {
+            // SEAM-25 INV-BIL-30: the ProducerId is taken as assigned, a canonical SEAM-02 `tp_` ID, never derived
+            let producer_id =
+                nv_stx_types::id::ProducerId::parse_text(&m.producer_id).map_err(|_| {
+                    field(
+                        "metering.producer_id",
+                        "must be a canonical ProducerId (tp_ + 26 base32)",
+                    )
+                })?;
+            let producer_index = u16::try_from(m.producer_index)
+                .map_err(|_| field("metering.producer_index", "must be 0-65535"))?;
+            Some(MeteringConfig {
+                producer_id,
+                producer_index,
+            })
+        }
+    };
+    let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(LbConfig {
+        placement,
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
             interface,
@@ -786,10 +925,31 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
+        #[cfg(feature = "dev-worker")]
+        dev_worker,
+        #[cfg(feature = "bed-file-identity")]
+        metering,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
     })
+}
+
+/// A refused `placement` table as the field refusal it is (exit 78).
+fn placement_refused(e: nv_stx_config::placement::PlacementError) -> LbConfigError {
+    use nv_stx_config::placement::PlacementError as P;
+    match e {
+        P::TunableWithoutCpus => field(
+            "placement",
+            "quiet_threshold_count and quiet_settle_ms need quiet_cpus",
+        ),
+        P::BadCpuList => field(
+            "placement.quiet_cpus",
+            "must be an ascending, non-overlapping CPU list (a-b,c) below 1024, at most 64 bytes",
+        ),
+        P::BadThreshold => field("placement.quiet_threshold_count", "must be 1-1024"),
+        P::BadSettle => field("placement.quiet_settle_ms", "must be 10-60000"),
+    }
 }
 
 /// 64 lowercase hex digits as 32 bytes (the envelope's `release`, already checked by nv-stx-config).

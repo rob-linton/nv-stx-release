@@ -29,7 +29,7 @@ pub mod context;
 pub mod decision;
 pub mod prepublish;
 
-pub use context::{CandidateContext, CommittedEvent, MetadataContext};
+pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
 pub use nv_stx_plugin_sdk_macros::{config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use prepublish::PrePublish;
@@ -61,6 +61,14 @@ pub type EventFn = fn(&CommittedEvent) -> Result<(), Reason>;
 /// indeterminate); `Err` is a typed author error with a bounded reason, which the broker never reads as success.
 pub type CandidateFn = fn(&CandidateContext) -> Result<PrePublish, Reason>;
 
+/// The signature of a `put.inspect` gate: one window of the PUT's body in, a decision out (WP-D2-03 task 3). A
+/// `Decision::Continue` says nothing about bytes the gate was not shown.
+pub type InspectFn = fn(&WindowContext<'_>) -> Decision;
+
+/// The signature of a `multipart.part-ready` gate: one UploadPart in, a decision out (WP-D2-03 task 3). A
+/// `Decision::Continue` covers this part only, never the assembled object.
+pub type PartFn = fn(&PartContext) -> Decision;
+
 /// Runs a worker with the given hooks; `plugin!` calls it from `main`.
 pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
     nv_stx_plugin_sdk_rt::main_with(hooks, entry)
@@ -88,12 +96,33 @@ macro_rules! plugin {
 /// Used by the code `#[hook]` generates; not part of the author API.
 #[doc(hidden)]
 pub mod __private {
-    use crate::{CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, MetadataContext};
+    use crate::{
+        CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, InspectFn, MetadataContext,
+        PartContext, PartFn, WindowContext,
+    };
     pub use nv_stx_plugin_sdk_rt::Handler;
     pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
     pub use nv_stx_plugin_sdk_rt::proto::{
-        CandidateInput, CommittedInput, Decision as WireDecision, MetadataInput, WorkerError,
+        CandidateInput, CommittedInput, Decision as WireDecision, InspectInput, MetadataInput,
+        PartInput, StreamWindow, WorkerError,
     };
+
+    /// Runs the typed `multipart.part-ready` gate `f` on one part and returns the wire decision. The parameter type
+    /// pins the handler signature, as for [`dispatch`].
+    pub fn dispatch_part(input: &PartInput, f: PartFn) -> WireDecision {
+        f(&PartContext::from_input(input)).to_proto()
+    }
+
+    /// Runs the typed `put.inspect` gate `f` on one window and returns the wire decision. The parameter type pins
+    /// the handler signature, as for [`dispatch`].
+    pub fn dispatch_inspect(
+        input: &InspectInput,
+        window: &StreamWindow,
+        bytes: &[u8],
+        f: InspectFn,
+    ) -> WireDecision {
+        f(&WindowContext::from_input(input, window, bytes)).to_proto()
+    }
 
     /// Runs the typed `object.pre-publish` gate `f` on a candidate input: `Ok` becomes its checked wire answer (a
     /// proposal outside the SDK bounds becomes a typed error), `Err` a typed author error carrying the reason. The
@@ -127,6 +156,9 @@ pub mod __private {
 /// What plugin authors import.
 pub mod prelude {
     pub use crate::decision::{Decision, Reason};
-    pub use crate::{CandidateContext, CommittedEvent, HookEntry, MetadataContext, PrePublish};
+    pub use crate::{
+        CandidateContext, CommittedEvent, HookEntry, MetadataContext, PartContext, PrePublish,
+        WindowContext,
+    };
     pub use crate::{Config, config, hook};
 }

@@ -21,8 +21,10 @@ use proc_macro::{Delimiter, TokenStream, TokenTree};
 const SEAM_VERSION: &str = "1.0";
 
 /// The hooks the worker runtime serves, with their SEAM-16 §3.9 codes.
-const SUPPORTED: [(&str, u16); 8] = [
+const SUPPORTED: [(&str, u16); 10] = [
     ("put.admit", 0x0001),
+    ("put.inspect", 0x0002),
+    ("multipart.part-ready", 0x0004),
     ("object.pre-publish", 0x0006),
     ("object.committed", 0x0008),
     ("get.admit", 0x0009),
@@ -39,6 +41,14 @@ const OBSERVERS: [&str; 1] = ["object.committed"];
 /// The supported hooks whose handler is a candidate gate (`fn(&CandidateContext) -> Result<PrePublish, Reason>`,
 /// WP-D2-02 slice 1).
 const CANDIDATE_GATES: [&str; 1] = ["object.pre-publish"];
+
+/// The supported hooks whose handler is a window gate (`fn(&WindowContext) -> Decision`, WP-D2-03 task 3): a
+/// streaming hook served one window per invocation.
+const INSPECTORS: [&str; 1] = ["put.inspect"];
+
+/// The supported hooks whose handler is a part gate (`fn(&PartContext) -> Decision`, WP-D2-03 task 3): a sync gate
+/// on one UploadPart that, in M1, declares no byte access.
+const PART_GATES: [&str; 1] = ["multipart.part-ready"];
 
 /// Every catalogued hook name (SEAM-16 §3.9), for a precise diagnostic.
 const CATALOGUED: [&str; 27] = [
@@ -104,7 +114,8 @@ fn validate(name: &str) -> Result<u16, String> {
         Err(format!(
             "#[hook(\"{name}\")]: catalogued, but this SDK runtime serves only the synchronous metadata gates \
              (put.admit, get.admit, get.prepare, mutation.admit, head.admit, list.admit), the candidate gate \
-             object.pre-publish and the observer object.committed"
+             object.pre-publish, the window gate put.inspect, the part gate multipart.part-ready and the observer \
+             object.committed"
         ))
     } else {
         Err(format!("#[hook(\"{name}\")]: not a SEAM-16 §3.9 hook name"))
@@ -154,6 +165,27 @@ fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
              pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
              hook: {name:?}, code: {code:#06x}, \
              handler: ::nv_stx_plugin_sdk::__private::Handler::Candidate(adapter) }}; }}"
+        )
+    } else if INSPECTORS.contains(&name.as_str()) {
+        format!(
+            "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
+             fn adapter(input: &::nv_stx_plugin_sdk::__private::InspectInput, \
+                 window: &::nv_stx_plugin_sdk::__private::StreamWindow, bytes: &[u8]) \
+                 -> ::nv_stx_plugin_sdk::__private::WireDecision {{ \
+                 ::nv_stx_plugin_sdk::__private::dispatch_inspect(input, window, bytes, super::{fn_name}) }} \
+             pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
+             hook: {name:?}, code: {code:#06x}, \
+             handler: ::nv_stx_plugin_sdk::__private::Handler::Inspect(adapter) }}; }}"
+        )
+    } else if PART_GATES.contains(&name.as_str()) {
+        format!(
+            "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
+             fn adapter(input: &::nv_stx_plugin_sdk::__private::PartInput) \
+                 -> ::nv_stx_plugin_sdk::__private::WireDecision {{ \
+                 ::nv_stx_plugin_sdk::__private::dispatch_part(input, super::{fn_name}) }} \
+             pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
+             hook: {name:?}, code: {code:#06x}, \
+             handler: ::nv_stx_plugin_sdk::__private::Handler::Part(adapter) }}; }}"
         )
     } else {
         format!(
@@ -217,20 +249,34 @@ mod tests {
     fn supported_hooks_are_catalogued_sync_metadata_gates_or_async_observers() {
         for (name, code) in SUPPORTED {
             let d = HookId::from_name(name).map(HookId::descriptor);
-            // an observer is an async hook (it never gates); every other supported hook is a sync metadata gate
+            // an observer is an async hook (it never gates); an inspector a streaming hook over granted windows;
+            // every other supported hook is a sync gate that reads no bytes
             let observer = OBSERVERS.contains(&name);
+            let inspector = INSPECTORS.contains(&name);
+            let part = PART_GATES.contains(&name);
             assert!(
                 d.is_some_and(|d| d.id.code() == code
                     && d.subscribable
                     && if observer {
                         d.mode == DispatchMode::Async
+                    } else if inspector {
+                        d.mode == DispatchMode::Streaming && d.byte_access.may_read_bytes()
+                    } else if part {
+                        // a mode per declaration (sync gate or async, §3.9.1), whose catalogue allows part windows;
+                        // the M1 handler is the sync declaration and is shown none
+                        d.mode == DispatchMode::Declared
                     } else {
                         d.mode == DispatchMode::Sync && !d.byte_access.may_read_bytes()
                     }),
                 "{name} {code:#06x}"
             );
         }
-        for name in OBSERVERS.iter().chain(CANDIDATE_GATES.iter()) {
+        for name in OBSERVERS
+            .iter()
+            .chain(CANDIDATE_GATES.iter())
+            .chain(INSPECTORS.iter())
+            .chain(PART_GATES.iter())
+        {
             assert!(SUPPORTED.iter().any(|(n, _)| n == name), "{name}");
         }
     }
@@ -248,7 +294,10 @@ mod tests {
         assert_eq!(validate("object.committed"), Ok(0x0008));
         assert_eq!(validate("object.pre-publish"), Ok(0x0006));
         assert!(validate("get.completed").is_err_and(|e| e.contains("catalogued")));
-        assert!(validate("put.inspect").is_err_and(|e| e.contains("catalogued")));
+        assert_eq!(validate("put.inspect"), Ok(0x0002));
+        assert_eq!(validate("multipart.part-ready"), Ok(0x0004));
+        assert!(validate("multipart.initiated").is_err_and(|e| e.contains("catalogued")));
+        assert!(validate("get.inspect").is_err_and(|e| e.contains("catalogued")));
         assert!(validate("put.amdit").is_err_and(|e| e.contains("not a SEAM-16")));
         assert!(validate("").is_err());
     }

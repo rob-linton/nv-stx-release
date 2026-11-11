@@ -40,9 +40,14 @@ bed-file-identity = [
   "nv-stx-identity/bed-files",
   "dep:rustls-webpki",
 ]
+# S2.7 (SEAM-16 OD-EXT-04 (a); WP-D1-07 task 2 on the lb host): the lb runs PutObject's `put.admit` on a worker its
+# own supervisor starts from the `[dev_worker]` table, under the local-development launch (SEAM-16 §3.21: local
+# development, never isolation evidence). Bed only: in neither `default` nor `generic`; check-layers lets lb forward
+# nv-stx-extension/local-launch only from a feature whose closure reaches bed-file-identity.
+dev-worker = ["bed-file-identity", "nv-stx-extension/local-launch", "nv-stx-extension/systemd-units"]
 
 [dependencies]
-nv-stx-runtime = { workspace = true }
+nv-stx-runtime = { workspace = true, features = ["placement"] }
 # S1.23 P8: the product QualifiedNow's input, one read-only adjtimex(2) (SEAM-06 OD-LK-25 widened); its unsafe lives in
 # that crate, so this one stays forbid(unsafe_code) and takes no libc
 nv-stx-kernel-clock = { workspace = true }
