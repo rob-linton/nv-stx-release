@@ -20,21 +20,22 @@ pub fn install_abort_hook() {
 mod tests {
     use super::*;
     use crate::HookEntry;
+    use crate::proto::hook_result::Result as WireResult;
     use crate::proto::{Decision, MetadataInput};
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
 
     const CHILD: &str = "NVSTX_RT_PANIC_CHILD";
 
-    fn panicking(_: &MetadataInput) -> Decision {
+    fn panicking(_: &MetadataInput) -> WireResult {
         panic!("handler bug")
     }
 
-    fn fine(_: &MetadataInput) -> Decision {
-        Decision {
+    fn fine(_: &MetadataInput) -> WireResult {
+        WireResult::Decision(Decision {
             kind: 1,
-            reason: String::new(),
-        }
+            ..Default::default()
+        })
     }
 
     /// Runs only as the child of `panic_in_handler_aborts`: installs the hook, then calls a handler.
@@ -53,7 +54,7 @@ mod tests {
         let crate::Handler::Gate(f) = entry.handler else {
             panic!("a gate entry")
         };
-        assert_eq!(f(&MetadataInput::default()).kind, 1);
+        assert!(matches!(f(&MetadataInput::default()), WireResult::Decision(d) if d.kind == 1));
     }
 
     fn run_child(mode: &str) -> std::process::ExitStatus {
