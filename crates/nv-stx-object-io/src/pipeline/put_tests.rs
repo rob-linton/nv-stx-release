@@ -1301,6 +1301,9 @@ async fn preserve_complete_then_get_round_trip() {
             placement_generation: 7,
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
             committed_event_id: None,
+            metadata: None,
+            gated: None,
+            gate: None,
         },
     )
     .await

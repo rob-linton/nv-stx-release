@@ -1296,11 +1296,46 @@ pub(crate) async fn fenced_bucket<T: GuardedTxn>(
 
 /// A [`PublishGate`]'s refusal as the publication's answer; a gate never asks for a retry, so a conflict code from one
 /// is a wiring fault, refused rather than retried.
-fn gate_refused(e: NvStxError) -> NvStxError {
+pub(crate) fn gate_refused(e: NvStxError) -> NvStxError {
     if e.code() == md::MD_CONFLICT {
         return refuse(err::ERR_INTERNAL);
     }
     e
+}
+
+/// (WP-D2-03 task 4) The records a [`PublishGate`] decides on, the bucket's BucketRecord (with the namespace fence) and
+/// NsPolicy stripe 0, read now in a read-only transaction that is rolled back. For a publication that cannot take a
+/// gate inside its own transaction (a chunked PUT stages its chunks first): its caller runs the gate on these just
+/// before publishing, which narrows the window to this read and the commit, never closes it (the same class as the G2
+/// snapshot reads, SEAM-05 OD-IO-05).
+///
+/// # Errors
+/// The transaction's or the reads' (`LK_NAMESPACE_EPOCH_STALE` for a moved namespace epoch).
+pub async fn gate_facts<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: nv_stx_types::id::BucketId,
+) -> Result<(Option<BucketRecord>, Option<PolicyStripe>), NvStxError> {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let read = async {
+        let b = txn
+            .get_fenced::<BucketRecord>(&BucketRecordKey { bucket }, ctx.fencing().namespace_epoch)
+            .await?;
+        let s = txn
+            .get::<PolicyStripe>(&PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            })
+            .await?;
+        Ok::<_, NvStxError>((b.map(|v| v.record), s.map(|v| v.record)))
+    }
+    .await;
+    // read only: nothing to commit, whatever the outcome
+    let _ = txn.rollback().await;
+    read
 }
 
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.

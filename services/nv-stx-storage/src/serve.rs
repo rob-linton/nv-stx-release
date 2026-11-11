@@ -1032,6 +1032,61 @@ async fn start_and_serve(
                         g.release_digest,
                         cfg.dev_gate_buckets.clone(),
                     );
+                    // WP-D2-02 slice 2: object.pre-publish at W5 too, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_pre_publish {
+                        host.with_pre_publish(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 8: get.admit on every GET, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_get_admit {
+                        host.with_get_admit(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 3: put.inspect on a whole PUT's first window, on its own session, when asked
+                    let host = if cfg.dev_gate_put_inspect {
+                        host.with_put_inspect(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 3: multipart.part-ready on every UploadPart, on its own session, when asked
+                    let host = if cfg.dev_gate_part_ready {
+                        host.with_part_ready(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 5: the gates the bed declares optional take skip-on-timeout
+                    let host = host
+                        .with_optional(&cfg.dev_gate_optional)
+                        .with_binding_generation(cfg.dev_gate_binding_generation);
+                    // WP-D2-03 task 1: pre-publish answers mint receipts on this node (reuse only when the bed asks)
+                    let host = match bed
+                        .as_ref()
+                        .and_then(|b| nv_stx_types::id::NodeId::from_bytes(b.own_node).ok())
+                    {
+                        Some(node) => host.with_receipts(node, cfg.dev_gate_receipt_reuse_ms),
+                        // fail closed (task 2): a pre-publish gate always mints the receipts its release needs
+                        None if cfg.dev_gate_pre_publish => {
+                            return Err(StartError::Config(
+                                "dev_gate: pre_publish needs the bed's own node to mint receipts"
+                                    .into(),
+                            ));
+                        }
+                        None => host,
+                    };
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,
@@ -1053,7 +1108,10 @@ async fn start_and_serve(
                 },
                 None => host,
             };
-            Some(Arc::new(host))
+            let host = Arc::new(host);
+            // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing
+            host.start_without_pool();
+            Some(host)
         }
         (Some(_), None) => {
             tracing::error!(
@@ -1246,6 +1304,7 @@ async fn start_and_serve(
             tokio::runtime::Handle::current(),
             rows,
             product_node,
+            cfg.small_record_lanes,
             host,
         ))
     };

@@ -321,6 +321,14 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
 }
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn gate_facts(
+        &self,
+        ctx: &RequestContext,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> Result<super::put::GateRead, NvStxError> {
+        publication::gate_facts(self.0, ctx, bucket).await
+    }
+
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.publish_within(req, None).await
     }
@@ -547,6 +555,12 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (D36 (c), feature bit 20) The Dispatch's `early_windows` k: windows 0..k the lb posts before `Accepted`, which
     /// this arm reads only after it (admission and the W1 pin first); 0 for every other Dispatch.
     pub(crate) early_windows: u32,
+    /// WP-D2-02 slice 2: the bed's `object.pre-publish` gate, run at W5 on a whole PUT; `None` runs none.
+    pub(crate) pre_publish: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `put.inspect` gate, run at W2 on a whole PUT's first window; `None` runs none.
+    pub(crate) put_inspect: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its commit; `None` runs none.
+    pub(crate) part_ready: Option<super::pre_publish::PrePublishGate>,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -613,6 +627,9 @@ where
     if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
         put.defer_for_bench();
     }
+    put.set_pre_publish(a.pre_publish);
+    put.set_put_inspect(a.put_inspect);
+    put.set_part_ready(a.part_ready);
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));

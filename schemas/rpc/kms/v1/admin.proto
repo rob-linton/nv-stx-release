@@ -42,7 +42,7 @@ message KmsAdminRequest {
   }
   uint32 op = 8;                          // SEAM-22 §3.19 op code
   bytes op_body = 9;                      // the op's body (0x0225: KeyDestructionBody; 0x0222: RevokeKeyBody;
-                                          // 0x0220: RotateKeyBody), 1..4096 B
+                                          // 0x0220: RotateKeyBody; 0x0228: GetKeyBody), 1..4096 B
   bytes approval_id = 10;                 // 16-byte KmsApprovalId when executing an approved request, else absent
   bytes trace_context = 11;               // SEAM-18, at most 256 B
 }
@@ -94,4 +94,27 @@ message RevokeKeyBody {
 message RotateKeyBody {
   bytes key_id = 1;                       // 16-byte KeyId of the lineage, non-zero
   uint32 sub_op = 2;                      // 1 Rotate; anything else is refused
+}
+
+// Op 0x0228 ListKeys / GetKey (§3.19 op table: namespace scope, `namespace.key-admin`, read-only, no state change).
+// This version carries GetKey only: one lineage of the request's namespace. Another namespace's lineage answers as an
+// unknown one (AUZ_NOT_FOUND). The answer is GetKeyAnswer in KmsAdminResult.body.
+message GetKeyBody {
+  bytes key_id = 1;                       // 16-byte KeyId of the lineage, non-zero
+  uint64 after_version = 2;               // list the versions above this one (0: from the first)
+}
+
+message KeyVersionInfo {
+  uint64 version = 1;                     // non-zero
+  uint32 state = 2;                       // §3.7: 1 Active, 2 DecryptOnly, 3 Retired, 4 Revoked, 5 DestroyPending,
+                                          // 6 Destroyed
+}
+
+// Version numbers and states only: no material, wrap or provider reference.
+message GetKeyAnswer {
+  bytes key_id = 1;                       // 16-byte KeyId
+  uint64 current_active = 2;              // the one Active version, absent (0) when none
+  uint64 next_version = 3;                // the next version the lineage creates
+  repeated KeyVersionInfo versions = 4;   // above after_version, ascending, at most 128
+  bool more = 5;                          // more follow: ask again with the last version as after_version
 }
