@@ -76,6 +76,7 @@ use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
 use super::gc_handoff::{self, Handoff};
 use super::put::{InlineBody, PermitVerdict, RAW};
+use super::versioning::{PublicVersion, PublishDisposition, Supersede};
 use super::write::LostAt;
 
 /// The record format version of the skeleton's raw records (SEAM-04 v1).
@@ -146,6 +147,147 @@ pub struct PublishRequest<'a> {
     /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
     /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
     pub gate: Option<&'a dyn PublishGate>,
+    /// (WP-D2-05 slice 1; SEAM-16 INV-EXT-33) The extension job a derived-output publication (`PublishDerivedOutput`)
+    /// runs under: its row joins the attempt's lock request, is checked by [`PublishJob::admit`] before the first
+    /// write, and is rewritten in the same transaction. Required exactly when `verdict` is a
+    /// [`super::put::PutReady::kernel_verdict`] (`ERR_INTERNAL` otherwise, before any transaction); `None` for every
+    /// client publication. It also marks the version's `object.committed` event as derived.
+    pub job: Option<&'a dyn PublishJob>,
+    /// S4.6 slice 2: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read
+    /// ([`super::versioning`]); `None` serves only an unversioned bucket, as before.
+    pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
+    /// S4.6 slice 3 (nv-stx5's ruling): the writer lock this PUT holds, from the token the storage kernel opened after
+    /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
+    /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
+    pub writer: Option<HeldWriter>,
+}
+
+/// (WP-D2-05 slice 1) The job a derived-output publication runs under (SEAM-16 §3.18.2: the job fence is checked in
+/// the publication's own transaction). Kernel code under SEAM-05 INV-IO-05: [`PublishJob::admit`] reads nothing and
+/// does bounded CPU work; it runs on every attempt, conflict retries included, so a fence that moved or a grant that
+/// was removed refuses the attempt it is seen in.
+pub trait PublishJob: Send + Sync + core::fmt::Debug {
+    /// The job's row key.
+    fn key(&self) -> nv_stx_metadata::authority::JobKey;
+
+    /// (WP-D2-05 slice D; SEAM-14 §3.16) The DestinationGrant `0x44` row that authorises this output. Every attempt
+    /// reads it with `get_for_update` under the publication's namespace scope, after the job row, so a revoke committed
+    /// before the read is seen and one racing it conflicts: a revoked grant never publishes.
+    fn grant(&self) -> nv_stx_metadata::authority::DestinationGrantKey;
+
+    /// Admits this attempt for the job row and the grant row as the attempt read them (both locked; `None` when absent)
+    /// and returns the job row to write in its place: the caller's fence and grant checks, and the output `generation`
+    /// recorded on the job.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written and the publication ends with it (never `MD_CONFLICT`).
+    fn admit(
+        &self,
+        row: Option<&nv_stx_metadata::records::job::Job>,
+        grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+        generation: InternalGenerationId,
+    ) -> Result<nv_stx_metadata::records::job::Job, NvStxError>;
+}
+
+/// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantRefusal {
+    /// No grant row under the output's namespace scope: never created, or another tenant's or namespace's (the scoped
+    /// read conceals it, SEAM-03 INV-MD-02).
+    Absent,
+    /// The grant row does not cover the output ([`DestinationGrant::covers`]).
+    ///
+    /// [`DestinationGrant::covers`]: nv_stx_metadata::records::destination_grant::DestinationGrant::covers
+    Denied(nv_stx_metadata::records::destination_grant::GrantDenied),
+}
+
+/// (WP-D2-05 slice D; SEAM-14 §3.16, INV-AUZ-36) The grant rule of a derived publication, for a [`PublishJob::admit`]:
+/// the grant row this attempt read (locked) must exist and cover an output of `release_digest` into `bucket` at
+/// `now_ms`. Fail closed: absent, revoked, expired, another bucket or release, or no `nvstx:derived.create`.
+///
+/// # Errors
+/// The refusal; the caller refuses the attempt with `EXT_CAPABILITY_DENIED`.
+pub fn admit_grant_row(
+    grant: Option<&nv_stx_metadata::records::destination_grant::DestinationGrant>,
+    bucket: nv_stx_types::id::BucketId,
+    release_digest: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), GrantRefusal> {
+    let grant = grant.ok_or(GrantRefusal::Absent)?;
+    grant
+        .covers(bucket.as_bytes(), release_digest, now_ms)
+        .map_err(GrantRefusal::Denied)
+}
+
+/// (WP-D2-05 slice 1) Why [`admit_job_row`] refused an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobRowRefusal {
+    /// The job row is gone, not leased or running, or at another fence: cancelled or taken over.
+    Fenced,
+    /// The job already recorded this generation as its output (Job field 19): nothing is published again.
+    Published([u8; 16]),
+}
+
+/// (WP-D2-05 slice 1) The fence and replay rule of a derived publication's job row, for a [`PublishJob::admit`]:
+/// only the lease at `fence` of a leased or running job publishes (SEAM-16 INV-EXT-33), and a job that recorded its
+/// output never publishes again (MKT §10 L499: two deliveries, one version). Otherwise the row to write, with
+/// `generation` recorded as the job's output. A takeover's claim keeps field 19, so a redelivery under a new fence is
+/// still a replay.
+///
+/// # Errors
+/// The refusal; the caller refuses the attempt with it.
+pub fn admit_job_row(
+    row: Option<&nv_stx_metadata::records::job::Job>,
+    fence: u64,
+    generation: InternalGenerationId,
+) -> Result<nv_stx_metadata::records::job::Job, JobRowRefusal> {
+    use nv_stx_metadata::records::job::JobState;
+    let Some(row) = row.filter(|r| {
+        r.fence == fence && matches!(r.job_state(), Some(JobState::Leased | JobState::Running))
+    }) else {
+        return Err(JobRowRefusal::Fenced);
+    };
+    if let Ok(done) = <[u8; 16]>::try_from(row.output_generation.as_slice()) {
+        return Err(JobRowRefusal::Published(done));
+    }
+    let mut next = row.clone();
+    next.output_generation = generation.as_bytes().to_vec();
+    Ok(next)
+}
+
+/// The writer lock a publication holds (S4.6 slice 3; SEAM-06 §3.9 rows 4-13): the opened token's fence (its counter,
+/// session and namespace epoch) and the publishing principal, which must be the lock's owner (row 6). `Debug` shows the
+/// counter only (SEAM-06 INV-LK-40: no token, fingerprint or session in a log).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HeldWriter {
+    /// The token's writer fence (SEAM-02 §3.8).
+    pub fence: nv_stx_types::generation::WriterFenceRef,
+    /// The request's principal (`RequestContext::principal`), never the token's own claim.
+    pub owner: nv_stx_types::id::PrincipalId,
+}
+
+impl core::fmt::Debug for HeldWriter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldWriter")
+            .field("fencing_counter", &self.fence.fencing_counter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeldWriter {
+    /// The guard that checks this holding inside the publication transaction.
+    fn guard(&self, bucket: nv_stx_types::id::BucketId, key: ObjectKey) -> Guard {
+        Guard::WriterLockHeld {
+            bucket,
+            key,
+            holder: nv_stx_metadata::records::writer_lock::LockHolder {
+                fencing_counter: self.fence.fencing_counter.get(),
+                session: *self.fence.session.as_bytes(),
+                owner: *self.owner.as_bytes(),
+                namespace_epoch: self.fence.namespace_epoch.get(),
+            },
+        }
+    }
 }
 
 /// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
@@ -215,6 +357,8 @@ pub struct PublishOutcome {
     /// Where the publication's T1 `io.object.published` record sits in the namespace outbox (WP-D0-11 (e)); the T1
     /// `AuditRef` names it. `None` only for an outcome settled by the reconcile.
     pub audit: Option<OutboxPosition>,
+    /// S4.6 slice 2: the version has a version ID of its own (the provider's `Versioned`); `false` is `null`.
+    pub versioned: bool,
     /// The bucket record the committing attempt read (fenced, in the transaction) said Unversioned: the bucket was
     /// never versioned, so the PUT's answer names no version (AWS sends no `x-amz-version-id` there). `false` for an
     /// outcome settled by the reconcile, which read no bucket record.
@@ -409,6 +553,15 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     if req.verdict.commit_id() != req.commit_id || req.verdict.actual_len() != req.put.len {
         return Err(refuse(err::ERR_INTERNAL));
     }
+    // WP-D2-05 slice 1: a kernel verdict (bytes no permit covered) publishes only under a job, and a job only with one,
+    // so a client PUT can never skip its permit match, and a derived output never borrows a client's permit
+    if req.verdict.is_kernel() != req.job.is_some() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // a derived publication writes no chunk sub-manifest (its output is at most one inline page) and runs no gate
+    if req.job.is_some() && (!req.chunks.is_empty() || req.gate.is_some()) {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     // SEAM-02 INV-DM-22: a generation is never 0
     if req.placement_generation == 0 {
         return Err(refuse(err::ERR_INTERNAL));
@@ -491,8 +644,8 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
 }
 
 /// Builds the record set of one publication over `current`, the head read for update, as an unversioned bucket's
-/// (pure): the new generation becomes the head's null version. `publish` builds over the versioning its transaction
-/// read instead ([`null_version_of`]).
+/// (pure): the new generation becomes the head's null version. `publish` builds over the provider's disposition for
+/// the versioning its transaction read instead.
 ///
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names no bucket, or the PUT names another bucket.
@@ -507,59 +660,13 @@ pub fn build(
     current: Option<&Versioned<ObjectHead>>,
 ) -> Result<PublicationSet, NvStxError> {
     precheck(req)?;
+    // the unversioned row: `build` reads no BucketRecord, so a versioned disposition comes only from `attempt`
     build_over(
         req,
         current,
         version_body(req)?,
-        Some(Versioning::Unversioned),
+        super::versioning::UNVERSIONED_PUBLISH,
     )
-}
-
-/// The bucket's versioning as a publication transaction read it: `None` for an absent record or a value this build
-/// does not know (pure).
-pub(crate) fn versioning_of(bucket: Option<&Versioned<BucketRecord>>) -> Option<Versioning> {
-    let v = bucket?.record.versioning;
-    [
-        Versioning::Unversioned,
-        Versioning::Enabled,
-        Versioning::Suspended,
-    ]
-    .into_iter()
-    .find(|s| *s as i32 == v)
-}
-
-/// The head's `null_version` after a PUT of `generation` over `current`, by the bucket's `versioning` read in the same
-/// transaction (pure). Enabled: the null version `current` had, carried unchanged (empty when there is no head or it
-/// has none), so a new version never becomes the null version. Unversioned and Suspended: the new generation. An absent
-/// bucket record or an unknown state keeps the behaviour the publication had before this rule: the new generation.
-pub(crate) fn null_version_of(
-    versioning: Option<Versioning>,
-    current: Option<&Versioned<ObjectHead>>,
-    generation: InternalGenerationId,
-) -> Vec<u8> {
-    match versioning {
-        Some(Versioning::Enabled) => {
-            current.map_or_else(Vec::new, |h| h.record.null_version.clone())
-        }
-        _ => generation.as_bytes().to_vec(),
-    }
-}
-
-/// The null version a Suspended bucket's PUT supersedes (pure): the null version `current` had, when it names a
-/// generation other than the new one. `None` in every other state, for no head or no null version, and for a replay
-/// at the same generation. The old current version, when it is another generation, is left readable.
-pub(crate) fn superseded_null(
-    versioning: Option<Versioning>,
-    current: Option<&Versioned<ObjectHead>>,
-    generation: InternalGenerationId,
-) -> Option<InternalGenerationId> {
-    if versioning != Some(Versioning::Suspended) {
-        return None;
-    }
-    current
-        .and_then(|h| <[u8; 16]>::try_from(h.record.null_version.as_slice()).ok())
-        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-        .filter(|g| *g != generation)
 }
 
 /// What a version publishes its bytes as: the manifest of its records, or (B4) the bytes themselves.
@@ -580,13 +687,12 @@ fn version_body<'a>(req: &PublishRequest<'a>) -> Result<VersionBody<'a>, NvStxEr
 }
 
 /// [`build`] over the version's root manifest: a PUT's one leaf page ([`staged_manifest`]) or a chunked PUT's ASSEMBLY
-/// root, whose chunks were staged before, with the head's null version set by the bucket's `versioning`
-/// ([`null_version_of`]) (pure).
+/// root, whose chunks were staged before, versioned by the provider's `disposition` (pure).
 fn build_over(
     req: &PublishRequest<'_>,
     current: Option<&Versioned<ObjectHead>>,
     body: VersionBody<'_>,
-    versioning: Option<Versioning>,
+    disposition: PublishDisposition,
 ) -> Result<PublicationSet, NvStxError> {
     let bucket = precheck(req)?;
     let facts = VersionFacts {
@@ -608,13 +714,35 @@ fn build_over(
         // client's checksum, which PublishRequest cannot carry
         payload_sha256: req.verdict.digest().to_vec(),
         metadata: &req.put.metadata,
+        version: disposition.version,
+        prior_null: current
+            .map(|h| h.record.null_version.clone())
+            .unwrap_or_default(),
         upload: None,
     };
-    let mut set = version_rows(&facts, body, head_sequence(current)?)?;
-    // W6 (SEAM-05 §3.14): the null version follows the bucket's versioning as this transaction read it (version_rows
-    // writes the unversioned rule, which multipart Complete, unversioned buckets only, keeps)
-    set.head.null_version = null_version_of(versioning, current, req.put.generation);
-    Ok(set)
+    // W6 (SEAM-05 §3.14): the null version follows the provider's disposition for the bucket's versioning as this
+    // transaction read it (`version_rows`: a `Null` version becomes the key's null version, a `Versioned` one keeps it)
+    version_rows(&facts, body, head_sequence(current)?)
+}
+
+/// The generation a publication of `generation` over `current` hands to CP-017 by the provider's `supersede` (pure):
+/// the previous current version (`Previous`), the previous null version only (`NullOnly`), or none (`Nothing`); never
+/// `generation` itself (a replay), and none for no head or an empty or malformed slot.
+pub(crate) fn superseded_by(
+    supersede: Supersede,
+    current: Option<&Versioned<ObjectHead>>,
+    generation: InternalGenerationId,
+) -> Option<InternalGenerationId> {
+    let h = current?;
+    let slot = match supersede {
+        Supersede::Previous => &h.record.current,
+        Supersede::NullOnly => &h.record.null_version,
+        Supersede::Nothing => return None,
+    };
+    <[u8; 16]>::try_from(slot.as_slice())
+        .ok()
+        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+        .filter(|g| *g != generation)
 }
 
 /// R8: the version sequence the publication takes, the head revision it read (`None`: absent) and the revision the
@@ -667,6 +795,10 @@ pub(crate) struct VersionFacts<'a> {
     /// Fields 10 and 12: the PUT's `Content-Type` and user metadata (empty for none, and for a multipart assembly,
     /// whose upload stores none yet).
     pub(crate) metadata: &'a PutMetadata,
+    /// S4.6 slice 2: the public version the provider's disposition gave this version (`Null` with no provider).
+    pub(crate) version: PublicVersion,
+    /// The head's `null_version` before this publication (empty: none, or no head); a `Versioned` publication keeps it.
+    pub(crate) prior_null: Vec<u8>,
     /// q87 MP2 field 23: the upload a Complete publishes (its part records then belong to the upload), else `None`.
     pub(crate) upload: Option<UploadId>,
 }
@@ -1008,10 +1140,16 @@ pub(crate) fn version_rows(
     };
     let payload_inline = !inline_payload.is_empty();
 
+    // S4.6 slice 2: the provider's disposition names the public version; a Null one becomes the key's null version, a
+    // Versioned one leaves the previous null version where it is
+    let (public_version, null_version) = match f.version {
+        PublicVersion::Null => (PublicVersionKind::Null, generation.clone()),
+        PublicVersion::Versioned => (PublicVersionKind::Versioned, f.prior_null.clone()),
+    };
     let version = ObjectVersion {
         generation: generation.clone(),
         version_seq,
-        public_version: PublicVersionKind::Null as i32,
+        public_version: public_version as i32,
         kind: EntryKind::Object as i32,
         commit_id: commit_id.clone(),
         committed_at_ns: f.committed_at_ns,
@@ -1046,15 +1184,18 @@ pub(crate) fn version_rows(
             .collect(),
         inline_payload,
         upload_id: f.upload.map(|u| u.as_bytes().to_vec()).unwrap_or_default(),
-        // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
+        // SEAM-03 INV-MD-38: R5, field 64 absent: no provider bound, or one that declares no attachment (a declaring
+        // one is refused before this, `versioning::publish_disposition`); never filler
         provider_attachment: Vec::new(),
         ..Default::default()
     };
+    // R5 both directions (nv-stx5's ruling): what is written matches what a provider declared (none reaches here)
+    super::versioning::check_attachment(false, &version.provider_attachment)?;
     let head = ObjectHead {
         current: generation.clone(),
         current_kind: EntryKind::Object as i32,
         last_version_seq: version_seq,
-        null_version: generation.clone(),
+        null_version,
         manifest_root,
         payload_inline,
         summary: Some(HeadSummary {
@@ -1152,7 +1293,11 @@ pub(crate) fn version_rows(
 fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     match cond {
         PutCondition::None => true,
-        PutCondition::IfNoneMatchAny => head.is_none_or(|h| h.record.current.is_empty()),
+        // S4.6 slice 3a (2a's M1): a key whose current version is a delete marker has no object, as S3 answers it, so
+        // `If-None-Match: *` writes there; only a current object version makes it fail
+        PutCondition::IfNoneMatchAny => head.is_none_or(|h| {
+            h.record.current.is_empty() || h.record.current_kind == EntryKind::DeleteMarker as i32
+        }),
         PutCondition::IfMatch(etag) => head.is_some_and(|h| {
             !h.record.current.is_empty()
                 && h.record.current_kind == EntryKind::Object as i32
@@ -1248,11 +1393,46 @@ pub(crate) async fn fenced_bucket<T: GuardedTxn>(
 
 /// A [`PublishGate`]'s refusal as the publication's answer; a gate never asks for a retry, so a conflict code from one
 /// is a wiring fault, refused rather than retried.
-fn gate_refused(e: NvStxError) -> NvStxError {
+pub(crate) fn gate_refused(e: NvStxError) -> NvStxError {
     if e.code() == md::MD_CONFLICT {
         return refuse(err::ERR_INTERNAL);
     }
     e
+}
+
+/// (WP-D2-03 task 4) The records a [`PublishGate`] decides on, the bucket's BucketRecord (with the namespace fence) and
+/// NsPolicy stripe 0, read now in a read-only transaction that is rolled back. For a publication that cannot take a
+/// gate inside its own transaction (a chunked PUT stages its chunks first): its caller runs the gate on these just
+/// before publishing, which narrows the window to this read and the commit, never closes it (the same class as the G2
+/// snapshot reads, SEAM-05 OD-IO-05).
+///
+/// # Errors
+/// The transaction's or the reads' (`LK_NAMESPACE_EPOCH_STALE` for a moved namespace epoch).
+pub async fn gate_facts<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: nv_stx_types::id::BucketId,
+) -> Result<(Option<BucketRecord>, Option<PolicyStripe>), NvStxError> {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let read = async {
+        let b = txn
+            .get_fenced::<BucketRecord>(&BucketRecordKey { bucket }, ctx.fencing().namespace_epoch)
+            .await?;
+        let s = txn
+            .get::<PolicyStripe>(&PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            })
+            .await?;
+        Ok::<_, NvStxError>((b.map(|v| v.record), s.map(|v| v.record)))
+    }
+    .await;
+    // read only: nothing to commit, whatever the outcome
+    let _ = txn.rollback().await;
+    read
 }
 
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
@@ -1308,17 +1488,33 @@ async fn attempt<T: GuardedTxn + Send>(
                 .map(|(k, _)| k as &dyn nv_stx_metadata::authority::RecordKey),
         );
     }
+    // WP-D2-05 slice 1 (SEAM-16 INV-EXT-33): a derived publication's job row joins the same lock request
+    let job_key = req.job.map(|j| j.key());
+    if let Some(k) = &job_key {
+        ahead.push(k);
+    }
+    // WP-D2-05 slice D (SEAM-14 §3.16): and so does the grant row that authorises its output
+    let grant_key = req.job.map(|j| j.grant());
+    if let Some(k) = &grant_key {
+        ahead.push(k);
+    }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
     // so its key joins the lock request (D37 cut 4). D37 cut 5a: the fenced BucketRecord read goes with the lock request,
     // concurrently (one round trip, not two); a refused fence or bucket fails this attempt after the locks were taken,
     // and the caller rolls them back, as after any error
-    txn.guard(Guard::NoWriterLock {
-        bucket: head_key.bucket,
-        key: head_key.key.clone(),
-    })
-    .await?;
+    // S4.6 slice 3 (nv-stx5's ruling): the holder's own PUT declares WriterLockHeld instead, on the same key, joining
+    // the same lock request; CP-019 answers it from the value that lock read, never a snapshot
+    // SEAM-06 INV-LK-04: the lock record is checked inside the publication transaction
+    let writer_guard = match &req.writer {
+        Some(w) => w.guard(head_key.bucket, head_key.key.clone()),
+        None => Guard::NoWriterLock {
+            bucket: head_key.bucket,
+            key: head_key.key.clone(),
+        },
+    };
+    txn.guard(writer_guard).await?;
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
     let bucket_key = BucketRecordKey {
         bucket: head_key.bucket,
@@ -1353,6 +1549,35 @@ async fn attempt<T: GuardedTxn + Send>(
         }
     };
     bucket_accepts_writes(bucket.as_ref())?;
+    // S4.6 slice 2 (SEAM-05 destructive_gate): the bound provider decides on the state this attempt read, before any
+    // write; with none, a versioned record fails closed (501). Pure: no read, no I/O (SEAM-16 INV-EXT-17)
+    let disposition = super::versioning::publish_disposition(
+        req.versioning,
+        bucket
+            .as_ref()
+            .map_or(Versioning::Unversioned as i32, |b| b.record.versioning),
+    )?;
+    // WP-D2-05 slice 1 (SEAM-16 §3.18.2, INV-EXT-33): the job fence (and the caller's grant) is checked on the locked
+    // job row inside this transaction, before the first write, and the row commits with the version or not at all
+    if let (Some(job), Some(k), Some(g)) = (req.job, &job_key, &grant_key) {
+        let row = txn
+            .get_for_update::<nv_stx_metadata::records::job::Job>(k)
+            .await?;
+        // SEAM-14 INV-AUZ-36: the destination grant row is read locked in this attempt, under the output's own namespace
+        // scope, and checked with the job row before the first write: a revoke committed before this read refuses, one
+        // racing it conflicts, so a revoked grant never publishes (WP-D2-05 slice D, §3.16)
+        let grant = txn
+            .get_for_update::<nv_stx_metadata::records::destination_grant::DestinationGrant>(g)
+            .await?;
+        let next = job
+            .admit(
+                row.as_ref().map(|r| &r.record),
+                grant.as_ref().map(|r| &r.record),
+                req.put.generation,
+            )
+            .map_err(gate_refused)?;
+        txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
+    }
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
@@ -1362,9 +1587,7 @@ async fn attempt<T: GuardedTxn + Send>(
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
-    // the bucket record read above, with the fence: the null-version rule and the handoff below use it, no second read
-    let versioning = versioning_of(bucket.as_ref());
-    let set = build_over(req, current.as_ref(), body.clone(), versioning)?;
+    let set = build_over(req, current.as_ref(), body.clone(), disposition)?;
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
     // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
     // the generation conflicts and is refused on the retry, never overwritten
@@ -1387,25 +1610,29 @@ async fn attempt<T: GuardedTxn + Send>(
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
-    // WP-D0-13 task 6: the generation this commit takes the head from, read above (no extra read), for CP-017
-    let superseded = current
-        .as_ref()
-        .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
-        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-        .filter(|g| *g != req.put.generation);
+    // WP-D0-13 task 6: the generation this commit hands to CP-017, from the head read above (no extra read). S4.6
+    // slice 2: the disposition says which: the previous current (unversioned), the previous null version only
+    // (Suspended: a Versioned one stays noncurrent), or none (Enabled keeps every version readable)
+    // An absent bucket record hands nothing over (#1760's PRESERVE: the rule before the versioning disposition)
+    let superseded = if bucket.is_some() {
+        superseded_by(disposition.supersede, current.as_ref(), req.put.generation)
+    } else {
+        None
+    };
+    // SEAM-05 INV-IO-33: (S4.6 Object Lock slice 1, SEAM-03 R5 condition 3) a Suspended publication displaces the
+    // key's null version, which passes the destructive gate in this transaction first (a held one refuses the PUT). An
+    // unversioned overwrite (`Previous`) is not gated: a hold is admitted only in an Enabled bucket, which never
+    // returns to unversioned, and CP-017's recheck is the backstop
+    if let (Some(prior), Supersede::NullOnly) = (superseded, disposition.supersede) {
+        super::delete::null_version_gate(txn, req.versioning, req.put.bucket, &req.put.key, prior)
+            .await?;
+    }
     // E11 (SEAM-05, WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
     // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited
     let mut events = vec![super::published_audit::draft(req, set.version.version_seq)?];
-    // WP-D0-13 task 6 (XO ruling, 7 November 2026): an unversioned overwrite's durable handoff commits with it, in the
-    // same emit as the audit event (one partition, one head read: one extra key, no extra round trip). A versioned
-    // bucket keeps the old version readable, so it hands nothing over, except that a Suspended bucket's PUT replaces the
-    // previous null version (its old current, when another generation, stays readable): that one goes, under the same
-    // single handoff event ID (at most one candidate per publication). An absent bucket record hands nothing over.
-    let handed_off = match versioning {
-        Some(Versioning::Unversioned) => superseded,
-        _ => superseded_null(versioning, current.as_ref(), req.put.generation),
-    };
-    if let Some(generation) = handed_off {
+    // WP-D0-13 task 6 (XO ruling, 7 November 2026): the superseded version's durable handoff commits with it, in the
+    // same emit as the audit event (one partition, one head read: one extra key, no extra round trip)
+    if let Some(generation) = superseded {
         let h = Handoff::Superseded {
             bucket: req.put.bucket,
             key: req.put.key.clone(),
@@ -1434,15 +1661,24 @@ async fn attempt<T: GuardedTxn + Send>(
             length: req.put.len,
         };
         events.push(
-            super::committed_event::draft(req.ctx, event_id, req.committed_at_ns, &c)
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            super::committed_event::draft(
+                req.ctx,
+                event_id,
+                req.committed_at_ns,
+                &c,
+                // WP-D2-05 slice 1: the origin marker is set from the job alone, which only the derived path presents
+                req.job.is_some(),
+            )
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
     }
     let mut at = txn.emit_all(events).await?;
     at.truncate(1);
     let audit = at.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     // the answer names no version only for a bucket record read as Unversioned (an absent record is not one)
-    let unversioned = versioning == Some(Versioning::Unversioned);
+    let unversioned = bucket
+        .as_ref()
+        .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
     Ok((set, evidence, superseded, audit, unversioned))
 }
 
@@ -1680,6 +1916,8 @@ async fn publish_scoped<Md: MetadataAuthority, P: Pacer>(
                             commit_ts,
                             superseded,
                             audit: Some(audit),
+                            versioned: set.version.public_version
+                                == PublicVersionKind::Versioned as i32,
                             unversioned,
                         };
                         return Ok((outcome, evidence));

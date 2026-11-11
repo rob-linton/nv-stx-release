@@ -1087,4 +1087,5 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
 mod channel;
 mod provider_edge;
 mod removal;
+mod revoke;
 mod updates;

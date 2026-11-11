@@ -119,10 +119,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op,
             key: Some(key),
-            names_version: false,
             evidence: c.ev,
             grant: c.grant,
             restriction: c.restriction,
+            version_selected: false,
         };
         // SEAM-14 INV-AUZ-21: each side is read, decided and accepted on its own, in the endpoint's namespace
         let decided =
