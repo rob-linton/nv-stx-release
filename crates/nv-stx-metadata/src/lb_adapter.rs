@@ -10,6 +10,7 @@
 //! guards and the SEAM-02 §3.13 `BucketContext` (SEAM-03 0.7), and since 0.25 the endpoint namespace's
 //! [`NamespaceAuthorityView`].
 
+use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::{
     EndpointGeneration, LimitsGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
     ProviderProfileGeneration,
@@ -20,7 +21,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
-use nv_stx_types::profile::TrustClass;
+use nv_stx_types::profile::{NamespaceSecurityProfile, TrustClass};
 use nv_stx_types::{
     BucketContext, ByteRange, CredentialRef, InstanceRef, NamespaceScope, PolicyGuardKey,
     PolicyGuardSet, ProviderRef, PublicVersionId, PublicVersionSelector, Selection, VersionKind,
@@ -502,6 +503,37 @@ pub struct ListObjects {
     /// `encoding-type=url`: changes only the rendering, but is a query fingerprint input (SEAM-07 §3.13), so a token
     /// never crosses between the two forms.
     pub encoding_url: bool,
+    /// (S4.6 slice 3b) `Some`: a ListObjectVersions page of a versioned bucket, every version of each key from the
+    /// ObjectVersionOrder `0x19` rows, newest first; `None`: the ObjectHead page.
+    pub versions: Option<VersionListing>,
+}
+
+/// (S4.6 slice 3b) The versions mode of a `ListObjects` request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VersionListing {
+    /// The client's `version-id-marker` (with `start_after` its `key-marker`): the page resumes after that version of
+    /// that key. `None`: after every version of `start_after`.
+    pub after: Option<VersionMarker>,
+}
+
+/// (S4.6 slice 3b) A `version-id-marker`: `null`, or the generation a versioned ID's token names (SEAM-02 OD-DM-02).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VersionMarker {
+    Null,
+    Generation(InternalGenerationId),
+}
+
+/// (S4.6 slice 3b) What a versions-mode entry says of its version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntryVersion {
+    /// The version's generation; nv-stx-lb renders its public ID from it (and `null` when `null`).
+    pub generation: InternalGenerationId,
+    /// The key's null version (`VersionId` `null`).
+    pub null: bool,
+    /// The key's current version.
+    pub latest: bool,
+    /// A delete marker (no length or ETag).
+    pub delete_marker: bool,
 }
 
 impl core::fmt::Debug for ListObjects {
@@ -519,6 +551,7 @@ impl core::fmt::Debug for ListObjects {
             )
             .field("max_keys", &self.max_keys)
             .field("encoding_url", &self.encoding_url)
+            .field("versions", &self.versions)
             .finish()
     }
 }
@@ -551,6 +584,15 @@ impl ListObjects {
         if self.max_keys > LIST_PAGE_MAX {
             return Err(ShapeReject::shape(OP, "max_keys above 1,000"));
         }
+        // S3: a version-id-marker without a key-marker has no position
+        if let Some(VersionListing { after: Some(_) }) = self.versions
+            && self.start_after.is_empty()
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "a version marker without start_after",
+            ));
+        }
         Ok(())
     }
 }
@@ -564,6 +606,8 @@ pub struct ListEntry {
     pub etag: Vec<u8>,
     /// Milliseconds since the Unix epoch.
     pub last_modified_ms: u64,
+    /// (S4.6 slice 3b) The version, exactly on a versions-mode page.
+    pub version: Option<EntryVersion>,
 }
 
 impl core::fmt::Debug for ListEntry {
@@ -616,6 +660,15 @@ impl ListObjectsAnswer {
                 return Err(ShapeReject::shape(
                     OP,
                     "entry key or etag outside its bound",
+                ));
+            }
+            // S4.6 slice 3b: a delete marker has no bytes and no ETag
+            if e.version.is_some_and(|v| v.delete_marker)
+                && (e.logical_length != 0 || !e.etag.is_empty())
+            {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "a delete marker with a length or an ETag",
                 ));
             }
         }
@@ -1488,6 +1541,103 @@ impl NamespaceAuthorityView {
     }
 }
 
+// (S1.23 P11) The three stand-in types below moved here from CP-019's `lb_adapter` (which re-exports them) so that the
+// one catalog parser, `crate::catalog`, can build them without CP-019; their fields and rules are unchanged.
+
+/// A principal's facts in one namespace (SEAM-03 0.32 §3.16 "The principal's facts"): what `LookupCredential` adds to
+/// its answer after `derive`. All three come from one (namespace, principal) row of the endpoint's namespace mirror
+/// (OD-MD-29 item (3) until the OD-MD-24 mirror body and SEAM-14's `0x42` NamespaceMembership exist), never from the
+/// administrative `0x04` Principal record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrincipalFacts {
+    /// SEAM-02 §3.6 `PrincipalKind`.
+    pub kind: PrincipalKind,
+    /// SEAM-02 §3.6 `PrincipalHome`. Passed through, except that `lookup_credential` answers a tenant home outside the
+    /// endpoint's tenant as an unknown key (defence in depth); the kernel refuses one too (INV-DM-30).
+    pub home: PrincipalHome,
+    /// `Active` only when the principal and its membership in the namespace are both `Active`.
+    pub membership: MembershipFact,
+}
+
+/// (SEAM-03 0.32, §12 D13) A principal's facts and the `PrincipalMirror(p)` generation that fences them, both read
+/// from one namespace-mirror row at one read. `LookupCredential` answers the generation as `CredentialAnswer` field 10,
+/// and nv-stx-lb binds exactly it as the decision's `PrincipalMirror(p)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FencedFacts {
+    pub facts: PrincipalFacts,
+    /// The row's `PrincipalMirror(p)` generation (guard kind `0x0005`); ≥ 1 by type.
+    pub mirror_generation: NonZeroU64,
+}
+
+/// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
+/// which `ReadPolicyState` always reads from NsPolicy stripe 0 at its snapshot. Static configuration, not a snapshot
+/// read; it leaves field by field with the records OD-MD-36 names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceAuthorityStandIn {
+    /// NamespaceDescriptor `0x30`/`0x01` once it has a body.
+    pub profile_id: NamespaceProfileId,
+    pub profile_version: ProfileVersion,
+    /// Only `TrustedInfrastructure` is ever answered (the answer check refuses the other class).
+    pub trust_class: TrustClass,
+    /// NamespaceFence `0x0F` (SEAM-06 §3.17).
+    pub namespace_epoch: NamespaceEpoch,
+    /// A NamespaceDescriptor field once that body is registered.
+    pub storage_format_version: NonZeroU16,
+    /// The ProviderProfile `0x09` body.
+    pub authz_selection: Selection<ProviderRef>,
+    /// SEAM-18 OD-TEL-05's namespace audit policy.
+    pub read_audit: ReadAudit,
+    /// The `ServiceRole::Storage` ProviderProfile `0x09` generation.
+    pub storage_provider_profile_generation: ProviderProfileGeneration,
+}
+
+impl NamespaceAuthorityStandIn {
+    /// The stand-in for a namespace whose `NamespaceSecurityProfile` (SEAM-02 §3.9) is held in full: the profile
+    /// triple comes from the profile itself, after the baseline admission, so the view the adapter answers can never
+    /// carry a profile a baseline build refuses. The other fields are the records OD-MD-36 names, as before.
+    ///
+    /// # Errors
+    /// The profile's `admit_baseline` refusal: `ProfileNotImplemented` for the confidential class (never defaulted
+    /// to baseline), `UnknownProfile`, `UnknownRequiredCapability`, `UnsupportedSchema` or `UnknownRepresentation`.
+    pub fn from_profile(
+        profile: &NamespaceSecurityProfile,
+        namespace_epoch: NamespaceEpoch,
+        storage_format_version: NonZeroU16,
+        authz_selection: Selection<ProviderRef>,
+        read_audit: ReadAudit,
+        storage_provider_profile_generation: ProviderProfileGeneration,
+    ) -> Result<Self, DomainError> {
+        // SEAM-03 INV-MD-34 OD-MD-36: only a profile the baseline admits reaches the view (SEAM-02 INV-DM-11)
+        profile.admit_baseline()?;
+        let r = profile.reference();
+        Ok(Self {
+            profile_id: r.profile_id,
+            profile_version: r.profile_version,
+            trust_class: r.trust_class,
+            namespace_epoch,
+            storage_format_version,
+            authz_selection,
+            read_audit,
+            storage_provider_profile_generation,
+        })
+    }
+
+    /// The view, with `policy_generation` as read at the snapshot.
+    pub fn view(&self, policy_generation: PolicyGeneration) -> NamespaceAuthorityView {
+        NamespaceAuthorityView {
+            profile_id: self.profile_id,
+            profile_version: self.profile_version,
+            trust_class: self.trust_class,
+            policy_generation,
+            namespace_epoch: self.namespace_epoch,
+            storage_format_version: self.storage_format_version,
+            authz_selection: self.authz_selection.clone(),
+            read_audit: self.read_audit,
+            storage_provider_profile_generation: self.storage_provider_profile_generation,
+        }
+    }
+}
+
 /// The answer to `ReadPolicyState` (§3.16, SEAM-03 0.7), all values at one read timestamp: every requested key
 /// exactly once with what the read found, the named bucket's SEAM-02 §3.13 `BucketContext` (no provider settings,
 /// key authority or envelope ever reaches the LB), and since 0.16 (D13) that bucket's policy content.
@@ -1507,6 +1657,9 @@ pub struct PolicyStateAnswer {
     pub namespace_owner: Option<PrincipalId>,
     /// The endpoint namespace's authority view (0.25), required in every answer (wire field 6).
     pub namespace_authority: NamespaceAuthorityView,
+    /// `Some` exactly when `bucket` is (S4.6 slice 2, wire field 7, nv-stx5's approval): the answered bucket's stored
+    /// versioning state from the BucketRecord the read already holds, Unversioned, Enabled or Suspended only.
+    pub bucket_versioning: Option<crate::records::policy_state::Versioning>,
 }
 
 impl PolicyStateAnswer {
@@ -1591,6 +1744,21 @@ impl PolicyStateAnswer {
                 OP,
                 "bucket_owner is not present exactly with the bucket",
             ));
+        }
+        // SEAM-03 INV-MD-34: (S4.6 slice 2) the versioning state travels exactly with an answered bucket, and is a
+        // state a record may hold, never Unspecified
+        match (&self.bucket, self.bucket_versioning) {
+            (None, None) => {}
+            (Some(_), Some(v)) if v != crate::records::policy_state::Versioning::Unspecified => {}
+            (Some(_), Some(_)) => {
+                return Err(ShapeReject::shape(OP, "bucket_versioning is unspecified"));
+            }
+            _ => {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "bucket_versioning is not present exactly with the bucket",
+                ));
+            }
         }
         let (bucket, policy) = match (&self.bucket, &self.bucket_policy) {
             (None, None) => return Ok(()),

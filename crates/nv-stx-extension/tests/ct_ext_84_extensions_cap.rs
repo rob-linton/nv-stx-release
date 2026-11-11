@@ -438,6 +438,12 @@ fn same_as_prost_result(name: &str, b: &[u8]) {
                 }
                 (Some(Some(R::Prepublish(p))), Some(Some(recv::ResultView::PrePublish(x)))) => {
                     assert_eq!(p.metadata.len(), x.entries, "{name}");
+                    let want: Vec<_> = p
+                        .metadata
+                        .iter()
+                        .map(|m| (m.name.as_str(), m.value.as_str()))
+                        .collect();
+                    assert_eq!(x.kept(), want.as_slice(), "{name}");
                 }
                 (
                     Some(Some(R::ConfigCallback(c))),

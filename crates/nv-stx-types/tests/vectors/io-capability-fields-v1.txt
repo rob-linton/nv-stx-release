@@ -1,0 +1,54 @@
+# SEAM-05 §3.15 / SEAM-02 §3.16a: DM-CBE of IoCapabilityFields (0x0501 v1),
+# written by tools/fixture-ref/dm_io_capability_ref.py.
+[case ok-none]
+type=io
+bytes=0501000100
+expect=ok
+[case ok-fp]
+type=io
+bytes=050100010102d53b4529c38363c1ddc9053e3e58bcb6e3001f01c26aa7c4a9e17884cc71e5
+expect=ok
+[case err-version-2]
+type=io
+bytes=050100020102d53b4529c38363c1ddc9053e3e58bcb6e3001f01c26aa7c4a9e17884cc71e5
+expect=err=UnsupportedSchema
+[case err-version-0]
+type=io
+bytes=0501000000
+expect=err=UnsupportedSchema
+[case err-code-0502]
+type=io
+bytes=050200010102d53b4529c38363c1ddc9053e3e58bcb6e3001f01c26aa7c4a9e17884cc71e5
+expect=err=UnsupportedSchema
+[case err-code-0201]
+type=io
+bytes=0201000100
+expect=err=UnsupportedSchema
+[case err-presence-2]
+type=io
+bytes=050100010202d53b4529c38363c1ddc9053e3e58bcb6e3001f01c26aa7c4a9e17884cc71e5
+expect=err=MalformedEncoding
+[case err-presence-ff-none]
+type=io
+bytes=05010001ff
+expect=err=MalformedEncoding
+[case err-fp-short]
+type=io
+bytes=050100010102d53b4529c38363c1ddc9053e3e58bcb6e3001f01c26aa7c4a9e17884cc71
+expect=err=MalformedEncoding
+[case err-no-presence]
+type=io
+bytes=05010001
+expect=err=MalformedEncoding
+[case err-trailing-after-fp]
+type=io
+bytes=050100010102d53b4529c38363c1ddc9053e3e58bcb6e3001f01c26aa7c4a9e17884cc71e500
+expect=err=MalformedEncoding
+[case err-trailing-after-none]
+type=io
+bytes=050100010000
+expect=err=MalformedEncoding
+[case err-empty]
+type=io
+bytes=
+expect=err=MalformedEncoding

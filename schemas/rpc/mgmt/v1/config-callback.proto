@@ -2,7 +2,7 @@
 // x-nv-stx-seam-version: 1.0
 //
 // Configuration callback messages (SEAM-17 §3.16.7), carried over the SEAM-16 worker RPC (`nvwk/1`): the broker puts a
-// `ConfigCallbackRequest` in `INVOKE` (`HookInput.config_callback`, field 4) under a callback code of SEAM-16's
+// `ConfigCallbackRequest` in `INVOKE` (`HookInput.config_callback`, field 6) under a callback code of SEAM-16's
 // 0x0100-0x01FF range, and the worker answers with a `ConfigCallbackResponse` in `INVOKE_RESULT`
 // (`HookResult.config_callback`, field 6). WP-D2-02 task 3 implements both kinds: `OPTIONS` (callback code 0x0101,
 // `config.options`) and `VALIDATE` (callback code 0x0100, `config.validate`). Callback `warnings` arrive with a later

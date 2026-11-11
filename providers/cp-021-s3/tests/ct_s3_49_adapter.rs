@@ -1527,27 +1527,198 @@ fn normalized_signed(
     a.normalize(&p, &evidence(PayloadMode::Unsigned))
 }
 
-/// SEAM-07 §3.17 L1315 and §3.19: the 0.3 operation model has no field to carry a writer-lock token or the
-/// processing-state opt-in to the kernel. DENY: a signed `x-nv-stx-lock-token` on a PUT and a signed
-/// `x-nv-stx-processing-state` on a GET are `501`, never dropped. PRESERVE: the same signed requests without them.
+/// SEAM-07 §3.19: the 0.3 operation model has no field to carry the processing-state opt-in to the kernel. DENY: a
+/// signed `x-nv-stx-processing-state` on a GET is `501`, never dropped. PRESERVE: the same signed GET without it. (The
+/// writer-lock token, refused on a PUT here until S4.6 slice 3, is carried on a whole PutObject since: the next test.)
 #[test]
-fn ct_s3_49_signed_lock_token_and_processing_state_are_501() {
-    for (method, name, value) in [
-        ("PUT", "x-nv-stx-lock-token", "opaque-token"),
-        ("GET", "x-nv-stx-processing-state", "include"),
+fn ct_s3_49_signed_processing_state_on_a_get_is_501() {
+    let (method, name, value) = ("GET", "x-nv-stx-processing-state", "include");
+    let e = normalized_signed(method, &[(name, value)]).unwrap_err();
+    assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{method} {name}");
+    assert_eq!(
+        rendered(&e),
+        (501, "NotImplemented".into()),
+        "{method} {name}"
+    );
+    assert!(
+        normalized_signed(method, &[]).is_ok(),
+        "{method} without {name}"
+    );
+}
+
+/// S4.6 slice 3 (SEAM-07 §3.17 L1315, SEAM-06 §3.8 step 1). ALLOW: a signed `x-nv-stx-lock-token` on a whole PutObject
+/// classifies as PutObject, normalizes, and `put_lock_token` hands the lb its text. PRESERVE: the PUT without one
+/// carries none. DENY: the same signed token on every other mutation is `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`)
+/// until it is served there, never ignored (INV-S3-22): UploadPart, CreateMultipartUpload, CompleteMultipartUpload,
+/// AbortMultipartUpload and DeleteObject through `normalize`; CopyObject, UploadPartCopy, PutObjectTagging and
+/// DeleteObjectTagging through their head checks. Each DENY is paired with the same request without the token.
+#[test]
+fn ct_s3_49_a_signed_lock_token_is_carried_on_a_whole_put_only() {
+    use nv_stx_cp_021_s3::adapter::{
+        copy_object_args, delete_object_tagging_args, put_lock_token, put_object_tagging_args,
+        upload_part_copy_args,
+    };
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    const TOKEN: (&str, &str) = ("x-nv-stx-lock-token", "opaque-token");
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let ev = evidence(PayloadMode::Unsigned);
+    let head = |method: &'static str, query: &str, extra: &[(&str, &str)]| {
+        wire(
+            &signed_with(
+                method,
+                "ep",
+                "/bk1/k",
+                query,
+                extra,
+                Payload::Unsigned,
+                "s3",
+                "us-east-1",
+            )
+            .0,
+        )
+    };
+    let without = |extra: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
+        extra.iter().copied().filter(|h| *h != TOKEN).collect()
+    };
+    // ALLOW
+    let w = head("PUT", "", &[("content-length", "5"), TOKEN]);
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    assert_eq!(p.op(), S3OperationId::PutObject);
+    assert!(matches!(
+        a.normalize(&p, &ev).unwrap().args,
+        OperationArgs::PutObject(_)
+    ));
+    assert_eq!(put_lock_token(&p).unwrap().as_deref(), Some("opaque-token"));
+    // PRESERVE
+    let w = head("PUT", "", &[("content-length", "5")]);
+    let p = a.parse_head(&conn.ctx(), &w).unwrap();
+    assert!(a.normalize(&p, &ev).is_ok());
+    assert_eq!(put_lock_token(&p).unwrap(), None);
+    // DENY through normalize
+    let part = format!("partNumber=7&{UP}");
+    type Headers<'h> = &'h [(&'static str, &'static str)];
+    let normalized_ops: [(&'static str, &str, Headers<'_>, S3OperationId); 5] = [
+        (
+            "PUT",
+            part.as_str(),
+            &[("content-length", "5"), TOKEN],
+            S3OperationId::UploadPart,
+        ),
+        (
+            "POST",
+            "uploads",
+            &[TOKEN],
+            S3OperationId::CreateMultipartUpload,
+        ),
+        (
+            "POST",
+            UP,
+            &[("content-length", "100"), TOKEN],
+            S3OperationId::CompleteMultipartUpload,
+        ),
+        ("DELETE", UP, &[TOKEN], S3OperationId::AbortMultipartUpload),
+        ("DELETE", "", &[TOKEN], S3OperationId::DeleteObject),
+    ];
+    for (method, query, extra, op) in normalized_ops {
+        let w = head(method, query, extra);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert_eq!(p.op(), op);
+        let e = a.normalize(&p, &ev).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{op:?}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{op:?}");
+        let w = head(method, query, &without(extra));
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert!(a.normalize(&p, &ev).is_ok(), "{op:?} without the token");
+    }
+    // DENY through the head checks of the operations the lb answers without normalizing
+    type Check = fn(&ParsedRequest<'_>) -> Result<(), S3Error>;
+    let copy: Check = |p| copy_object_args(p).map(drop);
+    let part_copy: Check = |p| upload_part_copy_args(p).map(drop);
+    let put_tags: Check = |p| put_object_tagging_args(p).map(drop);
+    let delete_tags: Check = delete_object_tagging_args;
+    let checked: [(&'static str, &str, Headers<'_>, S3OperationId, Check); 4] = [
+        (
+            "PUT",
+            "",
+            &[
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/bk1/src"),
+                TOKEN,
+            ],
+            S3OperationId::CopyObject,
+            copy,
+        ),
+        (
+            "PUT",
+            part.as_str(),
+            &[
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/bk1/src"),
+                TOKEN,
+            ],
+            S3OperationId::UploadPartCopy,
+            part_copy,
+        ),
+        (
+            "PUT",
+            "tagging",
+            &[("content-length", "64"), TOKEN],
+            S3OperationId::PutObjectTagging,
+            put_tags,
+        ),
+        (
+            "DELETE",
+            "tagging",
+            &[TOKEN],
+            S3OperationId::DeleteObjectTagging,
+            delete_tags,
+        ),
+    ];
+    for (method, query, extra, op, check) in checked {
+        let w = head(method, query, extra);
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert_eq!(p.op(), op);
+        let e = check(&p).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{op:?}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()), "{op:?}");
+        let w = head(method, query, &without(extra));
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        assert!(check(&p).is_ok(), "{op:?} without the token");
+    }
+}
+
+/// S1.23 P3b-2 S2 (XO ruling, 10 November 2026: retention and legal hold are refused in a product until SEAM-06
+/// `TrustedClock`; storage has no Object Lock exec path). DENY: on a signed PutObject each Object Lock header (mode,
+/// retain-until-date, legal hold), whatever its value (`OFF` and a past date included) and in any header-name case, is
+/// `501 NotImplemented` `S3_HEADER_UNSUPPORTED`, never stored without its retention. PRESERVE: the same signed PUT
+/// without them normalizes.
+#[test]
+fn put_object_lock_headers_are_refused_until_trusted_time() {
+    for (name, value) in [
+        ("x-amz-object-lock-mode", "GOVERNANCE"),
+        ("x-amz-object-lock-mode", "COMPLIANCE"),
+        ("X-Amz-Object-Lock-Mode", "GOVERNANCE"),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2030-01-01T00:00:00Z",
+        ),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2000-01-01T00:00:00Z",
+        ),
+        ("x-amz-object-lock-legal-hold", "ON"),
+        ("x-amz-object-lock-legal-hold", "OFF"),
     ] {
-        let e = normalized_signed(method, &[(name, value)]).unwrap_err();
-        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{method} {name}");
+        let e = normalized_signed("PUT", &[(name, value)]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{name}: {value}");
         assert_eq!(
             rendered(&e),
             (501, "NotImplemented".into()),
-            "{method} {name}"
-        );
-        assert!(
-            normalized_signed(method, &[]).is_ok(),
-            "{method} without {name}"
+            "{name}: {value}"
         );
     }
+    assert!(normalized_signed("PUT", &[]).is_ok(), "PUT without them");
 }
 
 /// SEAM-07 §3.10 L1101. DENY: an `x-amz-storage-class` other than `STANDARD` (the published example's
@@ -2035,7 +2206,22 @@ fn ct_s3_49_error_code_header_names_only_exposed_codes() {
     let r = render(nv_stx_errors::io::IO_PUBLISH_CONFLICT, true);
     assert_eq!(r.status, 503);
     assert_eq!(r.header("x-nv-stx-error-code"), Some("IO_PUBLISH_CONFLICT"));
+    // PRESERVE (S2.7 step B): a put.admit gate's veto renders 403 AccessDenied and names EXT_HOOK_DENIED, on a HEAD
+    // too; the plugin's own reason never reaches the response
+    let r = render(nv_stx_errors::ext::EXT_HOOK_DENIED, false);
+    assert_eq!(
+        (r.status, element(&r, "Code")),
+        (403, "AccessDenied".into())
+    );
+    assert_eq!(r.header("x-nv-stx-error-code"), Some("EXT_HOOK_DENIED"));
+    assert_eq!(r.header("Retry-After"), None);
+    let r = render(nv_stx_errors::ext::EXT_HOOK_DENIED, true);
+    assert_eq!(r.status, 403);
+    assert_eq!(r.header("x-nv-stx-error-code"), Some("EXT_HOOK_DENIED"));
+    // DENY: an authorization denial with the same 403 stays unnamed (the other gate codes:
+    // ct_s3_49_put_admit_gate_outcomes_name_their_code)
     for other in [
+        auz::AUZ_DENIED,
         adm::ADM_RATE_LIMITED,
         auz::AUZ_CREDENTIAL_UNKNOWN,
         md::MD_AMBIGUOUS_COMMIT,
@@ -2044,6 +2230,60 @@ fn ct_s3_49_error_code_header_names_only_exposed_codes() {
         let r = render(other, false);
         assert_eq!(r.header("x-nv-stx-error-code"), None, "{other:?}");
     }
+}
+
+/// The put.admit gate outcomes on the wire (WP-D1-07 bed finding, XO 9 November 2026), through the lb's real render:
+/// each status and S3 code is SEAM-20's for its kind, and the header names the code. `EXT_HOOK_DENIED` (a veto) is
+/// `403 AccessDenied`; `EXT_WORKER_CRASHED` is `403 AccessDenied` too (`gate_indeterminate` never fails open) but
+/// names itself, so a client can tell it is no veto; `EXT_PROVIDER_UNAVAILABLE` is `503 ServiceUnavailable`, retryable.
+/// On a HEAD the status and header alone. DENY: `EXT_HOOK_TIMEOUT`, not in the exposed list, still names nothing.
+#[test]
+fn ct_s3_49_put_admit_gate_outcomes_name_their_code() {
+    let a = adapter();
+    let at = |head_only| ErrorTarget {
+        head_only,
+        op: Some(S3OperationId::PutObject),
+        version_selected: false,
+    };
+    let render =
+        |e: ErrorCode, head| a.render_error(&S3Error::new(raise(e)), at(head), &request_id());
+    for (code, status, s3, name) in [
+        (
+            nv_stx_errors::ext::EXT_HOOK_DENIED,
+            403,
+            "AccessDenied",
+            "EXT_HOOK_DENIED",
+        ),
+        (
+            nv_stx_errors::ext::EXT_WORKER_CRASHED,
+            403,
+            "AccessDenied",
+            "EXT_WORKER_CRASHED",
+        ),
+        (
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            503,
+            "ServiceUnavailable",
+            "EXT_PROVIDER_UNAVAILABLE",
+        ),
+    ] {
+        let r = render(code, false);
+        assert_eq!(
+            (r.status, element(&r, "Code")),
+            (status, s3.into()),
+            "{name}"
+        );
+        assert_eq!(r.header("x-nv-stx-error-code"), Some(name));
+        let r = render(code, true);
+        assert_eq!(r.status, status, "{name} HEAD");
+        assert_eq!(r.header("x-nv-stx-error-code"), Some(name), "{name} HEAD");
+    }
+    let r = render(nv_stx_errors::ext::EXT_HOOK_TIMEOUT, false);
+    assert_eq!(
+        (r.status, element(&r, "Code")),
+        (403, "AccessDenied".into())
+    );
+    assert_eq!(r.header("x-nv-stx-error-code"), None);
 }
 
 /// DENY: a `500` reveals nothing: `MD_KEY_MALFORMED` and `MD_AMBIGUOUS_COMMIT` (templates other than "Internal
@@ -2167,8 +2407,13 @@ fn ct_s3_49_version_selected_picks_no_such_version() {
         render(S3OperationId::GetObject, true),
         (404, "NoSuchVersion".into())
     );
+    // S4.6 slice 3c: a DELETE may name a version too; without one it is still about the key
     assert_eq!(
         render(S3OperationId::DeleteObject, true),
+        (404, "NoSuchVersion".into())
+    );
+    assert_eq!(
+        render(S3OperationId::DeleteObject, false),
         (404, "NoSuchKey".into())
     );
     assert_eq!(

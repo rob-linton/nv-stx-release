@@ -15,6 +15,9 @@ nv-stx-types  = { workspace = true }
 nv-stx-errors = { workspace = true }
 # SEAM-06 §3.5 identity digest (SHA-256) and §3.8 lock-token AEAD (AES-256-GCM): the workspace crypto provider
 aws-lc-rs     = { workspace = true }
+# SEAM-06 §3.15 time::nts (CT-LK-45; aws-lc-rs above also composes its AES-SIV-CMAC-256): the NTS-KE exporter keys
+# are wiped on drop. Sans-I/O: the KE TLS session is nv-stx-net's (SEAM-01 §3.14 rustls holders), never this crate's
+zeroize       = { workspace = true }
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-06"]

@@ -945,6 +945,17 @@ fn deny_the_gates_stop_before_any_host_command() {
             json!({"tiers": t(&["--rps-limit", "10"])}),
             "q4: no cap",
         ),
+        // warp --full drops the "Report: PUT." line parse_warp reads (xfscap2, 10 November 2026)
+        (
+            "full",
+            json!({"tiers": t(&["--noclear", "--full"])}),
+            "warp_flags carry no --full",
+        ),
+        (
+            "fulleq",
+            json!({"tiers": t(&["--full=true"])}),
+            "warp_flags carry no --full",
+        ),
     ];
     for (name, cfg, want) in bad {
         let b = Bed::new(&format!("cfg-{name}"), json!({"config": cfg}));
@@ -1632,6 +1643,47 @@ fn deny_a_core_count_the_plan_does_not_name_stops_before_staging() {
     assert_eq!(b.stop().as_deref(), Some("pre.nproc"), "{l}");
     assert!(b.stop_detail().contains("nproc=12"), "the injection fired");
     assert!(steps(&l, "stage").is_empty(), "{l}");
+}
+
+/// The ramp's records (XO GO, 9 November 2026: the core-ramp table goes to the operator): an nv-stx session at
+/// `online_cores` 10 says 10 cores everywhere it states a count. `plan` and `rows` name 10 cores and the ramp label,
+/// the ledger's `pre` records nproc 10, the comparison note keeps MinIO's 8 cores as MinIO's and names this arm's 10,
+/// and the summary records 10 and qualifies for nothing (EX-D0-16 is an 8-core comparison).
+#[test]
+fn preserve_a_ramp_sessions_records_follow_its_online_cores() {
+    let b = Bed::new(
+        "ramp10-rec",
+        json!({"arm": "nvstx", "ramp_cores": 10, "modes": {"nproc": 10}, "config": {"online_cores": 10}}),
+    );
+    let cfg = b.p("config.json");
+    let label = "nv-stx arm; 10 cores, not comparable with 8-core records; PD+TiKV co-located; not an EX-D0-16 pair";
+    for cmd in ["plan", "rows"] {
+        let o = b.driver(&[cmd, "--config", cfg.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{cmd}: {}", text(&o));
+        let t = String::from_utf8_lossy(&o.stdout);
+        assert!(t.contains("10 cores"), "{cmd}: {t}");
+        assert!(!t.contains("8 cores"), "{cmd} names no 8-core count: {t}");
+        if cmd == "rows" {
+            assert!(t.contains(label), "{t}");
+        }
+    }
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(l["label"], label, "{l}");
+    assert_eq!(steps(&l, "pre")[0]["nproc"], 10, "{l}");
+    let note = l["comparison_note"].as_str().unwrap();
+    assert!(
+        note.starts_with("MinIO (g1-20261106-r1) had the card's 8 cores to itself; this arm ran on 10 online cores")
+            && note.ends_with("10 cores, not comparable with 8-core records"),
+        "{note}"
+    );
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert_eq!(s["online_cores"], 10, "{s}");
+    assert_eq!(s["qualifies"], json!([]), "{s}");
+    assert_eq!(s["label"], label, "{s}");
+    assert_eq!(s["comparison_note"], note, "{s}");
 }
 
 /// P2: a second pull-back in one tier stops the tier (NO DATA) and the session, for the XO.

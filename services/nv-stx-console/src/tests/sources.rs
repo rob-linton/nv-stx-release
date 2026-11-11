@@ -37,9 +37,10 @@ use crate::api::sources::{
     PACKAGE_SOURCES_PATH, SOURCES_DIR,
 };
 use crate::store::sources::{PackageSource, SourceKind};
-use crate::store::tests::{c1_view, scratch};
+use crate::store::tests::{BOOT_A, BOOT_B, c1_view, scratch};
 use crate::store::{
     ConsoleStore, ConsoleStoreError, JOURNAL_FILE, REC_AUDIT, REC_PACKAGE_SOURCE, Rec, TxnError,
+    set_boot_id_for_test,
 };
 use crate::{TLS_CERT_FILE, init, prepare};
 
@@ -637,6 +638,7 @@ fn only_a_0600_regular_file_owned_by_the_console_beneath_the_state_dir_is_a_cred
 #[test]
 fn a_failed_batch_writes_neither_the_source_nor_its_audit() {
     let d = scratch("sources-failed-batch");
+    set_boot_id_for_test(&d, BOOT_A);
     init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -688,7 +690,10 @@ fn a_failed_batch_writes_neither_the_source_nor_its_audit() {
         server.abort();
     });
     drop(rt);
-    // DENY: the reopened store has neither
+    // DENY: the failed batch poisoned the store for this boot, so a same-boot reopen is refused (nothing replayed)
+    assert!(ConsoleStore::open(&d).unwrap().refused());
+    // DENY: the reopened store (after a reboot: another boot ID replays the disk) has neither
+    set_boot_id_for_test(&d, BOOT_B);
     let s = ConsoleStore::open(&d).unwrap();
     assert_eq!(s.read(|e| e.live_package_sources().count()).unwrap(), 0);
     assert!(source_audits(&s).is_empty());

@@ -21,7 +21,7 @@
 //! [`CredentialAuthority`], which alone opens the sealed secret.
 
 use core::future::Future;
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::NonZeroU64;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,33 +42,24 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    BucketPolicyState, CredentialAnswer, GuardRead, MembershipFact, NamespaceAuthorityView,
-    PolicyStateAnswer, ReadAudit, SigningKey,
+    BucketPolicyState, CredentialAnswer, GuardRead, PolicyStateAnswer, SigningKey,
 };
 use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
 use nv_stx_metadata::records::policy_state::{
-    AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById,
+    AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, Versioning,
     assemble_bucket,
 };
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::PolicyStripe;
-use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::generation::EndpointGeneration;
-use nv_stx_types::generation::{
-    NamespaceEpoch, PolicyGeneration, ProfileVersion, ProviderProfileGeneration,
-};
-use nv_stx_types::id::{
-    BucketId, ClusterId, CredentialId, EndpointId, NamespaceProfileId, NodeId, PrincipalId,
-};
-use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
-use nv_stx_types::profile::{NamespaceSecurityProfile, TrustClass};
+use nv_stx_types::generation::PolicyGeneration;
+use nv_stx_types::id::{BucketId, ClusterId, CredentialId, EndpointId, NodeId, PrincipalId};
+use nv_stx_types::principal::PrincipalHome;
 use nv_stx_types::topology::InstanceRef;
-use nv_stx_types::{
-    NamespaceScope, PolicyGuardKey, ProviderRef, Selection, ServiceInstanceRef, ServiceRole,
-};
+use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRole};
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
@@ -82,9 +73,8 @@ mod resolve;
 mod search;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
 
-/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a bed-only read beside the adapter, sharing its value
-/// path; not an adapter operation.
-#[cfg(feature = "bed-config-source")]
+/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a read beside the adapter, in every build, sharing its
+/// value path; not an adapter operation.
 #[path = "exec_reads.rs"]
 pub mod exec_reads;
 use zeroize::Zeroizing;
@@ -327,99 +317,11 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
     }
 }
 
-/// A principal's facts in one namespace (SEAM-03 0.32 §3.16 "The principal's facts"): what `LookupCredential` adds to
-/// its answer after `derive`. All three come from one (namespace, principal) row of the endpoint's namespace mirror
-/// (OD-MD-29 item (3) until the OD-MD-24 mirror body and SEAM-14's `0x42` NamespaceMembership exist), never from the
-/// administrative `0x04` Principal record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrincipalFacts {
-    /// SEAM-02 §3.6 `PrincipalKind`.
-    pub kind: PrincipalKind,
-    /// SEAM-02 §3.6 `PrincipalHome`. Passed through, except that `lookup_credential` answers a tenant home outside the
-    /// endpoint's tenant as an unknown key (defence in depth); the kernel refuses one too (INV-DM-30).
-    pub home: PrincipalHome,
-    /// `Active` only when the principal and its membership in the namespace are both `Active`.
-    pub membership: MembershipFact,
-}
-
-/// (SEAM-03 0.32, §12 D13) A principal's facts and the `PrincipalMirror(p)` generation that fences them, both read
-/// from one namespace-mirror row at one read. `LookupCredential` answers the generation as `CredentialAnswer` field 10,
-/// and nv-stx-lb binds exactly it as the decision's `PrincipalMirror(p)` pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FencedFacts {
-    pub facts: PrincipalFacts,
-    /// The row's `PrincipalMirror(p)` generation (guard kind `0x0005`); ≥ 1 by type.
-    pub mirror_generation: NonZeroU64,
-}
-
-/// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
-/// which `ReadPolicyState` always reads from NsPolicy stripe 0 at its snapshot. Static configuration, not a snapshot
-/// read; it leaves field by field with the records OD-MD-36 names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamespaceAuthorityStandIn {
-    /// NamespaceDescriptor `0x30`/`0x01` once it has a body.
-    pub profile_id: NamespaceProfileId,
-    pub profile_version: ProfileVersion,
-    /// Only `TrustedInfrastructure` is ever answered (the answer check refuses the other class).
-    pub trust_class: TrustClass,
-    /// NamespaceFence `0x0F` (SEAM-06 §3.17).
-    pub namespace_epoch: NamespaceEpoch,
-    /// A NamespaceDescriptor field once that body is registered.
-    pub storage_format_version: NonZeroU16,
-    /// The ProviderProfile `0x09` body.
-    pub authz_selection: Selection<ProviderRef>,
-    /// SEAM-18 OD-TEL-05's namespace audit policy.
-    pub read_audit: ReadAudit,
-    /// The `ServiceRole::Storage` ProviderProfile `0x09` generation.
-    pub storage_provider_profile_generation: ProviderProfileGeneration,
-}
-
-impl NamespaceAuthorityStandIn {
-    /// The stand-in for a namespace whose `NamespaceSecurityProfile` (SEAM-02 §3.9) is held in full: the profile
-    /// triple comes from the profile itself, after the baseline admission, so the view the adapter answers can never
-    /// carry a profile a baseline build refuses. The other fields are the records OD-MD-36 names, as before.
-    ///
-    /// # Errors
-    /// The profile's `admit_baseline` refusal: `ProfileNotImplemented` for the confidential class (never defaulted
-    /// to baseline), `UnknownProfile`, `UnknownRequiredCapability`, `UnsupportedSchema` or `UnknownRepresentation`.
-    pub fn from_profile(
-        profile: &NamespaceSecurityProfile,
-        namespace_epoch: NamespaceEpoch,
-        storage_format_version: NonZeroU16,
-        authz_selection: Selection<ProviderRef>,
-        read_audit: ReadAudit,
-        storage_provider_profile_generation: ProviderProfileGeneration,
-    ) -> Result<Self, DomainError> {
-        // SEAM-03 INV-MD-34 OD-MD-36: only a profile the baseline admits reaches the view (SEAM-02 INV-DM-11)
-        profile.admit_baseline()?;
-        let r = profile.reference();
-        Ok(Self {
-            profile_id: r.profile_id,
-            profile_version: r.profile_version,
-            trust_class: r.trust_class,
-            namespace_epoch,
-            storage_format_version,
-            authz_selection,
-            read_audit,
-            storage_provider_profile_generation,
-        })
-    }
-
-    /// The view, with `policy_generation` as read at the snapshot.
-    pub fn view(&self, policy_generation: PolicyGeneration) -> NamespaceAuthorityView {
-        NamespaceAuthorityView {
-            profile_id: self.profile_id,
-            profile_version: self.profile_version,
-            trust_class: self.trust_class,
-            policy_generation,
-            namespace_epoch: self.namespace_epoch,
-            storage_format_version: self.storage_format_version,
-            authz_selection: self.authz_selection.clone(),
-            read_audit: self.read_audit,
-            storage_provider_profile_generation: self.storage_provider_profile_generation,
-        }
-    }
-}
+// (S1.23 P11) `PrincipalFacts`, `FencedFacts` and `NamespaceAuthorityStandIn` live in nv-stx-metadata, beside the one
+// catalog parser that builds them; these paths keep resolving, with the two field types they carry
+pub use nv_stx_metadata::lb_adapter::{
+    FencedFacts, MembershipFact, NamespaceAuthorityStandIn, PrincipalFacts, ReadAudit,
+};
 
 /// The product path's stand-ins: none (SEAM-03 0.25 §3.16 skeleton item (d); lane nv-stx8's condition C1). A build with
 /// neither `test-doubles` nor `bed-config-source` has no other `GuardStandIns`, so its `ReadPolicyState` refuses with
@@ -1378,13 +1280,16 @@ where
                 let read = read_guard(&mut snap, &scope, &k, stand_ins, stripe0).await?;
                 guards.push((k, read));
             }
-            let (bucket, bucket_policy, bucket_owner) = match (&req.bucket, name_key) {
-                (Some(name), Some(key)) => match read_bucket(&mut snap, &scope, name, key).await? {
-                    Some((a, p)) => (Some(a.context), Some(p), Some(a.owner)),
-                    None => (None, None, None),
-                },
-                _ => (None, None, None),
-            };
+            let (bucket, bucket_policy, bucket_owner, bucket_versioning) =
+                match (&req.bucket, name_key) {
+                    (Some(name), Some(key)) => {
+                        match read_bucket(&mut snap, &scope, name, key).await? {
+                            Some((a, p, v)) => (Some(a.context), Some(p), Some(a.owner), Some(v)),
+                            None => (None, None, None, None),
+                        }
+                    }
+                    _ => (None, None, None, None),
+                };
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1396,6 +1301,7 @@ where
                 // the one view field read at the snapshot; the other eight are the stand-in's (OD-MD-36)
                 namespace_authority: authority
                     .view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?),
+                bucket_versioning,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1530,7 +1436,6 @@ impl<S: PolicySnapshot> Prefetch<S> {
     /// S6.11 A: from now on, note every key the reader asks for (at most `max` distinct ones) with the value it was
     /// answered, and hand the list to `sink` when this prefetch is dropped. S6 B1: the values let a read-lease populate
     /// cache only what this very read saw.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn record_reads(&mut self, max: usize, sink: ReadSink) {
         self.reads = Some(ReadLog {
             reads: Vec::new(),
@@ -1910,7 +1815,7 @@ async fn read_bucket<P: PolicySnapshot>(
     scope: &NamespaceScope,
     name: &[u8],
     name_key: Vec<u8>,
-) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning)>, MdError> {
     // SEAM-03 INV-MD-05: a name of another namespace is simply not under this namespace's key; the same answer as none
     let Some(catalog) = read_record::<BucketNameEntry, _>(snap, name_key).await? else {
         return Ok(None);
@@ -1926,6 +1831,12 @@ async fn read_bucket<P: PolicySnapshot>(
         .await?
         .ok_or_else(malformed)?;
     let assembled = assemble_bucket(name, &catalog, &record)?;
+    // SEAM-03 INV-MD-38: (S4.6 slice 2, field 7) the record's stored versioning, from this same read; 0 or an unknown
+    // value is malformed state, never a default
+    let versioning = match Versioning::try_from(record.versioning) {
+        Ok(v @ (Versioning::Unversioned | Versioning::Enabled | Versioning::Suspended)) => v,
+        _ => return Err(malformed()),
+    };
     let stripe = read_record::<PolicyStripe, _>(
         snap,
         PolicyStripeKey {
@@ -1953,6 +1864,7 @@ async fn read_bucket<P: PolicySnapshot>(
             generation,
             document,
         },
+        versioning,
     )))
 }
 

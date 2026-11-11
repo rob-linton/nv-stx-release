@@ -31,7 +31,7 @@ pub mod options;
 pub mod prepublish;
 pub mod validate;
 
-pub use context::{CandidateContext, CommittedEvent, MetadataContext};
+pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
 pub use nv_stx_plugin_sdk_macros::{callback, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use options::{Choice, OptionsPage, OptionsQuery};
@@ -50,6 +50,14 @@ pub type EventFn = fn(&CommittedEvent) -> Result<(), Reason>;
 /// The signature of an `object.pre-publish` gate: `Ok` is its answer (publish with a proposal, deny or
 /// indeterminate); `Err` is a typed author error with a bounded reason, which the broker never reads as success.
 pub type CandidateFn = fn(&CandidateContext) -> Result<PrePublish, Reason>;
+
+/// The signature of a `put.inspect` gate: one window of the PUT's body in, a decision out (WP-D2-03 task 3). A
+/// `Decision::Continue` says nothing about bytes the gate was not shown.
+pub type InspectFn = fn(&WindowContext<'_>) -> Decision;
+
+/// The signature of a `multipart.part-ready` gate: one UploadPart in, a decision out (WP-D2-03 task 3). A
+/// `Decision::Continue` covers this part only, never the assembled object.
+pub type PartFn = fn(&PartContext) -> Decision;
 
 /// The signature of a `config.options` callback (WP-D2-02 task 3): `Ok` is one page of choices for the queried
 /// field; `Err` is a typed author error, which the broker reports as an unavailable resolver, never as an empty list.
@@ -82,15 +90,32 @@ macro_rules! plugin {
 #[doc(hidden)]
 pub mod __private {
     use crate::{
-        CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, MetadataContext, OptionsFn,
-        OptionsQuery, ValidateFn, ValidateQuery,
+        CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, InspectFn, MetadataContext,
+        OptionsFn, OptionsQuery, PartContext, PartFn, ValidateFn, ValidateQuery, WindowContext,
     };
     pub use nv_stx_plugin_sdk_rt::Handler;
     pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
     pub use nv_stx_plugin_sdk_rt::proto::{
         CandidateInput, CommittedInput, ConfigCallbackRequest, Decision as WireDecision,
-        MetadataInput, WorkerError,
+        InspectInput, MetadataInput, PartInput, StreamWindow, WorkerError,
     };
+
+    /// Runs the typed `multipart.part-ready` gate `f` on one part and returns the wire decision. The parameter type
+    /// pins the handler signature, as for [`dispatch`].
+    pub fn dispatch_part(input: &PartInput, f: PartFn) -> WireDecision {
+        f(&PartContext::from_input(input)).to_proto()
+    }
+
+    /// Runs the typed `put.inspect` gate `f` on one window and returns the wire decision. The parameter type pins
+    /// the handler signature, as for [`dispatch`].
+    pub fn dispatch_inspect(
+        input: &InspectInput,
+        window: &StreamWindow,
+        bytes: &[u8],
+        f: InspectFn,
+    ) -> WireDecision {
+        f(&WindowContext::from_input(input, window, bytes)).to_proto()
+    }
 
     /// Runs the typed `config.options` callback `f` on the broker's query: `Ok` becomes its checked wire page (a page
     /// outside the SDK bounds becomes a typed error), `Err` a typed author error carrying the reason. The parameter
@@ -154,7 +179,7 @@ pub mod prelude {
     pub use crate::decision::{Decision, Reason};
     pub use crate::{
         CandidateContext, Choice, CommittedEvent, Finding, HookEntry, MetadataContext, OptionsPage,
-        OptionsQuery, PrePublish, ValidateQuery, ValidateVerdict,
+        OptionsQuery, PartContext, PrePublish, ValidateQuery, ValidateVerdict, WindowContext,
     };
     pub use crate::{callback, hook};
 }

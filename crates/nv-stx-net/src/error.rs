@@ -51,6 +51,32 @@ pub enum NetError {
         /// The raw OS error.
         errno: i32,
     },
+    /// §3.5 (WP-D3-29 task 2 slice 2): nothing under the grant may be dialled (`reason` says why; operator detail).
+    EgressDenied {
+        /// Why.
+        reason: EgressDenial,
+    },
+    /// §3.5: a redirect under a grant whose `RedirectPolicy` is `Deny`.
+    EgressRedirectDenied,
+    /// §3.5: every authorized address refused or timed out the connection (a dependency failure, not a policy one).
+    EgressUnreachable,
+}
+
+/// Why [`NetError::EgressDenied`] refused a dial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EgressDenial {
+    /// The grant expired.
+    Expired,
+    /// The target is not the grant's destination (another name, port or address; an IP literal as a name), or a
+    /// policy's permit named another address.
+    Mismatch,
+    /// The name did not resolve, or resolved to no address at the grant's port.
+    Unresolved,
+    /// Loopback, link-local, multicast, unspecified, broadcast or another non-unicast block: never dialled.
+    Forbidden,
+    /// Private or ULA space reached through a DNS name; only a literal grant admits it.
+    PrivateByName,
 }
 
 impl NetError {
@@ -71,6 +97,9 @@ impl NetError {
             | NetError::GroupUnresolved
             | NetError::SocketRoleUnknown => net::NET_BIND_SOCKET_UNSAFE,
             NetError::SocketIo { .. } => net::NET_BIND_SOCKET_FAILED,
+            NetError::EgressDenied { .. } => net::NET_EGRESS_DENIED,
+            NetError::EgressRedirectDenied => net::NET_EGRESS_REDIRECT_DENIED,
+            NetError::EgressUnreachable => nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE,
         }
     }
 }
