@@ -940,10 +940,6 @@ fn ct_auz_04_the_timing_check_refuses_an_unknown_login_path_that_differs() {
         LoginName::new("nobody-here").unwrap(),
         LoginName::new("alice").unwrap(),
     );
-    // one known-wrong-password verify's time, for the delay
-    let s = Instant::now();
-    let _ = auth.verify(realm, &alice, &wrong);
-    let one = s.elapsed();
     // DENY: no hash on the unknown path (a lookup miss answered at once)
     let fast = timing_ratio(
         || {
@@ -957,11 +953,13 @@ fn ct_auz_04_the_timing_check_refuses_an_unknown_login_path_that_differs() {
         !TIMING_BOUND.contains(&fast),
         "an unknown path without the hash passed: ratio {fast:.3}"
     );
-    // DENY: the real unknown path plus a deliberate delay of two hashes
+    // DENY: the real unknown path plus a deliberate delay of twice its own measured time, so the added delay grows
+    // with the builder's load exactly as the hash does and the ratio stays near 3 at any load (review M1)
     let slow = timing_ratio(
         || {
+            let s = Instant::now();
             let _ = auth.verify(realm, &nobody, &wrong);
-            std::thread::sleep(one * 2);
+            std::thread::sleep(s.elapsed() * 2);
         },
         || {
             let _ = auth.verify(realm, &alice, &wrong);
