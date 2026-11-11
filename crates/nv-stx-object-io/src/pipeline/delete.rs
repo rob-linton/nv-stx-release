@@ -11,8 +11,8 @@
 //! RecordDirectory entries and the payload records stay for reclamation (CP-017, not yet built). The commit carries a
 //! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
 //! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
-//! event ([`super::removed_event`]) is written only when the caller names its ID (a node running a built-in index). On
-//! a bucket with a usage shard (SEAM-21 slice 2) the removed length leaves the shard's `committed` in the same
+//! event ([`super::removed_event`]) is written only when the caller names its ID (a node running a built-in index).
+//! On a bucket with a usage shard (SEAM-21 slice 2) the removed length leaves the shard's `committed` in the same
 //! transaction.
 //!
 //! S4.6 slice 2: the bucket's versioning is the bound version-lifecycle provider's to decide
