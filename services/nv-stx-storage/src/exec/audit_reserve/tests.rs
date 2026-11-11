@@ -403,9 +403,11 @@ fn complete_event(
 /// B8 for Complete, ALLOW (nv-stx6's finding: #1804's background publication never fed the sealer): the one-sync
 /// Complete's publication reports to the sealer through `route_put::complete_ordered_to_sealer`, the step
 /// `MdPublisher::complete_upload_ordered` runs after its commit. Committed, its events count in the namespace's
-/// reserve at once (1: its gc.handoff; 2 with a minted object.committed), its partition is queued, and the sealer's next
-/// pass over the committed events (in the double's outbox, with the partition head after them) acks them: the
-/// reading is 0 again.
+/// reserve at once (1: its gc.handoff; 2 with a minted object.committed), and its partition is queued. The reserve's
+/// acks are the sealer's committed cursor alone (INV-TEL-02), which moves only with a sealed batch ending at an
+/// `audit.required` event; a Complete writes none, so its events are acked by the seal of the next audit event in its
+/// partition (here a later PUT's, which lands in the same object partition): after that pass the reading is 0.
+/// Limit (reported, not encoded here): with no later audit event in that partition the Complete's events stay counted.
 #[test]
 fn b8_a_one_sync_completes_publication_counts_in_the_reserve_and_is_sealed() {
     use nv_stx_metadata::outbox::EventClass;
@@ -436,9 +438,13 @@ fn b8_a_one_sync_completes_publication_counts_in_the_reserve_and_is_sealed() {
         if minted {
             complete_event(&mem, p, 2, EventClass::ObjectCommitted);
         }
-        head(&mem, &s, p, n + 1);
+        // a later PUT's audit event in the same partition, noted by its own hook
+        mem.publish(p, n + 1);
+        sealer.committed(&c, bucket(), p);
+        assert_eq!(sealer.reserve().unsealed(ns), Some(n + 1));
+        head(&mem, &s, p, n + 2);
         let run = block_on(sealer.run_once(&mem));
-        assert_eq!(run.failed, 0);
+        assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
         assert_eq!(
             sealer.reserve().unsealed(ns),
             Some(0),
