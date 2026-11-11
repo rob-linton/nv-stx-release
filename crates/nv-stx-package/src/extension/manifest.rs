@@ -12,6 +12,8 @@
 //!   check it and write it.
 //! - [`ExtensionManifest::privileges`] is the V10 projection (§3.4.2), [`ExtensionManifest::check_consistency`] the
 //!   0.9 V10 cross-field rules and [`ExtensionManifest::check_declared_text`] the 0.9 V12 rule for author text.
+//! - WP-D2-02 slice 7: the optional `metrics[]` (the approved set host method 0x000A emits from), with V10's
+//!   [`check_metric_declarations`] and V12's plain-text rule for `help`.
 //!
 //! Not here: V3's registry checks (an unknown `required_features` entry, critical `extensions` entry, capability or
 //! profile) and the wiring of these checks into `verify.rs` steps 3 and 8. V3's capability-name and profile checks
@@ -272,6 +274,52 @@ pub struct UnsafeInventory {
     pub ffi: Vec<FfiDecl>,
 }
 
+/// `metrics[].kind` (WP-D2-02 slice 7): what an `emit_metric` value means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetricKind {
+    /// A monotonic count: each call adds a delta ≥ 0.
+    Counter,
+    /// A level: each call sets any i64.
+    Gauge,
+}
+
+/// `extension.metrics[]` (WP-D2-02 slice 7; SEAM-16 owner's ruling of 10 November 2026): one metric the package may
+/// emit through host method 0x000A. The declared set is the "approved set" of §3.12.4: operator admission approves it
+/// with the rest of the manifest, and there is no other registry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricDecl {
+    /// `^[a-z][a-z0-9_]{0,47}$`, unique in the package, never starting with [`METRIC_RESERVED_PREFIX`] (V10).
+    pub name: String,
+    /// Counter or gauge.
+    pub kind: MetricKind,
+    /// Plain text of at most [`MAX_METRIC_HELP_BYTES`] bytes (V12, the `errors[].message` rule); never emitted.
+    pub help: String,
+}
+
+/// The most `metrics[]` entries a package may declare (SEAM-16 §3.12.4: ≤ 64 series per binding).
+pub const MAX_METRICS: usize = 64;
+/// The longest metric name in bytes (`^[a-z][a-z0-9_]{0,47}$`).
+pub const MAX_METRIC_NAME_BYTES: usize = 48;
+/// The longest `metrics[].help` in UTF-8 bytes (V12).
+pub const MAX_METRIC_HELP_BYTES: usize = 256;
+/// The prefix a declared metric name may not take (SEAM-18 owner's condition, 10 November 2026): `nvstx_` names are
+/// the platform's own series.
+pub const METRIC_RESERVED_PREFIX: &str = "nvstx_";
+/// The capability that host method 0x000A needs, requested exactly when `metrics` is non-empty (V10).
+pub const METRIC_EMIT: &str = "metric.emit";
+
+/// Whether `name` matches `^[a-z][a-z0-9_]{0,47}$` (the schema's `metric_decl.name` pattern).
+pub fn metric_name_ok(name: &str) -> bool {
+    pat(
+        name,
+        |c| c.is_ascii_lowercase(),
+        |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_',
+        MAX_METRIC_NAME_BYTES - 1,
+    )
+}
+
 /// One `extensions` entry (INV-EXT-75).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,7 +328,8 @@ pub struct ManifestExtension {
     pub value: Value,
 }
 
-/// The `extension` object (`ExtensionManifest`, SEAM-16 0.9 §3.4.2). Every array is present, empty when unused.
+/// The `extension` object (`ExtensionManifest`, SEAM-16 0.9 §3.4.2). Every array is present, empty when unused, except
+/// `metrics` (WP-D2-02 slice 7), which is optional so that a package declaring no metric keeps its manifest bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionManifest {
@@ -305,6 +354,10 @@ pub struct ExtensionManifest {
     pub state_schemas: Vec<StateSchemaId>,
     pub failure_modes: Vec<FailureModeDecl>,
     pub errors: Vec<PluginErrorDecl>,
+    /// The metrics the package may emit (WP-D2-02 slice 7); absent and `[]` both declare none, and each reads back as
+    /// it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Vec<MetricDecl>>,
     pub compatible_profiles: CompatibleProfiles,
     pub unsafe_inventory: UnsafeInventory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -803,6 +856,18 @@ impl ExtensionManifest {
                 "maxLength",
             )?;
         }
+        if let Some(metrics) = &self.metrics {
+            array(metrics, "/metrics", 0, MAX_METRICS, false)?;
+            for (i, m) in metrics.iter().enumerate() {
+                let at = format!("/metrics/{i}");
+                check(metric_name_ok(&m.name), format!("{at}/name"), "pattern")?;
+                check(
+                    chars_le(&m.help, MAX_METRIC_HELP_BYTES),
+                    format!("{at}/help"),
+                    "maxLength",
+                )?;
+            }
+        }
         let cp = &self.compatible_profiles;
         array(&cp.security, "/compatible_profiles/security", 0, 32, true)?;
         for (i, p) in cp.security.iter().enumerate() {
@@ -986,6 +1051,12 @@ pub enum ConsistencyProblem {
     FailureModes(String),
     /// A failure policy outside the allowed set of the hook's class for its `required` flag (§3.10.4).
     FailurePolicyNotAllowed(String),
+    /// A metric name declared more than once (WP-D2-02 slice 7).
+    MetricDeclaredTwice(String),
+    /// A metric name with the platform's reserved prefix `nvstx_` (WP-D2-02 slice 7).
+    MetricReservedPrefix(String),
+    /// `metric.emit` requested without a declared metric, or metrics declared without `metric.emit` (WP-D2-02 slice 7).
+    MetricEmitMismatch,
 }
 
 impl fmt::Display for ConsistencyProblem {
@@ -1036,6 +1107,15 @@ impl fmt::Display for ConsistencyProblem {
                     "failure_modes: a {h} policy is outside its class's allowed set"
                 )
             }
+            ConsistencyProblem::MetricDeclaredTwice(m) => {
+                write!(f, "metrics: {m} declared twice")
+            }
+            ConsistencyProblem::MetricReservedPrefix(m) => {
+                write!(f, "metrics: {m} takes the reserved prefix nvstx_")
+            }
+            ConsistencyProblem::MetricEmitMismatch => f.write_str(
+                "metrics: declared exactly when the capability metric.emit is requested",
+            ),
         }
     }
 }
@@ -1073,6 +1153,10 @@ impl ExtensionManifest {
         if linked != self.hosting.service.is_some() {
             return Err(P::HostingService);
         }
+        check_metric_declarations(
+            self.metrics.as_deref().unwrap_or_default(),
+            self.capabilities.iter().map(|c| c.name.as_str()),
+        )?;
         if !bucket {
             for (name, empty) in [
                 ("hooks", self.hooks.is_empty()),
@@ -1148,6 +1232,31 @@ impl ExtensionManifest {
     }
 }
 
+/// V10's metric rules (WP-D2-02 slice 7; SEAM-16 owner's ruling and SEAM-18 owner's conditions, 10 November 2026):
+/// every declared name is unique and does not start with [`METRIC_RESERVED_PREFIX`], and [`METRIC_EMIT`] is among
+/// `capabilities` exactly when `metrics` is non-empty, both directions. The names' syntax and the count are the
+/// schema's (step 3). `nv-stx-plugin dev` reads the author manifest's metrics through this too.
+pub fn check_metric_declarations<'a>(
+    metrics: &[MetricDecl],
+    mut capabilities: impl Iterator<Item = &'a str>,
+) -> Result<(), ConsistencyProblem> {
+    let mut seen = BTreeSet::new();
+    for m in metrics {
+        if !seen.insert(m.name.as_str()) {
+            return Err(ConsistencyProblem::MetricDeclaredTwice(m.name.clone()));
+        }
+        // SEAM-18 INV-TEL-47: a plugin never emits under a platform series name
+        if m.name.starts_with(METRIC_RESERVED_PREFIX) {
+            return Err(ConsistencyProblem::MetricReservedPrefix(m.name.clone()));
+        }
+    }
+    // SEAM-16 INV-EXT-14: the capability and the approved set come together; neither grants without the other
+    if capabilities.any(|c| c == METRIC_EMIT) == metrics.is_empty() {
+        return Err(ConsistencyProblem::MetricEmitMismatch);
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------------------ V12 author text
 
 /// Why V12's 0.9 author-text rule refused the manifest (SEAM-16 §3.6 subcode `declared_text_invalid`).
@@ -1157,6 +1266,9 @@ pub enum DeclaredTextProblem {
     CapabilityReason { index: usize },
     /// `upgrade_guidance` is longer than 4096 bytes or has a Cf character or a Cc character other than LF.
     UpgradeGuidance,
+    /// `metrics[index].help` is not plain text by the `errors[].message` rule: longer than 256 bytes, or a Cc or Cf
+    /// character, or `{`/`}` (WP-D2-02 slice 7).
+    MetricHelp { index: usize },
 }
 
 impl fmt::Display for DeclaredTextProblem {
@@ -1169,6 +1281,10 @@ impl fmt::Display for DeclaredTextProblem {
             DeclaredTextProblem::UpgradeGuidance => {
                 f.write_str("upgrade_guidance: not plain text of at most 4096 bytes")
             }
+            DeclaredTextProblem::MetricHelp { index } => write!(
+                f,
+                "metrics[{index}].help: not plain text of at most 256 bytes"
+            ),
         }
     }
 }
@@ -1200,6 +1316,16 @@ impl ExtensionManifest {
         {
             return Err(DeclaredTextProblem::UpgradeGuidance);
         }
-        Ok(())
+        check_metric_help(self.metrics.as_deref().unwrap_or_default())
+    }
+}
+
+/// V12's rule for `metrics[].help` (WP-D2-02 slice 7): a metric's help is shown to the administrator who approves the
+/// set, so it takes the `errors[].message` rule (no Cc, no Cf, no `{`/`}`, at most 256 bytes); it never reaches a
+/// telemetry event. `nv-stx-plugin dev` reads the author manifest's metrics through this too.
+pub fn check_metric_help(metrics: &[MetricDecl]) -> Result<(), DeclaredTextProblem> {
+    match metrics.iter().position(|m| !super::message_ok(&m.help)) {
+        Some(index) => Err(DeclaredTextProblem::MetricHelp { index }),
+        None => Ok(()),
     }
 }

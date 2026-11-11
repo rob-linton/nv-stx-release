@@ -29,7 +29,7 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
-    OutboxClassPage, OutboxEventKey, TxnOptions, outbox_class_page,
+    OutboxClassPage, OutboxEventKey, TxnOptions, outbox_classes_page,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
@@ -115,7 +115,24 @@ pub(crate) async fn outbox_class_after_or_reset<T: GuardedTxn + Send>(
     limit: u32,
     class: EventClass,
 ) -> Result<OutboxClassPage, NvStxError> {
-    match t.outbox_class_after(partition, acked, limit, class).await {
+    outbox_classes_after_or_reset(t, consumer, partition, acked, limit, &[class]).await
+}
+
+/// [`outbox_class_after_or_reset`] over a set of classes (S4.2 (h): the built-in index reads `object.committed` and
+/// the removal classes in one page); SEAM-03's `outbox_classes_page` over the same `outbox_after` read.
+///
+/// # Errors
+/// As `outbox_after`, other than `MD_FEED_GAP`.
+pub(crate) async fn outbox_classes_after_or_reset<T: GuardedTxn + Send>(
+    t: &mut T,
+    consumer: &str,
+    partition: u16,
+    acked: u64,
+    limit: u32,
+    classes: &[EventClass],
+) -> Result<OutboxClassPage, NvStxError> {
+    match t.outbox_after(partition, acked, limit).await {
+        Ok(run) => Ok(outbox_classes_page(run, acked, limit, classes)),
         Err(e) if e.code() == nv_stx_errors::md::MD_FEED_GAP => {
             let rows = t.outbox_from(partition, 1, limit).await?;
             FEED_GAP_RESETS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -126,9 +143,9 @@ pub(crate) async fn outbox_class_after_or_reset<T: GuardedTxn + Send>(
                 first_retained = rows.first().map(|(k, _)| k.commit_order),
                 "exec: an optional outbox consumer is behind the retained history; it resets to the first retained event"
             );
-            Ok(outbox_class_page(rows, acked, limit, class))
+            Ok(outbox_classes_page(rows, acked, limit, classes))
         }
-        r => r,
+        Err(e) => Err(e),
     }
 }
 

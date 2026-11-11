@@ -12,6 +12,9 @@ nv-stx-dcbor = { workspace = true }
 nv-stx-errors = { workspace = true, features = ["serde"] }  # L0; the SEAM-20 §3.21 Problem model (SEAM-17 §3.8)
 # ArtifactKind (SEAM-02 §3.7c), ArtifactDigest (§3.7b) and generations in UpgradePlanRequest (SEAM-17 §3.15)
 nv-stx-types = { workspace = true, features = ["serde"] }
+# `pcfg::exact` (SEAM-17 §3.16.4, OD-MGT-25): ExactDecimal's arbitrary-precision numerator; confined in
+# schemas/workspace/dependency-policy.toml `[first-party]` (SEAM-01)
+num-bigint = { workspace = true }
 serde = { workspace = true }
 # `pcfg`: the packed ReleaseDescriptor is lint-checked as a serde_json::Value (SEAM-17 §3.16; SEAM-16 §3.22.6 V9)
 serde_json = { workspace = true }

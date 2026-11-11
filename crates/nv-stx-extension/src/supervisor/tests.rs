@@ -224,6 +224,7 @@ fn allow_a_typed_author_answer_leaves_the_worker_in_place() {
     let (l, s) = supervisor();
     let deny = GateOutcome::Deny {
         reason: BoundedReason::new("no"),
+        code: None,
     };
     l.next.lock().unwrap().push(Some((
         DIGEST,
@@ -420,6 +421,7 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
         deny,
         Ok(GateOutcome::Deny {
             reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None,
         })
     );
     assert!(

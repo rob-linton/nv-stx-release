@@ -122,8 +122,10 @@ fn dev_serve_answers_storage_s_put_admit_continue_with_dataset_id_and_deny_witho
         },
         DEADLINE,
     ) {
-        Ok(GateOutcome::Deny { reason }) => {
-            assert_eq!(reason.as_str(), "dataset-id metadata is required")
+        Ok(GateOutcome::Deny { reason, code }) => {
+            assert_eq!(reason.as_str(), "dataset-id metadata is required");
+            // the template's plain deny carries no code (WP-D2-02 slice 6)
+            assert_eq!(code, None);
         }
         other => panic!("a PUT without dataset-id must be denied: {other:?}"),
     }
