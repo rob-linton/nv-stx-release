@@ -589,6 +589,13 @@ def validate_member(name, m):
         need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
         need(m.get("prior_state", 0) in INSTALL_STATES, "details.prior_state")
         need(m.get("teardown", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.teardown")
+    elif name == "ext_installation_revoked":
+        # the revoke writer: the installation, its artifact, the prior state (active only) and the floor (>= 1)
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
+        need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
+        need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
+        need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
@@ -874,6 +881,10 @@ PLUGIN_INSTALLATIONS_DELETE = 76
 INSTALL_STATES = (1, 2, 3, 4, 5)  # InstallStateCode: the 0x8032 key 5 table
 STATE_ACTIVE, STATE_FAILED = 2, 3
 TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
+# the revoke writer: POST /v1/system/plugin-installations/{installation_id}/revoke revoked an active installation
+# (ExtInstallationRevoked); action 77 = system.plugin_installations.revoke; the target is the installation
+K_INST_REVOKED = 0x0008000B
+PLUGIN_INSTALLATIONS_REVOKE = 77
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -1190,6 +1201,17 @@ def goldens():
                   "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
                   "teardown": TEARDOWN_CANCEL}})
     g["kind-ext-installation-removed"] = ev
+    # the revoke writer: node-root revoked an active installation in the batch of its 0x8032 revoked record, whose
+    # key 7 holds the floor 6 (the release's security_version 5 + 1); action 77; mode cancel as asked for (the reason
+    # stays in the record, never in the audit details)
+    ev = base(69, K_INST_REVOKED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_REVOKE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_revoked": {
+                  "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
+                  "revocation_floor": 6, "mode": TEARDOWN_CANCEL}})
+    g["kind-ext-installation-revoked"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -1753,6 +1775,22 @@ def refusals(g):
            lambda e: e["details"][irn].update(teardown=0))
     mutate("refuse-installation-removed-teardown-3", irm, "Invalid(details.teardown)",
            lambda e: e["details"][irn].update(teardown=3))
+    # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
+    irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
+    mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",
+           lambda e: e["details"][irw].update(installation_id=bytes(16)))
+    mutate("refuse-installation-revoked-digest-31", irv, "Invalid(details.artifact_digest)",
+           lambda e: e["details"][irw].update(artifact_digest=ARTIFACT[:31]))
+    mutate("refuse-installation-revoked-prior-failed", irv, "Invalid(details.prior_state)",
+           lambda e: e["details"][irw].update(prior_state=STATE_FAILED))
+    mutate("refuse-installation-revoked-prior-unspecified", irv, "Invalid(details.prior_state)",
+           lambda e: e["details"][irw].update(prior_state=0))
+    mutate("refuse-installation-revoked-floor-zero", irv, "Invalid(details.revocation_floor)",
+           lambda e: e["details"][irw].update(revocation_floor=0))
+    mutate("refuse-installation-revoked-mode-unspecified", irv, "Invalid(details.mode)",
+           lambda e: e["details"][irw].update(mode=0))
+    mutate("refuse-installation-revoked-mode-3", irv, "Invalid(details.mode)",
+           lambda e: e["details"][irw].update(mode=3))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

@@ -372,15 +372,18 @@ impl Supervisor {
 }
 
 /// The start set of the supervisors (S2.2 task 5d-a, condition 2): an instance node.toml's `[providers]` hosts
-/// (`hosted`), unless its latest installation record is `removed` (`removed`). A removed installation's release
-/// directory and active link stay in place until a later slice reclaims them, and the supervisor would derive the
-/// admitted release from that link and dial the instance's socket (which socket activation would start): so nothing
-/// starts it. Read once, at start.
+/// (`hosted`), unless its current installation is `removed` (`removed`) or `revoked` (`revoked`, the XO's security
+/// ruling). A removed or revoked installation's release directory and active link stay in place, and the supervisor
+/// would derive the admitted release from that link and dial the instance's socket (which socket activation would
+/// start): so nothing starts it. Both predicates are pure functions of the journal's `0x8032` records, read once at
+/// start. An instance node.toml hosts with no installation record is neither, and starts. Stopping a provider that is
+/// already running when its installation is revoked is not this function's job.
 pub(crate) fn start_set<'a>(
     hosted: impl Fn(&str) -> bool + 'a,
     removed: impl Fn(&str) -> bool + 'a,
+    revoked: impl Fn(&str) -> bool + 'a,
 ) -> impl Fn(&str) -> bool + 'a {
-    move |instance| hosted(instance) && !removed(instance)
+    move |instance| hosted(instance) && !removed(instance) && !revoked(instance)
 }
 
 /// Starts one [`Supervisor`] per entry of [`HOSTED`] that `hosts` names, each with the configuration `cfg` gives
