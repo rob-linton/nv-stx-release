@@ -27,6 +27,12 @@ tracing = { workspace = true }
 nv-stx-extension-api = { workspace = true }
 aws-lc-rs = { workspace = true }
 
+# SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
+# --deployment-profile generic-host; S4.7 `package-provider`, as CP-023 and CP-020). It links no NVIDIA crate in any
+# feature set, so it is the empty set; the dist graph audit (INV-WS-55) checks that it pulls in no CP-015/nv-stx-nvidia*.
+[features]
+generic = []
+
 [lints]
 workspace = true
 
