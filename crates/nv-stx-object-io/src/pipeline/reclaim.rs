@@ -63,6 +63,14 @@ const ORIGIN: &str = "io.reclaim";
 /// Row writes per reclamation transaction, below SEAM-03 §3.23's 256 mutations with room for the marker.
 pub const ROWS_PER_TXN: usize = 200;
 
+/// Debug target of the per-step timing lines (XO, 11 Nov 2026: run 15d's reclaimer retired ~55 versions/s; which
+/// step holds a handoff is measured before any batching). Numbers only (SEAM-18): no key, name or ID.
+const STEP: &str = "io.reclaim.step";
+
+fn us_since(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 /// A version an overwrite or a DELETE took out of the head, as storage hands it to CP-017 after the commit.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Superseded {
@@ -555,7 +563,9 @@ pub async fn retire<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    let t0 = std::time::Instant::now();
     if let Some(dropped) = drop_inline(md, scope, s, &mut mint).await? {
+        tracing::debug!(target: STEP, step = "retire-inline", inline_us = us_since(t0), rows = dropped, "io.reclaim: step");
         if dropped > 0 {
             tracing::info!(
                 rows = dropped,
@@ -586,7 +596,20 @@ pub async fn retire<M: MetadataAuthority>(
             None => return Ok(0),
         }
     };
+    // the inline check's transaction plus the read transaction (reachability, manifest pages)
+    let read_us = us_since(t0);
+    let t1 = std::time::Instant::now();
     let flipped = flip(md, scope, &records, now_ms, &mut mint, Recheck::Version(s)).await?;
+    tracing::debug!(
+        target: STEP,
+        step = "retire",
+        read_us,
+        flip_us = us_since(t1),
+        flip_txns = records.len().div_ceil(ROWS_PER_TXN),
+        records = records.len(),
+        rows = flipped,
+        "io.reclaim: step"
+    );
     if flipped > 0 {
         tracing::info!(
             rows = flipped,
@@ -1672,6 +1695,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         consumer_id: RECLAIM_CONSUMER.into(),
         partition,
     };
+    let t_read = std::time::Instant::now();
     let (cursor, page) = {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -1694,7 +1718,11 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     // the orders are gap-free (INV-MD-31): the read covered everything up to `through`, and a stop at a handoff
     // consumes everything before it, other classes included
     let mut reached = page.through;
+    let read_us = us_since(t_read);
+    let t_handoffs = std::time::Instant::now();
+    let (mut handoffs, mut slowest_us) = (0usize, 0u64);
     for (k, ev) in &page.events {
+        let t_one = std::time::Instant::now();
         let Some(h) = Handoff::decode(&ev.data) else {
             // CP-019 checked the envelope; a payload this build cannot read is left behind, never guessed at
             tracing::warn!(
@@ -1791,6 +1819,8 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
                 retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
             }
         };
+        handoffs += 1;
+        slowest_us = slowest_us.max(us_since(t_one));
         match r {
             Ok(Some(n)) => done.retired_rows += n,
             Ok(None) => {
@@ -1808,7 +1838,25 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         }
     }
     done.events = usize::try_from(reached.saturating_sub(acked)).unwrap_or(usize::MAX);
+    let handoffs_us = us_since(t_handoffs);
+    let t_advance = std::time::Instant::now();
+    let page_step = |advance_us: u64| {
+        tracing::debug!(
+            target: STEP,
+            step = "page",
+            partition,
+            events = done.events,
+            handoffs,
+            rows = done.retired_rows,
+            read_us,
+            handoffs_us,
+            slowest_us,
+            advance_us,
+            "io.reclaim: step"
+        );
+    };
     if reached == acked {
+        page_step(0);
         return Ok(done);
     }
     let mut txn = md
@@ -1869,6 +1917,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     };
     // D37 K1: the cursor advance publishes no object; its marker stays at `0x16 commit_id`
     commit_placed(txn, MarkerPut::standalone, marker).await?;
+    page_step(us_since(t_advance));
     Ok(done)
 }
 

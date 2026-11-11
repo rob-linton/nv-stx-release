@@ -158,7 +158,7 @@ fn trust(fd: &OwnedFd, what: &str, owner: u32, want: FileType) -> Result<Stat, R
 }
 
 /// Opens the directory `name` beneath `parent` without following a symlink, and checks it.
-fn dir_at(parent: &OwnedFd, name: &str, owner: u32) -> Result<OwnedFd, Refusal> {
+pub(crate) fn dir_at(parent: &OwnedFd, name: &str, owner: u32) -> Result<OwnedFd, Refusal> {
     let fd = openat(parent, name, dir_flags(), Mode::empty()).map_err(|e| match e {
         Errno::NOTDIR | Errno::LOOP => Refusal::refused(format!(
             "{name} is not a directory reached without a symlink"
@@ -170,7 +170,7 @@ fn dir_at(parent: &OwnedFd, name: &str, owner: u32) -> Result<OwnedFd, Refusal> 
 }
 
 /// `/var/lib/nv-stx`, every component root-owned, opened beneath its parent with no symlink.
-fn state_dir(root: &OwnedFd, o: &Owners) -> Result<OwnedFd, Refusal> {
+pub(crate) fn state_dir(root: &OwnedFd, o: &Owners) -> Result<OwnedFd, Refusal> {
     trust(root, "the root directory", o.root_uid, FileType::Directory)?;
     let mut cur: Option<OwnedFd> = None;
     for c in CARD_STATE {
@@ -198,7 +198,7 @@ fn beneath() -> ResolveFlags {
 
 /// `fstat` of `rel` beneath `dir` through an `O_PATH|O_NOFOLLOW` descriptor: it opens nothing `rel` names, so a FIFO
 /// or device is seen by its type before any real open.
-fn stat_beneath(dir: &OwnedFd, rel: &str) -> Result<Stat, Errno> {
+pub(crate) fn stat_beneath(dir: &OwnedFd, rel: &str) -> Result<Stat, Errno> {
     let fd = fsview::retry_eagain(|| {
         openat2(
             dir,
@@ -255,8 +255,9 @@ fn staged_dir(root: &OwnedFd) -> Result<OwnedFd, Refusal> {
     fsview::open_dir(root, STAGED_REL).map_err(|e| staged_err("the staged directory", e))
 }
 
-/// The verified manifest of `artifact`, bound to it, of a kind InstallRelease installs (module doc, step 2).
-fn pinned(
+/// The verified manifest of `artifact`, bound to it, of a kind InstallRelease installs (module doc, step 2). Also the
+/// source of a provider's `ExecStart=` (`exec_start.rs`, S2.2 task 5d-b-1).
+pub(crate) fn pinned(
     root: &OwnedFd,
     artifact: &ArtifactDigest,
     o: &Owners,

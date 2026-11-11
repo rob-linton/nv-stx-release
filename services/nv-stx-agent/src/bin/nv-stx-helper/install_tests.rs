@@ -26,7 +26,7 @@ use crate::accounts::AgentIds;
 use crate::prepare::ChildStatus;
 use crate::queue::Refusal;
 use crate::release::{CARD_STATE, ReleaseRoot};
-use crate::unit_control::{Call, Done, EpochSource, Host, Systemctl, drain_queue_with};
+use crate::unit_control::{Call, Done, Host, JournalSource, Systemctl, drain_queue_with};
 use nv_stx_types::generation::DevelopmentEpoch;
 
 const ND: &str = "nd_01h00000000000000000000000";
@@ -241,9 +241,14 @@ impl Systemctl for NoSystemctl {
 
 struct Epoch(u64);
 
-impl EpochSource for Epoch {
+impl JournalSource for Epoch {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
         Ok(DevelopmentEpoch::new(self.0).unwrap())
+    }
+
+    /// These verbs never read the installation records; a call fails the test.
+    fn installations(&mut self) -> Result<nv_stx_config::provider_run::Fold, Refusal> {
+        panic!("InstallRelease or ActivateGeneration read the 0x8032 records");
     }
 }
 
@@ -268,11 +273,11 @@ fn run_with(
     put(b, id, action);
     match epoch {
         Some(e) => drain_queue_with(&b.host, &mut NoSystemctl, &mut Epoch(e), ports),
-        // the production source (`JournalEpoch`) on a bed with no host journal: it fails closed
+        // the production source (`JournalReader`) on a bed with no host journal: it fails closed
         None => drain_queue_with(
             &b.host,
             &mut NoSystemctl,
-            &mut crate::unit_control::JournalEpoch(&b.host),
+            &mut crate::unit_control::JournalReader::new(&b.host),
             ports,
         ),
     }

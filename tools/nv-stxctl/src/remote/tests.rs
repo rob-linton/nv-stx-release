@@ -890,6 +890,11 @@ fn cli_calls_resolve_to_their_operations() {
             "system observability validate",
             client.observability_validate_head(2).unwrap(),
         ),
+        (
+            "system observability apply",
+            client.observability_apply_head(Some(1), key, 2).unwrap(),
+        ),
+        ("system observability show", get(Command::ObservabilityShow)),
         ("config show", get(Command::ConfigShow)),
         (
             "config export",
@@ -3709,6 +3714,9 @@ fn the_search_verb_parses_and_renders_its_table() {
             page_size: Some(5),
             cursor: Some("ab01".to_owned()),
             content_type: None,
+            want_count: false,
+            facets: vec![],
+            size: None,
         }))
     );
     // S4.2 (d): --content-type rides in the body
@@ -3722,8 +3730,70 @@ fn the_search_verb_parses_and_renders_its_table() {
             page_size: None,
             cursor: None,
             content_type: Some("text/plain".to_owned()),
+            want_count: false,
+            facets: vec![],
+            size: None,
         }))
     );
+    // S4.2 f: --count and a repeatable --facet ride in the same body
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--count", "--facet", "content_type", "--facet", "size"]
+            ]
+            .concat()
+        ),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: true,
+            facets: vec!["content_type".to_owned(), "size".to_owned()],
+            size: None,
+        }))
+    );
+    // S4.2 h: --size-min / --size-max ride in the body as the `size` filter, each bound alone or both
+    let sized = |min: Option<&str>, max: Option<&str>| {
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: false,
+            facets: vec![],
+            size: Some(nv_stx_mgmt_api::search::SizeFilter {
+                min: min.map(str::to_owned),
+                max: max.map(str::to_owned),
+            }),
+        }))
+    };
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--size-min", "1048576", "--size-max", "67108864"]
+            ]
+            .concat()
+        ),
+        sized(Some("1048576"), Some("67108864"))
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-min", "0"]].concat()),
+        sized(Some("0"), None)
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-max", "18446744073709551615"]].concat()),
+        sized(None, Some("18446744073709551615"))
+    );
+    assert!(USAGE.contains("[--size-min <bytes>] [--size-max <bytes>]"));
     assert!(
         USAGE.contains("search --tenant <tenant_id> --namespace <namespace_id> --bucket <name>")
     );
@@ -3733,6 +3803,17 @@ fn the_search_verb_parses_and_renders_its_table() {
         &["trust", "show", "--bucket", "photos"],
         &["health", "show", "--prefix", "a"],
         &["trust", "show", "--content-type", "text/plain"],
+        &["health", "show", "--count"],
+        &["config", "show", "--facet", "content_type"],
+        &[&base[..], &["--count", "--count"]].concat(),
+        &[&base[..], &["--facet"]].concat(),
+        &[&base[..], &["--size-min", "01"]].concat(),
+        &[&base[..], &["--size-max", "-1"]].concat(),
+        &[&base[..], &["--size-max", "18446744073709551616"]].concat(),
+        &[&base[..], &["--size-min", "1", "--size-min", "2"]].concat(),
+        &[&base[..], &["--size-max"]].concat(),
+        &["health", "show", "--size-min", "1"],
+        &["config", "show", "--size-max", "1"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
@@ -3742,6 +3823,12 @@ fn the_search_verb_parses_and_renders_its_table() {
         "KEY  SIZE  ETAG  LAST-MODIFIED-MS\na/1  4000  \"e1\"  5\n"
     );
     assert!(search_table(b"{}").is_none());
+    let counted = br#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":false},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":2},{"value":"text/plain","count":1}],"exact":true}]}"#;
+    assert_eq!(
+        search_table(counted).unwrap(),
+        "KEY  SIZE  ETAG  LAST-MODIFIED-MS\nCOUNT 3 (at least: the search budget ended early)\nFACET content_type\n\
+         VALUE       COUNT\nimage/jpeg  2\ntext/plain  1\n"
+    );
 }
 
 /// A canonical principal ID.
@@ -5367,6 +5454,188 @@ qualified sink with durable acknowledgment.\",\"request_id\":\"rq_00000000000000
     )
     .unwrap();
     let (code, out, req) = run_once(200, answer, Output::Table, &big);
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// S4.22 S1: `system observability apply` and `show`.
+/// - Parse ALLOW: apply with only --file, with --if-match and a key; show with no option. DENY: no --file, a
+///   non-decimal or signed --if-match, a bad key, a stray word, --retry, and options on `show`.
+/// - Run ALLOW: the PUT carries the file's exact bytes, `Idempotency-Key` (the given one) and `If-Match: "<g>"` only
+///   when given; `show` is a bodiless GET of the config path. DENY: a 412 exits by its problem and names the key to
+///   replay with; an oversized file is refused before anything is sent.
+#[test]
+fn the_observability_apply_and_show_verbs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let apply = ["system", "observability", "apply"];
+    let key = "abcdefghijklmnop";
+    assert_eq!(
+        parse(&[&apply[..], &["--file", "/s.json"]].concat()),
+        Ok(Command::ObservabilityApply {
+            file: PathBuf::from("/s.json"),
+            if_match: None,
+            key: None,
+        })
+    );
+    assert_eq!(
+        parse(
+            &[
+                &apply[..],
+                &[
+                    "--file",
+                    "/s.json",
+                    "--if-match",
+                    "3",
+                    "--idempotency-key",
+                    key
+                ]
+            ]
+            .concat()
+        ),
+        Ok(Command::ObservabilityApply {
+            file: PathBuf::from("/s.json"),
+            if_match: Some(3),
+            key: Some(key.to_owned()),
+        })
+    );
+    assert_eq!(
+        parse(&["system", "observability", "show"]),
+        Ok(Command::ObservabilityShow)
+    );
+    assert!(USAGE.contains("system observability apply --file <sinks.json>"));
+    assert!(USAGE.contains("system observability show"));
+    for bad in [
+        &apply[..],
+        &[&apply[..], &["--if-match", "3"]].concat(),
+        &[&apply[..], &["--file", "/s.json", "--if-match", "+3"]].concat(),
+        &[&apply[..], &["--file", "/s.json", "--if-match", "x"]].concat(),
+        &[
+            &apply[..],
+            &["--file", "/s.json", "--idempotency-key", "short"],
+        ]
+        .concat(),
+        &[&apply[..], &["--file", "/s.json", "x"]].concat(),
+        &[&apply[..], &["--file", "/s.json", "--retry"]].concat(),
+        &["system", "observability", "show", "--file", "/s.json"],
+        &["system", "observability", "show", "--if-match", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("obsapply");
+    std::fs::create_dir_all(&d).unwrap();
+    let doc = br#"{ "schema":"nv-stx.telemetry-sinks.v1","sinks":[] }"#.to_vec();
+    let file = d.join("sinks.json");
+    std::fs::write(&file, &doc).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str, command: Command| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = command;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, String::from_utf8(err).unwrap(), req)
+    };
+    let split = |req: &[u8]| {
+        let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            std::str::from_utf8(&req[..at + 4]).unwrap().to_owned(),
+            req[at + 4..].to_vec(),
+        )
+    };
+    let answer = r#"{"generation":"1","sinks":[]}"#;
+
+    // ALLOW: the first apply, no If-Match, the given key, the file's exact bytes
+    let (code, out, _, req) = run_once(
+        200,
+        answer,
+        Command::ObservabilityApply {
+            file: file.clone(),
+            if_match: None,
+            key: Some(key.to_owned()),
+        },
+    );
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let (head, body) = split(&req.expect("the request was sent"));
+    assert!(
+        head.starts_with("PUT /v1/system/observability/config HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("\r\nIdempotency-Key: {key}\r\n")),
+        "{head}"
+    );
+    assert!(!head.contains("If-Match"), "{head}");
+    assert_eq!(body, doc, "the file's exact bytes");
+
+    // ALLOW: a replace names the generation; a generated key is sent when none is given
+    let (code, _, _, req) = run_once(
+        200,
+        answer,
+        Command::ObservabilityApply {
+            file: file.clone(),
+            if_match: Some(1),
+            key: None,
+        },
+    );
+    assert_eq!(code, 0);
+    let (head, _) = split(&req.unwrap());
+    assert!(head.contains("\r\nIf-Match: \"1\"\r\n"), "{head}");
+    assert!(head.contains("\r\nIdempotency-Key: "), "{head}");
+
+    // DENY: a stale generation exits by its problem and names the key to replay with
+    let stale = "{\"type\":\"urn:nv-stx:problem:revision_conflict\",\"title\":\"Revision conflict\",\"status\":412,\
+\"code\":\"revision_conflict\",\"detail_code\":\"ERR_REVISION_CONFLICT\",\"detail\":\"Stale.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"refresh\"},\"effect\":\"none\"}";
+    let (code, _, err, req) = run_once(
+        412,
+        stale,
+        Command::ObservabilityApply {
+            file: file.clone(),
+            if_match: Some(1),
+            key: Some(key.to_owned()),
+        },
+    );
+    assert!(req.is_some());
+    assert_ne!(code, 0);
+    assert!(err.contains(&format!("idempotency key: {key}")), "{err}");
+    assert!(err.contains("--if-match 1"), "{err}");
+    assert!(
+        // the file's path is never echoed (the pin line names the CA file, which also sits under `d`)
+        !err.contains(&*file.to_string_lossy()),
+        "{err}"
+    );
+
+    // ALLOW: show is a bodiless GET of the config path
+    let (code, out, _, req) = run_once(200, answer, Command::ObservabilityShow);
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let (head, body) = split(&req.unwrap());
+    assert!(
+        head.starts_with("GET /v1/system/observability/config HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+
+    // DENY (usage): an oversized file is refused before anything is sent
+    let big = d.join("big.json");
+    std::fs::write(
+        &big,
+        vec![b' '; nv_stx_mgmt_api::observability::MAX_CONFIG_BYTES + 1],
+    )
+    .unwrap();
+    let (code, out, _, req) = run_once(
+        200,
+        answer,
+        Command::ObservabilityApply {
+            file: big,
+            if_match: None,
+            key: None,
+        },
+    );
     assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
     let _ = std::fs::remove_dir_all(d);
 }
