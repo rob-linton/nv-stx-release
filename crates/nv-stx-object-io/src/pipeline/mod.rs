@@ -37,6 +37,7 @@ pub mod get;
 pub mod health;
 pub mod legal_hold;
 pub(crate) mod manifest_walk;
+pub(crate) mod metering_event;
 pub mod multipart;
 #[cfg(test)]
 pub(crate) mod paged_manifest_fixture;

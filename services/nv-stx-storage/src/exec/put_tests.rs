@@ -431,6 +431,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            outbox_events: 1,
             versioned: false,
             unversioned: self.unversioned.get(),
         };
@@ -2677,6 +2678,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
@@ -4947,7 +4949,13 @@ mod bed_rerun {
                         .unwrap()
                         .push((req.ctx.clone(), req.put.clone()));
                     let out = crate::exec::route_put::MdPublisher(
-                        &self.mem, None, None, None, None, None,
+                        &self.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
                     )
                     .publish(req)
                     .await?;
@@ -6370,6 +6378,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
@@ -8092,9 +8101,17 @@ mod bed_rerun {
                     commit_id: CommitId,
                 ) -> Result<Reconciled, NvStxError> {
                     self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
-                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
-                        .reconcile(ctx, put, commit_id)
-                        .await
+                    crate::exec::route_put::MdPublisher(
+                        &self.md.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
+                    )
+                    .reconcile(ctx, put, commit_id)
+                    .await
                 }
 
                 async fn marker(
@@ -8111,9 +8128,17 @@ mod bed_rerun {
                         )
                         .build());
                     }
-                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
-                        .marker(ctx, put, commit_id)
-                        .await
+                    crate::exec::route_put::MdPublisher(
+                        &self.md.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
+                    )
+                    .marker(ctx, put, commit_id)
+                    .await
                 }
             }
 

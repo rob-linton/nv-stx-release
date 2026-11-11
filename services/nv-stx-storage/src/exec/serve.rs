@@ -535,6 +535,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// S6.25 item 1(b): the node's metering switch ([`ExecHost::with_metering`]), carried by every PUT publisher
+    /// (two-sync, the one-sync background and the start's replay). `Disabled` (the default) writes no evidence.
+    metering: nv_stx_kernel::resources::metering::Metering,
     /// WP-D2-02 slice 2: the `object.pre-publish` gate every whole PutObject runs at W5 ([`ExecHost::with_pre_publish`]).
     /// `None` (every build and bed without `[dev_gate] pre_publish = true`): no pre-publish hook runs (INV-EXT-38).
     pre_publish: Option<super::pre_publish::PrePublishGate>,
@@ -737,6 +740,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench: None,
             given_up: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
             get_admit: None,
             put_inspect: None,
@@ -747,6 +751,16 @@ impl<S: ExecSource> ExecHost<S> {
             stamp,
             early_cap: knobs.early_cap,
         }
+    }
+
+    /// S6.25 item 1(b): the node's metering switch (`[billing] metering_enabled`, through
+    /// [`super::route_put::metering_at_start`]); every PUT publisher of this host carries it.
+    pub(crate) fn with_metering(
+        mut self,
+        metering: nv_stx_kernel::resources::metering::Metering,
+    ) -> Self {
+        self.metering = metering;
+        self
     }
 
     /// S4.2 slice (d), (h): with any built-in index of `fields` enabled, every PutObject and CompleteMultipartUpload
@@ -1227,6 +1241,8 @@ impl<S: ExecSource> ExecHost<S> {
                     sealer: Arc::clone(&self.sealer),
                     feed: self.committed.clone(),
                     index: self.index.clone(),
+                    // S6.25 item 1(b): a replayed publication is metered as the PUT's own would have been
+                    metering: self.metering,
                 },
                 rt: self.rt.clone(),
                 upto,
@@ -2784,6 +2800,7 @@ impl<S: ExecSource> SessionExec<S> {
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
             self.host.index.as_deref(),
+            self.host.metering,
         );
         let args = PutArgs {
             session: &self.session,
@@ -2814,6 +2831,7 @@ impl<S: ExecSource> SessionExec<S> {
                         sealer: Arc::clone(&self.host.sealer),
                         feed: self.host.committed.clone(),
                         index: self.host.index.clone(),
+                        metering: self.host.metering,
                     }),
                     live: Some(Arc::clone(&self.host.reclaim)),
                     rt: self.host.rt.clone(),
@@ -4377,6 +4395,7 @@ impl<S: ExecSource> SessionExec<S> {
                 sealer: Arc::clone(&self.host.sealer),
                 feed: self.host.committed.clone(),
                 index: self.host.index.clone(),
+                metering: self.host.metering,
             }),
             live: Some(Arc::clone(&self.host.reclaim)),
             rt: self.host.rt.clone(),
