@@ -3651,13 +3651,18 @@ impl<S: ExecSource> SessionExec<S> {
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // P3b-2 S2: the event time is informational; with no synchronised clock the change is refused (retryable)
+        // before its transaction, as a CreateBucket or DELETE is
+        let Some(time_ns) = self.host.stamp.unix_ns() else {
+            return time_untrusted();
+        };
         let actor = ctx.principal().principal;
         let req = PutLockConfigRequest {
             scope: md_scope,
             bucket,
             commit_id,
             event_id,
-            time_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
+            time_ns,
             trace_id: Some(*ctx.request_id().as_bytes()),
         };
         let decide =
