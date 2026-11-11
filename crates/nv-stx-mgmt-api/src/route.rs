@@ -309,6 +309,7 @@ mod tests {
     #[test]
     fn every_audit_code_names_one_operation() {
         const UPLOAD_FAMILY: u16 = 4;
+        const LOGIN_FAMILY: u16 = 8;
         let mut by_code: std::collections::BTreeMap<u16, Vec<&str>> =
             std::collections::BTreeMap::new();
         for r in ROUTES {
@@ -324,6 +325,15 @@ mod tests {
                     ops.iter()
                         .all(|o| o.starts_with("system.plugin_packages.uploads.")),
                     "code 4 is package.upload's alone: {ops:?}"
+                );
+            } else if *code == LOGIN_FAMILY {
+                // SEAM-17 ruling (nv-stx3): 8 covers the two routes that create a session
+                let mut sorted = ops.clone();
+                sorted.sort_unstable();
+                assert_eq!(
+                    sorted,
+                    ["auth.challenges.complete", "auth.sessions.create"],
+                    "code 8 is the login family's alone"
                 );
             } else {
                 assert_eq!(ops.len(), 1, "audit_code {code} is shared: {ops:?}");
