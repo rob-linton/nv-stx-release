@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_auth::assertion::AssertionRefusal;
 use nv_stx_identity::signing::SignerRefusal;
-use nv_stx_kms_proto::admin::{GetKeyAnswer, KeyVersionInfo};
+use nv_stx_kms_proto::admin::{GetKeyAnswer, KeySummary, KeyVersionInfo, ListKeysAnswer};
 use nv_stx_kms_proto::frame::FrameError;
 use nv_stx_kms_proto::keyref::{KeyRef, KeyVersion};
 use nv_stx_locks::UnixMillis;
@@ -289,7 +289,7 @@ pub struct RotateOp {
     pub key_id: KeyId,
 }
 
-/// The §3.19 op code of `ListKeys` / `GetKey` (the `GetKey` step only).
+/// The §3.19 op code of `ListKeys` / `GetKey`.
 pub const OP_GET_KEY: u16 = 0x0228;
 
 /// The most versions one `GetKey` answer lists (`nv_stx_kms_proto::admin::GET_KEY_MAX_VERSIONS`).
@@ -349,6 +349,54 @@ impl KeyView {
     }
 }
 
+/// The most lineages one `ListKeys` answer lists (`nv_stx_kms_proto::admin::LIST_KEYS_MAX`).
+pub const LIST_KEYS_MAX: usize = nv_stx_kms_proto::admin::LIST_KEYS_MAX;
+
+/// One op `0x0228` `ListKeys` request (SEAM-22 §3.19: read-only, no state change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListKeysOp {
+    /// List the caller's namespace's lineages after this one in `KeyId` byte order (`None`: from the first).
+    pub after: Option<KeyId>,
+}
+
+/// One lineage of a [`KeyList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySummaryView {
+    /// The lineage.
+    pub key_id: KeyId,
+    /// Its one `Active` version, if any.
+    pub current_active: Option<KeyVersion>,
+    /// The next version it will create.
+    pub next_version: KeyVersion,
+}
+
+/// What op `0x0228` `ListKeys` answers: lineage IDs and version counters only, nothing of the material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyList {
+    /// The caller's namespace's lineages after the cursor, in `KeyId` byte order, at most [`LIST_KEYS_MAX`].
+    pub keys: Vec<KeySummaryView>,
+    /// Lineages after the last one listed exist.
+    pub more: bool,
+}
+
+impl KeyList {
+    /// The wire answer (`KmsAdminResult.body` of op `0x0228` `ListKeys`).
+    pub fn answer(&self) -> ListKeysAnswer {
+        ListKeysAnswer {
+            keys: self
+                .keys
+                .iter()
+                .map(|k| KeySummary {
+                    key_id: k.key_id.as_bytes().to_vec(),
+                    current_active: k.current_active.map_or(0, KeyVersion::get),
+                    next_version: k.next_version.get(),
+                })
+                .collect(),
+            more: self.more,
+        }
+    }
+}
+
 /// The op a verified request's assertion bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminAction {
@@ -358,13 +406,21 @@ pub enum AdminAction {
     Revoke(RevokeOp),
     /// Op `0x0220`.
     Rotate(RotateOp),
-    /// Op `0x0228`.
+    /// Op `0x0228` `GetKey`.
     GetKey(GetKeyOp),
+    /// Op `0x0228` `ListKeys`.
+    ListKeys(ListKeysOp),
 }
 
 impl From<GetKeyOp> for AdminAction {
     fn from(op: GetKeyOp) -> Self {
         AdminAction::GetKey(op)
+    }
+}
+
+impl From<ListKeysOp> for AdminAction {
+    fn from(op: ListKeysOp) -> Self {
+        AdminAction::ListKeys(op)
     }
 }
 
@@ -393,7 +449,7 @@ impl AdminAction {
             AdminAction::Destroy(_) => OP_KEY_DESTRUCTION,
             AdminAction::Revoke(_) => OP_REVOKE_KEY,
             AdminAction::Rotate(_) => OP_ROTATE_KEY,
-            AdminAction::GetKey(_) => OP_GET_KEY,
+            AdminAction::GetKey(_) | AdminAction::ListKeys(_) => OP_GET_KEY,
         }
     }
 }
@@ -415,8 +471,10 @@ pub enum AdminOutcome {
         /// The version that was `Active` before.
         previous: KeyVersion,
     },
-    /// Op `0x0228`: the lineage as read; no key state changed.
+    /// Op `0x0228` `GetKey`: the lineage as read; no key state changed.
     Key(KeyView),
+    /// Op `0x0228` `ListKeys`: one page of the namespace's lineages; no key state changed.
+    Keys(KeyList),
 }
 
 /// The member's custody rule for a rotation's next version: given the current `Active` version's record, the
@@ -608,7 +666,76 @@ pub fn handle_admin(
         AdminAction::Rotate(_) => handle_rotate(store, verified, rotation)
             .map(|(active, previous)| AdminOutcome::Rotated { active, previous }),
         AdminAction::GetKey(_) => handle_get_key(store, verified).map(AdminOutcome::Key),
+        AdminAction::ListKeys(_) => handle_list_keys(store, verified).map(AdminOutcome::Keys),
     }
+}
+
+/// Handles one verified op `0x0228` `ListKeys` (SEAM-22 §3.19: namespace scope, key-admin, read-only), consuming it:
+/// at most [`LIST_KEYS_MAX`] of the caller's namespace's lineages after the cursor, as IDs and version counters. No
+/// key state changes; the admitted nonce is written in the transaction that reads (SEAM-14 OD-AUZ-27).
+///
+/// Order: expiry on trusted time, the role, then the lineages, read only under the caller's namespace (SEAM-14
+/// INV-AUZ-15: another namespace's or tenant's lineages are never listed, and a cursor naming one lists only the
+/// caller's lineages after its bytes).
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`. For each refusal only the admitted
+/// nonce is written, or nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_list_keys(
+    store: &Store,
+    verified: VerifiedAdminRequest,
+) -> Result<KeyList, AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::ListKeys(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: §3.19 names key-admin for op 0x0228; checked before any read
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // SEAM-14 INV-AUZ-15: the store ranges only over `ctx.scope`'s lineage prefix
+    let read = match store.list_keys_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        op.after.as_ref(),
+        LIST_KEYS_MAX,
+        &nonce,
+    ) {
+        Ok(read) => read,
+        Err(AdminRefusal::NonceUnavailable) => return Err(AdminRefusal::NonceUnavailable),
+        Err(r) => return Err(refuse(r)),
+    };
+    Ok(KeyList {
+        keys: read
+            .lineages
+            .iter()
+            .map(|l| KeySummaryView {
+                key_id: l.key_id,
+                current_active: l.current_active,
+                next_version: l.next_version,
+            })
+            .collect(),
+        more: read.more,
+    })
 }
 
 /// Handles one verified op `0x0228` `GetKey` (SEAM-22 §3.19: namespace scope, key-admin, read-only), consuming it:

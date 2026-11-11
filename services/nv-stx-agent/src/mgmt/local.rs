@@ -125,6 +125,10 @@ pub(crate) struct ClaimHost {
     /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
     /// route answers 503, never an empty exposition.
     pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    /// The stored export-sink configuration behind `GET`/`PUT /v1/system/observability/config` (S4.22 S1); `None`
+    /// until attached or when its journal history did not fold, and both routes then answer
+    /// `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) observability: Option<Arc<super::observability_store::ObservabilityHost>>,
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
@@ -283,6 +287,7 @@ impl ClaimHost {
                 packages: None,
                 footprint: None,
                 metrics: None,
+                observability: None,
                 ownership: None,
                 topology: None,
                 resource_policy: None,
@@ -364,6 +369,15 @@ impl ClaimHost {
         metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
     ) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    /// The host with its stored export-sink configuration (S4.22 S1).
+    pub(crate) fn with_observability(
+        mut self,
+        observability: Option<Arc<super::observability_store::ObservabilityHost>>,
+    ) -> Self {
+        self.observability = observability;
         self
     }
 

@@ -26,6 +26,7 @@ pub mod installation_record;
 pub mod instance_token;
 pub mod ip_accounting;
 pub mod layering;
+pub mod observability_record;
 pub mod placement;
 pub mod preset;
 pub mod provider_desired;
