@@ -2014,6 +2014,7 @@ dependencies = [
  "http",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-authn-reference",
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",

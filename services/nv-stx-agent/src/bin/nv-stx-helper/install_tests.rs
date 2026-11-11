@@ -380,7 +380,13 @@ fn ct_dep_40_install_then_activate_is_admitted_by_the_independent_reader() {
         );
         assert_eq!(generation(&b, key.0).as_deref(), Some("1\n"));
         if key == CP023 {
-            assert_eq!(crate::unit_control::admitted_release(&b.host), Ok(want));
+            // CP-023's row of the compiled table (the first, whose entrypoint is `CP023`'s)
+            let row = &nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS[0];
+            assert_eq!(row.instance, CP023.0);
+            assert_eq!(
+                crate::unit_control::admitted_release(&b.host, row),
+                Ok(want)
+            );
         }
     }
 }

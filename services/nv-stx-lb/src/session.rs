@@ -163,17 +163,17 @@ impl core::fmt::Debug for Inputs {
 }
 
 impl Inputs {
-    /// Reads the trust bundle (a regular file, no symlink, at most 64 KiB, PEM certificates, each a trust anchor).
+    /// Reads the trust bundle (a regular file, no symlink, at most 64 KiB, PEM certificates, each a trust anchor), once
+    /// for each storage target (E4b: [`LbConfig::storage_rpc_sockets`], in configured order).
     ///
     /// # Errors
     /// A field refusal of `identity.files.trust_bundle`.
     #[cfg(feature = "bed-file-identity")]
-    pub(crate) fn load(cfg: &LbConfig) -> Result<Inputs, LbConfigError> {
-        Inputs::read(
-            cfg.storage_rpc_socket(),
-            &cfg.identity.trust_bundle,
-            cfg.topology.clone(),
-        )
+    pub(crate) fn load_targets(cfg: &LbConfig) -> Result<Vec<Inputs>, LbConfigError> {
+        cfg.storage_rpc_sockets()
+            .into_iter()
+            .map(|path| Inputs::read(path, &cfg.identity.trust_bundle, cfg.topology.clone()))
+            .collect()
     }
 
     /// A product build's inputs (S1.23): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the
@@ -192,7 +192,7 @@ impl Inputs {
         }
     }
 
-    /// [`Inputs::load`] from its parts.
+    /// One target's inputs ([`Inputs::load_targets`]) from its parts.
     #[cfg(feature = "bed-file-identity")]
     fn read(
         path: PathBuf,
