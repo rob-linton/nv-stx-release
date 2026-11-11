@@ -1291,7 +1291,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 length: a.total,
             };
             events.push(
-                super::committed_event::draft(ctx, event_id, req.committed_at_ns, &c)
+                super::committed_event::draft(ctx, event_id, req.committed_at_ns, &c, false)
                     .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
             );
         }
@@ -1659,7 +1659,8 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
                 length: req.logical_length,
             };
             events.push(
-                super::committed_event::draft(ctx, event_id, req.order_ns, &c)
+                // a Complete is never the derived path (the origin marker is WP-D2-05's, set from a job)
+                super::committed_event::draft(ctx, event_id, req.order_ns, &c, false)
                     .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
             );
         }

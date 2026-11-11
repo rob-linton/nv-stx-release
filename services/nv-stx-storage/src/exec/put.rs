@@ -484,7 +484,7 @@ fn etag_of(content_md5: &[u8]) -> Vec<u8> {
 }
 
 /// The record IDs of one PUT, minted by the storage kernel over the execution's entropy.
-struct Minted<'e, E: IdEntropy>(&'e mut E);
+pub(crate) struct Minted<'e, E: IdEntropy>(pub(crate) &'e mut E);
 
 impl<E: IdEntropy> RecordIds for Minted<'_, E> {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
@@ -1585,6 +1585,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 committed_event_id: None,
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
+                job: None,
                 // a part is not a version (multipart in a versioned bucket stays refused, S4.6 slice 2b)
                 versioning: None,
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
@@ -1699,6 +1700,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
             gate: publish_gate,
+            job: None,
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
             // only)
             versioning: version_policy(),
