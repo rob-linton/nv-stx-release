@@ -33,7 +33,8 @@ pub fn encode_owned<R: Record>(
 }
 
 /// The stored value of `body` at `key`, owned by `owner`, at `record_revision` (a rewrite stamps the stored
-/// revision plus one, SEAM-03 §3.5).
+/// revision plus one, SEAM-03 §3.5; also the bed's start-time index definition pass,
+/// `TikvAuthority::bed_rewrite_index_definitions`).
 ///
 /// # Errors
 /// As [`encode_owned`].
@@ -56,7 +57,8 @@ pub fn encode_owned_at<R: Record>(
         owner_tenant: *owner.tenant.as_bytes(),
         owner_namespace: *owner.namespace.as_bytes(),
         record_revision,
-        required_caps: Vec::new(),
+        // SEAM-03 INV-MD-39: the body's own capabilities (C2: md.binding-settings with a binding's settings)
+        required_caps: body.required_caps(),
         ext: Vec::new(),
     };
     let v = encode_value(&kh, &h, &b)?;

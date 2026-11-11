@@ -34,13 +34,27 @@ pub mod validate;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
 pub use host::{BindingKey, HostError, Level};
-pub use nv_stx_plugin_sdk_macros::{callback, hook};
+pub use nv_stx_plugin_sdk_macros::{callback, config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use options::{Choice, OptionsPage, OptionsQuery};
 pub use prepublish::PrePublish;
 pub use validate::{Finding, ValidateQuery, ValidateVerdict};
 
 use decision::{Decision, Reason};
+
+/// A plugin's typed bucket-binding settings, declared with `#[config]` on a struct (SEAM-16 §3.13, §3.22.1). The
+/// macro implements it; authors never do.
+///
+/// [DESIGN] interim (WP-D1-08 task 2, slice C1): the declaration only. `nv-stx-plugin pack` writes [`Self::SCHEMA`]
+/// as the package's `bucket_binding` scope schema; delivering the bound values to the worker (`MetadataContext<T>`)
+/// is slice C2.
+pub trait Config {
+    /// The `bucket_binding` scope's JSON Schema, in the subset the agent admits (SEAM-16 V9), keys sorted.
+    const SCHEMA: &'static str;
+    /// The marker, length and schema `pack` finds in the built worker; not part of the author API.
+    #[doc(hidden)]
+    const EMBEDDED: &'static [u8];
+}
 
 /// The signature of a metadata gate.
 pub type HookFn = fn(&MetadataContext) -> Decision;
@@ -78,9 +92,17 @@ pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
 }
 
 /// Generates `fn main()` for a worker serving the listed `#[hook]` functions:
-/// `plugin!("entry-name", handler_a, handler_b);`.
+/// `plugin!("entry-name", handler_a, handler_b);`. A plugin with settings names its `#[config]` type first:
+/// `plugin!("entry-name", config = Settings, handler_a);`, which keeps the schema in the worker's bytes for
+/// `nv-stx-plugin pack` (never read at run time).
 #[macro_export]
 macro_rules! plugin {
+    ($entry:literal, config = $cfg:ty, $($handler:ident),+ $(,)?) => {
+        fn main() -> ::std::process::ExitCode {
+            ::core::hint::black_box(<$cfg as $crate::Config>::EMBEDDED);
+            $crate::run($entry, &[$($handler::ENTRY),+])
+        }
+    };
     ($entry:literal, $($handler:ident),+ $(,)?) => {
         fn main() -> ::std::process::ExitCode {
             $crate::run($entry, &[$($handler::ENTRY),+])
@@ -185,5 +207,5 @@ pub mod prelude {
         MetadataContext, OptionsPage, OptionsQuery, PartContext, PrePublish, ValidateQuery,
         ValidateVerdict, WindowContext,
     };
-    pub use crate::{callback, hook};
+    pub use crate::{Config, callback, config, hook};
 }

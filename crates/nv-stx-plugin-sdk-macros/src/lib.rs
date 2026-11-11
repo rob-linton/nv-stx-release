@@ -1,5 +1,6 @@
-//! `nv-stx-plugin-sdk-macros`: the `#[hook("…")]` and `#[callback("config.options" | "config.validate")]` attributes
-//! (SEAM-16 0.3 §3.13, §3.22.5; `#[callback]` since WP-D2-02 task 3).
+//! `nv-stx-plugin-sdk-macros`: the `#[hook("…")]`, `#[config]` and
+//! `#[callback("config.options" | "config.validate")]` attributes (SEAM-16 0.3 §3.13, §3.22.5; `#[callback]` since
+//! WP-D2-02 task 3).
 //!
 //! Written on the raw `proc_macro` API, with no `syn` or `quote` dependency. `#[hook("put.admit")]` on
 //! `fn name(ctx: &MetadataContext) -> Decision` keeps the function unchanged and adds a hidden module `name` with
@@ -110,6 +111,19 @@ const SUPPORTED_CALLBACKS: [CallbackSpec; 2] = [
         signature: "fn name(q: &OptionsQuery) -> Result<OptionsPage, Reason>",
     },
 ];
+
+mod config;
+
+/// Declares a plugin's typed bucket-binding settings: `#[config] struct Settings { .. }` (module `config`).
+#[proc_macro_attribute]
+pub fn config(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match config::expand(attr, item) {
+        Ok(ts) => ts,
+        Err(msg) => format!("compile_error!({msg:?});")
+            .parse()
+            .unwrap_or_default(),
+    }
+}
 
 /// Registers a function as the handler of one hook: `#[hook("put.admit")]`.
 #[proc_macro_attribute]

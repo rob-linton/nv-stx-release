@@ -46,7 +46,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteRequest, WithdrawRequest, delete_current, withdraw_given_up_only, written_marker,
+    DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current, withdraw_given_up_only,
+    written_marker,
 };
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -67,8 +68,8 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{AdmissionRef, BoundGeneration, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
-    InternalGenerationId, InternalGenerationKind, ManifestKind, NamespaceId, NodeId,
+    AllocationId, AuditEventKind, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind,
+    InstanceId, InternalGenerationId, InternalGenerationKind, ManifestKind, NamespaceId, NodeId,
     OutboxEventKind, SecurityDomainKind, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
@@ -82,7 +83,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
-use super::index_feed::{INDEX_TICK, IndexFeed};
+use super::index_feed::{INDEX_TICK, IndexFeed, IndexFields};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -520,8 +521,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     committed: Option<Arc<CommittedFeed>>,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate ([`super::gate_buckets`]); `None` binds every bucket.
     gate_buckets: Option<Arc<super::gate_buckets::GateBuckets>>,
-    /// S4.2 slice (d): the built-in content-type index's outbox consumer ([`ExecHost::with_content_type_index`]).
-    /// `None` (the default, `namespace_profiles.content_type_index` off): it writes no event and no entry.
+    /// S4.2 slice (d), (h): the built-in indexes' outbox consumer ([`ExecHost::with_builtin_indexes`]). `None` (the
+    /// default, `namespace_profiles.content_type_index` and `size_index` off): it writes no event and no entry.
     index: Option<Arc<IndexFeed>>,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
     /// ([`ExecHost::with_bench`]); `None` in every other start.
@@ -534,6 +535,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// S6.25 item 1(b): the node's metering switch ([`ExecHost::with_metering`]), carried by every PUT publisher
+    /// (two-sync, the one-sync background and the start's replay). `Disabled` (the default) writes no evidence.
+    metering: nv_stx_kernel::resources::metering::Metering,
     /// WP-D2-02 slice 2: the `object.pre-publish` gate every whole PutObject runs at W5 ([`ExecHost::with_pre_publish`]).
     /// `None` (every build and bed without `[dev_gate] pre_publish = true`): no pre-publish hook runs (INV-EXT-38).
     pre_publish: Option<super::pre_publish::PrePublishGate>,
@@ -736,6 +740,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench: None,
             given_up: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
             get_admit: None,
             put_inspect: None,
@@ -748,15 +753,30 @@ impl<S: ExecSource> ExecHost<S> {
         }
     }
 
-    /// S4.2 slice (d): with `enabled`, every PutObject and CompleteMultipartUpload from here writes its
-    /// `object.committed` event with its version, and a background thread writes the built-in content-type index's
-    /// IndexEntry rows and watermark from it, after the commit (the XO's async ruling: never in the publication).
-    pub(crate) fn with_content_type_index(mut self, enabled: bool) -> Self {
-        if enabled {
-            let index = Arc::new(IndexFeed::new(self.stamp));
+    /// S6.25 item 1(b): the node's metering switch (`[billing] metering_enabled`, through
+    /// [`super::route_put::metering_at_start`]); every PUT publisher of this host carries it.
+    pub(crate) fn with_metering(
+        mut self,
+        metering: nv_stx_kernel::resources::metering::Metering,
+    ) -> Self {
+        self.metering = metering;
+        self
+    }
+
+    /// S4.2 slice (d), (h): with any built-in index of `fields` enabled, every PutObject and CompleteMultipartUpload
+    /// from here writes its `object.committed` event with its version, and a background thread writes the enabled
+    /// built-in indexes' IndexEntry rows and watermarks from it (content type, size), after the commit (the XO's async
+    /// ruling: never in the publication).
+    pub(crate) fn with_builtin_indexes(mut self, fields: IndexFields) -> Self {
+        if fields.any() {
+            let index = Arc::new(IndexFeed::new(fields, self.stamp));
             spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
             self.index = Some(index);
-            tracing::info!("exec: the content_type index consumer runs");
+            tracing::info!(
+                content_type = fields.content_type,
+                size = fields.size,
+                "exec: the built-in index consumer runs"
+            );
         }
         self
     }
@@ -1221,6 +1241,8 @@ impl<S: ExecSource> ExecHost<S> {
                     sealer: Arc::clone(&self.sealer),
                     feed: self.committed.clone(),
                     index: self.index.clone(),
+                    // S6.25 item 1(b): a replayed publication is metered as the PUT's own would have been
+                    metering: self.metering,
                 },
                 rt: self.rt.clone(),
                 upto,
@@ -1681,8 +1703,8 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
     }
 }
 
-/// S4.2 slice (d): the content-type index consumer's thread, one pass every [`INDEX_TICK`] for the life of the process.
-/// It blocks this thread only, never a request.
+/// S4.2 slice (d), (h): the built-in index consumer's thread, one pass every [`INDEX_TICK`] for the life of the
+/// process. It blocks this thread only, never a request.
 fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
     let spawned = std::thread::Builder::new()
         .name("md-index-ct".into())
@@ -1723,6 +1745,21 @@ fn replay_read_scope(a: &Allocation, cap: [u8; 16]) -> Result<StoreScope, NvStxE
         ops: StoreOps::READ,
         writer_epoch: None,
     })
+}
+
+/// S6.23 D2-2: the `io.object.withdrawn` audit event and `audit.required` outbox event IDs of `n` withdrawals,
+/// kernel-minted (SEAM-02 0x00A3, 0x0022); `None` on an entropy failure, which refuses the DELETE, never a substitute
+/// ID (SEAM-02 INV-DM-24).
+fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
+    (0..n)
+        .map(|_| {
+            Some(WithdrawalIds {
+                audit_event_id: ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()).ok()?,
+                outbox_event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+                    .ok()?,
+            })
+        })
+        .collect()
 }
 
 /// A segment ID as the §3.4 path form's hex (for the replay's reports).
@@ -2435,6 +2472,12 @@ impl<S: ExecSource> SessionExec<S> {
         t.end("cp019.resolve", got.is_ok());
         let mut get = match got {
             Ok(g) => g,
+            // E4 (a): the version's records are another node's: SEAM-08 SOURCE_MOVED before Accepted, so the lb drops
+            // its holder hint and routes the GET by C2 ResolveRead to the records' holder
+            Err(nv_stx_object_io::pipeline::get::GetError::NotLocal) => {
+                tracing::debug!("exec: a GET's records are another node's; answered SOURCE_MOVED");
+                return code(RpcStatus::SourceMoved, err::ERR_NOT_AVAILABLE);
+            }
             Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
         };
         let meta = *get.meta();
@@ -2763,6 +2806,7 @@ impl<S: ExecSource> SessionExec<S> {
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
             self.host.index.as_deref(),
+            self.host.metering,
         );
         let args = PutArgs {
             session: &self.session,
@@ -2793,6 +2837,7 @@ impl<S: ExecSource> SessionExec<S> {
                         sealer: Arc::clone(&self.host.sealer),
                         feed: self.host.committed.clone(),
                         index: self.host.index.clone(),
+                        metering: self.host.metering,
                     }),
                     live: Some(Arc::clone(&self.host.reclaim)),
                     rt: self.host.rt.clone(),
@@ -3662,6 +3707,14 @@ impl<S: ExecSource> SessionExec<S> {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // S4.2 (h) follow-up: with a built-in index, the removed version's `object.version-deleted` event commits with
+        // the DELETE, so the index consumer removes its entries (no ID refuses the DELETE rather than leave them)
+        let index = self.host.index.clone();
+        let removed_event_id = match index.as_deref().map(IndexFeed::event_id) {
+            None => None,
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+        };
         // E3b-2 HIGH fix: a DELETE takes no commit time today (`now_ns` is advisory), so an answered one-sync PUT's
         // head-age guard never compares against it and it needs no key writer fence: a DELETE that commits first leaves
         // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
@@ -3672,6 +3725,10 @@ impl<S: ExecSource> SessionExec<S> {
         let withdraw = self.host.given_up.of(bucket, &key);
         #[cfg(not(feature = "bed-config-source"))]
         let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
+        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
         let Some(now_ns) = self.host.stamp.unix_ns() else {
             return time_untrusted();
@@ -3693,8 +3750,10 @@ impl<S: ExecSource> SessionExec<S> {
             generation,
             commit_id,
             handoff_event_id,
+            removed_event_id,
             now_ns,
             withdraw: &withdraw,
+            withdraw_ids: &withdraw_ids,
             versioning,
             marker_generation,
         };
@@ -3772,6 +3831,14 @@ impl<S: ExecSource> SessionExec<S> {
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
                 self.host.reclaim.note(&a.ctx, cap);
+                // S4.2 (h) follow-up: its object.version-deleted event committed with it, in the object's partition
+                if let Some(index) = index.as_deref() {
+                    index.committed(
+                        &a.ctx,
+                        bucket,
+                        nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                    );
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
@@ -3801,6 +3868,10 @@ impl<S: ExecSource> SessionExec<S> {
                 } else {
                     engine_status(&e)
                 };
+                // an error that names a reconcile may have committed the event: the namespace is queued
+                if let Some(index) = index.as_deref() {
+                    index.publish_failed(&a.ctx, bucket, &e);
+                }
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
                 failure(status, &e)
             }
@@ -3831,11 +3902,23 @@ impl<S: ExecSource> SessionExec<S> {
         if withdraw.is_empty() {
             return failure(engine_status(&gone), &gone);
         }
+        // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
+        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        // P3b-2 S2: the record time from the trusted stamp, as the key DELETE's (SEAM-06 INV-LK-31)
+        let Some(now_ns) = self.host.stamp.unix_ns() else {
+            return time_untrusted();
+        };
+        // the records' scope, principal and request ID come from this DELETE's kernel-minted context (`a.ctx`), never
+        // from the records (D2-3's owner ruling); the principal goes only into the audit record, never into a log line
         let req = WithdrawRequest {
             ctx: &a.ctx,
             bucket,
             key: &key,
             withdraw: &withdraw,
+            withdraw_ids: &withdraw_ids,
+            now_ns,
         };
         let meta = self.host.meta.authority();
         let done = self.host.rt.block_on(async {
@@ -4318,6 +4401,7 @@ impl<S: ExecSource> SessionExec<S> {
                 sealer: Arc::clone(&self.host.sealer),
                 feed: self.host.committed.clone(),
                 index: self.host.index.clone(),
+                metering: self.host.metering,
             }),
             live: Some(Arc::clone(&self.host.reclaim)),
             rt: self.host.rt.clone(),

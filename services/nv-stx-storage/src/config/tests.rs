@@ -1001,6 +1001,27 @@ fn s42d_the_bed_build_takes_the_content_type_index_switch() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
+/// S4.2 (h): `namespace_profiles.size_index` beside `content_type_index`, each on its own; absent is off. DENY: a value
+/// that is not a boolean is refused (exit 78), never read as off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s42h_the_bed_build_takes_the_size_index_switch() {
+    let absent = parse_t(&file(values("size-index-absent"), ROLE)).expect("valid");
+    assert!(
+        !absent.size_index && !absent.content_type_index,
+        "absent: off"
+    );
+    for (ct, size) in [(false, true), (true, true), (true, false)] {
+        let mut v = values("size-index");
+        v["namespace_profiles"] = json!({ "content_type_index": ct, "size_index": size });
+        let got = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!((got.content_type_index, got.size_index), (ct, size));
+    }
+    let mut v = values("size-index-bad");
+    v["namespace_profiles"] = json!({"size_index": 1});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a number is refused");
+}
+
 /// S4.6 (XO ruling, 9 November 2026): `namespace_profiles.writer_lock_acquire` is off when absent (every acquire refused
 /// until slice 3) and on only when set true. DENY: a value that is not a boolean is refused (exit 78), never read as on.
 #[cfg(feature = "bed-config-source")]
@@ -1118,6 +1139,67 @@ fn the_bed_config_source_build_takes_the_bed_source_path() {
     }
 }
 
+/// S4.2, ALLOW and PRESERVE: a `bed-config-source` build with CP-018 linked takes `authz.cp018_provider`, the lb's
+/// form; the oracle is the bed tool's `BED_CP018` text and SEAM-02's `ProviderRef` layout (package 16, release 16,
+/// digest 32 bytes, no header). Absent admits no provider (`None`). DENY: a short value, uppercase hex, an all-zero
+/// package ID and an unknown key in the table are refused (exit 78), never read as "no provider".
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[test]
+fn s42_the_bed_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_t(&file(values("cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: CP018_PROVIDER_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.2, DENY at the parser: a build without `bed-config-source` (no broker) refuses `[authz]` as an unknown key (exit
+/// 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s42_authz_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-authz");
+    v["authz"] = json!({ "cp018_provider": "18".repeat(64) });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-authz-ok"), ROLE)).is_ok());
+}
+
 /// Q8, condition (2): `identity.files.metadata_trust_bundle` is required with `metadata_cert_chain` in a
 /// `bed-file-identity` build. DENY: the chain present and the bundle absent, and a relative bundle path. PRESERVE: both
 /// present. (Its symlink and FIFO refusals are on the file as read at start: `acceptor::tests` and
@@ -1214,6 +1296,51 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
         }
     }
     assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
+}
+
+/// S6.25 item 1(b) (SEAM-25 §3.22.4, owner ruling STOP-4): a data-path build takes `[billing] metering_enabled`.
+/// ALLOW: absent, an empty `[billing]` and `false` are off; `true` is on. DENY: another key inside `[billing]` is an
+/// unknown key (exit 78), and a value that is not a boolean is refused.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
+    assert!(
+        !parse_t(&file(values("meter-absent"), ROLE))
+            .expect("valid")
+            .metering_enabled
+    );
+    for (tag, billing, on) in [
+        ("meter-empty", json!({}), false),
+        ("meter-off", json!({ "metering_enabled": false }), false),
+        ("meter-on", json!({ "metering_enabled": true }), true),
+    ] {
+        let mut v = values(tag);
+        v["billing"] = billing;
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering_enabled,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("meter-unknown");
+    v["billing"] = json!({ "metering_enabled": true, "metering": true });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut v = values("meter-bad");
+    v["billing"] = json!({ "metering_enabled": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
+/// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_build_without_the_data_path_refuses_the_metering_switch() {
+    for on in [true, false] {
+        let mut v = values("meter-nobed");
+        v["billing"] = json!({ "metering_enabled": on });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{on}");
+    }
+    assert!(parse_t(&file(values("meter-nobed-ok"), ROLE)).is_ok());
 }
 
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
