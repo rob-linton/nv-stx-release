@@ -12,14 +12,14 @@ full = ["gate"]
 # Provisional (SEAM-16 0.19, SEAM-01 0.47; WP-M0-15 F46): the `providers::cabi` loader of the provider C ABI v1 for
 # the CT-EXT-46 cdylib-vs-static prototype. No service enables it, and check-layers refuses an artifact that does
 # (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
-cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:tracing", "dep:nv-stx-errors"]
+cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:nv-stx-errors"]
 # `sandbox::local_dev` and `SpawnPlan::local_dev` (SEAM-16 §3.21 "Local development launch"; local development, never
 # isolation evidence): only nv-stx-plugin enables it, for `dev --invoke` and `dev --serve` (the provider side of
 # `nvpv/1` for `nv-stx.dev-gate.v1`, through nv-stx-provider-sdk); check-layers refuses it everywhere else
 local-launch = ["dep:nv-stx-provider-sdk"]
 # `sandbox::unit_launch::systemd` (SEAM-16 §12.2 R-02; SEAM-19 §3.5): a worker slot's systemd unit, started, stopped
 # and killed through `/usr/bin/systemctl` and polkit, for each pool of slots (storage's, and the lb's of OD-EXT-04 (a))
-systemd-units = ["dep:tracing"]
+systemd-units = []
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
@@ -38,9 +38,11 @@ nv-stx-provider-sdk = { workspace = true, optional = true }
 # `cabi-prototype` only: the provider C ABI mirrors, and the SHA-256 of a provider library checked before dlopen
 nv-stx-provider-abi = { workspace = true, optional = true }
 nv-stx-package = { workspace = true, optional = true }
-# `cabi-prototype`: the event logged for every lent batch a fail-stopped provider leaks (SEAM-16 0.20 §3.19.4);
-# `systemd-units`: a unit's failed kill or stop, and a launch's outcome
-tracing = { workspace = true, optional = true }
+# The event a worker's `log` host call emits (target `nvstx_plugin`, WP-D2-02 slice 3; SEAM-18 owns the fields), under
+# `cabi-prototype` the event logged for every lent batch a fail-stopped provider leaks (SEAM-16 0.20 §3.19.4), and under
+# `systemd-units` a unit's failed kill or stop, and a launch's outcome.
+# Was optional (`cabi-prototype`, `systemd-units`); the same package, already in Cargo.lock
+tracing = { workspace = true }
 # `cabi-prototype` only: the registered kind and allowed retry classes of the leak event's SEAM-18 `err` object
 nv-stx-errors = { workspace = true, optional = true }
 

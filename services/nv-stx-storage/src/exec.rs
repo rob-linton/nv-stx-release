@@ -86,6 +86,13 @@ mod bench_ack_tests;
 pub(crate) mod bench_replay;
 #[cfg(all(test, feature = "data-path"))]
 mod bench_replay_tests;
+// q87 MP2b: option (A)'s one-sync CompleteMultipartUpload (one carrier record under one fdatasync, answered before
+// its publication); data-path with the rest of option (A) (P3b-2 S4)
+#[cfg(feature = "data-path")]
+pub(crate) mod complete_sync;
+#[cfg(feature = "data-path")]
+#[cfg(test)]
+mod complete_sync_tests;
 // q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
 // only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
 // the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)

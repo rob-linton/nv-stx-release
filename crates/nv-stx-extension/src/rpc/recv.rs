@@ -1,7 +1,9 @@
 //! The broker's allocation-free reader for the bodies a worker sends (SEAM-16 0.13 §3.12.1, §3.12.2; INV-EXT-76).
 //!
-//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG` and `SESSION_ERROR` bodies are read in place: every string and byte field
-//! borrows the receive buffer, and the `extensions` map is counted and evaluated without being materialized. A body
+//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG`, `SESSION_ERROR` and `HOST_CALL` (WP-D2-02 slice 3) bodies, and the
+//! `StateGetArgs`/`StateCasArgs` a `HOST_CALL` carries (slice 5) and its `EmitMetricArgs` (slice 7), are read in
+//! place: every string and byte field borrows the receive buffer, and the `extensions` map is counted and evaluated
+//! without being materialized. A body
 //! with more than [`MAX_WORKER_EXTENSIONS`] `extensions` entries on the wire (duplicates counted) is refused as soon as
 //! the 17th entry is seen, and the critical flag of each entry (INV-EXT-75) is decided on a fixed table of
 //! [`MAX_WORKER_EXTENSIONS`] slots. Reading allocates nothing. Every allocation prost would make for these bodies (a
@@ -82,6 +84,8 @@ pub struct DecisionView<'a> {
     pub kind: i32,
     /// Field 2.
     pub reason: &'a str,
+    /// Field 3 (WP-D2-02 slice 6): the plugin's code, unchecked; the session resolves it against the declared codes.
+    pub code: &'a str,
 }
 
 /// A `WorkerError`, read in place.
@@ -209,6 +213,132 @@ pub struct SessionErrorView<'a> {
     pub detail: &'a str,
     /// As [`HelloView::unknown_critical`].
     pub unknown_critical: bool,
+}
+
+/// `HOST_CALL`, read in place (WP-D2-02 slice 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCallView<'a> {
+    /// Field 1.
+    pub invocation_id: &'a [u8],
+    /// Field 2 (u16 range on the wire contract; the low 32 bits of the varint, as prost reads `uint32`).
+    pub method: u32,
+    /// Field 3, the method's encoded arguments, borrowed.
+    pub args: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `HOST_CALL` body.
+pub fn read_host_call(body: &[u8]) -> R<HostCallView<'_>> {
+    let mut v = HostCallView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.invocation_id = c.bytes(wt)?,
+            2 => v.method = c.uint32(wt)?,
+            3 => v.args = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0006 `state_get` (`StateGetArgs`), read in place from a `HOST_CALL`'s `args` (WP-D2-02
+/// slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateGetArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateGetArgs` body.
+pub fn read_state_get_args(body: &[u8]) -> R<StateGetArgsView<'_>> {
+    let mut v = StateGetArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0007 `state_compare_exchange` (`StateCasArgs`), read in place (WP-D2-02 slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateCasArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// Field 2.
+    pub has_expected: bool,
+    /// Field 3.
+    pub expected_version: u64,
+    /// Field 4, the value, borrowed.
+    pub value: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateCasArgs` body.
+pub fn read_state_cas_args(body: &[u8]) -> R<StateCasArgsView<'_>> {
+    let mut v = StateCasArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            2 => v.has_expected = c.bool(wt)?,
+            3 => v.expected_version = c.uint64(wt)?,
+            4 => v.value = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x000A `emit_metric` (`EmitMetricArgs`), read in place (WP-D2-02 slice 7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmitMetricArgsView<'a> {
+    /// Field 1, the metric name, borrowed (UTF-8, as prost requires).
+    pub name: &'a str,
+    /// Field 2, `sint64` (zigzag).
+    pub value: i64,
+    /// Field 3, 1 counter or 2 gauge (any other value is read as sent; the broker refuses it).
+    pub kind: u32,
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads an `EmitMetricArgs` body.
+pub fn read_emit_metric_args(body: &[u8]) -> R<EmitMetricArgsView<'_>> {
+    let mut v = EmitMetricArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.name = c.string(wt)?,
+            2 => v.value = c.sint64(wt)?,
+            3 => v.kind = c.uint32(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
 }
 
 /// Reads a `HELLO` body.
@@ -426,6 +556,10 @@ fn hook_result_field<'a>(
                 }
                 2 => {
                     d.reason = c.string(wt)?;
+                    Ok(())
+                }
+                3 => {
+                    d.code = c.string(wt)?;
                     Ok(())
                 }
                 _ => c.skip(wt, tag, ctx),
@@ -669,6 +803,13 @@ impl<'a> Cur<'a> {
             return Err(ReadError::Malformed);
         }
         self.varint()
+    }
+
+    /// prost's `sint64`: a varint, zigzag-decoded (`(n >> 1) ^ -(n & 1)`).
+    #[allow(clippy::cast_possible_wrap)] // zigzag maps every u64 onto one i64; the casts are its definition
+    fn sint64(&mut self, wt: u8) -> R<i64> {
+        self.uint64(wt)
+            .map(|n| ((n >> 1) as i64) ^ -((n & 1) as i64))
     }
 
     #[allow(clippy::cast_possible_truncation)] // prost's `uint32` keeps the varint's low 32 bits

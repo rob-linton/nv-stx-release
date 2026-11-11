@@ -45,13 +45,14 @@ nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-on
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
 --cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]\n       \
-nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... \
-[--content-type <type>] [--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only]\n       \
+nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] \
+[--meta <key>=<value>]... [--content-type <type>] \
+[--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only]\n       \
 nv-stx-plugin dev --callback config.options --field <id> [--dir <project> | --worker <exe>] \
-[--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <1-200>]\n       \
+[--config <file.json>] [--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <1-200>]\n       \
 nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--field <id> --value <json>]... \
-[--dir <project> | --worker <exe>] [--dep <field>=<json>]...\n       \
-nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>]";
+[--dir <project> | --worker <exe>] [--config <file.json>] [--dep <field>=<json>]...\n       \
+nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]

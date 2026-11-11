@@ -179,11 +179,17 @@ const PCFG_KEYWORDS: [(&str, &[&str]); 5] = [
         &["properties", "required", "additionalProperties"],
     ),
     ("string", &["maxLength", "minLength", "enum"]),
-    ("integer", &["minimum", "maximum", "enum"]),
+    ("integer", &["minimum", "maximum", "enum", "x-nv-stx-step"]),
     ("boolean", &[]),
     ("array", &["items", "maxItems", "minItems"]),
 ];
 const PCFG_COMMON: [&str; 4] = ["type", "title", "description", "$schema"];
+/// The `string` with `x-nv-stx-exact-number` row: its keywords besides the common ones.
+const PCFG_EXACT_STRING: [&str; 2] = ["maxLength", "x-nv-stx-exact-number"];
+/// The members of `x-nv-stx-exact-number` the lint accepts.
+const PCFG_EXACT_MEMBERS: [&str; 5] = ["kind", "minimum", "maximum", "step", "step_base"];
+/// The members of `x-nv-stx-step`, both required.
+const PCFG_STEP_MEMBERS: [&str; 2] = ["size", "base"];
 
 /// The JSON Schema 2020-12 vocabularies (core, applicator, unevaluated, validation, format, content, meta-data), the
 /// draft-07 names they replaced, and extension or unknown names: the candidates the lint must refuse unless the file
@@ -293,7 +299,7 @@ fn full_node(ty: &str) -> Value {
         }
         "integer" => {
             json!({"type": "integer", "title": "t", "description": "d", "minimum": 1, "maximum": 9,
-                            "enum": [1, 2]})
+                            "enum": [1, 3], "x-nv-stx-step": {"size": "2", "base": "1"}})
         }
         "boolean" => json!({"type": "boolean", "title": "t", "description": "d"}),
         "array" => {
@@ -378,10 +384,53 @@ fn the_exact_number_form_is_the_seam_text_and_its_golden_cases_go_the_same_way()
         strings(&k["properties"]["kind"]["enum"]),
         set(&["integer", "decimal"])
     );
-    // `pcfg` has no exact-number engine yet: it refuses the keyword outright (a subset, never an acceptance)
-    let n =
-        json!({"type": "string", "maxLength": 64, "x-nv-stx-exact-number": {"kind": "integer"}});
-    assert!(lint(&descriptor("system", rooted(n))).is_err());
+    // the lint admits the keyword with a spec the engine admits (the golden `{kind: integer}`, and every member the
+    // lint documents), on a string node, as the file's last `allOf` rule requires
+    let p = profile();
+    let rule = &node_def(&p)["allOf"][2];
+    assert_eq!(rule["if"], json!({"required": ["x-nv-stx-exact-number"]}));
+    assert_eq!(
+        rule["then"]["properties"]["type"],
+        json!({"const": "string"})
+    );
+    let field = |kw: Value| json!({"type": "string", "maxLength": 64, "x-nv-stx-exact-number": kw});
+    lint(&descriptor(
+        "system",
+        rooted(field(json!({"kind": "integer"}))),
+    ))
+    .expect("the golden {kind: integer}");
+    let full = json!({"kind": "decimal", "minimum": "-1.5", "maximum": "10", "step": "0.25", "step_base": "0.5"});
+    assert_eq!(keys(&full), set(&PCFG_EXACT_MEMBERS));
+    lint(&descriptor("system", rooted(field(full)))).expect("every documented member");
+    // a subset, never an acceptance beyond the profile: every member the file names is one the lint knows; the
+    // members the lint adds (the bounds) sit in the file's open keyword object (no additionalProperties)
+    assert!(keys(&k["properties"]).is_subset(&set(&PCFG_EXACT_MEMBERS)));
+    assert!(k.get("additionalProperties").is_none());
+    // what the file refuses, the lint refuses: no kind, a kind outside the enum, a step that is not positive, a
+    // non-canonical step_base, and the keyword on a non-string node
+    for (kw, why) in [
+        (json!({}), "kind"),
+        (json!({"kind": "rational"}), "kind"),
+        (
+            json!({"kind": "decimal", "step": "0", "step_base": "0"}),
+            "step size",
+        ),
+        (
+            json!({"kind": "decimal", "step": "-1", "step_base": "0"}),
+            "step size",
+        ),
+        (
+            json!({"kind": "decimal", "step": "1", "step_base": "1.0"}),
+            "step_base",
+        ),
+    ] {
+        match lint(&descriptor("system", rooted(field(kw)))) {
+            Err(Refusal::DescriptorInvalid(m)) => assert!(m.contains(why), "{why}: {m}"),
+            other => panic!("{why}: {other:?}"),
+        }
+    }
+    let on_integer = json!({"type": "integer", "x-nv-stx-exact-number": {"kind": "integer"}});
+    assert!(lint(&descriptor("system", rooted(on_integer))).is_err());
 }
 
 #[test]
@@ -471,6 +520,25 @@ fn the_keyword_profile_is_the_seam_table_and_contains_every_keyword_the_lint_acc
     }
     lint(&descriptor("system", rooted(json!({"type": "boolean"}))))
         .expect("$schema on the root is accepted");
+    // the exact-number string row, inside the file, and run
+    for k in PCFG_EXACT_STRING {
+        assert!(allowed.contains(k), "string.{k}");
+    }
+    let n = json!({"type": "string", "title": "t", "description": "d", "maxLength": 64,
+                   "x-nv-stx-exact-number": {"kind": "decimal"}});
+    let mut want = set(&PCFG_EXACT_STRING);
+    want.extend(["type", "title", "description"].map(str::to_owned));
+    assert_eq!(keys(&n), want);
+    lint(&descriptor("system", rooted(n))).expect("the exact-number string row");
+    // x-nv-stx-step: the lint's members are the file's, all required, and nothing else is accepted
+    let step = &node["properties"]["x-nv-stx-step"];
+    assert_eq!(keys(&step["properties"]), set(&PCFG_STEP_MEMBERS));
+    assert_eq!(strings(&step["required"]), set(&PCFG_STEP_MEMBERS));
+    assert_eq!(step["additionalProperties"], false);
+    for extra in ["origin", "multiple"] {
+        let n = json!({"type": "integer", "x-nv-stx-step": {"size": "2", "base": "1", extra: "1"}});
+        assert!(lint(&descriptor("system", rooted(n))).is_err(), "{extra}");
+    }
 
     // run: on every type, the lint refuses each candidate keyword the file does not allow, naming it
     let mut refused = 0;

@@ -8537,6 +8537,8 @@ mod tests {
             "OperationId",
             // the installation ID (S1.7 PR-2, nv-stx ruling of 10 November 2026, code first)
             "InstallationId",
+            // the login transaction ID (WP-D3-07 slice 4b, XO GO option 4, code first)
+            "LoginTransactionId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -8572,7 +8574,7 @@ mod tests {
             Some(
                 [
                     "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E",
-                    "0x00A3", "0x00D0"
+                    "0x00A3", "0x00D0", "0x00D5"
                 ]
                 .map(String::from)
                 .to_vec()

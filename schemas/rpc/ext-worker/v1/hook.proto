@@ -59,6 +59,12 @@ message Decision {
   }
   Kind kind = 1;
   string reason = 2;  // at most 256 bytes, no content excerpts
+  // WP-D2-02 slice 6: a code the package declares in its manifest `errors[]` (SEAM-16 §3.4.2, V12 syntax
+  // `^[a-z][a-z0-9_.-]{1,63}$`, so at most 64 bytes), or empty for none. Read on DENY only; the broker ignores it on
+  // any other kind. A code the package does not declare, or with another syntax, reaches the host as
+  // ERR_PLUGIN_CODE_UNDECLARED (SEAM-20 INV-ERR-46), never as the plugin's string, and the decision stays DENY. S3
+  // clients still see EXT_HOOK_DENIED (OD-ERR-14).
+  string code = 3;
 }
 
 // A typed author error.

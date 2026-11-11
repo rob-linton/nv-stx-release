@@ -1,0 +1,239 @@
+//! q87 MP2b: the one-sync CompleteMultipartUpload on one node (design v2 §3.3; plan
+//! `/var/tmp/nvstx-nv-stx5/plan-mp2b.md`). Option (A) only (`data-path`, as the rest of option (A) since P3b-2 S4).
+//!
+//! The Complete takes its key's next place (`bench_ack::BenchPut::start`) before its order stamp `T_c` (a fresh TSO);
+//! the read barrier already waited for the key's answered parts (`bench_ack::read_barrier`, `Kind::Complete`), so on
+//! one node a part not found now is exactly InvalidPart. Then [`complete_early`]:
+//! 1. `plan_complete` (object-io) assembles the listed parts read-only and pins the ASSEMBLY root page;
+//! 2. the page is written as the payload of ONE record carrying OBJECT_META v4 (the complete section), under one
+//!    fdatasync: its durability is the commit mark the start's replay publishes from;
+//! 3. the client is answered, and the background thread publishes it by order (`complete_upload_ordered`).
+//!
+//! A repeat of a Complete already published (the same parts) is answered 200 with nothing written; more than 509
+//! parts (more than one root page) take the two-sync path, counted ([`COMPLETE_TWO_SYNC`]).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::EncodedStore;
+use nv_stx_errors::{NvStxError, err};
+use nv_stx_format::object_meta::{MetaAudit, MetaComplete, ObjectMetaV1};
+use nv_stx_metadata::authority::MetadataAuthority;
+use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::multipart::{
+    CompleteOutcome, CompletePlan, CompleteRequest, page_sha256, plan_complete,
+};
+use nv_stx_object_io::pipeline::put::{CommitLane, PutReady};
+use nv_stx_types::id::{AuditEventId, OutboxEventId, RecordId};
+
+use super::bench_ack::{Job, JobComplete};
+
+/// Completes of more than 509 parts (more than one ASSEMBLY root page) that took the two-sync path
+/// (`nvstx_multipart_complete_two_sync_total` when SEAM-18 registers it). Process-wide.
+pub(crate) static COMPLETE_TWO_SYNC: AtomicU64 = AtomicU64::new(0);
+/// Completes answered after their carrier's fdatasync, before their publication. Process-wide.
+pub(crate) static COMPLETE_EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// What [`complete_early`] reads and writes.
+pub(crate) trait CompletePorts {
+    /// object-io `plan_complete` (read-only).
+    ///
+    /// # Errors
+    /// The plan's: NoSuchUpload (concealed), InvalidPart, the store's.
+    fn plan(&self, req: &CompleteRequest<'_>) -> Result<CompletePlan, NvStxError>;
+    /// Writes `page` as the payload of record `record_id`, carrying `meta` (OBJECT_META v4), and returns its receipt
+    /// once its fdatasync returned.
+    ///
+    /// # Errors
+    /// The store's; `ERR_INTERNAL` for a receipt that does not name the record (it may be durable).
+    fn write_carrier(
+        &self,
+        record_id: RecordId,
+        page: &[u8],
+        meta: Vec<u8>,
+    ) -> Result<DurabilityReceipt, NvStxError>;
+}
+
+/// The live ports: the metadata authority and the carrier's [`CommitLane`], each run to its end on `rt`.
+pub(crate) struct LivePorts<'a, Md, St: EncodedStore> {
+    pub(crate) md: &'a Md,
+    pub(crate) lane: &'a CommitLane<'a, St>,
+    pub(crate) rt: &'a tokio::runtime::Handle,
+}
+
+impl<Md: MetadataAuthority, St: EncodedStore> CompletePorts for LivePorts<'_, Md, St> {
+    fn plan(&self, req: &CompleteRequest<'_>) -> Result<CompletePlan, NvStxError> {
+        self.rt.block_on(plan_complete(self.md, req))
+    }
+
+    fn write_carrier(
+        &self,
+        record_id: RecordId,
+        page: &[u8],
+        meta: Vec<u8>,
+    ) -> Result<DurabilityReceipt, NvStxError> {
+        self.rt
+            .block_on(self.lane.write_payload(record_id, page, meta))
+    }
+}
+
+/// The IDs a one-sync Complete draws before its carrier is written (kernel-issued, SEAM-02 INV-DM-24).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EarlyIds {
+    pub(crate) record_id: RecordId,
+    pub(crate) audit_event_id: AuditEventId,
+    pub(crate) outbox_event_id: OutboxEventId,
+}
+
+/// What [`complete_early`] decided.
+pub(crate) enum EarlyComplete {
+    /// The answer, with nothing to publish (a repeat answered 200, or a refusal).
+    Answer(Result<CompleteOutcome, NvStxError>),
+    /// The carrier is durable: answer `CompleteOutcome`, then hand the [`Job`] to the key's publication thread.
+    Acked(CompleteOutcome, Box<Job>),
+    /// Nothing was written: the Complete takes the two-sync path (more than one root page, or no meta).
+    TwoSync,
+}
+
+/// Steps 1-2 of the module doc for `req` (stamped `T_c` = `req.committed_at_ns`, from a TSO) of `upload_id`.
+pub(crate) fn complete_early(
+    ports: &dyn CompletePorts,
+    req: &CompleteRequest<'_>,
+    ids: EarlyIds,
+) -> EarlyComplete {
+    let (root_page, logical_length, etag) = match ports.plan(req) {
+        Err(e) => return EarlyComplete::Answer(Err(e)),
+        // S3's repeated Complete: the generation the first one published, nothing written
+        Ok(CompletePlan::Repeated { etag, generation }) => {
+            return EarlyComplete::Answer(Ok(CompleteOutcome {
+                generation,
+                version_seq: 0,
+                commit_id: req.commit_id,
+                commit_ts: 0,
+                logical_length: 0,
+                etag,
+            }));
+        }
+        Ok(CompletePlan::TooManyParts) => {
+            let n = COMPLETE_TWO_SYNC
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::info!(
+                complete_two_sync = n,
+                "q87 MP2b: a Complete of more than 509 parts takes two-sync"
+            );
+            return EarlyComplete::TwoSync;
+        }
+        Ok(CompletePlan::Assembled {
+            root_page,
+            logical_length,
+            etag,
+        }) => (root_page, logical_length, etag),
+    };
+    let sha256 = page_sha256(&root_page);
+    let ctx = req.ctx;
+    let meta = ObjectMetaV1 {
+        bucket: *req.bucket.as_bytes(),
+        generation: *req.generation.as_bytes(),
+        commit_id: *req.commit_id.as_bytes(),
+        manifest_id: *req.manifest_id.as_bytes(),
+        policy_generation: ctx.policy_generation().get(),
+        placement_generation: req.placement_generation,
+        committed_at_ns: req.committed_at_ns,
+        logical_length,
+        // SEAM-04 INV-PF-33: the carrier's payload is the pinned page; the replay checks it against this digest
+        sha256,
+        etag: etag.clone(),
+        key: req.key.as_bytes().to_vec(),
+        content_type: Vec::new(),
+        // the owner the publication names (`multipart::complete_upload_ordered`); the replay mints its context for it
+        principal: nv_stx_types::Cbe::to_cbe_vec(ctx.principal()),
+        user_metadata: Vec::new(),
+        tags: Vec::new(),
+        records: Vec::new(),
+        carrier_is_object: true,
+        audit: Some(MetaAudit {
+            request_id: *ctx.request_id().as_bytes(),
+            audit_event_id: *ids.audit_event_id.as_bytes(),
+        }),
+        part: None,
+        complete: Some(MetaComplete {
+            upload_id: *req.upload_id.as_bytes(),
+        }),
+    };
+    // a meta the codec refuses (a field past its bound) has written nothing: two-sync, as a PUT whose meta will not fit
+    let Ok(meta) = meta.encode() else {
+        return EarlyComplete::TwoSync;
+    };
+    let receipt = match ports.write_carrier(ids.record_id, &root_page, meta) {
+        Ok(r) => r,
+        // SEAM-20 INV-ERR-13: a receipt that does not name the record may be durable (the replay would publish it):
+        // the outcome is open, never a definite refusal; any other store error wrote nothing durable
+        Err(e) if e.code() == err::ERR_INTERNAL => {
+            return EarlyComplete::Answer(Err(super::put::commit_ambiguous(req.commit_id)));
+        }
+        Err(e) => return EarlyComplete::Answer(Err(e)),
+    };
+    // the receipt must name the carrier and its whole page; a durable record that does not is the replay's to judge
+    let page_len = u64::try_from(root_page.len()).unwrap_or(u64::MAX);
+    if receipt.record_id != ids.record_id {
+        return EarlyComplete::Answer(Err(super::put::commit_ambiguous(req.commit_id)));
+    }
+    let Ok((ready, verdict)) = PutReady::recovered(req.commit_id, page_len, sha256, receipt) else {
+        return EarlyComplete::Answer(Err(super::put::commit_ambiguous(req.commit_id)));
+    };
+    let n = COMPLETE_EARLY
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    tracing::debug!(
+        complete_early = n,
+        "q87 MP2b: a Complete answered after its carrier's fdatasync"
+    );
+    let job = Job {
+        ctx: Arc::new(ctx.clone()),
+        put: PutRequest {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            len: logical_length,
+            conditional: PutCondition::None,
+            generation: req.generation,
+            metadata: PutMetadata::default(),
+        },
+        verdict,
+        ready,
+        commit_id: req.commit_id,
+        manifest_id: req.manifest_id,
+        etag: etag.clone(),
+        committed_at_ns: req.committed_at_ns,
+        // S6.23 A2: `T_c` is this process's raw TSO stamp
+        tso_ordered: true,
+        placement_generation: req.placement_generation,
+        audit_event_id: ids.audit_event_id,
+        outbox_event_id: ids.outbox_event_id,
+        handoff_event_id: req.handoff_event_id,
+        part: None,
+        complete: Some(JobComplete {
+            upload_id: req.upload_id,
+            root_page,
+            logical_length,
+        }),
+    };
+    EarlyComplete::Acked(
+        CompleteOutcome {
+            generation: req.generation,
+            version_seq: 0,
+            commit_id: req.commit_id,
+            commit_ts: 0,
+            logical_length,
+            etag,
+        },
+        Box::new(job),
+    )
+}
+
+/// The upload ID `job` completes (tests).
+#[cfg(test)]
+pub(crate) fn upload_of(job: &Job) -> Option<nv_stx_types::id::UploadId> {
+    job.complete.as_ref().map(|c| c.upload_id)
+}
