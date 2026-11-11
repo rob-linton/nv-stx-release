@@ -1397,6 +1397,29 @@
           }
         }
       },
+      "ObservabilityConfigView": {
+        "type": "object",
+        "description": "This node's stored export-sink configuration (nv-stx-mgmt-api observability::ObservabilityConfigView; S4.22 S1): the generation as a decimal string (\"0\" while none is stored, then from \"1\") and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2). audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7), and null for any other",
+        "required": ["generation", "sinks"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "sinks": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "planes", "audit_ack", "audit_copy"],
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_ack": { "type": "string", "enum": ["durable", "none"] },
+                "audit_copy": { "enum": ["unavailable", null] }
+              }
+            }
+          }
+        }
+      },
       "UpgradePlanRequest": {
         "type": "object",
         "additionalProperties": false,

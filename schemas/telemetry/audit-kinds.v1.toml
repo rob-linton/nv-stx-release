@@ -139,6 +139,21 @@ details_schema = "audit-event.v1.proto#TelAuditRefusalCeilingReached"
 owner_seam     = "SEAM-18"
 arch_source    = "MVP §16 L1195 (explicit reserve-full behaviour); SEAM-18 §3.7 (refusal folding)"
 
+# S4.22 S1 (WP-D3-22; nv-stx3 as SEAM-18 owner, 10 November 2026, code first under pilot): a node.admin session replaced
+# this node's export-sink configuration (`PUT /v1/system/observability/config`, `system.observability.config.update`),
+# in the one journal batch of its 0x80B0 ObservabilityConfig record. Actor the principal, target the node's
+# `observability_config` (no resource ID: sinks are keyed by name until S2b), `action` the route's SEAM-17 MGT
+# audit_code; details the replaced and new generations (INV-TEL-43 old/new revisions), the SHA-256 of the exact
+# document and its sink counts, never a sink's name or endpoint (class S3, §3.2).
+[[kind]]
+code           = 0x000C0003
+name           = "tel.observability.config_changed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelObservabilityConfigChanged"
+owner_seam     = "SEAM-18"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-18 §3.29 (export-sink configuration)"
+
 # S3 access (XO, 4 November 2026, for nv-stx-lb). A2 is the begin-durable class of a read whose namespace policy
 # requires read audit; an audited mutation's record is A1 (§3.7). The details content is SEAM-14's (with SEAM-07).
 # `action` is the nv_stx_s3::op::S3OperationId code (u16, 0x0001-0x7FFF, append-only; INV-S3-43).
