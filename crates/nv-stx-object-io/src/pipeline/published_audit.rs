@@ -24,7 +24,7 @@ use nv_stx_telemetry::audit::proto::{
     audit_details::Details, audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
 
-use nv_stx_types::context::RequestContext;
+use nv_stx_types::context::{OperationCode, RequestContext};
 use nv_stx_types::id::{AuditEventId, BucketId, CommitId, InternalGenerationId, OutboxEventId};
 use nv_stx_types::name::ObjectKey;
 
@@ -48,6 +48,10 @@ pub(crate) struct Published<'a> {
     pub(crate) outbox_event_id: OutboxEventId,
     /// When the publication commits (informational, never a decision).
     pub(crate) at_ns: i64,
+    /// The record's `action`: the operation that published the version. A PUT's is its context's; a Complete's is
+    /// always CompleteMultipartUpload, also when a crash replay publishes it under the kernel's recovery context (whose
+    /// operation is PutObject).
+    pub(crate) action: OperationCode,
 }
 
 impl<'a> Published<'a> {
@@ -62,6 +66,7 @@ impl<'a> Published<'a> {
             audit_event_id: req.audit_event_id,
             outbox_event_id: req.outbox_event_id,
             at_ns: req.committed_at_ns,
+            action: req.ctx.operation(),
         }
     }
 }
@@ -126,7 +131,7 @@ pub(crate) fn event_of(p: &Published<'_>, partition: u16, version_seq: u64) -> A
             resource_kind: "bucket".into(),
             resource_id: p.bucket.as_bytes().to_vec(),
         }),
-        action: u32::from(ctx.operation().0),
+        action: u32::from(p.action.0),
         outcome: Some(proto::AuditOutcome {
             outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
         }),

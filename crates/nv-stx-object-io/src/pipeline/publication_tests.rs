@@ -659,6 +659,28 @@ fn context_object(
     policy: u64,
     object: Option<nv_stx_types::context::ObjectTarget>,
 ) -> Arc<RequestContext> {
+    context_object_op(b, trust_class, policy, object, OperationCode(1))
+}
+
+/// (#1958 review L3) [`context`] whose operation is `operation` (the crash replay's recovery context names PutObject).
+pub(crate) fn context_operation(operation: OperationCode) -> Arc<RequestContext> {
+    context_object_op(
+        bucket_ctx(),
+        TrustClass::TrustedInfrastructure,
+        4,
+        None,
+        operation,
+    )
+}
+
+/// [`context_object`] under `operation`.
+fn context_object_op(
+    b: BucketContext,
+    trust_class: TrustClass,
+    policy: u64,
+    object: Option<nv_stx_types::context::ObjectTarget>,
+    operation: OperationCode,
+) -> Arc<RequestContext> {
     let auth = AuthenticatedNamespaceAuthority::for_test(
         ns(2),
         Some(EndpointBinding {
@@ -702,7 +724,7 @@ fn context_object(
         RequestParts {
             request_id: RequestId::from_bytes([11; 16]).unwrap(),
             target_scope: ns(2),
-            operation: OperationCode(1),
+            operation,
             access: AccessClass::Write,
             bucket: Some(OwnedBucket {
                 scope: BucketScope {

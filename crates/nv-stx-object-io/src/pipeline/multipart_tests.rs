@@ -2592,6 +2592,11 @@ fn assert_complete_record(
         nv_stx_telemetry::audit::kinds::IO_OBJECT_PUBLISHED
     );
     assert_eq!(e.event_id, vec![0xE7; 16]);
+    assert_eq!(
+        e.action,
+        u32::from(nv_stx_kernel::authority::op::COMPLETE_MULTIPART_UPLOAD.0),
+        "the record names CompleteMultipartUpload"
+    );
     let stream = e.stream.as_ref().unwrap();
     assert_eq!(
         stream.stream_kind,
@@ -2700,4 +2705,25 @@ fn s625_a_superseded_ordered_complete_writes_no_record() {
         (CompleteFate::Superseded, false)
     );
     assert!(complete_records(&md, &ctx).is_empty());
+}
+
+/// #1958 review L3 (the orchestrator's order of 11 November 2026): a Complete published under a context whose operation
+/// is PutObject, as the crash replay's recovery context is (`nv_stx_kernel::authority::mint_recovery_context`), still
+/// records the CompleteMultipartUpload action (33): an audit record never misstates what happened. RED on #1958's head
+/// (the record copied the context's PutObject).
+#[test]
+fn s625_a_replayed_completes_record_names_complete_multipart_upload_not_put_object() {
+    use nv_stx_kernel::authority::op;
+    let ctx = crate::pipeline::publication::tests::context_operation(op::PUT_OBJECT);
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Published, false)
+    );
+    let recs = complete_records(&md, &ctx);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].2.action, u32::from(op::COMPLETE_MULTIPART_UPLOAD.0));
+    assert_ne!(recs[0].2.action, u32::from(op::PUT_OBJECT.0));
 }

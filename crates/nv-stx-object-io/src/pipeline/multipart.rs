@@ -776,6 +776,9 @@ pub fn complete_events(e: &CompleteEvents<'_>) -> Result<Vec<OutboxEventDraft>, 
         audit_event_id: e.audit.audit_event_id,
         outbox_event_id: e.audit.outbox_event_id,
         at_ns: e.at_ns,
+        // review L3 of #1958: a Complete's record names CompleteMultipartUpload whatever context publishes it (a crash
+        // replay's recovery context names PutObject)
+        action: nv_stx_kernel::authority::op::COMPLETE_MULTIPART_UPLOAD,
     };
     events.push(super::published_audit::draft_of(&published, e.version_seq)?);
     Ok(events)
