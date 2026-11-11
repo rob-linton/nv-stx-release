@@ -142,6 +142,9 @@ fn a_revoke_needs_a_node_admin_and_writes_revoked_with_floor_security_version_pl
     let (restricted, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
     let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    // harness: the install worker queues its provider-socket Start after the operation settles (5d-b-1) and holds the
+    // host until it is answered, so the restart below waits for it
+    helper.verbs_after(3);
     drop(helper);
     let before = journal_frames(&h).len();
     // DENY: authority
@@ -905,6 +908,8 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
     let helper = FakeHelper::start(&d.0, executes);
     let id = install(&h, &admin, KEY, &a, "cp-023", "0");
     install(&h, &admin, "ik_install_start_0001", &other, "cp-020", "0");
+    // harness: both installs' provider-socket Starts are answered before the restart below (5d-b-1)
+    helper.verbs_after(6);
     drop(helper);
     assert!(boot_start(&p, CP023.instance) && boot_start(&p, CP020.instance));
     let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
@@ -986,6 +991,8 @@ fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
     let helper = FakeHelper::start(&d.0, executes);
     let a_id = install(&h, &admin, KEY, &a, "cp-023", "0");
     let b_id = install(&h, &admin, "ik_install_replace_0001", &b, "cp-023", "1");
+    // harness: both installs' provider-socket Starts are answered before the restart below (5d-b-1)
+    helper.verbs_after(6);
     drop(helper);
     let latest = |h: &Arc<ClaimHost>, id: &str| {
         installs(h)
@@ -1060,7 +1067,8 @@ fn instance_revoked_reads_the_current_installations_own_latest_record() {
         generation,
         state,
         desired: DesiredState::Enabled,
-        dep_code: None,
+        // the records are folded through the codec, which requires a failed record's code
+        dep_code: (state == InstallationState::Failed).then(|| "DEP_HELPER_REFUSED".to_owned()),
         floor: (state == InstallationState::Revoked).then_some(6),
         removal: None,
         reason: None,
