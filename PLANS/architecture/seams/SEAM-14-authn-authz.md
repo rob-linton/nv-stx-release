@@ -2596,6 +2596,53 @@ Derived data, retrieval and context caches (AUZ rules; mechanisms in SEAM-16 and
 | Platform-derived cache entries carry broker-issued provenance a caller cannot strip or convert into a direct-entry grant; opaque external tensors default to private session scope | FPC §5 L92 [ARCH] |
 | Dataset pins are retention references, not preserved ACLs; each read/preparation step enforces current rights; source references never cross namespaces | FPC §6 L106 [ARCH] |
 
+#### 3.16.1 Outbox scan grant (storage-internal, no principal)
+
+[PROPOSED] (S6.25 (F) rulings 1-3 of the SEAM-14 owner, nv-stx7, 9-10 November 2026; on main through #1745 at
+ab7a80547, row text nv-stx7's)
+
+- `OutboxScanGrant` is a sealed type in `nv_stx_types::context`, built only with the kernel seal (the
+  `RequestContext::mint` pattern) and re-exported as `nv_stx_kernel::authority::OutboxScanGrant`. It is never a
+  `RequestContext` and never a `PrincipalKind`, so no authorization, capability, KMS or data path takes it. Its fields
+  are private; it has no public constructor, is not `Clone` and not serialisable; its `Debug` prints the namespace and
+  epoch only.
+- It is minted only under the kernel feature `outbox-scan-mint`, whose only enabler is nv-stx-storage (SEAM-01
+  `[kernel-features]`); on main storage enables it only through `bed-config-source`, whose committed feed is its one
+  caller. The mint reads the live view: the instance must be an admitted storage instance now, its admission service
+  the issuer, and the namespace `Active`. Otherwise the refusal is `ScopeMismatch` (concealed), or `StaleGeneration`
+  for a stale admission.
+- It is revalidated before every page: the namespace epoch and policy generation must be unchanged and the namespace
+  still `Active`. Otherwise the namespace's scan stops and the grant is dropped; it is never widened.
+- It stamps no principal. Logs and audit name the storage service instance (`minted_by`) as the actor.
+- Two metadata purposes come from the one grant (SEAM-03 owns the scope type and the family gate,
+  `crates/nv-stx-metadata/src/scope_gate.rs`):
+  - `ScopePurpose::OutboxScan` (`MetadataScope::for_outbox_scan`), read-only: the grant namespace's outbox partitions
+    (`0x70`) and every feed consumer's cursor row (`0x72`) in that namespace.
+  - `ScopePurpose::FeedDelivery` (`MetadataScope::for_feed_delivery`), built per page only after that page's
+    revalidation and never stored. It admits those reads; get and put of Job `0x82` and `JobIdempotencyIndex` `0x86`;
+    `JobQueueIndex` `0x83` as a job row, delete included; compare-and-set of the feed's own consumer cursor rows,
+    forward only from the value read on the same page; reads (never writes or deletes) of `BucketRecord` `0x03` and
+    `ObjectVersion` `0x11` (ruling 2, so a grant delivery builds the same event as a live one); and `PublicationMarker`
+    `0x16` only as the commit's own marker in a transaction that also wrote an admitted row. It also admits get and
+    range reads (never writes) of `PluginBinding` `0x80` (#1359, WP-D1-07 task 3 part 2), so a grant delivery
+    follows the same binding plan as a live one. The gate cannot narrow by bucket, so it admits every `0x80` row of
+    the grant's namespace, not only the event bucket's; delivery reads only the event bucket's binding head and rows
+    (SEAM-03 §3.3, "The outbox-grant purposes as built").
+  - Under either purpose every other family, any outbox write or delete, lock-ahead, guards, fenced reads, `resolve`
+    and read snapshots are `MD_SCOPE_VIOLATION`, checked at the one typed-op choke point before the store is asked.
+  - `MetadataScope::principal()` returns `Option`; a caller that needs a principal (CP-019 `bucket_admin`) refuses a
+    grant scope.
+- A job enqueued under a grant equals one enqueued on the live path field by field (no principal, nothing set from
+  the grant). The index feed (`0x50`/`0x51` writes) stays commit-driven, outside both purposes; its idle-gap latency is
+  a named residual.
+- Residual (#1745 review M4, kept MED by the owner's ruling of 10 November 2026): in the bed,
+  `RecoveryLive::admission` returns the local admission, so the mint's "admitted now" check cannot fail there (main's
+  `mint_recovery_context` has the same gap). The epoch and policy-generation checks still bind the grant. The product
+  exec path (P3) must read the live admission view, so a revoked or expired storage admission refuses the mint.
+- Tests (CT rows when numbered): the ruling's (a)-(j), the job-equality test, and the family × purpose × op table test
+  against a hand-written allow-list; `bucket_admin` refuses a grant scope (deny) while a principal scope still works
+  (allow).
+
 ### 3.17 Additional denials and step-up from security signals
 
 [ARCH] `SecuritySignalSource`, `RuntimePolicyAdvisor` and `EnforcementProposal` give scoped observations and

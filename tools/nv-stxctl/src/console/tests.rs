@@ -923,6 +923,8 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+mod dev_os_actions;
+
 const TRUST_VIEW: &str =
     r#"{"generation":"3","policy_class":"pre-release","policy":{"generation":3}}"#;
 
@@ -1032,6 +1034,7 @@ fn trust_set_puts_the_file_with_the_generation_as_if_match() {
 }
 
 mod dev_sessions;
+mod devices_desired;
 mod devices_set;
 
 /// Serves one connection on `l`: reads the head and its `Content-Length` body, answers `status` with `body` (no body

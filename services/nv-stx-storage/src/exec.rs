@@ -29,8 +29,8 @@
 //! D9-4's (it owns the session), so `admit` only reports it.
 //!
 //! The authority is passed per call (D9 E3), never kept on the session. Since D9 E3 the bed build has a CP-019-backed
-//! one (X8): `bed_authority::ExecReads` reads one snapshot per `Dispatch` into an `ExecView` (`bed-config-source`
-//! only). Its guard digest and writer fence still fail closed (see `bed_authority`), so step 6 refuses every token
+//! one (X8): `bed_authority::ExecReads` reads one snapshot per `Dispatch` into an `ExecView` (`data-path`
+//! builds, the product's too since P3b-2 S4). Its guard digest and writer fence still fail closed (see `bed_authority`), so step 6 refuses every token
 //! until the carried guard set and SEAM-03's `WriterLock` exist. Not wired yet: the session (E4) passes the view, the
 //! production peer constructor arrives with D9-4, and an admitted `Dispatch` has no engine yet.
 
@@ -58,28 +58,35 @@ use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     BucketId, CommitId, InternalGenerationId, NamespaceId, ScopedCapabilityId, TenantId, UploadId,
 };
+use nv_stx_types::io_capability::IoCapabilityFields;
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
-// WP-D0-11 (e) slice 2c-2: the bed's T1 audit sealer, fed by the PUT arm after its commits
-#[cfg(feature = "bed-config-source")]
+// S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and
+// CP-019), in a product build too; nothing constructs a product `serve::ExecHost` until S5. What only the bed may do
+// stays behind `bed-config-source` inside them: the environment-driven knobs (failpoints, the reclaim delay, the warm
+// worker switch, early windows), the bench ceiling (`bench-ack-before-publish`), the spool and the span clock.
+// WP-D0-11 (e) slice 2c-2: the T1 audit sealer, fed by the PUT arm after its commits
+#[cfg(feature = "data-path")]
 pub(crate) mod audit_sealer;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod bed_authority;
-// BENCH CEILING ONLY, NOT CRASH-SAFE (XO GO 8 November 2026): PUTs answered before their publication; never in a release
-// feature set, refused by `xtask dist`, and active only with the config key and the environment marker
-#[cfg(feature = "bed-config-source")]
+// Option (A)'s early answers and read barrier; the BENCH CEILING (NOT CRASH-SAFE) inside it compiles only with
+// `bench-ack-before-publish`, never in a release feature set, refused by `xtask dist`
+#[cfg(feature = "data-path")]
 pub(crate) mod bench_ack;
-#[cfg(all(test, feature = "bed-config-source"))]
+#[cfg(all(test, feature = "data-path"))]
 mod bench_ack_tests;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod bench_replay;
-#[cfg(all(test, feature = "bed-config-source"))]
+#[cfg(all(test, feature = "data-path"))]
 mod bench_replay_tests;
-// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync
+// q90 Q2: this node's NodeWindow rows (listed before the stamp, the mark), the writer side of cluster one-sync; a bed's
+// only (CP-019's `bed_*_node_window` calls): a product start keeps no window, so a multi-holder product catalog keeps
+// the S6.19 two-sync fallback (`bench_ack::OneSyncFallback::of_holders`)
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod node_window;
 #[cfg(all(test, feature = "bed-config-source"))]
@@ -87,60 +94,68 @@ mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_q4_tests;
-// WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
-#[cfg(feature = "bed-config-source")]
+// WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
+#[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
-// WP-D1-07 task 3, interim: the bed's list of buckets bound to the development gate
-#[cfg(feature = "bed-config-source")]
+// WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
+// `[dev_gate]` table configures one; a product host binds none)
+#[cfg(feature = "data-path")]
 pub(crate) mod gate_buckets;
 // S4.2 slice (d): the built-in content_type index's outbox consumer (IndexEntry 0x50), fed as the feed is
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod index_feed;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod jobs;
-// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it
-#[cfg(feature = "bed-config-source")]
+// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it;
+// data-path with the put.admit gate and the committed feed that read it (P3b-2 S4)
+#[cfg(feature = "data-path")]
 pub(crate) mod binding_gate;
 // S6.25 (F): the sealed read-only outbox grant of an idle namespace after a restart (mint, per-page revalidation, the
-// OutboxScan probe and the FeedDelivery scope of one page)
-#[cfg(feature = "bed-config-source")]
+// OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
+#[cfg(feature = "data-path")]
 pub(crate) mod outbox_scan;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
-// S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the bed lock-token key
-#[cfg(feature = "bed-config-source")]
+// S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the lock-token key
+#[cfg(feature = "data-path")]
 pub(crate) mod writer_lock;
-// D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
+// D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the metadata authority and its one open pool
 mod credits;
 mod currency;
 pub(crate) mod entropy;
+// S4.6 slice 3: fingerprint first, the proof that alone opens a presented writer-lock token (SEAM-06 INV-LK-17)
+pub(crate) mod lock_fp;
 // D9 S1.13 bed evidence: SEAM-05 §3.29 W6 failpoints that leave a PUT or DELETE commit undetermined, armed by key prefix
-#[cfg(feature = "bed-config-source")]
+// (only a bed reads `NVSTX_BED_FAILPOINTS`; a product host has `Failpoints::none()`)
+#[cfg(feature = "data-path")]
 pub(crate) mod failpoint;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod serve;
 // S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
-#[cfg(any(test, feature = "bed-config-source"))]
+#[cfg(any(test, feature = "data-path"))]
 pub(crate) mod destination_grant;
-// WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
-#[cfg(feature = "bed-config-source")]
+// WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
+#[cfg(feature = "data-path")]
 pub(crate) mod spans;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
-// WP-D0-13 task 6 (basic CP-017): the bed's reclaimer, fed by the PUT and DELETE arms after their commits
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
-#[cfg(feature = "bed-config-source")]
+// WP-D0-13 task 6 (basic CP-017): the reclaimer, fed by the PUT and DELETE arms after their commits
+#[cfg(feature = "data-path")]
 pub(crate) mod reclaim;
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
+#[cfg(feature = "data-path")]
+pub(crate) mod source;
 // PILOT (XO item 2): one runtime worker kept awake while a PUT is in flight
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) mod warm;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
 // session tests (`meta_host/tests.rs`) borrow its GET envelope
@@ -298,6 +313,10 @@ pub(crate) enum AdmitCheck {
     ClaimDecode,
     /// b.
     Capability,
+    /// b1: the verified token's SEAM-05 `io` did not decode (S4.6 slice 3).
+    IoFields,
+    /// b2: a PUT's presented lock token and the token's io fingerprint do not match (S4.6 slice 3).
+    LockToken,
     /// d.
     Revalidate,
     /// d2.
@@ -605,6 +624,12 @@ pub(crate) struct Admitted {
     /// The `Dispatch`'s `TransportPlan.digest_alg` (validate_dispatch held CRC-32C to a Put target with eligible
     /// evidence, and validate_envelope to bit 18 negotiated): the permit's algorithm must be it.
     pub(crate) digest_alg: u32,
+    /// S4.6 slice 3: a PUT's presented lock token, matched by fingerprint with the token's io before anything opened
+    /// it; `None` for an unlocked PUT and every other target.
+    pub(crate) lock: Option<lock_fp::LockFpMatched>,
+    /// S4.6 slice 3: the writer lock the PUT publishes under, set by the handler once it opened `lock` (SEAM-06 §3.9);
+    /// `None` until then and for an unlocked PUT.
+    pub(crate) writer: Option<nv_stx_object_io::pipeline::publication::HeldWriter>,
 }
 
 /// The target an admitted `Dispatch` names, by kind (D9-3 plan §4). Not `Copy`: a PUT carries its metadata.
@@ -1102,6 +1127,13 @@ pub(crate) fn admit(
         Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_DELETE_TAGGING => {
             Some(authority::op::DELETE_OBJECT_TAGGING)
         }
+        // S4.6 Object Lock slice 1: PutObjectLegalHold 44, GetObjectLegalHold 45
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_PUT_LEGAL_HOLD => {
+            Some(authority::op::PUT_OBJECT_LEGAL_HOLD)
+        }
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_GET_LEGAL_HOLD => {
+            Some(authority::op::GET_OBJECT_LEGAL_HOLD)
+        }
         Some(px::target_identity::Kind::Metadata(_)) => return Err(structure()),
         _ => None,
     };
@@ -1151,8 +1183,18 @@ pub(crate) fn admit(
     // grant
     // S4.6: a tag write carries an ObjectMetadata token, ops exactly TAG (SEAM-14 kind 14, nv-stx7's OK), paid from a
     // Write grant
+    // S4.6 Object Lock slice 1: a legal-hold write carries an ObjectMetadata token of exactly LEGAL_HOLD (Write grant),
+    // its read an ObjectRead token of READ (Read grant; the SEAM-14 owner's condition 3)
+    let meta_op = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Metadata(t)) => t.op,
+        _ => 0,
+    };
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
+    } else if metadata && meta_op == px::METADATA_OP_PUT_LEGAL_HOLD {
+        (CapOps::LEGAL_HOLD, CreditClass::Write)
+    } else if metadata && meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+        (CapOps::READ, CreditClass::Read)
     } else if metadata {
         (CapOps::TAG, CreditClass::Write)
     } else if complete {
@@ -1191,9 +1233,44 @@ pub(crate) fn admit(
         return Err(capability_invalid(AdmitCheck::Capability));
     }
     // S4.6: only an ObjectMetadata token writes a tag set (TAG is that kind's only op; the kind is named all the same)
-    if metadata && cap.header().kind != CapKind::ObjectMetadata {
+    // S4.6 Object Lock slice 1: a legal-hold read only with an ObjectRead token, never a LEGAL_HOLD (or TAG) one
+    let metadata_kind = if meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+        CapKind::ObjectRead
+    } else {
+        CapKind::ObjectMetadata
+    };
+    if metadata && cap.header().kind != metadata_kind {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
+    // S4.6 slice 3 (SEAM-05 io, struct 0x0501): the verified token's io is decoded strictly, so an unknown code or
+    // version, a bad presence byte or a short or trailing form is refused here, before any token work
+    let io_fields = match cap.body().io.as_deref() {
+        None => None,
+        Some(bytes) => Some(
+            IoCapabilityFields::from_cbe_slice(bytes)
+                .map_err(|_| capability_invalid(AdmitCheck::IoFields))?,
+        ),
+    };
+    // SEAM-06 INV-LK-17: fingerprint first (the SEAM-14 owner's condition (c)); a PUT's presented token is compared in
+    // constant time with the io fingerprint before anything opens it; any other target presents none
+    let presented_token: &[u8] = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Put(t)) => &t.lock_token,
+        _ => &[],
+    };
+    let lock = lock_fp::match_put_lock(
+        presented_token,
+        io_fields.as_ref().and_then(|f| f.lock_token_fp.as_ref()),
+    )
+    .map_err(|case| {
+        // SEAM-18 INV-TEL-10: only the case, never the token, a fingerprint or a hash
+        tracing::debug!(case = case.case(), "exec: PUT lock token refused");
+        refused(
+            AdmitCheck::LockToken,
+            RpcStatus::Failed,
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+            false,
+        )
+    })?;
     // the bytes the PUBLISH re-run verifies again, copied only now that they verified (D9-3 plan §21.2)
     let token = d.capability.clone();
     // SEAM-02 INV-DM-09: (d) a claim is re-validated and a fresh context minted, never converted
@@ -1448,5 +1525,7 @@ pub(crate) fn admit(
             .transport
             .as_ref()
             .map_or(nv_stx_rpc::exec::DIGEST_SHA256, |p| p.digest_alg),
+        lock,
+        writer: None,
     })))
 }

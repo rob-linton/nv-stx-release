@@ -25,13 +25,17 @@ use nv_stx_identity::decision::{
     AdmissionDecision, DecisionCommon, DecisionMode, MemberKey,
     NamespaceScope as DecisionNamespaces, Separation, ServiceScope, ServiceTerms, sign_decision,
 };
+#[cfg(feature = "bed-config-source")]
 use nv_stx_identity::revocation::RevocationView;
 use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_metadata::authority::OutboxEventDraft;
 use nv_stx_types::DomainError;
 
+#[cfg(feature = "bed-config-source")]
 use crate::acceptor::{OwnAdmission, bed_system_clock};
-use crate::own_admission::{NotAdmitted, OwnInputs, Revocation, admitted_at};
+use crate::own_admission::{NotAdmitted, OwnInputs};
+#[cfg(feature = "bed-config-source")]
+use crate::own_admission::{Revocation, admitted_at};
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{
@@ -620,9 +624,11 @@ fn e3_a_v2_meta_replays_the_event_and_request_it_carries() {
 }
 
 /// A writer for [`logged`]: every line a subscriber writes, kept.
+#[cfg(feature = "bed-config-source")]
 #[derive(Clone, Default)]
 struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
+#[cfg(feature = "bed-config-source")]
 impl std::io::Write for Log {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(b);
@@ -634,6 +640,7 @@ impl std::io::Write for Log {
 }
 
 /// `f`'s result and every line it logged at WARN or above, as plain text (no colour).
+#[cfg(feature = "bed-config-source")]
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     let log = Log::default();
     let w = log.clone();
@@ -644,6 +651,19 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
         .finish();
     let out = tracing::subscriber::with_default(sub, f);
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (out, text)
+}
+
+/// `f`'s result and every line it logged at WARN or above, one event per line, in a build with no fmt subscriber
+/// (tracing-subscriber is the bed's): `exec::tests::captured`, filtered to the same levels.
+#[cfg(not(feature = "bed-config-source"))]
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+    let (out, text) = super::tests::captured(f);
+    let text = text
+        .lines()
+        .filter(|l| l.starts_with("WARN ") || l.starts_with("ERROR "))
+        .collect::<Vec<_>>()
+        .join("\n");
     (out, text)
 }
 
@@ -774,6 +794,65 @@ fn a_view_without_a_current_admission_publishes_nothing() {
     // ALLOW: the same meta, the admission verified
     let n = run(&md, vec![meta(BUCKET, b"k1", 1, 100)]).unwrap();
     assert_eq!((n.refused, n.published), (0, 1));
+}
+
+/// S1.23 P3b-2 S5, SEAM-13 INV-ID-09 (#1745 M4) in a product start: the crash replay's views take their admission
+/// from the probe `serve::product_prestart` hands `ExecHost::product` (`Identity::own_admission` of the product
+/// identity, on its synchronised clock, re-verified per view). DENY: with that decision expired (the same identity two
+/// days on), the view has no admission, the kernel mints no recovery context, and the answered PUT is refused, never
+/// published, with no context reaching the store. ALLOW pair: the same meta under the same product identity at the
+/// injected time is published, under the product service's own admission.
+#[test]
+fn product_replay_mints_nothing_while_own_admission_is_expired() {
+    use super::bench_replay::AdmittedNow;
+    let (local, current, expired) =
+        crate::acceptor::product_tests::product_replay_admission("s5-replay");
+    let view = |probe: &dyn AdmittedNow| RecoveryLive {
+        local,
+        admission: probe.admitted_now().ok(),
+        ..live()
+    };
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        Ok((
+            tid::<AuditEventKind>(1),
+            tid::<OutboxEventKind>(1),
+            tid::<OutboxEventKind>(101),
+        ))
+    };
+    // DENY
+    let md = Md::default();
+    let unadmitted = view(&expired);
+    assert_eq!(
+        unadmitted.admission, None,
+        "the expired decision answers none"
+    );
+    let n = replay_namespace(
+        &md,
+        &unadmitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (1, 0));
+    assert!(md.published.borrow().is_empty());
+    assert!(md.contexts.borrow().is_empty());
+    // ALLOW: the same meta, the product admission verified now
+    let admitted = view(&current);
+    assert_eq!(admitted.admission, Some(local.admission));
+    let n = replay_namespace(
+        &md,
+        &admitted,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (0, 1));
+    assert_eq!(md.published.borrow().len(), 1);
 }
 
 /// The marks of the fast-classification tests: k1 is current (its head is its own g1), k2's head is an older g9, k3 has
@@ -1067,6 +1146,7 @@ impl Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
             unversioned: false,
         })
     }
@@ -1948,7 +2028,7 @@ fn a_transient_fault_on_a_record_never_quarantines_it() {
 /// and unlink it once every other record retired. DENY: a held segment is kept. ALLOW: any other segment is not held.
 #[test]
 fn a_segment_the_replay_holds_is_never_reclaimed() {
-    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1));
+    let reclaim = super::reclaim::Reclaimer::new(Duration::from_secs(1), crate::stamp::tests::ANY);
     let (_, poison) = meta(BUCKET, b"b", 2, 101);
     let held = poison.locator.segment_id;
     reclaim.hold([held]);
@@ -2195,6 +2275,7 @@ fn mint_under(admission: Option<AdmissionRef>) -> Result<(), DomainError> {
 
 /// ALLOW: a valid, unrevoked decision is admitted now (the pure check at a time, and the bed wrapper on the bed
 /// clock), its answer is exactly the instance's admission, and the recovery mint succeeds under it.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
     let s = own_signer();
@@ -2210,13 +2291,14 @@ fn own_admission_a_valid_decision_is_admitted_now_and_the_mint_succeeds() {
     assert_eq!(pure, Ok(local().admission));
     let probe = OwnAdmission::unit_probe(bytes, s.signers.clone(), OWN_SPKI, 2);
     let a = probe.admitted_now();
-    assert_eq!(a, Some(local().admission));
-    assert_eq!(mint_under(a), Ok(()));
+    assert_eq!(a, Ok(local().admission));
+    assert_eq!(mint_under(a.ok()), Ok(()));
 }
 
 /// DENY: an expired decision is not admitted (at its `not_after_ms`, and a decision whose `not_after_ms` has passed on
 /// the bed clock), the refusal is logged with the generation and the reason, and the mint refuses (concealed). ALLOW
 /// pair: the same bytes before expiry, asked after the refusals, are admitted (every call re-verifies; nothing cached).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
     let s = own_signer();
@@ -2242,14 +2324,15 @@ fn own_admission_an_expired_decision_is_refused_and_mints_nothing() {
         2,
     );
     let (a, log) = logged(|| past.admitted_now());
-    assert_eq!(a, None);
+    assert_eq!(a, Err(NotAdmitted::Expired));
     assert!(log.contains("expired"), "{log}");
     assert!(log.contains("generation=2"), "{log}");
-    assert_eq!(mint_under(a), Err(DomainError::ScopeMismatch));
+    assert_eq!(mint_under(a.ok()), Err(DomainError::ScopeMismatch));
 }
 
 /// DENY: an admission the revocation source names is refused and mints nothing. ALLOW pair: an entry for another
 /// admission refuses nothing, and the same check answers anew on each call (revoked after an admitted answer).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
     let s = own_signer();
@@ -2279,6 +2362,7 @@ fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
 /// DENY: a configured feed that has not installed a snapshot (so never fresh, SEAM-13 §3.16 rule 3, the same
 /// `verify_with_feed` the lb's HELLO check reads) refuses a valid decision, fail closed, and the mint refuses. ALLOW
 /// pair: with no feed configured the same decision is admitted (expiry only).
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
     let s = own_signer();
@@ -2303,6 +2387,167 @@ fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
     let a = admitted_at(&bytes, &inputs, now, Revocation::NotConfigured).ok();
     assert_eq!(a, Some(local().admission));
     assert_eq!(mint_under(a), Ok(()));
+}
+
+/// A test double for storage's own admission probe (storage cannot sign a real feed): it answers its current value, which
+/// the test changes (the feed's first snapshot "installs").
+struct Probe(std::sync::Mutex<Result<AdmissionRef, NotAdmitted>>);
+
+impl Probe {
+    fn new(answer: Result<AdmissionRef, NotAdmitted>) -> Self {
+        Self(std::sync::Mutex::new(answer))
+    }
+    fn set(&self, answer: Result<AdmissionRef, NotAdmitted>) {
+        *self.0.lock().unwrap() = answer;
+    }
+}
+
+impl super::bench_replay::AdmittedNow for Probe {
+    fn admitted_now(&self) -> Result<AdmissionRef, NotAdmitted> {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// One start attempt as `ExecHost::bench_replay` runs it: the view's admission from ONE probe answer
+/// (`recovery_admission`, as `recovery_live` asks it), then the namespace's replay under that view.
+fn attempt_under(
+    md: &Md,
+    probe: &Probe,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    quarantine: &super::bench_replay::Quarantine,
+) -> Result<Replayed, super::bench_replay::ReplayFailure> {
+    let admission = super::bench_replay::recovery_admission(probe)?;
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    super::bench_replay::replay_namespace_quarantining(
+        md,
+        &RecoveryLive {
+            admission,
+            ..live()
+        },
+        metas,
+        &dl,
+        &mut ids,
+        &mut |_| false,
+        quarantine,
+        &[],
+    )
+}
+
+/// #1754 review MED (SEAM-13 INV-ID-10, fail closed): the start replay runs before the revocation feed's first snapshot
+/// installs. DENY: the first attempt's probe answers `FeedStale`, so the WHOLE attempt fails (no record named, so
+/// never quarantined), mints and publishes nothing, and logs the reason once; it is retried, never opening the data
+/// path with the acked PUT refused (a 200 then a 404 on the writing node). ALLOW: after the snapshot installs (the
+/// double answers admitted) the next attempt publishes the acked PUT exactly once and its head is readable. No double
+/// publish: a further replay publishes nothing.
+#[test]
+fn a_start_replay_before_the_feed_installs_is_retried_and_then_publishes_the_acked_put_once() {
+    use super::bench_ack::replay_until_done;
+    let md = Md::default();
+    let probe = Probe::new(Err(NotAdmitted::FeedStale));
+    let mut outcomes = Vec::new();
+    let (n, log) = logged(|| {
+        replay_until_done(
+            |q| {
+                let r = attempt_under(&md, &probe, vec![meta(BUCKET, b"k1", 1, 100)], q);
+                outcomes.push(
+                    r.as_ref()
+                        .map(|_| (md.published.borrow().len(), md.contexts.borrow().len()))
+                        .map_err(|f| (f.error.code(), f.record)),
+                );
+                r
+            },
+            // the feed's first snapshot installs during the backoff
+            |_| {
+                assert!(
+                    md.published.borrow().is_empty(),
+                    "nothing published before the feed installs"
+                );
+                assert!(
+                    md.contexts.borrow().is_empty(),
+                    "no recovery context minted under a stale feed"
+                );
+                probe.set(Ok(local().admission));
+                Duration::from_micros(50)
+            },
+        )
+    });
+    assert_eq!(
+        outcomes,
+        vec![
+            Err((nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, None)),
+            Ok((1, 1)),
+        ],
+        "the stale-feed attempt failed whole; the next one published once"
+    );
+    assert_eq!((n.published, n.refused), (1, 0));
+    assert!(super::bench_replay::floor_may_advance(&n));
+    assert_eq!(
+        log.matches("revocation feed not yet installed; start replay retried")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        log.contains("reason=\"feed stale\"") || log.contains("reason=feed stale"),
+        "{log}"
+    );
+    // readable: the key's head is the acked PUT's generation
+    assert_eq!(
+        md.heads
+            .borrow()
+            .get(&(tid(BUCKET), b"k1".to_vec()))
+            .map(|h| h.generation),
+        Some(gen_id(1))
+    );
+    // no double publish: a further replay of the same mark (the next start) publishes nothing
+    let again = attempt_under(
+        &md,
+        &probe,
+        vec![meta(BUCKET, b"k1", 1, 100)],
+        &super::bench_replay::Quarantine::new(),
+    )
+    .unwrap();
+    assert_eq!((again.published, again.refused), (0, 0));
+    assert_eq!(md.published.borrow().len(), 1);
+}
+
+/// PRESERVE (#1754 follow-up): only `FeedStale` fails the attempt. An expired or revoked admission keeps its behaviour:
+/// the attempt succeeds at once (never retried, so the data path opens), the acked PUT is refused and not published,
+/// and its segment stays off the replay floor; no feed-retry warning is logged.
+#[test]
+fn an_expired_or_revoked_admission_still_opens_the_data_path_without_retrying() {
+    use super::bench_ack::replay_until_done;
+    for why in [NotAdmitted::Expired, NotAdmitted::Revoked] {
+        let md = Md::default();
+        let probe = Probe::new(Err(why));
+        let mut attempts = 0u32;
+        let (n, log) = logged(|| {
+            replay_until_done(
+                |q| {
+                    attempts += 1;
+                    attempt_under(&md, &probe, vec![meta(BUCKET, b"k1", 1, 100)], q)
+                },
+                |_| panic!("{why:?}: the attempt must not be retried"),
+            )
+        });
+        assert_eq!(attempts, 1, "{why:?}");
+        assert_eq!((n.refused, n.published), (1, 0), "{why:?}");
+        assert!(!super::bench_replay::floor_may_advance(&n), "{why:?}");
+        assert!(md.published.borrow().is_empty(), "{why:?}");
+        assert!(
+            !log.contains("revocation feed not yet installed"),
+            "{why:?}: {log}"
+        );
+    }
 }
 
 /// A publication port over every key's head: a one-sync publication (`publish_settled`) carries the head-age guard and
@@ -2347,6 +2592,7 @@ impl super::put::Publish for Heads {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            versioned: false,
             unversioned: false,
         })
     }
