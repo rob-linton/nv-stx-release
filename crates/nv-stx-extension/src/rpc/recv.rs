@@ -93,22 +93,39 @@ pub struct WorkerErrorView<'a> {
     pub detail: &'a str,
 }
 
-/// A `PrePublish`, read in place: how many `MetadataProposal` entries it carries. Each entry's `name` and `value`
-/// are checked as UTF-8, as prost does; the entries themselves are read by the broker's dispatch of
-/// `object.pre-publish` (WP-D2-03), which this slice does not add.
+/// How many proposed entries a [`PrePublishView`] keeps in place: the SDK's own bound, so an SDK worker's proposal is
+/// always kept whole. The caller refuses a proposal with more entries than it kept.
+pub const MAX_KEPT_PROPOSALS: usize = 16;
+
+/// A `PrePublish`, read in place: how many `MetadataProposal` entries it carries, and the first
+/// [`MAX_KEPT_PROPOSALS`] of them as `(name, value)`, in wire order. Each entry's `name` and `value` are checked as
+/// UTF-8, as prost does. No allocation (INV-EXT-76).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PrePublishView {
+pub struct PrePublishView<'a> {
     /// Proposed entries on the wire, duplicates included.
     pub entries: usize,
+    kept: [(&'a str, &'a str); MAX_KEPT_PROPOSALS],
+}
+
+impl<'a> PrePublishView<'a> {
+    /// The kept entries: all of them when `entries <= MAX_KEPT_PROPOSALS`.
+    pub fn kept(&self) -> &[(&'a str, &'a str)] {
+        self.kept
+            .get(..self.entries.min(MAX_KEPT_PROPOSALS))
+            .unwrap_or(&[])
+    }
 }
 
 /// The `HookResult.result` oneof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// SEAM-16 INV-EXT-76: the reader allocates nothing, so a proposal's (at most 16) kept entries live inline; one view is
+// on the stack per frame read, never stored
+#[allow(clippy::large_enum_variant)]
 pub enum ResultView<'a> {
     /// Tag 1.
     Decision(DecisionView<'a>),
     /// Tag 3, an `object.pre-publish` proposal (WP-D2-02 slice 1).
-    PrePublish(PrePublishView),
+    PrePublish(PrePublishView<'a>),
     /// Tag 5, an observer's `Ack` (it has no fields; unknown ones inside it are skipped, as prost does).
     Ack,
     /// Tag 15.
@@ -269,10 +286,22 @@ fn hook_result_field<'a>(
             };
             c.message(wt, ctx, |c, tag, wt, ctx| match tag {
                 1 => {
+                    // prost: a string field occurring twice in one entry keeps the last value
+                    let (mut name, mut value) = ("", "");
                     c.message(wt, ctx, |c, tag, wt, ctx| match tag {
-                        1 | 2 => c.string(wt).map(|_| ()),
+                        1 => {
+                            name = c.string(wt)?;
+                            Ok(())
+                        }
+                        2 => {
+                            value = c.string(wt)?;
+                            Ok(())
+                        }
                         _ => c.skip(wt, tag, ctx),
                     })?;
+                    if let Some(slot) = p.kept.get_mut(p.entries) {
+                        *slot = (name, value);
+                    }
                     p.entries += 1;
                     Ok(())
                 }

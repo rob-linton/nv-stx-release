@@ -672,6 +672,7 @@ async fn s15_audit_sealer_reads(
         acked_order: 3,
         consumer_fence: 1,
         updated_ns: 1,
+        bytes_acked: None,
     };
     let bk = |n: u64| AuditBatchKey {
         stream_kind: T1,
@@ -3560,10 +3561,10 @@ async fn s31_crashed_publication_locks(
     Ok(())
 }
 
-/// S32 (the bench (A) crash replay, XO 9 November 2026), bed-only reads on real TiKV:
-/// - (A) `bed_head_generations`: one batched read at one timestamp answers a published head's own generation and
+/// S32 (the bench (A) crash replay, XO 9 November 2026), storage's crash-replay reads on real TiKV:
+/// - (A) `head_generations`: one batched read at one timestamp answers a published head's own generation and
 ///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
-/// - (B) `bed_sweep_locks`: a dead transaction's pessimistic lock (no heartbeat, dropped) and a live one's (heartbeat
+/// - (B) `sweep_locks`: a dead transaction's pessimistic lock (no heartbeat, dropped) and a live one's (heartbeat
 ///   on) are both left by a sweep while unexpired (never a rollback of an unexpired lock); after the dead lock's TTL
 ///   the sweep removes it and leaves only the live one; after the live transaction rolls back, none is left.
 #[cfg(feature = "bed-config-source")]
@@ -3588,14 +3589,14 @@ async fn s32_bed_replay_reads(
     )?;
     let keys = vec![(bucket, key("s32")?), (bucket, key("s32-none")?)];
     let got = auth
-        .bed_head_generations(&ns(&a)?, &keys)
+        .head_generations(&ns(&a)?, &keys)
         .await
         .map_err(|e| format!("A heads: {:?}", e.code()))?;
     if got != vec![Some(*g.as_bytes()), None] {
         return Err(format!("A heads {got:?}"));
     }
     let other = auth
-        .bed_head_generations(&ns(&b)?, &keys[..1])
+        .head_generations(&ns(&b)?, &keys[..1])
         .await
         .map_err(|e| format!("B heads: {:?}", e.code()))?;
     if other != vec![None] {
@@ -3624,7 +3625,7 @@ async fn s32_bed_replay_reads(
         }
         let started = Instant::now();
         let got = auth
-            .bed_head_generations(&ns(&a)?, &[(bucket, key("s32")?), (bucket, key("s32-b")?)])
+            .head_generations(&ns(&a)?, &[(bucket, key("s32")?), (bucket, key("s32-b")?)])
             .await;
         let took = started.elapsed();
         let _ = holder.rollback().await;
@@ -3694,7 +3695,7 @@ async fn s32_bed_replay_reads(
         .map_err(|e| format!("live lock: {e}"))?;
     let live_ts = live.start_timestamp().version();
     let sweep = |upto| async move {
-        auth.bed_sweep_locks(&sweep_ns, upto)
+        auth.sweep_locks(&sweep_ns, upto)
             .await
             .map_err(|e| format!("sweep: {:?}", e.code()))
     };
@@ -5020,7 +5021,7 @@ async fn s12_bed_seed_bucket_policy_state(
     // option (A)'s versioning gate (XO, 9 November 2026) reads E's BucketRecord range: exactly the one bucket the seed
     // wrote, with the seed's (unversioned) state; M, where every seed was refused, holds none
     let states = auth
-        .bed_bucket_versioning(&e)
+        .bucket_versioning(&e)
         .await
         .map_err(|x| format!("versioning of E: {:?}", x.code()))?;
     let unversioned = nv_stx_metadata::records::policy_state::Versioning::Unversioned as i32;
@@ -5028,7 +5029,7 @@ async fn s12_bed_seed_bucket_policy_state(
         return Err(format!("versioning of E: {states:?}"));
     }
     let none = auth
-        .bed_bucket_versioning(&m)
+        .bucket_versioning(&m)
         .await
         .map_err(|x| format!("versioning of M: {:?}", x.code()))?;
     if !none.is_empty() {

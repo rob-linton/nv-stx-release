@@ -566,8 +566,8 @@ async fn connection(
             .map_err(|_| "body timeout")?
             .map_err(|_| "body read")?;
         // SEAM-13 INV-ID-44: an MK session makes only OpenChallenge and SubmitEvidence; an agent-leaf session
-        // RequestServiceAdmission (XO ruling (i)) and the feed; an lb or storage leaf only the feed (S4.17 (a1)). Every
-        // other pairing is ID_ROLE_MISMATCH.
+        // RequestServiceAdmission (XO ruling (i)) and the feed; an lb, storage or kms leaf only the feed
+        // (FEED_READER_ROLES). Every other pairing is ID_ROLE_MISMATCH.
         let reply = match (decode_body(&header, &body), &caller.kind) {
             (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_)) => {
                 open_challenge(&state, &caller, &r)
