@@ -667,6 +667,12 @@ impl Flat {
                     f.b(&format!("{p}commit_id"), &x.commit_id);
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                 }
+                Some(Details::IoPublicationSuperseded(x)) => {
+                    let p = f.m("details.io_publication_superseded");
+                    f.b(&format!("{p}commit_id"), &x.commit_id);
+                    f.s(&format!("{p}refusal_code"), &x.refusal_code);
+                    f.u(&format!("{p}unadmitted"), u64::from(x.unadmitted));
+                }
                 Some(Details::ExtInstallationActivating(x)) => {
                     let p = f.m("details.ext_installation_activating");
                     f.s(&format!("{p}instance"), &x.instance);
