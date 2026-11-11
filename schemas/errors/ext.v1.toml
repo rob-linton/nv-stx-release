@@ -254,3 +254,22 @@ message        = "A gate could not decide."
 status         = "active"
 since          = "1.0"
 source         = "(MVP §20 L1511); SEAM-16 §6.1, §3.10.4, INV-EXT-18; SEAM-20 §3.6, §3.24"
+
+# S2.2 M3 (the XO's fail-closed ruling, 11 November 2026): POST /v1/system/plugin-installations refused because a
+# revoked installation of the same provider instance is still stopping: the create preempts the revoke's pending drain
+# and its UnitControl Stop, bound to the revoked record, was refused by the helper or did not finish within the
+# preempt wait. The refusal precedes every journal write (effect none). Retry shortly (retry backoff): once the
+# provider has stopped, the same create proceeds. Ordinal 16: main's 14-15 (WP-D2-02 slice 2) stand, next free
+# ordinal (the slice first took 14). Its SEAM-16 §6.1 and SEAM-20 §3.6 rows follow in the daily docs PR.
+[[code]]
+name           = "EXT_REVOKE_STOP_PENDING"
+ordinal        = 16
+kind           = "state_conflict"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "ext.revoke_stop_pending"
+message        = "A revoked installation of this provider instance is still stopping; retry the install once it has stopped."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-16 §3.3 RevocationFloor and §3.7.2 (Active -> Revoked fences the provider, INV-EXT-13); SEAM-17 §3.14.3; SEAM-20 §3.6"
