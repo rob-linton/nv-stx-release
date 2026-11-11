@@ -424,7 +424,7 @@ impl Probe for NtsProbe {
 /// The CP-019 broker as the sampler's store, called from the sampler thread on the storage runtime.
 #[cfg(feature = "bed-config-source")]
 pub(crate) struct Broker {
-    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,
 }
 
@@ -450,7 +450,7 @@ impl TimeStore for Broker {
 /// Starts the sampler thread for the life of the process.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn spawn(
-    meta: crate::meta_host::SharedAuthority,
+    meta: crate::meta_serve::SharedAuthority,
     rt: tokio::runtime::Handle,
     node: NodeId,
     development: bool,
