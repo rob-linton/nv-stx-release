@@ -274,3 +274,36 @@ fn mp2b_a_carrier_whose_durability_is_unknown_is_never_answered_as_a_definite_ou
     };
     assert_eq!(e.code(), err::ERR_UNSUPPORTED);
 }
+
+/// SEAM-21 INV-ADM-02 (#1743 over q87 MP2b): only an unlimited bucket's Complete takes one-sync. DENY: a limited
+/// bucket and a failed probe take two-sync, and a limited reading is never served from the cache. ALLOW: an unlimited
+/// bucket takes one-sync, and its fresh reading skips the next probe.
+#[test]
+fn one_sync_complete_only_for_an_unlimited_bucket() {
+    use super::complete_sync::one_sync_unlimited;
+    use super::quota_cache::QuotaCeilingCache;
+    use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
+    let cache = QuotaCeilingCache::default();
+    let now = std::time::Instant::now();
+    let key = (*ctx().scope(), bucket());
+    let limited = || {
+        Ok(Some(QuotaCommit {
+            ceiling: 100,
+            mode: QuotaMode::AdmittedLocal,
+        }))
+    };
+    assert!(!one_sync_unlimited(&cache, key, now, limited));
+    assert!(
+        !one_sync_unlimited(&cache, key, now, limited),
+        "a limited reading is probed again, never served"
+    );
+    let down = || Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
+    assert!(!one_sync_unlimited(&cache, key, now, down));
+    assert!(one_sync_unlimited(&cache, key, now, || Ok(None)));
+    assert!(
+        one_sync_unlimited(&cache, key, now, || panic!(
+            "a fresh unlimited reading needs no probe"
+        )),
+        "served from the cache"
+    );
+}

@@ -4409,6 +4409,26 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
+        // SEAM-21 INV-ADM-02: a limited bucket's Complete is charged in its own transaction, so it takes two-sync
+        // (`complete_sync::one_sync_unlimited`); decided before anything is written
+        let scope = *a.ctx.scope();
+        let unlimited = super::complete_sync::one_sync_unlimited(
+            &self.host.quota_ceilings,
+            (scope, bucket),
+            Instant::now(),
+            || {
+                self.host
+                    .rt
+                    .block_on(nv_stx_object_io::pipeline::quota::admitted_local(
+                        self.host.meta.authority(),
+                        &a.ctx,
+                        bucket,
+                    ))
+            },
+        );
+        if !unlimited {
+            return two_sync();
+        }
         // SEAM-02 INV-DM-24: kernel-issued and random
         let mut entropy = OsEntropy::new();
         let (Ok(lease), Ok(record_id), Ok(audit_event_id), Ok(outbox_event_id)) = (
