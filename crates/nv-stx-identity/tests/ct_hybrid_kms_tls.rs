@@ -9,6 +9,10 @@
 use std::io::{Read, Write};
 use std::sync::Arc;
 
+// The `mgmt-tls-v1` reporting variant is test tooling behind feature `mgmt-report` (S0.19, XO condition): its tests
+// run under `cargo test -p nv-stx-identity --all-features` (or `--features mgmt-report`).
+#[cfg(feature = "mgmt-report")]
+use nv_stx_identity::tls::mgmt::{MGMT_KX_GROUPS, mgmt_crypto_provider};
 use nv_stx_identity::tls::{
     DowngradeDetail, PeerAuthAlg, TlsProfile, TlsProfileError, kms_client_config,
     kms_crypto_provider, kms_server_config, verify_negotiated,
@@ -458,6 +462,107 @@ fn ct_id_27_peer_auth_alg_from_real_certificates() {
     ] {
         assert!(!alg.is_post_quantum());
     }
+}
+
+/// A provider on the `mgmt-tls-v1` key-exchange group set (or the listed subset of it, for a client the profile
+/// permits), with this file's test PKI: the KMS signature set, because the test CA is P-384 and the `mgmt` profile's
+/// own P-256-only chain rules are not what CT-ID-27 checks (they are CT-ID-63's).
+#[cfg(feature = "mgmt-report")]
+fn mgmt_groups(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: groups,
+        signature_verification_algorithms: kms_crypto_provider().signature_verification_algorithms,
+        ..mgmt_crypto_provider()
+    }
+}
+
+/// CT-ID-27 (classical half): on `mgmt-tls-v1` (hybrid preferred, classical permitted) a session that negotiated a
+/// classical group is reported as classical by both sides (`pq_key_establishment = false`, the group's own code point),
+/// and the same session fails the `kms-mtls-v1` check (DENY: classical is never a hybrid pass). PRESERVE: a client
+/// offering the whole group set gets X25519MLKEM768 and both sides report hybrid key establishment. Peer
+/// authentication is ECDSA and never reported as post-quantum in either case (INV-ID-29).
+#[cfg(feature = "mgmt-report")]
+#[test]
+fn ct_id_27_mgmt_profile_reports_classical_and_hybrid() {
+    let pki = Pki::new();
+    let server = || pki.custom_server(mgmt_groups(MGMT_KX_GROUPS.to_vec()), 0);
+
+    let (c, s, r) = connect(
+        pki.custom_client(mgmt_groups(MGMT_KX_GROUPS.to_vec())),
+        server(),
+    );
+    r.unwrap();
+    for side in [&c, &s] {
+        let n = verify_negotiated(side, TlsProfile::MgmtTlsV1).unwrap();
+        assert_eq!(n.profile, TlsProfile::MgmtTlsV1);
+        assert_eq!(n.tls_version, 0x0304);
+        assert_eq!(n.kx_group, 0x11EC);
+        assert!(n.pq_key_establishment);
+        assert_eq!(n.peer_auth_alg, PeerAuthAlg::EcdsaP256);
+        assert!(!n.pq_peer_authentication);
+    }
+
+    for (group, code) in [
+        (aws_lc_rs::kx_group::X25519, 0x001D_u16),
+        (aws_lc_rs::kx_group::SECP256R1, 0x0017),
+    ] {
+        let (c, s, r) = connect(pki.custom_client(mgmt_groups(vec![group])), server());
+        r.unwrap();
+        for side in [&c, &s] {
+            let n = verify_negotiated(side, TlsProfile::MgmtTlsV1).unwrap();
+            assert_eq!(n.profile, TlsProfile::MgmtTlsV1);
+            assert_eq!(n.tls_version, 0x0304);
+            assert_eq!(n.kx_group, code);
+            assert!(!n.pq_key_establishment, "classical group {code:#06x}");
+            assert_eq!(n.peer_auth_alg, PeerAuthAlg::EcdsaP256);
+            assert!(!n.pq_peer_authentication);
+            match verify_negotiated(side, TlsProfile::KmsMtlsV1) {
+                Err(TlsProfileError::Downgrade(DowngradeDetail::Mismatch { kx_group, .. })) => {
+                    assert_eq!(kx_group, code);
+                }
+                other => panic!("kms-mtls-v1 must refuse a classical session: {other:?}"),
+            }
+        }
+    }
+}
+
+/// DENY: a TLS 1.3 session on a classical group outside the `mgmt-tls-v1` set (secp384r1) is not reported as that
+/// profile; PRESERVE: X25519 against the same server is.
+#[cfg(feature = "mgmt-report")]
+#[test]
+fn ct_id_27_mgmt_profile_refuses_a_group_outside_its_set() {
+    let pki = Pki::new();
+    let server = || {
+        pki.custom_server(
+            mgmt_groups(vec![
+                aws_lc_rs::kx_group::SECP384R1,
+                aws_lc_rs::kx_group::X25519,
+            ]),
+            0,
+        )
+    };
+    let (c, _s, r) = connect(
+        pki.custom_client(mgmt_groups(vec![aws_lc_rs::kx_group::SECP384R1])),
+        server(),
+    );
+    r.unwrap();
+    match verify_negotiated(&c, TlsProfile::MgmtTlsV1) {
+        Err(TlsProfileError::Downgrade(DowngradeDetail::Mismatch { kx_group, .. })) => {
+            assert_eq!(kx_group, 0x0018);
+        }
+        other => panic!("secp384r1 is not an mgmt-tls-v1 group: {other:?}"),
+    }
+    let (c, _s, r) = connect(
+        pki.custom_client(mgmt_groups(vec![aws_lc_rs::kx_group::X25519])),
+        server(),
+    );
+    r.unwrap();
+    assert_eq!(
+        verify_negotiated(&c, TlsProfile::MgmtTlsV1)
+            .unwrap()
+            .kx_group,
+        0x001D
+    );
 }
 
 #[test]

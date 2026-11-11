@@ -99,9 +99,10 @@ fn a_request_a_result_and_every_body_round_trip() {
 
 #[test]
 fn an_unknown_op_or_version_is_refused() {
+    // 0x0223 (RetireKey) is an op of the §3.19 table this version does not carry
     let mut r = request();
-    r.op = 0x0222;
-    assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x0222)));
+    r.op = 0x0223;
+    assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x0223)));
     let mut r = request();
     r.op = 0x1_0225;
     assert_eq!(decode_request(&enc(&r)), Err(FrameError::Method(0x1_0225)));
@@ -210,6 +211,221 @@ fn a_non_canonical_truncated_or_oversized_frame_is_refused() {
             u32::try_from(MAX_REQUEST + 1).unwrap()
         ))
     );
+}
+
+/// Op 0x0222: a request carrying a `RevokeKeyBody` decodes, and the body round trips. The body is strict: a zero key
+/// or version, no reason, a reason past 7 and a billing or licensing reason are refused (SEAM-22 INV-KMS-21: billing
+/// or licence never revokes); every §3.11 reason 1..7 decodes.
+#[test]
+fn a_revoke_request_decodes_and_its_body_is_strict() {
+    let good = RevokeKeyBody {
+        key_id: vec![0x0d; 16],
+        version: 2,
+        reason: 2,
+    };
+    let mut r = request();
+    r.op = OP_REVOKE_KEY;
+    r.op_body = good.encode_body().unwrap().to_vec();
+    let back = decode_request(&enc(&r)).unwrap();
+    assert_eq!(back.op_code(), 0x0222);
+    assert_eq!(RevokeKeyBody::decode_body(&back.op_body).unwrap(), good);
+    for reason in 1..=7 {
+        let b = RevokeKeyBody {
+            reason,
+            ..good.clone()
+        };
+        RevokeKeyBody::decode_body(&prost::Message::encode_to_vec(&b)).unwrap();
+    }
+    let cases: Vec<(RevokeKeyBody, &str)> = vec![
+        (
+            RevokeKeyBody {
+                key_id: vec![0; 16],
+                ..good.clone()
+            },
+            "key_id",
+        ),
+        (
+            RevokeKeyBody {
+                version: 0,
+                ..good.clone()
+            },
+            "version",
+        ),
+        (
+            RevokeKeyBody {
+                reason: 0,
+                ..good.clone()
+            },
+            "reason",
+        ),
+        (
+            RevokeKeyBody {
+                reason: 8,
+                ..good.clone()
+            },
+            "reason",
+        ),
+        (
+            RevokeKeyBody {
+                reason: REASON_BILLING,
+                ..good.clone()
+            },
+            "reason",
+        ),
+        (
+            RevokeKeyBody {
+                reason: REASON_LICENSING,
+                ..good.clone()
+            },
+            "reason",
+        ),
+    ];
+    for (b, name) in cases {
+        assert_eq!(
+            RevokeKeyBody::decode_body(&prost::Message::encode_to_vec(&b)),
+            Err(FrameError::Field(name))
+        );
+    }
+}
+
+/// Op 0x0220: a request carrying a `RotateKeyBody` decodes and the body round trips. Strict: a zero key ID, sub-op 0
+/// and sub-op 2 (`GenerateKey`, not carried) are refused.
+#[test]
+fn a_rotate_request_decodes_and_its_body_is_strict() {
+    let good = RotateKeyBody {
+        key_id: vec![0x0d; 16],
+        sub_op: ROTATE_SUB_OP_ROTATE,
+    };
+    let mut r = request();
+    r.op = OP_ROTATE_KEY;
+    r.op_body = good.encode_body().unwrap().to_vec();
+    let back = decode_request(&enc(&r)).unwrap();
+    assert_eq!(back.op_code(), 0x0220);
+    assert_eq!(RotateKeyBody::decode_body(&back.op_body).unwrap(), good);
+    let cases: Vec<(RotateKeyBody, &str)> = vec![
+        (
+            RotateKeyBody {
+                key_id: vec![0; 16],
+                ..good.clone()
+            },
+            "key_id",
+        ),
+        (
+            RotateKeyBody {
+                sub_op: 0,
+                ..good.clone()
+            },
+            "sub_op",
+        ),
+        (
+            RotateKeyBody {
+                sub_op: 2,
+                ..good.clone()
+            },
+            "sub_op",
+        ),
+    ];
+    for (b, name) in cases {
+        assert_eq!(
+            RotateKeyBody::decode_body(&prost::Message::encode_to_vec(&b)),
+            Err(FrameError::Field(name))
+        );
+    }
+}
+
+fn full_answer() -> GetKeyAnswer {
+    let n = u64::try_from(GET_KEY_MAX_VERSIONS).unwrap();
+    // the widest version numbers: the last `n` below `u64::MAX - 1`
+    let first = u64::MAX.checked_sub(n.checked_add(1).unwrap()).unwrap();
+    GetKeyAnswer {
+        key_id: vec![0x0d; 16],
+        current_active: u64::MAX - 1,
+        next_version: u64::MAX,
+        versions: (first..first.checked_add(n).unwrap())
+            .map(|version| KeyVersionInfo { version, state: 6 })
+            .collect(),
+        more: true,
+    }
+}
+
+/// Op 0x0228: a request carrying a `GetKeyBody` decodes and the body round trips; a zero key ID is refused. The
+/// largest answer (every version number at its widest) fits `KmsAdminResult.body`.
+#[test]
+fn a_get_key_request_decodes_and_its_answer_fits_the_result_body() {
+    let good = GetKeyBody {
+        key_id: vec![0x0d; 16],
+        after_version: 0,
+    };
+    let mut r = request();
+    r.op = OP_GET_KEY;
+    r.op_body = good.encode_body().unwrap().to_vec();
+    let back = decode_request(&enc(&r)).unwrap();
+    assert_eq!(back.op_code(), 0x0228);
+    assert_eq!(GetKeyBody::decode_body(&back.op_body).unwrap(), good);
+    let paged = GetKeyBody {
+        after_version: 128,
+        ..good.clone()
+    };
+    assert_eq!(
+        GetKeyBody::decode_body(&paged.encode_body().unwrap()).unwrap(),
+        paged
+    );
+    let zero = GetKeyBody {
+        key_id: vec![0; 16],
+        ..good
+    };
+    assert_eq!(
+        GetKeyBody::decode_body(&prost::Message::encode_to_vec(&zero)),
+        Err(FrameError::Field("key_id"))
+    );
+    let a = full_answer();
+    let bytes = a.encode_body().unwrap();
+    assert!(bytes.len() <= MAX_OP_BODY, "{} bytes", bytes.len());
+    assert_eq!(GetKeyAnswer::decode_body(&bytes).unwrap(), a);
+    let res = KmsAdminResult {
+        status: STATUS_OK,
+        body: bytes.to_vec(),
+        approval_id: Vec::new(),
+        audit_index: u64::MAX,
+        detail: String::new(),
+    };
+    assert_eq!(
+        KmsAdminResult::decode_body(&res.encode_body().unwrap()).unwrap(),
+        res
+    );
+}
+
+/// The answer is strict: a zero key, versions out of order, past `next_version` or with an unknown state, an
+/// `Active` version at or past `next_version`, and one entry over the cap are refused.
+#[test]
+fn the_get_key_answer_is_strict() {
+    type Bad = fn(&mut GetKeyAnswer);
+    let cases: [(Bad, &str); 7] = [
+        (|a| a.key_id = vec![0; 16], "key_id"),
+        (|a| a.next_version = 0, "next_version"),
+        (|a| a.current_active = a.next_version, "current_active"),
+        (|a| a.versions.swap(0, 1), "versions"),
+        (|a| a.versions[0].state = 7, "versions"),
+        (|a| a.versions[0].version = 0, "versions"),
+        (
+            |a| {
+                a.versions.push(KeyVersionInfo {
+                    version: u64::MAX - 1,
+                    state: 1,
+                })
+            },
+            "versions",
+        ),
+    ];
+    for (f, name) in cases {
+        let mut a = full_answer();
+        f(&mut a);
+        assert_eq!(
+            GetKeyAnswer::decode_body(&prost::Message::encode_to_vec(&a)),
+            Err(FrameError::Field(name)),
+            "{name}"
+        );
+    }
 }
 
 #[test]

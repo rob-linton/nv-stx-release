@@ -321,6 +321,15 @@ Registry rules [PROPOSED] (OD-DM-20):
   SEAM-12 `mb` 0x00F1 `IngressMemberId` (OD-NET-16: members are keyed by SEAM-11 `InstanceRef`). Added at the same
   reconciliation: TOP 0x0028-0x002B (`st`, `pw`, `dp`, `is`; SEAM-11 OD-TOP-24) and MD 0x002C `mx`
   (SEAM-03 OD-MD-11). Each owning document changes in the same commit series (§13).
+- [PROPOSED] (P9 9b-2a, SEAM-02 owner ruling Q3 of 10 November 2026 (a), conditions 1 and 2; on main through #1848 at
+  3c1ff9d3c) `TenantId` 0x0001 and `NamespaceId` 0x0002 have one more issuer than the table's cell: the first pair at
+  cluster bootstrap is drawn by nv-stx-storage's first-tenant driver through the storage bootstrap funnel, the
+  feature `bootstrap-mint` (storage only, SEAM-01 `[kernel-features]`), `ids::STORAGE_BOOTSTRAP_ISSUED` and the single
+  draw site `nv_stx_kernel::bootstrap::draw_first_tenant_ids`, called only from nv-stx-storage's
+  `src/first_tenant.rs`. Every other tenant and namespace stays CP-023's. Operator-chosen IDs are refused (Q3 (b)).
+  This note sits outside the table on purpose: the kernel minter's oracle (`nv-stx-kernel` `ids.rs`) reads every
+  single-kind cell that names the kernel as part of `KERNEL_ISSUED`, which these two kinds are not. Conditions 3 and 4
+  (drawn once and latched in `0x2B`, reused on resume, §3.20's never-reused check in T2) are written when 9b-2b lands.
 
 [PROPOSED] (#1103, lane nv-stx3) **SEAM-02 §3.2, ConsoleBindingId 0x001A.** In the "Issued by" column, add nv-stx-agent (card-side register). Since B5 it is in `[mint.kinds] "nv-stx-agent"`. The agent already drew 0x001B EnrollmentClaimId, so that is unchanged.
 
@@ -2549,4 +2558,5 @@ Registries are append-only: never renumber ID kinds, representation codes, struc
 | 1.0 | 9 November 2026 | Merged #1586 (S4.6 slice 1; row by lane nv-stx8, SEAM-02 owner; XO S4.6 ruling D1 (i)): §3.13d notes that the bucket-level versioning state is not a `ProviderAttachment`: it is SEAM-03 BucketRecord `versioning` (1 Unversioned, 2 Enabled, 3 Suspended), written only through the version-lifecycle provider's `admit_change` inside CP-019 `put_bucket_versioning`; bytes unchanged; per-version provider state (slice 2) stays open. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Merged #1254 (WP-D1-01 C1a), on main through #1316 (6685fa674): §3.2 0x00A3 `AuditEventId`'s "Issued by" cell and the OD-DM-17 issuer list name `services/nv-stx-console` for its own C1 records, one ID per record through `TypedId::generate` over the OS CSPRNG in the batch of the change (SEAM-01 `[mint.kinds]` row of the console). The kernel-issued sets are unchanged. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Merged #1682 (WP-D2-05 task 2 PR-2): the §3.2 AUZ range row's "Issued by" cell names nv-stx-storage as the issuer of 0x00D8 `DestinationGrantId` for a CreateDestinationGrant, never taken from the request (the kernel pilot list `STORAGE_PILOT_ISSUED`, now 0x000F, 0x0018, 0x0045, 0x00D8). Range rows are not read by the kernel minter's oracle, so no issuer set changes. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110 (SEAM-02 owner ruling Q3 (a), conditions 1 and 2; code on main through #1848): §3.2 registry rules gain a note that the first `TenantId` 0x0001 / `NamespaceId` 0x0002 pair at cluster bootstrap is drawn by nv-stx-storage's first-tenant driver through the storage bootstrap funnel (kernel feature `bootstrap-mint`, `ids::STORAGE_BOOTSTRAP_ISSUED`, single draw site `bootstrap::draw_first_tenant_ids`); every other tenant and namespace stays CP-023's; operator-chosen IDs are refused. Placed outside the table so the kernel minter's oracle, which reads every single-kind "Issued by" cell naming the kernel, is unchanged. Conditions 3-4 (latch, resume, never-reused) wait for 9b-2b. Clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->
