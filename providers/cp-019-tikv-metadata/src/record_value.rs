@@ -33,7 +33,8 @@ pub fn encode_owned<R: Record>(
 }
 
 /// The stored value of `body` at `key`, owned by `owner`, at `record_revision` (a rewrite stamps the stored
-/// revision plus one, SEAM-03 §3.5).
+/// revision plus one, SEAM-03 §3.5; also the bed's start-time index definition pass,
+/// `TikvAuthority::bed_rewrite_index_definitions`).
 ///
 /// # Errors
 /// As [`encode_owned`].

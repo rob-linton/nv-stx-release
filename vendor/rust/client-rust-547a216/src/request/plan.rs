@@ -1271,6 +1271,10 @@ where
             }
 
             let pd_client = self.pd_client.clone();
+            // nv-stx patch 0008: the locks this request waited on, for the lock-wait observer (keys stay in the
+            // process: the observer reports record families only)
+            let met = crate::nvstx_hooks::lock_wait_keys(&locks);
+            let waited = std::time::Instant::now();
             let live_locks = resolve_locks(
                 locks,
                 self.timestamp.clone(),
@@ -1279,12 +1283,14 @@ where
             )
             .await?;
             if live_locks.is_empty() {
+                crate::nvstx_hooks::lock_wait(&met, waited.elapsed(), false);
                 result = self.inner.execute().await?;
             } else {
                 match clone.backoff.next_delay_duration() {
                     None => return Err(Error::ResolveLockError(live_locks)),
                     Some(delay_duration) => {
                         sleep(delay_duration).await;
+                        crate::nvstx_hooks::lock_wait(&met, waited.elapsed(), true);
                         result = clone.inner.execute().await?;
                     }
                 }
