@@ -504,3 +504,64 @@ fn destination_grant_writes_are_the_bucket_owners_even_under_a_policy() {
         );
     }
 }
+
+#[test]
+fn a_tagging_grant_never_authorizes_a_legal_hold() {
+    // S4.6 Object Lock slice 1 (the SEAM-14 owner's condition 4): the hold is its own action, never implied by tagging
+    let tagging = doc(&grant(
+        "allow",
+        &pr(READER),
+        r#""s3:PutObjectTagging""#,
+        r#"{"prefix":"reports/"}"#,
+    ));
+    assert_eq!(
+        effect(
+            READER,
+            "s3:PutObjectTagging",
+            object("reports/x"),
+            Some(&tagging)
+        ),
+        DecisionEffect::Allow
+    );
+    for a in ["s3:PutObjectLegalHold", "s3:GetObjectLegalHold"] {
+        assert!(
+            matches!(
+                effect(READER, a, object("reports/x"), Some(&tagging)),
+                DecisionEffect::Deny(_)
+            ),
+            "{a}"
+        );
+    }
+    // ALLOW: the owner holds both, and a grant naming the hold action authorizes exactly it
+    for a in ["s3:PutObjectLegalHold", "s3:GetObjectLegalHold"] {
+        assert_eq!(
+            effect(OWNER, a, object("a"), None),
+            DecisionEffect::Allow,
+            "{a}"
+        );
+    }
+    let hold = doc(&grant(
+        "allow",
+        &pr(READER),
+        r#""s3:PutObjectLegalHold""#,
+        r#"{"prefix":"reports/"}"#,
+    ));
+    assert_eq!(
+        effect(
+            READER,
+            "s3:PutObjectLegalHold",
+            object("reports/x"),
+            Some(&hold)
+        ),
+        DecisionEffect::Allow
+    );
+    assert!(matches!(
+        effect(
+            READER,
+            "s3:PutObjectTagging",
+            object("reports/x"),
+            Some(&hold)
+        ),
+        DecisionEffect::Deny(_)
+    ));
+}

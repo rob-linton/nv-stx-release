@@ -425,6 +425,35 @@ fn ct_pf_52_a_verified_pool_opens_locks_and_reads_back() {
     );
 }
 
+/// Lane-count default per media class (XO, 10 Nov 2026): with no configured count, the opened store's lanes follow
+/// the verified `POOL.desc` `media_class`: NVMe and SSD take `DEFAULT_SMALL_RECORD_LANES`, HDD and eMMC one lane. An
+/// explicit count overrides the default on every class. The NVMe/SSD value is pinned at the measured 4 (x86 bench run
+/// 12, 10 Nov 2026, ext4 on EBS: 1 lane 2,041 obj/s, 4 lanes 3,309, 8 lanes 3,236 with p99 2.3x, 16 lanes 3,255).
+#[test]
+fn the_lane_count_default_follows_the_pools_media_class_and_a_configured_count_wins() {
+    for (i, (media, want)) in [
+        (MediaClass::Nvme, 4),
+        (MediaClass::Ssd, 4),
+        (MediaClass::Hdd, 1),
+        (MediaClass::Emmc, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut desc = golden_pool();
+        desc.media_class = media;
+        let bed = Bed::with(&format!("media-{i}"), &desc);
+        let lc = bed.lifecycle(bed.fake()).with_media_default_lanes();
+        let pool = block_on(lc.open(&bed.mnt, &bed.reg())).unwrap();
+        assert_eq!(pool.store().small_record_lanes(), want, "{media:?}");
+        drop(pool);
+        // a configured count wins over the class default
+        let lc = bed.lifecycle(bed.fake()).with_small_record_lanes(3);
+        let pool = block_on(lc.open(&bed.mnt, &bed.reg())).unwrap();
+        assert_eq!(pool.store().small_record_lanes(), 3, "{media:?} configured");
+    }
+}
+
 #[test]
 fn ct_pf_52_each_identity_mismatch_is_refused_with_zero_writes() {
     use IdentityMismatch as M;

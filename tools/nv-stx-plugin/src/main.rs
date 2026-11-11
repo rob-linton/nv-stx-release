@@ -44,9 +44,10 @@ nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-on
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
 --cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]\n       \
-nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... \
-[--content-type <type>] [--bucket <b> --key <k> --size <n>, object.committed only]\n       \
-nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>]";
+nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] \
+[--meta <key>=<value>]... [--content-type <type>] \
+[--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only]\n       \
+nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]
