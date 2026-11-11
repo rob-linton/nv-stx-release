@@ -18,6 +18,14 @@ pub const MANIFEST_ABI_KEY: &str = "worker_rpc";
 /// ⇒ `"1.0"`). A constant, so this module stays constant-only (SEAM-01 §3.6); the test holds it to [`RPC_VERSION`].
 pub const MANIFEST_ABI_VERSION: &str = "1.0";
 
+/// The largest binding-state value, in bytes, that host methods 0x0006 `state_get` and 0x0007
+/// `state_compare_exchange` carry (SEAM-16 §3.12.4: 61,440 B = 60 KiB, the SEAM-16 owner's ruling of 10 November
+/// 2026, replacing 64 KiB). A value at this bound, with the longest key and the call's envelope, fits one 64 KiB
+/// control frame, so no frame-limit change and no `DATA` frames are needed. The broker
+/// (`nv-stx-extension::broker::state`) uses this constant; the worker runtime keeps its own copy
+/// (`nv-stx-plugin-sdk-rt::host::STATE_MAX_VALUE`, L5p), held to this one by `nv-stx-extension`'s `nvwk_version_agrees`.
+pub const STATE_VALUE_MAX: usize = 61_440;
+
 #[cfg(test)]
 mod tests {
     use super::*;

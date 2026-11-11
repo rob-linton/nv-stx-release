@@ -540,6 +540,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_metrics(Some(std::sync::Arc::new(
             mgmt::metrics_read::HostMetrics::new(crate::footprint::HostSources),
         )))
+        // S4.22 S1: the stored export-sink configuration, folded from its 0x80B0 records; a damaged history leaves it
+        // unopened and GET/PUT /v1/system/observability/config answer ERR_DEPENDENCY_UNAVAILABLE
+        .with_observability(
+            mgmt::observability_store::ObservabilityHost::open(
+                node.journal.clone(),
+                now.saturating_mul(1000),
+            )
+            .map_err(|e| tracing::error!(error = e, "observability config: the store did not open"))
+            .ok()
+            .map(std::sync::Arc::new),
+        )
         .with_devmode(devmode.clone())
         // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
         // 0x8021 frame leaves it unopened and the route answers ERR_DEPENDENCY_UNAVAILABLE. Slice 2a: it signs the
