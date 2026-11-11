@@ -208,6 +208,48 @@ struct DevGateValues {
     /// mints and logs a receipt.
     #[serde(default)]
     receipt_reuse_ms: Option<u64>,
+    /// (WP-D2-05 slice D) The DestinationGrant `0x44` the extension's derived outputs are published under: its ID, 32
+    /// lower-case hex digits. A pointer only, never authority: the grant record is read and checked in each
+    /// publication. Absent: every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
+    #[serde(default)]
+    output_grant: Option<String>,
+}
+
+/// The key path of the derived-output grant's ID.
+#[cfg(feature = "dev-gate")]
+pub(crate) const OUTPUT_GRANT_KEY: &str = "dev_gate.output_grant";
+
+/// A 16-byte opaque ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
+#[cfg(feature = "dev-gate")]
+fn id16(hex: &str) -> Option<[u8; 16]> {
+    let hex = hex.as_bytes();
+    if hex.len() != 32 || !hex.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(core::str::from_utf8(hex.get(2 * i..2 * i + 2)?).ok()?, 16).ok()?;
+    }
+    (out != [0u8; 16]).then_some(out)
+}
+
+/// The validated `[dev_gate] output_grant`.
+#[cfg(feature = "dev-gate")]
+fn output_grant(
+    v: Option<&DevGateValues>,
+) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
+    let Some(hex) = v.and_then(|v| v.output_grant.as_deref()) else {
+        return Ok(None);
+    };
+    id16(hex)
+        .and_then(|b| nv_stx_types::id::DestinationGrantId::from_bytes(b).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            field(
+                OUTPUT_GRANT_KEY,
+                "must be a DestinationGrant ID: 32 lower-case hex digits, not all zero",
+            )
+        })
 }
 
 /// The gates `[dev_gate] optional` may name: the bed's gates of class `gate` (SEAM-16 §3.9.1).
@@ -946,6 +988,10 @@ pub(crate) struct StorageConfig {
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
     pub(crate) metering_enabled: bool,
+    /// (WP-D2-05 slice D) The DestinationGrant derived outputs are published under ([`OUTPUT_GRANT_KEY`]); `None`
+    /// names none and every output is refused.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_output_grant: Option<nv_stx_types::id::DestinationGrantId>,
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
@@ -1450,6 +1496,8 @@ fn parse_inner(
         object_meta_one_sync: v.object_meta_one_sync,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         #[cfg(feature = "dev-gate")]

@@ -340,6 +340,71 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         out
     }
 
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = multipart::commit_part_ordered(self.0, req).await;
+        t.end("cp019.commit_part", out.is_ok());
+        out
+    }
+
+    async fn complete_upload_ordered(
+        &self,
+        req: &multipart::OrderedComplete<'_>,
+    ) -> Result<(multipart::CompleteFate, bool), NvStxError> {
+        // as `publish`: with a feed or an index, the assembled version's object.committed event commits with it (its ID
+        // drawn here; no ID refuses the publication rather than publish it without its event)
+        let with_event;
+        let minted = self
+            .4
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.5.map(IndexFeed::event_id));
+        let req = match minted {
+            Some(id) => {
+                let Some(id) = id else {
+                    return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+                };
+                with_event = multipart::OrderedComplete {
+                    committed_event_id: Some(id),
+                    ..*req
+                };
+                &with_event
+            }
+            None => req,
+        };
+        let t = super::spans::Timer::start();
+        let out = multipart::complete_upload_ordered(self.0, req).await;
+        t.end("cp019.complete_ordered", out.is_ok());
+        // as the two-sync Complete (serve's `complete`): a supersede's gc.handoff may have committed with it, and the
+        // assembled version's object.committed event; a failure that may have committed queues its namespace
+        let partition =
+            nv_stx_object_io::pipeline::committed_event::partition_of(req.bucket, req.key);
+        match &out {
+            Ok(_) => {
+                if let Some((reclaimer, cap)) = self.1 {
+                    reclaimer.note(req.ctx, cap);
+                }
+                if let Some(feed) = self.4 {
+                    feed.committed(req.ctx, req.bucket, partition);
+                }
+                if let Some(index) = self.5 {
+                    index.committed(req.ctx, req.bucket, partition);
+                }
+            }
+            Err(e) => {
+                if let Some(feed) = self.4 {
+                    feed.publish_failed(req.ctx, req.bucket, e);
+                }
+                if let Some(index) = self.5 {
+                    index.publish_failed(req.ctx, req.bucket, e);
+                }
+            }
+        }
+        out
+    }
+
     async fn reconcile(
         &self,
         ctx: &RequestContext,
@@ -475,6 +540,20 @@ impl<A: BackgroundAuthority> MdBackground<A> {
 impl<A: BackgroundAuthority> Publish for MdBackground<A> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        self.port().commit_part_ordered(req).await
+    }
+
+    async fn complete_upload_ordered(
+        &self,
+        req: &multipart::OrderedComplete<'_>,
+    ) -> Result<(multipart::CompleteFate, bool), NvStxError> {
+        self.port().complete_upload_ordered(req).await
     }
 
     async fn reconcile(
@@ -818,9 +897,13 @@ where
             // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
             // its place), then the PUT is a key writer on the normal path below (fence: orders after the key's earlier
             // answered publications) and takes two-sync once
+            // q87 MP1: or a part whose upload the view did not find Initiated (or another checksum algorithm): its
+            // two-sync commit refuses it as before (not a pre-TSO head, so not counted as one)
             Early::Normal => {
                 drop(slot);
-                bench.ack.pre_tso_two_sync();
+                if !put.is_part() {
+                    bench.ack.pre_tso_two_sync();
+                }
             }
             // S6.25 slice 1 item 1: a writer lock on the key at this PUT's T; the slot is dropped (nothing published,
             // its place released), then the PUT is a key writer on the normal path below, whose publication guard
@@ -1185,6 +1268,34 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             Err(failure(RpcStatus::Internal, err::ERR_INTERNAL))
         }
     }
+}
+
+/// (WP-D2-05 slice 1) A derived output's ingest (`super::derived`): `body` through the same engine a PutObject's body
+/// takes, as one inline object page (`begin_object`; B4), under `scope` (the kernel's WRITE scope from the job's
+/// placement verdict). Slice 1 publishes inline only, so a body above the inline bound writes no record: the caller
+/// refuses it before this, and `PutReady::inline` is `None` if it ever got here. Kept on the PUT path, the only
+/// storage files that name a write path (`pools::tests::no_write_path_reaches_an_opened_pool`, `tests/q5`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one caller; the engine's begin_object arguments plus the body and its record IDs"
+)]
+pub(crate) async fn ingest_derived<St: EncodedStore>(
+    ctx: &RequestContext,
+    store: &St,
+    scope: StoreScope,
+    put: &PutRequest,
+    limits: &EngineLimits,
+    lease: nv_stx_types::id::StagingLeaseId,
+    body: &[u8],
+    entropy: &mut OsEntropy,
+) -> Result<nv_stx_object_io::pipeline::put::PutReady, NvStxError> {
+    let mut session = nv_stx_object_io::pipeline::put::PutSession::begin_object(
+        ctx, store, scope, put, limits, lease,
+    )?;
+    session
+        .write(body, &mut super::put::Minted(entropy))
+        .await?;
+    session.finish()
 }
 
 /// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: `wall_ns`, an informational

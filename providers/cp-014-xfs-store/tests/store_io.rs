@@ -1416,6 +1416,8 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             carrier_is_object: false,
             // a v1 value (no audit fields): still listed after E3
             audit: None,
+            part: None,
+            complete: None,
         };
         let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
         let commit = block_on(st.write_records(
@@ -1585,6 +1587,8 @@ mod recycling {
             records: Vec::new(),
             carrier_is_object: true,
             audit: None,
+            part: None,
+            complete: None,
         };
         object_meta_tlv(meta.encode().unwrap())
     }

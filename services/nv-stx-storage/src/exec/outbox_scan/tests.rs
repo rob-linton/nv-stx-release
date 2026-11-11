@@ -727,6 +727,7 @@ fn s625f_condition_3_end_to_end_a_delivery_under_the_grant_equals_one_under_a_li
             content_type: b"image/png".to_vec(),
             user_metadata: vec![(b"colour".to_vec(), b"blue".to_vec())],
             generation: [0x45; 16],
+            bucket_id: bucket(),
         }]
     );
     let (jg, jc) = (jobs(&granted), jobs(&noted));

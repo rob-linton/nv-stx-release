@@ -19,5 +19,6 @@ pub mod lifecycle;
 pub mod nvwk;
 pub mod plan;
 pub mod provider_channel;
+pub mod publication;
 pub mod receipts;
 pub mod version_lifecycle;

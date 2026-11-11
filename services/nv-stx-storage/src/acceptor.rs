@@ -1425,6 +1425,9 @@ pub(crate) trait ExecConn: Send {
         kind: nv_stx_rpc::exec::TargetKind,
         io: &mut dyn crate::exec::route_put::StreamIo,
     ) -> proto::ResponseEnvelope;
+    /// After the terminal answer `resp` to `env` was sent (SEAM-18 §3.7: a refusal's S1 record is handed over after
+    /// the answer, never before and never waited on). Nothing by default.
+    fn answered(&mut self, _env: &proto::Envelope, _resp: &proto::ResponseEnvelope) {}
 }
 
 /// SEAM-13 §3.15a checks 1-3 on a peer's credentials, on `ident`'s clock and peer trust (the bed's signers file or the
@@ -2795,7 +2798,21 @@ fn answer_exec(
             body: None,
         },
     };
-    send_terminal(conn, stream_id, &resp)
+    send_then_answered(|r| send_terminal(conn, stream_id, r), exec, env, &resp)
+}
+
+/// Sends an exec request's terminal answer, then hands it to [`ExecConn::answered`]: a refusal's S1 record follows
+/// the answer, never precedes it (SEAM-18 §3.7 "Integrity alarms"; nv-stx3's ruling 4). Gives what `send` gave.
+#[cfg(feature = "data-path")]
+fn send_then_answered(
+    send: impl FnOnce(&proto::ResponseEnvelope) -> bool,
+    exec: &mut dyn ExecConn,
+    env: &proto::Envelope,
+    resp: &proto::ResponseEnvelope,
+) -> bool {
+    let sent = send(resp);
+    exec.answered(env, resp);
+    sent
 }
 
 /// D9-4 PILOT: one `Dispatch` stream's EVENT frames over the session: each one received returns one event credit to
@@ -5127,5 +5144,53 @@ mod tests {
         }
         // DENY: before HELLO the session's 64 KiB bound caps the window, whatever the socket takes
         assert_eq!(conn.window_cap(), 65_536 - WINDOW_EVENT_OVERHEAD);
+    }
+
+    /// An exec connection that only records when its answer hook runs.
+    #[cfg(feature = "data-path")]
+    struct OrderExec(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    #[cfg(feature = "data-path")]
+    impl ExecConn for OrderExec {
+        fn reserve(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::ReserveCredits,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn dispatch(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::Dispatch,
+            _: nv_stx_rpc::exec::TargetKind,
+            _: &mut dyn crate::exec::route_put::StreamIo,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn answered(&mut self, _: &proto::Envelope, _: &proto::ResponseEnvelope) {
+            self.0.lock().unwrap().push("answered");
+        }
+    }
+
+    /// SEAM-18 §3.7 (nv-stx3's ruling 4): the S1 hand-over runs after the answer was sent, also when the send failed.
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn an_exec_answer_is_sent_before_it_is_handed_to_the_audit() {
+        for ok in [true, false] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut exec = OrderExec(Arc::clone(&log));
+            let sent = send_then_answered(
+                |_| {
+                    log.lock().unwrap().push("sent");
+                    ok
+                },
+                &mut exec,
+                &proto::Envelope::default(),
+                &proto::ResponseEnvelope::default(),
+            );
+            assert_eq!(sent, ok);
+            assert_eq!(*log.lock().unwrap(), ["sent", "answered"]);
+        }
     }
 }

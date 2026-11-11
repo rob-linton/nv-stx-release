@@ -1506,6 +1506,51 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
     );
 }
 
+/// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
+/// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
+/// whole config (exit 78).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
+    let gate = |grant: Option<&str>| DevGateValues {
+        socket: "/run/x.sock".into(),
+        release_digest: "ab".repeat(32),
+        provider_uid: 1000,
+        pre_publish: false,
+        buckets: None,
+        get_admit: false,
+        put_inspect: false,
+        part_ready: false,
+        optional: Vec::new(),
+        binding_generation: None,
+        receipt_reuse_ms: None,
+        output_grant: grant.map(str::to_owned),
+    };
+    let id = "000000000000000000000000000000d8";
+    let g = super::output_grant(Some(&gate(Some(id))))
+        .expect("valid")
+        .expect("named");
+    let mut want = [0u8; 16];
+    want[15] = 0xd8;
+    assert_eq!(*g.as_bytes(), want);
+    assert!(
+        super::output_grant(Some(&gate(None)))
+            .expect("valid")
+            .is_none()
+    );
+    assert!(super::output_grant(None).expect("valid").is_none());
+    for bad in [
+        &id[1..],
+        "000000000000000000000000000000D8",
+        "00000000000000000000000000000000",
+    ] {
+        assert!(
+            super::output_grant(Some(&gate(Some(bad)))).is_err(),
+            "{bad}"
+        );
+    }
+}
+
 /// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no
 /// list at all (every gate required), are accepted (ALLOW).
 #[cfg(feature = "dev-gate")]
