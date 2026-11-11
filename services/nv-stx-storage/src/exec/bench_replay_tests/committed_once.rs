@@ -132,8 +132,8 @@ impl Publish for Port<'_> {
             None,
             nv_stx_kernel::resources::metering::Metering::Disabled,
         )
-            .publish(req)
-            .await
+        .publish(req)
+        .await
     }
 
     async fn reconcile(
