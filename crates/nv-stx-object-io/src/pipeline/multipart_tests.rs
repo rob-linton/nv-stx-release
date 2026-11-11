@@ -2208,6 +2208,155 @@ fn mp2a_h2_the_two_sync_complete_records_its_completion() {
     assert_eq!(u.completions[0].generation, vec![COMPLETE_GEN; 16]);
 }
 
+/// q87 MP1: an order-ruled ([`commit_part_ordered`]) part of number `n` from candidate `(g, c)` stamped `t`.
+fn part_at(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    g: u8,
+    c: u8,
+    t: i64,
+) -> (PartOutcome, PartFate) {
+    let case = Case::new(g, c, &[5]);
+    let mut staged = case.req(ctx);
+    staged.committed_at_ns = t;
+    block_on(commit_part_ordered(
+        md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: n,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+    .unwrap()
+}
+
+/// q87 MP1 ALLOW + DENY: a re-uploaded part wins by its order stamp, not by which publication lands first. The later
+/// stamp published first stays; the earlier one landing after it commits its marker only (`Superseded`, the row
+/// unchanged); a still later one replaces it. The part generation is the stamp.
+#[test]
+fn mp1_a_reuploaded_part_wins_by_its_order_stamp_whichever_lands_first() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let (o, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 200);
+    assert_eq!((o.part_generation, f), (T as u64 + 200, PartFate::Stored));
+    // DENY: the earlier answer lands later; it never replaces the later part
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x22, 0x32, T + 100);
+    assert_eq!(f, PartFate::Superseded);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 200);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x21, 0x31, &[5]).manifest.as_bytes().to_vec()
+    );
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "a superseded part writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x32; 16]),
+        "its marker committed: the publication settles"
+    );
+    // ALLOW: a later stamp replaces it
+    let (_, f) = part_at(&md, &ctx, 1, 0x23, 0x33, T + 300);
+    assert_eq!(f, PartFate::Stored);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 300);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x23, 0x33, &[5]).manifest.as_bytes().to_vec()
+    );
+}
+
+/// q87 MP1 DENY: a part answered before an Abort and published after it is an orphan: only its marker commits, no
+/// part row, page or directory entry is written, so no reader ever sees it. PRESERVE: the two-sync commit still
+/// refuses it with the concealed miss.
+#[test]
+fn mp1_a_part_published_after_abort_is_an_orphan_never_visible() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 100);
+    assert_eq!(f, PartFate::Orphaned);
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "an orphan writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x31; 16]),
+        "its marker committed: the publication settles"
+    );
+    assert_eq!(
+        part(&md, &ctx, 1, 0x22, 0x32).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+/// q87 MP1 PRESERVE: the two-sync commit is unchanged: a re-upload replaces by arrival (g+1), whatever its stamp.
+#[test]
+fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let case = Case::new(0x21, 0x31, &[5]);
+    let mut late = case.req(&ctx);
+    late.committed_at_ns = 1_762_000_000_000_000_900;
+    let req = |staged| PartCommitRequest {
+        staged,
+        upload_id: upload_id(),
+        part_number: 1,
+        checksum_alg: 0,
+        checksum: None,
+    };
+    assert_eq!(
+        block_on(commit_part(&md, &req(&late)))
+            .unwrap()
+            .part_generation,
+        1
+    );
+    let case2 = Case::new(0x22, 0x32, &[5]);
+    let mut early = case2.req(&ctx);
+    early.committed_at_ns = 1_762_000_000_000_000_100;
+    assert_eq!(
+        block_on(commit_part(&md, &req(&early)))
+            .unwrap()
+            .part_generation,
+        2
+    );
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x22, 0x32, &[5]).manifest.as_bytes().to_vec()
+    );
+}
 // q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
 #[path = "multipart_mp2c_tests.rs"]
 mod mp2c;

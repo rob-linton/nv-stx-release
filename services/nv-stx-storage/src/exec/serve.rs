@@ -340,9 +340,9 @@ fn allocation_of(
 }
 
 /// The data path once the one pool is open.
-struct DataPath {
+pub(crate) struct DataPath {
     engine: Arc<GetEngine<SharedAuthority>>,
-    pool: Arc<OpenPool>,
+    pub(crate) pool: Arc<OpenPool>,
     allocations: Vec<Allocation>,
     /// The pool's placement inputs, for the capacity re-check of a refused write (none without a registration row).
     placement: Option<placement::PoolPlacement>,
@@ -361,7 +361,7 @@ impl DataPath {
 
     /// The kernel WRITE store scope of a request, through its allocation's placement verdict (re-checked for
     /// capacity), or why there is none.
-    fn write_scope(
+    pub(crate) fn write_scope(
         &self,
         ctx: &RequestContext,
         capability: [u8; 16],
@@ -461,7 +461,7 @@ impl Knobs {
 /// The process's exec server, over the bed's source ([`ExecHost::new`]) or a product start's ([`ExecHost::product`],
 /// built beside the product META host by `serve::product_prestart`, P3b-2 S5).
 pub(crate) struct ExecHost<S: ExecSource> {
-    reads: ExecReads<SharedAuthority, S::StandIns>,
+    reads: Arc<ExecReads<SharedAuthority, S::StandIns>>,
     /// The one PD client the GET engine reads and the PUT arm publishes through.
     meta: SharedAuthority,
     source: S,
@@ -475,7 +475,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     pool_root: Option<PathBuf>,
     /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
     pool_ref: Option<nv_stx_topology::placement::OpaquePoolRef>,
-    data: OnceLock<DataPath>,
+    /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
+    data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
     keys: KeyProviderHandle,
     /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
@@ -487,6 +488,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     failpoints: Arc<Failpoints>,
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer the PUT arm queues committed partitions on.
     sealer: Arc<AuditSealer>,
+    /// SEAM-18 S1 slice: the node spool's writer, handed each refused exec request after its answer (`None` only
+    /// when its thread could not start; an unavailable spool still has a writer, which counts).
+    s1: Option<Arc<nv_stx_kernel::resources::audit::writer::S1Audit>>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
     /// the `object.committed` feed, whose deliveries are `ext.hook` root lines (WP-D1-07 task 6).
     spans: Arc<super::spans::ExecSpans>,
@@ -670,6 +674,12 @@ impl<S: ExecSource> ExecHost<S> {
         let pool_ref = row
             .as_ref()
             .map(|(_, pool)| nv_stx_topology::placement::OpaquePoolRef::new(*pool.as_bytes()));
+        // the S1 node spool on this node's pool (SEAM-18 §3.7; SEAM-19 0.46 §3.9), opened once for the process
+        let s1 = super::audit_s1::start(
+            row.as_ref().map(|(mount, _)| mount.as_path()),
+            Path::new(super::audit_s1::PRODUCERS_DIR),
+            *service.issuer.node.as_bytes(),
+        );
         tracing::info!(
             data_kms = KeyProviderHandle::Absent.status().as_str(),
             "exec: no key consumer configured"
@@ -682,7 +692,7 @@ impl<S: ExecSource> ExecHost<S> {
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         Self {
-            reads: ExecReads::new(meta.clone(), source.stand_ins()),
+            reads: Arc::new(ExecReads::new(meta.clone(), source.stand_ins())),
             meta,
             source,
             credits: Arc::new(WorkerCredits::new(
@@ -696,12 +706,13 @@ impl<S: ExecSource> ExecHost<S> {
             device_context_digest,
             pool_root,
             pool_ref,
-            data: OnceLock::new(),
+            data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(knobs.reclaim),
             failpoints: Arc::new(knobs.failpoints),
             sealer,
+            s1,
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
@@ -838,6 +849,7 @@ impl<S: ExecSource> ExecHost<S> {
     pub(crate) fn with_committed(
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
+        sink: Option<Arc<dyn nv_stx_extension_api::publication::PublicationSink>>,
     ) -> Self {
         // S6.25 (F): idle namespaces' grants are minted and revalidated against this instance's own live view
         let grants = HostGrantLive {
@@ -845,14 +857,52 @@ impl<S: ExecSource> ExecHost<S> {
             local: self.service,
             admitted: self.admitted.clone(),
         };
-        let feed = Arc::new(
-            CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
-                .with_grant_live(Box::new(grants))
-                .with_buckets(self.gate_buckets.clone()),
-        );
+        let mut feed = CommittedFeed::new(deliver, self.spans.clone(), self.stamp)
+            .with_grant_live(Box::new(grants))
+            .with_buckets(self.gate_buckets.clone());
+        if let Some(sink) = sink {
+            feed = feed.with_sink(sink);
+        }
+        let feed = Arc::new(feed);
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
+    }
+
+    /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
+    /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
+    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_inline_max`] and
+    /// [`Self::with_content_type_index`].
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn derived_sink(
+        &self,
+        grant: Option<nv_stx_types::id::DestinationGrantId>,
+        ext: super::derived::ExtensionRef,
+    ) -> Arc<super::derived::DerivedSink>
+    where
+        S: ExecSource<StandIns = SharedBedSource>,
+    {
+        if grant.is_none() {
+            tracing::warn!(
+                "exec: no destination grant is named ([dev_gate] output_grant): every derived output is refused"
+            );
+        }
+        Arc::new(super::derived::DerivedSink {
+            meta: self.meta.clone(),
+            reads: self.reads.clone(),
+            data: self.data.clone(),
+            service: self.service,
+            keys: self.keys,
+            limits: self.limits,
+            sealer: self.sealer.clone(),
+            index: self.index.clone(),
+            reclaim: self.reclaim.clone(),
+            grant,
+            now_ms: super::derived::bed_now_ms,
+            stamp: self.stamp,
+            ext,
+            bench: self.bench.clone(),
+        })
     }
 
     /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host;
@@ -1944,6 +1994,7 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
         permit_key: PermitKey,
         (instance_id, instance_generation): ([u8; 16], u64),
     ) -> Option<Box<dyn ExecConn>> {
+        let lb_node = *lb.service.node.as_bytes();
         let peer = authorized_peer(lb.service, &lb.namespaces, |node| {
             self.source.assigned_namespaces(node)
         });
@@ -1972,6 +2023,7 @@ impl<S: ExecSource> ExecServe for ExecHost<S> {
             session,
             lb_instance: lb.instance,
             lb_admission: lb.admission,
+            lb_node,
             instance_id,
             instance_generation,
             early_cap,
@@ -1987,6 +2039,8 @@ struct SessionExec<S: ExecSource> {
     lb_instance: proto::InstanceRef,
     /// The lb's HELLO admission, checked against its decision (SEAM-13 §3.15a check 4).
     lb_admission: AdmissionRef,
+    /// The lb's verified `NodeId` (its HELLO admission), the peer of a refusal's S1 record.
+    lb_node: [u8; 16],
     instance_id: [u8; 16],
     instance_generation: u64,
     /// (D36 (c)) The HELLO's `max_early_windows`: the most early windows a Dispatch of this session may declare.
@@ -4426,6 +4480,12 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
             env, op, start_ns, took, span, &answer, &children,
         ));
         answer
+    }
+
+    fn answered(&mut self, env: &proto::Envelope, resp: &proto::ResponseEnvelope) {
+        if let Some(s1) = &self.host.s1 {
+            super::audit_s1::audit_answer(s1, env, resp, self.lb_node);
+        }
     }
 }
 

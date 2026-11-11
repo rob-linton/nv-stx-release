@@ -24,5 +24,6 @@ pub mod placement;
 // WP-D2-03 task 2: required-receipt aggregation and the release decision (SEAM-05 §3.13; SEAM-16 §3.16.3)
 #[cfg(feature = "object")]
 pub mod publication;
+// `audit-spool` enables `buffers`, so `resources::audit` is compiled exactly when this module is
 #[cfg(feature = "buffers")]
 pub mod resources;

@@ -65,6 +65,8 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
+// the S1 slice (SEAM-18 §3.7): the node spool and the after-the-answer hand-over of refused exec requests
+pub(crate) mod audit_s1;
 // S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and
 // CP-019), in a product build too; nothing constructs a product `serve::ExecHost` until S5. What only the bed may do
 // stays behind `bed-config-source` inside them: the environment-driven knobs (failpoints, the reclaim delay, the warm
@@ -97,6 +99,8 @@ mod node_window_q4_tests;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
+#[cfg(feature = "dev-gate")]
+pub(crate) mod derived;
 // WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
 // `[dev_gate]` table configures one; a product host binds none)
 #[cfg(feature = "data-path")]
