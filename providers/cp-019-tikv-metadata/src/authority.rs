@@ -1601,6 +1601,9 @@ pub struct TikvAuthority {
     /// SEAM-03 §3.14: this broker instance's MVCC lease (storage's build); `None` for tests and bed tools, whose
     /// transactions live far below `min_mvcc_history`.
     gc: Option<std::sync::Arc<crate::gc_safepoint::BrokerLease>>,
+    /// SEAM-06 §3.15 / nv-stx's SEAM-03 ruling (b) condition 3: the node whose TimeFrontier writes this authority
+    /// certifies, set once from the hosting service's verified identity; `None` refuses every frontier write.
+    time_writer: Option<[u8; 16]>,
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -1999,7 +2002,21 @@ impl TikvAuthority {
             leases: None,
             lease_wait: crate::read_lease::WRITER_WAIT,
             gc: None,
+            time_writer: None,
         }
+    }
+
+    /// SEAM-06 §3.15 (nv-stx's SEAM-03 ruling (b) condition 3): this authority certifies TimeFrontier writes as
+    /// `node`, the hosting service's own verified node identity (nv-stx-storage, at construction). Never per call.
+    #[must_use]
+    pub fn with_time_writer(mut self, node: &nv_stx_types::id::NodeId) -> Self {
+        self.time_writer = Some(*node.as_bytes());
+        self
+    }
+
+    /// The node this authority certifies TimeFrontier writes as, when it has one.
+    pub(crate) fn time_writer(&self) -> Option<[u8; 16]> {
+        self.time_writer
     }
 
     /// SEAM-03 §3.14: every transaction and snapshot of this authority runs inside `lease`'s active set, and none
