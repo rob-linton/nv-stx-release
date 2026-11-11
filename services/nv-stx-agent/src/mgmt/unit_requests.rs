@@ -21,7 +21,7 @@
 //! - **Only for an instance the journal has never recorded** (the merged rule of #1931 with #1808, XO, 11 November
 //!   2026). An instance with any `0x8032` installation record is the provider set's (`super::providers::ProviderSet`,
 //!   S2.2 5d-b: its `UnitControl` Start and Stop bound to the instance's deciding record), so [`start`] drops its row
-//!   ([`undecided`]) and no instance gets a Start from both producers, or a Start from one and a Stop from the other.
+//!   ([`route`]) and no instance gets a Start from both producers, or a Start from one and a Stop from the other.
 //!   A host journal that is read-only or holds a `0x8032` frame that does not decode enqueues nothing (fail closed:
 //!   which instances it decides is unknown).
 

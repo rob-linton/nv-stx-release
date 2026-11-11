@@ -289,7 +289,7 @@ fn a_refused_request_is_retried_once_under_a_new_id() {
 
 /// The merged rule (#1931 with #1808), condition (c): an instance never gets two Starts. node.toml hosts cp-023 and
 /// authn-reference, both installed, and the host journal (a real development state machine's) holds cp-023's active,
-/// enabled `0x8032` record. This start's plan names both, but [`undecided`] (what [`start`] runs) keeps only
+/// enabled `0x8032` record. This start's plan names both, but [`route`] (what [`start`] runs) keeps only
 /// authn-reference, which the journal has never recorded, so the start producer enqueues nothing for cp-023; the
 /// provider set ([`super::super::providers::ProviderSet`], whose starter here enqueues through the same
 /// [`Producer`]) issues cp-023's one Start, bound to the record's seq. The fake helper sees exactly
