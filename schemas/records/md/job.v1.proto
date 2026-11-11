@@ -35,6 +35,8 @@ message Job {
   bytes idempotency_key = 16;     // (slice 5) SEAM-16 §3.18.3 IdempotencyKey, 32 B, or empty (a job written before)
   bool exhausted = 17;            // (slice 5) dead-lettered because its attempts were spent (never for a refusal)
   uint32 replays = 18;            // (slice 5) dead-letter replays so far
+  bytes output_generation = 19;   // (WP-D2-05 slice 1) the derived output's InternalGenerationId, 16 B, written in its
+                                  // publication's transaction; empty until then. A job carrying one never publishes again
 }
 
 // 0x031F, family 0x83. The entry's key orders due jobs by `(state, due_ns)`; the body repeats the job's fence when

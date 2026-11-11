@@ -33,16 +33,22 @@ fn provider(
     digest: [u8; 32],
     answer: impl Fn(&[u8]) -> Result<Vec<u8>, &'static str> + Send + 'static,
 ) -> JoinHandle<()> {
+    provider_at(sock, digest, dev_gate::MINOR, answer)
+}
+
+/// [`provider`], offering the family at `minor`.
+fn provider_at(
+    sock: &Path,
+    digest: [u8; 32],
+    minor: u32,
+    answer: impl Fn(&[u8]) -> Result<Vec<u8>, &'static str> + Send + 'static,
+) -> JoinHandle<()> {
     let listener = UnixListener::bind(sock).unwrap();
     std::thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
         let hello = ProviderHello {
             release_digest: digest,
-            families: vec![(
-                dev_gate::FAMILY.to_owned(),
-                dev_gate::MAJOR,
-                dev_gate::MINOR,
-            )],
+            families: vec![(dev_gate::FAMILY.to_owned(), dev_gate::MAJOR, minor)],
             service_identity_ref: "test".to_owned(),
         };
         let _ = serve(&mut s, &hello, Some(me()), |_f, _m, body| answer(body));
@@ -210,6 +216,60 @@ fn a_refusal_status_keeps_its_own_code_and_never_passes() {
             g.committed(2, committed_hook, committed, DEADLINE),
             Err(want),
             "{status}"
+        );
+        drop(g);
+        p.join().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// WP-D2-05 slice 1 (family minor 5; nv-stx6's condition 1), over a real `nvpv/1` socket. ALLOW: a provider offering
+/// minor 5 is asked with `output_allowed`, and its output comes back checked. DENY: a provider offering minor 4 or 1
+/// is never asked for one, and an output it sends anyway is a broken provider, never an ack.
+#[test]
+fn only_a_minor_5_channel_carries_an_output() {
+    let dir = scratch("output");
+    let committed = dev_gate::CommittedView {
+        bucket: b"b",
+        key: b"src.csv",
+        size: 1,
+        content_type: b"",
+        user_metadata: &[],
+    };
+    let hook = HookId::from_name("object.committed").unwrap();
+    let out = DerivedOutput {
+        key: b".nvstx-derived/src.csv.summary".to_vec(),
+        content_type: b"text/plain".to_vec(),
+        body: b"3 rows".to_vec(),
+    };
+    for (i, (minor, want)) in [
+        (5, Ok(Some(out.clone()))),
+        (4, Err(ExtError::ProviderUnavailable)),
+        (1, Err(ExtError::ProviderUnavailable)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sock = dir.join(format!("output{i}.sock"));
+        let o = out.clone();
+        // the provider answers an output whatever it was asked, and reports what the request allowed
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = provider_at(&sock, DIGEST, minor, move |body| {
+            let req =
+                dev_gate::decode_committed(body, minor).map_err(|_| "EXT_PROVIDER_UNAVAILABLE")?;
+            let _ = tx.send(req.output_allowed);
+            Ok(dev_gate::encode_committed_output(&o))
+        });
+        let g = gate(&sock);
+        assert_eq!(
+            g.committed(1, hook, committed, DEADLINE),
+            want,
+            "minor {minor}"
+        );
+        assert_eq!(
+            rx.recv().unwrap(),
+            minor >= dev_gate::MINOR_OUTPUT,
+            "output_allowed at minor {minor}"
         );
         drop(g);
         p.join().unwrap();
