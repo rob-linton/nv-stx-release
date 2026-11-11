@@ -18,7 +18,8 @@ The fixture (services/nv-stx-storage/src/exec/put_tests.rs builds the same permi
   digest alg 1 (SHA-256); validated 0; no checksums; issuer InstanceRef(29, gen 1) (the session peer); permit key
   60*16 at generation 7 with key bytes 6B*32 (a PUBLISHED TEST VECTOR ONLY, never a real key).
   "abc": FIPS 180-2 SHA-256 and RFC 1321 MD5 of b"abc"; "other": the digests of b"abd" (a permit for other bytes under
-  a valid MAC); "empty": the zero-length body.
+  a valid MAC); "empty": the zero-length body; "chunked100": 100 bytes of 0x07 (the tests' chunked PUT, 25 records of 4
+  bytes, more than one page).
 
 Lines: <name>=<hex>. Run: python3 -I tools/fixture-ref/d93_put_permit_ref.py [--print | --check]
 """
@@ -78,6 +79,8 @@ def render():
     abc_sha, abc_md5 = hashlib.sha256(b"abc").digest(), hashlib.md5(b"abc").digest()
     other_sha, other_md5 = hashlib.sha256(b"abd").digest(), hashlib.md5(b"abd").digest()
     empty_sha, empty_md5 = hashlib.sha256(b"").digest(), hashlib.md5(b"").digest()
+    c100 = bytes([0x07]) * 100
+    c100_sha, c100_md5 = hashlib.sha256(c100).digest(), hashlib.md5(c100).digest()
     abc_mac = mac_input(3, abc_sha, abc_md5)
     stage = d91.OPS["STAGE"]
     stage_publish = d91.OPS["STAGE"] | d91.OPS["PUBLISH"]
@@ -98,6 +101,9 @@ def render():
         "permit-other-tag=" + tag(mac_input(3, other_sha, other_md5)).hex(),
         "permit-empty-tag=" + tag(mac_input(0, empty_sha, empty_md5)).hex(),
         "etag-empty=" + etag(empty_md5).hex(),
+        "sha256-chunked100=" + c100_sha.hex(),
+        "md5-chunked100=" + c100_md5.hex(),
+        "permit-chunked100-tag=" + tag(mac_input(100, c100_sha, c100_md5)).hex(),
     ]
     return "\n".join(lines) + "\n"
 
