@@ -326,6 +326,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let t = super::spans::Timer::start();
         let out = quota::release(self.0, req).await;
         t.end("cp019.quota_release", out.is_ok());
+        out
     }
 
     async fn commit_part_ordered(

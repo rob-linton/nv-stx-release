@@ -491,6 +491,9 @@ impl DerivedSink {
             staged_event_id: None,
             // the output's own event is written derived (v2): the feed never dispatches it, every other consumer reads it
             committed_event_id: Some(committed),
+            // SEAM-21 owner ruling R1: a derived output takes no W1 decision, so it writes no usage (residual: derived
+            // outputs are not counted against a limited bucket until SEAM-21 gives them a reservation)
+            quota: None,
             gate: None,
             job: Some(&job),
             // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
