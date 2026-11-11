@@ -724,6 +724,8 @@ async fn route<S: AsyncRead + Unpin>(
         }
         // served above, before the body is read (S4.22 S1)
         "system.observability.config.update" => concealed(),
+        // S4.22 S6: the built-in alerts, for node.admin only
+        "system.observability.alerts.list" => super::alerts::list_route(&rq.target, &session, host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),
