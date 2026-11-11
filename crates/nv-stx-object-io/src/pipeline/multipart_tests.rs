@@ -1965,6 +1965,7 @@ fn gated_req<'a>(
 ) -> CompleteRequest<'a> {
     CompleteRequest {
         versioning: None,
+        retention_time: None,
         ctx,
         bucket: bucket_ctx().bucket,
         key: k,
@@ -2189,7 +2190,6 @@ fn complete_req<'a>(
         metadata: None,
         gated: None,
         gate: None,
-        versioning: None,
         retention_time: None,
     }
 }

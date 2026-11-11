@@ -4225,6 +4225,7 @@ mod put_admit_gate {
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
             versioning: None,
+            retention_time: None,
             ctx: &ctx,
             bucket: tid(BUCKET),
             key: &key,

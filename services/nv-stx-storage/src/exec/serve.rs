@@ -4368,6 +4368,8 @@ impl<S: ExecSource> SessionExec<S> {
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
                 // a versioned one before any write), so it binds no version-lifecycle provider
                 versioning: None,
+                // S4.6 OL2 2d: lock-enabled buckets never take one-sync, so G11 judges no rule here (unqualified time)
+                retention_time: None,
                 ctx: &a.ctx,
                 bucket,
                 key: &key,

@@ -148,6 +148,7 @@ fn run(fake: &Fake) -> EarlyComplete {
     ];
     let req = CompleteRequest {
         versioning: None,
+        retention_time: None,
         ctx: &ctx,
         bucket: bucket(),
         key: &key,
