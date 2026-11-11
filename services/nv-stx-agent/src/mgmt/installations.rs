@@ -91,8 +91,11 @@
 //!   the route hands the instance, the `revoked` record's seq and the mode to the provider set in process (S2.2 M3;
 //!   the mode is in the audit details only, never on the record) and asks for a reconcile: while that record decides
 //!   for the instance, `drain` sends `SHUTDOWN` and waits up to the drain grace before the helper's Stop, and `cancel`
-//!   (or no mode in process, after a restart) stops at once. A revoked installation then takes no desired-state change (`DEP_ARTIFACT_REVOKED`): its
-//!   version-4 record has no desired state to change.
+//!   (or no mode in process, after a restart) stops at once. An instance the provider set does not supervise
+//!   (authn-reference) gets its Stop bound to the `revoked` record's seq at once, through the agent-start request
+//!   path (`unit_requests::route`, `run_bound`; [`stop_unsupervised`]; the mode does not apply). A revoked
+//!   installation then takes no desired-state change (`DEP_ARTIFACT_REVOKED`): its version-4 record has no desired
+//!   state to change.
 //! - **The floor at create**: a release whose manifest `security_version` is below the highest floor in scope
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
@@ -1280,6 +1283,77 @@ fn reconcile_after_append(p: &PackageHost) {
     p.request_provider_reconcile();
 }
 
+/// A committed revoke of an instance the provider set does not supervise (authn-reference today; XO ruling of
+/// 11 November 2026, the fail-closed HIGH on S2.2 M3): its `UnitControl Stop` bound to the revoked record's `seq` is
+/// sent now, never left to the next agent start. The request is the agent-start one: [`super::unit_requests::route`]
+/// over the current journal, keeping only this instance's `Stop` bound to `seq`, sent by
+/// [`super::unit_requests::run_bound`] on its own thread. No session, so no mode: it is a cancel, sent at once. A
+/// supervised instance gets nothing here (`route` leaves it to the provider set), nor does one whose deciding record
+/// is no longer `seq`. The request is sent under the helper queue's lock, the one `helper::submit` takes, so it never
+/// sits beside another producer's request. A journal that cannot say which instances it decides, or a queue that does
+/// not lock, sends nothing (fail closed; the next agent start's `route` stops it).
+fn stop_unsupervised(p: &PackageHost, instance: HostedInstance, seq: u64) {
+    let read = p.install_txn(|t| {
+        let (_, bound) = super::unit_requests::route(Vec::new(), &*t.journal).map_err(|why| {
+            tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq, reason = %why,
+                "installations: which providers the host journal decides is unknown; the revoked provider is not stopped now");
+            err::ERR_DEPENDENCY_UNAVAILABLE
+        })?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        // SEAM-16 INV-EXT-13: exactly this revoke's Stop, bound to the revoked record while it decides (A2)
+        let bound: Vec<_> = bound
+            .into_iter()
+            .filter(|(row, op, _, s)| {
+                row.instance == instance.as_str() && *op == UnitOp::Stop && *s == seq
+            })
+            .collect();
+        Ok((bound, node, t.mode.epoch))
+    });
+    let (bound, node, epoch) = match read {
+        Ok(r) => r,
+        Err(code) => {
+            tracing::warn!(f.instance = instance.as_str(), f.journal_seq = seq, f.dep_code = %name(code),
+                "installations: the revoked provider's stop was not sent; the next agent start sends it");
+            return;
+        }
+    };
+    if bound.is_empty() {
+        return;
+    }
+    let (queue, results, wait) = p.helper();
+    let producer = super::unit_requests::Producer {
+        queue: queue.to_owned(),
+        results: results.to_owned(),
+        node,
+        wait,
+        retry: super::unit_requests::RETRY_PAUSE,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("revoke-unit-stop".into())
+        .spawn(move || {
+            // the lock `helper::submit` holds: one request in the helper queue at a time, for every producer
+            let lock = std::fs::File::open(&producer.queue).and_then(|f| f.lock().map(|()| f));
+            let Ok(_lock) = lock else {
+                tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq,
+                    "installations: the helper queue does not lock; the revoked provider's stop was not sent");
+                return;
+            };
+            drop(super::unit_requests::run_bound(
+                &producer,
+                &bound,
+                Some(epoch),
+            ));
+        });
+    if let Err(e) = spawned {
+        tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq, error = %e,
+            "installations: the revoked provider's stop thread did not start; the next agent start sends it");
+    }
+}
+
 /// The 200 body of a removal: the record at frame `at` of `records` (the removal record), the state it removed
 /// from (the installation's record before it) and the revision it made.
 fn removed_body(
@@ -1531,6 +1605,7 @@ async fn revoke_route<S: AsyncRead + Unpin>(
             // the reconcile that stops the provider by it runs at the ticker's next tick
             if let Some(h) = h {
                 p.note_revoke(h.instance.as_str(), h.seq, h.mode);
+                stop_unsupervised(p, h.instance, h.seq);
             }
             reconcile_after_append(p);
             Answer::Located(202, body, location)

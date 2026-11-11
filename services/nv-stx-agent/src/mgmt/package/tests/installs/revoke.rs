@@ -1600,3 +1600,107 @@ fn a_revoke_alone_stops_the_running_provider() {
     provider.finish();
     drop(helper);
 }
+
+/// The XO's ruling of 11 November 2026 (the fail-closed HIGH on M3), DENY half: a revoked instance the provider set
+/// does not supervise is stopped at revoke time, never only at the next agent start. authn-reference is installed and
+/// started (its `UnitControl Start` bound to its `active` record) in a provider set wired as `lifecycle/serve.rs` wires
+/// the agent's (its own stopper, the restart ticker at a 50 ms tick), then revoked through the route in the default
+/// `drain` mode, which does not apply (no session). With no agent restart and no manual reconcile, within 2 s the
+/// helper gets exactly one more request: the `UnitControl Stop` of `nv-stx-provider@authn-reference.socket` bound to
+/// the revoked record's seq, with the installed release as `expected_release`, under the persisted epoch; nothing more
+/// after a further 500 ms.
+#[test]
+fn a_revoked_unsupervised_unit_is_stopped_at_revoke_time() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-revoke-unsupervised");
+    let a = stage_provider(&d.0, &manifest("authn", 5), "nv-stx-fixture", "0.5.0");
+    crate::release::tests::lay_out(&d.0, &[]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let (dir, uid) = (d.0.clone(), fs::metadata(&d.0).unwrap().uid());
+    let set = Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(50)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.set_stopper(crate::mgmt::installations::stopper(&p));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(&p),
+    );
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let id = install(&h, &admin, KEY, &a, "authn-reference", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let active = latest_seq_of(&h, &id);
+    assert_eq!(unit_ops(&helper)[2], Some((Start, active)));
+    let t0 = std::time::Instant::now();
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    let revoked = latest_seq_of(&h, &id);
+    assert!(revoked > active);
+    let until = t0 + Duration::from_secs(2);
+    while helper.verbs().len() < 4 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, active)), Some((Stop, revoked))],
+        "no Stop bound to the revoked seq within 2 s of the revoke, with no restart"
+    );
+    let stop = helper.seen.lock().unwrap()[3].clone();
+    match &stop.action {
+        HelperAction::UnitControl {
+            unit,
+            expected_release,
+            instance_token,
+            ..
+        } => {
+            assert_eq!(unit.as_str(), "nv-stx-provider@authn-reference.socket");
+            assert_eq!(*expected_release, a);
+            assert_eq!(*instance_token, None);
+        }
+        other => panic!("not a UnitControl: {other:?}"),
+    }
+    // the same epoch and node as the install's own Start (the store's request path)
+    let start = helper.seen.lock().unwrap()[2].clone();
+    assert_eq!(
+        (stop.expected_development_epoch, stop.node_id),
+        (start.expected_development_epoch, start.node_id)
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(helper.verbs().len(), 4, "exactly one Stop per revoke");
+    set.stop_all();
+    drop(helper);
+}
+
+/// ALLOW half (no regression): a supervised provider's revoke stays the provider set's. cp-023, running with the deaf
+/// provider, is revoked in `drain` mode with a 600 ms grace; the set's stopper takes the one Stop, bound to the revoked
+/// seq, after the grace, and the revoke-time path sends none (`route` leaves a supervised instance to the set): the
+/// helper sees exactly the install's verbs, cp-023's Start and that one Stop, also 500 ms later. The `cancel` half is
+/// `a_revoke_alone_stops_the_running_provider`'s exact four requests.
+#[test]
+fn a_supervised_revoke_sends_no_route_stop() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let (d, a, _next, h, p, set, log, provider) =
+        preempt_bed("install-revoke-supervised", Duration::from_millis(600));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_admin, a_active, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    assert_eq!(helper.verbs_after(4).len(), 4);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, a_active)), Some((Stop, revoked))],
+        "one Stop, the provider set's"
+    );
+    let stops = log.lock().unwrap().clone();
+    assert_eq!(stops.len(), 1, "the set's stopper took the one Stop");
+    assert_eq!(stops[0].0, revoked);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
