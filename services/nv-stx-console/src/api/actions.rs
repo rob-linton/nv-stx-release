@@ -146,6 +146,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
     // WP-D3-29 task 2 slice 2: import by reference (§11 `S/plugin-packages` POST); not a read
     row("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
+    // slice 3a: the caller's own import operation; the only console operations are imports, so the import action
+    row("GET", "/v1/operations/*", PACKAGES_IMPORT, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -434,6 +436,7 @@ mod tests {
             false,
         ),
         ("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
+        ("GET", "/v1/operations/op_x", PACKAGES_IMPORT, false),
         (
             "POST",
             "/v1/system/console-administrators",

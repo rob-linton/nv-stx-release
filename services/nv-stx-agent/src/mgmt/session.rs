@@ -565,6 +565,8 @@ async fn route<S: AsyncRead + Unpin>(
         || super::installations::is_item_route(&head.method, &head.target)
         // S2.2 task 5d-a: and its removal
         || super::installations::is_delete_route(&head.method, &head.target)
+        // the revoke writer: and its revoke
+        || super::installations::is_revoke_route(&head.method, &head.target)
     {
         return super::installations::route(s, head, &session, host).await;
     }

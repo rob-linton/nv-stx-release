@@ -1754,5 +1754,143 @@ fn inproc_rotate_deny_role_foreign_unknown_no_successor_and_no_active_then_prese
     assert_eq!(bed.rec_opt(scope_a(), kid_a(), 4), None);
 }
 
+// ---- op 0x0228 GetKey ----------------------------------------------------------------------------------------
+
+impl Bed {
+    /// Handles a `GetKey` of `kid` above `after` for `ctx`, sealed as `verify_admin_request` would seal it.
+    fn get_key(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        after: u64,
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let op = GetKeyOp {
+            key_id: kid,
+            after_version: after,
+        };
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce);
+        handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
+    }
+
+    /// Every version record of both lineages, the oracle that a read changed nothing.
+    fn all_versions(&self) -> Vec<Option<KeyVersionRecord>> {
+        (1..=4)
+            .map(|n| self.rec_opt(scope_a(), kid_a(), n))
+            .chain((1..=3).map(|n| self.rec_opt(scope_b(), kid_b(), n)))
+            .collect()
+    }
+}
+
+/// ALLOW (SEAM-22 §3.19 op 0x0228, read-only): a key admin of namespace A reads `kid_a` (v1 `Retired`, v2 `Revoked`,
+/// v3 `Active`), whole and from `after_version` 2. No version record changes; the read's admitted nonce is persisted
+/// (SEAM-14 OD-AUZ-27). The wire answer carries the §3.7 codes and passes the strict decode.
+#[test]
+fn inproc_get_key_a_key_admin_reads_the_lineage_and_writes_only_its_nonce() {
+    let mut bed = Bed::new("get-key-allow");
+    let before = bed.all_versions();
+    let ctx = bed.ctx(requester(), 3, T0);
+    let nonce = bed.admitted(&ctx, u64::MAX);
+    let AdminOutcome::Key(view) = bed.get_key(&ctx, kid_a(), 0).unwrap() else {
+        panic!("not a key view");
+    };
+    assert_eq!(
+        view,
+        KeyView {
+            key_id: kid_a(),
+            current_active: Some(v(3)),
+            next_version: v(4),
+            versions: vec![
+                (v(1), KeyVersionState::Retired),
+                (v(2), KeyVersionState::Revoked),
+                (v(3), KeyVersionState::Active),
+            ],
+            more: false,
+        }
+    );
+    let (_, live) = replay_state(&bed);
+    assert!(
+        live.contains(&(nonce.nonce, u64::MAX)),
+        "its nonce is on disk"
+    );
+    let answer = view.answer();
+    let states: Vec<u32> = answer.versions.iter().map(|i| i.state).collect();
+    assert_eq!(states, vec![3, 4, 1]);
+    use nv_stx_kms_proto::admin::{Body as _, GetKeyAnswer};
+    let bytes = answer.encode_body().unwrap();
+    assert_eq!(GetKeyAnswer::decode_body(&bytes).unwrap(), answer);
+
+    let ctx = bed.ctx(requester(), 3, T0);
+    let AdminOutcome::Key(page) = bed.get_key(&ctx, kid_a(), 2).unwrap() else {
+        panic!("not a key view");
+    };
+    assert_eq!(page.versions, vec![(v(3), KeyVersionState::Active)]);
+    assert!(!page.more);
+    assert_eq!(bed.all_versions(), before, "a read changes no version");
+}
+
+/// DENY (SEAM-22 INV-KMS-22; SEAM-14 INV-AUZ-15), each paired with the PRESERVE read that follows on the same bed:
+/// - a caller without `namespace.key-admin` (here `read-only`) is `AUZ_DENIED`;
+/// - namespace B's lineage, named from namespace A, is `AUZ_NOT_FOUND`, the same refusal as an unknown lineage.
+#[test]
+fn inproc_get_key_deny_role_foreign_and_unknown_then_preserve() {
+    let mut bed = Bed::new("get-key-deny");
+    let before = bed.all_versions();
+    let mut read_only = bed.ctx(requester(), 3, T0);
+    read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
+    assert_eq!(
+        bed.get_key(&read_only, kid_a(), 0),
+        Err(AdminRefusal::Denied)
+    );
+    let ctx = bed.ctx(requester(), 3, T0);
+    let foreign = bed.get_key(&ctx, kid_b(), 0).unwrap_err();
+    let ctx = bed.ctx(requester(), 3, T0);
+    let unknown = bed
+        .get_key(&ctx, KeyId::from_bytes(id16(0x5e)).unwrap(), 0)
+        .unwrap_err();
+    assert_eq!(foreign, AdminRefusal::NotFound);
+    assert_eq!(foreign, unknown);
+    assert_eq!(bed.all_versions(), before);
+
+    // PRESERVE: the legitimate read on the same bed
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert!(matches!(
+        bed.get_key(&ctx, kid_a(), 0),
+        Ok(AdminOutcome::Key(KeyView { versions, .. })) if versions.len() == 3
+    ));
+}
+
+/// Paging (the store read under a small page): two versions and `more`, then the rest from the last one listed, and
+/// an `after_version` at or past the end lists nothing (`u64::MAX` included, no overflow).
+#[test]
+fn inproc_get_key_pages_by_after_version() {
+    let bed = Bed::new("get-key-page");
+    let read = |after: u64| {
+        let ctx = bed.ctx(requester(), 3, T0);
+        let nonce = bed.admitted(&ctx, u64::MAX);
+        bed.store()
+            .read_key_admitted::<AdminRefusal>(&ctx.entry, &scope_a(), &kid_a(), after, 2, &nonce)
+            .unwrap()
+    };
+    let first = read(0);
+    let got: Vec<u64> = first
+        .versions
+        .iter()
+        .map(|r| r.key.version().get())
+        .collect();
+    assert_eq!((got, first.more), (vec![1, 2], true));
+    let rest = read(2);
+    let got: Vec<u64> = rest
+        .versions
+        .iter()
+        .map(|r| r.key.version().get())
+        .collect();
+    assert_eq!((got, rest.more), (vec![3], false));
+    for after in [3, 4, u64::MAX] {
+        let past = read(after);
+        assert!(past.versions.is_empty() && !past.more, "after {after}");
+    }
+}
+
 /// `verify_admin_request` (slice 3a), on this module's store fixtures.
 mod wire;

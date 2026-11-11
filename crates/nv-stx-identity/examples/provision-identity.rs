@@ -10,12 +10,12 @@
 //!   --pki <new dir> --trust-domain <prod|dev-…> --cluster-id <32 hex> --now-ms "$(date +%s%3N)"
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- issue \
 //!   --pki <dir> --role <lb|storage> --node <nd_…> --key-store <dir> --out <new dir> --now-ms "$(date +%s%3N)" \
-//!   [--key-name service] [--ttl-s 86400]
+//!   [--key-name <storage-service|service>] [--ttl-s 86400]
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- sign-catalog \
 //!   --pki <dir> --catalog <catalog.json> --generation <n> --out <new file>
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- ring \
 //!   --pki <dir> --identity <issue's --out> --key-store <dir> --purpose <s3-credential-seal|cp019-token-root> \
-//!   --generation <n> --out-file <new file> --now-ms "$(date +%s%3N)" [--key-name service] \
+//!   --generation <n> --out-file <new file> --now-ms "$(date +%s%3N)" [--key-name storage-service] \
 //!   [--ring-key-name ring-recipient] [--key-id 1] [--ttl-s 604800]
 //! cargo run -p nv-stx-identity --features bed-files,endpoint --example provision-identity -- endpoint-ca \
 //!   --ca <new dir> --now-ms "$(date +%s%3N)"
@@ -29,6 +29,10 @@
 //!   and writes `endpoint-ca.p8`, `endpoint-ca.der`, `endpoint-ca.pem` and `endpoint-ca-pin.hex`. `endpoint` generates
 //!   key `--key-name` in the key store, issues a serverAuth leaf naming `--alias`, writes `endpoint-ca.pem` and
 //!   `endpoint-chain.pem` into `--out`, and loads them with `endpoint::EndpointResolver::load` before it returns.
+//!
+//! - The default `--key-name` of `issue` is the name the role's service loads: `storage-service` for storage
+//!   (nv-stx-storage's acceptor `KEY_NAME`) and `service` for lb (nv-stx-lb's `SERVICE_KEY_NAME`), so a default issue
+//!   is loadable as is. `ring` serves storage only and defaults to `storage-service`.
 //!
 //! - `init` writes `root.p8`, `root.der`, `svc-ca.p8`, `svc-ca.der`, `member.p8` and `member.der`. It also writes
 //!   `trust-bundle.cbor` (generation 1, planes `svc` and `meta`, the member with `admission-sign` and `feed-sign`) and
@@ -74,7 +78,7 @@
 //!
 //! ```text
 //! provision-identity issue --plane meta --pki <dir> --identity <storage issue --out> --key-store <dir> \
-//!   --out <new dir> --now-ms <ms> [--key-name service] [--ttl-s 86400]
+//!   --out <new dir> --now-ms <ms> [--key-name storage-service] [--ttl-s 86400]
 //! provision-identity issue --plane meta --server <metadata-pd|metadata-tikv> --pki <dir> --node <nd_…> \
 //!   --out <new dir> --now-ms <ms> (--ip <addr> | --dns <name>)… [--ttl-s 86400]
 //! ```
@@ -315,6 +319,14 @@ fn init(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// The key name `role`'s service loads from its key store (storage: `storage-service`; lb: `service`).
+fn default_key_name(role: ServiceRole) -> &'static str {
+    match role {
+        ServiceRole::Storage => "storage-service",
+        _ => "service",
+    }
+}
+
 /// `issue --plane <svc|meta>`: `svc` is [`issue`], `meta` is [`issue_meta`].
 fn issue_plane(f: &[(String, String)]) -> Result<(), String> {
     match get(f, "--plane")? {
@@ -456,7 +468,10 @@ fn issue_meta(f: &[(String, String)]) -> Result<(), String> {
             trust_bundle: ident.join("trust-bundle.cbor"),
             service_cert_chain: ident.join("chain.pem"),
             key_store: PathBuf::from(get(f, "--key-store")?),
-            key_name: get(f, "--key-name").unwrap_or("service").to_owned(),
+            // the storage service key's default name, as `issue` and `ring` (nv-stx-storage's acceptor KEY_NAME)
+            key_name: get(f, "--key-name")
+                .unwrap_or_else(|_| default_key_name(ServiceRole::Storage))
+                .to_owned(),
             admission_result: ident.join("admission.cbor"),
             min_bundle_generation: 0,
         };
@@ -553,7 +568,9 @@ fn issue(f: &[(String, String)]) -> Result<(), String> {
     let now_ms: u64 = get(f, "--now-ms")?
         .parse()
         .map_err(|_| "--now-ms: a number")?;
-    let key_name = get(f, "--key-name").unwrap_or("service").to_owned();
+    let key_name = get(f, "--key-name")
+        .unwrap_or_else(|_| default_key_name(role))
+        .to_owned();
     let ttl_s: u64 = match get(f, "--ttl-s") {
         Ok(v) => v.parse().map_err(|_| "--ttl-s: a number")?,
         Err(_) => 86_400,
@@ -784,7 +801,7 @@ fn ring(f: &[(String, String)]) -> Result<(), String> {
     let key_id =
         u32::try_from(num("--key-id", Some(1))?).map_err(|_| "--key-id: a u32".to_owned())?;
     let ttl_s = num("--ttl-s", Some(7 * 86_400))?;
-    let key_name = get(f, "--key-name").unwrap_or("service").to_owned();
+    let key_name = get(f, "--key-name").unwrap_or("storage-service").to_owned();
     let ring_key_name = get(f, "--ring-key-name")
         .unwrap_or("ring-recipient")
         .to_owned();
@@ -1094,7 +1111,8 @@ mod tests {
             trust_bundle: dir.join("id-storage/trust-bundle.cbor"),
             service_cert_chain: dir.join("id-storage/chain.pem"),
             key_store: dir.join("keys-storage"),
-            key_name: "service".to_owned(),
+            // issue's default key name for storage, the one nv-stx-storage loads
+            key_name: "storage-service".to_owned(),
             admission_result: dir.join("id-storage/admission.cbor"),
             min_bundle_generation: 1,
         };
@@ -1339,12 +1357,29 @@ mod tests {
             trust_bundle: dir.join("out-storage/trust-bundle.cbor"),
             service_cert_chain: dir.join("out-storage/chain.pem"),
             key_store: dir.join("keys-storage"),
-            key_name: "service".to_owned(),
+            // the name nv-stx-storage loads (its acceptor's KEY_NAME), the tool's default for storage
+            key_name: "storage-service".to_owned(),
             admission_result: dir.join("out-storage/admission.cbor"),
             min_bundle_generation: 1,
         };
         load(&src, ServiceRole::Storage, 1_800_000_000_000).unwrap();
         assert!(load(&src, ServiceRole::Lb, 1_800_000_000_000).is_err());
+        // DENY: the store holds no `service` key for storage, so the old shared default would not load
+        let old = ServiceIdentitySource {
+            key_name: "service".to_owned(),
+            ..src.clone()
+        };
+        assert!(load(&old, ServiceRole::Storage, 1_800_000_000_000).is_err());
+        // ALLOW: lb's default stays `service`, the name nv-stx-lb loads
+        let lb = ServiceIdentitySource {
+            trust_bundle: dir.join("out-lb/trust-bundle.cbor"),
+            service_cert_chain: dir.join("out-lb/chain.pem"),
+            key_store: dir.join("keys-lb"),
+            key_name: "service".to_owned(),
+            admission_result: dir.join("out-lb/admission.cbor"),
+            ..src
+        };
+        load(&lb, ServiceRole::Lb, 1_800_000_000_000).unwrap();
         // (S1.23 P6) sign-catalog: the output verifies under the root pin and holds the file byte for byte; a second
         // run into the same output refuses
         let doc = dir.join("catalog.json");
@@ -1396,7 +1431,7 @@ mod tests {
             ])
         };
         // DENY: the ring key is never the service key
-        assert!(ring(&ring_args("1", "ring-svc.cose", "service")).is_err());
+        assert!(ring(&ring_args("1", "ring-svc.cose", "storage-service")).is_err());
         assert!(!dir.join("ring-svc.cose").exists());
         ring(&ring_args("2", "ring-2.cose", "ring-recipient")).unwrap();
         assert!(
@@ -1428,7 +1463,7 @@ mod tests {
             install("ring-1.cose", "ring-recipient").unwrap_err().code(),
             IdCode::FloorRollback
         );
-        assert!(install("ring-2.cose", "service").is_err());
+        assert!(install("ring-2.cose", "storage-service").is_err());
         assert!(install("absent.cose", "ring-recipient").is_err());
         std::os::unix::fs::symlink(dir.join("ring-2.cose"), dir.join("link.cose")).unwrap();
         assert!(install("link.cose", "ring-recipient").is_err());
@@ -1491,6 +1526,7 @@ mod tests {
             trust_bundle: dir.join("out-lb/trust-bundle.cbor"),
             service_cert_chain: dir.join("out-lb/chain.pem"),
             key_store: dir.join("keys-lb"),
+            key_name: "service".to_owned(),
             admission_result: dir.join("out-lb/admission.cbor"),
             ..src.clone()
         };
