@@ -580,6 +580,7 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
     /// S6.20 E3b-3: the T1 reserve check the early answer re-runs immediately before the carrier's flush
     /// ([`Self::set_reserve_check`]); `None`: none (no reserve configured).
+    #[cfg(feature = "data-path")]
     reserve: Option<super::audit_reserve::ReserveCheck>,
     /// S6.20 E3b-3: the re-check found the reserve Unknown: the early answer is sent only after its publication
     /// ([`Self::publish_before_answer`]), never one-sync.
@@ -778,6 +779,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             deferring: false,
             #[cfg(feature = "data-path")]
             deferred: None,
+            #[cfg(feature = "data-path")]
             reserve: None,
             publish_first: false,
             #[cfg(feature = "data-path")]
@@ -2046,6 +2048,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 
     /// S6.20 E3b-3: the T1 reserve check the early answer re-runs just before the carrier's flush
     /// (`route_put::bench_permit` set it after the check before the place passed).
+    #[cfg(feature = "data-path")]
     pub(crate) fn set_reserve_check(&mut self, check: Option<super::audit_reserve::ReserveCheck>) {
         self.reserve = check;
     }
