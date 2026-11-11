@@ -20,6 +20,10 @@
 //! session or owner that changed since is refused (§3.9 rows 4-8). Nothing here draws randomness: the acquire's
 //! session is the caller's.
 //!
+//! S6.25 slice 2b: with a [`WindowGuard`] (more than one storage node), the same transaction also reads the other
+//! nodes' NodeWindow `0x1B` rows locked and refuses while one lists the bucket, so a lock change never overtakes another
+//! node's answered, unpublished one-sync PUT.
+//!
 //! Slice 3 step 2: every state or ownership change also writes its `lock.changed` outbox event and its T1
 //! `lk.writer_lock.*` audit record in the same transaction ([`super::writer_lock_events`]); a heartbeat writes neither.
 //!
@@ -36,9 +40,10 @@ use nv_stx_locks::writer::{
 };
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, NamespaceFenceKey,
-    ObjectHeadKey, ScopePurpose, TxnOptions, WriterLockKey, WriterLockStateIndexKey,
+    NodeWindowKey, ObjectHeadKey, ScopePurpose, TxnOptions, WriterLockKey, WriterLockStateIndexKey,
 };
 use nv_stx_metadata::records::namespace_fence::NamespaceFence;
+use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{
     EntryKind, MarkerOutcome, ObjectHead, PublicationMarker,
@@ -50,7 +55,9 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{
     FencingCounter, LockPolicyGeneration, LockTokenKeyGeneration, NamespaceEpoch,
 };
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, LockSessionId, PrincipalId};
+use nv_stx_types::id::{
+    BucketId, CommitId, InternalGenerationId, LockSessionId, NodeId, PrincipalId,
+};
 use nv_stx_types::name::ObjectKey;
 
 use super::publication::{PUBLISH_CONFLICT_RETRIES, bucket_accepts_writes};
@@ -68,8 +75,9 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
 
-/// One lock operation on `(bucket, key)` in the context's namespace.
-#[derive(Debug)]
+/// One lock operation on `(bucket, key)` in the context's namespace. `Copy`: storage re-issues it with a
+/// [`WindowGuard`] borrowed for one call.
+#[derive(Clone, Copy, Debug)]
 pub struct LockRequest<'a> {
     /// The kernel-minted context (its scope, bucket and namespace epoch).
     pub ctx: &'a RequestContext,
@@ -91,6 +99,28 @@ pub struct LockRequest<'a> {
     pub occurred_at_ns: i64,
     /// The IDs of the change's `lock.changed` and `audit.required` events (slice 3 step 2), kernel-minted by the caller.
     pub events: LockEventIds,
+    /// S6.25 slice 2b: the other storage nodes whose one-sync windows this change must not overtake ([`WindowGuard`]).
+    /// `None` (one storage node, no window, or a heartbeat): no window row is read, today's transaction exactly.
+    pub window: Option<WindowGuard<'a>>,
+}
+
+/// S6.25 slice 2b (q90 #1830 review M2 shape, as DeleteBucket's `delete_bucket_fenced`): the lock transaction reads
+/// every other holder's NodeWindow `0x1B` row locked, absent rows included, and refuses with nothing written while one
+/// lists the request's bucket.
+///
+/// Why it is sound: a node lists a bucket in a committed row before it takes the order TSO `T` of a one-sync PUT there,
+/// and that PUT reads its permit view at `T` (`nv-stx-storage`, `BenchPut::start` then `view_for_put`). So a PUT another
+/// node answers is listed in a row this transaction reads (refused here), or its listing write meets this transaction's
+/// lock on the row (a conflict, retried), or it is listed after this commit, so its view is read after the lock and
+/// sees it (`KeyLock::Refuses`, the normal path). The rule is "lists", not `NodeWindow::holds` at the start timestamp:
+/// CP-019's later locking reads return the newest row (a fresh `for_update_ts`), and a newer row that is settled past
+/// the start timestamp can still list the bucket for a PUT whose view is read before this commit.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowGuard<'a> {
+    /// This node: its own row is never read (its answered PUTs are the caller's local fence).
+    pub own: NodeId,
+    /// The other storage nodes the bed names as record holders.
+    pub others: &'a [NodeId],
 }
 
 /// Which transition, with what it needs.
@@ -172,6 +202,8 @@ pub struct LockOutcome {
 /// - The transition's refusal (`LK_LOCK_HELD`, `LK_LOCK_ORPHANED`, `LK_LOCK_RECOVERY_BLOCKED`, `LK_FENCED`,
 ///   `LK_UNSUPPORTED_RECORD`), with nothing written.
 /// - `LK_FENCED` for a heartbeat or release of a key with no lock record.
+/// - `MD_AUTHORITY_UNAVAILABLE` (retryable, nothing written): with a [`WindowGuard`], another node's window row lists
+///   the bucket.
 /// - A stored record that does not decode keeps its MD class; any other store error unchanged.
 pub async fn writer_lock<Md: MetadataAuthority>(
     md: &Md,
@@ -259,6 +291,9 @@ async fn attempt<T: GuardedTxn + Send>(
         return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
     }
     bucket_accepts_writes(bucket.as_ref())?;
+    if let Some(w) = req.window {
+        windows_clear(txn, req.bucket, w).await?;
+    }
     // SEAM-06 INV-LK-04: the lock record read inside the transaction, locked, never from a cache
     let stored = txn.get_for_update::<WriterLock>(&lock_key).await?;
     let existing = stored
@@ -411,6 +446,41 @@ async fn attempt<T: GuardedTxn + Send>(
         txn.emit_all(evs).await?;
     }
     Ok((t.record, true))
+}
+
+/// [`WindowGuard`]'s check: the other holders' rows read locked in one batch (absent rows included, so a concurrent first
+/// listing conflicts), and `MD_AUTHORITY_UNAVAILABLE` (retryable, nothing written) when one lists `bucket`.
+async fn windows_clear<T: GuardedTxn + Send>(
+    txn: &mut T,
+    bucket: BucketId,
+    w: WindowGuard<'_>,
+) -> Result<(), NvStxError> {
+    let keys: Vec<NodeWindowKey> = w
+        .others
+        .iter()
+        .filter(|n| **n != w.own)
+        .map(|n| NodeWindowKey { node: *n })
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock change: its listing is read here
+    // under lock, inside the lock transaction, never from the barrier's earlier read
+    let rows = txn.get_many::<NodeWindow>(&keys, true).await?;
+    let listing = rows
+        .iter()
+        .flatten()
+        .filter(|r| r.record.lists(bucket.as_bytes()))
+        .count();
+    if listing > 0 {
+        tracing::info!(
+            listing_nodes = listing,
+            holders = keys.len(),
+            "io.writer_lock: another node's one-sync window lists the bucket; the lock change is refused (retryable)"
+        );
+        return Err(refuse(md::MD_AUTHORITY_UNAVAILABLE));
+    }
+    Ok(())
 }
 
 /// SEAM-06 §3.11 steps 2-4 at the use site (slice 3; nv-stx5's interim OK of 9 November 2026): an active lock is

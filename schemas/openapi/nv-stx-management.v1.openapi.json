@@ -444,6 +444,32 @@
         ],
         "type": "object"
       },
+      "InstallationRevoked": {
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations/{installation_id}/revoke (code first): nv-stx-mgmt-api `installation::InstallationRevoked`. The installation, revoked in one host-journal batch with its plugin_installation operation (already succeeded) and its audit record; prior_state is the effective state read in the revoking transaction; revocation_floor the floor its 0x8032 record holds (SEAM-16 §3.3 RevocationFloor)",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "prior_state": {
+            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "type": "string"
+          },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "revocation_floor": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "state": { "enum": ["revoked"], "type": "string" },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": [
+          "installation_id",
+          "state",
+          "prior_state",
+          "revocation_floor",
+          "operation",
+          "revision",
+          "warnings"
+        ],
+        "type": "object"
+      },
       "InstallationView": {
         "additionalProperties": false,
         "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
@@ -460,7 +486,17 @@
           },
           "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "reason": {
+            "description": "A revoked installation's reason, exactly as its revoke received it (0x8032 key 25: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character); absent otherwise, and after its removal",
+            "minLength": 1,
+            "type": "string"
+          },
           "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "revocation_floor": {
+            "description": "A revoked installation's revocation floor (0x8032 key 7, kept by its removal too): a release of its scope installs again only at a manifest security_version at or above it; absent otherwise",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "type": "string"
+          },
           "state": {
             "enum": ["activating", "active", "failed", "removed", "revoked"],
             "type": "string"
@@ -1186,6 +1222,16 @@
           "version": { "type": "string" }
         },
         "required": ["package_id", "release_id", "version"],
+        "type": "object"
+      },
+      "RevokeRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations/{installation_id}/revoke, v1 (SEAM-17 §3.14.3 RevokeRequest; code first): nv-stx-mgmt-api `installation::RevokeRequest`. reason is required: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key (a PEM line, an nvx1 token prefix, or a word of 43 or more base64 or base64url characters), stored exactly as received in the 0x8032 record and never in the audit stream; otherwise validation_failed naming reason. mode is drain (the default) or cancel, the removal's teardown words; anything else is validation_failed naming mode. It is recorded in the audit details and has no other effect yet (no provider unit is stopped). Unknown members are refused, deadline_s among them, and so is a mode that is not a string",
+        "properties": {
+          "mode": { "enum": ["drain", "cancel"], "type": "string" },
+          "reason": { "minLength": 1, "type": "string" }
+        },
+        "required": ["reason"],
         "type": "object"
       },
       "SearchPage": {
@@ -2843,8 +2889,71 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Record an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; ADMIN §3 L103; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). Only the desired state is recorded: the effective state (activating, active, failed, removed, revoked) follows the provider unit and is never changed here (the unit edge is a later slice). If-Match is required: the installation's revision as its ETag, \"r<n>\" with n the number of its 0x8032 records (GET /v1/system/plugin-installations/{installation_id}); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. While an install of the installation is pending (activating, or its operation not terminal) the PATCH is 409 DEP_GENERATION_CONFLICT. disabled is gated by nothing else (authorization, If-Match and Idempotency-Key only): any state, a revoked installation included. enabled is refused on a revoked installation (403 DEP_ARTIFACT_REVOKED), on a failed one (501 ERR_UNSUPPORTED: the retry edge is a later slice), on a removed or replaced one (ERR_FAILED_PREREQUISITE), and needs its pinned release still staged (ERR_FAILED_PREREQUISITE) and eligible under the node's mode (DEP_DEV_ONLY_ARTIFACT); it keeps the release and its generation. The desired state it already has is an idempotent no-op that journals nothing and answers the operation that set it with the current revision. Otherwise one host-journal batch (the 0x8032 record with the new desired state, payload version 2 when disabled; the plugin_installation operation already succeeded; ext.installation.disabled or ext.installation.enabled, action 74) before the 202, whose revision is the next If-Match. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that created the installation (another binding's is the concealed 404)",
+        "summary": "Record an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; ADMIN §3 L103; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). Only the desired state is recorded: the effective state (activating, active, failed, removed, revoked) follows the provider unit and is never changed here (the unit edge is a later slice). If-Match is required: the installation's revision as its ETag, \"r<n>\" with n the number of its 0x8032 records (GET /v1/system/plugin-installations/{installation_id}); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. While an install of the installation is pending (activating, or its operation not terminal) the PATCH is 409 DEP_GENERATION_CONFLICT. disabled is gated by nothing else (authorization, If-Match and Idempotency-Key only): any state, except a revoked installation whose record carries its revoke reason (0x8032 payload version 4, which holds no desired state: 403 DEP_ARTIFACT_REVOKED, nothing journalled). enabled is refused on a revoked installation (403 DEP_ARTIFACT_REVOKED), on a failed one (501 ERR_UNSUPPORTED: the retry edge is a later slice), on a removed or replaced one (ERR_FAILED_PREREQUISITE), and needs its pinned release still staged (ERR_FAILED_PREREQUISITE) and eligible under the node's mode (DEP_DEV_ONLY_ARTIFACT); it keeps the release and its generation. The desired state it already has is an idempotent no-op that journals nothing and answers the operation that set it with the current revision. Otherwise one host-journal batch (the 0x8032 record with the new desired state, payload version 2 when disabled; the plugin_installation operation already succeeded; ext.installation.disabled or ext.installation.enabled, action 74) before the 202, whose revision is the next If-Match. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that created the installation (another binding's is the concealed 404)",
         "x-nv-stx-action": "mgmt:system.plugin_installations.update",
+        "x-nv-stx-async": "plugin_installation",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/plugin-installations/{installation_id}/revoke": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.plugin_installations.revoke",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RevokeRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationRevoked" } }
+            },
+            "description": "Revoked (or the replay of the same key and body): the installation, state revoked, its prior state, the revocation floor, the plugin_installation operation, the installation's revision and the plugin-change warning",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Revoke an active installation (SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 Active -> Revoked and §3.3 RevocationFloor; code first). v1 body RevokeRequest: reason required (1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key; otherwise 422 MGT_FIELD_INVALID naming reason), mode drain (default) or cancel (otherwise 422 naming mode; recorded in the audit details only: no provider unit is stopped yet); unknown members (deadline_s among them) are 422. No If-Match; Idempotency-Key required, replayed from the journal (the same key with the same reason and mode on the same installation answers the first revoke and writes nothing; any other use is ERR_IDEMPOTENCY_KEY_REUSED). A release whose kept manifest has no readable security_version is refused 422 DEP_MANIFEST_UNKNOWN_REQUIRED with nothing journalled (no floor is guessed). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or a removed ID is the same concealed 404). Revocable: an active installation (desired enabled or disabled) with nothing pending; activating or pending, failed, or already revoked is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. The revocation floor is the revoked release's manifest security_version + 1, raised to the highest floor already recorded for the installation's instance or the release's package and never lowered. One host-journal batch (the 0x8032 version-4 revoked record with the floor as key 7 and the reason as key 25, the plugin_installation operation already succeeded, ext.installation.revoked action 77 with the mode and never the reason) before the 202. A later create of a release in that scope (the same instance, or the same package name) below the floor is 403 DEP_ROLLBACK_REFUSED, after removal too; the revoked digest itself stays 403 DEP_ARTIFACT_REVOKED, and the revoked installation takes no desired-state change (403 DEP_ARTIFACT_REVOKED). GET shows the reason and the floor. The provider unit is not stopped by this slice (the unit edge is a later slice)",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.revoke",
         "x-nv-stx-async": "plugin_installation",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
