@@ -503,6 +503,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_core_plugin_boundary(ws, layers));
     // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open (SEAM-16 CT-EXT-95)
     f.extend(check_cabi_prototype_absent(ws, layers));
+    // 4d''. the mgmt-tls-v1 reporting variant stays test tooling: no product package enables it (S0.19, XO 10 Nov 2026)
+    f.extend(check_mgmt_report_confined(ws));
     // 4d'. the local-development launch is compiled only for nv-stx-plugin (SEAM-16 §3.21; SEAM-01 §3.6, 1.0)
     f.extend(check_local_launch_confined(ws));
     f.extend(check_dev_gate_confined(ws));
@@ -1752,6 +1754,58 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
                 f.err(format!(
                     "SEAM-16 CT-EXT-95: {} feature `{feat}` enables nv-stx-extension/{CABI_PROTOTYPE}; the \
                      provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
+                    p.name
+                ));
+            }
+        }
+    }
+    f
+}
+
+/// The feature of `nv-stx-identity` that compiles `tls::TlsProfile::MgmtTlsV1`, the `mgmt-tls-v1` reporting variant of
+/// `verify_negotiated` (S0.19 CT-ID-27 harness, XO condition of 10 November 2026).
+const MGMT_REPORT: &str = "mgmt-report";
+
+/// S0.19 (XO condition, 10 November 2026): the `mgmt-tls-v1` reporting variant accepts and reports a classical key
+/// exchange, so it is test tooling no product binary may select. No package other than `nv-stx-identity` enables
+/// `nv-stx-identity/mgmt-report` on a normal or build edge, or through any of its own features (`<dep>/mgmt-report` or
+/// `<dep>?/mgmt-report`, whatever the dependency key, so a renamed edge is caught too; no other package has a feature
+/// of that name). A dev-dependency edge is allowed: it never enters a release graph. And no other feature of
+/// `nv-stx-identity` itself chains to `mgmt-report` (a product edge enabling, say, `endpoint` would otherwise pull it
+/// in with no manifest naming it). Its own `[[example]]`/test `required-features` are not features and stay allowed.
+fn check_mgmt_report_confined(ws: &Workspace) -> Findings {
+    let mut f = Findings::default();
+    let forwards = |v: &str| {
+        v.strip_suffix(MGMT_REPORT)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    if let Some(id) = ws.pkgs.get("nv-stx-identity") {
+        for (feat, vals) in id.features.iter().filter(|(k, _)| *k != MGMT_REPORT) {
+            if vals.iter().any(|v| v == MGMT_REPORT || forwards(v)) {
+                f.err(format!(
+                    "S0.19 mgmt-report: nv-stx-identity feature `{feat}` enables {MGMT_REPORT}; the mgmt-tls-v1 \
+                     reporting variant stays a feature of its own, which no other feature enables"
+                ));
+            }
+        }
+    }
+    for p in ws.pkgs.values().filter(|p| p.name != "nv-stx-identity") {
+        if p.deps.iter().any(|d| {
+            d.name == "nv-stx-identity"
+                && d.kind != DepKind::Dev
+                && d.features.iter().any(|x| x == MGMT_REPORT)
+        }) {
+            f.err(format!(
+                "S0.19 mgmt-report: {} enables nv-stx-identity/{MGMT_REPORT} on its dependency edge; the mgmt-tls-v1 \
+                 reporting variant is test tooling (dev-dependencies and nv-stx-identity's own examples only)",
+                p.name
+            ));
+        }
+        for (feat, vals) in &p.features {
+            if vals.iter().any(|v| forwards(v)) {
+                f.err(format!(
+                    "S0.19 mgmt-report: {} feature `{feat}` enables nv-stx-identity/{MGMT_REPORT}; the mgmt-tls-v1 \
+                     reporting variant is test tooling (dev-dependencies and nv-stx-identity's own examples only)",
                     p.name
                 ));
             }
@@ -10687,6 +10741,76 @@ mod tests {
             let f = check_cabi_prototype_absent(&ws(vec![real]), &l);
             assert!(f.ok(), "{name}: {f:?}");
         }
+    }
+
+    /// S0.19 (XO condition, 10 November 2026), DENY: a fixture manifest enabling `nv-stx-identity/mgmt-report` is
+    /// refused on a normal edge, a build edge, a plain, weak or renamed feature forward, and through a chain from
+    /// another nv-stx-identity feature.
+    #[test]
+    fn mgmt_report_enabled_by_a_product_manifest_is_refused() {
+        let edge = ws(vec![test_pkg(
+            "nv-stx-lb",
+            meta(None),
+            &["nv-stx-identity/endpoint,mgmt-report"],
+        )]);
+        let f = check_mgmt_report_confined(&edge);
+        assert!(
+            f.has("S0.19 mgmt-report: nv-stx-lb enables nv-stx-identity/mgmt-report on its dependency edge"),
+            "{f:?}"
+        );
+        let mut build = test_pkg("nv-stx-agent", meta(None), &["nv-stx-identity/mgmt-report"]);
+        build.deps[0].kind = DepKind::Build;
+        let f = check_mgmt_report_confined(&ws(vec![build]));
+        assert!(
+            f.has("S0.19 mgmt-report: nv-stx-agent enables nv-stx-identity/mgmt-report"),
+            "build edge: {f:?}"
+        );
+        for fwd in [
+            "nv-stx-identity/mgmt-report",
+            "nv-stx-identity?/mgmt-report",
+            "id?/mgmt-report",
+        ] {
+            let mut p = test_pkg("nv-stx-storage", meta(None), &["nv-stx-identity"]);
+            p.features.insert("default".into(), vec![fwd.into()]);
+            let f = check_mgmt_report_confined(&ws(vec![p]));
+            assert!(
+                f.has("S0.19 mgmt-report: nv-stx-storage feature `default` enables"),
+                "{fwd}: {f:?}"
+            );
+        }
+        let mut id = service_from_manifest(
+            "nv-stx-identity",
+            include_str!("../../../crates/nv-stx-identity/Cargo.toml"),
+        );
+        id.features
+            .insert("endpoint".into(), vec![MGMT_REPORT.into()]);
+        let lb = test_pkg("nv-stx-lb", meta(None), &["nv-stx-identity/endpoint"]);
+        let f = check_mgmt_report_confined(&ws(vec![id, lb]));
+        assert!(
+            f.has("S0.19 mgmt-report: nv-stx-identity feature `endpoint` enables mgmt-report"),
+            "chain: {f:?}"
+        );
+    }
+
+    /// S0.19 (XO condition, 10 November 2026), ALLOW: the real tree passes (nv-stx-identity declares `mgmt-report`
+    /// and its crypto-probe example requires it), and a dev-dependency edge enabling it is allowed.
+    #[test]
+    fn mgmt_report_real_tree_and_dev_edge_pass() {
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let id = real.pkgs.get("nv-stx-identity").expect("nv-stx-identity");
+        assert!(
+            id.features.contains_key(MGMT_REPORT),
+            "harness: the real feature is parsed"
+        );
+        let f = check_mgmt_report_confined(&real);
+        assert!(f.ok(), "the real tree: {f:?}");
+        let mut dev = test_pkg(
+            "nv-stx-scenarios",
+            meta(None),
+            &["nv-stx-identity/mgmt-report"],
+        );
+        dev.deps[0].kind = DepKind::Dev;
+        assert!(check_mgmt_report_confined(&ws(vec![dev])).ok());
     }
 
     /// CT-WS-60 R1, erasure coding (operator, 3 November 2026: "erasure coding is a plugin"): no EC or Galois-field

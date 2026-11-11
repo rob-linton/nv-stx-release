@@ -16,6 +16,9 @@
 //! The Argon2id lines carry the process peak RSS (`vmhwm_kib`, Linux). Argon2id runs last so that its 64 MiB peak
 //! cannot hide an earlier case.
 //!
+//! The `aes256_kwp_*` and `hkdf_sha384_kwp_ctx_v1_derive` cases price SEAM-15 OD-KEY-11's read-side DEK unwrap
+//! (`aes256-kwp-ctx-v1`, §3.7.3 wrap alg `0x0001`), composed from aws-lc-rs HKDF and AES-KWP as §3.7.3 specifies.
+//!
 //! HPKE has no aws-lc-rs 1.18.2 API. SEAM-13 OD-ID-24 recommends the pinned rustls module
 //! (`aws_lc_rs::hpke::DH_KEM_P256_HKDF_SHA256_AES_256`, base mode), which the `hpke_*` cases measure: single-shot
 //! seal and open of 1 KiB, roughly a secret-ring envelope. The known-answer check opens the first message of the
@@ -40,7 +43,9 @@ use std::time::{Duration, Instant};
 use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, Version};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, ECDH_P256, PrivateKey, X25519};
+use aws_lc_rs::hkdf;
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, ML_KEM_768};
+use aws_lc_rs::key_wrap::{AES_256, AesKek, KeyWrapPadded};
 use aws_lc_rs::rand::SecureRandom;
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1,
@@ -95,6 +100,121 @@ const CRC32C_RFC3720_ONES_KAT: u32 = 0x62a8_ab43;
 const CRC32C_RFC3720_INC_KAT: u32 = 0x46dd_794e;
 /// Fixed public bench password (not a credential).
 const BENCH_PASSWORD: &[u8] = b"nv-stx-bench-password-v1";
+/// SEAM-15 §3.7.3 wrap alg `0x0001` `aes256-kwp-ctx-v1`: `kek' = HKDF-SHA-384(salt = "NVSTX-KEY-WRAP-v1", ikm = wrapping
+/// key, info = WrapContext v1, L = 32)`, `wrapped = AES-256-KWP(kek', DEK)` (40 B for a 32 B DEK). The bench inputs are
+/// fixed public test values: wrapping key 32 x 0x42, a 104-byte context 0x00..=0x67 standing in for a `WrapContext v1`
+/// (same length, so the same cost), DEK 32 x 0x5a. Not a key of any deployment.
+const KWP_CTX_V1_SALT: &[u8] = b"NVSTX-KEY-WRAP-v1";
+const KWP_BENCH_IWK: [u8; 32] = [0x42; 32];
+const KWP_BENCH_DEK: [u8; 32] = [0x5a; 32];
+const WRAP_CONTEXT_V1_LEN: usize = 104;
+/// The 40-byte `aes256-kwp-ctx-v1` wrap of the bench DEK under the bench inputs, computed independently by
+/// `tools/fixture-ref/crypto_bench_kat.py` (Python `cryptography`: OpenSSL HKDF and AES key wrap with padding).
+const KWP_CTX_V1_WRAPPED_KAT: &str =
+    "0308b7571b59a2f487b2a49833c707000c06fcdebacde9dabd69cb8a058eb91dadfa103d844dee99";
+
+/// The bench's stand-in `WrapContext v1` bytes (0x00..=0x67).
+fn kwp_bench_context() -> [u8; WRAP_CONTEXT_V1_LEN] {
+    let mut c = [0u8; WRAP_CONTEXT_V1_LEN];
+    for (i, b) in c.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    c
+}
+
+/// HKDF output length 32 for `aws_lc_rs::hkdf`.
+struct Len32;
+impl hkdf::KeyType for Len32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+/// `kek'` of `aes256-kwp-ctx-v1` for one wrapping key and context.
+fn kwp_ctx_v1_kek(iwk: &[u8; 32], context: &[u8]) -> R<[u8; 32]> {
+    let mut kek = [0u8; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA384, KWP_CTX_V1_SALT)
+        .extract(iwk)
+        .expand(&[context], Len32)
+        .map_err(e2s)?
+        .fill(&mut kek)
+        .map_err(e2s)?;
+    Ok(kek)
+}
+
+/// AES-256-KWP unwrap (SP 800-38F KWP) of `wrapped` under `kek` into `out`; returns the unwrapped length.
+fn kwp_unwrap_into(kek: &[u8; 32], wrapped: &[u8], out: &mut [u8]) -> R<usize> {
+    AesKek::new(&AES_256, kek)
+        .map_err(e2s)?
+        .unwrap_with_padding(wrapped, out)
+        .map(|p| p.len())
+        .map_err(e2s)
+}
+
+/// The full read-side `aes256-kwp-ctx-v1` unwrap: derive `kek'` from the wrapping key and context, then unwrap.
+fn kwp_ctx_v1_unwrap(iwk: &[u8; 32], context: &[u8], wrapped: &[u8]) -> R<[u8; 32]> {
+    let kek = kwp_ctx_v1_kek(iwk, context)?;
+    let mut out = [0u8; 40];
+    let n = kwp_unwrap_into(&kek, wrapped, &mut out)?;
+    let dek: [u8; 32] = out
+        .get(..n)
+        .and_then(|d| d.try_into().ok())
+        .ok_or_else(|| format!("unwrapped {n} bytes, want 32"))?;
+    Ok(dek)
+}
+
+/// `aes256-kwp-ctx-v1` wrap (the KAT's other direction; the bench measures only the read side).
+fn kwp_ctx_v1_wrap(iwk: &[u8; 32], context: &[u8], dek: &[u8]) -> R<Vec<u8>> {
+    let kek = kwp_ctx_v1_kek(iwk, context)?;
+    let mut out = vec![0u8; dek.len() + 16];
+    let n = AesKek::new(&AES_256, &kek)
+        .map_err(e2s)?
+        .wrap_with_padding(dek, &mut out)
+        .map_err(e2s)?
+        .len();
+    out.truncate(n);
+    Ok(out)
+}
+
+fn unhex(s: &str) -> R<Vec<u8>> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            s.get(i..i + 2)
+                .and_then(|b| u8::from_str_radix(b, 16).ok())
+                .ok_or_else(|| "bad hex".to_string())
+        })
+        .collect()
+}
+
+/// The `aes256-kwp-ctx-v1` known answer and its negative twins (KAT list entry `aes256_kwp_ctx_v1`).
+fn kat_kwp_ctx_v1() -> R {
+    let ctx = kwp_bench_context();
+    let want = unhex(KWP_CTX_V1_WRAPPED_KAT)?;
+    ensure(want.len() == 40, "wrapped DEK is 40 B")?;
+    ensure(
+        kwp_ctx_v1_wrap(&KWP_BENCH_IWK, &ctx, &KWP_BENCH_DEK)? == want,
+        "aes256-kwp-ctx-v1 wrap equals the reference",
+    )?;
+    ensure(
+        kwp_ctx_v1_unwrap(&KWP_BENCH_IWK, &ctx, &want)? == KWP_BENCH_DEK,
+        "aes256-kwp-ctx-v1 unwrap returns the DEK",
+    )?;
+    let mut other = ctx;
+    other[0] ^= 1;
+    ensure(
+        kwp_ctx_v1_unwrap(&KWP_BENCH_IWK, &other, &want).is_err(),
+        "negative twin: another context does not unwrap",
+    )?;
+    let mut bad = want.clone();
+    if let Some(b) = bad.last_mut() {
+        *b ^= 1;
+    }
+    ensure(
+        kwp_ctx_v1_unwrap(&KWP_BENCH_IWK, &ctx, &bad).is_err(),
+        "negative twin: a flipped wrapped byte does not unwrap",
+    )
+}
 /// The CFRG HPKE vector for KEM 0x0010 / KDF 0x0001 / AEAD 0x0002, trimmed by `tools/fixture-ref/hpke_ref.py`.
 const HPKE_CFRG_VECTOR: &str =
     include_str!("../tests/vectors/hpke/cfrg-base-p256-sha256-aes256gcm.txt");
@@ -546,7 +666,42 @@ fn kats() -> Vec<(&'static str, R)> {
             )
         })(),
     ));
+
+    out.push(("aes256_kwp_ctx_v1", kat_kwp_ctx_v1()));
     out
+}
+
+/// SEAM-15 OD-KEY-11 (read-side DEK caching in mode 1: cache unwrapped DEKs, or re-unwrap on each read): the cost of
+/// one read-side unwrap of a 40-byte `aes256-kwp-ctx-v1` wrapped DEK, split so the parts can be compared:
+/// - `hkdf_sha384_kwp_ctx_v1_derive`: deriving `kek'` from the wrapping key and the 104-byte context;
+/// - `aes256_kwp_unwrap_dek32`: AES-256-KWP key setup and unwrap under an already derived `kek'`;
+/// - `aes256_kwp_ctx_v1_unwrap_dek32`: both, the whole per-read cost of option (b) (no cache).
+///
+/// Each unwrapped DEK is checked against the known DEK, so a failing unwrap can never be timed as a fast one.
+fn run_kwp_cases(o: &Opts) -> R {
+    let ctx = kwp_bench_context();
+    let wrapped = unhex(KWP_CTX_V1_WRAPPED_KAT)?;
+    measure(o, "hkdf_sha384_kwp_ctx_v1_derive", 0, 20_000, |_| {
+        black_box(kwp_ctx_v1_kek(black_box(&KWP_BENCH_IWK), black_box(&ctx))?);
+        Ok(())
+    })?;
+    let kek = kwp_ctx_v1_kek(&KWP_BENCH_IWK, &ctx)?;
+    let mut out = [0u8; 40];
+    measure(o, "aes256_kwp_unwrap_dek32", 32, 20_000, |_| {
+        let n = kwp_unwrap_into(black_box(&kek), black_box(&wrapped), &mut out)?;
+        ensure(
+            out.get(..n) == Some(&KWP_BENCH_DEK[..]),
+            "unwrapped DEK differs",
+        )
+    })?;
+    measure(o, "aes256_kwp_ctx_v1_unwrap_dek32", 32, 20_000, |_| {
+        let dek = kwp_ctx_v1_unwrap(
+            black_box(&KWP_BENCH_IWK),
+            black_box(&ctx),
+            black_box(&wrapped),
+        )?;
+        ensure(dek == KWP_BENCH_DEK, "unwrapped DEK differs")
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -862,6 +1017,8 @@ fn run_cases(o: &Opts) -> R {
         Ok(())
     })?;
 
+    run_kwp_cases(o)?;
+
     // Argon2id last: its memory peak is reported as the process high-water mark after each case.
     let mut salt = [0u8; 16];
     rng.fill(&mut salt).map_err(e2s)?;
@@ -948,4 +1105,52 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OD-KEY-11 known answer: the aws-lc-rs composition of `aes256-kwp-ctx-v1` equals the independent reference
+    /// (`tools/fixture-ref/crypto_bench_kat.py`, OpenSSL) in both directions, and another context or a flipped wrapped
+    /// byte does not unwrap.
+    #[test]
+    fn od_key_11_kwp_ctx_v1_known_answer() {
+        kat_kwp_ctx_v1().unwrap();
+    }
+
+    /// The new known answer is in the gate list that runs before any measurement (a failing one stops them all).
+    #[test]
+    fn od_key_11_kat_gates_the_measurement() {
+        let kats = kats();
+        let entry = kats
+            .iter()
+            .find(|(n, _)| *n == "aes256_kwp_ctx_v1")
+            .expect("KAT listed");
+        assert!(entry.1.is_ok(), "{:?}", entry.1);
+    }
+
+    /// DENY: the wrap does not open under another wrapping key; PRESERVE: the right key returns the DEK.
+    #[test]
+    fn od_key_11_other_wrapping_key_refused() {
+        let ctx = kwp_bench_context();
+        let wrapped = unhex(KWP_CTX_V1_WRAPPED_KAT).unwrap();
+        assert!(kwp_ctx_v1_unwrap(&[0x43; 32], &ctx, &wrapped).is_err());
+        assert_eq!(
+            kwp_ctx_v1_unwrap(&KWP_BENCH_IWK, &ctx, &wrapped).unwrap(),
+            KWP_BENCH_DEK
+        );
+    }
+
+    /// The three OD-KEY-11 cases run end to end (one quick repetition), each checking the DEK it unwrapped.
+    #[test]
+    fn od_key_11_cases_run() {
+        let o = Opts {
+            reps: 1,
+            quick: true,
+            label: "off-card-reference".into(),
+            sustain: Duration::ZERO,
+        };
+        run_kwp_cases(&o).unwrap();
+    }
 }

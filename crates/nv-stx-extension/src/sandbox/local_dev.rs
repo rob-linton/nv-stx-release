@@ -496,6 +496,8 @@ fn serve_gate(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<
 /// One served `object.committed` event (family minor 1): the worker's `Ack` is `COMMITTED_ACK`; its typed author
 /// error is `COMMITTED_ERROR` with the error's detail as the reason. A body that does not decode, text that is not
 /// UTF-8, a timeout or a dead worker answers no event: `EXT_PROVIDER_UNAVAILABLE`.
+/// (family minor 5) The request's `output_allowed` (tag 6) decodes at the offered minor; the reply never carries an
+/// output, since the local-dev worker proposes none.
 #[cfg(feature = "local-launch")]
 fn serve_committed(
     worker: &mut LocalDevWorker,
@@ -504,7 +506,7 @@ fn serve_committed(
 ) -> Result<Vec<u8>, Served> {
     use nv_stx_extension_api::provider_channel::dev_gate;
     let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
-    let req = dev_gate::decode_committed(body).map_err(|_| Served::BadRequest)?;
+    let req = dev_gate::decode_committed(body, dev_gate::MINOR).map_err(|_| Served::BadRequest)?;
     let mut user_metadata = BTreeMap::new();
     for e in req.user_metadata {
         user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
