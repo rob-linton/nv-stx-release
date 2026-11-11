@@ -1157,6 +1157,7 @@ const K2N3: Genesis = Genesis {
     n: 3,
     store: true,
     revoke_v1: false,
+    software: false,
 };
 
 /// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by

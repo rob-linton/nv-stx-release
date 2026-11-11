@@ -164,10 +164,12 @@ mod bed_source_feature_is_bed_only {
             ("[[example]]", "bed-seed-credential"),
             ("[[example]]", "bed-seed-bucket"),
             ("[[example]]", "bed-seed-binding"),
+            ("[[example]]", "bed-seed-time-policy"),
             ("[[test]]", "bed_seed"),
             ("[[test]]", "bed_seed_bucket"),
             ("[[test]]", "bed_seed_binding"),
             ("[[test]]", "bed_seed_binding_tool"),
+            ("[[test]]", "bed_seed_time_policy_tool"),
         ] {
             let found: Vec<_> = t
                 .iter()

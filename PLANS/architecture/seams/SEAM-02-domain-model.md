@@ -1166,6 +1166,7 @@ capability (INV-DM-10). JSON, profiles and discovery use the `CapabilityId` stri
 | `format.record` | `0x0001` | 1 | PF | initial row [PROPOSED] |
 | `transport.rdma.plaintext` | `0x0002` | 1 | TR | initial row [PROPOSED]; plaintext RDMA declared explicitly [ARCH] (MVP §4 L337) |
 | `crypto.suite.aes-256-gcm` | `0x0003` | 1 | KEY / PF | initial row [PROPOSED] |
+| `md.binding-settings` | `0x0004` | 1 | MD | added with S2.8 C2 [PROPOSED]: SEAM-03 PluginBinding `0x80` field 32 `settings`; the value header requires it exactly when the field is present (owner nv-stx's ruling, 10 November 2026) |
 | further rows | next free code | - | requesting seam | added in the same change as the requesting seam's document |
 
 ### 3.13 The trusted RequestContext
