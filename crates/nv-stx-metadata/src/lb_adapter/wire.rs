@@ -871,11 +871,18 @@ pub fn decode_credential_answer(
         },
         // SEAM-03 INV-MD-34: (0.32) required DM-CBE facts, consumed whole; an absent (empty) field, an unknown code, a
         // trailing byte or a zero TenantId is refused, never defaulted
-        principal_kind: cbe::<PrincipalKind>(
+        // an extension job (WP-D2-05 slice 1) holds no S3 credential: its kind in an answer is refused like an unknown
+        // code, never a principal the lb authorizes
+        principal_kind: match cbe::<PrincipalKind>(
             &w.principal_kind,
             OP_CRED,
             "principal_kind is not one PrincipalKind",
-        )?,
+        )? {
+            PrincipalKind::ExtensionJob => {
+                return Err(reject(OP_CRED, "principal_kind is not one PrincipalKind"));
+            }
+            k => k,
+        },
         principal_home: cbe::<PrincipalHome>(
             &w.principal_home,
             OP_CRED,

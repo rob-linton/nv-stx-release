@@ -326,6 +326,15 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let t = super::spans::Timer::start();
         let out = quota::release(self.0, req).await;
         t.end("cp019.quota_release", out.is_ok());
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = multipart::commit_part_ordered(self.0, req).await;
+        t.end("cp019.commit_part", out.is_ok());
         out
     }
 
@@ -463,6 +472,13 @@ impl Publish for MdBackground {
 
     async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
         self.port().quota_release(req).await
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        self.port().commit_part_ordered(req).await
     }
 
     async fn reconcile(
@@ -887,9 +903,13 @@ where
             // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
             // its place), then the PUT is a key writer on the normal path below (fence: orders after the key's earlier
             // answered publications) and takes two-sync once
+            // q87 MP1: or a part whose upload the view did not find Initiated (or another checksum algorithm): its
+            // two-sync commit refuses it as before (not a pre-TSO head, so not counted as one)
             Early::Normal => {
                 drop(slot);
-                bench.ack.pre_tso_two_sync();
+                if !put.is_part() {
+                    bench.ack.pre_tso_two_sync();
+                }
             }
             // S6.25 slice 1 item 1: a writer lock on the key at this PUT's T; the slot is dropped (nothing published,
             // its place released), then the PUT is a key writer on the normal path below, whose publication guard
@@ -1254,6 +1274,34 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             Err(failure(RpcStatus::Internal, err::ERR_INTERNAL))
         }
     }
+}
+
+/// (WP-D2-05 slice 1) A derived output's ingest (`super::derived`): `body` through the same engine a PutObject's body
+/// takes, as one inline object page (`begin_object`; B4), under `scope` (the kernel's WRITE scope from the job's
+/// placement verdict). Slice 1 publishes inline only, so a body above the inline bound writes no record: the caller
+/// refuses it before this, and `PutReady::inline` is `None` if it ever got here. Kept on the PUT path, the only
+/// storage files that name a write path (`pools::tests::no_write_path_reaches_an_opened_pool`, `tests/q5`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one caller; the engine's begin_object arguments plus the body and its record IDs"
+)]
+pub(crate) async fn ingest_derived<St: EncodedStore>(
+    ctx: &RequestContext,
+    store: &St,
+    scope: StoreScope,
+    put: &PutRequest,
+    limits: &EngineLimits,
+    lease: nv_stx_types::id::StagingLeaseId,
+    body: &[u8],
+    entropy: &mut OsEntropy,
+) -> Result<nv_stx_object_io::pipeline::put::PutReady, NvStxError> {
+    let mut session = nv_stx_object_io::pipeline::put::PutSession::begin_object(
+        ctx, store, scope, put, limits, lease,
+    )?;
+    session
+        .write(body, &mut super::put::Minted(entropy))
+        .await?;
+    session.finish()
 }
 
 /// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: `wall_ns`, an informational

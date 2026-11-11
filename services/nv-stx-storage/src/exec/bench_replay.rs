@@ -820,7 +820,8 @@ fn classify(
         let mut keys = Vec::with_capacity(chunk.len());
         for (i, (m, _)) in chunk.iter().enumerate() {
             let Ok(n) = named(m) else { continue };
-            if !live.buckets.contains_key(&n.bucket) {
+            // q87 MP1: a part's meta is settled by its marker, never by a head (the per-object step)
+            if m.part.is_some() || !live.buckets.contains_key(&n.bucket) {
                 continue;
             }
             at.push(c * FAST_CHUNK + i);
@@ -899,12 +900,29 @@ fn replay_one(
             return Ok(());
         }
     };
-    match decide(
-        m.generation,
-        m.committed_at_ns,
-        port.head(&ctx, n.bucket, &n.key)
-            .map_err(|e| step_failed("head", e))?,
-    ) {
+    // q87 MP1: an UploadPart's meta (v3) is never a version: no head decides it, its marker does (below), and its
+    // publication is the order-ruled part commit (a part whose upload closed meanwhile is an orphan, never visible)
+    let part = match &m.part {
+        None => None,
+        Some(p) => Some(super::bench_ack::JobPart {
+            upload_id: nv_stx_types::id::UploadId::from_bytes(p.upload_id)
+                .map_err(|_| own(integrity()))?,
+            part_number: u16::try_from(p.part_number).map_err(|_| own(integrity()))?,
+            checksum_alg: p.checksum_alg,
+            checksum: (!p.checksum.is_empty()).then(|| p.checksum.clone()),
+        }),
+    };
+    let decision = if part.is_some() {
+        Decision::Publish
+    } else {
+        decide(
+            m.generation,
+            m.committed_at_ns,
+            port.head(&ctx, n.bucket, &n.key)
+                .map_err(|e| step_failed("head", e))?,
+        )
+    };
+    match decision {
         Decision::Current => out.current = out.current.saturating_add(1),
         Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
         Decision::Publish => {
@@ -966,6 +984,7 @@ fn replay_one(
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
+                part,
             };
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {

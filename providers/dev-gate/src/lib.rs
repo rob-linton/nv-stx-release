@@ -33,6 +33,7 @@ use nv_stx_extension_api::provider_channel::dev_gate;
 use nv_stx_extension_api::provider_channel::host::{
     ChannelError, DispatchIds, FamilyRef, HostSession, ProviderExpectation, Timeouts,
 };
+use nv_stx_extension_api::publication::DerivedOutput;
 use nv_stx_types::context::RequestContext;
 
 /// Where the gate is served and what its `HELLO` must pin.
@@ -175,32 +176,37 @@ impl DevGate {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        let reply = self.call(
+        let (reply, _) = self.call(
             operation_id,
             hook,
-            &dev_gate::encode_request(input),
+            |_| dev_gate::encode_request(input),
             deadline,
         )?;
         dev_gate::decode_reply(&reply)
     }
 
     /// Delivers one `object.committed` event (family minor 1), keyed by the PUT's operation ID. The caller sends it
-    /// after the PUT is acknowledged (SEAM-16 INV-EXT-24), so every outcome is only reported: `Ok` is the worker's
-    /// ack, `HookError` its typed author error, and a missing or failed provider is as for [`DevGate::gate`].
+    /// after the PUT is acknowledged (SEAM-16 INV-EXT-24), so every outcome is only reported: `Ok(None)` is the
+    /// worker's ack, `HookError` its typed author error, and a missing or failed provider is as for [`DevGate::gate`].
+    ///
+    /// WP-D2-05 slice 1 (minor 5): `Ok(Some(output))` is an ack carrying one checked derived output, which the caller
+    /// publishes through its `PublicationSink`. The request allows one only when the provider offered minor 5 or above
+    /// (nv-stx6's condition 1: an older provider is never asked, and an output it sends anyway is a broken provider).
     pub fn committed(
         &self,
         operation_id: u128,
         hook: HookId,
         input: dev_gate::CommittedView<'_>,
         deadline: Duration,
-    ) -> Result<(), ExtError> {
-        let reply = self.call(
+    ) -> Result<Option<DerivedOutput>, ExtError> {
+        let allowed = |minor: u32| minor.min(dev_gate::MINOR) >= dev_gate::MINOR_OUTPUT;
+        let (reply, minor) = self.call(
             operation_id,
             hook,
-            &dev_gate::encode_committed(input),
+            |minor| dev_gate::encode_committed(input, allowed(minor)),
             deadline,
         )?;
-        dev_gate::decode_committed_reply(&reply)
+        dev_gate::decode_committed_reply(&reply, allowed(minor), input.key)
     }
 
     /// Runs one `object.pre-publish` gate (family minor 2) on the candidate, keyed by the request's operation ID
@@ -214,10 +220,10 @@ impl DevGate {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
-        let reply = self.call(
+        let (reply, _) = self.call(
             operation_id,
             hook,
-            &dev_gate::encode_candidate(input),
+            |_| dev_gate::encode_candidate(input),
             deadline,
         )?;
         dev_gate::decode_prepublish_reply(&reply)
@@ -236,7 +242,7 @@ impl DevGate {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let body = dev_gate::encode_inspect(input)?;
-        let reply = self.call(operation_id, hook, &body, deadline)?;
+        let (reply, _) = self.call(operation_id, hook, |_| body, deadline)?;
         dev_gate::decode_reply(&reply)
     }
 
@@ -250,18 +256,24 @@ impl DevGate {
         input: PartView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
-        let reply = self.call(operation_id, hook, &dev_gate::encode_part(input), deadline)?;
+        let (reply, _) = self.call(
+            operation_id,
+            hook,
+            |_| dev_gate::encode_part(input),
+            deadline,
+        )?;
         dev_gate::decode_reply(&reply)
     }
 
-    /// One `DISPATCH` of `hook` with `body`; the reply body when the provider answered without a status.
+    /// One `DISPATCH` of `hook` with the body `body` builds for the provider's offered family minor; the reply body
+    /// when the provider answered without a status, and that minor.
     fn call(
         &self,
         operation_id: u128,
         hook: HookId,
-        body: &[u8],
+        body: impl FnOnce(u32) -> Vec<u8>,
         deadline: Duration,
-    ) -> Result<Vec<u8>, ExtError> {
+    ) -> Result<(Vec<u8>, u32), ExtError> {
         let ids = DispatchIds::new(ReconcileRef::Operation { operation_id }, [0; 32])
             .map_err(|e| gate_error(&e))?;
         let mut held = self
@@ -277,8 +289,10 @@ impl DevGate {
             return Err(ExtError::ProviderUnavailable);
         };
         // the provider offers exactly one family, so the negotiated family is index 0
-        match session.dispatch(0, hook.code(), body, deadline, &ids) {
-            Ok(reply) if reply.status_code().is_none() => Ok(reply.body),
+        let minor = session.offered_minor(0).unwrap_or(0);
+        let body = body(minor);
+        match session.dispatch(0, hook.code(), &body, deadline, &ids) {
+            Ok(reply) if reply.status_code().is_none() => Ok((reply.body, minor)),
             // SEAM-16 INV-EXT-18: a provider status is a gate failure, typed when it names how the worker failed
             // (WP-D1-07 task 7); the session stays usable, since the provider answered
             Ok(reply) => Err(status_error(reply.status_code())),
