@@ -327,7 +327,7 @@ mod tests {
                     "code 4 is package.upload's alone: {ops:?}"
                 );
             } else if *code == LOGIN_FAMILY {
-                // SEAM-17 ruling (nv-stx3): 8 covers the two routes that create a session
+                // per the SEAM-17 owner ruling (nv-stx3): 8 covers the two routes that create a session
                 let mut sorted = ops.clone();
                 sorted.sort_unstable();
                 assert_eq!(
