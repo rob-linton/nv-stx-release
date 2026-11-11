@@ -2014,6 +2014,7 @@ dependencies = [
  "http",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-authn-reference",
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
@@ -2707,6 +2708,7 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",

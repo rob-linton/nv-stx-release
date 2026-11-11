@@ -683,7 +683,9 @@ pub(crate) fn refused_event(
 
 fn fold_of(host: &ClaimHost, r: LoginRefusal) -> &Mutex<RefusalFold<Vec<u8>>> {
     match r {
-        LoginRefusal::Failed => &host.recovery.login.failed,
+        // a recovery login never refuses with ProviderUnavailable (no sign-in provider on agent.recovery.local); if
+        // it did, it is a failed login, as session_audit records it (MGT_SESSION_LOGIN_FAILED)
+        LoginRefusal::Failed | LoginRefusal::ProviderUnavailable => &host.recovery.login.failed,
         LoginRefusal::Throttled => &host.recovery.login.throttled,
     }
 }
@@ -748,6 +750,8 @@ pub(crate) fn flush(host: &ClaimHost) -> usize {
         let reason = match r {
             LoginRefusal::Failed => auz::AUZ_LOGIN_FAILED,
             LoginRefusal::Throttled => auz::AUZ_RATE_LIMITED,
+            // not iterated: the failed fold holds it (fold_of)
+            LoginRefusal::ProviderUnavailable => auz::AUZ_PROVIDER_UNAVAILABLE,
         };
         for (source, suppressed) in held {
             match write_refused(host, r, &source, suppressed, reason) {

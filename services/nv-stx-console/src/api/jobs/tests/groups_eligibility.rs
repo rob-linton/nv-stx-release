@@ -640,6 +640,95 @@ fn a_group_of_900_ineligible_members_records_its_job_with_the_list_truncated() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A group repeated many times in one request resolves once: the targets and their order are those of naming it once
+/// (MED-cap-1: resolution is linear under the store lock, never one pass per repetition).
+#[test]
+fn a_group_repeated_in_one_request_resolves_once() {
+    let (d, c, admin) = served("jobs-groups-repeated");
+    let gp = group_id(0x54);
+    let mut recs = vec![group(&gp)];
+    for i in 1..=40u16 {
+        recs.push(member(
+            &wide_node(4000 + i),
+            &["observe", "packages"],
+            "revoked",
+            &[&gp],
+        ));
+    }
+    seed(&c, recs);
+    let (once, many) = c
+        .store()
+        .read(|e: &Enrollment| {
+            let many: Vec<String> = std::iter::repeat_n(gp.clone(), 500).collect();
+            (
+                resolve(e, &[], std::slice::from_ref(&gp), &[]).unwrap(),
+                resolve(e, &[], &many, &[]).unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(once.len(), 40);
+    assert_eq!(many, once);
+    let _ = admin;
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A registry of `n` registered `storage` cards that report a role-assignment source, all delegating `packages`.
+fn role_registry(n: u16) -> Enrollment {
+    let mut e = Enrollment::default();
+    for i in 0..n {
+        let mut d = device(&wide_node(i), &["observe", "packages"], "registered");
+        d.role_assignment = true;
+        d.observed_roles = vec!["storage".to_owned()];
+        e.devices.push(d);
+    }
+    e
+}
+
+/// The shortest of three timed runs of a create's resolution over `e` with a `targets.roles` of `storage` (resolve,
+/// then each card's verdict for a plugin), and the verdicts.
+fn timed_role_create(e: &Enrollment) -> (std::time::Duration, Vec<(String, CardVerdict)>) {
+    let allowed = roles_for(ArtifactKind::Plugin);
+    let groups = job_groups("stage", "plugin");
+    let mut best = std::time::Duration::MAX;
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        let all = resolve(e, &[], &[], &[DeploymentRole::Storage]).unwrap();
+        out = card_verdicts(e, all, &groups, allowed);
+        best = best.min(t.elapsed());
+    }
+    (best, out)
+}
+
+/// MED-1 of the MED-cap-1 review: a broad `targets.roles` over a large registry resolves every card and gives each its
+/// verdict in time linear in the registry, never one registry scan per card. Four times the cards takes well under
+/// eight times as long (a scan per card takes about sixteen), and every verdict equals the per-card lookup's.
+#[test]
+fn a_broad_role_selector_over_a_large_registry_stays_linear() {
+    let (small, large) = (role_registry(2_000), role_registry(8_000));
+    let (t_small, _) = timed_role_create(&small);
+    let (t_large, verdicts) = timed_role_create(&large);
+    assert_eq!(verdicts.len(), 8_000);
+    let mut sorted: Vec<&str> = verdicts.iter().map(|(n, _)| n.as_str()).collect();
+    sorted.sort_unstable();
+    assert!(
+        verdicts.iter().map(|(n, _)| n.as_str()).eq(sorted),
+        "node order"
+    );
+    let allowed = roles_for(ArtifactKind::Plugin);
+    let groups = job_groups("stage", "plugin");
+    for (n, v) in &verdicts {
+        // the oracle: the registry's own linear lookup, card by card
+        assert_eq!(*v, card_verdict(large.device(n), &groups, allowed), "{n}");
+        assert_eq!(*v, CardVerdict::Eligible, "{n}");
+    }
+    // an absolute allowance keeps scheduler noise on sub-millisecond runs from failing a linear resolution
+    assert!(
+        t_large <= t_small * 8 + std::time::Duration::from_millis(25),
+        "4x the cards took {t_large:?} against {t_small:?}: not linear"
+    );
+}
+
 /// The worst case fits one frame: both lists full of the longest reasons, with both totals, encode under
 /// `nv_stx_journal::frame::MAX_PAYLOAD`; and the capping helpers count past the bound for either list.
 #[test]
