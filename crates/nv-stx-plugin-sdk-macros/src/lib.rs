@@ -191,7 +191,7 @@ fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
         format!(
             "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
              fn adapter(input: &::nv_stx_plugin_sdk::__private::MetadataInput) \
-                 -> ::nv_stx_plugin_sdk::__private::WireDecision {{ \
+                 -> ::nv_stx_plugin_sdk::__private::WireResult {{ \
                  ::nv_stx_plugin_sdk::__private::dispatch({name:?}, input, super::{fn_name}) }} \
              pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
              hook: {name:?}, code: {code:#06x}, \

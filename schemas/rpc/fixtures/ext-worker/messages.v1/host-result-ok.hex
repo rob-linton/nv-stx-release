@@ -1,0 +1,4 @@
+# HOST_RESULT body (WP-D2-02 slice 3): OK. Every field is at its default (status "" = OK, value empty for log), so the
+# body is empty: zero bytes.
+# message: HostResult
+# expect: ok
