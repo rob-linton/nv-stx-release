@@ -1,0 +1,46 @@
+{
+  "x-nv-stx-seam": "SEAM-16",
+  "x-nv-stx-seam-version": "1.0",
+  "schema": "nv-stx.ext.state-machines.v1",
+  "description": "SEAM-16's evidence (§3.16.2) and release (§3.16.3) state machines in machine-readable form. `initial` lists the entries from `[*]`, `final` the exits to `[*]`, and `transitions` every other edge, each with the document's label in `on`. Release has no diagram: its edges are the §3.16.3 table's event rows, and an authorised disposition is a separate rule (`disposition`), never an event edge. The installation (§3.7.2), binding (§3.7.3) and job (§3.18.1) machines join this file with the code that first needs them. CT-EXT-09 holds this file equal to the seam document and to `nv-stx-extension-api::lifecycle`.",
+  "machines": {
+    "evidence": {
+      "source": "SEAM-16 §3.16.2",
+      "states": ["pending", "clean", "malicious", "indeterminate", "error", "expired"],
+      "initial": [{ "state": "pending", "on": "gate required by plan" }],
+      "final": [],
+      "transitions": [
+        { "from": "pending", "to": "clean", "on": "receipt verdict Allow with required coverage" },
+        { "from": "pending", "to": "malicious", "on": "receipt verdict Deny" },
+        { "from": "pending", "to": "indeterminate", "on": "receipt verdict Indeterminate" },
+        { "from": "pending", "to": "error", "on": "receipt verdict Error, timeout, worker crash" },
+        { "from": "clean", "to": "expired", "on": "receipt expiry passes" },
+        { "from": "indeterminate", "to": "pending", "on": "authorised revalidation job" },
+        { "from": "error", "to": "pending", "on": "authorised revalidation job" },
+        { "from": "expired", "to": "pending", "on": "authorised revalidation job" },
+        { "from": "malicious", "to": "pending", "on": "authorised revalidation (new evidence only)" }
+      ]
+    },
+    "release": {
+      "source": "SEAM-16 §3.16.3",
+      "states": ["Released", "Pending", "Denied", "Indeterminate", "Error", "Expired"],
+      "initial": [
+        { "state": "Released", "on": "Commit under `validate-before-publication`" },
+        { "state": "Pending", "on": "Commit under `store-then-quarantine`" }
+      ],
+      "final": [],
+      "transitions": [
+        { "from": "Pending", "to": "Released", "on": "All required gates `clean`" },
+        { "from": "Pending", "to": "Denied", "on": "Any required gate `malicious`" },
+        { "from": "Pending", "to": "Indeterminate", "on": "Any gate `indeterminate`/`error` and none `malicious`" },
+        { "from": "Pending", "to": "Error", "on": "Any gate `indeterminate`/`error` and none `malicious`" },
+        { "from": "Released", "to": "Expired", "on": "Receipt expiry with `revalidate-on-expiry` policy" }
+      ],
+      "disposition": {
+        "from": "any",
+        "to": "any",
+        "rule": "Only through the kernel's authorised disposition path (`POST .../processing/dispositions`), which runs the kernel state machine, retention and all-required-receipts rules; it cannot forge a verdict or undo a legal hold. Never an event edge."
+      }
+    }
+  }
+}

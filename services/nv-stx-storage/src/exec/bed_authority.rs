@@ -17,8 +17,9 @@
 //! bed file's in a `bed-config-source` build, the signed catalog's (`ProductStandIns`) in a product one (P3b-2 S4).
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, HeadOrder, KeyLock, ObjectPrime, exec_facts_of, read_exec_facts,
-    read_exec_facts_at, read_exec_facts_held, read_put_facts_at,
+    ExecFacts, GetHints, HeadOrder, KeyLock, ObjectPrime, PartUploadFacts, exec_facts_of,
+    read_exec_facts, read_exec_facts_at, read_exec_facts_held, read_part_facts_at,
+    read_put_facts_at,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -136,6 +137,36 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         ))
     }
 
+    /// [`Self::view_at`] for a one-sync UploadPart of `upload` under `key` (q87 MP1): also the upload, read in the same
+    /// snapshot at the part's `T` (`None` when it is absent, another key's, not `Initiated` or does not read: the part
+    /// then takes two-sync, whose commit refuses it as before).
+    ///
+    /// # Errors
+    /// As [`Self::view`].
+    pub(crate) async fn view_for_part(
+        &self,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: BucketId,
+        key: &nv_stx_types::name::ObjectKey,
+        upload: nv_stx_types::id::UploadId,
+    ) -> Result<(ExecView, Option<u64>, Option<PartUploadFacts>), ReadFailed> {
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
+        if !peer.authorizes(&scope.namespace) {
+            return Ok((ExecView::empty(scope, peer, peer_admission), None, None));
+        }
+        let (facts, ts, upload) =
+            read_part_facts_at(&self.store, &self.stand_ins, &scope, bucket, key, upload)
+                .await
+                .map_err(|e| read_failed(&e, &scope))?;
+        Ok((
+            ExecView::from_facts(scope, Some(bucket), peer, peer_admission, facts),
+            ts,
+            upload,
+        ))
+    }
+
     /// S6.22 slice A: one fresh TSO from this store (a snapshot that reads nothing), for a write whose order stamp
     /// has no view of its own to take it from (a two-sync PUT's publication folds its view into the transaction).
     /// `None` when the store takes no TSO.
@@ -155,21 +186,22 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     /// BENCH ARM (A) crash replay ONLY: the live view one namespace's replay mints under (`super::bench_replay`): the
     /// namespace's current values and the context of each of `buckets` it owns (absent when not this namespace's or
     /// not `Active`), each read as a `Dispatch`'s view is, with this storage instance's admission as `admitted`
-    /// verifies it now (`None` refuses every mint).
+    /// verifies it now (`None` refuses every mint; `super::bench_replay::recovery_admission`).
     ///
     /// # Errors
-    /// `ReadFailed` when a read fails (the replay fails closed).
+    /// A failed attempt naming no record when a read fails, or when the revocation feed is not installed yet or stale
+    /// (the replay fails closed and is retried).
     pub(crate) async fn recovery_live(
         &self,
         local: nv_stx_kernel::authority::LocalService,
         admitted: &dyn super::bench_replay::AdmittedNow,
         scope: NamespaceScope,
         buckets: &[BucketId],
-    ) -> Result<super::bench_replay::RecoveryLive, ReadFailed> {
+    ) -> Result<super::bench_replay::RecoveryLive, super::bench_replay::ReplayFailure> {
         let mut live = super::bench_replay::RecoveryLive {
             local,
             // SEAM-13 INV-ID-09: re-verified for every view built, never cached
-            admission: admitted.admitted_now(),
+            admission: super::bench_replay::recovery_admission(admitted)?,
             scope,
             namespace: None,
             buckets: std::collections::HashMap::new(),
@@ -182,7 +214,13 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         {
             let facts = read_exec_facts(&self.store, &self.stand_ins, &scope, b.copied())
                 .await
-                .map_err(|e| read_failed(&e, &scope))?;
+                .map_err(|e| {
+                    read_failed(&e, &scope);
+                    nv_stx_errors::NvStxError::builder(
+                        nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE,
+                    )
+                    .build()
+                })?;
             live.namespace = live
                 .namespace
                 .or_else(|| facts.namespace.as_ref().map(live_namespace));
@@ -250,6 +288,24 @@ impl<G: GuardStandIns> ExecReads<crate::meta_serve::SharedAuthority, G> {
     ) -> Result<bool, ReadFailed> {
         held.0
             .guards_current(&self.stand_ins, scope, guards)
+            .await
+            .map_err(|e| read_failed(&e, scope))
+    }
+}
+
+impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
+    /// (WP-D2-05 slice 1) A derived publication's fresh read of `scope` and `bucket`: the namespace view and the
+    /// bucket's context in one snapshot. No peer is involved: the namespace is the source event's, from a
+    /// kernel-minted context, and the job context is built from this read alone (XO ruling, 9 November 2026).
+    ///
+    /// # Errors
+    /// `ReadFailed` when the snapshot or a record read fails (the publication is retried later).
+    pub(crate) async fn job_facts(
+        &self,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+    ) -> Result<ExecFacts, ReadFailed> {
+        read_exec_facts(&self.store, &self.stand_ins, scope, Some(bucket))
             .await
             .map_err(|e| read_failed(&e, scope))
     }

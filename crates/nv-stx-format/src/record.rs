@@ -43,6 +43,10 @@ pub const TLV_EC_FRAGMENT: u16 = 0x0004;
 pub const TLV_DEDUP_FINGERPRINT: u16 = 0x0005;
 pub const TLV_MANIFEST_BINDING: u16 = 0x0006;
 pub const TLV_WRAPPED_DEK: u16 = 0x0007;
+/// `SEGMENT_BINDING` (critical, not in the AAD, 16 bytes): the `segment_id` of the `RECYCLED` segment the record was
+/// written into ([`crate::segment::SEG_REQ_RECYCLED`]). Present exactly on records of a recycled segment, checked by
+/// [`crate::segment::SegmentHeaderV1::owns_record`]. Not in the AAD: it names a physical place, like the locator.
+pub const TLV_SEGMENT_BINDING: u16 = 0x0009;
 
 /// `record_kind` (§3.10 PF-local codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +310,12 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             TLV_DEDUP_FINGERPRINT => (false, false, (8..=72).contains(&t.value.len())),
             TLV_MANIFEST_BINDING => (true, true, t.value.len() == 32),
             TLV_WRAPPED_DEK => (true, false, t.value.len() >= 32),
+            // SEAM-04 INV-PF-18: a recycled segment's binding names one segment, never the zero ID
+            TLV_SEGMENT_BINDING => (
+                true,
+                false,
+                t.value.len() == 16 && t.value.iter().any(|b| *b != 0),
+            ),
             // option (A) (small-put-parity.md): without the feature this is an unknown critical TLV
             #[cfg(feature = "object-meta")]
             crate::object_meta::TLV_OBJECT_META => (
@@ -336,6 +346,7 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             TLV_AEAD_PARAMS,
             TLV_MANIFEST_BINDING,
             TLV_WRAPPED_DEK,
+            TLV_SEGMENT_BINDING,
         ]
         .contains(&t.typ)
             && count(h, t.typ) > 1

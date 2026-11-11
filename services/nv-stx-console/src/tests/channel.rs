@@ -187,6 +187,7 @@ pub(super) fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16
             management_ready: true,
             data_ready: false,
             roles: Vec::new(),
+            role_assignment: false,
         },
         pending_operations: Vec::new(),
         resume: None,
@@ -2217,6 +2218,7 @@ fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
             path: format!("{UPLOADS_PATH}/pu_x/chunks/0"),
             group: ActionGroup::Packages,
             operation_key: Some("ik_chan_deploy_0000000001".to_owned()),
+            expected_revision: None,
             headers: vec![(RequestHeader::ChunkSha256, "ab".repeat(32))],
             body: b"bytes".to_vec(),
         };
@@ -2500,6 +2502,111 @@ fn channel_the_session_view_carries_the_hellos_core_and_pending_operations() {
         );
         assert!(o.pending_operations.is_empty());
         drop((s, s2));
+    });
+}
+
+/// WP-D3-29 t6b (SEAM-23 owner rulings RE-1, RE-5, RE-6): an admitted HELLO's role facts (key 20.3's known
+/// `DeploymentRole` names, each once in code order, and key 20.4) are stored on the device record and shown by the
+/// item and list views; a HELLO that changes nothing writes nothing (the stored `roles_as_of` stays as it was), and
+/// one that drops the source is stored. A card whose HELLO reports no role fact shows `roles: []`, `role_assignment:
+/// false` and no `roles_as_of`.
+#[test]
+fn channel_a_hellos_role_facts_are_stored_when_they_change_and_shown_in_the_device_views() {
+    use nv_stx_console_proto::hello::RoleReadiness;
+    use nv_stx_types::topology::DeploymentRole;
+
+    rt().block_on(async {
+        let b = bed("chan-role-facts").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
+        let a = Card::new(&b.console, 0xB7, 1);
+        let node = a.node.to_text();
+        let stored = || {
+            b.console
+                .store()
+                .read(|e| e.device(&node).cloned())
+                .unwrap()
+                .unwrap()
+        };
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+
+        // no role fact: nothing stored, the views say so
+        let (_, s0, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s0 = s0.unwrap();
+        handshake(&mut s0, &hello(&a, b.console_id, 1, BINDING)).await;
+        let d = stored();
+        assert!(d.observed_roles.is_empty() && !d.role_assignment);
+        assert_eq!(d.roles_as_of_unix_ms, None);
+        let (item, entry) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(item["roles"], serde_json::json!([]), "{item}");
+        assert_eq!(item["role_assignment"], false);
+        assert!(item.get("roles_as_of").is_none(), "{item}");
+        assert_eq!(entry["roles"], item["roles"]);
+        drop(s0);
+
+        // a source and roles: stored deduplicated in code order, an unknown name left out
+        let role = |r: &str| RoleReadiness {
+            role: r.to_owned(),
+            state: 1,
+        };
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.readiness.role_assignment = true;
+        h.readiness.roles = vec![
+            role(DeploymentRole::Storage.as_str()),
+            role("future-role"),
+            role(DeploymentRole::Ingress.as_str()),
+            role(DeploymentRole::Storage.as_str()),
+        ];
+        let (_, s1, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s1 = s1.unwrap();
+        handshake(&mut s1, &h).await;
+        let d = stored();
+        assert_eq!(d.observed_roles, ["ingress", "storage"]);
+        assert!(d.role_assignment);
+        assert!(d.roles_as_of_unix_ms.is_some());
+        let (item, entry) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(
+            item["roles"],
+            serde_json::json!(["ingress", "storage"]),
+            "{item}"
+        );
+        assert_eq!(item["role_assignment"], true);
+        assert!(item["roles_as_of"].is_string(), "{item}");
+        assert_eq!(
+            (&entry["roles"], &entry["role_assignment"]),
+            (&item["roles"], &item["role_assignment"])
+        );
+        drop(s1);
+
+        // the same facts again: no write (a marker put on the stored as_of survives the HELLO)
+        let mut marked = stored();
+        marked.roles_as_of_unix_ms = Some(1);
+        let r: Result<(), crate::store::TxnError<()>> = b
+            .console
+            .store()
+            .transact(|_| Ok((vec![crate::store::Rec::Device(marked)], ())));
+        assert!(r.is_ok());
+        let (_, s2, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s2 = s2.unwrap();
+        handshake(&mut s2, &h).await;
+        assert_eq!(
+            stored().roles_as_of_unix_ms,
+            Some(1),
+            "an unchanged HELLO writes nothing"
+        );
+        drop(s2);
+
+        // the source dropped (roles still listed): stored, so jobs treat the card as one without a source
+        h.readiness.role_assignment = false;
+        let (_, s3, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s3 = s3.unwrap();
+        handshake(&mut s3, &h).await;
+        let d = stored();
+        assert!(!d.role_assignment);
+        assert_eq!(d.observed_roles, ["ingress", "storage"]);
+        assert_ne!(d.roles_as_of_unix_ms, Some(1));
+        let (item, _) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(item["role_assignment"], false, "{item}");
+        drop(s3);
     });
 }
 
