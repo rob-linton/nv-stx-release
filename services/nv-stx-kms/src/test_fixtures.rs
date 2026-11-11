@@ -20,7 +20,8 @@ use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_kms_core::hierarchy::{
-    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_wrap,
+    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, KekWrapContext, SealContext,
+    commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
 };
 use nv_stx_kms_core::policy::{AuditIndex, DomainState, KeyVersionState};
 use nv_stx_kms_core::seal::manifest::{
@@ -35,6 +36,7 @@ use nv_stx_kms_core::state::records::{
     KeyPolicyRecord, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
     RevocationClass, RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
 };
+use nv_stx_kms_core::state::store::DomainCustody;
 use nv_stx_kms_core::state::{
     AuskSigner, AuthoritySigner, EntryContext, LineageCreate, OpenOptions as StoreOptions, Store,
     VersionCreate, with_current_sek,
@@ -185,6 +187,9 @@ pub(crate) struct Genesis {
     pub(crate) store: bool,
     /// Rotate to version 2 and revoke version 1.
     pub(crate) revoke_v1: bool,
+    /// `local-software` custody (S4.14 CP-022): the domain is created with its roots under the genesis ARR, and every
+    /// version holds a fresh KEK wrapped under the NRK (`Software` material) instead of the decision-only reference.
+    pub(crate) software: bool,
 }
 
 /// The development genesis: 1-of-1, a store, version 1 active. It writes entries 1..=8 (10 with `revoke_v1`).
@@ -193,6 +198,7 @@ pub(crate) const DEV: Genesis = Genesis {
     n: 1,
     store: true,
     revoke_v1: false,
+    software: false,
 };
 
 /// Writes `unseal/manifest.v1` (AuSK-signed, k-of-n escrow) and, with `g.store`, the state store under `state/` with
@@ -322,11 +328,66 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
             signer,
             ausk.public_key().as_der().unwrap().as_ref().to_vec(),
             g.revoke_v1,
+            g.software.then_some(&*arr),
         );
     }
     f
 }
 
+/// The NRK of `d`, opened by the fixture from its family-0x15 record with the genesis ARR (contexts built here
+/// field by field, SEAM-22 §3.4), so genesis can wrap its KEKs under it.
+fn genesis_nrk(store: &Store, arr: &[u8; KEY_LEN], d: &NamespaceKeyDomainRecord) -> [u8; KEY_LEN] {
+    let rec = store.namespace_roots_record(&d.scope, 1).unwrap().unwrap();
+    let authority_id = Id16(*d.nrk.authority().as_bytes());
+    let ectx = EscrowContext {
+        authority_id,
+        authority_epoch: 1,
+        secret: EscrowSecret::Nsk {
+            tenant_id: Id16(*d.scope.tenant.as_bytes()),
+            namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        },
+        recovery_generation: 1,
+    };
+    let nsk: [u8; KEY_LEN] = kwp_ctx_v1_unwrap(arr, &ectx, &rec.nsk.wrapped)
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let sctx = SealContext {
+        authority_id,
+        tenant_id: Id16(*d.scope.tenant.as_bytes()),
+        namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        hierarchy_id: Id16(*d.hierarchy_id.as_bytes()),
+        key_class: 3,
+        key_id: Id16(*d.nrk.key_id().as_bytes()),
+        key_version: d.nrk.version().get(),
+        recovery_generation: 1,
+    };
+    kwp_ctx_v1_unwrap(&nsk, &sctx, &rec.nrk_sealed)
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap()
+}
+
+/// The NRK→KEK context of `kek` under `nrk` (SEAM-22 §3.4, 0x0301), built field by field (the tests' oracle).
+pub(crate) fn kek_ctx(kek: &KeyRef, nrk: &KeyRef) -> KekWrapContext {
+    let d = kek.domain();
+    KekWrapContext {
+        authority_id: Id16(*kek.authority().as_bytes()),
+        tenant_id: Id16(*d.scope().tenant.as_bytes()),
+        namespace_id: Id16(*d.scope().namespace.as_bytes()),
+        security_domain_id: d
+            .security_domain()
+            .map_or(Id16::ZERO, |x| Id16(*x.as_bytes())),
+        purpose: d.purpose().code(),
+        kek_key_id: Id16(*kek.key_id().as_bytes()),
+        kek_version: kek.version().get(),
+        nrk_version: nrk.version().get(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn populate_store(
     state_dir: &Path,
     f: &Fixture,
@@ -335,6 +396,7 @@ fn populate_store(
     signer: Arc<AuskSigner>,
     ausk_spki: Vec<u8>,
     revoke_v1: bool,
+    software: Option<&[u8; KEY_LEN]>,
 ) {
     let dir = store_dir(state_dir);
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -393,27 +455,55 @@ fn populate_store(
         .unwrap();
     assert!(store.put_ausk(&e(2), &signer).unwrap());
     let e3 = e(3);
-    store
-        .ensure_domain(
-            &e3,
-            &NamespaceKeyDomainRecord {
-                scope: f.scope,
-                hierarchy_id: KeyHierarchyId::from_bytes(random16()).unwrap(),
-                state: DomainState::Active,
-                custody,
-                required_transport: hybrid.clone(),
-                revocation_class: RevocationClass::Standard,
-                recovery_generation: one,
-                nrk: reference(),
-                nrsk: reference(),
-                security_domains: f.domain.security_domain().into_iter().collect(),
+    let domain = NamespaceKeyDomainRecord {
+        scope: f.scope,
+        hierarchy_id: KeyHierarchyId::from_bytes(random16()).unwrap(),
+        state: DomainState::Active,
+        custody,
+        required_transport: hybrid.clone(),
+        revocation_class: RevocationClass::Standard,
+        recovery_generation: one,
+        nrk: reference(),
+        nrsk: reference(),
+        security_domains: f.domain.security_domain().into_iter().collect(),
+        provider,
+        restore: None,
+        created: e3.audit,
+        state_stamp: e3.stamp,
+    };
+    let custody = match software {
+        Some(arr) => DomainCustody::LocalSoftware { arr: Some(arr) },
+        None => DomainCustody::DecisionOnly,
+    };
+    assert!(store.ensure_key_domain(&e3, &domain, custody).unwrap());
+    // version n's material: decision-only, or (software) a fresh KEK wrapped under the NRK
+    let nrk = software.map(|arr| genesis_nrk(&store, arr, &domain));
+    let rng = SystemRandom::new();
+    let version = |n: u64| match nrk {
+        None => VersionCreate {
+            material: KeyMaterialRef::Provider {
                 provider,
-                restore: None,
-                created: e3.audit,
-                state_stamp: e3.stamp,
+                handle: b"nv-stx-dev:decision-only".to_vec(),
             },
-        )
-        .unwrap();
+            wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+            wrapped_under: None,
+            export_permitted: true,
+        },
+        Some(root) => {
+            let kek_ref = KeyRef::new(authority, f.domain, f.key_id, KeyVersion::new(n).unwrap());
+            let mut kek = Zeroizing::new([0u8; KEY_LEN]);
+            rng.fill(kek.as_mut_slice()).unwrap();
+            VersionCreate {
+                material: KeyMaterialRef::Software {
+                    blob: kwp_ctx_v1_wrap(&root, &kek_ctx(&kek_ref, &domain.nrk), kek.as_slice())
+                        .unwrap(),
+                },
+                wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                wrapped_under: Some(domain.nrk),
+                export_permitted: true,
+            }
+        }
+    };
     let e4 = e(4);
     store
         .put_policy(
@@ -483,21 +573,12 @@ fn populate_store(
             },
         )
         .unwrap();
-    let version = VersionCreate {
-        material: KeyMaterialRef::Provider {
-            provider,
-            handle: b"nv-stx-dev:decision-only".to_vec(),
-        },
-        wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
-        wrapped_under: None,
-        export_permitted: true,
-    };
     store
-        .add_version(&e(8), &f.scope, &f.key_id, &version)
+        .add_version(&e(8), &f.scope, &f.key_id, &version(1))
         .unwrap();
     if revoke_v1 {
         store
-            .add_version(&e(9), &f.scope, &f.key_id, &version)
+            .add_version(&e(9), &f.scope, &f.key_id, &version(2))
             .unwrap();
         store
             .transition_version(

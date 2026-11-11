@@ -80,6 +80,9 @@ use crate::state::records::{
     StoreMetaRecord, VersionSealLog,
 };
 
+mod roots;
+pub use roots::{DomainCustody, NamespaceRoots, RUNTIME_ROOTS_REFUSAL};
+
 /// The store file inside the caller's directory.
 pub const STORE_FILE: &str = "kms-state.redb";
 /// `Meta/store_format` this binary writes and reads (SEAM-22 §5: `store_format u16 = 1`).
@@ -1433,6 +1436,15 @@ impl Store {
                             .as_ref()
                             .is_none_or(|w| *w.authority() == self.authority)
                 }
+                Family::NamespaceEscrow => {
+                    let n =
+                        crate::state::records::NamespaceRootsRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?;
+                    crate::state::families::namespace_escrow_key(scope, n.nsk.recovery_generation)
+                        == r.key
+                        && n.nrk.domain().scope() == scope
+                        && *n.nrk.authority() == self.authority
+                }
                 Family::BucketProfile => BepRecord::from_record_bytes(&r.value)
                     .map(|_| true)
                     .map_err(StoreError::Record)?,
@@ -1495,6 +1507,12 @@ impl Store {
                         )?;
                         versions += 1;
                     }
+                    Family::NamespaceEscrow => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &crate::state::records::NamespaceRootsRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
                     Family::BucketProfile => self.put_in(
                         &mut t,
                         &r.key,
@@ -1513,8 +1531,9 @@ impl Store {
         })
     }
 
-    /// `EnsureKeyDomain`: creates the namespace's key domain (`Active`, or `Restoring`/`Staging`). Idempotent: an
-    /// equal record is `Ok(false)`.
+    /// `EnsureKeyDomain` with no root material ([`DomainCustody::DecisionOnly`]): creates the namespace's key domain
+    /// (`Active`, or `Restoring`/`Staging`). Idempotent: an equal record is `Ok(false)`. A `local-software` domain
+    /// goes through [`Store::ensure_key_domain`], which creates its roots or refuses.
     ///
     /// # Errors
     /// `NotFound("authority")`; `Invalid` for a foreign key reference or a creation state; `AlreadyExists` for a
@@ -1524,6 +1543,12 @@ impl Store {
         e: &EntryContext,
         rec: &NamespaceKeyDomainRecord,
     ) -> Result<bool, StoreError> {
+        self.check_new_domain(rec)?;
+        self.write(e, |txn| self.ensure_domain_in(txn, rec))
+    }
+
+    /// [`Store::ensure_domain`]'s checks before its transaction.
+    fn check_new_domain(&self, rec: &NamespaceKeyDomainRecord) -> Result<(), StoreError> {
         if *rec.nrk.authority() != self.authority || *rec.nrsk.authority() != self.authority {
             return Err(StoreError::Invalid("authority"));
         }
@@ -1537,22 +1562,29 @@ impl Store {
         if !creatable {
             return Err(StoreError::Invalid("state"));
         }
-        self.write(e, |txn| {
-            let a = Self::open_table(txn, Family::Authority)?;
-            if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
-                return Err(StoreError::NotFound("authority"));
+        Ok(())
+    }
+
+    /// [`Store::ensure_domain`]'s transaction step: `true` when it wrote the record.
+    fn ensure_domain_in(
+        &self,
+        txn: &WriteTransaction,
+        rec: &NamespaceKeyDomainRecord,
+    ) -> Result<bool, StoreError> {
+        let a = Self::open_table(txn, Family::Authority)?;
+        if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
+            return Err(StoreError::NotFound("authority"));
+        }
+        let mut t = Self::open_table(txn, Family::Domain)?;
+        let key = domain_key(&rec.scope);
+        match self.get_in::<NamespaceKeyDomainRecord>(&t, &key)? {
+            Some(existing) if existing == *rec => Ok(false),
+            Some(_) => Err(StoreError::AlreadyExists("domain")),
+            None => {
+                self.put_in(&mut t, &key, rec)?;
+                Ok(true)
             }
-            let mut t = Self::open_table(txn, Family::Domain)?;
-            let key = domain_key(&rec.scope);
-            match self.get_in::<NamespaceKeyDomainRecord>(&t, &key)? {
-                Some(existing) if existing == *rec => Ok(false),
-                Some(_) => Err(StoreError::AlreadyExists("domain")),
-                None => {
-                    self.put_in(&mut t, &key, rec)?;
-                    Ok(true)
-                }
-            }
-        })
+        }
     }
 
     /// `PutPolicy`: stores the key policy of its domain; `policy_generation` strictly increases.
@@ -1875,10 +1907,10 @@ impl Store {
         scope: &NamespaceScope,
         key_id: &KeyId,
         nonce: &AdmittedNonce,
-        material: impl FnOnce(&KeyVersionRecord) -> Result<VersionCreate, StoreError>,
+        material: impl FnOnce(&KeyVersionRecord, &KeyRef) -> Result<VersionCreate, StoreError>,
     ) -> Result<(KeyRef, KeyVersion), E> {
         self.write_or(e, |txn| {
-            let current = {
+            let (current, next) = {
                 let lt = Self::open_table(txn, Family::Lineage)?;
                 let lineage: KeyLineageRecord = self
                     .get_in(&lt, &lineage_key(scope, key_id))?
@@ -1890,10 +1922,20 @@ impl Store {
                 let rec: KeyVersionRecord = self
                     .get_in(&vt, &version_key(scope, key_id, v.get()))?
                     .ok_or(StoreError::NotFound("current version"))?;
-                (v, rec)
+                // the successor's reference, which a custody rule binds into its material's wrap context
+                let next = KeyRef::new(
+                    self.authority,
+                    lineage.domain,
+                    *key_id,
+                    lineage.next_version,
+                );
+                ((v, rec), next)
             };
-            let c = material(&current.1)?;
+            let c = material(&current.1, &next)?;
             let key = self.add_version_in(txn, e, scope, key_id, &c)?;
+            if key != next {
+                return Err(StoreError::Invalid("successor reference").into());
+            }
             // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
             self.put_admin_nonce(txn, nonce)
                 .map_err(|_| NonceWriteFailed)?;
@@ -2260,6 +2302,17 @@ impl Store {
             Err(redb::TableError::TableDoesNotExist(_)) => {}
             _ => {
                 n = n.saturating_add(self.check_family::<VersionSealLog>(&rtx, |_| true)?);
+            }
+        }
+        // Family 0x15 is new in S4.14 CP-022 slice 1: a store created before it has no such table.
+        match rtx.open_table(table(Family::NamespaceEscrow)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            _ => {
+                n = n.saturating_add(
+                    self.check_family::<crate::state::records::NamespaceRootsRecord>(&rtx, |_| {
+                        true
+                    })?,
+                );
             }
         }
         n = n.saturating_add(self.check_family::<BepRecord>(&rtx, |_| true)?);
@@ -2682,11 +2735,14 @@ fn scope_prefix(family: Family, scope: &NamespaceScope) -> Vec<u8> {
 
 /// The namespace families a layout-2 section carries and a restore re-seals (S4.14 slice 4). The seal-nonce log
 /// (`0x1A`) is rebuilt by the restore; leases (`0x20`, `0x23`) are never exported (`backup-bundle.v1.md` §5).
-pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 6] = [
+/// The namespace roots (`0x15`, S4.14 CP-022) travel too: without them a restored `local-software` KEK has no NRK to
+/// open under. Their NSK escrow is re-wrapped for the restored epoch by the restore before it reaches the store.
+pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 7] = [
     Family::Domain,
     Family::Policy,
     Family::Lineage,
     Family::Version,
+    Family::NamespaceEscrow,
     Family::BucketProfile,
     Family::Assignment,
 ];
@@ -2787,6 +2843,17 @@ fn snapshot_in(
         )?;
         raw_family::<KeyLineageRecord>(&lineages, authority, keys, &scope, &mut records)?;
         raw_family::<KeyVersionRecord>(&versions, authority, keys, &scope, &mut records)?;
+        // S4.14 CP-022: the namespace roots, so a restored KEK still unwraps (a store from before family 0x15 has none)
+        match rtx.open_table(table(Family::NamespaceEscrow)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            t => raw_family::<crate::state::records::NamespaceRootsRecord>(
+                &t.map_err(io)?,
+                authority,
+                keys,
+                &scope,
+                &mut records,
+            )?,
+        }
         raw_family::<BepRecord>(
             &open(Family::BucketProfile)?,
             authority,
