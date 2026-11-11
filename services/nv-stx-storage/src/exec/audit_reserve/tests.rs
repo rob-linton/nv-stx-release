@@ -431,8 +431,8 @@ fn commit_complete_events(
 /// S6.25 (nv-stx2's finding (2) on #1946), a multipart-only namespace (budget 10, mutation-floor at 9): twenty one-sync
 /// Completes of one key in a row, each counted in the reserve by its publication's hook
 /// (`route_put::complete_ordered_to_sealer`), its events committed as object-io builds them, then one sealer pass.
-/// Every Complete must still go on one-sync, and the reading ends at 0: the sealer's batch ends at the Complete's own
-/// `io.object.published` record, last in its partition, so it acks every event the Complete wrote. RED without the
+/// Every Complete must still go on one-sync, and the reading ends at 0: with the Complete's own `io.object.published`
+/// record in its partition the sealer seals that read and acks every event the Complete wrote. RED without the
 /// record (probe of 11 November 2026, the record's push removed: the reading climbed by 3 a Complete, never acked,
 /// and the fourth Complete met the floor and was refused).
 #[test]

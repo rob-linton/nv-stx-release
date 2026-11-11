@@ -728,10 +728,10 @@ pub struct CompleteEvents<'a> {
 }
 
 /// (S6.25) The outbox events of a Complete that published a version, in commit order: the superseded version's
-/// `gc.handoff`, the version's `object.committed` (with a consumer), and LAST its T1 `io.object.published` record
-/// (`audit.required`), all in the object's partition. Last, so the audit sealer's batch that ends at the record acks
-/// every event of the Complete (its cursor moves only to an `audit.required` event): a namespace of Completes drains
-/// its T1 reserve (nv-stx2's finding (2) on #1946). One record per committed version, never per part; a Superseded
+/// `gc.handoff`, the version's `object.committed` (with a consumer), and last its T1 `io.object.published` record
+/// (`audit.required`), all in the object's partition. The record is what lets the namespace's T1 reserve drain: the
+/// audit sealer seals, and so acks through the last order its read covered, only a partition read that holds an
+/// `audit.required` event, so a Complete with no record left its events counted (nv-stx2's finding (2) on #1946). One record per committed version, never per part; a Superseded
 /// or Repeated ordered Complete, an aborted or a refused one publishes no version and writes none (SEAM-18 owner's
 /// conditions, 11 November 2026).
 ///
@@ -1438,7 +1438,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
             .filter(|g| *g != req.generation);
-        // S6.25: its gc.handoff, its object.committed and LAST its T1 record, in one emit (the object's partition:
+        // S6.25: its gc.handoff, its object.committed and its T1 record, in one emit (the object's partition:
         // one head read, locked last, SEAM-03 §3.12, OD-MD-06)
         let events = complete_events(&CompleteEvents {
             ctx,

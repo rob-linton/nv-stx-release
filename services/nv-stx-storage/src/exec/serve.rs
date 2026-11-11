@@ -4526,7 +4526,7 @@ pub(crate) fn complete_committed(
     // overcount is the safe direction)
     let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
     // a Complete can commit a gc.handoff and an object.committed; counting both overcounts at worst, which only makes the sealer wake sooner (SEAM-03 owner, 9 Nov)
-    // S6.25: and, always, its T1 io.object.published record (last, so the batch sealed at it acks the Complete's events)
+    // S6.25: and, always, its T1 io.object.published record (with it the sealer seals the partition, acking these too)
     for _ in 0..2 + usize::from(minted) {
         sealer.committed(ctx, bucket, partition);
     }

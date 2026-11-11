@@ -2572,8 +2572,7 @@ fn complete_records(
 }
 
 /// S6.25: `e` is the T1 `io.object.published` record of commit `commit`, generation `generation`, at `version_seq`,
-/// in stream partition `p`, and is the LAST event its Complete committed in `p` (so the sealer's batch ending at it
-/// covers the Complete's other events).
+/// in stream partition `p`, and is the last event its Complete committed in `p` (the builder's order).
 fn assert_complete_record(
     md: &Mem,
     ctx: &RequestContext,
