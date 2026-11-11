@@ -753,12 +753,11 @@ fn wp_d2_02_pre_publish_gate_end_to_end() {
         .map(|m| (m.name.as_str(), m.value.as_str()))
         .collect();
     assert_eq!(got, [("schema-version", "3"), ("dataset", "ds-42")]);
-    assert_eq!(
-        v,
-        Some(recv::ResultView::PrePublish(recv::PrePublishView {
-            entries: 2
-        }))
-    );
+    let Some(recv::ResultView::PrePublish(view)) = v else {
+        panic!("the reader's view, got {v:?}")
+    };
+    assert_eq!(view.entries, 2);
+    assert_eq!(view.kept(), [("schema-version", "3"), ("dataset", "ds-42")]);
 
     // deny: no dataset-id
     let (p, v) = call(&b, 3, 0x0006, candidate("b1", "k/1", 65_536, &[]));
