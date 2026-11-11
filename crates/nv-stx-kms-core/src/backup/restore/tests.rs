@@ -23,7 +23,9 @@ use nv_stx_types::generation::TimePolicyGeneration;
 use nv_stx_types::id::NodeId;
 
 use super::*;
-use crate::backup::export::tests::{Product, TempDir, export_with, genesis, slots, software};
+use crate::backup::export::tests::{
+    Product, TempDir, export_with, genesis, genesis_software, slots, software,
+};
 use crate::backup::export::{ExportRequest, export_bundle, share_arena};
 use crate::seal::shamir::Share;
 use crate::seal::unseal::open_store;
@@ -97,6 +99,150 @@ fn entries(dir: &Path) -> Vec<String> {
 fn refused(r: Result<Restored, RestoreRefusal>, kind: RestoreRefusalKind) {
     let e = r.unwrap_err();
     assert_eq!(e.kind(), kind, "{e}");
+}
+
+/// S4.14 CP-022 (XO order): the backup carries the namespace roots (family 0x15), so after backup, a fresh store and
+/// restore, the restored member unseals (its NSK escrow re-wrapped for the new epoch), opens the NRK, and the restored
+/// v3 KEK unwraps under it to the very KEK the source generated; v2 too. DENY: the restored store's v3 blob does not
+/// open under v2's context, and a roots record with a flipped escrow byte is refused by the re-escrow step.
+#[test]
+fn restore_carries_the_namespace_roots_so_a_restored_kek_still_unwraps() {
+    let p = genesis_software("restore-roots", 2, 3);
+    let sw_ns = p.software.as_ref().expect("HARNESS: a software namespace");
+    let bundle = bundle_of(&p);
+    let fresh = TempDir::new("restore-roots-card");
+    let r = restore_with(
+        &bundle,
+        &p.ausk_public,
+        fresh.path(),
+        &[&p.shares[0][..], &p.shares[2][..]],
+    )
+    .unwrap();
+    assert!(r.lost_versions.is_empty(), "{:?}", r.lost_versions);
+    let m = UnsealManifest::from_cbe_bytes(&fs::read(fresh.path().join(MANIFEST_REL)).unwrap())
+        .unwrap();
+    assert_eq!(m.epoch, p.m.epoch + 1);
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: r.ausk_key_id,
+        public_key: &r.ausk_public,
+    }];
+    let opts = OpenOptions::new(
+        KeyAuthorityId::from_bytes(r.authority_id.0).unwrap(),
+        software(),
+    );
+    let shares: Vec<Share> = [&p.shares[1], &p.shares[2]]
+        .iter()
+        .map(|s| Share::decode(&s[..]).unwrap())
+        .collect();
+    let opened = open_store(
+        &fresh.path().join(STATE_SUBDIR),
+        &opts,
+        &pinned,
+        &m,
+        &shares,
+    )
+    .expect("the restored member unseals: its NSK escrow is the new epoch's");
+    assert_eq!(opened.roots.len(), 1);
+    let view = opened
+        .store
+        .view(crate::state::store::ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(opened.applied.commit_index()),
+                now: now(),
+            },
+            audit_tier: crate::policy::AuditReserveTier::Normal,
+        })
+        .unwrap();
+    let domain = view.domain_record(&sw_ns.scope).unwrap().unwrap();
+    let rec = |v: u64| {
+        view.version_record(
+            &sw_ns.scope,
+            &sw_ns.key_id,
+            nv_stx_kms_proto::keyref::KeyVersion::new(v).unwrap(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let (v2, v3) = (rec(2), rec(3));
+    drop(view);
+    let blob = |r: &crate::state::records::KeyVersionRecord| match &r.material {
+        crate::state::records::KeyMaterialRef::Software { blob } => blob.clone(),
+        other => panic!("software material expected: {other:?}"),
+    };
+    let ctx = |r: &crate::state::records::KeyVersionRecord| {
+        let k = &r.key;
+        let d = k.domain();
+        crate::hierarchy::KekWrapContext {
+            authority_id: Id16(*k.authority().as_bytes()),
+            tenant_id: Id16(*d.scope().tenant.as_bytes()),
+            namespace_id: Id16(*d.scope().namespace.as_bytes()),
+            security_domain_id: d
+                .security_domain()
+                .map_or(Id16::ZERO, |x| Id16(*x.as_bytes())),
+            purpose: d.purpose().code(),
+            kek_key_id: Id16(*k.key_id().as_bytes()),
+            kek_version: k.version().get(),
+            nrk_version: domain.nrk.version().get(),
+        }
+    };
+    let (k2, k3, cross) = opened
+        .roots
+        .with_nrk(&sw_ns.scope, |nrk_ref, nrk| {
+            assert_eq!(*nrk_ref, domain.nrk);
+            let open = |r, b: &[u8]| crate::hierarchy::kwp_ctx_v1_unwrap(nrk, &ctx(r), b);
+            (
+                open(&v2, &blob(&v2)).unwrap(),
+                open(&v3, &blob(&v3)).unwrap(),
+                open(&v2, &blob(&v3)).is_err(),
+            )
+        })
+        .expect("the restored namespace has its roots");
+    assert_eq!(
+        k3.as_slice(),
+        sw_ns.keks[2].as_slice(),
+        "v3: the source's KEK"
+    );
+    assert_eq!(
+        k2.as_slice(),
+        sw_ns.keks[1].as_slice(),
+        "v2: the source's KEK"
+    );
+    assert!(cross, "v3's blob is bound to v3's context");
+    drop(opened);
+
+    // DENY: the bundle's roots record with one escrow byte flipped is refused by the re-escrow step (a `Section`
+    // refusal, before the store exists); PRESERVE: the untouched records re-escrow, and only the NSK escrow changes
+    let arena = SecretArena::new(4096, KEY_LEN).unwrap();
+    let mut arr = arena.alloc().unwrap();
+    arr.fill(|b| b.copy_from_slice(p.arr.as_slice())).unwrap();
+    let mut records = namespace_layouts(&bundle, &p.ausk_public, &p.arr)
+        .into_iter()
+        .flat_map(|l| l.records)
+        .collect::<Vec<_>>();
+    let roots_at = records
+        .iter()
+        .position(|r| r.family == crate::state::families::Family::NamespaceEscrow.code())
+        .expect("HARNESS: the bundle carries family 0x15");
+    let before =
+        crate::state::records::NamespaceRootsRecord::from_record_bytes(&records[roots_at].value)
+            .unwrap();
+    let mut tampered = records.clone();
+    let mut bad = before.clone();
+    bad.nsk.wrapped[0] ^= 1;
+    tampered[roots_at].value = zeroize::Zeroizing::new(bad.to_record_bytes().unwrap());
+    let e = reescrow_roots(&arr, &arena, &p.m, p.m.epoch + 1, &mut tampered).unwrap_err();
+    assert_eq!(e.kind(), RestoreRefusalKind::Section, "{e}");
+    reescrow_roots(&arr, &arena, &p.m, p.m.epoch + 1, &mut records).unwrap();
+    let after =
+        crate::state::records::NamespaceRootsRecord::from_record_bytes(&records[roots_at].value)
+            .unwrap();
+    assert_ne!(after.nsk.wrapped, before.nsk.wrapped);
+    assert_eq!(
+        (after.nrk, after.nrk_sealed, after.nrk_commitment),
+        (before.nrk, before.nrk_sealed, before.nrk_commitment)
+    );
 }
 
 /// ALLOW: export, restore into a fresh state directory, unseal with the same shares, re-export.

@@ -895,6 +895,10 @@ fn cli_calls_resolve_to_their_operations() {
             client.observability_apply_head(Some(1), key, 2).unwrap(),
         ),
         ("system observability show", get(Command::ObservabilityShow)),
+        (
+            "system observability alerts",
+            get(Command::ObservabilityAlerts),
+        ),
         ("config show", get(Command::ConfigShow)),
         (
             "config export",
@@ -5456,6 +5460,59 @@ qualified sink with durable acknowledgment.\",\"request_id\":\"rq_00000000000000
     let (code, out, req) = run_once(200, answer, Output::Table, &big);
     assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// S4.22 S6: `system observability alerts`.
+/// - Parse ALLOW: no option. DENY: any option or stray word.
+/// - Run ALLOW: a bodiless GET of the alerts path whose 2xx body is printed byte for byte. DENY: a 403 exits non-zero.
+#[test]
+fn the_observability_alerts_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["system", "observability", "alerts"]),
+        Ok(Command::ObservabilityAlerts)
+    );
+    assert!(USAGE.contains("system observability alerts"));
+    for bad in [
+        &["system", "observability", "alerts", "--file", "/s.json"][..],
+        &["system", "observability", "alerts", "--if-match", "1"],
+        &["system", "observability", "alerts", "x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("obsalerts");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::ObservabilityAlerts;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, req)
+    };
+    let answer = r#"{"alerts":[{"name":"AuditReserveLow","state":"ok","since":"2026-11-10T20:00:00.000Z","detail":"d"},{"name":"AuditExportLag","state":"not_evaluated","since":null,"detail":"d"},{"name":"TelemetryCoverageIncomplete","state":"not_evaluated","since":null,"detail":"d"}]}"#;
+    let (code, out, req) = run_once(200, answer);
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let req = req.unwrap();
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let (head, body) = (std::str::from_utf8(&req[..at + 4]).unwrap(), &req[at + 4..]);
+    assert!(
+        head.starts_with("GET /v1/system/observability/alerts HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+    let (code, _, req) = run_once(
+        403,
+        r#"{"type":"about:blank","title":"Forbidden","status":403,"code":"permission_denied","detail_code":"AUZ_DENIED"}"#,
+    );
+    assert!(req.is_some());
+    assert_ne!(code, 0);
 }
 
 /// S4.22 S1: `system observability apply` and `show`.

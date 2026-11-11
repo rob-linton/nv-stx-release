@@ -538,6 +538,7 @@ fn publish_req<'a>(
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
+        metering_event_id: None,
         gate: None,
         job: None,
         versioning: None,
@@ -661,7 +662,9 @@ fn metered_put(
     let v = ready
         .verdict(commit(), [0x5A; 16], 5000, &unhex(SHA256_BODY_5000))
         .unwrap();
-    let req = publish_req(&ctx, &put, &ready, &v);
+    let mut req = publish_req(&ctx, &put, &ready, &v);
+    // S6.25 item 1(b): an enabled publication names its metering.evidence event (the caller mints it)
+    req.metering_event_id = Some(nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap());
     block_on(crate::pipeline::publication::publish_metered(
         &md, &req, metering,
     ))
@@ -694,10 +697,14 @@ fn preserve_metering_enabled_captures_one_lifecycle_delta_for_a_put() {
         ]
     );
     assert_eq!(d.commit_ref, out.commit_id);
+    // owner ruling STOP-1: the commit time in whole milliseconds (`publish_req`'s 1 ns is 0 ms), Unqualified
+    assert_eq!((d.effective_ms, d.time_quality), (0, 2));
+    // S6.25 item 1(b): the audit event and the evidence event, in one emit
+    assert_eq!(out.outbox_events, 2);
 }
 
-/// SEAM-25 §3.22.4 (the DEV-0 state), disabled: the same PUT publishes and captures nothing, and does not even read
-/// the bucket record (none is seeded here, which the enabled capture would refuse).
+/// SEAM-25 §3.22.4 (the DEV-0 state), disabled: the same PUT publishes and captures nothing, and needs no bucket
+/// record (none is seeded here, which the enabled capture refuses).
 #[test]
 fn preserve_metering_disabled_captures_nothing_for_a_put() {
     use nv_stx_kernel::resources::metering::Metering;
@@ -1251,6 +1258,7 @@ async fn preserve_complete_then_get_round_trip() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -1485,6 +1493,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -1655,6 +1664,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
+        metering_event_id: None,
         gate: None,
         job: None,
         versioning: None,
@@ -1778,6 +1788,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -1846,6 +1857,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -1893,6 +1905,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -2009,6 +2022,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -2034,6 +2048,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -2141,6 +2156,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
+        metering_event_id: None,
         gate: None,
         job: None,
         versioning: None,
