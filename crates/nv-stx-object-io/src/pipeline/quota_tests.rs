@@ -216,6 +216,49 @@ fn a_put_over_the_limit_is_refused_and_one_under_it_goes_through() {
     assert_eq!(shard(&md, &ctx, b), Some((100, 0)));
 }
 
+/// XO ruling (11 November 2026), DENY + ALLOW: a derived output takes a PUT's bucket-limits decision ([`derived`]).
+/// With `Max(100)` and 60 committed, a 50-byte output is refused at E8 (`ADM_QUOTA_EXCEEDED`, nothing written), never
+/// published uncounted; a 40-byte one publishes and is counted (100). An unlimited bucket's decision is `None`, and its
+/// output publishes with no shard written.
+#[test]
+fn a_derived_output_is_counted_and_refused_over_the_limit() {
+    let (md, ctx, b) = limited(100);
+    put(&md, &ctx, &Case::new(0x11, 0x61, &[60]), RES);
+    assert_eq!(shard(&md, &ctx, b), Some((60, 0)));
+    let q = block_on(derived(&md, &ctx, b)).unwrap();
+    assert_eq!(
+        q,
+        Some(QuotaCommit {
+            ceiling: 100,
+            mode: QuotaMode::Reserved {
+                reservation: None,
+                amount: 0,
+            },
+        })
+    );
+    let over = case_at(0x12, b"photos/b.jpg", 50);
+    let rows = md.0.lock().unwrap().rows.clone();
+    let e = publish(&md, &ctx, &over, q).unwrap_err();
+    assert_eq!(e.code(), adm::ADM_QUOTA_EXCEEDED);
+    assert_eq!(
+        md.0.lock().unwrap().rows,
+        rows,
+        "a refused output writes nothing"
+    );
+
+    let fits = case_at(0x13, b"photos/c.jpg", 40);
+    publish(&md, &ctx, &fits, block_on(derived(&md, &ctx, b)).unwrap()).unwrap();
+    assert_eq!(shard(&md, &ctx, b), Some((100, 0)));
+
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Active);
+    let q = block_on(derived(&md, &ctx, b)).unwrap();
+    assert_eq!(q, None, "an unlimited bucket");
+    publish(&md, &ctx, &case_at(0x14, b"photos/d.jpg", 500), q).unwrap();
+    assert_eq!(shard(&md, &ctx, b), None);
+}
+
 /// R6 DENY: with 60 committed and 30 bytes pending in process, a 20-byte PUT is refused (60 + 30 + 20 > 100), local or
 /// not. ALLOW: a 10-byte one-sync candidate fits n - C - P and is admitted in process with nothing written; its
 /// publication commits it (AdmittedLocal never refuses).

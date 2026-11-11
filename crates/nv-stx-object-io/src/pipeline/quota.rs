@@ -534,6 +534,29 @@ pub async fn admitted_local<Md: MetadataAuthority>(
     }))
 }
 
+/// SEAM-21 INV-ADM-02 (XO ruling, 11 November 2026: a derived output escaping a limited bucket's limits is a quota
+/// bypass): a derived output's bucket-limits decision (SEAM-16 `PublishDerivedOutput`), a PUT's W1 without a durable
+/// reservation. `None` for an unlimited bucket. On a limited one, the ceiling read now, carried as a reservation of
+/// nothing, so E8 ([`convert_in`], in the publication transaction) counts the output's net growth against the bucket
+/// and refuses it with `ADM_QUOTA_EXCEEDED`, nothing written, when it does not fit beside committed and reserved usage.
+/// Read-only; the transaction is rolled back.
+///
+/// # Errors
+/// As [`admitted_local`]'s; the caller fails closed on any of them (never publishes uncounted).
+pub async fn derived<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: BucketId,
+) -> Result<Option<QuotaCommit>, NvStxError> {
+    Ok(admitted_local(md, ctx, bucket).await?.map(|q| QuotaCommit {
+        ceiling: q.ceiling,
+        mode: QuotaMode::Reserved {
+            reservation: None,
+            amount: 0,
+        },
+    }))
+}
+
 /// E8 (R4) inside the publication transaction `txn`, before the version rows are built: G10 for a durable
 /// reservation, then the shard converted by the net change `d` and the reservation deleted.
 ///
