@@ -187,8 +187,8 @@ impl Inner {
 /// q87 MP2c: the low-water mark of one pass, for CP-017's upload gate (object-io `reclaim_upload`): a TSO taken
 /// before the pass consumes anything. Until MP2b no one-sync Complete exists (Complete and Abort are two-sync, each
 /// published before its answer), so every write ordered before it is published; and every stamp the gate writes during
-/// the pass is later, so an upload is reclaimed on a later pass, never in the pass that stamps it. MP2b replaces this
-/// with its local window's floor. A store error is 0 (nothing due this pass; the cursor holds and the next pass retries).
+/// the pass is later, so an upload is reclaimed on a later pass, never in the pass that stamps it. [`Reclaimer::pass_floor`]
+/// lowers it to the local one-sync window's floor (q87 MP2b). A store error is 0 (nothing due this pass; the cursor holds and the next pass retries).
 async fn pass_lwm<M: MetadataAuthority>(md: &M, scope: &MetadataScope) -> u64 {
     match md
         .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -224,6 +224,9 @@ pub(crate) struct Reclaimer {
     /// damaged or unverified): never reclaimed by this process, so their bytes are kept (XO follow-up to the
     /// promotion's review M3; review H2 on 78bda90b7). Every start finds them again: they stay off the replay floor.
     held: Mutex<std::collections::HashSet<[u8; 16]>>,
+    /// q87 MP2b: the process's one-sync window (`bench_ack::BenchAck`), set once when option (A) or the bench is on;
+    /// each pass's low-water mark is lowered to its floor ([`Reclaimer::pass_floor`]).
+    window: std::sync::OnceLock<Arc<super::bench_ack::BenchAck>>,
     /// Outbox retention (SEAM-03 §3.12): events trimmed, and trims a lagging mandatory consumer held, since start.
     trimmed: core::sync::atomic::AtomicU64,
     trim_held: core::sync::atomic::AtomicU64,
@@ -250,6 +253,7 @@ impl Reclaimer {
             }),
             live: LiveLeases::default(),
             held: Mutex::new(std::collections::HashSet::new()),
+            window: std::sync::OnceLock::new(),
             trimmed: core::sync::atomic::AtomicU64::new(0),
             trim_held: core::sync::atomic::AtomicU64::new(0),
             held_warned: Mutex::new(HashMap::new()),
@@ -314,6 +318,21 @@ impl Reclaimer {
         Self::new(delay, clock)
     }
 
+    /// q87 MP2b: sets the one-sync window whose floor bounds every later pass's low-water mark (the first call wins).
+    pub(crate) fn set_window(&self, window: Arc<super::bench_ack::BenchAck>) {
+        let _ = self.window.set(window);
+    }
+
+    /// q87 MP2b: a pass's low-water mark from its TSO `now` (0: none, nothing due): with a one-sync window, its floor
+    /// (`BenchAck::window_floor`: an answered Complete still unpublished holds it below its order stamp, so the upload
+    /// gate never reclaims a part that Complete names); without one, `now` (every Complete is two-sync).
+    fn pass_floor(&self, now: u64) -> u64 {
+        if now == 0 {
+            return 0;
+        }
+        self.window.get().map_or(now, |w| w.window_floor(now))
+    }
+
     /// The pass interval: [`RECLAIM_TICK`], or the delay when a bed shortens it below that (at least 1 s).
     pub(crate) fn tick(&self) -> Duration {
         RECLAIM_TICK
@@ -344,7 +363,9 @@ impl Reclaimer {
             let Some(bucket) = space.ctx.bucket().map(|b| b.bucket) else {
                 continue;
             };
-            let lwm = pass_lwm(md, &MetadataScope::for_maintenance(&space.ctx, deadline())).await;
+            let lwm = self.pass_floor(
+                pass_lwm(md, &MetadataScope::for_maintenance(&space.ctx, deadline())).await,
+            );
             for p in 0..OUTBOX_PARTITIONS {
                 for _ in 0..PAGES_PER_PASS {
                     let scope = MetadataScope::for_maintenance(&space.ctx, deadline());
