@@ -1,10 +1,13 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
-//! Exactly two tools write: `dev_sessions_create` and `dev_sessions_stop`, which create and stop a development session
-//! on the PDK console (`/dev/v1/sessions`, per SEAM-17 §3.18.5). Every other tool is read-only. No tool may log in, log
-//! out, change mode, deliver or reach anything over SSH. Arguments are validated against the tool's schema before
-//! anything runs, and the child's argv is built only from validated, typed fields: an argument can never become an
-//! option or a second word of the command line, and no value the adapter passes can start with `-`.
+//! Exactly three tools write: `dev_sessions_create` and `dev_sessions_stop`, which create and stop a development session
+//! on the PDK console (`/dev/v1/sessions`, per SEAM-17 §3.18.5), and `dev_os_actions_report`, which appends an OS-action
+//! record to a session (`/dev/v1/sessions/{ds}/os-actions`, per SEAM-23 §3.20.4). That record only states what the
+//! tooling already did over SSH: the console never reaches the card for it, and the tool performs nothing on the card.
+//! Every other tool is read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
+//! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
+//! validated, typed fields: an argument can never become an option or a second word of the command line, and no value
+//! the adapter passes can start with `-`.
 
 use serde_json::{Map, Value, json};
 
@@ -25,6 +28,13 @@ const ID_DIGITS_PATTERN: &str = "[0-7][0-9a-hjkmnp-tv-z]{25}$";
 const NAME_PATTERN: &str = "^[a-z0-9._][a-z0-9._-]{0,63}$";
 /// An external test endpoint: the CLI's 1-256 graphic ASCII bytes, never starting with `-` (0x2D).
 const ENDPOINT_PATTERN: &str = "^[!-,.-~][!-~]{0,255}$";
+/// `console dev os-actions report`'s unit bound (the CLI's and the console's `MAX_UNIT_LEN`).
+const MAX_UNIT_LEN: usize = 256;
+/// A systemd unit: 1-256 of ASCII letters, digits and `:` `_` `.` `@` `\` `-` (the console's `valid_unit`), never
+/// starting with `-`. In the regex text `\\` is the one literal backslash, and the `-` last in a class is literal.
+const UNIT_PATTERN: &str = r"^[A-Za-z0-9:_.@\\][A-Za-z0-9:_.@\\-]{0,255}$";
+/// The OS actions `console dev os-actions report` records (the console's `OsActionKind` names).
+const OS_ACTIONS: [&str; 2] = ["inspect", "restart"];
 
 /// The arguments a tool takes besides `profile`, and how they become argv.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,11 +43,14 @@ enum Args {
     Bare,
     /// `op_id` (required) and `wait_s` (optional): `operations show <op_id> [--wait=<n>]`.
     Operation,
-    /// `session_id` (required): `console dev sessions show|stop <ds>`.
+    /// `session_id` (required): `console dev sessions show|stop <ds>` and `console dev os-actions list <ds>`.
     Session,
     /// `cards`, `workspace`, `operations` (required), `endpoints` and `ttl_s` (optional): `console dev sessions create
     /// --card … --workspace … --operations a,b [--endpoint-allow …]… [--ttl …]`.
     Create,
+    /// `session_id`, `card`, `action` and `unit` (all required): `console dev os-actions report <ds> --card <nd>
+    /// --action <a> --unit <u>`.
+    OsReport,
 }
 
 impl Args {
@@ -55,6 +68,7 @@ impl Args {
                 "endpoints",
                 "ttl_s",
             ],
+            Self::OsReport => &["profile", "session_id", "card", "action", "unit"],
         }
     }
 }
@@ -68,6 +82,8 @@ enum Effect {
     Create,
     /// Ends something; a repeat answers it unchanged.
     Stop,
+    /// Appends a record and changes nothing else; a repeat appends another.
+    Record,
 }
 
 /// One tool: its MCP name, its fixed description, the `nv-stxctl` words it runs and the arguments it takes.
@@ -161,12 +177,37 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         args: Args::Session,
         effect: Effect::Stop,
     },
+    ToolSpec {
+        name: "dev_os_actions_list",
+        description: "Runs `nv-stxctl console dev os-actions list <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/os-actions on the PDK console): the OS-action records of one of \
+                      the caller's development sessions, in order; another administrator's session, or none, is \
+                      not_found (exit 5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "os-actions", "list"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_os_actions_report",
+        description: "WRITES. Runs `nv-stxctl console dev os-actions report <session_id> --card <nd_…> --action \
+                      inspect|restart --unit <unit> --output json` (POST /dev/v1/sessions/{session_id}/os-actions on \
+                      the PDK console): RECORDS, among the session's OS-action records, an SSH/OS action the tooling has \
+                      already performed on a card the session pinned. It performs nothing on the card: the console \
+                      never reaches the card for it, and each call appends another record. Needs a console-authority \
+                      profile. A card the session did not pin is permission_denied (exit 4); a session that is not \
+                      the caller's, stopped or expired is not_found (exit 5). A lost answer is an error with kind \
+                      outcome_unknown (exit 12): the action may have been recorded, so run dev_os_actions_list \
+                      before reporting it again.",
+        words: &["console", "dev", "os-actions", "report"],
+        args: Args::OsReport,
+        effect: Effect::Record,
+    },
 ];
 
 /// The `profile` property every tool takes: an `nv-stxctl` profile name.
 const PROFILE_DESCRIPTION: &str = "The nv-stxctl profile (from $XDG_CONFIG_HOME/nv-stxctl/config.toml) to run under; \
-                                   absent means the file's default_profile. The dev_sessions_* tools need a profile \
-                                   of authority console.";
+                                   absent means the file's default_profile. The dev_sessions_* and dev_os_actions_* \
+                                   tools need a profile of authority console.";
 
 /// The tool named `name`, if one is served.
 pub(crate) fn find(name: &str) -> Option<&'static ToolSpec> {
@@ -278,10 +319,38 @@ impl ToolSpec {
                 );
                 &["cards", "workspace", "operations"]
             }
+            Args::OsReport => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "card".to_owned(),
+                    id_schema("nd_", "node ID of a card the session pinned (--card),"),
+                );
+                props.insert(
+                    "action".to_owned(),
+                    json!({
+                        "type": "string",
+                        "enum": OS_ACTIONS,
+                        "description": "The OS action the tooling performed: inspect or restart (--action).",
+                    }),
+                );
+                props.insert(
+                    "unit".to_owned(),
+                    json!({
+                        "type": "string",
+                        "pattern": UNIT_PATTERN,
+                        "description": "The systemd unit it acted on (--unit): 1-256 of ASCII letters, digits and \
+                                        : _ . @ \\ -, not starting with -.",
+                    }),
+                );
+                &["session_id", "card", "action", "unit"]
+            }
         };
         let (read_only, destructive, idempotent) = match self.effect {
             Effect::Read => (true, false, true),
-            Effect::Create => (false, false, false),
+            Effect::Create | Effect::Record => (false, false, false),
             Effect::Stop => (false, true, true),
         };
         json!({
@@ -372,9 +441,64 @@ impl ToolSpec {
                 None => return Err("session_id is required"),
             },
             Args::Create => create_argv(args, &mut argv)?,
+            Args::OsReport => os_report_argv(args, &mut argv)?,
         }
         Ok((argv, wait))
     }
+}
+
+/// Checks `console dev os-actions report`'s arguments to the CLI's forms (the unit narrowed so it never starts with
+/// `-`) and appends `<ds> --card <nd> --action <a> --unit <u>`, each option's value as the one word after it.
+fn os_report_argv(args: &Map<String, Value>, argv: &mut Vec<String>) -> Result<(), &'static str> {
+    // the ds_ form has no `/`, `.` or `-`, so it can neither reshape /dev/v1/sessions/{ds}/os-actions nor be an option
+    let ds = match args.get("session_id") {
+        Some(Value::String(id)) if valid_id("ds_", id) => id.as_str(),
+        Some(_) => {
+            return Err(
+                "session_id must be the canonical ds_ text form (ds_ and 26 base32 digits)",
+            );
+        }
+        None => return Err("session_id is required"),
+    };
+    let card = match args.get("card") {
+        Some(Value::String(id)) if valid_id("nd_", id) => id.as_str(),
+        Some(_) => {
+            return Err("card must be the canonical nd_ text form (nd_ and 26 base32 digits)");
+        }
+        None => return Err("card is required"),
+    };
+    let action = match args.get("action") {
+        Some(Value::String(a)) => OS_ACTIONS
+            .into_iter()
+            .find(|k| *k == a.as_str())
+            .ok_or("action must be inspect or restart")?,
+        Some(_) => return Err("action must be inspect or restart"),
+        None => return Err("action is required"),
+    };
+    let unit = match args.get("unit") {
+        Some(Value::String(u)) if valid_unit(u) => u.as_str(),
+        Some(_) => {
+            return Err(
+                "unit must be 1-256 of ASCII letters, digits and : _ . @ \\ -, not starting with -",
+            );
+        }
+        None => return Err("unit is required"),
+    };
+    argv.push(ds.to_owned());
+    argv.extend(["--card".to_owned(), card.to_owned()]);
+    argv.extend(["--action".to_owned(), action.to_owned()]);
+    argv.extend(["--unit".to_owned(), unit.to_owned()]);
+    Ok(())
+}
+
+/// A systemd unit: the console's and the CLI's `valid_unit` (1-256 bytes of ASCII letters, digits and `:` `_` `.` `@`
+/// `\` `-`, the `\` for systemd's `\x2d` escapes), narrowed so it never starts with `-`.
+fn valid_unit(s: &str) -> bool {
+    (1..=MAX_UNIT_LEN).contains(&s.len())
+        && !s.starts_with('-')
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'@' | b'\\' | b'-')
+        })
 }
 
 /// The strings of an array argument of `min..=max` items, each passing `ok`.

@@ -27,16 +27,16 @@ pub mod events;
 pub mod footprint;
 pub mod generated;
 pub mod health;
-/// The node's inventory view (SEAM-17 §3.12; SEAM-11 §3.5 `NodeInventoryReport`):
-/// `GET /v1/system/nodes/{node_id}/inventory`.
-pub mod inventory;
-/// The node agent's own `nvstx.log.v1` log (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4): `GET /v1/system/logs`.
-pub mod logs;
 /// The `0x0042` IdempotencyRecord host-journal payload codec (SEAM-17 §3.6; SEAM-20 §3.16 record fields).
 pub mod idempotency;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
+/// The node's inventory view (SEAM-17 §3.12; SEAM-11 §3.5 `NodeInventoryReport`):
+/// `GET /v1/system/nodes/{node_id}/inventory`.
+pub mod inventory;
 pub mod jcs;
+/// The node agent's own `nvstx.log.v1` log (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4): `GET /v1/system/logs`.
+pub mod logs;
 pub mod meta;
 /// The node's system-scope metrics (SEAM-17 §3.12, the M1 row; SEAM-18 §3.11, §3.29): `GET /v1/system/metrics`.
 pub mod metrics;

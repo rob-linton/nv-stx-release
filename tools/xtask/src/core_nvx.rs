@@ -244,6 +244,15 @@ fn b64(data: &[u8]) -> String {
     nv_stx_package::dsse::b64_encode(data)
 }
 
+/// The identities of the trust policy at `path` ([`identities`]).
+pub fn load_identities(path: &Path) -> Result<Identities> {
+    let policy_bytes =
+        std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let policy = TrustPolicy::from_json(&policy_bytes)
+        .map_err(|e| anyhow::anyhow!("trust policy {}: {e:?}", path.display()))?;
+    identities(&policy)
+}
+
 /// Writes the unsigned `nv-stx-core_<v>_<arch>.nvx` and `signing-request.json` into `out`; returns the `.nvx` name.
 pub fn write(
     out: &Path,
@@ -252,12 +261,28 @@ pub fn write(
     deb: &[u8],
     o: &NvxOpts,
 ) -> Result<String> {
-    let policy_bytes = std::fs::read(&o.trust_policy)
-        .with_context(|| format!("reading {}", o.trust_policy.display()))?;
-    let policy = TrustPolicy::from_json(&policy_bytes)
-        .map_err(|e| anyhow::anyhow!("trust policy {}: {e:?}", o.trust_policy.display()))?;
-    let ids = identities(&policy)?;
+    let ids = load_identities(&o.trust_policy)?;
     let (template, files) = assemble(d, deb_name, deb, &ids, o)?;
+    let name = deb_name
+        .strip_suffix(".deb")
+        .map(|s| format!("{s}.nvx"))
+        .context("the .deb name")?;
+    write_unsigned(out, &name, template, &files, &ids, "package-core")?;
+    Ok(name)
+}
+
+/// Writes the unsigned `.nvx` `name` (from the manifest template and the files, in `.nvx` order) and
+/// `signing-request.json` = `{schema, artifact, artifact_digest, manifest, provenance}` into `out`, each by atomic
+/// rename; returns the artifact digest text. The one request writer of `package-core --nvx` and `package-provider
+/// --nvx`: `tools/signing/nvx-sign.py` takes exactly this request.
+pub fn write_unsigned(
+    out: &Path,
+    name: &str,
+    template: ArtifactManifest,
+    files: &[PackFile],
+    ids: &Identities,
+    tool: &str,
+) -> Result<String> {
     let sources: Vec<&dyn FileSource> =
         files.iter().map(|(_, _, b)| b as &dyn FileSource).collect();
     let wf = files
@@ -269,19 +294,15 @@ pub fn write(
             source: *s,
         })
         .collect();
-    let w = ArtifactWriter::new(template, wf).map_err(|e| anyhow::anyhow!("core .nvx: {e}"))?;
-    let name = deb_name
-        .strip_suffix(".deb")
-        .map(|s| format!("{s}.nvx"))
-        .context("the .deb name")?;
+    let w = ArtifactWriter::new(template, wf).map_err(|e| anyhow::anyhow!("{tool} .nvx: {e}"))?;
     let digest = w.artifact_digest().to_string();
     let hex = digest
         .strip_prefix("sha256:")
         .context("artifact digest form")?;
-    let prov = provenance(&name, hex, &w.manifest().build.source_revision, &ids)?;
+    let prov = provenance(name, hex, &w.manifest().build.source_revision, ids)?;
     let mut buf = Vec::new();
     w.write_to(&mut buf, &[])
-        .map_err(|e| anyhow::anyhow!("core .nvx: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("{tool} .nvx: {e}"))?;
     let request = json!({
         "schema": REQUEST_SCHEMA,
         "artifact": name,
@@ -294,17 +315,17 @@ pub fn write(
         std::fs::write(&tmp, b).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, out.join(n)).with_context(|| format!("renaming {}", tmp.display()))
     };
-    put(&name, &buf)?;
+    put(name, &buf)?;
     put(
         "signing-request.json",
         serde_json::to_string_pretty(&request)?.as_bytes(),
     )?;
     println!(
-        "package-core: wrote {} (unsigned, {} bytes, artifact digest {digest}) and signing-request.json",
-        out.join(&name).display(),
+        "{tool}: wrote {} (unsigned, {} bytes, artifact digest {digest}) and signing-request.json",
+        out.join(name).display(),
         buf.len()
     );
-    Ok(name)
+    Ok(digest)
 }
 
 #[cfg(test)]

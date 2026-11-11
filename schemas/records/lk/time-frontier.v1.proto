@@ -1,0 +1,26 @@
+// x-nv-stx-seam: SEAM-06
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-06 §3.15.2 `time-frontier.v1`: the value body of SEAM-03 TimeFrontier `0x16` (infrastructure domain, SEAM-03
+// §3.4.5), `schema_id` 0x0604, `schema_version` 1. Used only to detect rollback, never as proof of expiry (MVP §7
+// L552). Written by nv-stx-storage's evaluator through CP-019's internal `cas_time_frontier` only (nv-stx's SEAM-03
+// ruling (b), 10 November 2026): a byte-exact compare-and-swap that refuses a lower `hwm_lower_ms` and any
+// `generation` other than the stored one + 1, with `certified_by` set from the broker session's node. Rust:
+// `nv_stx_metadata::records::time_state`; golden cases from `tools/fixture-ref/lk_time_state.py`.
+//
+// Rules (`TimeFrontier::check`): `hwm_lower_ms` >= 1; `certified_by` is 16 bytes, not all zero; `generation` >= 1.
+// Production (`TimeFrontier::check_production`, every non-bed reader): `test_clock` is false.
+syntax = "proto3";
+
+package nvstx.lk.v1;
+
+message TimeFrontier {
+  // The highest qualified lower bound ever certified, Unix ms.
+  int64 hwm_lower_ms = 1;
+  // The NodeId of the evaluator that certified it.
+  bytes certified_by = 2;
+  // +1 per write.
+  uint64 generation = 3;
+  // Certified from the development test clock (§3.15.6): never a production frontier.
+  bool test_clock = 4;
+}

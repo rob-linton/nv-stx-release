@@ -430,7 +430,34 @@
           "desired_state": { "type": "string", "enum": ["enabled", "disabled", "removed"], "description": "removed once the installation is removed (S2.2 task 5d-a)" },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "dep_code": { "type": "string", "description": "failed only: the registered SEAM-20 code name that failed it" },
-          "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)" }
+          "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)" },
+          "revocation_floor": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "A revoked installation's revocation floor (0x8032 key 7, kept by its removal too): a release of its scope installs again only at a manifest security_version at or above it; absent otherwise" },
+          "reason": { "type": "string", "minLength": 1, "description": "A revoked installation's reason, exactly as its revoke received it (0x8032 key 25: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character); absent otherwise, and after its removal" }
+        }
+      },
+      "RevokeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations/{installation_id}/revoke, v1 (SEAM-17 §3.14.3 RevokeRequest; code first): nv-stx-mgmt-api `installation::RevokeRequest`. reason is required: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key (a PEM line, an nvx1 token prefix, or a word of 43 or more base64 or base64url characters), stored exactly as received in the 0x8032 record and never in the audit stream; otherwise validation_failed naming reason. mode is drain (the default) or cancel, the removal's teardown words; anything else is validation_failed naming mode. It is recorded in the audit details and has no other effect yet (no provider unit is stopped). Unknown members are refused, deadline_s among them, and so is a mode that is not a string",
+        "required": ["reason"],
+        "properties": {
+          "reason": { "type": "string", "minLength": 1 },
+          "mode": { "type": "string", "enum": ["drain", "cancel"] }
+        }
+      },
+      "InstallationRevoked": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations/{installation_id}/revoke (code first): nv-stx-mgmt-api `installation::InstallationRevoked`. The installation, revoked in one host-journal batch with its plugin_installation operation (already succeeded) and its audit record; prior_state is the effective state read in the revoking transaction; revocation_floor the floor its 0x8032 record holds (SEAM-16 §3.3 RevocationFloor)",
+        "required": ["installation_id", "state", "prior_state", "revocation_floor", "operation", "revision", "warnings"],
+        "properties": {
+          "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["revoked"] },
+          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+          "revocation_floor": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } }
         }
       },
       "InstallationRemoved": {
