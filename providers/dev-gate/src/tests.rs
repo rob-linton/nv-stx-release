@@ -222,11 +222,11 @@ fn a_refusal_status_keeps_its_own_code_and_never_passes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// WP-D2-05 slice 1 (family minor 2; nv-stx6's condition 1), over a real `nvpv/1` socket. ALLOW: a provider offering
-/// minor 2 is asked with `output_allowed`, and its output comes back checked. DENY: a provider offering minor 1 is
-/// never asked for one, and an output it sends anyway is a broken provider, never an ack.
+/// WP-D2-05 slice 1 (family minor 5; nv-stx6's condition 1), over a real `nvpv/1` socket. ALLOW: a provider offering
+/// minor 5 is asked with `output_allowed`, and its output comes back checked. DENY: a provider offering minor 4 or 1
+/// is never asked for one, and an output it sends anyway is a broken provider, never an ack.
 #[test]
-fn only_a_minor_2_channel_carries_an_output() {
+fn only_a_minor_5_channel_carries_an_output() {
     let dir = scratch("output");
     let committed = dev_gate::CommittedView {
         bucket: b"b",
@@ -242,7 +242,8 @@ fn only_a_minor_2_channel_carries_an_output() {
         body: b"3 rows".to_vec(),
     };
     for (i, (minor, want)) in [
-        (2, Ok(Some(out.clone()))),
+        (5, Ok(Some(out.clone()))),
+        (4, Err(ExtError::ProviderUnavailable)),
         (1, Err(ExtError::ProviderUnavailable)),
     ]
     .into_iter()
@@ -265,7 +266,7 @@ fn only_a_minor_2_channel_carries_an_output() {
         );
         assert_eq!(
             rx.recv().unwrap(),
-            minor >= 2,
+            minor >= dev_gate::MINOR_OUTPUT,
             "output_allowed at minor {minor}"
         );
         drop(g);

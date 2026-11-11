@@ -407,7 +407,7 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
     assert_eq!(*c.scope(), scope());
 }
 
-/// nv-stx6's bounds (SEAM-16 minor 2). DENY: an output key outside the generated prefix, one equal to the source key,
+/// nv-stx6's bounds (`nv-stx.dev-gate.v1` minor 5). DENY: an output key outside the generated prefix, one equal to the source key,
 /// and (slice 1) a body above the engine's inline bound are refused before any read.
 #[test]
 fn deny_an_output_outside_its_bounds() {
