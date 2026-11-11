@@ -6,7 +6,7 @@
 //! - Stream and target: `Node(<this node>)`, J1; the target is the upgrade (`core_upgrade`, its `OperationId`), which
 //!   is also the event's `operation_id`.
 //! - Actor: the route's principal as a `local` principal (a `node.admin` session on `agent.mgmt`, or the binding's
-//!   console delegate over the channel); claim class RuntimeObserved; action 77 = `system.upgrades.create` or 78 =
+//!   console delegate over the channel); claim class RuntimeObserved; action 82 = `system.upgrades.create` or 78 =
 //!   `system.upgrades.start` (SEAM-17's MGT audit_code; numbers agreed with nv-stx4, 10 November 2026).
 //! - Mode: the node's mode under the lock the record was journalled with: `development` (its epoch, signature policy
 //!   bypassed) in development mode, else `production` (SEAM-18 INV-TEL-44).
@@ -43,8 +43,9 @@ use crate::journal::store::AUDIT_RECORD;
 use crate::mgmt::core_audit::CoreAuditError;
 use crate::mgmt::listener::OsEntropy;
 
-/// `action` of `dep.upgrade.planned`: SEAM-17's MGT audit_code 77, `system.upgrades.create`.
-pub(crate) const ACTION_UPGRADES_CREATE: u32 = 77;
+/// `action` of `dep.upgrade.planned`: SEAM-17's MGT audit_code 82, `system.upgrades.create`
+/// (SEAM-17 owner ruling: 77 is taken by #1909's `system.plugin_installations.revoke`).
+pub(crate) const ACTION_UPGRADES_CREATE: u32 = 82;
 /// `action` of `dep.upgrade.started`: SEAM-17's MGT audit_code 78, `system.upgrades.start`.
 pub(crate) const ACTION_UPGRADES_START: u32 = 78;
 /// `action` of the local verb's `dep.upgrade.started`: MGT audit_code 79, `local.core.update` (the next free code;

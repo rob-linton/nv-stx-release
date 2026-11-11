@@ -934,7 +934,7 @@ fn audit_items(h: &Arc<ClaimHost>, token: &str) -> Vec<serde_json::Value> {
 /// WP-D0-10 task 2; SEAM-17 INV-MGT-07 and §3.23, SEAM-18 INV-TEL-02 and INV-TEL-43: the plan and the start each leave
 /// exactly one J1 record, in the batch of their own `0x8041` record. DENY, each writing no record: a refused plan
 /// (no `expected_config_generation`), a refused start (an unknown upgrade; a body), a replay of the plan and of the
-/// start under their keys, and a second start of a started upgrade. ALLOW: `dep.upgrade.planned` (action 77) after
+/// start under their keys, and a second start of a started upgrade. ALLOW: `dep.upgrade.planned` (action 82) after
 /// the 201 and `dep.upgrade.started` (action 78) after the 202, each with the caller's principal, the upgrade as
 /// target and operation, the request's ID, origin `http_node`, mode production and the digests; both read back
 /// through `GET /v1/system/audit`, and both survive a journal reopen (a new host over the same directory).
@@ -976,7 +976,7 @@ fn the_upgrade_plan_and_start_each_write_one_audit_record_in_their_batch() {
         assert_eq!(events.len(), 1, "one record per plan");
         let (seq, e) = &events[0];
         same_batch(&h, *seq, &id, urec::StateCode::Planned);
-        assert_eq!((e.kind_code, e.action), (DEP_UPGRADE_PLANNED, 77));
+        assert_eq!((e.kind_code, e.action), (DEP_UPGRADE_PLANNED, 82));
         assert_eq!(
             principal_actor(e),
             (principal.as_bytes().to_vec(), "local".to_owned())
@@ -1075,7 +1075,7 @@ fn the_upgrade_plan_and_start_each_write_one_audit_record_in_their_batch() {
             .collect();
         assert_eq!(
             kinds,
-            [("dep.upgrade.planned", 77), ("dep.upgrade.started", 78)]
+            [("dep.upgrade.planned", 82), ("dep.upgrade.started", 78)]
         );
         for i in &items {
             assert_eq!(i["actor"]["form"], "principal", "{i}");

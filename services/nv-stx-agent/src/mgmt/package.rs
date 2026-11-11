@@ -1986,6 +1986,15 @@ impl PackageHost {
         let _ = self.providers.set(statuses);
     }
 
+    /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
+    /// `RevocationFloor`); `None` when the manifest is gone, unreadable or holds no `u32` `security_version`. Callers
+    /// fail closed on `None`.
+    pub(crate) fn release_security_version(&self, digest: &ArtifactDigest) -> Option<u32> {
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        u32::try_from(manifest.get("security_version")?.as_u64()?).ok()
+    }
+
     /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
     /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
     pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {
@@ -2033,6 +2042,22 @@ impl PackageHost {
             Some((current, _)) => removed(current),
             None => !mine.is_empty() && mine.iter().all(|r| removed(r.installation_id)),
         }
+    }
+
+    /// Whether `instance` is revoked (the XO's security ruling: a revoked installation never starts at boot, so the
+    /// supervisor start set leaves it out): [`super::installations::instance_revoked`] over the journal's `0x8032`
+    /// records, read once at start like [`Self::instance_removed`]. A journal that cannot be read, or a record that does
+    /// not decode, counts as revoked (fail closed: nothing starts what may be revoked); an instance with no record is
+    /// not revoked.
+    pub(crate) fn instance_revoked(&self, instance: &str) -> bool {
+        let Ok(j) = self.journal.lock() else {
+            return true;
+        };
+        let Ok(records) = super::installations::indexed_records(j.frames()) else {
+            return true;
+        };
+        let all: Vec<_> = records.iter().map(|(_, r)| r).collect();
+        super::installations::instance_revoked(&all, instance)
     }
 
     /// See [`Self::set_channel_config`].

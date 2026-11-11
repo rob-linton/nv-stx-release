@@ -637,8 +637,9 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
         let r = call(&mut s, 10, &watch).await.unwrap();
         assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
 
-        // ---- S4.17 (a1), XO ruling (2): the lb's and storage's `svc` leaves read the feed, and only the feed.
-        for role in [ServiceRole::Lb, ServiceRole::Storage] {
+        // ---- S4.17 (a1), XO ruling (2): the lb's and storage's `svc` leaves read the feed, and only the feed; so does
+        // the kms's (SEAM-13 §2 "nv-stx-kms", SEAM-12 E-19; WP-D3-14 task 6 slice 3c, the KmsAdmin signer check).
+        for role in [ServiceRole::Lb, ServiceRole::Storage, ServiceRole::Kms] {
             let mut r = connect_as(&run, &root, role_leaf(&root, &card.node, role))
                 .await
                 .unwrap();
@@ -654,17 +655,22 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
             let m = call(&mut r, 3, &open(card.node_bytes())).await.unwrap();
             assert_eq!(refusal_code(&m), "ID_ROLE_MISMATCH", "{role:?}");
         }
-        // DENY: any other `svc` role of the associated card (here `kms`) is no feed reader: the handshake admits no
-        // such caller, so no feed message reaches it.
-        let refused =
-            match connect_as(&run, &root, role_leaf(&root, &card.node, ServiceRole::Kms)).await {
-                Err(_) => true,
-                Ok(mut x) => !matches!(
-                    call(&mut x, 1, &snapshot).await,
-                    Ok(Message::RevocationFeed(_))
-                ),
-            };
-        assert!(refused, "a kms leaf must not read the feed");
+        // DENY: any other `svc` role of the associated card (here `metadata-pd`) is no feed reader: the handshake
+        // admits no such caller, so no feed message reaches it.
+        let refused = match connect_as(
+            &run,
+            &root,
+            role_leaf(&root, &card.node, ServiceRole::MetadataPd),
+        )
+        .await
+        {
+            Err(_) => true,
+            Ok(mut x) => !matches!(
+                call(&mut x, 1, &snapshot).await,
+                Ok(Message::RevocationFeed(_))
+            ),
+        };
+        assert!(refused, "a metadata-pd leaf must not read the feed");
 
         // ---- Review MED-4: a retry of RequestServiceAdmission (same node, role and service key) returns the stored
         // decision and appends no entry; a new key is a new admission.
