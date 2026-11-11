@@ -11,9 +11,13 @@ use std::os::unix::net::UnixDatagram;
 use prost::Message;
 
 use crate::frame::{
-    DEFAULT_MAX_CONTROL_BODY, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header,
-    encode_header,
+    DEFAULT_MAX_CONTROL_BODY, END_STREAM, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN,
+    decode_header, encode_header,
 };
+
+/// The largest `put.inspect` window this runtime accepts (SEAM-16 §3.12 default window, 1 MiB); a longer
+/// `StreamWindow` is a protocol violation, never a truncated window.
+pub const MAX_INSPECT_WINDOW: u32 = 1 << 20;
 use crate::proto::{self, has_unknown_critical};
 use crate::{Handler, HookEntry, RPC_VERSION};
 
@@ -112,7 +116,8 @@ pub fn run<T: Transport>(
             FrameType::Launch | FrameType::HelloAck => {
                 return Err(s.violation("repeated session frame"));
             }
-            // Legal in nvwk/1 but not served by this runtime (DATA windows and host calls arrive with WP-D1-07).
+            // Legal in nvwk/1 but not served here: host calls, and an INVOKE_EVENT or DATA outside a put.inspect
+            // invocation (read by `read_window`).
             _ => return Err(s.violation("frame type not supported by this worker runtime")),
         }
     }
@@ -196,6 +201,12 @@ impl<T: Transport> WorkerSession<'_, T> {
         let Some(input) = inv.input.and_then(|i| i.input) else {
             return Err(self.violation("INVOKE without an input"));
         };
+        // WP-D2-03 task 3: a put.inspect window follows its INVOKE on the same stream; it is read whole (and so
+        // drained) before any answer, also when no handler takes it
+        let window = match &input {
+            proto::hook_input::Input::Inspect(_) => Some(self.read_window(h.stream_id)?),
+            _ => None,
+        };
         let refuse = |detail: &str| {
             proto::hook_result::Result::Error(proto::WorkerError {
                 code: String::new(),
@@ -212,6 +223,13 @@ impl<T: Transport> WorkerSession<'_, T> {
                 Err(e) => proto::hook_result::Result::Error(e),
             },
             (Some(Handler::Candidate(f)), proto::hook_input::Input::Candidate(c)) => f(c),
+            (Some(Handler::Inspect(f)), proto::hook_input::Input::Inspect(i)) => match &window {
+                Some((w, bytes)) => proto::hook_result::Result::Decision(f(i, w, bytes)),
+                None => refuse("no window"),
+            },
+            (Some(Handler::Part(f)), proto::hook_input::Input::Part(p)) => {
+                proto::hook_result::Result::Decision(f(p))
+            }
             // A hook this worker did not register, or an input of the other kind: a typed error, which the broker
             // never treats as success.
             (None, _) => refuse("no handler registered for this hook"),
@@ -228,6 +246,61 @@ impl<T: Transport> WorkerSession<'_, T> {
             h.stream_id,
             &result.encode_to_vec(),
         )
+    }
+
+    /// Reads a `put.inspect` window on `stream`: one `INVOKE_EVENT` (`StreamWindow`), then `DATA` frames up to
+    /// `END_STREAM` whose lengths sum to the window's. A `PING` meanwhile is answered; any other frame, a window over
+    /// [`MAX_INSPECT_WINDOW`], or bytes beyond or short of its length is a violation.
+    fn read_window(&mut self, stream: u64) -> Result<(proto::StreamWindow, Vec<u8>), SessionFault> {
+        let (h, body) = self.recv_on(stream)?;
+        if h.frame_type != FrameType::InvokeEvent {
+            return Err(self.violation("a put.inspect INVOKE is not followed by INVOKE_EVENT"));
+        }
+        let w = self.decode::<proto::StreamWindow>(&body)?;
+        if w.len > MAX_INSPECT_WINDOW {
+            return Err(self.violation("put.inspect window above the runtime's bound"));
+        }
+        let want = w.len as usize;
+        let mut bytes = Vec::with_capacity(want);
+        loop {
+            let (h, body) = self.recv_on(stream)?;
+            if h.frame_type != FrameType::Data {
+                return Err(self.violation("expected DATA in a put.inspect window"));
+            }
+            if bytes.len() + body.len() > want {
+                return Err(self.violation("DATA beyond the window's length"));
+            }
+            bytes.extend_from_slice(&body);
+            if h.flags & END_STREAM != 0 {
+                break;
+            }
+        }
+        if bytes.len() != want {
+            return Err(self.violation("window shorter than its length"));
+        }
+        Ok((w, bytes))
+    }
+
+    /// The next frame on `stream`, answering `PING` meanwhile; end of file, a frame on another stream or any other
+    /// session frame ends the session.
+    fn recv_on(&mut self, stream: u64) -> Result<(FrameHeader, Vec<u8>), SessionFault> {
+        loop {
+            let (h, body) = self
+                .recv()?
+                .ok_or(SessionFault::Io(io::ErrorKind::UnexpectedEof))?;
+            match h.frame_type {
+                FrameType::Ping => {
+                    let p = self.decode::<proto::Ping>(&body)?;
+                    self.send(FrameType::Pong, 0, &p.encode_to_vec())?;
+                }
+                FrameType::SessionError => {
+                    let e = proto::SessionError::decode(body.as_slice()).unwrap_or_default();
+                    return Err(SessionFault::PeerError(e.status));
+                }
+                _ if h.stream_id == stream => return Ok((h, body)),
+                _ => return Err(self.violation("frame outside the open put.inspect window")),
+            }
+        }
     }
 
     /// Receives one frame and checks it against the §3.12.2 rules. `None` is end of file.
@@ -321,5 +394,6 @@ with_extensions!(
     proto::Invoke,
     proto::Cancel,
     proto::Ping,
-    proto::GoAway
+    proto::GoAway,
+    proto::StreamWindow
 );

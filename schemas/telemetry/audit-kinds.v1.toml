@@ -599,6 +599,35 @@ details_schema = "none"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §9.5 L336, L344 (disable sequence, production-ineligible until requalification); PDE §8 L168 (interrupted restoration stays fail-closed); MVP §16 L1087 (security audit)"
 
+# Core upgrades (WP-D0-10 task 2, J1 audit of the upgrade routes; numbers agreed with nv-stx4, 10 November 2026:
+# 0x000A0006/07 are held for dep.helper.*, 0x000A0008 for dev.grant.create). `planned`: `POST /v1/system/upgrades`
+# (`system.upgrades.create`, SEAM-17 MGT audit_code 82; 77 is #1909's revoke) journalled its 0x8041 `planned` record; `started`: `POST
+# /v1/system/upgrades/{upgrade_id}/start` (`system.upgrades.start`, audit_code 78) journalled its 0x8041 `started`
+# record. Each is written by the agent in the batch of that record, before the 2xx. Actor the node.admin principal
+# (or the binding's console delegate over the channel, origin console_channel); target and operation the upgrade's
+# OperationId; the mode stamp is the node's mode at the plan or start; details the IDs, digests and (start) the drain
+# flag only. A refused plan or start, and a replay under the same Idempotency-Key, write nothing. The local verb
+# (`nv-stxctl core update`, POST /local/v1/core/update on agent.admin.local) plans and starts in one call and journals
+# one 0x8041 `started` record, so it writes one `dep.upgrade.started` only: action 79 (`local.core.update`, not a
+# route-registry row), actor node-root (uid 0, the peer's gid and pid), origin local_socket, no request ID.
+[[kind]]
+code           = 0x000A0009
+name           = "dep.upgrade.planned"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#DepUpgradePlanned"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.18.1 (0x8041 planned); SEAM-17 §3.15 (POST S/upgrades), §3.23"
+
+[[kind]]
+code           = 0x000A000A
+name           = "dep.upgrade.started"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#DepUpgradeStarted"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.18.1 (0x8041 started); SEAM-17 §3.15 (POST S/upgrades/{id}/start), §3.23"
+
 # MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
 # /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
 # 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT
