@@ -96,8 +96,8 @@ impl HolderHints {
         }
     }
 
-    /// TEST ONLY: the slots held.
-    #[cfg(test)]
+    /// TEST ONLY: the slots held (for `pipeline::tests`, which builds with `bed-file-identity` only).
+    #[cfg(all(test, feature = "bed-file-identity"))]
     pub(crate) fn slots(&self) -> Vec<HintSlot> {
         self.holders().keys().copied().collect()
     }
