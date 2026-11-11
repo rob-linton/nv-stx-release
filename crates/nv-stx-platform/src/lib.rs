@@ -10,6 +10,8 @@ pub mod baseline;
 pub mod descriptor;
 pub mod matrix;
 pub mod ownership;
+// SEAM-26 INV-NVP-47: BlueField presence from inventory evidence only (CT-NVP-43, S5.1 WP-D4-01).
+pub mod presence;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-26-nvidia-platform.md`).
 pub const SEAM_VERSION: &str = "1.0";

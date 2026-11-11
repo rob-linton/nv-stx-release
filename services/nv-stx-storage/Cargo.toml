@@ -76,12 +76,18 @@ bench-ack-before-publish = ["bed-config-source"]
 # (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
 # (`nv_stx_build::graph::forbidden_feature`).
 dev-failpoints = []
+# S4.6 slice 2: installs the reference version-lifecycle provider (SEAM-16 nv-stx.version-lifecycle.v1), so a bucket can
+# be versioned. In neither default nor generic nor any dist build (XO D2, 9 November 2026): without it every
+# PutBucketVersioning is 501 and every bucket stays unversioned.
+provider-version-lifecycle = ["dep:nv-stx-version-lifecycle-reference"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true, features = ["placement"] }
-nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
+# `audit-spool` (SEAM-01 0.77, [kernel-features]): the S1 node spool and its writer (SEAM-18 §3.7), the kernel's only
+# edge to nv-stx-journal; storage is the feature's one grantee (layers.toml INV-WS-61 `optional_via`)
+nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers", "audit-spool"] }
 nv-stx-object-io = { workspace = true }
-nv-stx-extension = { workspace = true, features = ["full"] }
+nv-stx-extension = { workspace = true, features = ["full", "systemd-units"] }
 nv-stx-extension-api = { workspace = true }
 nv-stx-rpc = { workspace = true }
 nv-stx-mgmt-api = { workspace = true }
@@ -114,6 +120,8 @@ nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
 # `dev-gate` only (bed): the development gate provider's HookDispatcher
 nv-stx-dev-gate = { workspace = true, optional = true }
+# `provider-version-lifecycle` only: the reference versioning provider (S4.6 slice 2)
+nv-stx-version-lifecycle-reference = { workspace = true, optional = true }
 nv-stx-fabric-transport = { workspace = true, optional = true }
 # D36 D9-1a: the `nv-stx.storage-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
 # provider crate, as in nv-stx-lb

@@ -1681,7 +1681,7 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
     assert_eq!(st, 200, "{body}; console log: {}", console.log());
     assert_eq!(
         json(&body)["development_epochs"],
-        serde_json::json!([{"node_id": nd, "development_epoch": epoch}]),
+        serde_json::json!([{"node_id": nd, "development_epoch": epoch.to_string()}]),
         "{body}"
     );
     let (st, body) = send(
