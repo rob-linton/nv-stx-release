@@ -10,5 +10,8 @@ Description=nv-stx provider %i nvpv/1 socket
 ListenStream=/run/nv-stx/providers/%i/nvpv.sock
 FileDescriptorName=nvpv
 SocketMode=0660
+# a stopped unit unlinks its socket file, so no stale file in /run refuses the agent's dial with ECONNREFUSED in place
+# of "no socket" (S2.2 5d-b-1, fsp01 11 November 2026: the agent re-issues a Start only for a missing socket)
+RemoveOnStop=yes
 # a socket unit's traffic is its own, never its service's (§3.23)
 IPAccounting=yes

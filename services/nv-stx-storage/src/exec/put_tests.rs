@@ -6222,6 +6222,7 @@ mod bed_rerun {
                             commit_id: tid(0x65),
                             handoff_event_id: tid(0x66),
                             now_ns: 0,
+                            removed_event_id: None,
                             withdraw: &[],
                             withdraw_ids: &[],
                             // an Unversioned bucket: no version provider, no delete marker
