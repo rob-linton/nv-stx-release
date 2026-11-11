@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
+        tags = "131073, 131074, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -585,6 +585,18 @@ pub mod audit_details {
         /// 0x00080006 `ext.installation.failed` (SEAM-16).
         #[prost(message, tag = "524294")]
         ExtInstallationFailed(super::ExtInstallationChange),
+        /// 0x00080007 `ext.installation.disabled` (SEAM-16; S2.2 task 5b).
+        #[prost(message, tag = "524295")]
+        ExtInstallationDisabled(super::ExtInstallationDesired),
+        /// 0x00080008 `ext.installation.enabled` (SEAM-16; S2.2 task 5b).
+        #[prost(message, tag = "524296")]
+        ExtInstallationEnabled(super::ExtInstallationDesired),
+        /// 0x00080009 `ext.package.staged_removed` (SEAM-16; S2.2 task 5c).
+        #[prost(message, tag = "524297")]
+        ExtPackageStagedRemoved(super::ExtPackageStagedRemoved),
+        /// 0x0008000A `ext.installation.removed` (SEAM-16; S2.2 task 5d-a).
+        #[prost(message, tag = "524298")]
+        ExtInstallationRemoved(super::ExtInstallationRemoved),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -1336,6 +1348,133 @@ pub struct ExtInstallationChange {
     /// `failed` only: the registered SEAM-20 code name that failed it; empty otherwise.
     #[prost(string, tag = "4")]
     pub code: String,
+}
+
+/// `ExtDesiredState` (S2.2 task 5b): the desired state an installation PATCH recorded; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtDesiredState {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `enabled`.
+    Enabled = 1,
+    /// `disabled`.
+    Disabled = 2,
+}
+
+/// `ExtInstallationDesired` (SEAM-16; S2.2 task 5b): the details of `ext.installation.disabled` and `.enabled`, the
+/// desired state a PATCH recorded with the installation's old and new revision (INV-TEL-43). The effective state is
+/// not changed by it. The installation is the envelope's target. No principal-supplied text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationDesired {
+    /// 1-64 bytes, `[a-z][a-z0-9-]*`: the hosted provider instance (a SEAM-19 `HOSTABLE_PROVIDERS` entry).
+    #[prost(string, tag = "1")]
+    pub instance: String,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` of the installation's release.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// At least 1: the installation generation, kept.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// At least 1: the installation's revision the `If-Match` named.
+    #[prost(uint64, tag = "4")]
+    pub old_revision: u64,
+    /// `old_revision + 1`: the installation's revision after this record.
+    #[prost(uint64, tag = "5")]
+    pub new_revision: u64,
+    /// [`ExtDesiredState`]: `Disabled` for `ext.installation.disabled`, `Enabled` for `.enabled`.
+    #[prost(enumeration = "ExtDesiredState", tag = "6")]
+    pub desired_state: i32,
+}
+
+/// `ExtRemovalOrigin` (S2.2 task 5c): where a staged-artifact removal came from; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtRemovalOrigin {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// A node-local session on `agent.mgmt`: `initiator_id` is its principal.
+    Local = 1,
+    /// A console binding's delegate: `initiator_id` is the binding ID.
+    ConsoleChannel = 2,
+}
+
+/// `ExtPackageStagedRemoved` (SEAM-16; S2.2 task 5c, nv-stx6's details): the details of `ext.package.staged_removed`,
+/// a staged artifact no installation references, removed. The staged package is the envelope's target. No path or host
+/// file name; the name and version are the verified manifest's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtPackageStagedRemoved {
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` removed.
+    #[prost(bytes = "vec", tag = "1")]
+    pub artifact_digest: Vec<u8>,
+    /// The staged tree's regular-file bytes reclaimed.
+    #[prost(uint64, tag = "2")]
+    pub size_bytes: u64,
+    /// [`ExtRemovalOrigin`]: `Local` or `ConsoleChannel`.
+    #[prost(enumeration = "ExtRemovalOrigin", tag = "3")]
+    pub origin: i32,
+    /// 16 bytes, never all-zero: the principal (`Local`) or the console binding (`ConsoleChannel`).
+    #[prost(bytes = "vec", tag = "4")]
+    pub initiator_id: Vec<u8>,
+    /// The manifest name, `^[a-z0-9-]{1,64}$`.
+    #[prost(string, tag = "5")]
+    pub package_name: String,
+    /// The manifest version, 5..=128 characters.
+    #[prost(string, tag = "6")]
+    pub package_version: String,
+    /// The first admitted signer's key ID, `^[a-z0-9][a-z0-9._-]{0,63}$`; empty when unsigned.
+    #[prost(string, tag = "7")]
+    pub publisher_key_id: String,
+}
+
+/// `InstallStateCode` (S2.2 task 5d-a, nv-stx6's details): an installation's state, the codes of SEAM-19's `0x8032`
+/// key 5 table; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum InstallStateCode {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// 1: activating.
+    Activating = 1,
+    /// 2: active.
+    Active = 2,
+    /// 3: failed.
+    Failed = 3,
+    /// 4: removed.
+    Removed = 4,
+    /// 5: revoked.
+    Revoked = 5,
+}
+
+/// `ExtTeardownMode` (S2.2 task 5d-a): the `?teardown=` an installation removal was asked for; closed and
+/// append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExtTeardownMode {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// 1: drain (the default).
+    Drain = 1,
+    /// 2: cancel.
+    Cancel = 2,
+}
+
+/// `ExtInstallationRemoved` (SEAM-16; S2.2 task 5d-a, nv-stx6's details): the details of `ext.installation.removed`,
+/// an installation that was not running, removed in the batch of its `0x8032` version-3 record. Nothing else.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationRemoved {
+    /// 16 bytes, the SEAM-02 `InstallationId` removed, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` the installation pinned.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact_digest: Vec<u8>,
+    /// [`InstallStateCode`]: the effective state read in the removing transaction.
+    #[prost(enumeration = "InstallStateCode", tag = "3")]
+    pub prior_state: i32,
+    /// [`ExtTeardownMode`]: `Drain` or `Cancel`, as asked for.
+    #[prost(enumeration = "ExtTeardownMode", tag = "4")]
+    pub teardown: i32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

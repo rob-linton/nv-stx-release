@@ -533,6 +533,31 @@ def validate_member(name, m):
         need(m.get("reason_code", 0) != 0, "details.reason_code")
         c, gen = m.get("commit_id", b""), m.get("internal_generation", b"")
         need((c == b"") == (gen == b"") and (c == b"" or (id16(c) and id16(gen))), "details.commit_id")
+    elif name in ("ext_installation_disabled", "ext_installation_enabled"):
+        # S2.2 task 5b (INV-TEL-43): the desired state a PATCH recorded, with the old and new revision
+        need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
+        need(len(m.get("artifact", b"")) == 32, "details.artifact")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        old = m.get("old_revision", 0)
+        need(old >= 1, "details.old_revision")
+        need(m.get("new_revision", 0) == old + 1, "details.new_revision")
+        want = DESIRED_DISABLED if name == "ext_installation_disabled" else DESIRED_ENABLED
+        need(m.get("desired_state", 0) == want, "details.desired_state")
+    elif name == "ext_package_staged_removed":
+        # S2.2 task 5c (nv-stx6's details): the digest, the bytes reclaimed, the initiator and the package
+        need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
+        need(m.get("origin", 0) in (REMOVAL_LOCAL, REMOVAL_CONSOLE_CHANNEL), "details.origin")
+        need(id16(m.get("initiator_id", b"")), "details.initiator_id")
+        need(re.fullmatch(r"[a-z0-9-]{1,64}", m.get("package_name", "")) is not None, "details.package_name")
+        need(5 <= len(m.get("package_version", "")) <= 128, "details.package_version")
+        key = m.get("publisher_key_id", "")
+        need(key == "" or re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", key) is not None, "details.publisher_key_id")
+    elif name == "ext_installation_removed":
+        # S2.2 task 5d-a (nv-stx6's details): the installation, its artifact, the prior state and the teardown mode
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
+        need(m.get("prior_state", 0) in INSTALL_STATES, "details.prior_state")
+        need(m.get("teardown", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.teardown")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
@@ -796,6 +821,25 @@ UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 # Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
 K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
 PLUGIN_INSTALLATIONS_CREATE = 25
+# S2.2 task 5b: PATCH .../{installation_id} recorded desired_state disabled or enabled (the effective state is not
+# changed; ExtInstallationDesired with the old and new revision); action 74 = system.plugin_installations.update
+K_INST_DISABLED, K_INST_ENABLED = 0x00080007, 0x00080008
+PLUGIN_INSTALLATIONS_UPDATE = 74
+DESIRED_ENABLED, DESIRED_DISABLED = 1, 2  # ExtDesiredState
+# S2.2 task 5c: DELETE /v1/system/plugin-packages/staged/{artifact_digest} removed a staged artifact no installation
+# references (ExtPackageStagedRemoved); action 75 = system.plugin_packages.staged.delete; the target is the staged
+# package, named by the upload that staged it
+K_PKG_STAGED_REMOVED = 0x00080009
+PLUGIN_PACKAGES_STAGED_DELETE = 75
+REMOVAL_LOCAL, REMOVAL_CONSOLE_CHANNEL = 1, 2  # ExtRemovalOrigin
+BINDING = bytes.fromhex("41000000000000000000000000000062")
+# S2.2 task 5d-a: DELETE /v1/system/plugin-installations/{installation_id} removed an installation that was not running
+# (ExtInstallationRemoved); action 76 = system.plugin_installations.delete; the target is the installation
+K_INST_REMOVED = 0x0008000A
+PLUGIN_INSTALLATIONS_DELETE = 76
+INSTALL_STATES = (1, 2, 3, 4, 5)  # InstallStateCode: the 0x8032 key 5 table
+STATE_ACTIVE, STATE_FAILED = 2, 3
+TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -1062,6 +1106,40 @@ def goldens():
                           "resource_id": INSTALLATION},
                   details={member: change})
         g[name] = ev
+    # S2.2 task 5b: a PATCH that recorded desired disabled (revision 2 -> 3), then enabled (3 -> 4), each in the batch
+    # of its 0x8032 record; same actor and target, action 74 (system.plugin_installations.update), ExtInstallationDesired
+    for n, kind, name, member, desired, old in (
+            (65, K_INST_DISABLED, "kind-ext-installation-disabled", "ext_installation_disabled", DESIRED_DISABLED, 2),
+            (66, K_INST_ENABLED, "kind-ext-installation-enabled", "ext_installation_enabled", DESIRED_ENABLED, 3)):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+                  action=PLUGIN_INSTALLATIONS_UPDATE, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation",
+                          "resource_id": INSTALLATION},
+                  details={member: {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2,
+                                    "old_revision": old, "new_revision": old + 1, "desired_state": desired}})
+        g[name] = ev
+    # S2.2 task 5c: a console binding's delegate removed a signed staged artifact (the actor its delegate principal,
+    # realm local; the initiator the binding), in the batch of the 0x8030 version-2 record; action 75
+    ev = base(67, K_PKG_STAGED_REMOVED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_PACKAGES_STAGED_DELETE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "staged_package", "resource_id": UPLOAD},
+              details={"ext_package_staged_removed": {
+                  "artifact_digest": ARTIFACT, "size_bytes": 4096, "origin": REMOVAL_CONSOLE_CHANNEL,
+                  "initiator_id": BINDING, "package_name": "nv-stx-cp-023-admin", "package_version": "0.3.0",
+                  "publisher_key_id": "fixture-release-1"}})
+    g["kind-ext-package-staged-removed"] = ev
+    # S2.2 task 5d-a: a console binding's delegate removed a disabled installation (prior state active, the record's
+    # effective state) with ?teardown=cancel, in the batch of the 0x8032 version-3 record; action 76
+    ev = base(68, K_INST_REMOVED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_DELETE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_removed": {
+                  "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
+                  "teardown": TEARDOWN_CANCEL}})
+    g["kind-ext-installation-removed"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -1573,6 +1651,58 @@ def refusals(g):
            lambda e: e["details"]["ext_installation_failed"].pop("code"))
     mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_failed"].update(code="dep_helper_refused"))
+    # S2.2 task 5b: ExtInstallationDesired's revision pair and its desired state, which must be the kind's
+    dis, ena = "kind-ext-installation-disabled", "kind-ext-installation-enabled"
+    mutate("refuse-desired-old-revision-zero", dis, "Invalid(details.old_revision)",
+           lambda e: e["details"]["ext_installation_disabled"].update(old_revision=0, new_revision=1))
+    mutate("refuse-desired-revision-skips", dis, "Invalid(details.new_revision)",
+           lambda e: e["details"]["ext_installation_disabled"].update(new_revision=4))
+    mutate("refuse-desired-revision-same", ena, "Invalid(details.new_revision)",
+           lambda e: e["details"]["ext_installation_enabled"].update(new_revision=3))
+    mutate("refuse-disabled-names-enabled", dis, "Invalid(details.desired_state)",
+           lambda e: e["details"]["ext_installation_disabled"].update(desired_state=DESIRED_ENABLED))
+    mutate("refuse-enabled-names-disabled", ena, "Invalid(details.desired_state)",
+           lambda e: e["details"]["ext_installation_enabled"].update(desired_state=DESIRED_DISABLED))
+    mutate("refuse-desired-state-unspecified", ena, "Invalid(details.desired_state)",
+           lambda e: e["details"]["ext_installation_enabled"].update(desired_state=0))
+    mutate("refuse-desired-generation-zero", ena, "Invalid(details.generation)",
+           lambda e: e["details"]["ext_installation_enabled"].update(generation=0))
+    # S2.2 task 5c: ExtPackageStagedRemoved's digest, origin, initiator and package text
+    rem, srm = "kind-ext-package-staged-removed", "ext_package_staged_removed"
+    mutate("refuse-staged-removed-digest-31", rem, "Invalid(details.artifact_digest)",
+           lambda e: e["details"][srm].update(artifact_digest=ARTIFACT[:31]))
+    mutate("refuse-staged-removed-origin-unspecified", rem, "Invalid(details.origin)",
+           lambda e: e["details"][srm].update(origin=0))
+    mutate("refuse-staged-removed-origin-3", rem, "Invalid(details.origin)",
+           lambda e: e["details"][srm].update(origin=3))
+    mutate("refuse-staged-removed-initiator-zero", rem, "Invalid(details.initiator_id)",
+           lambda e: e["details"][srm].update(initiator_id=bytes(16)))
+    mutate("refuse-staged-removed-initiator-15", rem, "Invalid(details.initiator_id)",
+           lambda e: e["details"][srm].update(initiator_id=BINDING[:15]))
+    mutate("refuse-staged-removed-name-uppercase", rem, "Invalid(details.package_name)",
+           lambda e: e["details"][srm].update(package_name="NV-stx"))
+    mutate("refuse-staged-removed-name-empty", rem, "Invalid(details.package_name)",
+           lambda e: e["details"][srm].update(package_name=""))
+    mutate("refuse-staged-removed-version-4", rem, "Invalid(details.package_version)",
+           lambda e: e["details"][srm].update(package_version="0.30"))
+    mutate("refuse-staged-removed-key-id-dot", rem, "Invalid(details.publisher_key_id)",
+           lambda e: e["details"][srm].update(publisher_key_id=".k"))
+    # S2.2 task 5d-a: ExtInstallationRemoved's installation, digest, prior state and teardown mode
+    irm, irn = "kind-ext-installation-removed", "ext_installation_removed"
+    mutate("refuse-installation-removed-id-zero", irm, "Invalid(details.installation_id)",
+           lambda e: e["details"][irn].update(installation_id=bytes(16)))
+    mutate("refuse-installation-removed-id-15", irm, "Invalid(details.installation_id)",
+           lambda e: e["details"][irn].update(installation_id=INSTALLATION[:15]))
+    mutate("refuse-installation-removed-digest-31", irm, "Invalid(details.artifact_digest)",
+           lambda e: e["details"][irn].update(artifact_digest=ARTIFACT[:31]))
+    mutate("refuse-installation-removed-prior-unspecified", irm, "Invalid(details.prior_state)",
+           lambda e: e["details"][irn].update(prior_state=0))
+    mutate("refuse-installation-removed-prior-6", irm, "Invalid(details.prior_state)",
+           lambda e: e["details"][irn].update(prior_state=6))
+    mutate("refuse-installation-removed-teardown-unspecified", irm, "Invalid(details.teardown)",
+           lambda e: e["details"][irn].update(teardown=0))
+    mutate("refuse-installation-removed-teardown-3", irm, "Invalid(details.teardown)",
+           lambda e: e["details"][irn].update(teardown=3))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

@@ -270,6 +270,8 @@ pub(crate) struct HttpOp {
     pub(crate) path: String,
     pub(crate) group: ActionGroup,
     pub(crate) operation_key: Option<String>,
+    /// Request key 10, the route's `If-Match` (SEAM-23 §3.11.1): non-empty, header-safe text.
+    pub(crate) expected_revision: Option<String>,
     pub(crate) headers: Vec<(RequestHeader, String)>,
     pub(crate) body: Vec<u8>,
 }
@@ -1524,7 +1526,7 @@ fn send_http(
             query: None,
         },
         operation_key: op.operation_key.clone(),
-        expected_revision: None,
+        expected_revision: op.expected_revision.clone(),
         headers: op.headers.clone(),
         ttl_ms: HTTP_TTL_MS,
         // key 14 only on a named `dev.*` operation; a node route never carries it
