@@ -23,7 +23,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use nv_stx_errors::ReconcileRef;
-use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+use nv_stx_extension_api::dispatch::{
+    CandidateView, HookDispatcher, MetadataView, PartView, PrePublishOutcome, WindowView,
+};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
@@ -116,6 +118,51 @@ impl HookDispatcher for DevGate {
             deadline,
         )
     }
+
+    fn pre_publish(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        self.candidate(
+            u128::from_be_bytes(*ctx.request_id().as_bytes()),
+            hook,
+            input,
+            deadline,
+        )
+    }
+
+    fn inspect_window(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.inspect(
+            u128::from_be_bytes(*ctx.request_id().as_bytes()),
+            hook,
+            input,
+            deadline,
+        )
+    }
+
+    fn part_gate(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: PartView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.part(
+            u128::from_be_bytes(*ctx.request_id().as_bytes()),
+            hook,
+            input,
+            deadline,
+        )
+    }
 }
 
 impl DevGate {
@@ -154,6 +201,57 @@ impl DevGate {
             deadline,
         )?;
         dev_gate::decode_committed_reply(&reply)
+    }
+
+    /// Runs one `object.pre-publish` gate (family minor 2) on the candidate, keyed by the request's operation ID
+    /// ([`HookDispatcher::pre_publish`] passes it). `Ok` is the worker's answer, its proposal still unchecked: the
+    /// caller rechecks it (SEAM-16 INV-EXT-26). Its typed author error is `HookError`, and a missing or failed provider
+    /// is as for [`DevGate::gate`]. Public for a caller with no kernel-minted `RequestContext`: a test or a bed tool.
+    pub fn candidate(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError> {
+        let reply = self.call(
+            operation_id,
+            hook,
+            &dev_gate::encode_candidate(input),
+            deadline,
+        )?;
+        dev_gate::decode_prepublish_reply(&reply)
+    }
+
+    /// Runs one `put.inspect` gate (family minor 3) on one window, keyed by the request's operation ID
+    /// ([`HookDispatcher::inspect_window`] passes it). The window is SEAM-16 §3.19.5's one named exception to "no
+    /// object bytes in `nvpv/1` bodies": this family only, one window of at most `dev_gate::INSPECT_WINDOW_MAX`
+    /// bytes with its SHA-256; a longer window is refused here (`HookError`), never truncated. The answer is a
+    /// metadata gate's. Public for a caller with no kernel-minted `RequestContext`: a test or a bed tool.
+    pub fn inspect(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let body = dev_gate::encode_inspect(input)?;
+        let reply = self.call(operation_id, hook, &body, deadline)?;
+        dev_gate::decode_reply(&reply)
+    }
+
+    /// Runs one `multipart.part-ready` gate (family minor 4) on one UploadPart, keyed by the request's operation ID
+    /// ([`HookDispatcher::part_gate`] passes it). No part bytes are sent. The answer is a metadata gate's. Public for a
+    /// caller with no kernel-minted `RequestContext`: a test or a bed tool.
+    pub fn part(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        input: PartView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let reply = self.call(operation_id, hook, &dev_gate::encode_part(input), deadline)?;
+        dev_gate::decode_reply(&reply)
     }
 
     /// One `DISPATCH` of `hook` with `body`; the reply body when the provider answered without a status.

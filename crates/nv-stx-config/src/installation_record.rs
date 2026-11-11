@@ -13,26 +13,240 @@
 //! | 4 | `generation` | uint in 1..=[`MAX_GENERATION`] |
 //! | 5 | `state` | uint, an [`InstallationState`] code 1..5 |
 //! | 6 | `dep_code` | tstr, a registered SEAM-20 code name, present if and only if the state is `failed` |
-//! | 7 | `floor` | uint ≥ 1, the revocation floor, present if and only if the state is `revoked` |
+//! | 7 | `floor` | uint ≥ 1, the revocation floor, present if and only if the state is `revoked` (and required there in `payload_version` 4), or (`payload_version` 3) key 24 is `revoked`: the revoked record's floor, copied byte for byte |
+//! | 8 | `desired` | `payload_version` 2 only, and there required: uint 2, desired state `disabled`; never in `payload_version` 3, where `removed` implies the desired state |
+//! | 20 | `removed_by` | `payload_version` 3 only, and there required: bstr, 16 bytes, the public SEAM-02 `PrincipalId` that initiated the removal, never all-zero |
+//! | 21 | `removal_key` | `payload_version` 3 only, and there required: tstr, the removal's `Idempotency-Key` header value as received (SEAM-17's bound, 16..=128 bytes; SEAM-20 §3.17's `[A-Za-z0-9._~-]`) |
+//! | 22 | `release_files` | `payload_version` 3 only, and there required: exactly uint 1, [`RELEASE_KEPT`]: the release directory and active link are kept, their reclaim pending |
+//! | 23 | `teardown` | `payload_version` 3 only, and there required: exactly uint 1 or 2, a [`Teardown`] code (1 drain, 2 cancel), the mode the removal was asked for |
+//! | 24 | `prior_state` | `payload_version` 3 only, and there required: exactly uint 2, 3 or 5 ([`REMOVABLE_PRIOR`]: active with desired disabled, failed, revoked), the effective state read inside the removing transaction, equal to the audit details' `prior_state` |
+//! | 25 | `reason` | `payload_version` 4 only, and there required: tstr, the revoke's reason as received ([`reason_ok`]: 1..=[`MAX_REASON_BYTES`] bytes of UTF-8 with no Unicode Cc or Cf character), never parsed |
 //!
 //! Two choices are the narrowest fail-closed ones where the owner ruling states no rule: `generation` is bounded by
 //! the helper's [`MAX_GENERATION`] (2^53 − 1, the generation `ActivateGeneration` carries) and is never 0, and `floor`
-//! is present only in `revoked`. `dep_code` keeps its name but accepts any registered SEAM-20 code (an `EXT_*` package
+//! is present only in `revoked` (and in the removal of a revoked installation, version 3). `dep_code` keeps its name but accepts any registered SEAM-20 code (an `EXT_*` package
 //! refusal as well as a `DEP_*` helper refusal; SEAM-16 owner ruling on key 6): a name
 //! `nv_stx_errors::registry::lookup_name` does not find is refused.
+//!
+//! **Version 2** (S2.2 task 5b, the installation PATCH; code first, the SEAM-19 rows in the daily docs PR): the CDDL's
+//! rule "a new field or state is payload_version 2". Key 5 `state` stays the effective state (states 1..5 only, in
+//! both versions). Version 2 is version 1's map plus key 8 `desired`, the operator's desired state, and is written
+//! only for desired `disabled` (code 2): desired `enabled` is key 8 absent, always version 1. So every record has one
+//! encoding, and a journal that never disabled an installation holds no version-2 frame. The SEAM-19 owner pins the
+//! two exact-shape rules: a version-1 frame with key 8 is [`RecordError::UnknownKey`] (as on a version-1-only reader),
+//! and a version-2 frame without key 8, or with key 8 = 1 (enabled), is [`RecordError::DesiredShape`] (a second
+//! encoding of a version-1 record), checked before any field rule. Key 8 with any other value but 2 is a
+//! [`RecordError::Rule`] refusal. A version-1-only reader refuses a version-2 frame as [`RecordError::UnknownPayloadVersion`] before reading
+//! a byte ([`decode_up_to`] with [`PAYLOAD_VERSION`]); the journal store then opens `ReadOnly`, never unclaimed.
+//!
+//! **Version 3** (S2.2 task 5d-a, `DELETE /v1/system/plugin-installations/{installation_id}`; code first, the shape
+//! pinned by the SEAM-19 owner's ruling, the rows in the daily docs PR): the record of an installation's removal. It is
+//! version 1's keys plus keys 20-24, the [`Removal`]: who removed it under which `Idempotency-Key` (so a replay after a
+//! restart answers the first removal and nothing is removed twice), that the release files are kept with their reclaim
+//! pending (the release directory and the active link stay in place until a later slice reclaims them), the teardown
+//! mode asked for, and the state it was removed from (key 24). A revoked installation's removal keeps its key 7
+//! `floor`, byte for byte, so the revocation floor survives the removal. It carries no key 8: `removed` implies the desired state, so a reader derives it (the API's
+//! `desired_state: removed`) and never stores it, and [`InstallationRecord::desired`] of a removal record is always
+//! [`DesiredState::Enabled`] (key 8 absent). Key 20 is only the initiator's public `PrincipalId` and key 21 only the
+//! `Idempotency-Key` bytes as received (a key outside SEAM-17's bound is refused, never truncated); neither ever holds
+//! a request body or a digest of one. The exact shape mirrors version 2's discipline:
+//! - a version-1 or version-2 frame carrying any one of keys 20, 21, 22, 23 or 24 is [`RecordError::UnknownKey`] (as on
+//!   an older reader);
+//! - a version-3 frame without key 20, 21, 22, 23 or 24, whose key 5 is anything but 4 (`removed`), that carries key 8
+//!   (any value), whose key 22 is anything but uint 1, whose key 23 is anything but uint 1 or 2 (0 included), whose key
+//!   24 is anything but uint 2, 3 or 5 (`activating` and `removed` included), with key 7 while key 24 is not 5
+//!   (`revoked`), or without key 7 while key 24 is 5, is [`RecordError::RemovalShape`], checked right after the key
+//!   table and before every field rule;
+//! - a value rule of keys 7, 20 and 21 (a floor of 0, a short or all-zero ID, a key outside the bound or the alphabet)
+//!   is a [`RecordError::Rule`] refusal.
+//!
+//! Versions 1 and 2 are byte for byte unchanged: their state 4 still decodes (no producer writes it), and only a
+//! record with a [`Removal`] is version 3. **Downgrade:** once any installation is removed the journal holds a
+//! version-3 frame, which an older core refuses as [`RecordError::UnknownPayloadVersion`]`(3)` before reading a byte:
+//! a reader of versions 1..2 ([`decode_up_to`] with [`PAYLOAD_VERSION_DESIRED`], the 5b/5c core) and a reader of
+//! version 1 only ([`PAYLOAD_VERSION`], the core before 5b) alike. Its journal store then opens `ReadOnly`, never
+//! unclaimed and never skipping the frame.
+//!
+//! **Version 4** (the revoke writer, `POST /v1/system/plugin-installations/{installation_id}/revoke`; code first, the
+//! shape the SEAM-16 owner proposed and the SEAM-19 owner ruled, the rows in the SEAM-19 owner's docs PR): the record
+//! of an installation's revoke, and only of it. It is version 1's keys plus key 25 `reason`, the operator's reason for
+//! the revoke, stored exactly as received and never parsed. The revoke writer writes every `revoked` record as version
+//! 4; a version-1 `revoked` frame (no reason) still decodes, with [`InstallationRecord::reason`] `None`, for robustness
+//! only. The exact shape mirrors version 3's discipline:
+//! - a version-1, version-2 or version-3 frame carrying key 25 is [`RecordError::UnknownKey`] (as on an older reader);
+//! - a version-4 frame whose key 5 is anything but 5 (`revoked`), without key 7, without key 25, or carrying key 8 (any
+//!   value) or any one of keys 20, 21, 22, 23 or 24 is [`RecordError::RevokedShape`], checked right after the key table
+//!   and before every field rule (version 4 carries no key 8: `revoked` keeps no desired state);
+//! - a value rule of keys 7 and 25 (a floor of 0 or not a uint, a reason that is not a tstr, is empty, longer than
+//!   [`MAX_REASON_BYTES`] or holds a Cc or Cf character) is a [`RecordError::Rule`] refusal.
+//!
+//! The version-3 removal of a revoked installation is unchanged: it keeps key 7 and carries no key 25. **Downgrade:**
+//! once any installation is revoked the journal holds a version-4 frame, which an older core refuses as
+//! [`RecordError::UnknownPayloadVersion`]`(4)` before reading a byte (a reader of versions 1..3, 1..2 or 1 alike); its
+//! journal store then opens `ReadOnly`, never unclaimed and never skipping the frame.
 //!
 //! The golden vectors come from the independent reference `tools/fixture-ref/installation_record_ref.py`, never from
 //! this codec (CT-DEP-76's method).
 
 use nv_stx_dcbor::{DValue, DcborError, MAX_CAP};
-use nv_stx_types::id::InstallationId;
+use nv_stx_types::id::{InstallationId, PrincipalId};
 
 use crate::helper::{HostedInstance, MAX_GENERATION};
 
 /// The host-journal record type of this payload (SEAM-19 §3.20; critical, bit 15 set).
 pub const RECORD_TYPE: u16 = 0x8032;
-/// The one payload version this codec reads and writes (SEAM-19 §5).
+/// The payload version of a record whose desired state is `enabled` (key 8 absent; SEAM-19 §5).
 pub const PAYLOAD_VERSION: u16 = 1;
+/// The payload version of a record whose desired state is `disabled`, and only of it (module doc, "Version 2").
+pub const PAYLOAD_VERSION_DESIRED: u16 = 2;
+/// The payload version of a removal record (state `removed` with a [`Removal`]), and only of it (module doc,
+/// "Version 3").
+pub const PAYLOAD_VERSION_REMOVED: u16 = 3;
+/// The payload version of a revoked record carrying its reason (key 25), and only of it (module doc, "Version 4").
+pub const PAYLOAD_VERSION_REVOKED: u16 = 4;
+/// Key 22's one value in version 3: the release files are kept, their reclaim pending.
+pub const RELEASE_KEPT: u64 = 1;
+/// The longest key 25 `reason`, in bytes of UTF-8.
+pub const MAX_REASON_BYTES: usize = 256;
+
+/// Whether `reason` is a valid key 25 (module doc, "Version 4"): 1..=[`MAX_REASON_BYTES`] bytes of UTF-8 with no
+/// Unicode Cc (control) or Cf (format: bidi overrides and isolates, zero-width and other invisible characters)
+/// character, the same rule SEAM-16 V12 sets on a plugin's error message, so the text displays as its bytes read.
+#[must_use]
+pub fn reason_ok(reason: &str) -> bool {
+    (1..=MAX_REASON_BYTES).contains(&reason.len())
+        && !reason.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
+/// Unicode General_Category=Cf, all 170 code points in 21 ranges: the table of `nv-stx-package`'s V12 check
+/// (`extension::is_format_char`, generated from Python `unicodedata`, Unicode 16.0.0), which this L1 crate cannot
+/// import (nv-stx-package is L2); nv-stx-agent's tests hold the two equal over every `char`.
+#[must_use]
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// The teardown mode a removal was asked for (key 23; SEAM-17 §3.14.3 `?teardown=`). For an installation that is not
+/// running both remove the same way; the mode is recorded as given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Teardown {
+    /// 1: drain, the default.
+    #[default]
+    Drain,
+    /// 2: cancel.
+    Cancel,
+}
+
+impl Teardown {
+    /// The mode's code (key 23).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Teardown::Drain => 1,
+            Teardown::Cancel => 2,
+        }
+    }
+
+    /// The mode for a code, or `None` outside the table (0 included).
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Teardown::Drain),
+            2 => Some(Teardown::Cancel),
+            _ => None,
+        }
+    }
+
+    /// The mode's wire name (`drain`, `cancel`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Teardown::Drain => "drain",
+            Teardown::Cancel => "cancel",
+        }
+    }
+}
+
+/// Who removed an installation, under which `Idempotency-Key` and teardown mode, from which state (keys 20, 21, 23 and
+/// 24; version 3 only; key 22 is always [`RELEASE_KEPT`]). Never a request body, or a digest of one, in any field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    /// Key 20: the initiator's public `PrincipalId`, never all-zero (SEAM-02 INV-DM-24).
+    pub by: PrincipalId,
+    /// Key 21: the `Idempotency-Key` header value as received, within SEAM-17's bound (16..=128 bytes,
+    /// `nv_stx_mgmt_api::operation::{MIN,MAX}_IDEMPOTENCY_KEY_BYTES`, which this L1 crate cannot import: the agent's
+    /// tests pin the two together) of SEAM-20 §3.17's `[A-Za-z0-9._~-]`. Refused past the bound, never truncated.
+    pub key: String,
+    /// Key 23.
+    pub teardown: Teardown,
+    /// Key 24: the effective state the installation was removed from, read inside the removing transaction (the
+    /// `ext.installation.removed` details' field 3, the same code table as key 5). Only a removable state:
+    /// [`InstallationState::Active`] (desired disabled), [`InstallationState::Failed`] or
+    /// [`InstallationState::Revoked`] ([`REMOVABLE_PRIOR`]).
+    pub prior: InstallationState,
+}
+
+/// Key 24's closed set: the states the removal route removes from (active with desired disabled, failed, revoked);
+/// never `activating` or `removed`.
+pub const REMOVABLE_PRIOR: [InstallationState; 3] = [
+    InstallationState::Active,
+    InstallationState::Failed,
+    InstallationState::Revoked,
+];
+
+/// The operator's desired state of an installation (SEAM-17 §3.14.3 `desired_state`; key 8). The record's `state` is
+/// the effective one, which follows the provider unit; this is only what was asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DesiredState {
+    /// 1: enabled, the default: key 8 absent, payload version 1. Code 1 is never written.
+    #[default]
+    Enabled,
+    /// 2: disabled: key 8 = 2, payload version 2.
+    Disabled,
+}
+
+impl DesiredState {
+    /// The state's code (key 8 carries only [`DesiredState::Disabled`]'s).
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            DesiredState::Enabled => 1,
+            DesiredState::Disabled => 2,
+        }
+    }
+
+    /// The state's wire name (`enabled`, `disabled`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            DesiredState::Enabled => "enabled",
+            DesiredState::Disabled => "disabled",
+        }
+    }
+}
 
 /// An installation's state with its payload code. The table is append-only and no code is 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -108,8 +322,19 @@ pub struct InstallationRecord {
     pub state: InstallationState,
     /// Key 6: a registered SEAM-20 code name, present if and only if `state` is [`InstallationState::Failed`].
     pub dep_code: Option<String>,
-    /// Key 7: ≥ 1, present if and only if `state` is [`InstallationState::Revoked`].
+    /// Key 7: ≥ 1, present if and only if `state` is [`InstallationState::Revoked`], or the record is the removal of a
+    /// revoked installation ([`Removal::prior`] revoked: the revoked record's floor, kept).
     pub floor: Option<u64>,
+    /// Key 8 (payload version 2 only): the desired state; [`DesiredState::Enabled`] is key 8 absent. Always
+    /// [`DesiredState::Enabled`] in a removal record (version 3 has no key 8: `removed` implies the desired state).
+    pub desired: DesiredState,
+    /// Keys 20-24 (payload version 3 only): present exactly in a removal record, whose `state` is
+    /// [`InstallationState::Removed`].
+    pub removal: Option<Removal>,
+    /// Key 25 (payload version 4 only): the revoke's reason, as received ([`reason_ok`]). Present only in a `revoked`
+    /// record, which carries it then as version 4; `None` in every other record, and in a version-1 `revoked` record
+    /// (decoded for robustness only: the revoke writer always writes version 4).
+    pub reason: Option<String>,
 }
 
 /// Why a payload is refused. The journal store treats every refusal of a critical record as `ReadOnly`
@@ -118,9 +343,22 @@ pub struct InstallationRecord {
 pub enum RecordError {
     /// The bytes are not one `nvstx-dcbor-v1` item (SEAM-02 §3.16b D1-D6), or an encoding would pass `MAX_CAP`.
     Malformed(DcborError),
-    /// A top-level key other than uint 1..7.
+    /// A top-level key other than uint 1..7 (version 1) or 1..8 (version 2).
     UnknownKey,
-    /// A `payload_version` other than [`PAYLOAD_VERSION`].
+    /// A version-2 frame without key 8, or with key 8 = 1 (enabled): the second encoding of a version-1 record,
+    /// refused before any field rule (module doc, "Version 2"). A refusal like every other: the journal store treats
+    /// it as it treats [`RecordError::Malformed`].
+    DesiredShape,
+    /// A version-3 frame without key 20, 21, 22, 23 or 24, whose key 5 is anything but 4 (`removed`), with key 8, whose
+    /// key 22 is not 1, key 23 not 1 or 2 or key 24 not 2, 3 or 5, or whose key 7 is present other than exactly with
+    /// key 24 = 5: version 3 holds only a removal record, refused before any field rule (module doc, "Version 3").
+    RemovalShape,
+    /// A version-4 frame whose key 5 is anything but 5 (`revoked`), without key 7 or key 25, or with key 8 or any of
+    /// keys 20 to 24: version 4 holds only a revoked record with its reason, refused before any field rule (module doc,
+    /// "Version 4").
+    RevokedShape,
+    /// A `payload_version` the reader does not read: other than [`PAYLOAD_VERSION`], [`PAYLOAD_VERSION_DESIRED`],
+    /// [`PAYLOAD_VERSION_REMOVED`] and [`PAYLOAD_VERSION_REVOKED`], or above the reader's maximum ([`decode_up_to`]).
     UnknownPayloadVersion(u16),
     /// A payload rule is broken; the text names it.
     Rule(&'static str),
@@ -133,6 +371,9 @@ impl RecordError {
         match self {
             RecordError::Malformed(_) => "Malformed",
             RecordError::UnknownKey => "UnknownKey",
+            RecordError::DesiredShape => "DesiredShape",
+            RecordError::RemovalShape => "RemovalShape",
+            RecordError::RevokedShape => "RevokedShape",
             RecordError::UnknownPayloadVersion(_) => "UnknownPayloadVersion",
             RecordError::Rule(_) => "Rule",
         }
@@ -144,6 +385,18 @@ impl std::fmt::Display for RecordError {
         match self {
             RecordError::Malformed(e) => write!(f, "0x8032 payload: {e}"),
             RecordError::UnknownKey => write!(f, "0x8032 payload: unknown key"),
+            RecordError::DesiredShape => write!(
+                f,
+                "0x8032 payload: `desired` (key 8) is valid only in payload_version 2 with value disabled"
+            ),
+            RecordError::RemovalShape => write!(
+                f,
+                "0x8032 payload: payload_version 3 holds only a removal record (key 5 = 4, keys 20 to 24 with key 22 = 1, key 23 = 1 or 2 and key 24 = 2, 3 or 5, key 7 exactly with key 24 = 5, no key 8)"
+            ),
+            RecordError::RevokedShape => write!(
+                f,
+                "0x8032 payload: payload_version 4 holds only a revoked record with its reason (key 5 = 5, keys 7 and 25, no key 8, no keys 20 to 24)"
+            ),
             RecordError::UnknownPayloadVersion(v) => {
                 write!(f, "0x8032 payload: unknown payload_version {v}")
             }
@@ -161,27 +414,66 @@ const K_GENERATION: u64 = 4;
 const K_STATE: u64 = 5;
 const K_DEP_CODE: u64 = 6;
 const K_FLOOR: u64 = 7;
-const K_LAST: u64 = K_FLOOR;
+const K_DESIRED: u64 = 8;
+const K_REMOVED_BY: u64 = 20;
+const K_REMOVAL_KEY: u64 = 21;
+const K_RELEASE_FILES: u64 = 22;
+const K_TEARDOWN: u64 = 23;
+const K_PRIOR_STATE: u64 = 24;
+const K_REASON: u64 = 25;
 
-/// Decodes a `0x8032` payload of the given `payload_version`.
+/// Decodes a `0x8032` payload of the given `payload_version`: [`decode_up_to`] with this build's newest version,
+/// [`PAYLOAD_VERSION_REVOKED`].
+///
+/// # Errors
+/// As [`decode_up_to`].
+pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
+    decode_up_to(bytes, payload_version, PAYLOAD_VERSION_REVOKED)
+}
+
+/// Whether `key` is in the top-level key table of `payload_version` (1..7; 1..8; 1..8 and 20..24; 1..8 and 20..25).
+/// Version 3's table keeps key 8 so that a version-3 frame carrying it is the shape refusal
+/// ([`RecordError::RemovalShape`]), never an unknown key; version 4's keeps keys 8 and 20..24 so that a version-4 frame
+/// carrying one is [`RecordError::RevokedShape`].
+fn known_key(key: u64, payload_version: u16) -> bool {
+    match payload_version {
+        PAYLOAD_VERSION => (1..=K_FLOOR).contains(&key),
+        PAYLOAD_VERSION_DESIRED => (1..=K_DESIRED).contains(&key),
+        PAYLOAD_VERSION_REMOVED => {
+            (1..=K_DESIRED).contains(&key) || (K_REMOVED_BY..=K_PRIOR_STATE).contains(&key)
+        }
+        _ => (1..=K_DESIRED).contains(&key) || (K_REMOVED_BY..=K_REASON).contains(&key),
+    }
+}
+
+/// Decodes a `0x8032` payload of the given `payload_version` as a reader of versions 1..=`max_version` does: the one
+/// codec, with the version gate a build reads at. A reader of version 1 only (`max_version` [`PAYLOAD_VERSION`],
+/// an older core) refuses a version-2 frame before reading a byte (module doc, "Version 2").
 ///
 /// # Errors
 /// [`RecordError::UnknownPayloadVersion`] before any byte is read; [`RecordError::Malformed`] when the bytes are not
-/// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside 1..7; otherwise
-/// [`RecordError::Rule`] for the first rule broken.
-pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
+/// `nvstx-dcbor-v1`; [`RecordError::UnknownKey`] for any top-level key outside the version's table (1..7; 1..8 in
+/// version 2; 1..8 and 20..24 in version 3; 1..8 and 20..25 in version 4); [`RecordError::DesiredShape`] for a
+/// version-2 frame without key 8 or with key 8 = 1; [`RecordError::RemovalShape`] for a version-3 frame outside the
+/// removal shape ([`v3_shape_ok`]); [`RecordError::RevokedShape`] for a version-4 frame outside the revoked shape
+/// ([`v4_shape_ok`]); otherwise [`RecordError::Rule`] for the first rule broken.
+pub fn decode_up_to(
+    bytes: &[u8],
+    payload_version: u16,
+    max_version: u16,
+) -> Result<InstallationRecord, RecordError> {
     // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed
-    if payload_version != PAYLOAD_VERSION {
+    if !(PAYLOAD_VERSION..=max_version.min(PAYLOAD_VERSION_REVOKED)).contains(&payload_version) {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
     }
     let value = nv_stx_dcbor::decode(bytes, MAX_CAP).map_err(RecordError::Malformed)?;
     let DValue::Map(entries) = value else {
         return Err(RecordError::Rule("the payload is not a map"));
     };
-    // SEAM-19 INV-DEP-62: a key outside the v1 table is refused, never skipped
+    // SEAM-19 INV-DEP-62: a key outside the version's table is refused, never skipped
     if entries
         .iter()
-        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=K_LAST).contains(n)))
+        .any(|(k, _)| !matches!(k, DValue::Uint(n) if known_key(*n, payload_version)))
     {
         return Err(RecordError::UnknownKey);
     }
@@ -191,6 +483,24 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, 
             .find(|(k, _)| *k == DValue::Uint(key))
             .map(|(_, v)| v)
     };
+    // SEAM-19 INV-DEP-62: one encoding per record (the SEAM-19 owner's rulings on 5d-a, version 2's discipline):
+    // version 3 holds only a removal record, refused as RemovalShape outside its shape before any field rule
+    if payload_version == PAYLOAD_VERSION_REMOVED && !v3_shape_ok(field) {
+        return Err(RecordError::RemovalShape);
+    }
+    // SEAM-19 INV-DEP-62: one encoding per record (the SEAM-19 owner's ruling on the revoke's version 4): version 4
+    // holds only a revoked record with its floor and reason, refused as RevokedShape outside it before any field rule
+    if payload_version == PAYLOAD_VERSION_REVOKED && !v4_shape_ok(field) {
+        return Err(RecordError::RevokedShape);
+    }
+    // SEAM-19 INV-DEP-62: one encoding per record (SEAM-19 owner ruling, S2.2 task 5b): desired enabled is written
+    // only as version 1, so a version-2 frame without key 8, or with key 8 = 1 (enabled), is a second encoding of a
+    // version-1 record, refused as DesiredShape before any field rule
+    if payload_version == PAYLOAD_VERSION_DESIRED
+        && matches!(field(K_DESIRED), None | Some(DValue::Uint(1)))
+    {
+        return Err(RecordError::DesiredShape);
+    }
     let need = |key: u64, what: &'static str| field(key).ok_or(RecordError::Rule(what));
 
     let record = InstallationRecord {
@@ -229,12 +539,117 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, 
             None => None,
             Some(v) => Some(uint(v, "floor is not a uint")?),
         },
+        // SEAM-19 INV-DEP-62: one encoding per record: version 2 exactly when desired is disabled (key 8 = 2); a
+        // version-1 frame never reaches here with key 8 (refused above as an unknown key), nor a version-3 frame
+        // (refused above as RemovalShape), nor a version-2 frame without it (refused above as DesiredShape)
+        desired: match field(K_DESIRED) {
+            None if payload_version != PAYLOAD_VERSION_DESIRED => DesiredState::Enabled,
+            None => return Err(RecordError::DesiredShape),
+            Some(DValue::Uint(n)) if *n == u64::from(DesiredState::Disabled.code()) => {
+                DesiredState::Disabled
+            }
+            Some(_) => {
+                return Err(RecordError::Rule(
+                    "desired is not 2 (disabled), the only value key 8 carries",
+                ));
+            }
+        },
+        // version 3 only (the key table refuses keys 20..24 elsewhere, and RemovalShape their absence in version 3)
+        removal: if payload_version == PAYLOAD_VERSION_REMOVED {
+            Some(removal(
+                need(K_REMOVED_BY, "removed_by is missing")?,
+                need(K_REMOVAL_KEY, "removal_key is missing")?,
+                need(K_RELEASE_FILES, "release_files is missing")?,
+                need(K_TEARDOWN, "teardown is missing")?,
+                need(K_PRIOR_STATE, "prior_state is missing")?,
+            )?)
+        } else {
+            None
+        },
+        // version 4 only (the key table refuses key 25 elsewhere, and RevokedShape its absence in version 4); the text
+        // is kept exactly as stored, never parsed
+        reason: match field(K_REASON) {
+            None => None,
+            Some(DValue::Text(t)) => Some(t.clone()),
+            Some(_) => return Err(RecordError::Rule("reason is not a tstr")),
+        },
     };
     record.validate()?;
     Ok(record)
 }
 
-/// Encodes a record as its `payload_version` 1 bytes.
+/// Whether a version-4 frame (its top-level `field`s) has the revoked record's exact shape (module doc, "Version 4"):
+/// key 5 = 5 (`revoked`); keys 7 and 25 present; no key 8 (`revoked` keeps no desired state) and none of keys 20..24.
+/// Value rules of keys 7 and 25 are field rules, checked after this.
+fn v4_shape_ok<'a>(field: impl Fn(u64) -> Option<&'a DValue>) -> bool {
+    matches!(field(K_STATE), Some(DValue::Uint(n)) if *n == u64::from(InstallationState::Revoked.code()))
+        && field(K_FLOOR).is_some()
+        && field(K_REASON).is_some()
+        && field(K_DESIRED).is_none()
+        && (K_REMOVED_BY..=K_PRIOR_STATE).all(|k| field(k).is_none())
+}
+
+/// Whether a version-3 frame (its top-level `field`s) has the removal record's exact shape (module doc, "Version 3"):
+/// keys 20 and 21 present; key 5 = 4 (`removed`); no key 8 (removed implies the desired state); key 22 = 1; key 23 = 1
+/// or 2; key 24 one of [`REMOVABLE_PRIOR`]'s codes (2, 3, 5); and key 7 present exactly when key 24 is 5 (`revoked`:
+/// the revoked record's floor is kept). Value rules of keys 7, 20 and 21 are field rules, checked after this.
+fn v3_shape_ok<'a>(field: impl Fn(u64) -> Option<&'a DValue>) -> bool {
+    let uint_is =
+        |key: u64, ok: &dyn Fn(u64) -> bool| matches!(field(key), Some(DValue::Uint(n)) if ok(*n));
+    let prior = match field(K_PRIOR_STATE) {
+        Some(DValue::Uint(n)) => REMOVABLE_PRIOR
+            .iter()
+            .copied()
+            .find(|s| u64::from(s.code()) == *n),
+        _ => None,
+    };
+    let Some(prior) = prior else {
+        return false;
+    };
+    field(K_REMOVED_BY).is_some()
+        && field(K_REMOVAL_KEY).is_some()
+        && uint_is(K_STATE, &|n| {
+            n == u64::from(InstallationState::Removed.code())
+        })
+        && field(K_DESIRED).is_none()
+        && uint_is(K_RELEASE_FILES, &|n| n == RELEASE_KEPT)
+        && uint_is(K_TEARDOWN, &|n| Teardown::from_code(n).is_some())
+        && field(K_FLOOR).is_some() == (prior == InstallationState::Revoked)
+}
+
+/// Keys 20..24 of a version-3 frame.
+fn removal(
+    by: &DValue,
+    key: &DValue,
+    release: &DValue,
+    teardown: &DValue,
+    prior: &DValue,
+) -> Result<Removal, RecordError> {
+    // SEAM-19 INV-DEP-62: key 22 has one value in version 3 (the release files kept, their reclaim pending); the shape
+    // check refused every other value already, so this and the key 23 and key 24 lookups below are defence in depth
+    if uint(release, "release_files is not a uint")? != RELEASE_KEPT {
+        return Err(RecordError::Rule(
+            "release_files is not 1 (kept, reclaim pending)",
+        ));
+    }
+    Ok(Removal {
+        // SEAM-02 INV-DM-24: an all-zero ID is no ID
+        by: PrincipalId::from_bytes(fixed(by, "removed_by is not a 16-byte bstr")?)
+            .map_err(|_| RecordError::Rule("removed_by is all-zero, not a PrincipalId"))?,
+        key: match key {
+            DValue::Text(t) => t.clone(),
+            _ => return Err(RecordError::Rule("removal_key is not a tstr")),
+        },
+        teardown: Teardown::from_code(uint(teardown, "teardown is not a uint")?).ok_or(
+            RecordError::Rule("teardown is not a code of the teardown table (1 drain, 2 cancel)"),
+        )?,
+        prior: InstallationState::from_code(uint(prior, "prior_state is not a uint")?).ok_or(
+            RecordError::Rule("prior_state is not a code of the state table"),
+        )?,
+    })
+}
+
+/// Encodes a record as the bytes of its [`InstallationRecord::payload_version`] (the frame's `payload_version`).
 ///
 /// # Errors
 /// [`RecordError::Rule`] when the record breaks a payload rule, so the codec never writes a payload [`decode`]
@@ -267,6 +682,34 @@ pub fn encode(record: &InstallationRecord) -> Result<Vec<u8>, RecordError> {
     if let Some(floor) = record.floor {
         map.push((DValue::Uint(K_FLOOR), DValue::Uint(floor)));
     }
+    // version 3 never carries key 8 (validate refuses a removal with desired disabled; this guard keeps the encoder
+    // from ever writing it there)
+    if record.desired == DesiredState::Disabled && record.removal.is_none() {
+        map.push((
+            DValue::Uint(K_DESIRED),
+            DValue::Uint(u64::from(DesiredState::Disabled.code())),
+        ));
+    }
+    if let Some(r) = &record.removal {
+        map.push((
+            DValue::Uint(K_REMOVED_BY),
+            DValue::Bytes(r.by.as_bytes().to_vec()),
+        ));
+        map.push((DValue::Uint(K_REMOVAL_KEY), DValue::Text(r.key.clone())));
+        map.push((DValue::Uint(K_RELEASE_FILES), DValue::Uint(RELEASE_KEPT)));
+        map.push((
+            DValue::Uint(K_TEARDOWN),
+            DValue::Uint(u64::from(r.teardown.code())),
+        ));
+        map.push((
+            DValue::Uint(K_PRIOR_STATE),
+            DValue::Uint(u64::from(r.prior.code())),
+        ));
+    }
+    // version 4 only (validate refuses a reason outside a revoked record without a removal or a desired state)
+    if let Some(reason) = &record.reason {
+        map.push((DValue::Uint(K_REASON), DValue::Text(reason.clone())));
+    }
     let bytes = nv_stx_dcbor::encode(&DValue::Map(map)).map_err(RecordError::Malformed)?;
     // SEAM-19 INV-DEP-62: decode caps at MAX_CAP (the journal's payload_len bound), so encode never writes more
     if bytes.len() > MAX_CAP {
@@ -276,8 +719,23 @@ pub fn encode(record: &InstallationRecord) -> Result<Vec<u8>, RecordError> {
 }
 
 impl InstallationRecord {
-    /// The rules the types cannot hold: the generation range, `dep_code` presence and registration, and `floor`
-    /// presence and range.
+    /// The frame `payload_version` this record is written and read under: [`PAYLOAD_VERSION_REMOVED`] for a removal
+    /// record (module doc, "Version 3"), else [`PAYLOAD_VERSION_REVOKED`] for a record carrying a reason (module doc,
+    /// "Version 4"), else [`PAYLOAD_VERSION_DESIRED`] for desired [`DesiredState::Disabled`], [`PAYLOAD_VERSION`]
+    /// otherwise (module doc, "Version 2").
+    #[must_use]
+    pub fn payload_version(&self) -> u16 {
+        match (&self.removal, &self.reason, self.desired) {
+            (Some(_), _, _) => PAYLOAD_VERSION_REMOVED,
+            (None, Some(_), _) => PAYLOAD_VERSION_REVOKED,
+            (None, None, DesiredState::Disabled) => PAYLOAD_VERSION_DESIRED,
+            (None, None, DesiredState::Enabled) => PAYLOAD_VERSION,
+        }
+    }
+
+    /// The rules the types cannot hold: the generation range, `dep_code` presence and registration, `floor`
+    /// presence and range, and a removal only in state `removed`, with no desired state, a removable prior state and
+    /// a key within the bound.
     ///
     /// # Errors
     /// [`RecordError::Rule`] for the first rule broken.
@@ -301,16 +759,76 @@ impl InstallationRecord {
             }
             _ => {}
         }
-        // SEAM-19 INV-DEP-62: floor is present iff the state is revoked (narrowest choice), and is >= 1
-        match (self.floor, self.state == InstallationState::Revoked) {
-            (None, true) => Err(RecordError::Rule("a revoked state needs a floor")),
-            (Some(_), false) => Err(RecordError::Rule(
-                "floor is present in a state that is not revoked",
+        // SEAM-19 INV-DEP-62: floor is present iff the state is revoked (narrowest choice) or the record removes a
+        // revoked installation (the SEAM-19 owner's ruling: the revoked record's floor is kept), and is >= 1
+        let floored = self.state == InstallationState::Revoked
+            || self
+                .removal
+                .as_ref()
+                .is_some_and(|r| r.prior == InstallationState::Revoked);
+        match (self.floor, floored) {
+            (None, true) => {
+                return Err(RecordError::Rule(
+                    "a revoked state, or the removal of one, needs a floor",
+                ));
+            }
+            (Some(_), false) => {
+                return Err(RecordError::Rule(
+                    "floor is present in a state that is not revoked",
+                ));
+            }
+            (Some(0), true) => return Err(RecordError::Rule("floor is 0")),
+            _ => {}
+        }
+        // SEAM-19 INV-DEP-62: a reason (version 4) is only ever the record of state revoked, with no removal and no
+        // desired state (version 4 has no key 8 and no keys 20..24), and is 1..256 bytes with no Cc or Cf character
+        match &self.reason {
+            Some(_) if self.state != InstallationState::Revoked => {
+                return Err(RecordError::Rule(
+                    "a reason is present in a state that is not revoked",
+                ));
+            }
+            Some(_) if self.removal.is_some() => {
+                return Err(RecordError::Rule("a removal carries no reason (key 25)"));
+            }
+            Some(_) if self.desired != DesiredState::Enabled => {
+                return Err(RecordError::Rule(
+                    "a revoked record with a reason carries no desired state (key 8)",
+                ));
+            }
+            Some(r) if !reason_ok(r) => {
+                return Err(RecordError::Rule(
+                    "reason is not 1..256 bytes of UTF-8 without a Cc or Cf character",
+                ));
+            }
+            _ => {}
+        }
+        // SEAM-19 INV-DEP-62: a removal (version 3) is only ever the record of state removed, carries no desired state
+        // (removed implies it: version 3 has no key 8), comes from a removable state (key 24), and its key is within
+        // the bound SEAM-17 sets on SEAM-20's alphabet (refused past it, never truncated)
+        match &self.removal {
+            Some(_) if self.state != InstallationState::Removed => Err(RecordError::Rule(
+                "a removal is present in a state that is not removed",
             )),
-            (Some(0), true) => Err(RecordError::Rule("floor is 0")),
+            Some(_) if self.desired != DesiredState::Enabled => Err(RecordError::Rule(
+                "a removal carries no desired state (key 8): removed implies it",
+            )),
+            Some(r) if !REMOVABLE_PRIOR.contains(&r.prior) => Err(RecordError::Rule(
+                "prior_state is not a removable state (active, failed or revoked)",
+            )),
+            Some(r) if !key_ok(&r.key) => Err(RecordError::Rule(
+                "removal_key is not 16..128 bytes of [A-Za-z0-9._~-]",
+            )),
             _ => Ok(()),
         }
     }
+}
+
+/// SEAM-20 §3.17's `Idempotency-Key` form within SEAM-17's bound: 16..=128 bytes of `[A-Za-z0-9._~-]`.
+fn key_ok(k: &str) -> bool {
+    (16..=128).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
 }
 
 fn fixed<const N: usize>(v: &DValue, what: &'static str) -> Result<[u8; N], RecordError> {

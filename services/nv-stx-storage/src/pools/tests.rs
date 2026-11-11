@@ -257,6 +257,32 @@ fn row(mount: &str, pool: u8, declared: AttachmentClass) -> ConfiguredRow {
     }
 }
 
+/// E4 (multi-node bed): the bed file lists every node's pool rows, and storage opens only its own. ALLOW: this node's
+/// row of a mount opens even when another node's row names the same mount path (another host's filesystem). DENY: a
+/// mount only another node's row names is `foreign-node`, never opened. Red with the single-node `row_for` (two rows
+/// for one mount were `duplicate-mount`).
+#[test]
+fn e4_row_for_opens_only_this_nodes_row_of_a_mount() {
+    let theirs = |mount: &str, pool: u8| ConfiguredRow {
+        node_id: [9; 16],
+        ..row(mount, pool, AttachmentClass::DpuPcie)
+    };
+    let rows = vec![
+        theirs(A, 2),
+        row(A, 1, AttachmentClass::DpuPcie),
+        theirs(B, 3),
+    ];
+    assert_eq!(row_for(Path::new(A), &rows, OWN).unwrap().pool_id, [1; 16]);
+    assert_eq!(
+        row_for(Path::new(B), &rows, OWN).err(),
+        Some("foreign-node")
+    );
+    assert_eq!(
+        row_for(Path::new("/pools/none"), &rows, OWN).err(),
+        Some("no-registration-row")
+    );
+}
+
 fn mounts(ms: &[&str]) -> Vec<PathBuf> {
     ms.iter().map(PathBuf::from).collect()
 }
@@ -760,6 +786,7 @@ async fn the_product_opening_opens_nothing_without_a_catalog() {
         Handle::current(),
         CatalogPoolRows::NONE,
         Some(OWN),
+        None,
         Box::new(Unhosted),
     );
     let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL * 2).await;

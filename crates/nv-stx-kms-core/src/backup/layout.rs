@@ -1,4 +1,5 @@
-//! Section plaintexts, layout 1 (`schemas/records/kms/backup-bundle.v1.md` §4.1, §4.2; SEAM-22 §3.21 [PROPOSED]): the
+//! Section plaintexts, layouts 1 and 2 (`schemas/records/kms/backup-bundle.v1.md` §4.1-§4.3; SEAM-22 §3.21
+//! [PROPOSED]; layout 2 is layout 1's body followed by the store records, [`RecordBytes`], written when any are given): the
 //! one encoder and decoder of the infrastructure and namespace plaintexts. Both bundle writers fill these structs, the
 //! product export from the state store ([`super::export`]) and the WP-M0-16 feasibility tool from its own state, so
 //! there is one layout and one byte order.
@@ -16,7 +17,9 @@
 use nv_stx_kms_proto::registry::SigAlg;
 use nv_stx_types::canon::{Reader, Writer};
 
-use super::{BundleEncodeError, BundleRefusal, RefusalKind, SECTION_LAYOUT_V1};
+use zeroize::Zeroizing;
+
+use super::{BundleEncodeError, BundleRefusal, RefusalKind, SECTION_LAYOUT_V1, SECTION_LAYOUT_V2};
 use crate::hierarchy::Id16;
 use crate::seal::manifest::OfficerEntry;
 
@@ -31,12 +34,84 @@ fn bad(what: &str) -> BundleRefusal {
     )
 }
 
-fn layout_header(r: &mut Reader<'_>) -> Result<(), BundleRefusal> {
+/// The layout version: 1, or 2 (layout 1's body followed by the store records).
+fn layout_header(r: &mut Reader<'_>) -> Result<u16, BundleRefusal> {
     let v = r.u16().map_err(|_| bad("truncated"))?;
-    if v != SECTION_LAYOUT_V1 {
+    if v != SECTION_LAYOUT_V1 && v != SECTION_LAYOUT_V2 {
         return Err(bad(&format!("layout_version {v}")));
     }
+    Ok(v)
+}
+
+/// Layout 2's tail (`backup-bundle.v1.md` §4.3): one store record as the state store holds it, before the SEK seal.
+/// The value of a version record carries its material as stored, the `kms-kwp-ctx-v1` output under its parent or a
+/// provider handle, never an unwrapped key (§5; SEAM-22 INV-KMS-41: ARR opens the section, never the material).
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecordBytes {
+    /// The family code (SEAM-22 §3.11).
+    pub family: u8,
+    /// The storage key (its first byte is `family`).
+    pub key: Vec<u8>,
+    /// The record's DM-CBE bytes.
+    pub value: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for RecordBytes {
+    // SEAM-18 INV-TEL-07: never the value
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordBytes")
+            .field("family", &self.family)
+            .field("key_len", &self.key.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The layout version a body with these records is written as: 1 without records (the feasibility tool), 2 with.
+fn layout_of(records: &[RecordBytes]) -> u16 {
+    if records.is_empty() {
+        SECTION_LAYOUT_V1
+    } else {
+        SECTION_LAYOUT_V2
+    }
+}
+
+fn encode_records(w: &mut Writer, records: &[RecordBytes]) -> Result<(), BundleEncodeError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    w.u32(count(records.len(), "records")?);
+    for rec in records {
+        w.u8(rec.family);
+        w.bytes16(&rec.key)
+            .map_err(|_| BundleEncodeError::new("record key too long"))?;
+        w.u32(count(rec.value.len(), "record value")?);
+        w.raw(&rec.value);
+    }
     Ok(())
+}
+
+/// Layout 2's records: at least one, each key starting with its family code.
+fn decode_records(r: &mut Reader<'_>, layout: u16) -> Result<Vec<RecordBytes>, BundleRefusal> {
+    if layout == SECTION_LAYOUT_V1 {
+        return Ok(Vec::new());
+    }
+    let t = |_| bad("truncated");
+    let n = r.u32().map_err(t)?;
+    if n == 0 {
+        return Err(bad("layout 2 without records"));
+    }
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let family = r.u8().map_err(t)?;
+        let key = r.bytes16().map_err(t)?.to_vec();
+        if key.first() != Some(&family) {
+            return Err(bad("record key outside its family"));
+        }
+        let len = usize::try_from(r.u32().map_err(t)?).map_err(|_| bad("record length"))?;
+        let value = Zeroizing::new(r.take(len).map_err(t)?.to_vec());
+        out.push(RecordBytes { family, key, value });
+    }
+    Ok(out)
 }
 
 fn id(r: &mut Reader<'_>) -> Result<Id16, BundleRefusal> {
@@ -68,6 +143,8 @@ pub struct InfraLayoutV1 {
     pub members: Vec<(Id16, Id16)>,
     /// The revocation floor: the highest committed `RevocationSeq`.
     pub revocation_seq: u64,
+    /// Layout 2: the store's `AuthorityRecord` (family `0x01`); empty in layout 1.
+    pub records: Vec<RecordBytes>,
 }
 
 impl InfraLayoutV1 {
@@ -77,7 +154,7 @@ impl InfraLayoutV1 {
     /// The public key is longer than 65,535 bytes or a list has more than `u32::MAX` entries.
     pub fn encode(&self) -> Result<Vec<u8>, BundleEncodeError> {
         let mut w = Writer::new();
-        w.u16(SECTION_LAYOUT_V1);
+        w.u16(layout_of(&self.records));
         w.raw(&self.authority_id.0);
         w.u32(self.epoch);
         w.u64(self.recovery_generation);
@@ -100,17 +177,19 @@ impl InfraLayoutV1 {
             w.raw(&node.0);
         }
         w.u64(self.revocation_seq);
+        encode_records(&mut w, &self.records)?;
         Ok(w.into_bytes())
     }
 
-    /// Strict decode: layout 1, signature algorithm `0x0001`, nothing after the revocation floor.
+    /// Strict decode: layout 1 or 2, signature algorithm `0x0001`, nothing after the revocation floor (layout 1) or the
+    /// records (layout 2).
     ///
     /// # Errors
     /// [`RefusalKind::SectionLayout`].
     pub fn decode(bytes: &[u8]) -> Result<InfraLayoutV1, BundleRefusal> {
         let t = |_| bad("truncated");
         let mut r = Reader::new(bytes);
-        layout_header(&mut r)?;
+        let layout = layout_header(&mut r)?;
         let authority_id = id(&mut r)?;
         let epoch = r.u32().map_err(t)?;
         let recovery_generation = r.u64().map_err(t)?;
@@ -135,6 +214,7 @@ impl InfraLayoutV1 {
             members.push((id(&mut r)?, id(&mut r)?));
         }
         let revocation_seq = r.u64().map_err(t)?;
+        let records = decode_records(&mut r, layout)?;
         r.finish().map_err(|_| bad("trailing bytes"))?;
         Ok(InfraLayoutV1 {
             authority_id,
@@ -148,6 +228,7 @@ impl InfraLayoutV1 {
             officers,
             members,
             revocation_seq,
+            records,
         })
     }
 }
@@ -174,6 +255,9 @@ pub struct NamespaceLayoutV1 {
     pub security_domain_id: Id16,
     /// The lineages.
     pub lineages: Vec<LineageV1>,
+    /// Layout 2: every record of the namespace in families `0x10`, `0x12`, `0x13`, `0x14`, `0x18` and `0x19`, key
+    /// order; empty in layout 1.
+    pub records: Vec<RecordBytes>,
 }
 
 impl NamespaceLayoutV1 {
@@ -183,7 +267,7 @@ impl NamespaceLayoutV1 {
     /// A list has more than `u32::MAX` entries.
     pub fn encode(&self) -> Result<Vec<u8>, BundleEncodeError> {
         let mut w = Writer::new();
-        w.u16(SECTION_LAYOUT_V1);
+        w.u16(layout_of(&self.records));
         w.raw(&self.tenant_id.0);
         w.raw(&self.namespace_id.0);
         w.raw(&self.security_domain_id.0);
@@ -197,17 +281,18 @@ impl NamespaceLayoutV1 {
                 w.u16(*state);
             }
         }
+        encode_records(&mut w, &self.records)?;
         Ok(w.into_bytes())
     }
 
-    /// Strict decode: layout 1, nothing after the last lineage.
+    /// Strict decode: layout 1 or 2, nothing after the last lineage (layout 1) or the records (layout 2).
     ///
     /// # Errors
     /// [`RefusalKind::SectionLayout`].
     pub fn decode(bytes: &[u8]) -> Result<NamespaceLayoutV1, BundleRefusal> {
         let t = |_| bad("truncated");
         let mut r = Reader::new(bytes);
-        layout_header(&mut r)?;
+        let layout = layout_header(&mut r)?;
         let tenant_id = id(&mut r)?;
         let namespace_id = id(&mut r)?;
         let security_domain_id = id(&mut r)?;
@@ -225,12 +310,14 @@ impl NamespaceLayoutV1 {
                 versions,
             });
         }
+        let records = decode_records(&mut r, layout)?;
         r.finish().map_err(|_| bad("trailing bytes"))?;
         Ok(NamespaceLayoutV1 {
             tenant_id,
             namespace_id,
             security_domain_id,
             lineages,
+            records,
         })
     }
 }
