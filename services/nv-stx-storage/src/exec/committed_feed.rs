@@ -241,6 +241,8 @@ pub(crate) struct CommittedFeed {
     jobs: Option<Jobs>,
     /// The job of each event enqueued here and not yet succeeded, by namespace, partition and commit order.
     pending: Mutex<HashMap<(NsKey, u16, u64), nv_stx_types::id::JobId>>,
+    /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
+    stamp: crate::stamp::TickStamp,
     /// (S6.25 (F)) The live view grants are minted and revalidated against; `None`: no namespace is granted.
     grant_live: Option<Box<dyn GrantLive>>,
     /// (S6.25 (F)) Namespaces handed over after the start replay, granted and probed on the next pass.
@@ -254,14 +256,19 @@ impl core::fmt::Debug for CommittedFeed {
 }
 
 impl CommittedFeed {
-    pub(crate) fn new(deliver: Box<dyn Deliver>, spans: Arc<ExecSpans>) -> Self {
+    pub(crate) fn new(
+        deliver: Box<dyn Deliver>,
+        spans: Arc<ExecSpans>,
+        stamp: crate::stamp::StampClock,
+    ) -> Self {
         Self {
             deliver,
             spaces: Mutex::new(HashMap::new()),
             spans,
             only: None,
-            jobs: Jobs::new(super::jobs::bed_now_ms),
+            jobs: Jobs::new(stamp),
             pending: Mutex::new(HashMap::new()),
+            stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
             grant_live: None,
             idle: Mutex::new(Vec::new()),
         }
@@ -640,9 +647,15 @@ impl CommittedFeed {
     /// Drains every queued partition once (page after page while a partition has more), and re-queues one that
     /// stopped at an undelivered event or failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return FeedRun::default();
+        }
+        let Some(now) = self.jobs.as_ref().map_or(Some(0), Jobs::clock) else {
+            return FeedRun::default();
+        };
         // S6.25 (F): the idle namespaces handed over after the start replay are granted and probed first
         self.adopt_idle(md).await;
-        let now = self.jobs.as_ref().map_or(0, Jobs::clock);
         // no dead-letter replay under a grant (module doc)
         let revive_due = |s: &Space| {
             self.jobs.is_some()
@@ -826,7 +839,10 @@ impl CommittedFeed {
         let Some(jobs) = self.jobs.as_ref() else {
             return;
         };
-        let now = jobs.clock();
+        // P3b-2 S2: no reading, no look (the next tick's look retries)
+        let Some(now) = jobs.clock() else {
+            return;
+        };
         let retry_at = now.saturating_add(super::jobs::REVIVE_BASE_MS);
         let scope =
             MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
@@ -902,7 +918,13 @@ impl CommittedFeed {
         let Some(jobs) = self.jobs.as_ref() else {
             return;
         };
-        let at = jobs.clock().saturating_add(super::jobs::REVIVE_BASE_MS);
+        // P3b-2 S2: no reading, no revive scheduled (the next recorded job schedules it)
+        let Some(at) = jobs
+            .clock()
+            .map(|c| c.saturating_add(super::jobs::REVIVE_BASE_MS))
+        else {
+            return;
+        };
         if let Ok(mut spaces) = self.spaces.lock()
             && let Some(s) = spaces.get_mut(&ns)
         {
@@ -1104,12 +1126,11 @@ impl CommittedFeed {
             if acked != from {
                 return Err(internal("the cursor moved while its events were delivered"));
             }
-            let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(1_000_000);
+            let now_ns = self.stamp.unix_ns()?;
             t.put_if_revision(
                 ck,
                 &OutboxConsumer {
+                    bytes_acked: None,
                     consumer_id: CONSUMER.into(),
                     mandatory: false,
                     class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
@@ -1186,15 +1207,17 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed
-    let rows = t
-        .outbox_class_after(
-            partition,
-            acked,
-            MAX_OUTBOX_READ,
-            EventClass::ObjectCommitted,
-        )
-        .await?;
+    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed.
+    // A trimmed prefix resets to the first retained event (§3.12 retention).
+    let rows = super::reclaim::outbox_class_after_or_reset(
+        t,
+        &ck.consumer_id,
+        partition,
+        acked,
+        MAX_OUTBOX_READ,
+        EventClass::ObjectCommitted,
+    )
+    .await?;
     let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
     let mut plans: HashMap<[u8; 16], Plan> = HashMap::new();
