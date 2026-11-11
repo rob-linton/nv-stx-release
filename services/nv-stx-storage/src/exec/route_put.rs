@@ -801,6 +801,35 @@ enum BenchStep {
     Done(Result<px::Completed, PutFailure>),
 }
 
+/// S6.20 E3b-3 (review MED-2, false-safe after durability): the answer to `e`, an error of the publication that the
+/// Unknown-at-re-check path runs after the carrier's flush. Its OBJECT_META carrier and commit mark are durable then,
+/// so the next start's replay may publish the PUT whatever `e` says: the answer's effect is `Unknown`, reconciled by
+/// the PUT's `commit_id`. The code is kept when the registry allows `unknown` for it, else it is `IO_COMMIT_AMBIGUOUS`
+/// (the registered ambiguous outcome); an error that is already `Unknown` with its reconcile is kept as it is.
+pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxError {
+    use nv_stx_errors::{Effect, ReconcileRef, io, registry};
+    if e.effect() == Effect::Unknown && e.reconcile().is_some() {
+        return e;
+    }
+    let entry = registry::lookup(e.code()).filter(|c| c.allows_effect(Effect::Unknown));
+    let code = entry.map_or(io::IO_COMMIT_AMBIGUOUS, |_| e.code());
+    tracing::warn!(
+        code = %e.code(),
+        answered = %code,
+        "E3b-3: the publication failed after the carrier's flush; answered effect unknown (the replay may publish it)"
+    );
+    let mut b = NvStxError::builder(code);
+    if entry.is_some_and(|c| c.allows_retry(e.retry())) {
+        b = b.retry(e.retry());
+    }
+    // SEAM-20 INV-ERR-13: an outcome that may still commit is never answered as a definite failure
+    b.effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
 /// eligible PUT takes its key's next place and starts its background publication (which holds the staging lease live),
 /// then reads its permit view (and its TSO), then takes its commit time from that TSO under the BenchAck lock
@@ -834,12 +863,37 @@ where
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
     let slot = if put.early_eligible() {
-        let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
-        if slot.is_none() {
-            // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
-            bench.ack.fell_back();
+        // S6.20 E3b-3: the namespace's T1 audit reserve before the place. At mutation-floor or worse the PUT takes no
+        // early place and is refused (no marker, no version, no E11 row) and the sealer is kicked so the reserve drains;
+        // Unknown takes two-sync (the normal path below) and succeeds as before; below the floor nothing changes
+        let reserve = super::audit_reserve::ReserveCheck::of(&bench.ack);
+        let verdict = reserve
+            .as_ref()
+            .map(|c| c.verdict(put.context(), bucket, 0));
+        match verdict {
+            // SEAM-18 INV-TEL-02: refused before any side effect, never answered ahead of an audit event the reserve
+            // cannot admit
+            Some(super::audit_reserve::Verdict::Floor(_)) => {
+                bench.ack.fell_back();
+                if let Some(c) = &reserve {
+                    c.kick(put.context(), bucket);
+                }
+                return BenchStep::Done(Err(put.refuse_reserve_full().into()));
+            }
+            Some(super::audit_reserve::Verdict::Unknown) => {
+                bench.ack.fell_back();
+                None
+            }
+            Some(super::audit_reserve::Verdict::Below(_)) | None => {
+                put.set_reserve_check(reserve);
+                let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
+                if slot.is_none() {
+                    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+                    bench.ack.fell_back();
+                }
+                slot
+            }
         }
-        slot
     } else {
         None
     };
@@ -864,6 +918,25 @@ where
         drop(waiting);
         match early {
             Early::Acked(c, job) => {
+                // S6.20 E3b-3: the reserve turned Unknown between the place and the answer: the publication runs here,
+                // before the answer (two-sync), never one-sync; the session is served meanwhile, as below
+                if put.publish_before_answer() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = a.rt;
+                    let published =
+                        super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
+                            .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    if let Err(e) = published {
+                        // review MED-2: the carrier is durable, so the next start's replay may publish it
+                        let e = unknown_after_flush(e, put.commit_id());
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
+                    }
+                    return BenchStep::Done(Ok(*c));
+                }
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
                 #[cfg(feature = "dev-failpoints")]
                 let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
@@ -884,12 +957,13 @@ where
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
                             .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
                     if let Err(e) = published {
-                        // a marked PUT's durable mark is replayed at the next start: its outcome stays open
-                        return BenchStep::Done(Err(super::put::inline_publication_failed(
-                            put.mark_written(),
-                            commit_id,
-                            e,
-                        )));
+                        // E3b-3 (false-safe after durability, as MED-2; nv-stx5 10 Nov): the carrier is durable, so the
+                        // next start's replay may publish it, mark or no mark: the answer is always outcome-unknown
+                        let e = unknown_after_flush(e, commit_id);
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
                     }
                 }
                 return BenchStep::Done(Ok(*c));
