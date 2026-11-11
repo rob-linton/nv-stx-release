@@ -283,6 +283,12 @@ pub(crate) struct Script {
     /// With [`Script::responder`]: the EVENT bodies sent on a request's stream, each with a credit of the acceptor's
     /// machine, before the responder's RESPONSE (an EXEC GET's `Accepted`, windows and `StreamEnd`).
     pub(crate) events: Option<EventsFor>,
+    /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
+    /// does; off, it is an older storage that would answer a versions request with a head page.
+    pub(crate) list_versions: bool,
+    /// (S4.6 slice 3c) Storage offers bit 22 `exec.delete-version`, as every storage of slice 3c does; off, it is an
+    /// older storage that would run a version DELETE as a key DELETE.
+    pub(crate) delete_version: bool,
 }
 
 /// The EVENT bodies (encoded `StreamEvent`s, by the test's own prost mirror) a stream carries before its RESPONSE.
@@ -324,6 +330,8 @@ impl Script {
             exec_offer: false,
             reserve_inline: false,
             events: None,
+            list_versions: true,
+            delete_version: true,
         }
     }
 
@@ -391,6 +399,12 @@ fn storage_hello(s: &Script) -> LocalHello {
         .with(Feature::PERMIT_SHA256);
     if s.policy_state {
         supported = supported.with(Feature::META_POLICY_STATE);
+    }
+    if s.policy_state && s.list_versions {
+        supported = supported.with(Feature::META_LIST_VERSIONS);
+    }
+    if s.delete_version {
+        supported = supported.with(Feature::EXEC_DELETE_VERSION);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);

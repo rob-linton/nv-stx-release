@@ -882,6 +882,32 @@ pub(crate) fn writer_lock_admits(
     Err(NvStxError::builder(code).build())
 }
 
+/// SEAM-06 §3.9 rows 4-13 under [`Guard::WriterLockHeld`] (S4.6 slice 3; nv-stx5's ruling of 9 November 2026): the
+/// record read in `apply`'s one locking batch (`None`: absent) admits the mutation only when `holder` is its current
+/// holder ([`WriterLock::held_refusal`](nv_stx_metadata::records::writer_lock::WriterLock::held_refusal); absent is
+/// `LK_FENCED`). Only the case is logged, never a token, fingerprint, session or principal (SEAM-06 INV-LK-40).
+pub(crate) fn writer_lock_held(
+    lock: Option<&nv_stx_metadata::records::writer_lock::WriterLock>,
+    holder: &nv_stx_metadata::records::writer_lock::LockHolder,
+) -> Result<(), MdError> {
+    use nv_stx_metadata::records::writer_lock::held_absent_refusal;
+    let code = match lock {
+        None => held_absent_refusal(),
+        Some(l) => match l.held_refusal(holder) {
+            None => return Ok(()),
+            Some(code) => code,
+        },
+    };
+    // SEAM-06 INV-LK-04: the lock record is read inside the publication transaction's locking batch, never a cache
+    tracing::debug!(
+        absent = lock.is_none(),
+        state = lock.map(|l| l.state),
+        code = code.name(),
+        "cp-019: the presented writer lock is not the key's current lock"
+    );
+    Err(NvStxError::builder(code).build())
+}
+
 fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
@@ -2092,8 +2118,12 @@ pub struct TikvTxn<'a> {
     /// put and delete and before the marker; it restricts only the two outbox-grant purposes.
     gate: ScopeGate,
     buf: WriteBuffer,
-    /// Keys `Guard::NoWriterLock` requires absent: locked and checked in `apply`'s one batch, with no write.
+    /// Keys `Guard::NoWriterLock` requires absent, and (S4.6 slice 3) the keys `Guard::WriterLockHeld` requires held by
+    /// the publisher: locked and checked in `apply`'s one batch, with no write.
     absent: Vec<Vec<u8>>,
+    /// S4.6 slice 3: the holder each `Guard::WriterLockHeld` key in `absent` must name (a key here is checked with
+    /// `writer_lock_held`, every other one with `writer_lock_admits`).
+    held: std::collections::HashMap<Vec<u8>, nv_stx_metadata::records::writer_lock::LockHolder>,
     /// D37: every key this transaction holds locked, with the value its locking read returned (`None`: absent). A
     /// held key cannot change under the transaction, so a later locking read of it, and `apply`'s check of its
     /// revision, are answered from here with no request.
@@ -2241,6 +2271,7 @@ impl MetadataAuthority for TikvAuthority {
             gate,
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
+            held: std::collections::HashMap::new(),
             locked: std::collections::HashMap::new(),
             one_pc: &self.one_pc,
             phases: Phases {
@@ -2636,20 +2667,29 @@ impl TikvTxn<'_> {
         // S4.6: a present writer-lock record is decoded from the value this locking read returned (nv-stx5's condition
         // 1: no second read; the absent path is unchanged). A header, owner or body fault keeps its MD class
         // (condition 2), logged at error and never folded into a lock answer
+        // S4.6 slice 3 (nv-stx5's ruling): a WriterLockHeld key is answered from the same locked value, so a break,
+        // release or orphaning committing before this commit has either conflicted it or is what it reads
         for k in &self.absent {
-            if let Some(bytes) = stored.get(k.as_slice()) {
-                let lock = decode::<nv_stx_metadata::records::writer_lock::WriterLock>(
-                    &self.scope,
-                    k,
-                    bytes,
-                )
-                .inspect_err(|e| {
-                    tracing::error!(
-                        error = ?e,
-                        "cp-019: a writer-lock record guarding this key does not decode"
-                    );
-                })?;
-                writer_lock_admits(&lock.record)?;
+            let lock = match stored.get(k.as_slice()) {
+                None => None,
+                Some(bytes) => Some(
+                    decode::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                        &self.scope,
+                        k,
+                        bytes,
+                    )
+                    .inspect_err(|e| {
+                        tracing::error!(
+                            error = ?e,
+                            "cp-019: a writer-lock record guarding this key does not decode"
+                        );
+                    })?,
+                ),
+            };
+            match (self.held.get(k), lock) {
+                (Some(holder), lock) => writer_lock_held(lock.as_ref().map(|l| &l.record), holder)?,
+                (None, Some(lock)) => writer_lock_admits(&lock.record)?,
+                (None, None) => {}
             }
         }
         let mut writes = Vec::with_capacity(muts.len() + self.lease_rows.len());
@@ -2923,6 +2963,18 @@ impl GuardedTxn for TikvTxn<'_> {
                 // SEAM-03 INV-MD-16: the lock key enters the write set; `apply` locks and checks it in its one batch
                 self.absent
                     .push(WriterLockKey { bucket, key }.encode(&self.scope)?);
+                Ok(())
+            }
+            Guard::WriterLockHeld {
+                bucket,
+                key,
+                holder,
+            } => {
+                // S4.6 slice 3 (nv-stx5's condition): the same key and the same batch as NoWriterLock, never a snapshot
+                // read; `apply` answers it with `writer_lock_held`
+                let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
+                self.held.insert(k.clone(), holder);
+                self.absent.push(k);
                 Ok(())
             }
             _ => Err(unsupported()),
