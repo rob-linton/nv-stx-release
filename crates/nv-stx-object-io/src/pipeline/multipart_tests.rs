@@ -606,6 +606,9 @@ fn complete_event(
             placement_generation: 7,
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
             committed_event_id,
+            metadata: None,
+            gated: None,
+            gate: None,
         },
     ))
 }
@@ -1597,6 +1600,280 @@ fn abort_commits_its_gc_handoff_and_a_refused_abort_writes_none() {
     );
 }
 
+/// WP-D2-03 task 4 (SEAM-05 INV-IO-05): a Complete's [`PublishGate`] runs inside the Complete's transaction, once per
+/// attempt, on that attempt's own BucketRecord and NsPolicy stripe 0. DENY: a refusal ends the Complete with its code,
+/// nothing committed and the upload still `Initiated`. ALLOW: an admitting gate lets the Complete publish.
+#[test]
+fn a_complete_s_gate_runs_in_its_transaction_on_its_own_reads() {
+    #[derive(Debug)]
+    struct Seen(bool, std::sync::Mutex<Vec<(bool, Option<u64>)>>);
+    impl PublishGate for Seen {
+        fn admit(&self, f: &GateFacts<'_>) -> Result<(), NvStxError> {
+            self.1.lock().unwrap().push((
+                f.bucket.is_some(),
+                f.policy_stripe0.map(|s| s.policy_generation),
+            ));
+            if self.0 {
+                Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    for refuse in [true, false] {
+        let ctx = context();
+        let md = Mem::default();
+        two_parts(&md, &ctx);
+        let mut body = Vec::new();
+        PolicyStripe {
+            policy_generation: 4,
+        }
+        .encode_body(&mut body)
+        .unwrap();
+        let stripe = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+        .unwrap();
+        md.0.lock().unwrap().rows.insert(stripe, (body, 1));
+        let k = key(KEY);
+        let listed = [
+            ListedPart {
+                part_number: 1,
+                etag: E1,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+            ListedPart {
+                part_number: 2,
+                etag: E2,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+        ];
+        let before = rows(&md);
+        let gate = Seen(refuse, std::sync::Mutex::new(Vec::new()));
+        let mut req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+        req.gate = Some(&gate);
+        let out = block_on(complete_upload(&md, &req));
+        assert_eq!(gate.1.lock().unwrap().as_slice(), [(true, Some(4))]);
+        if refuse {
+            assert_eq!(out.unwrap_err().code(), io::IO_PUBLISH_CONFLICT);
+            assert_eq!(rows(&md), before, "nothing committed");
+            assert_eq!(state(&md, &ctx), UploadState::Initiated);
+        } else {
+            out.unwrap();
+            assert_eq!(state(&md, &ctx), UploadState::Completed);
+        }
+    }
+}
+
+/// A Complete of KEY's two parts naming `metadata` and the gated candidate `gated` (WP-D2-02).
+fn gated_req<'a>(
+    ctx: &'a RequestContext,
+    k: &'a ObjectKey,
+    listed: &'a [ListedPart<'a>],
+    commit: u8,
+    metadata: Option<&'a PutMetadata>,
+    gated: Option<&'a CompleteCandidate>,
+) -> CompleteRequest<'a> {
+    CompleteRequest {
+        ctx,
+        bucket: bucket_ctx().bucket,
+        key: k,
+        upload_id: upload_id(),
+        generation: complete_gen(),
+        commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap(),
+        parts: listed,
+        committed_at_ns: 1_762_000_000_000_000_001,
+        placement_generation: 7,
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+        committed_event_id: None,
+        metadata,
+        gated,
+        gate: None,
+    }
+}
+
+/// WP-D2-02 (SEAM-05 INV-IO-26, SEAM-16 INV-EXT-17): the candidate a pre-publish gate is shown is read without locks
+/// and writes nothing; a Complete gated on another candidate (length or ETag) is refused as a publish conflict with
+/// nothing committed (DENY); a Complete gated on its own candidate publishes it with the gate's metadata (ALLOW).
+#[test]
+fn a_gated_complete_publishes_only_its_candidate_with_the_gates_metadata() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let cand = block_on(complete_candidate(
+        &md,
+        &gated_req(&ctx, &k, &listed, 0xC5, None, None),
+    ))
+    .unwrap();
+    assert_eq!(
+        (cand.len, cand.etag.as_slice()),
+        (MIN_PART_SIZE + 7, ETAG_E1_E2)
+    );
+    // WP-D2-03 task 3 (b): the parts digest is set, and a second read of the same assembly gives the same one
+    assert_ne!(cand.parts_digest, [0u8; 32]);
+    let again = block_on(complete_candidate(
+        &md,
+        &gated_req(&ctx, &k, &listed, 0xC5, None, None),
+    ))
+    .unwrap();
+    assert_eq!(again, cand);
+    assert_eq!(rows(&md), before, "the candidate pass writes nothing");
+    assert_eq!(md.0.lock().unwrap().commits, commits);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    let mut other_parts = cand.parts_digest;
+    other_parts[0] ^= 0xFF;
+    for other in [
+        CompleteCandidate {
+            len: cand.len + 1,
+            ..cand.clone()
+        },
+        CompleteCandidate {
+            etag: b"0123456789abcdef0123456789abcdef-2".to_vec(),
+            ..cand.clone()
+        },
+        // DENY (task 3 (b)): the same length and ETag over other parts is another candidate
+        CompleteCandidate {
+            parts_digest: other_parts,
+            ..cand.clone()
+        },
+    ] {
+        let e = block_on(complete_upload(
+            &md,
+            &gated_req(&ctx, &k, &listed, 0xC6, None, Some(&other)),
+        ))
+        .unwrap_err();
+        assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT, "{other:?}");
+        assert_eq!(rows(&md), before, "nothing committed");
+        assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    }
+
+    let meta = PutMetadata {
+        content_type: b"text/csv".to_vec(),
+        user_metadata: vec![(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())],
+        tags: Vec::new(),
+    };
+    let out = block_on(complete_upload(
+        &md,
+        &gated_req(&ctx, &k, &listed, 0xC5, Some(&meta), Some(&cand)),
+    ))
+    .unwrap();
+    assert_eq!(
+        (out.logical_length, out.etag.clone()),
+        (cand.len, cand.etag)
+    );
+    let v = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            generation: complete_gen(),
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(v.content_type, b"text/csv");
+    let stored: Vec<(Vec<u8>, Vec<u8>)> = v
+        .user_metadata
+        .iter()
+        .map(|e| (e.name.clone(), e.value.clone()))
+        .collect();
+    assert_eq!(stored, meta.user_metadata);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
+/// WP-D2-02: `complete_upload_gated`, the orchestration storage runs with a bound pre-publish gate. The gate is shown
+/// the assembled candidate once. DENY: its refusal comes back with its code, nothing committed and the upload still
+/// `Initiated`. ALLOW: the published version carries exactly the gate's metadata.
+#[test]
+fn a_gate_denies_or_annotates_a_complete_with_nothing_published_on_a_deny() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let mut shown = Vec::new();
+    let e = block_on(complete_upload_gated(&md, &req, |c| {
+        shown.push(c.clone());
+        Err(NvStxError::builder(nv_stx_errors::ext::EXT_HOOK_DENIED).build())
+    }))
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_HOOK_DENIED);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(
+        (shown[0].len, shown[0].etag.as_slice()),
+        (MIN_PART_SIZE + 7, ETAG_E1_E2)
+    );
+    assert_eq!(rows(&md), before, "a denied Complete publishes nothing");
+    assert_eq!(md.0.lock().unwrap().commits, commits);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    let meta = PutMetadata {
+        content_type: Vec::new(),
+        user_metadata: vec![(b"x-nvstx-plugin-dev-schema-version".to_vec(), b"3".to_vec())],
+        tags: Vec::new(),
+    };
+    let out = block_on(complete_upload_gated(&md, &req, |_| Ok(meta.clone()))).unwrap();
+    assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
+    let v = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            generation: complete_gen(),
+        },
+    )
+    .unwrap()
+    .record;
+    let stored: Vec<(Vec<u8>, Vec<u8>)> = v
+        .user_metadata
+        .iter()
+        .map(|e| (e.name.clone(), e.value.clone()))
+        .collect();
+    assert_eq!(stored, meta.user_metadata);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
 // =====================================================================================================================
 // q87 MP2a: the one-sync Complete's read-only plan, its ordered publication, holds (design v2 H1-H3)
 // =====================================================================================================================
@@ -1622,6 +1899,9 @@ fn complete_req<'a>(
         placement_generation: 7,
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
         committed_event_id: None,
+        metadata: None,
+        gated: None,
+        gate: None,
     }
 }
 
@@ -1928,6 +2208,155 @@ fn mp2a_h2_the_two_sync_complete_records_its_completion() {
     assert_eq!(u.completions[0].generation, vec![COMPLETE_GEN; 16]);
 }
 
+/// q87 MP1: an order-ruled ([`commit_part_ordered`]) part of number `n` from candidate `(g, c)` stamped `t`.
+fn part_at(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    g: u8,
+    c: u8,
+    t: i64,
+) -> (PartOutcome, PartFate) {
+    let case = Case::new(g, c, &[5]);
+    let mut staged = case.req(ctx);
+    staged.committed_at_ns = t;
+    block_on(commit_part_ordered(
+        md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: n,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+    .unwrap()
+}
+
+/// q87 MP1 ALLOW + DENY: a re-uploaded part wins by its order stamp, not by which publication lands first. The later
+/// stamp published first stays; the earlier one landing after it commits its marker only (`Superseded`, the row
+/// unchanged); a still later one replaces it. The part generation is the stamp.
+#[test]
+fn mp1_a_reuploaded_part_wins_by_its_order_stamp_whichever_lands_first() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let (o, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 200);
+    assert_eq!((o.part_generation, f), (T as u64 + 200, PartFate::Stored));
+    // DENY: the earlier answer lands later; it never replaces the later part
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x22, 0x32, T + 100);
+    assert_eq!(f, PartFate::Superseded);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 200);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x21, 0x31, &[5]).manifest.as_bytes().to_vec()
+    );
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "a superseded part writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x32; 16]),
+        "its marker committed: the publication settles"
+    );
+    // ALLOW: a later stamp replaces it
+    let (_, f) = part_at(&md, &ctx, 1, 0x23, 0x33, T + 300);
+    assert_eq!(f, PartFate::Stored);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 300);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x23, 0x33, &[5]).manifest.as_bytes().to_vec()
+    );
+}
+
+/// q87 MP1 DENY: a part answered before an Abort and published after it is an orphan: only its marker commits, no
+/// part row, page or directory entry is written, so no reader ever sees it. PRESERVE: the two-sync commit still
+/// refuses it with the concealed miss.
+#[test]
+fn mp1_a_part_published_after_abort_is_an_orphan_never_visible() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 100);
+    assert_eq!(f, PartFate::Orphaned);
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "an orphan writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x31; 16]),
+        "its marker committed: the publication settles"
+    );
+    assert_eq!(
+        part(&md, &ctx, 1, 0x22, 0x32).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+/// q87 MP1 PRESERVE: the two-sync commit is unchanged: a re-upload replaces by arrival (g+1), whatever its stamp.
+#[test]
+fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let case = Case::new(0x21, 0x31, &[5]);
+    let mut late = case.req(&ctx);
+    late.committed_at_ns = 1_762_000_000_000_000_900;
+    let req = |staged| PartCommitRequest {
+        staged,
+        upload_id: upload_id(),
+        part_number: 1,
+        checksum_alg: 0,
+        checksum: None,
+    };
+    assert_eq!(
+        block_on(commit_part(&md, &req(&late)))
+            .unwrap()
+            .part_generation,
+        1
+    );
+    let case2 = Case::new(0x22, 0x32, &[5]);
+    let mut early = case2.req(&ctx);
+    early.committed_at_ns = 1_762_000_000_000_000_100;
+    assert_eq!(
+        block_on(commit_part(&md, &req(&early)))
+            .unwrap()
+            .part_generation,
+        2
+    );
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x22, 0x32, &[5]).manifest.as_bytes().to_vec()
+    );
+}
 // q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
 #[path = "multipart_mp2c_tests.rs"]
 mod mp2c;

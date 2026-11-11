@@ -279,10 +279,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op: S3OperationId::DeleteObject,
             key: Some(key),
-            names_version: false,
             evidence: b.ev,
             grant: b.grant,
             restriction: b.restriction,
+            version_selected: false,
         };
         // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe
         let refused = |code: ErrorCode| Failed::Decision(S3Error::code(code));

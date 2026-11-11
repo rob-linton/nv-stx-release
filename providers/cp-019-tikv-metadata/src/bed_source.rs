@@ -982,10 +982,13 @@ async fn emit_binding_changed<T: BindingChangeTxn>(
         policy_generation,
         trace_id: Vec::new(),
         data: data.to_vec(),
+        // the bed seed is a bench write outside the byte budget: uncounted, as an event of before the budget
+        bytes_through: None,
     };
     let head = OutboxPartitionHead {
         next_order,
         last_event_id: event.id.as_bytes().to_vec(),
+        bytes_emitted: None,
     };
     let ev = crate::record_value::encode_owned(scope, &ek, &body)?;
     // SEAM-03 INV-MD-31: the event at the head's next order, the head advanced past it at its revision plus one

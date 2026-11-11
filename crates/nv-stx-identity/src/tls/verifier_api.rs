@@ -71,13 +71,17 @@ pub enum VerifierCaller {
     /// A card's `agent` `svc` leaf, chained to the verifier's development root, for an associated node:
     /// `RequestServiceAdmission` only (WP-D3-17 slice 2, XO ruling (i)).
     Agent(NodeId),
-    /// An associated node's `lb` or `storage` `svc` leaf under the same root: the revocation feed only
-    /// (`GetRevocationSnapshot`, `WatchRevocations`; S4.17 (a1), XO ruling (2)). No other `svc` role is a caller.
+    /// An associated node's `lb`, `storage` or `kms` `svc` leaf under the same root: the revocation feed only
+    /// (`GetRevocationSnapshot`, `WatchRevocations`; S4.17 (a1), XO ruling (2); `kms` since WP-D3-14 task 6 slice 3c).
+    /// No other `svc` role is a caller.
     FeedReader(NodeId, ServiceRole),
 }
 
-/// The `svc` roles that read the feed as [`VerifierCaller::FeedReader`] (S4.17 (a1)): the data-path consumers.
-pub const FEED_READER_ROLES: [ServiceRole; 2] = [ServiceRole::Lb, ServiceRole::Storage];
+/// The `svc` roles that read the feed as [`VerifierCaller::FeedReader`]: the data-path consumers (S4.17 (a1)) and
+/// nv-stx-kms, whose `svc` leaf of role `kms` is a `verifier.api` client for the SEAM-12 E-19 feed methods only
+/// (SEAM-13 §2 "nv-stx-kms"; it reads the feed for the `KmsAdmin` signer check, SEAM-22 §3.19).
+pub const FEED_READER_ROLES: [ServiceRole; 3] =
+    [ServiceRole::Lb, ServiceRole::Storage, ServiceRole::Kms];
 
 impl VerifierCaller {
     /// The node the session acts for.
@@ -161,7 +165,7 @@ impl MkPinnedClientVerifier {
         let uri = svc_uri_of(leaf.as_ref()).ok()?;
         let node = uri.node();
         // SEAM-13 INV-ID-44: an associated node's leaf in this domain, unqualified, and only these roles: the agent
-        // (XO ruling (i)) and the feed readers lb and storage (S4.17 (a1)); every other role is refused
+        // (XO ruling (i)) and the feed readers lb, storage and kms (FEED_READER_ROLES); every other role is refused
         if uri.trust_domain() != agents.trust_domain
             || uri.qualifier().is_some()
             || !self.associations.iter().any(|p| p.node_id == node)

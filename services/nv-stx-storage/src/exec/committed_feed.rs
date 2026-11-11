@@ -50,6 +50,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
+use nv_stx_extension_api::publication::{
+    DerivedOutput, DerivedOutputProposal, JobFence, PublicationSink, PublishFailure,
+};
 use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
@@ -112,6 +115,8 @@ pub(crate) struct CommittedEvent {
     pub(crate) user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
     /// (Slice 5) The version's InternalGenerationId: the source of the job's idempotency key.
     pub(crate) generation: [u8; 16],
+    /// (WP-D2-05 slice 1) The version's bucket, as its event names it: the one bucket a derived output may go to.
+    pub(crate) bucket_id: BucketId,
 }
 
 /// What one delivery came to.
@@ -131,6 +136,16 @@ pub(crate) trait Deliver: Send + Sync {
     /// Delivers `ev`; the outcome names what came of it, for the `ext.hook` span: [`ACK`], [`OBSERVER_ERROR`] (the
     /// observer answered its own error; consumed), or the registered code of the failure that kept the event from it.
     fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str);
+
+    /// (WP-D2-05 slice 1) As [`Self::deliver`], with the one inline output the observer answered, if any (SEAM-16
+    /// §3.15). The feed calls only this; a port that cannot carry an output answers none.
+    fn deliver_output(
+        &self,
+        ev: &CommittedEvent,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        let (d, o) = self.deliver(ev);
+        (d, o, None)
+    }
 
     /// The release digest of the package the port delivers to (the one its `HELLO` must pin), named on each delivery's
     /// `ext.hook` span; `None` records no span.
@@ -241,6 +256,9 @@ pub(crate) struct CommittedFeed {
     jobs: Option<Jobs>,
     /// The job of each event enqueued here and not yet succeeded, by namespace, partition and commit order.
     pending: Mutex<HashMap<(NsKey, u16, u64), nv_stx_types::id::JobId>>,
+    /// (WP-D2-05 slice 1) Where an observer's derived output is published; `None` refuses every output
+    /// (`EXT_CAPABILITY_DENIED`, the job dead-lettered, never `Done`).
+    sink: Option<Arc<dyn PublicationSink>>,
     /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
     stamp: crate::stamp::TickStamp,
     /// (S6.25 (F)) The live view grants are minted and revalidated against; `None`: no namespace is granted.
@@ -268,6 +286,7 @@ impl CommittedFeed {
             only: None,
             jobs: Jobs::new(stamp),
             pending: Mutex::new(HashMap::new()),
+            sink: None,
             stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
             grant_live: None,
             idle: Mutex::new(Vec::new()),
@@ -406,6 +425,12 @@ impl CommittedFeed {
         }
     }
 
+    /// (WP-D2-05 slice 1) This feed publishing its observer's derived outputs through `sink`.
+    pub(crate) fn with_sink(mut self, sink: Arc<dyn PublicationSink>) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
     /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
     /// provider call, no span and no job (the empty plan, SEAM-16 INV-EXT-38), and so is an event whose bucket record is
     /// gone (its name is then unknown). `None` delivers every bucket's events.
@@ -438,12 +463,12 @@ impl CommittedFeed {
     /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
     /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
     /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
-    fn deliver_one(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
+    fn deliver_one(&self, ev: &CommittedEvent) -> (Delivery, &'static str, Option<DerivedOutput>) {
         let Some(package) = self.deliver.package() else {
-            return self.deliver.deliver(ev);
+            return self.deliver.deliver_output(ev);
         };
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
-        let (delivery, outcome) = self.deliver.deliver(ev);
+        let (delivery, outcome, output) = self.deliver.deliver_output(ev);
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if let Some(span) = spans::span_id() {
             self.spans.record(&spans::hook_line(
@@ -460,7 +485,75 @@ impl CommittedFeed {
                 },
             ));
         }
-        (delivery, outcome)
+        (delivery, outcome, output)
+    }
+
+    /// (WP-D2-05 slice 1) Publishes the observer's `output` for `ev` under the job's `lease` (SEAM-16 §3.15,
+    /// INV-EXT-26/33): through the sink, in the source version's bucket, under the job's fence. `None` when the lease
+    /// was lost (the job's fence moved: nothing was published and the event is delivered again); otherwise how the
+    /// delivery ends. With no sink every output is refused for good.
+    async fn publish_output(
+        &self,
+        ctx: Option<&RequestContext>,
+        ns: NsKey,
+        lease: &super::jobs::Lease,
+        ev: &CommittedEvent,
+        output: DerivedOutput,
+    ) -> Option<(Delivery, &'static str)> {
+        // merge of WP-D2-05 with S6.25 (F): a namespace delivered under an outbox grant has no source context, and the
+        // sink publishes only under one. Nothing is published and the event is delivered again (the job is not ended,
+        // no attempt is spent) until a commit hands the namespace a context.
+        let Some(ctx) = ctx else {
+            tracing::warn!(
+                "object.committed feed: a derived output under an outbox grant (no source context); not published, delivered again"
+            );
+            return None;
+        };
+        let Some(sink) = self.sink.as_ref() else {
+            tracing::warn!(
+                "object.committed feed: an output with no publication sink; refused (dead-lettered)"
+            );
+            return Some((Delivery::Refused, "EXT_CAPABILITY_DENIED"));
+        };
+        let Some(idempotency) =
+            super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
+        else {
+            return Some((Delivery::Retry, "ERR_INTERNAL"));
+        };
+        let proposal = DerivedOutputProposal {
+            bucket: ev.bucket_id,
+            source_key: ev.key.clone(),
+            output,
+            idempotency,
+            job: JobFence {
+                job: *lease.job.as_bytes(),
+                fence: lease.fence,
+            },
+        };
+        match sink.publish_derived(ctx, &proposal).await {
+            Ok(v) => {
+                tracing::info!(
+                    replayed = v.replayed,
+                    length = v.length,
+                    "object.committed feed: derived output published"
+                );
+                Some((Delivery::Delivered, ACK))
+            }
+            Err(PublishFailure::Fenced) => {
+                tracing::warn!(
+                    "object.committed feed: the job's fence moved; nothing published, delivered again"
+                );
+                None
+            }
+            Err(PublishFailure::Refused(code)) => {
+                tracing::warn!(code = %code, "object.committed feed: derived output refused; dead-lettered (the PUT stands)");
+                Some((Delivery::Refused, code_name(code)))
+            }
+            Err(PublishFailure::Retry(code)) => {
+                tracing::warn!(code = %code, "object.committed feed: derived output not published; retried");
+                Some((Delivery::Retry, code_name(code)))
+            }
+        }
     }
 
     /// WP-D2-04 task 2: `ev`, at `order` of `partition`, delivered as one HookDelivery job (module doc, step 2). The
@@ -475,6 +568,7 @@ impl CommittedFeed {
     async fn deliver_job<M: MetadataAuthority>(
         &self,
         md: &M,
+        ctx: Option<&RequestContext>,
         scope: &MetadataScope,
         bucket: BucketId,
         ns: NsKey,
@@ -559,7 +653,18 @@ impl CommittedFeed {
         if jobs.heartbeat(md, scope, bucket, &lease).await.is_err() {
             return Settled::Retry;
         }
-        let (delivery, outcome) = self.deliver_one(ev);
+        let (delivery, outcome, output) = self.deliver_one(ev);
+        // WP-D2-05 slice 1: an output is published under this lease before the job ends; an answer that was not a
+        // delivery never publishes
+        let (delivery, outcome) = match (delivery, output) {
+            (Delivery::Delivered, Some(o)) => {
+                match self.publish_output(ctx, ns, &lease, ev, o).await {
+                    Some(d) => d,
+                    None => return Settled::Retry,
+                }
+            }
+            (d, _) => (d, outcome),
+        };
         // the checkpoint records what the observer answered; a lease lost meanwhile refuses it, and the event is then
         // delivered again (at least once, SEAM-16 INV-EXT-34)
         if jobs
@@ -733,7 +838,15 @@ impl CommittedFeed {
                             break;
                         }
                     };
-                    match self.drain_page(md, &scope, bucket, ns, p, &mut run).await {
+                    // a derived output needs the source context a commit handed over; a grant has none
+                    let source = match &auth {
+                        FeedAuthority::Live { ctx, .. } => Some(&**ctx),
+                        FeedAuthority::Grant(_) => None,
+                    };
+                    match self
+                        .drain_page(md, source, &scope, bucket, ns, p, &mut run)
+                        .await
+                    {
                         Ok(Drained::More) => {}
                         Ok(Drained::Done) => break,
                         Ok(Drained::Stopped) => {
@@ -1013,10 +1126,16 @@ impl CommittedFeed {
     }
 
     /// Steps 1-3 of the module doc for one page of `partition`. `bucket` names the cursor and job commits' markers;
-    /// `None` (under a grant): the page's first `object.committed` event's bucket.
+    /// `None` (under a grant): the page's first `object.committed` event's bucket. `ctx` is the source context a commit
+    /// handed over; `None` under a grant, where a derived output cannot be published (see `publish_output`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one call site; the page's source context, scope, bucket and position"
+    )]
     async fn drain_page<M: MetadataAuthority>(
         &self,
         md: &M,
+        ctx: Option<&RequestContext>,
         scope: &MetadataScope,
         bucket: Option<BucketId>,
         ns: NsKey,
@@ -1055,7 +1174,7 @@ impl CommittedFeed {
         for (i, (order, ev)) in events.iter().enumerate() {
             let Some((plan, ev)) = ev else { continue };
             match self
-                .deliver_job(md, scope, bucket, ns, partition, *order, (*plan, ev))
+                .deliver_job(md, ctx, scope, bucket, ns, partition, *order, (*plan, ev))
                 .await
             {
                 Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
@@ -1130,6 +1249,7 @@ impl CommittedFeed {
             t.put_if_revision(
                 ck,
                 &OutboxConsumer {
+                    bytes_acked: None,
                     consumer_id: CONSUMER.into(),
                     mandatory: false,
                     class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
@@ -1206,15 +1326,17 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed
-    let rows = t
-        .outbox_class_after(
-            partition,
-            acked,
-            MAX_OUTBOX_READ,
-            EventClass::ObjectCommitted,
-        )
-        .await?;
+    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed.
+    // A trimmed prefix resets to the first retained event (§3.12 retention).
+    let rows = super::reclaim::outbox_class_after_or_reset(
+        t,
+        &ck.consumer_id,
+        partition,
+        acked,
+        MAX_OUTBOX_READ,
+        EventClass::ObjectCommitted,
+    )
+    .await?;
     let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
     let mut plans: HashMap<[u8; 16], Plan> = HashMap::new();
@@ -1223,6 +1345,13 @@ async fn read_page<T: GuardedTxn + Send>(
     let mut first_bucket = None;
     for (k, ev) in rows.events {
         times.push(ev.time_ns);
+        // WP-D2-05 slice 1 (SEAM-16 INV-EXT-35): an extension's own output never re-triggers the hook. Only a derived
+        // publication writes the v2 origin byte (nothing a client sends reaches it), so a client's object under the
+        // generated prefix is still delivered
+        if Committed::is_derived(&ev.data) {
+            events.push((k.commit_order, None));
+            continue;
+        }
         let Some(c) = Committed::decode(&ev.data) else {
             tracing::warn!(
                 partition,
@@ -1282,6 +1411,7 @@ async fn read_page<T: GuardedTxn + Send>(
                     content_type,
                     user_metadata,
                     generation: *c.generation.as_bytes(),
+                    bucket_id: c.bucket,
                 },
             )),
         ));
@@ -1294,6 +1424,11 @@ async fn read_page<T: GuardedTxn + Send>(
         full,
         first_bucket,
     })
+}
+
+/// The registered name of `code`, for a job's outcome; `ERR_INTERNAL` for a code the registry lacks.
+fn code_name(code: nv_stx_errors::ErrorCode) -> &'static str {
+    nv_stx_errors::registry::lookup(code).map_or("ERR_INTERNAL", |c| c.name())
 }
 
 /// The table key of a namespace.
@@ -1361,7 +1496,19 @@ impl Deliver for GateDeliver {
         Some(self.package)
     }
 
+    /// Never drops an output: an observer that answered one through this method is refused (the feed calls
+    /// [`Deliver::deliver_output`]).
     fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
+        match self.deliver_output(ev) {
+            (Delivery::Delivered, _, Some(_)) => (Delivery::Refused, "EXT_CAPABILITY_DENIED"),
+            (d, o, _) => (d, o),
+        }
+    }
+
+    fn deliver_output(
+        &self,
+        ev: &CommittedEvent,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
         use nv_stx_extension_api::errors::ExtError;
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata
@@ -1379,13 +1526,16 @@ impl Deliver for GateDeliver {
             .gate
             .committed(ev.operation_id, self.hook, view, Self::DEADLINE)
         {
-            Ok(()) => {
-                tracing::debug!("object.committed feed: acknowledged");
-                (Delivery::Delivered, ACK)
+            Ok(output) => {
+                tracing::debug!(
+                    output = output.is_some(),
+                    "object.committed feed: acknowledged"
+                );
+                (Delivery::Delivered, ACK, output)
             }
             Err(ExtError::HookError) => {
                 tracing::warn!("object.committed feed: the observer answered an error (consumed)");
-                (Delivery::Delivered, OBSERVER_ERROR)
+                (Delivery::Delivered, OBSERVER_ERROR, None)
             }
             Err(
                 e @ (ExtError::HookDenied
@@ -1399,11 +1549,11 @@ impl Deliver for GateDeliver {
                 } else {
                     failure_name(e)
                 };
-                (Delivery::Refused, name)
+                (Delivery::Refused, name, None)
             }
             Err(e) => {
                 tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");
-                (Delivery::Retry, failure_name(e))
+                (Delivery::Retry, failure_name(e), None)
             }
         }
     }
