@@ -29,18 +29,37 @@ fn plugin() -> ArtifactDigest {
 
 /// Journals a production-verified `provider` and `plugin` release and their staged trees under `d`.
 fn stage(d: &Path) {
+    stage_releases(
+        d,
+        &[
+            (ArtifactKind::Provider, PROVIDER_MANIFEST, "0.3.0"),
+            (ArtifactKind::Plugin, PLUGIN_MANIFEST, "0.3.0"),
+        ],
+    );
+}
+
+/// Journals one more production-verified `provider` release of package `name` at `version` (its digest the SHA-256
+/// of `manifest`) and its staged tree under `d`, before the test's host opens; returns its digest.
+fn stage_provider(d: &Path, manifest: &[u8], name: &str, version: &str) -> ArtifactDigest {
+    stage_named(d, &[(ArtifactKind::Provider, manifest, version)], name);
+    ArtifactDigest(sha256(manifest))
+}
+
+/// [`stage`]'s body: each `(kind, manifest, version)` of package `nv-stx-fixture`.
+fn stage_releases(d: &Path, releases: &[(ArtifactKind, &[u8], &str)]) {
+    stage_named(d, releases, "nv-stx-fixture");
+}
+
+fn stage_named(d: &Path, releases: &[(ArtifactKind, &[u8], &str)], name: &str) {
     let h = host(d, card_facts());
     let p = h.packages.as_ref().unwrap();
     let mut journal = p.journal.lock().unwrap();
-    for (digest, kind) in [
-        (provider(), ArtifactKind::Provider),
-        (plugin(), ArtifactKind::Plugin),
-    ] {
+    for (kind, manifest, version) in releases {
         let rec = StagedArtifactRecord {
-            artifact: digest.0,
-            kind,
-            name: "nv-stx-fixture".to_owned(),
-            version: "0.3.0".to_owned(),
+            artifact: sha256(manifest),
+            kind: *kind,
+            name: name.to_owned(),
+            version: (*version).to_owned(),
             mode: Mode::Production,
             development_epoch: None,
             signature_status: SignatureCode::Verified,
@@ -55,7 +74,8 @@ fn stage(d: &Path) {
             staged_state: StagedState::Staged,
             upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
             owner: PrincipalId::from_bytes([2; 16]).unwrap(),
-            release_id: "fixture-0.3.0".to_owned(),
+            release_id: format!("fixture-{version}"),
+            removal: None,
         };
         journal
             .append_batch(&[(
@@ -66,7 +86,8 @@ fn stage(d: &Path) {
             .unwrap();
     }
     drop(journal);
-    for (digest, m) in [(provider(), PROVIDER_MANIFEST), (plugin(), PLUGIN_MANIFEST)] {
+    for (_, m, _) in releases {
+        let digest = ArtifactDigest(sha256(m));
         let staged_dir = d.join("packages/staged");
         fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
         staged_manifest::write(&staged_dir, &digest, m, "t").unwrap();
@@ -673,3 +694,9 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
     // the one request it queued was never taken, and helper::submit withdrew it: it can never sit beside the next
     assert_eq!(queued(&d.0), 0);
 }
+
+// S2.2 task 5b: the update route, and both routes and the operation read over the console channel
+mod channel;
+mod removal;
+mod revoke;
+mod updates;

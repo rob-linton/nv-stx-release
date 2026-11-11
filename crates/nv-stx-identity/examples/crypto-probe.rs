@@ -9,6 +9,8 @@
 //!   CT-KEY-35 reference check by `tools/fixture-ref/tls_hello.py`.
 //! - `client-hello-classical`: the same with an X25519-only test provider. It exists only so the reference parser
 //!   can be shown to fail on a classical ClientHello (falsification); it is never a product configuration.
+//! - `negotiated-report --port P`: SEAM-13 CT-ID-27's classical half (module `ct_id_27`): sessions on the
+//!   `mgmt-tls-v1` group set on 127.0.0.1:P, each reported through `NegotiatedSecurity` by both sides.
 //!
 //! - `hpke-seal-fixture`: SEAM-13 CT-ID-53 part (1) (OD-ID-24). It generates a fresh **test-only** HPKE recipient
 //!   key with the pinned rustls module (`aws_lc_rs::hpke::DH_KEM_P256_HKDF_SHA256_AES_256`) and seals fixed public
@@ -325,6 +327,7 @@ fn main() -> ExitCode {
         }
         Some("tls-server") => task3::server_main(std::env::args().skip(2).collect()),
         Some("tls-client") => task3::client_main(std::env::args().skip(2).collect()),
+        Some("negotiated-report") => ct_id_27::main(std::env::args().skip(2).collect()),
         Some("hpke-seal-fixture") => match hpke_fixture::render() {
             Ok(t) => {
                 print!("{t}");
@@ -347,7 +350,7 @@ fn main() -> ExitCode {
         },
         Some(other) => {
             eprintln!(
-                "crypto-probe: unknown subcommand {other:?} (kat | client-hello | client-hello-classical | tls-server | tls-client | hpke-seal-fixture | mgmt-credential-fixture)"
+                "crypto-probe: unknown subcommand {other:?} (kat | client-hello | client-hello-classical | tls-server | tls-client | negotiated-report | hpke-seal-fixture | mgmt-credential-fixture)"
             );
             ExitCode::from(2)
         }
@@ -408,7 +411,7 @@ mod task3 {
     use super::kms_audit;
 
     pub(crate) const PKI_LABEL: &[u8] = b"nv-stx/wp-m0-10/task3/test-pki/v1";
-    const SERVER_NAME: &str = "kms.test";
+    pub(crate) const SERVER_NAME: &str = "kms.test";
     pub(crate) const HELLO: &[u8; 13] = b"HELLO nvkms/1";
     const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -978,6 +981,463 @@ mod task3 {
                 eprintln!("crypto-probe tls-client: {e}");
                 ExitCode::FAILURE
             }
+        }
+    }
+}
+
+/// CT-ID-27, the classical half (S0.19; XO ruling of 10 November 2026): `negotiated-report --port P`.
+///
+/// One process plays a server and three clients on **127.0.0.1:P only** (no wildcard or other address), all on the
+/// `mgmt-tls-v1` key-exchange group set (`nv_stx_identity::tls::mgmt::MGMT_KX_GROUPS`: hybrid preferred, classical
+/// permitted, SEAM-13 §3.13) over task 3's public test PKI. The clients offer, in order, the whole set, X25519 only and
+/// P-256 only: the last two are classical clients the profile permits. Each side reports its own session through
+/// `verify_negotiated(.., TlsProfile::MgmtTlsV1)`, the product `NegotiatedSecurity`. Each client also runs the
+/// `kms-mtls-v1` check on the same session (`kms_mtls_v1_check`), which must refuse the classical ones. The client
+/// records the server's first TLS record (the plaintext ServerHello) as hex, so the negotiated group can be read off
+/// card by a parser that shares nothing with rustls.
+///
+/// Exit 0 only if every connection passes on both sides, both sides report the same group, the whole-set connection
+/// reports `0x11ec` with `pq_key_establishment` true, each classical connection reports its own group with
+/// `pq_key_establishment` false and is refused by the `kms-mtls-v1` check, and no side reports post-quantum peer
+/// authentication (SEAM-13 INV-ID-29). The test PKI's CA is P-384, so the signature set is the KMS profile's; the
+/// `mgmt` chain rules (P-256 only, the `MK` pin) are CT-ID-63's and are not what this checks.
+mod ct_id_27 {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+    use std::process::ExitCode;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nv_stx_identity::tls::mgmt::{MGMT_KX_GROUPS, mgmt_crypto_provider};
+    use nv_stx_identity::tls::{
+        NegotiatedSecurity, TlsProfile, kms_crypto_provider, verify_negotiated,
+    };
+    use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs as rustls_aws_lc};
+    use rustls::pki_types::ServerName;
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, StreamOwned};
+
+    use super::task3::{HELLO, PKI_LABEL, Pki, SERVER_NAME, parse_port, test_pki};
+
+    type R<T = ()> = Result<T, String>;
+
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    /// Bytes of the server's flight the client keeps (the ServerHello record is the first, well under this).
+    const TEE_CAP: usize = 16 * 1024;
+
+    /// The client offers: the whole `mgmt-tls-v1` set, then two classical groups the profile permits.
+    pub(crate) const OFFERS: [&str; 3] = ["all", "x25519", "secp256r1"];
+
+    fn e2s<E: std::fmt::Debug>(e: E) -> String {
+        format!("{e:?}")
+    }
+
+    fn groups(offer: &str) -> R<Vec<&'static dyn SupportedKxGroup>> {
+        match offer {
+            "all" => Ok(MGMT_KX_GROUPS.to_vec()),
+            "x25519" => Ok(vec![rustls_aws_lc::kx_group::X25519]),
+            "secp256r1" => Ok(vec![rustls_aws_lc::kx_group::SECP256R1]),
+            other => Err(format!("unknown offer {other}")),
+        }
+    }
+
+    /// `mgmt_crypto_provider()` with `groups` and the KMS signature set (the test CA is P-384).
+    fn provider(groups: Vec<&'static dyn SupportedKxGroup>) -> CryptoProvider {
+        CryptoProvider {
+            kx_groups: groups,
+            signature_verification_algorithms: kms_crypto_provider()
+                .signature_verification_algorithms,
+            ..mgmt_crypto_provider()
+        }
+    }
+
+    fn server_config(p: &Pki) -> R<ServerConfig> {
+        let provider = Arc::new(provider(MGMT_KX_GROUPS.to_vec()));
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::clone(&p.roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(e2s)?;
+        let mut cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(e2s)?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(p.server.0.clone(), p.server.1.clone_key())
+            .map_err(e2s)?;
+        cfg.max_early_data_size = 0;
+        cfg.send_tls13_tickets = 0;
+        Ok(cfg)
+    }
+
+    fn client_config(p: &Pki, offer: &str) -> R<ClientConfig> {
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider(groups(offer)?)))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(e2s)?
+            .with_root_certificates(Arc::clone(&p.roots))
+            .with_client_auth_cert(p.client.0.clone(), p.client.1.clone_key())
+            .map_err(e2s)?;
+        cfg.resumption = rustls::client::Resumption::disabled();
+        Ok(cfg)
+    }
+
+    /// A socket that keeps a copy of the first bytes it reads (the server's flight, as sent).
+    struct Tee {
+        sock: TcpStream,
+        seen: Vec<u8>,
+    }
+
+    impl Read for Tee {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.sock.read(buf)?;
+            let room = TEE_CAP.saturating_sub(self.seen.len());
+            self.seen
+                .extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
+            Ok(n)
+        }
+    }
+
+    impl Write for Tee {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sock.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.sock.flush()
+        }
+    }
+
+    /// The first TLS record of `bytes` (5-byte header plus its length), if complete.
+    pub(crate) fn first_record(bytes: &[u8]) -> Option<&[u8]> {
+        let len = usize::from(u16::from_be_bytes([*bytes.get(3)?, *bytes.get(4)?]));
+        bytes.get(..5 + len)
+    }
+
+    /// What one side reported, from `NegotiatedSecurity` (or the refusal).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Side {
+        pub(crate) passed: bool,
+        pub(crate) kx_group: u16,
+        pub(crate) pq_key_establishment: bool,
+        pub(crate) pq_peer_authentication: bool,
+        /// Client only: whether the `kms-mtls-v1` check refused the same session.
+        pub(crate) kms_refused: bool,
+        pub(crate) hello: bool,
+    }
+
+    fn line(role: &str, conn: usize, offer: &str, n: &NegotiatedSecurity, extra: &str) -> String {
+        format!(
+            "{{\"role\":\"{role}\",\"conn\":{conn},\"offered\":\"{offer}\",\"outcome\":\"pass\",\"profile\":\"{}\",\"tls_version\":\"0x{:04x}\",\"cipher_suite\":\"0x{:04x}\",\"kx_group\":\"0x{:04x}\",\"pq_key_establishment\":{},\"peer_auth_alg\":\"{:?}\",\"pq_peer_authentication\":{},\"resumed\":{}{extra}}}",
+            n.profile.name(),
+            n.tls_version,
+            n.cipher_suite,
+            n.kx_group,
+            n.pq_key_establishment,
+            n.peer_auth_alg,
+            n.pq_peer_authentication,
+            n.resumed
+        )
+    }
+
+    fn refused(role: &str, conn: usize, offer: &str, err: &str) -> (String, Side) {
+        (
+            format!(
+                "{{\"role\":\"{role}\",\"conn\":{conn},\"offered\":\"{offer}\",\"outcome\":\"refused\",\"error\":\"{}\"}}",
+                err.replace(['"', '\\', '\n'], "'")
+            ),
+            Side {
+                passed: false,
+                kx_group: 0,
+                pq_key_establishment: false,
+                pq_peer_authentication: false,
+                kms_refused: false,
+                hello: false,
+            },
+        )
+    }
+
+    fn serve(listener: &TcpListener, cfg: &Arc<ServerConfig>, conn: usize) -> R<(String, Side)> {
+        let offer = OFFERS.get(conn).copied().unwrap_or("?");
+        let (tcp, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        let mut s = StreamOwned::new(ServerConnection::new(Arc::clone(cfg)).map_err(e2s)?, tcp);
+        while s.conn.is_handshaking() {
+            if let Err(e) = s.conn.complete_io(&mut s.sock) {
+                return Ok(refused("server", conn, offer, &e.to_string()));
+            }
+        }
+        // SEAM-13 INV-ID-29: the server reports what it negotiated, key establishment apart from peer authentication.
+        let n = match verify_negotiated(&s.conn, TlsProfile::MgmtTlsV1) {
+            Ok(n) => n,
+            Err(e) => return Ok(refused("server", conn, offer, &e.to_string())),
+        };
+        let mut buf = [0u8; 13];
+        s.read_exact(&mut buf)
+            .map_err(|e| format!("read HELLO: {e}"))?;
+        s.write_all(&buf).map_err(|e| format!("echo: {e}"))?;
+        s.flush().map_err(e2s)?;
+        s.conn.send_close_notify();
+        let _ = s.conn.complete_io(&mut s.sock);
+        let hello = &buf == HELLO;
+        Ok((
+            line("server", conn, offer, &n, &format!(",\"hello\":{hello}")),
+            Side {
+                passed: true,
+                kx_group: n.kx_group,
+                pq_key_establishment: n.pq_key_establishment,
+                pq_peer_authentication: n.pq_peer_authentication,
+                kms_refused: false,
+                hello,
+            },
+        ))
+    }
+
+    fn connect(port: u16, cfg: &Arc<ClientConfig>, conn: usize, offer: &str) -> R<(String, Side)> {
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let sock = TcpStream::connect_timeout(&addr.into(), IO_TIMEOUT)
+            .map_err(|e| format!("connect: {e}"))?;
+        sock.set_read_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        sock.set_write_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        let name = ServerName::try_from(SERVER_NAME).map_err(e2s)?;
+        let c = ClientConnection::new(Arc::clone(cfg), name).map_err(e2s)?;
+        let mut s = StreamOwned::new(
+            c,
+            Tee {
+                sock,
+                seen: Vec::new(),
+            },
+        );
+        while s.conn.is_handshaking() {
+            if let Err(e) = s.conn.complete_io(&mut s.sock) {
+                return Ok(refused("client", conn, offer, &e.to_string()));
+            }
+        }
+        let n = match verify_negotiated(&s.conn, TlsProfile::MgmtTlsV1) {
+            Ok(n) => n,
+            Err(e) => return Ok(refused("client", conn, offer, &e.to_string())),
+        };
+        // The same session against the profile that requires hybrid: a classical session must fail it.
+        let kms = verify_negotiated(&s.conn, TlsProfile::KmsMtlsV1);
+        let kms_refused = kms.is_err();
+        let server_hello = first_record(&s.sock.seen)
+            .map(super::hex)
+            .unwrap_or_default();
+        s.write_all(HELLO).map_err(|e| format!("send HELLO: {e}"))?;
+        let mut buf = [0u8; 13];
+        s.read_exact(&mut buf)
+            .map_err(|e| format!("read echo: {e}"))?;
+        let hello = &buf == HELLO;
+        let check = match kms {
+            Ok(_) => "pass".to_owned(),
+            Err(e) => format!("refused: {}", e.to_string().replace(['"', '\\', '\n'], "'")),
+        };
+        Ok((
+            line(
+                "client",
+                conn,
+                offer,
+                &n,
+                &format!(
+                    ",\"kms_mtls_v1_check\":\"{check}\",\"hello\":{hello},\"server_first_record\":\"{server_hello}\""
+                ),
+            ),
+            Side {
+                passed: true,
+                kx_group: n.kx_group,
+                pq_key_establishment: n.pq_key_establishment,
+                pq_peer_authentication: n.pq_peer_authentication,
+                kms_refused,
+                hello,
+            },
+        ))
+    }
+
+    /// The expectation over the three connections, in [`OFFERS`] order (module doc).
+    pub(crate) fn judge(clients: &[Side], servers: &[Side]) -> bool {
+        let want: [(u16, bool); 3] = [(0x11ec, true), (0x001d, false), (0x0017, false)];
+        clients.len() == want.len()
+            && servers.len() == want.len()
+            && want
+                .iter()
+                .zip(clients.iter().zip(servers))
+                .enumerate()
+                .all(|(i, (&(group, pq), (c, s)))| {
+                    c.passed
+                        && s.passed
+                        && c.hello
+                        && s.hello
+                        && c.kx_group == group
+                        && s.kx_group == group
+                        && c.pq_key_establishment == pq
+                        && s.pq_key_establishment == pq
+                        && !c.pq_peer_authentication
+                        && !s.pq_peer_authentication
+                        && (i == 0 || c.kms_refused)
+                })
+    }
+
+    /// Serves and runs the three connections on `listener` (bound to 127.0.0.1). Returns the lines in connection order
+    /// (client, then server) and the verdict.
+    pub(crate) fn run(listener: TcpListener) -> R<(Vec<String>, bool)> {
+        let port = listener.local_addr().map_err(e2s)?.port();
+        let pki = test_pki(PKI_LABEL)?;
+        let scfg = Arc::new(server_config(&pki)?);
+        let server = std::thread::spawn(move || -> R<Vec<(String, Side)>> {
+            (0..OFFERS.len())
+                .map(|i| serve(&listener, &scfg, i))
+                .collect()
+        });
+        let mut clients = Vec::new();
+        for (i, offer) in OFFERS.iter().enumerate() {
+            let cfg = Arc::new(client_config(&pki, offer)?);
+            clients.push(connect(port, &cfg, i, offer)?);
+        }
+        let servers = server
+            .join()
+            .map_err(|_| "server thread panicked".to_owned())??;
+        let ok = judge(
+            &clients.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
+            &servers.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
+        );
+        let mut lines = Vec::new();
+        for ((cl, _), (sl, _)) in clients.into_iter().zip(servers) {
+            lines.push(cl);
+            lines.push(sl);
+        }
+        Ok((lines, ok))
+    }
+
+    pub(crate) fn main(args: Vec<String>) -> ExitCode {
+        let go = || -> R<bool> {
+            let port = parse_port(&args)?;
+            let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                .map_err(|e| format!("NO DATA: bind 127.0.0.1:{port}: {e}"))?;
+            println!(
+                "{{\"role\":\"server\",\"kind\":\"MgmtGroupSet\",\"listening\":\"127.0.0.1:{port}\",\"accept\":{}}}",
+                OFFERS.len()
+            );
+            let (lines, ok) = run(listener)?;
+            lines.iter().for_each(|l| println!("{l}"));
+            println!(
+                "{{\"role\":\"summary\",\"ct\":\"CT-ID-27\",\"connections\":{},\"expectation_met\":{ok}}}",
+                OFFERS.len()
+            );
+            Ok(ok)
+        };
+        match go() {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(e) => {
+                eprintln!("crypto-probe negotiated-report: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// An independent ServerHello reader (RFC 8446 §4.1.3, §4.2.8): the `key_share` group of the first record.
+        fn server_hello_group(rec: &[u8]) -> Option<u16> {
+            if *rec.first()? != 0x16 || *rec.get(5)? != 0x02 {
+                return None;
+            }
+            let mut i = 5 + 4 + 2 + 32; // record header, handshake header, legacy_version, random
+            let sid = usize::from(*rec.get(i)?);
+            i += 1 + sid + 2 + 1; // session id, cipher_suite, legacy_compression_method
+            let ext_end = i + 2 + usize::from(u16::from_be_bytes([*rec.get(i)?, *rec.get(i + 1)?]));
+            i += 2;
+            while i + 4 <= ext_end {
+                let ty = u16::from_be_bytes([*rec.get(i)?, *rec.get(i + 1)?]);
+                let len = usize::from(u16::from_be_bytes([*rec.get(i + 2)?, *rec.get(i + 3)?]));
+                if ty == 0x0033 {
+                    return Some(u16::from_be_bytes([*rec.get(i + 4)?, *rec.get(i + 5)?]));
+                }
+                i += 4 + len;
+            }
+            None
+        }
+
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+                .collect()
+        }
+
+        fn field<'a>(line: &'a str, key: &str) -> &'a str {
+            let at = line.find(&format!("\"{key}\":")).expect(key) + key.len() + 3;
+            let rest = &line[at..];
+            let rest = rest.strip_prefix('"').unwrap_or(rest);
+            &rest[..rest.find(['"', ',', '}']).expect("end")]
+        }
+
+        /// CT-ID-27 classical half over real loopback TCP: the expectation holds, and the group each client reports
+        /// equals the `key_share` group in the ServerHello it received, read by the parser above (not rustls).
+        #[test]
+        fn ct_id_27_negotiated_report_loopback() {
+            let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            let (lines, ok) = run(l).expect("run");
+            assert!(ok, "{lines:#?}");
+            assert_eq!(lines.len(), 6);
+            for (i, want) in ["0x11ec", "0x001d", "0x0017"].iter().enumerate() {
+                let (c, s) = (&lines[2 * i], &lines[2 * i + 1]);
+                assert_eq!(field(c, "kx_group"), *want, "{c}");
+                assert_eq!(field(s, "kx_group"), *want, "{s}");
+                assert_eq!(field(c, "profile"), "mgmt-tls-v1");
+                let rec = unhex(field(c, "server_first_record"));
+                let wire = server_hello_group(&rec).expect("ServerHello key_share");
+                assert_eq!(format!("0x{wire:04x}"), *want, "wire vs report, conn {i}");
+                assert_eq!(
+                    field(c, "pq_key_establishment"),
+                    if i == 0 { "true" } else { "false" }
+                );
+                if i > 0 {
+                    assert!(field(c, "kms_mtls_v1_check").starts_with("refused"), "{c}");
+                }
+            }
+        }
+
+        /// The verdict is falsifiable: a classical connection reported as PQ, a refused KMS check that did not
+        /// happen, or sides that disagree each fail it.
+        #[test]
+        fn ct_id_27_judge_refuses_wrong_reports() {
+            let side = |g: u16, pq: bool, kms: bool| Side {
+                passed: true,
+                kx_group: g,
+                pq_key_establishment: pq,
+                pq_peer_authentication: false,
+                kms_refused: kms,
+                hello: true,
+            };
+            let good_c = vec![
+                side(0x11ec, true, false),
+                side(0x1d, false, true),
+                side(0x17, false, true),
+            ];
+            let good_s = vec![
+                side(0x11ec, true, false),
+                side(0x1d, false, false),
+                side(0x17, false, false),
+            ];
+            assert!(judge(&good_c, &good_s));
+            let mut c = good_c.clone();
+            c[1].pq_key_establishment = true;
+            assert!(!judge(&c, &good_s), "classical reported as PQ");
+            let mut c = good_c.clone();
+            c[2].kms_refused = false;
+            assert!(
+                !judge(&c, &good_s),
+                "kms-mtls-v1 accepted a classical session"
+            );
+            let mut s = good_s.clone();
+            s[1].kx_group = 0x17;
+            assert!(!judge(&good_c, &s), "sides disagree");
+            let mut c = good_c.clone();
+            c[0].pq_peer_authentication = true;
+            assert!(!judge(&c, &good_s), "ECDSA reported as PQ authentication");
+            assert!(!judge(&good_c[..2], &good_s[..2]), "a missing connection");
         }
     }
 }

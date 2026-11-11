@@ -336,6 +336,11 @@
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
+          "revision": {
+            "description": "The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded; \"r<revision>\" is the next If-Match. Absent on a create's answer",
+            "pattern": "^[1-9][0-9]{0,19}$",
+            "type": "string"
+          },
           "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
         },
         "required": ["installation_id", "operation", "warnings"],
@@ -364,6 +369,145 @@
         "required": ["release", "target_instance", "expected_generation", "desired_state"],
         "type": "object"
       },
+      "InstallationPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/plugin-installations/{installation_id}, v1 (SEAM-17 §3.14.3; S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationPatch`. desired_state is required: enabled or disabled, recorded as the desired state only (the effective state follows the provider unit; the release and its generation are kept); removed is unsupported_feature (the DELETE is not served), any other value validation_failed. release and config are refused unsupported_feature when present",
+        "properties": {
+          "config": {
+            "description": "Refused (unsupported_feature): PCFG configuration is not served"
+          },
+          "desired_state": { "enum": ["enabled", "disabled"], "type": "string" },
+          "release": {
+            "description": "Refused (unsupported_feature): a release change is a new POST at the next generation"
+          }
+        },
+        "type": "object"
+      },
+      "InstallationRemoved": {
+        "additionalProperties": false,
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. An installation that was not running, removed in one host-journal batch with its audit record; no operation (nothing in the runtime changed). prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "prior_state": {
+            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "type": "string"
+          },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state": { "enum": ["removed"], "type": "string" },
+          "state_reason": { "enum": ["release_kept_reclaim_pending"], "type": "string" },
+          "teardown": { "enum": ["drain", "cancel"], "type": "string" },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": [
+          "installation_id",
+          "state",
+          "prior_state",
+          "teardown",
+          "state_reason",
+          "revision",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "InstallationRevoked": {
+        "additionalProperties": false,
+        "description": "The 202 of POST /v1/system/plugin-installations/{installation_id}/revoke (code first): nv-stx-mgmt-api `installation::InstallationRevoked`. The installation, revoked in one host-journal batch with its plugin_installation operation (already succeeded) and its audit record; prior_state is the effective state read in the revoking transaction; revocation_floor the floor its 0x8032 record holds (SEAM-16 §3.3 RevocationFloor)",
+        "properties": {
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
+          "prior_state": {
+            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "type": "string"
+          },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "revocation_floor": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "state": { "enum": ["revoked"], "type": "string" },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": [
+          "installation_id",
+          "state",
+          "prior_state",
+          "revocation_floor",
+          "operation",
+          "revision",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "InstallationView": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "properties": {
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "dep_code": {
+            "description": "failed only: the registered SEAM-20 code name that failed it",
+            "type": "string"
+          },
+          "desired_state": {
+            "description": "removed once the installation is removed (S2.2 task 5d-a)",
+            "enum": ["enabled", "disabled", "removed"],
+            "type": "string"
+          },
+          "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "reason": {
+            "description": "A revoked installation's reason, exactly as its revoke received it (0x8032 key 25: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character); absent otherwise, and after its removal",
+            "minLength": 1,
+            "type": "string"
+          },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "revocation_floor": {
+            "description": "A revoked installation's revocation floor (0x8032 key 7, kept by its removal too): a release of its scope installs again only at a manifest security_version at or above it; absent otherwise",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "type": "string"
+          },
+          "state": {
+            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "type": "string"
+          },
+          "state_reason": {
+            "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)",
+            "enum": ["pending_unit_edge", "release_kept_reclaim_pending"],
+            "type": "string"
+          },
+          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+        },
+        "required": [
+          "installation_id",
+          "target_instance",
+          "artifact_digest",
+          "generation",
+          "state",
+          "desired_state",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "InventoryClaim": {
+        "description": "A claimed inventory value's claim (SEAM-11 §3.5; SEAM-02 §3.7 ClaimClass text form): source is agent_probe:<probe> or operator_inventory:<import id>; observed_at carries the observing boot's 16-byte identity as hex, monotonic nanoseconds and an advisory wall clock in Unix milliseconds (null when not recorded), each u64 a decimal string",
+        "properties": {
+          "class": {
+            "enum": ["hardware_measured", "administrator_authorized", "runtime_observed"],
+            "type": "string"
+          },
+          "observed_at": {
+            "properties": {
+              "boot_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+              "monotonic_ns": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "wall_clock_advisory": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": ["string", "null"] }
+            },
+            "required": ["boot_id", "monotonic_ns", "wall_clock_advisory"],
+            "type": "object"
+          },
+          "source": {
+            "pattern": "^(agent_probe:[a-z0-9-]+|operator_inventory:(0|[1-9][0-9]{0,19}))$",
+            "type": "string"
+          }
+        },
+        "required": ["class", "source", "observed_at"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -373,6 +517,27 @@
           "key_id": { "type": "string" }
         },
         "required": ["key_id", "alg", "fingerprint"],
+        "type": "object"
+      },
+      "LogRecordList": {
+        "description": "GET /v1/system/logs (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1): nv-stx-mgmt-api `logs::LogListView`. One page of the node agent's own nvstx.log.v1 records, oldest first (the rotated file, then the current one). Each item is a stored record exactly as the agent's sink wrote it (already through SEAM-18's encoder and its deny-by-default sensitivity filter): never re-rendered, no member added. next_cursor is null when no further record matched at the time of reading; skipped counts the stored lines in the page's range that are not nvstx.log.v1 JSON objects (never served). A response view: clients ignore members they do not know",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "items": {
+            "items": {
+              "description": "A stored SEAM-18 nvstx.log.v1 record (schema, ts, clk, mono_ns, sev, scope, svc, boot, msg, f, origin, ...), as written",
+              "properties": { "schema": { "enum": ["nvstx.log.v1"], "type": "string" } },
+              "required": ["schema"],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "next_cursor": { "type": ["string", "null"] },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "skipped": { "minimum": 0, "type": "integer" }
+        },
+        "required": ["node_id", "authority_scope", "items", "next_cursor", "skipped"],
         "type": "object"
       },
       "LoginRequest": {
@@ -405,6 +570,18 @@
           "session": { "$ref": "#/components/schemas/SessionView" }
         },
         "required": ["principal_id", "login", "audience", "roles", "session"],
+        "type": "object"
+      },
+      "NodeConfigExport": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present and null in v1 (no document applied; the typed document arrives with apply). Never carries a secret value: certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "document": { "type": "null" },
+          "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["node_id", "authority_scope", "generation", "document"],
         "type": "object"
       },
       "NodeConfigView": {
@@ -454,6 +631,98 @@
           "verification_policy",
           "footprint"
         ],
+        "type": "object"
+      },
+      "NodeInventory": {
+        "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",
+        "properties": {
+          "agent_build": { "type": "string" },
+          "content_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "dpu": {
+            "properties": {
+              "claim": { "$ref": "#/components/schemas/InventoryClaim" },
+              "dpu_class": {
+                "enum": ["bf3_dpu", "bf4_dpu", "vera_bf4_stx_processor", "unknown"],
+                "type": "string"
+              },
+              "execution_mode": { "enum": ["dpu", "nic_mode", "unknown"], "type": "string" },
+              "firmware": { "type": "string" },
+              "part_number": { "type": "string" },
+              "psid": { "type": "string" }
+            },
+            "required": ["part_number", "psid", "firmware", "execution_mode", "dpu_class", "claim"],
+            "type": ["object", "null"]
+          },
+          "host": {
+            "properties": {
+              "bsp_release": { "type": "string" },
+              "cpu": { "type": "string" },
+              "kernel": { "type": "string" },
+              "machine": { "type": "string" },
+              "memory_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "os": { "type": "string" }
+            },
+            "required": ["os", "kernel", "bsp_release", "cpu", "memory_bytes", "machine"],
+            "type": "object"
+          },
+          "host_class": {
+            "properties": {
+              "claim": { "$ref": "#/components/schemas/InventoryClaim" },
+              "value": { "enum": ["generic-x86_64-nvme", "generic-aarch64-nvme"], "type": "string" }
+            },
+            "required": ["value", "claim"],
+            "type": ["object", "null"]
+          },
+          "nics": {
+            "items": {
+              "properties": {
+                "claim": { "$ref": "#/components/schemas/InventoryClaim" },
+                "kind": {
+                  "enum": ["uplink", "host_pf", "sub_function", "management", "rshim", "other"],
+                  "type": "string"
+                },
+                "name": { "minLength": 1, "type": "string" }
+              },
+              "required": ["name", "kind", "claim"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "report_seq": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "schema": { "enum": ["nv-stx.top.node-inventory-report/1"], "type": "string" }
+        },
+        "required": [
+          "schema",
+          "node_id",
+          "report_seq",
+          "agent_build",
+          "host",
+          "dpu",
+          "host_class",
+          "nics",
+          "content_digest"
+        ],
+        "type": "object"
+      },
+      "NodeReservations": {
+        "description": "GET /v1/system/nodes/{node_id}/reservations (SEAM-17 §3.12 node routes, self only; view v1): nv-stx-mgmt-api `reservations::NodeReservationsView`. staging.budget_bytes is the staging budget the agent enforces (resource-policy's enforced.staging_budget_bytes); staging.reserved_bytes is the sum of total_size over the upload sessions the reserve check counts (the same sum it enforces), staging.sessions how many sessions that is. Byte counts are decimal strings. Node-wide: no upload ID, principal or name. A response view: clients ignore members they do not know",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "staging": {
+            "properties": {
+              "budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+              "reserved_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "sessions": { "minimum": 0, "type": "integer" }
+            },
+            "required": ["budget_bytes", "reserved_bytes", "sessions"],
+            "type": "object"
+          }
+        },
+        "required": ["node_id", "authority_scope", "staging"],
         "type": "object"
       },
       "NodeResourceOwnership": {
@@ -1098,6 +1367,16 @@
         "required": ["package_id", "release_id", "version"],
         "type": "object"
       },
+      "RevokeRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/plugin-installations/{installation_id}/revoke, v1 (SEAM-17 §3.14.3 RevokeRequest; code first): nv-stx-mgmt-api `installation::RevokeRequest`. reason is required: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key (a PEM line, an nvx1 token prefix, or a word of 43 or more base64 or base64url characters), stored exactly as received in the 0x8032 record and never in the audit stream; otherwise validation_failed naming reason. mode is drain (the default) or cancel, the removal's teardown words; anything else is validation_failed naming mode. It is recorded in the audit details and has no other effect yet (no provider unit is stopped). Unknown members are refused, deadline_s among them, and so is a mode that is not a string",
+        "properties": {
+          "mode": { "enum": ["drain", "cancel"], "type": "string" },
+          "reason": { "minLength": 1, "type": "string" }
+        },
+        "required": ["reason"],
+        "type": "object"
+      },
       "SearchPage": {
         "description": "One page of POST /v1/search in key order: nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
         "properties": {
@@ -1182,6 +1461,60 @@
           "policy_generation",
           "restricted_host_maintenance"
         ],
+        "type": "object"
+      },
+      "SupportBundle": {
+        "description": "POST /v1/system/support-bundles (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21 Support bundles; SupportBundle v1, owner ruling G2-R5): nv-stx-mgmt-api `support_bundle::SupportBundleView`. manifest has one entry per file, in the order node.json, readiness.json, inventory.json, logs.json; files holds the present ones. bytes and sha256 (64 lowercase hex) are over the file's compact JSON exactly as emitted under files. A file whose source is unavailable is absent from files, and its entry has unavailable true, bytes 0 and no sha256. logs.json is an array of at most 500 stored nvstx.log.v1 records, oldest first; the whole body is at most 1 MiB. No audit records, configuration, secrets or namespace data. A response view: clients ignore members they do not know",
+        "properties": {
+          "created_at": { "format": "date-time", "type": "string" },
+          "files": {
+            "properties": {
+              "inventory.json": { "$ref": "#/components/schemas/NodeInventory" },
+              "logs.json": {
+                "items": {
+                  "properties": { "schema": { "enum": ["nvstx.log.v1"], "type": "string" } },
+                  "required": ["schema"],
+                  "type": "object"
+                },
+                "maxItems": 500,
+                "type": "array"
+              },
+              "node.json": { "$ref": "#/components/schemas/NodeView" },
+              "readiness.json": {
+                "description": "The GET /v1/readiness body (schemas/openapi/readiness.v1.schema.json)",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "manifest": {
+            "items": {
+              "properties": {
+                "bytes": { "maximum": 1048576, "minimum": 0, "type": "integer" },
+                "name": {
+                  "enum": ["node.json", "readiness.json", "inventory.json", "logs.json"],
+                  "type": "string"
+                },
+                "sensitivity": { "enum": ["system"], "type": "string" },
+                "sha256": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+                "unavailable": { "enum": [true], "type": "boolean" }
+              },
+              "required": ["name", "sensitivity", "bytes"],
+              "type": "object"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["node_id", "created_at", "manifest", "files"],
+        "type": "object"
+      },
+      "SupportBundleRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/support-bundles (owner ruling G2-R4): the body is empty or exactly {}; any member is 422 validation_failed",
+        "maxProperties": 0,
         "type": "object"
       },
       "SystemHealth": {
@@ -1711,6 +2044,37 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/events": {
+      "get": {
+        "operationId": "events.subscribe",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "The event stream (text/event-stream)" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Server-sent events of the node's administrative events (SEAM-17 §3.12 Evidence row, L3081; owner rulings G1-R6..R9), text/event-stream: each event is one J1 audit record /v1/system/audit serves, in the same projection: id the record's audit position (decimal), event audit, data the same JSON item the audit list serves. Last-Event-ID resumes after that position; absent, the stream starts from now (new records only). A position the node does not hold, or a malformed one, gets exactly one event reset with data {} first, then the stream from the oldest retained record. The node polls at most once per second, sends a ': hb' comment every 15 s and closes the stream after at most 300 s (reconnect with Last-Event-ID). Authorization is re-evaluated before every write: an expired or revoked session or a lost node.admin ends the stream. At most 4 streams per agent; another is 503 ERR_RESERVE_EXHAUSTED. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:events.subscribe",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/health": {
       "get": {
         "operationId": "discovery.health.get",
@@ -1825,10 +2189,11 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
+        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404. Over the console channel (group observe; S2.2 task 5b) a binding sees only the operations its own console delegate initiated, never a node administrator's or another binding's (the same concealed 404)",
         "x-nv-stx-action": "mgmt:operations.get",
         "x-nv-stx-authority": ["node"],
-        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
@@ -2094,6 +2459,34 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/config/export": {
+      "post": {
+        "operationId": "system.config.export",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeConfigExport" } }
+            },
+            "description": "NodeConfigExport v1"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's desired configuration as a redacted document (SEAM-17 §3.22; export v1): node_id, authority_scope, generation \"0\" and document null while no desired document has been applied. Never carries a secret value; with the typed document, certificates stay references and secret fields are replaced by their references (INV-MGT-13). Takes no body (empty or {}; any other body is 422 MGT_FIELD_INVALID) and has no side effect. Needs an unrestricted node.admin session; an unreadable account store is 503",
+        "x-nv-stx-action": "mgmt:system.config.export",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/console-bindings": {
       "post": {
         "operationId": "system.console_bindings.create",
@@ -2233,6 +2626,50 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/logs": {
+      "get": {
+        "operationId": "system.logs.list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": { "default": 100, "maximum": 500, "minimum": 1, "type": "integer" }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LogRecordList" } }
+            },
+            "description": "One page of the node agent's log records"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node agent's own nvstx.log.v1 records (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1, owner rulings G1-R3..R5), oldest first: the rotated file, then the current one (at most 4 MiB together). Each item is a stored record exactly as written, already through SEAM-18's encoder and its deny-by-default sensitivity filter: never re-rendered, no member added. A stored line that is not a nvstx.log.v1 JSON object is never served, only counted in skipped. Query: page_size 1..=500 (default 100) and cursor as for /v1/system/audit, plus min_level (error, warn or info; absent serves every record); any other parameter or value is 422 validation_failed, never clamped. A cursor that does not decode, has the wrong version, is bound to another principal, node, filter or file, or names a position rotated away is 400 MGT_INVALID_CURSOR, identically, never a silent skip. Needs an unrestricted node.admin session; an unreadable log directory is 503, never an empty list",
+        "x-nv-stx-action": "mgmt:system.logs.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/metrics": {
       "get": {
         "operationId": "system.metrics.get",
@@ -2284,6 +2721,80 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/inventory": {
+      "get": {
+        "operationId": "system.nodes.inventory.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeInventory" } }
+            },
+            "description": "The node's inventory report"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's inventory report (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner rulings G2-R1..R3): built only by the topology crate's report builder (bluefield) or generic-host builder from the agent's one startup probe snapshot and its startup MemTotal and interface-name probes (nothing is probed at request time, SEAM-11 INV-TOP-43), and passing the report's own validation. schema, node_id, report_seq (the host journal's committed head at startup, a decimal string), agent_build, host, dpu (bluefield) or host_class (generic-host), the other null, nics, each claimed value with its claim {class, source, observed_at}, and content_digest sha256:<hex> of the report's canonical body. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no startup facts held, or a report that fails validation, is 503, never a partial report. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.inventory.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/reservations": {
+      "get": {
+        "operationId": "system.nodes.reservations.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeReservations" } }
+            },
+            "description": "The node's staging budget and reservations"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's package staging reservations (SEAM-17 §3.12 node routes, self only; view v1, owner rulings G1-R1/R2): staging.budget_bytes is the staging budget the agent enforces (the value resource-policy shows under enforced.staging_budget_bytes), staging.reserved_bytes the sum of total_size over the upload sessions the reserve check counts (the same sum it enforces) and staging.sessions how many sessions that sum covers; byte counts are decimal strings. Node-wide: no upload ID, principal or name. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never zeros. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.reservations.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -2666,6 +3177,257 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/plugin-installations/{installation_id}": {
+      "delete": {
+        "operationId": "system.plugin_installations.delete",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationRemoved" } }
+            },
+            "description": "Removed (or the replay of the same key): the installation, its prior state, the teardown mode, the kept release files and the plugin-change warning"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Remove an installation that is not running (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). Removable: a failed installation, or one whose desired state is disabled with no provider session from its release; anything else (active and enabled, activating or pending, waiting for its dependencies, revoked, a live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record and ext.installation.removed (action 76), before the answer. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.delete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "get": {
+        "operationId": "system.plugin_installations.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationView" } }
+            },
+            "description": "The installation",
+            "headers": {
+              "ETag": {
+                "description": "the installation's revision, `\"r<n>\"`, the If-Match of `PATCH /v1/system/plugin-installations/{installation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it, and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 1, "name": "observe" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "system.plugin_installations.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/InstallationPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationAccepted" } }
+            },
+            "description": "Recorded (or the replay of the same key and body, or the no-op of the desired state it already has): the installation ID, the plugin_installation operation that set that desired state, the plugin-change warning and the installation's revision",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Record an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; ADMIN §3 L103; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). Only the desired state is recorded: the effective state (activating, active, failed, removed, revoked) follows the provider unit and is never changed here (the unit edge is a later slice). If-Match is required: the installation's revision as its ETag, \"r<n>\" with n the number of its 0x8032 records (GET /v1/system/plugin-installations/{installation_id}); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. While an install of the installation is pending (activating, or its operation not terminal) the PATCH is 409 DEP_GENERATION_CONFLICT. disabled is gated by nothing else (authorization, If-Match and Idempotency-Key only): any state, except a revoked installation whose record carries its revoke reason (0x8032 payload version 4, which holds no desired state: 403 DEP_ARTIFACT_REVOKED, nothing journalled). enabled is refused on a revoked installation (403 DEP_ARTIFACT_REVOKED), on a failed one (501 ERR_UNSUPPORTED: the retry edge is a later slice), on a removed or replaced one (ERR_FAILED_PREREQUISITE), and needs its pinned release still staged (ERR_FAILED_PREREQUISITE) and eligible under the node's mode (DEP_DEV_ONLY_ARTIFACT); it keeps the release and its generation. The desired state it already has is an idempotent no-op that journals nothing and answers the operation that set it with the current revision. Otherwise one host-journal batch (the 0x8032 record with the new desired state, payload version 2 when disabled; the plugin_installation operation already succeeded; ext.installation.disabled or ext.installation.enabled, action 74) before the 202, whose revision is the next If-Match. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that created the installation (another binding's is the concealed 404)",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.update",
+        "x-nv-stx-async": "plugin_installation",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/plugin-installations/{installation_id}/revoke": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "installation_id",
+          "required": true,
+          "schema": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.plugin_installations.revoke",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RevokeRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/InstallationRevoked" } }
+            },
+            "description": "Revoked (or the replay of the same key and body): the installation, state revoked, its prior state, the revocation floor, the plugin_installation operation, the installation's revision and the plugin-change warning",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Revoke an active installation (SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 Active -> Revoked and §3.3 RevocationFloor; code first). v1 body RevokeRequest: reason required (1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key; otherwise 422 MGT_FIELD_INVALID naming reason), mode drain (default) or cancel (otherwise 422 naming mode; recorded in the audit details only: no provider unit is stopped yet); unknown members (deadline_s among them) are 422. No If-Match; Idempotency-Key required, replayed from the journal (the same key with the same reason and mode on the same installation answers the first revoke and writes nothing; any other use is ERR_IDEMPOTENCY_KEY_REUSED). A release whose kept manifest has no readable security_version is refused 422 DEP_MANIFEST_UNKNOWN_REQUIRED with nothing journalled (no floor is guessed). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or a removed ID is the same concealed 404). Revocable: an active installation (desired enabled or disabled) with nothing pending; activating or pending, failed, or already revoked is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. The revocation floor is the revoked release's manifest security_version + 1, raised to the highest floor already recorded for the installation's instance or the release's package and never lowered. One host-journal batch (the 0x8032 version-4 revoked record with the floor as key 7 and the reason as key 25, the plugin_installation operation already succeeded, ext.installation.revoked action 77 with the mode and never the reason) before the 202. A later create of a release in that scope (the same instance, or the same package name) below the floor is 403 DEP_ROLLBACK_REFUSED, after removal too; the revoked digest itself stays 403 DEP_ARTIFACT_REVOKED, and the revoked installation takes no desired-state change (403 DEP_ARTIFACT_REVOKED). GET shows the reason and the floor. The provider unit is not stopped by this slice (the unit edge is a later slice)",
+        "x-nv-stx-action": "mgmt:system.plugin_installations.revoke",
+        "x-nv-stx-async": "plugin_installation",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/plugin-packages/staged/{artifact_digest}": {
+      "delete": {
+        "operationId": "system.plugin_packages.staged.delete",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "Removed (or the replay of the same key)" },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Remove a staged artifact no installation references and reclaim its staged tree (SEAM-16 §3.7.1 Staged -> [*]; DIST §4 L119; S2.2 task 5c, code first). No body and no If-Match; Idempotency-Key required (the same key replays the 204, the key used for another digest is ERR_IDEMPOTENCY_KEY_REUSED). An installation in any state but removed that pins the digest (revoked and failed included), or an upload of the same digest still open, is 409 EXT_PACKAGE_REFERENCED, journalling nothing and keeping the tree; the check and the removal are one host-journal lock. Otherwise one host-journal batch (the 0x8030 record, payload version 2, state removed, with the remover and the key; ext.package.staged_removed, action 75) before the tree is removed and the 204. A re-upload of the same artifact stages it again. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that uploaded it: ownership is checked before the artifact is looked up, and another binding's or a node administrator's artifact, an unknown or a malformed digest is the same concealed 404 (INV-MGT-09)",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.staged.delete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": true,
+        "x-nv-stx-channel-group": { "code": 3, "name": "installations" },
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "artifact_digest",
+          "required": true,
+          "schema": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/system/plugin-packages/uploads": {
       "post": {
         "operationId": "system.plugin_packages.uploads.create",
@@ -2895,6 +3657,42 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/support-bundles": {
+      "post": {
+        "operationId": "system.support_bundles.create",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SupportBundleRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SupportBundle" } }
+            },
+            "description": "The support bundle"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A node-local support bundle, built now and answered synchronously (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21 Support bundles; SupportBundle v1, owner rulings G2-R4/R5; interim deviation from §3.6's asynchronous OperationKind::SupportBundle: the node-local bundle is small and bounded, the asynchronous form and SupportBundleId minting come with larger content). It changes no state: no Idempotency-Key, no audit record. The request body is empty or exactly {}; anything else is 422 validation_failed. The bundle is {node_id, created_at, manifest, files}: files node.json (the GET node view), readiness.json (the node readiness), inventory.json (the inventory view; when that route would answer 503 the file is absent and its manifest entry says unavailable true, bytes 0, no sha256) and logs.json (the newest stored nvstx.log.v1 records the logs route serves, oldest first, at most 500, trimmed oldest-first so the bundle stays at most 1 MiB). Every manifest entry is sensitivity system (SEAM-18 §3.2 S1) with bytes and sha256 over the file's compact JSON exactly as emitted under files. No audit records, configuration, secrets or namespace data. Needs an unrestricted node.admin session; an unreadable log directory is 503",
+        "x-nv-stx-action": "mgmt:system.support_bundles.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/trust": {
       "get": {
         "operationId": "system.trust.get",
@@ -3042,7 +3840,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one 0x8041 planned record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
+        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one host-journal batch of the 0x8041 planned record and its dep.upgrade.planned audit record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
         "x-nv-stx-action": "mgmt:system.upgrades.create",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
@@ -3130,7 +3928,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one 0x8041 started record and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
+        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one host-journal batch of the 0x8041 started record and its dep.upgrade.started audit record, and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
         "x-nv-stx-action": "mgmt:system.upgrades.start",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,

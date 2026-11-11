@@ -306,6 +306,10 @@ pub(crate) fn event_view_on(position: u64, e: &AuditEvent, node: &[u8; 16]) -> A
                     "node_session" => id_text!(CredentialId, &t.resource_id),
                     TARGET_KIND_NODE => id_text!(NodeId, &t.resource_id),
                     "console_binding" => id_text!(ConsoleBindingId, &t.resource_id),
+                    // WP-D0-10 task 2: a core upgrade is named by its OperationId (op_)
+                    crate::mgmt::upgrade_audit::RESOURCE_KIND => {
+                        id_text!(OperationId, &t.resource_id)
+                    }
                     _ => (!t.resource_id.is_empty()).then(|| hex(&t.resource_id)),
                 },
                 kind,

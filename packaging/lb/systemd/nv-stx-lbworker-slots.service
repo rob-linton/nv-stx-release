@@ -1,0 +1,43 @@
+# lb release: /usr/local/lib/systemd/system/nv-stx-lbworker-slots.service (SEAM-19 §3.4; S2.7, SEAM-16 OD-EXT-04 (a);
+# the SEAM-19 owner's ruling of 10 November 2026: each data-service release writes its own range's records).
+# A root oneshot at boot that writes the static NSS records of the 4,096 lb worker slots [1065536, 1069631], and only
+# those, into /run/userdb, so systemd can resolve nvstx-lbworker@<uid>.service's User=/Group=. The generator is
+# storage's source, installed by the lb release at /usr/lib/nv-stx/lb/libexec/nv-stx-worker-slots-userdb. Its file
+# set is disjoint from storage's nv-stx-worker-slots.service, so an lb-only card gets exactly its records and a
+# combined card needs no ordering between the two. nv-stx-lb.service carries Requires= and After= on this unit
+# (SEAM-19). nv-stx-lb, its launcher and its workers never write a record. Installed and enabled with the lb release.
+[Unit]
+Description=nv-stx lb worker slot NSS records (/run/userdb)
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=nv-stx-lb.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/nv-stx/lb/libexec/nv-stx-worker-slots-userdb lb
+# /run/userdb, root:root 0755, kept after the unit stops; nothing else in the file system is writable
+RuntimeDirectory=userdb
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+# root owns /run/userdb, so writing it needs no capability
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0022
+# counted like every nv-stx unit (§3.5); with PrivateNetwork=yes it should read zero
+IPAccounting=yes
+
+[Install]
+WantedBy=multi-user.target
