@@ -53,6 +53,8 @@ pub fn runs(rec: &InstallationRecord) -> bool {
         floor: _,
         desired,
         removal: _,
+        // #1909's revoke reason is audit text; it never decides whether an instance runs
+        reason: _,
     } = rec;
     *state == InstallationState::Active && *desired == DesiredState::Enabled
 }
@@ -332,6 +334,7 @@ mod tests {
             floor: (state == InstallationState::Revoked).then_some(1),
             desired: DesiredState::Enabled,
             removal: None,
+            reason: None,
         }
     }
 

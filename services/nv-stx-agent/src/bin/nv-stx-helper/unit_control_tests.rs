@@ -408,6 +408,7 @@ fn record_of(
         floor: (state == InstallationState::Revoked).then_some(generation),
         desired: irec::DesiredState::Enabled,
         removal: None,
+        reason: None,
     }
 }
 
