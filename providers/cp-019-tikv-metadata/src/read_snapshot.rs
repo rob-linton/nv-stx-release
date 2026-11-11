@@ -104,7 +104,6 @@ pub(crate) async fn open<Src: SnapshotSource>(
 /// # Errors
 /// As [`open`] with `at = None`: `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's
 /// deadline (now); `MD_AUTHORITY_UNAVAILABLE` for a timestamp of 0.
-#[cfg(feature = "bed-config-source")]
 pub(crate) fn scoped_from_open<S: PolicySnapshot>(
     raw: S,
     ts: u64,

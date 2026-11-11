@@ -151,8 +151,11 @@ fn code_ok(code: &str) -> bool {
 }
 
 /// Unicode General_Category=Cf (format characters: bidi controls, joiners, soft hyphen, tags, ...), all 170 code
-/// points in 21 ranges, generated from Python `unicodedata` (Unicode 16.0.0), not typed by hand.
-fn is_format_char(c: char) -> bool {
+/// points in 21 ranges, generated from Python `unicodedata` (Unicode 16.0.0), not typed by hand. Public so that
+/// nv-stx-agent's tests can hold `nv_stx_config::installation_record::is_format_char` (the L1 copy the `0x8032` key 25
+/// rule uses) equal to it over every `char`.
+#[must_use]
+pub fn is_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
