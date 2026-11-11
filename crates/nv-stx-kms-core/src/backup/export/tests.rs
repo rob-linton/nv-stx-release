@@ -45,7 +45,7 @@ use crate::state::records::{
     AuthorityRecord, KeyClass, KeyMaterialRef, NamespaceKeyDomainRecord, OfficerPolicy,
     RevocationClass, RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
 };
-use crate::state::store::{EntryContext, LineageCreate, VersionCreate, ViewContext};
+use crate::state::store::{DomainCustody, EntryContext, LineageCreate, VersionCreate, ViewContext};
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -140,15 +140,71 @@ pub(crate) struct Product {
     ausk_scalar: Zeroizing<Vec<u8>>,
     pub(crate) applied: AuthorityStamp,
     pub(crate) namespaces: Vec<NsFacts>,
+    /// The `local-software` namespace of a [`genesis_software`] product.
+    pub(crate) software: Option<SoftwareNs>,
 }
 
 pub(crate) fn genesis(tag: &str, k: u8, n: u8) -> Product {
-    genesis_with_store_floor(tag, k, n, 1)
+    genesis_full(tag, k, n, 1, false)
+}
+
+/// [`genesis`] with its object-record namespace in `local-software` custody (S4.14 CP-022): the domain is created with
+/// its roots under the genesis ARR, and its lineage has v1 (revoked), v2 (`DecryptOnly`) and v3 (`Active`), each a
+/// fresh KEK wrapped under the NRK. The KEKs are kept in [`Product::software`] for the restore oracle.
+pub(crate) fn genesis_software(tag: &str, k: u8, n: u8) -> Product {
+    genesis_full(tag, k, n, 1, true)
 }
 
 /// A genesis whose store (Meta and `AuthorityRecord`) carries release floor `nv-stx-kms@store_floor`; the unseal
 /// manifest's floor stays `nv-stx-kms@1`.
 fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Product {
+    genesis_full(tag, k, n, store_floor, false)
+}
+
+/// The `local-software` namespace of a [`genesis_software`] product: its scope, lineage and the plain KEK of each
+/// version (test-only copies, the oracle).
+pub(crate) struct SoftwareNs {
+    pub(crate) scope: NamespaceScope,
+    pub(crate) key_id: KeyId,
+    pub(crate) keks: Vec<Zeroizing<[u8; KEY_LEN]>>,
+}
+
+/// The NRK of `d`, opened from its family-0x15 record with ARR (the export test's own unwrap, contexts built here).
+fn genesis_nrk(store: &Store, arr: &[u8; KEY_LEN], d: &NamespaceKeyDomainRecord) -> [u8; KEY_LEN] {
+    let rec = store.namespace_roots_record(&d.scope, 1).unwrap().unwrap();
+    let authority_id = Id16(*d.nrk.authority().as_bytes());
+    let ectx = EscrowContext {
+        authority_id,
+        authority_epoch: 1,
+        secret: EscrowSecret::Nsk {
+            tenant_id: Id16(*d.scope.tenant.as_bytes()),
+            namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        },
+        recovery_generation: 1,
+    };
+    let nsk: [u8; KEY_LEN] = crate::hierarchy::kwp_ctx_v1_unwrap(arr, &ectx, &rec.nsk.wrapped)
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let sctx = crate::hierarchy::SealContext {
+        authority_id,
+        tenant_id: Id16(*d.scope.tenant.as_bytes()),
+        namespace_id: Id16(*d.scope.namespace.as_bytes()),
+        hierarchy_id: Id16(*d.hierarchy_id.as_bytes()),
+        key_class: 3,
+        key_id: Id16(*d.nrk.key_id().as_bytes()),
+        key_version: d.nrk.version().get(),
+        recovery_generation: 1,
+    };
+    crate::hierarchy::kwp_ctx_v1_unwrap(&nsk, &sctx, &rec.nrk_sealed)
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap()
+}
+
+fn genesis_full(tag: &str, k: u8, n: u8, store_floor: u32, with_roots: bool) -> Product {
     let rng = SystemRandom::new();
     let dir = TempDir::new(tag);
     let (arr, sek, canary) = (rand32(&rng), rand32(&rng), rand32(&rng));
@@ -283,6 +339,7 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
     // Two namespaces: one with a security domain and an object-record lineage rotated once with v1 revoked; one
     // with no security domain and a namespace-wide metadata-value lineage.
     let mut namespaces = Vec::new();
+    let mut software_ns = None;
     for (sd, purpose) in [
         (
             Some(SecurityDomainId::from_bytes(rand16(&rng)).unwrap()),
@@ -304,27 +361,31 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
             )
         };
         let e = next();
-        store
-            .ensure_domain(
-                &e,
-                &NamespaceKeyDomainRecord {
-                    scope,
-                    hierarchy_id: KeyHierarchyId::from_bytes(rand16(&rng)).unwrap(),
-                    state: DomainState::Active,
-                    custody: profile("kms-custody-colocated-dev"),
-                    required_transport: profile("hybrid-kms"),
-                    revocation_class: RevocationClass::Standard,
-                    recovery_generation: RecoveryGeneration::new(1).unwrap(),
-                    nrk: kref(rand16(&rng)),
-                    nrsk: kref(rand16(&rng)),
-                    security_domains: sd.into_iter().collect::<BTreeSet<_>>(),
-                    provider,
-                    restore: None,
-                    created: e.audit,
-                    state_stamp: e.stamp,
-                },
-            )
-            .unwrap();
+        let domain_rec = NamespaceKeyDomainRecord {
+            scope,
+            hierarchy_id: KeyHierarchyId::from_bytes(rand16(&rng)).unwrap(),
+            state: DomainState::Active,
+            custody: profile("kms-custody-colocated-dev"),
+            required_transport: profile("hybrid-kms"),
+            revocation_class: RevocationClass::Standard,
+            recovery_generation: RecoveryGeneration::new(1).unwrap(),
+            nrk: kref(rand16(&rng)),
+            nrsk: kref(rand16(&rng)),
+            security_domains: sd.into_iter().collect::<BTreeSet<_>>(),
+            provider,
+            restore: None,
+            created: e.audit,
+            state_stamp: e.stamp,
+        };
+        // the object-record namespace of a software genesis holds roots (S4.14 CP-022)
+        let roots = with_roots && sd.is_some();
+        let custody = if roots {
+            DomainCustody::LocalSoftware { arr: Some(&*arr) }
+        } else {
+            DomainCustody::DecisionOnly
+        };
+        assert!(store.ensure_key_domain(&e, &domain_rec, custody).unwrap());
+        let nrk = roots.then(|| genesis_nrk(&store, &arr, &domain_rec));
         let key_id = KeyId::from_bytes(rand16(&rng)).unwrap();
         let domain = KeyDomain::new(scope, sd, purpose).unwrap();
         store
@@ -348,6 +409,52 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
             wrapped_under: None,
             export_permitted: false,
         };
+        if let Some(root) = nrk {
+            // v1..v3, each a fresh KEK wrapped under the NRK; v1 revoked, v2 DecryptOnly, v3 Active
+            let mut keks = Vec::new();
+            for v in 1..=3u64 {
+                let kek = rand32(&rng);
+                let kref_v = KeyRef::new(authority, domain, key_id, KeyVersion::new(v).unwrap());
+                let ctx = crate::custody::kek_wrap_context(&kref_v, &domain_rec.nrk);
+                let c = VersionCreate {
+                    material: KeyMaterialRef::Software {
+                        blob: kwp_ctx_v1_wrap(&root, &ctx, kek.as_slice()).unwrap(),
+                    },
+                    wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                    wrapped_under: Some(domain_rec.nrk),
+                    export_permitted: false,
+                };
+                store.add_version(&next(), &scope, &key_id, &c).unwrap();
+                keks.push(kek);
+            }
+            store
+                .transition_version(
+                    &next(),
+                    &scope,
+                    &key_id,
+                    KeyVersion::new(1).unwrap(),
+                    KeyVersionState::Revoked,
+                    Some(RevocationReason::KeyCompromised),
+                )
+                .unwrap();
+            software_ns = Some(SoftwareNs {
+                scope,
+                key_id,
+                keks,
+            });
+            namespaces.push(NsFacts {
+                scope,
+                sd,
+                key_id,
+                purpose,
+                states: vec![
+                    KeyVersionState::Revoked,
+                    KeyVersionState::DecryptOnly,
+                    KeyVersionState::Active,
+                ],
+            });
+            continue;
+        }
         store
             .add_version(&next(), &scope, &key_id, &version())
             .unwrap();
@@ -393,6 +500,7 @@ fn genesis_with_store_floor(tag: &str, k: u8, n: u8, store_floor: u32) -> Produc
         ausk_scalar,
         applied,
         namespaces,
+        software: software_ns,
     }
 }
 
