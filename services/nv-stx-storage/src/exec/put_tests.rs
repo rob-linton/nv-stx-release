@@ -6342,6 +6342,8 @@ mod bed_rerun {
                         commit_id: tid(0x65),
                         handoff_event_id: tid(0x66),
                         now_ns: 0,
+                        // no built-in index: no object.version-deleted event (main's S4.2 (h) field)
+                        removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
                         withdraw: &[],
@@ -6571,6 +6573,8 @@ mod bed_rerun {
                         commit_id: commit,
                         handoff_event_id: tid(0x66),
                         now_ns: 0,
+                        // no built-in index: no object.version-deleted event (main's S4.2 (h) field)
+                        removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
                         withdraw: &[],
