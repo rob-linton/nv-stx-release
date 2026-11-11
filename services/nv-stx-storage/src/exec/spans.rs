@@ -156,7 +156,7 @@ fn ids(env: &proto::Envelope) -> (String, String, String) {
 
 /// The provider call classes one Dispatch may record (module doc); a further class is not recorded. A committed PUT
 /// records nine (view, guards, admit, body, the writes, the permit wait, the permit view, publish, and the release on the
-/// paths that release), so 12 leaves room.
+/// paths that release), so 12 leaves room, also for a gated PUT's two hook lines (`put.admit`, `object.pre-publish`).
 pub(crate) const CHILD_OPS: usize = 12;
 
 /// One provider call class of a Dispatch, its calls folded (module doc).
@@ -201,6 +201,21 @@ pub(crate) fn close() -> Vec<Child> {
     OPEN.with(|o| o.borrow_mut().take().unwrap_or_default())
 }
 
+/// Runs `op` on this thread (one a Dispatch handed its work to) with its own collector, and returns its result with the
+/// provider calls it made, for [`fold_back`] on the Dispatch's thread (WP-D2-02: a Complete's pre-publish gate runs off
+/// the session thread, and its `ext.hook` line was lost).
+pub(crate) fn collect<T>(op: impl FnOnce() -> T) -> (T, Vec<Child>) {
+    open();
+    let out = op();
+    (out, close())
+}
+
+/// Merges what [`collect`] gathered into this thread's open Dispatch and returns the operation's result.
+pub(crate) fn fold_back<T>((out, calls): (T, Vec<Child>)) -> T {
+    calls.into_iter().for_each(merge);
+    out
+}
+
 /// The bed system clock in nanoseconds (a bed build only): every span line's `start_unix_ns`, the
 /// Dispatch's and its children's, so the phases of one Dispatch can be ordered and the gaps between them measured (the
 /// XO's order of 7 November 2026; a millisecond start hid 1.7 ms of every 64 KiB c1 PUT).
@@ -242,11 +257,12 @@ impl Timer {
         merge(c);
     }
 
-    /// Records one hook call as the Dispatch's `ext.hook` line; a refusal counts as `failed` (the gate did not let the
-    /// request through), with the cause in the outcome.
-    pub(crate) fn end_hook(self, hook: HookSpan) {
+    /// Records one hook call as its hook's `ext.hook` line in the Dispatch; `allowed` is whether the gate let the
+    /// request through (`put.admit`'s `continue`, `object.pre-publish`'s `publish`), and a refusal counts as `failed`
+    /// with the cause in the outcome.
+    pub(crate) fn end_hook(self, hook: HookSpan, allowed: bool) {
         let mut c = Child::new(EXT_HOOK);
-        c.add(self, hook.outcome == "continue");
+        c.add(self, allowed);
         c.ext = Some(hook);
         merge(c);
     }
@@ -279,15 +295,20 @@ impl Child {
 }
 
 /// Merges a fold into this thread's open Dispatch, if any: into its class's line, or a new line while fewer than
-/// [`CHILD_OPS`] classes are held. An empty fold records nothing.
+/// [`CHILD_OPS`] classes are held. An empty fold records nothing. Each hook is its own `ext.hook` line (WP-D2-02: a
+/// PUT's `object.pre-publish` folded into its `put.admit` line hid the second hook's name and outcome).
 pub(crate) fn merge(c: Child) {
     if c.calls == 0 {
         return;
     }
+    let hook = c.ext.map(|e| e.hook);
     OPEN.with(|o| {
         let mut g = o.borrow_mut();
         let Some(v) = g.as_mut() else { return };
-        if let Some(have) = v.iter_mut().find(|h| h.op == c.op) {
+        if let Some(have) = v
+            .iter_mut()
+            .find(|h| h.op == c.op && h.ext.map(|e| e.hook) == hook)
+        {
             have.calls = have.calls.saturating_add(c.calls);
             have.duration_ns = have.duration_ns.saturating_add(c.duration_ns);
             have.failed = have.failed.saturating_add(c.failed);
@@ -703,6 +724,45 @@ mod tests {
         assert!(
             l.contains("\"request_id\":\"invalid\",\"trace_id\":\"invalid\""),
             "{l}"
+        );
+    }
+
+    /// WP-D2-02: a hook answered on the thread a Dispatch handed its work to (a Complete's `serving` thread) reaches the
+    /// Dispatch's lines through `collect` and `fold_back`. PRESERVE: without `collect`, that thread records nothing (the
+    /// bed's Complete had no `ext.hook` line), and the Dispatch's own calls stay on their lines.
+    #[test]
+    fn a_hook_answered_on_the_operation_s_thread_folds_back_into_the_dispatch() {
+        let hook = HookSpan {
+            hook: "object.pre-publish",
+            package: [0x5c; 32],
+            mode: "sync",
+            outcome: "EXT_HOOK_DENIED",
+        };
+        open();
+        Timer::start().end("cp019.view", true);
+        let lost = std::thread::scope(|s| s.spawn(|| Timer::start().end_hook(hook, false)).join());
+        assert!(lost.is_ok());
+        let kept = std::thread::scope(|s| {
+            s.spawn(|| {
+                collect(|| {
+                    Timer::start().end_hook(hook, false);
+                    7
+                })
+            })
+            .join()
+        });
+        assert_eq!(kept.as_ref().map(|(n, c)| (*n, c.len())).ok(), Some((7, 1)));
+        assert_eq!(fold_back(kept.unwrap()), 7);
+        let got: Vec<_> = close()
+            .iter()
+            .map(|c| (c.op, c.calls, c.failed, c.ext.map(|e| e.hook)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("cp019.view", 1, 0, None),
+                (EXT_HOOK, 1, 1, Some("object.pre-publish")),
+            ]
         );
     }
 

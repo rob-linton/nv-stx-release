@@ -113,6 +113,7 @@ fn offer() -> BrokerOffer {
         pinned_digest: DIGEST,
         launched_digest: DIGEST,
         spawn_nonce: NONCE,
+        config: Default::default(),
     }
 }
 
@@ -216,9 +217,10 @@ fn o5_body(t: FrameType, body: &[u8]) {
                 (Some(Some(hook_result::Result::Ack(_))), Some(Some(ResultView::Ack))) => true,
                 (Some(Some(hook_result::Result::Prepublish(p))), Some(Some(ResultView::PrePublish(x)))) => {
                     p.metadata.len() == x.entries
+                        && p.metadata.iter().take(16).map(|m| (m.name.as_str(), m.value.as_str())).eq(x.kept().iter().copied())
                 }
                 (Some(Some(hook_result::Result::Decision(d))), Some(Some(ResultView::Decision(x)))) => {
-                    (d.kind, d.reason.as_str()) == (x.kind, x.reason)
+                    (d.kind, d.reason.as_str(), d.code.as_str()) == (x.kind, x.reason, x.code)
                 }
                 (Some(Some(hook_result::Result::Error(e))), Some(Some(ResultView::Error(x)))) => {
                     (e.code.as_str(), e.detail.as_str()) == (x.code, x.detail)

@@ -1290,6 +1290,81 @@ mod tests {
         assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
     }
 
+    /// CT-WS-52 for the S1.7 provider processes CP-023 and CP-020 and S4.7's authn-reference (nv-stx4's OK,
+    /// 10 November 2026: CP-019's pattern),
+    /// the INV-WS-55 audit both ways. Each real manifest declares the empty `generic` set and no `provider-cp-015`, so a
+    /// generic-host dist resolves. The resolved x86_64 `generic` graph holds the provider (not vacuous) and passes the
+    /// generic half; the same graph with CP-015 added fails it. The resolved aarch64 default graph passes the bluefield
+    /// half, which requires CP-015 only of a package declaring `provider-cp-015`.
+    #[test]
+    fn ct_ws_52_provider_process_generic_graphs_have_no_nvidia_code() {
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        for pkg_name in [
+            "nv-stx-cp-023-admin",
+            "nv-stx-cp-020-rack-telemetry",
+            "nv-stx-authn-reference",
+        ] {
+            let pkg = ws.pkgs.get(pkg_name).expect("a workspace package");
+            assert_eq!(
+                pkg.features.get("generic"),
+                Some(&Vec::new()),
+                "{pkg_name} declares the empty `generic` set"
+            );
+            assert!(!pkg.features.contains_key("provider-cp-015"));
+            assert_eq!(
+                resolve_profile(pkg_name, "card", Some("generic-host"), X86_64, true).unwrap(),
+                Some("generic-host".to_owned())
+            );
+            let tree = |target: &str, generic: bool| {
+                let mut c = Command::new("cargo");
+                c.current_dir(crate::root()).args([
+                    "tree",
+                    "--locked",
+                    "--offline",
+                    "-e",
+                    "normal",
+                    "--prefix",
+                    "none",
+                    "-f",
+                    "{p}|{f}",
+                    "-p",
+                    pkg_name,
+                    "--target",
+                    target,
+                ]);
+                if generic {
+                    c.args(["--no-default-features", "--features", "generic"]);
+                }
+                parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"))
+            };
+            for (target, generic) in [(X86_64, true), ("aarch64-unknown-linux-gnu", false)] {
+                let g = tree(target, generic);
+                // PRESERVE (non-vacuous): the graph holds the provider itself
+                assert!(g.iter().any(|x| x.name == pkg_name), "harness: empty graph");
+                let mut f = Findings::default();
+                audit_profile(pkg_name, generic, false, &g, &mut f);
+                assert!(
+                    f.errors.is_empty(),
+                    "{pkg_name} generic={generic}: {:?}",
+                    f.errors
+                );
+                if generic {
+                    // DENY: the same graph with CP-015 in it is refused
+                    let mut bad = g.clone();
+                    bad.push(n(CP015, &[]));
+                    let mut f = Findings::default();
+                    audit_profile(pkg_name, true, false, &bad, &mut f);
+                    assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
+                } else {
+                    // DENY: the bluefield half can fail: the same graph for a package declaring provider-cp-015
+                    let mut f = Findings::default();
+                    audit_profile(pkg_name, false, true, &g, &mut f);
+                    assert_eq!(f.errors.len(), 1, "{:?}", f.errors);
+                }
+            }
+        }
+    }
+
     /// CT-WS-63 (SEAM-01 INV-WS-62; SEAM-16 §3.19.6 item 6; plan-check L8): the attestation half of the profile audit,
     /// both ways. DENY: a generic-host graph holding nv-stx-attest-bf3 and a bluefield graph holding
     /// nv-stx-attest-tpm (also for a package that declares neither feature), and a declaring package's graph without

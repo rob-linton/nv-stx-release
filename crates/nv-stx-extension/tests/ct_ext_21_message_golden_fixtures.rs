@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use nv_stx_extension::rpc::proto::{self, has_unknown_critical};
 use nv_stx_extension::rpc::recv::{self, ReadError};
+use nv_stx_plugin_sdk_rt::proto as wp;
 use prost::Message;
 
 fn fixture_dir() -> PathBuf {
@@ -135,6 +136,29 @@ fn ct_ext_21_message_golden_fixtures() {
                     ),
                     (65_536, 1_048_576, 1, 16)
                 );
+                // WP-D2-02 slice 4: `hello-ack-config.hex` carries the binding's settings (field 6) and their
+                // SHA-256 as sha256sum computed it (the fixture's comment); `hello-ack.hex` keeps its meaning, a body
+                // without config
+                match f.name.as_str() {
+                    "hello-ack-config.hex" => {
+                        let cfg = m.config.clone().unwrap();
+                        let offer = nv_stx_extension::rpc::hello::BindingConfigOffer {
+                            settings_json: cfg.settings_json.clone(),
+                        };
+                        assert_eq!(cfg.settings_json, br#"{"required":"dataset-id"}"#);
+                        assert_eq!(
+                            cfg.config_digest,
+                            offer.digest(),
+                            "{}: broker digest",
+                            f.name
+                        );
+                        assert!(cfg.extensions.is_empty());
+                        let w = wp::HelloAck::decode(f.bytes.as_slice()).unwrap();
+                        assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                    }
+                    "hello-ack.hex" => assert_eq!(m.config, None, "{}", f.name),
+                    n => panic!("{n}: unexpected HelloAck fixture"),
+                }
                 (s, c)
             }
             "Invoke" => {
@@ -202,6 +226,25 @@ fn ct_ext_21_message_golden_fixtures() {
                     ("invoke-result-deny.hex", Some(R::Decision(d))) => {
                         assert_eq!(d.kind, proto::decision::Kind::Deny as i32);
                         assert_eq!(d.reason, "dataset-id metadata is required");
+                        assert_eq!(d.code, "", "a deny without a code");
+                    }
+                    // WP-D2-02 slice 6: Decision field 3; the worker's mirror encodes the same values to the same
+                    // bytes, so both mirrors are held to the fixture
+                    ("invoke-result-deny-code.hex", Some(R::Decision(d))) => {
+                        assert_eq!(d.kind, proto::decision::Kind::Deny as i32);
+                        assert_eq!(d.reason, "dataset-id metadata is required");
+                        assert_eq!(d.code, "missing-dataset-id");
+                        let w = wp::InvokeResult {
+                            outcome: Some(wp::HookResult {
+                                result: Some(wp::hook_result::Result::Decision(wp::Decision {
+                                    kind: wp::decision::Kind::Deny as i32,
+                                    reason: d.reason.clone(),
+                                    code: d.code.clone(),
+                                })),
+                            }),
+                            extensions: Default::default(),
+                        };
+                        assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
                     }
                     ("invoke-result-error.hex", Some(R::Error(e))) => assert_eq!(e.detail, "boom"),
                     ("invoke-result-ack.hex", Some(R::Ack(_))) => {}
@@ -219,6 +262,154 @@ fn ct_ext_21_message_golden_fixtures() {
                 }
                 (s, c)
             }
+            // WP-D2-02 slice 5: the state calls; the worker's mirror encodes the same values to the same bytes
+            "HostCall" if f.name.starts_with("host-call-state-") => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.invocation_id, [0xDE, 0xAD, 0xBE, 0xEF], "{}", f.name);
+                let args = match (f.name.as_str(), m.method) {
+                    ("host-call-state-get.hex", 0x0006) => {
+                        let a = proto::StateGetArgs::decode(m.args.as_slice()).unwrap();
+                        assert_eq!(a.key, b"counter");
+                        assert!(a.extensions.is_empty());
+                        wp::StateGetArgs {
+                            key: a.key,
+                            extensions: Default::default(),
+                        }
+                        .encode_to_vec()
+                    }
+                    ("host-call-state-cas.hex", 0x0007) => {
+                        let a = proto::StateCasArgs::decode(m.args.as_slice()).unwrap();
+                        assert_eq!(
+                            (
+                                a.key.as_slice(),
+                                a.has_expected,
+                                a.expected_version,
+                                a.value.as_slice()
+                            ),
+                            (&b"counter"[..], true, 1, &b"2"[..])
+                        );
+                        wp::StateCasArgs {
+                            key: a.key,
+                            has_expected: a.has_expected,
+                            expected_version: a.expected_version,
+                            value: a.value,
+                            extensions: Default::default(),
+                        }
+                        .encode_to_vec()
+                    }
+                    (n, method) => panic!("{n}: unexpected state call {method:#06x}"),
+                };
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args,
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // WP-D2-02 slice 7: the metric call (the annotated values, the sint64 sign included); the worker's mirror
+            // encodes the same values to the same bytes
+            "HostCall" if f.name == "host-call-emit-metric.hex" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x000A)
+                );
+                let a = proto::EmitMetricArgs::decode(m.args.as_slice()).unwrap();
+                assert_eq!((a.name.as_str(), a.value, a.kind), ("queue_depth", -5, 2));
+                assert!(a.extensions.is_empty());
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::EmitMetricArgs {
+                        name: a.name,
+                        value: a.value,
+                        kind: a.kind,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // WP-D2-02 slice 3: the host-call pair; the worker's mirror encodes the same values to the same bytes
+            "HostCall" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x000B)
+                );
+                let r = proto::LogRecord::decode(m.args.as_slice()).unwrap();
+                assert_eq!((r.level, r.message.as_str()), (3, "row 7 accepted"));
+                assert_eq!(
+                    r.fields
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect::<Vec<_>>(),
+                    [("rows", "7")]
+                );
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::LogRecord {
+                        level: r.level,
+                        message: r.message.clone(),
+                        fields: r.fields.clone(),
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // WP-D2-02 slice 5: an OK answer carrying a StateCasValue
+            "HostResult" if f.name == "host-result-state-cas.hex" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.status, "", "{}: OK", f.name);
+                let v = proto::StateCasValue::decode(m.value.as_slice()).unwrap();
+                assert_eq!((v.swapped, v.version), (true, 2));
+                assert!(v.extensions.is_empty());
+                let w = wp::HostResult {
+                    status: String::new(),
+                    value: wp::StateCasValue {
+                        swapped: true,
+                        version: 2,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            "HostResult" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                let want = match f.name.as_str() {
+                    "host-result-ok.hex" => "",
+                    "host-result-denied.hex" => "EXT_CAPABILITY_DENIED",
+                    n => panic!("{n}: unexpected HostResult fixture"),
+                };
+                assert_eq!((m.status.as_str(), m.value.len()), (want, 0), "{}", f.name);
+                let w = wp::HostResult {
+                    status: want.to_owned(),
+                    ..Default::default()
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             other => panic!("{}: unknown message {other}", f.name),
         };
         assert_eq!(same, f.expect == "ok", "{}: round trip", f.name);
@@ -234,6 +425,8 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
     let fixtures = load();
     let mut read = 0;
     let mut refused = 0;
+    let mut state_args = 0;
+    let mut metric_args = 0;
     for f in &fixtures {
         match f.message.as_str() {
             "Hello" => {
@@ -294,8 +487,8 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                 match (m.outcome.and_then(|o| o.result), got) {
                     (Some(R::Decision(d)), Some(recv::ResultView::Decision(r))) => {
                         assert_eq!(
-                            (d.kind, d.reason.as_str()),
-                            (r.kind, r.reason),
+                            (d.kind, d.reason.as_str(), d.code.as_str()),
+                            (r.kind, r.reason, r.code),
                             "{}",
                             f.name
                         );
@@ -310,15 +503,82 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                     }
                     (Some(R::Prepublish(p)), Some(recv::ResultView::PrePublish(r))) => {
                         assert_eq!(p.metadata.len(), r.entries, "{}", f.name);
+                        let want: Vec<_> = p
+                            .metadata
+                            .iter()
+                            .map(|m| (m.name.as_str(), m.value.as_str()))
+                            .collect();
+                        assert_eq!(r.kept(), want.as_slice(), "{}", f.name);
                     }
                     (Some(R::Ack(_)), Some(recv::ResultView::Ack)) | (None, None) => {}
                     (p, r) => panic!("{}: prost {p:?}, reader {r:?}", f.name),
                 }
                 read += 1;
             }
+            // WP-D2-02 slice 3: HOST_CALL, with its args borrowed as the bytes prost decodes
+            "HostCall" => {
+                let m = proto::HostCall::decode(f.bytes.as_slice()).unwrap();
+                let v = recv::read_host_call(&f.bytes).unwrap();
+                assert_eq!(
+                    (v.invocation_id, v.method, v.args),
+                    (m.invocation_id.as_slice(), m.method, m.args.as_slice()),
+                    "{}",
+                    f.name
+                );
+                assert_eq!(
+                    v.unknown_critical,
+                    has_unknown_critical(&m.extensions),
+                    "{}",
+                    f.name
+                );
+                // WP-D2-02 slice 5: a state call's args read in place as prost decodes them
+                match m.method {
+                    0x0006 => {
+                        let p = proto::StateGetArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_state_get_args(v.args).unwrap();
+                        assert_eq!(r.key, p.key.as_slice(), "{}", f.name);
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        state_args += 1;
+                    }
+                    0x0007 => {
+                        let p = proto::StateCasArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_state_cas_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.key, r.has_expected, r.expected_version, r.value),
+                            (
+                                p.key.as_slice(),
+                                p.has_expected,
+                                p.expected_version,
+                                p.value.as_slice()
+                            ),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        state_args += 1;
+                    }
+                    // WP-D2-02 slice 7: the metric call's args read in place as prost decodes them
+                    0x000A => {
+                        let p = proto::EmitMetricArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_emit_metric_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.name, r.value, r.kind),
+                            (p.name.as_str(), p.value, p.kind),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        metric_args += 1;
+                    }
+                    _ => {}
+                }
+                read += 1;
+            }
             _ => {}
         }
     }
+    assert_eq!(state_args, 2, "both state-call fixtures were read");
+    assert_eq!(metric_args, 1, "the metric-call fixture was read");
     // non-vacuous: the at-cap and over-cap fixtures exist, and every worker-sent fixture was compared
     assert!(read >= 5, "only {read} worker fixtures read");
     assert_eq!(refused, 1, "the over-cap fixture");
