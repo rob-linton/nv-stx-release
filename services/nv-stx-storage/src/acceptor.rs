@@ -1300,10 +1300,15 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         // CRCs (exec::put `PutExec::window`)
         .with(Feature::PERMIT_CRC32C)
         // bit 12 (OD-RPC-15 (b)): a Dispatch may reserve its own credit at check e (exec `admit`, `GrantSlot::reserve_inline`)
-        .with(Feature::EXEC_RESERVE_INLINE);
+        .with(Feature::EXEC_RESERVE_INLINE)
+        // S4.6 slice 3c: a DELETE whose context names a version removes exactly it (object-io `delete_named`)
+        .with(Feature::EXEC_DELETE_VERSION);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
-        supported = supported.with(Feature::META_POLICY_STATE);
+        // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
+        supported = supported
+            .with(Feature::META_POLICY_STATE)
+            .with(Feature::META_LIST_VERSIONS);
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay_offered() {
@@ -3451,15 +3456,18 @@ mod tests {
         // §3.3: the continued Complete part list is supported, never required
         assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
         assert!(!s.contains(Feature::META_POLICY_STATE));
+        assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert_eq!(o.role, ServiceRole::Storage);
-        // PRESERVE (Q8): with a META host, bit 15 is supported and still never required; nothing else changes
+        // PRESERVE (Q8): with a META host, bits 15 and 21 (the versions-mode ListObjects the host answers) are
+        // supported and still never required; nothing else changes
         let m = local_hello(true).expect("offer");
         assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
         assert_eq!(m.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
         assert_eq!(
             m.offer.supported(),
-            s.with(Feature::META_POLICY_STATE),
-            "bit 15 is the only difference"
+            s.with(Feature::META_POLICY_STATE)
+                .with(Feature::META_LIST_VERSIONS),
+            "bits 15 and 21 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
     }

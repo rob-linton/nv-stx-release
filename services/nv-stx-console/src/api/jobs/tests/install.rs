@@ -995,6 +995,31 @@ fn an_installation_spec_the_card_would_refuse_is_refused_at_create() {
             }),
             mgt::MGT_FIELD_INVALID,
         ),
+        // the plugin-installation actions stay single-device (nv-stx3's ruling, 10 November 2026)
+        (
+            "install on two devices",
+            with(install_body(&e.artifact, &nd, "install", "0"), &|v| {
+                v["targets"]["devices"] = serde_json::json!([nd, nd]);
+            }),
+            err::ERR_UNSUPPORTED,
+        ),
+        (
+            "install by role",
+            with(install_body(&e.artifact, &nd, "install", "0"), &|v| {
+                v["targets"]["roles"] = serde_json::json!(["storage"]);
+            }),
+            err::ERR_UNSUPPORTED,
+        ),
+        (
+            "set_state by group",
+            with(
+                set_state_body(&e.artifact, &nd, &id, "disabled", "\"r1\""),
+                &|v| {
+                    v["targets"]["groups"] = serde_json::json!(["gp_x"]);
+                },
+            ),
+            err::ERR_UNSUPPORTED,
+        ),
     ];
     for (i, (what, b, want)) in cases.iter().enumerate() {
         assert_eq!(

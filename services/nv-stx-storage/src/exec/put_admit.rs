@@ -95,11 +95,13 @@ pub(crate) fn supervised_gate(
     };
     // WP-D1-07 t2b-2: with a slot, the worker is a systemd unit (SEAM-16 §12.2), otherwise the local-development launch
     if let Some(slot) = w.slot {
-        let launcher = crate::workers::SystemdLauncher::new(
-            crate::workers::WorkerUnits::system(),
-            slot,
+        use nv_stx_extension::sandbox::unit_launch::systemd::{SystemdLauncher, WorkerUnits};
+        let launcher = SystemdLauncher::new(
+            WorkerUnits::system(crate::workers::POOL),
+            slot.get(),
             w.exe.clone(),
-        );
+        )
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
         return Ok(Arc::new(SupervisedGate::new(launcher, key)));
     }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;

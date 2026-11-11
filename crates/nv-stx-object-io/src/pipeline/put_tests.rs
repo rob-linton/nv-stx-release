@@ -538,6 +538,8 @@ fn publish_req<'a>(
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
         gate: None,
+        versioning: None,
+        writer: None,
     }
 }
 
@@ -1247,6 +1249,8 @@ async fn preserve_complete_then_get_round_trip() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
+            writer: None,
         };
         commit_part(
             &md,
@@ -1474,6 +1478,8 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
+            writer: None,
         },
     )
     .await
@@ -1640,6 +1646,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
         gate: None,
+        versioning: None,
+        writer: None,
     };
     // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
@@ -1759,6 +1767,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
+            writer: None,
         },
     ))
     .unwrap();
@@ -1824,6 +1834,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
     )
@@ -1868,6 +1879,8 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
+            writer: None,
         },
     )
     .await
@@ -1981,6 +1994,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
     ))
@@ -2004,6 +2018,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
             ..publish_req(&ctx, &small, &r, &v)
         },
     ))
@@ -2108,6 +2123,8 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
         gate: None,
+        versioning: None,
+        writer: None,
     };
     // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {

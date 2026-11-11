@@ -302,6 +302,7 @@ const DETAILS: Shape = Shape {
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
+        (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
@@ -395,6 +396,7 @@ fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
+        Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
@@ -1061,6 +1063,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::LkWriterLockBroken(b) => {
+            ensure(
+                (1..=1024).contains(&b.reason.len())
+                    && b.reason.bytes().all(|c| (0x20..=0x7E).contains(&c)),
+                "details.reason",
+            )?;
+            ensure(
+                b.expected_fencing_counter >= 1,
+                "details.expected_fencing_counter",
+            )
+        }
         Details::ConSourceChanged(c) => {
             ensure(id16(&c.source_id), "details.source_id")?;
             ensure((1..=3).contains(&c.change), "details.change")

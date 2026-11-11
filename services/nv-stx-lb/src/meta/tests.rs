@@ -404,6 +404,7 @@ fn list_request(max_keys: u16) -> (ListObjects, MetaHeader) {
         continuation: None,
         max_keys,
         encoding_url: false,
+        versions: None,
     };
     (req, h)
 }
@@ -427,6 +428,7 @@ fn two_item_page() -> ListObjectsAnswer {
             logical_length: 5,
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             last_modified_ms: 1_000,
+            version: None,
         }],
         common_prefixes: vec![b"photos/2026/".to_vec()],
         is_truncated: true,
