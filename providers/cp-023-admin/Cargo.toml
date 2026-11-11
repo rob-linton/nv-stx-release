@@ -31,6 +31,12 @@ tracing = { workspace = true }
 # L2 crate already in this crate's normal graph through nv-stx-provider-sdk; no crate enters the lock file
 nv-stx-extension-api = { workspace = true }
 
+# SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build (xtask dist
+# --deployment-profile generic-host; S1.7 `package-provider` for the x86 beds). CP-023 links no NVIDIA crate in any
+# feature set, so it is the empty set; the dist graph audit (INV-WS-55) checks that it pulls in no CP-015/nv-stx-nvidia*.
+[features]
+generic = []
+
 [lints]
 workspace = true
 

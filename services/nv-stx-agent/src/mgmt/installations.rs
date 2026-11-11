@@ -879,10 +879,9 @@ pub(crate) fn indexed_records(
 /// which reads the journal itself in its own binary, decide by the same rule as the routes here.
 pub(crate) use nv_stx_config::provider_run::current_installation;
 
-/// Whether `instance` is revoked (the XO's security ruling: a revoked installation never runs): one implementation, in
-/// `nv-stx-config`, which the run set also excludes by.
-#[cfg(test)]
-pub(crate) use nv_stx_config::provider_run::instance_revoked;
+// The XO's security ruling (a revoked installation never starts at boot) is the run set's rule since 5d-b-1:
+// `provider_run::Fold::deciding` decides through the current installation's own latest record, so a revoked current
+// installation neither runs nor falls back to node.toml, and is stopped (5d-b).
 
 /// The revision of installation `id` over `records` before frame `end`: the number of its `0x8032` records.
 fn revision_before(

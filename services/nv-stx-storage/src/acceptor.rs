@@ -337,10 +337,12 @@ impl core::fmt::Debug for OwnAdmission {
 
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 impl OwnAdmission {
-    /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
+    /// Storage's admission if its own decision verifies now, `Err` (logged at warn with the generation and the
     /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
     /// Time is the identity's clock: on a bed [`bed_system_clock`], the SEAM-13 §3.15a stand-in for trusted time.
-    pub(crate) fn admitted_now(&self) -> Option<nv_stx_types::context::AdmissionRef> {
+    pub(crate) fn admitted_now(
+        &self,
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         // SEAM-13 INV-ID-57: the identity's clock (the bed's §3.15a stand-in, or a product path's SEAM-06 time)
         let (now_ms, _) = (self.clock)();
         let keys = self.peers.member_keys();
@@ -379,9 +381,9 @@ impl OwnAdmission {
     fn logged(
         &self,
         answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
-    ) -> Option<nv_stx_types::context::AdmissionRef> {
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         match answer {
-            Ok(a) => Some(a),
+            Ok(a) => Ok(a),
             Err(why) => {
                 tracing::warn!(
                     generation = self.generation,
@@ -389,7 +391,7 @@ impl OwnAdmission {
                     clock = self.clock_label,
                     "storage's own admission is not current; no recovery context is minted"
                 );
-                None
+                Err(why)
             }
         }
     }
@@ -1300,10 +1302,15 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         // CRCs (exec::put `PutExec::window`)
         .with(Feature::PERMIT_CRC32C)
         // bit 12 (OD-RPC-15 (b)): a Dispatch may reserve its own credit at check e (exec `admit`, `GrantSlot::reserve_inline`)
-        .with(Feature::EXEC_RESERVE_INLINE);
+        .with(Feature::EXEC_RESERVE_INLINE)
+        // S4.6 slice 3c: a DELETE whose context names a version removes exactly it (object-io `delete_named`)
+        .with(Feature::EXEC_DELETE_VERSION);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
-        supported = supported.with(Feature::META_POLICY_STATE);
+        // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
+        supported = supported
+            .with(Feature::META_POLICY_STATE)
+            .with(Feature::META_LIST_VERSIONS);
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay_offered() {
@@ -1418,6 +1425,9 @@ pub(crate) trait ExecConn: Send {
         kind: nv_stx_rpc::exec::TargetKind,
         io: &mut dyn crate::exec::route_put::StreamIo,
     ) -> proto::ResponseEnvelope;
+    /// After the terminal answer `resp` to `env` was sent (SEAM-18 §3.7: a refusal's S1 record is handed over after
+    /// the answer, never before and never waited on). Nothing by default.
+    fn answered(&mut self, _env: &proto::Envelope, _resp: &proto::ResponseEnvelope) {}
 }
 
 /// SEAM-13 §3.15a checks 1-3 on a peer's credentials, on `ident`'s clock and peer trust (the bed's signers file or the
@@ -1588,6 +1598,7 @@ struct Conn {
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
     /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
     /// (operator q44 R-E) Reads take a passed descriptor: set at Ready when bit 19 was negotiated, cleared at the bind.
     take_fd: bool,
@@ -2787,7 +2798,21 @@ fn answer_exec(
             body: None,
         },
     };
-    send_terminal(conn, stream_id, &resp)
+    send_then_answered(|r| send_terminal(conn, stream_id, r), exec, env, &resp)
+}
+
+/// Sends an exec request's terminal answer, then hands it to [`ExecConn::answered`]: a refusal's S1 record follows
+/// the answer, never precedes it (SEAM-18 §3.7 "Integrity alarms"; nv-stx3's ruling 4). Gives what `send` gave.
+#[cfg(feature = "data-path")]
+fn send_then_answered(
+    send: impl FnOnce(&proto::ResponseEnvelope) -> bool,
+    exec: &mut dyn ExecConn,
+    env: &proto::Envelope,
+    resp: &proto::ResponseEnvelope,
+) -> bool {
+    let sent = send(resp);
+    exec.answered(env, resp);
+    sent
 }
 
 /// D9-4 PILOT: one `Dispatch` stream's EVENT frames over the session: each one received returns one event credit to
@@ -3451,15 +3476,18 @@ mod tests {
         // §3.3: the continued Complete part list is supported, never required
         assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
         assert!(!s.contains(Feature::META_POLICY_STATE));
+        assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert_eq!(o.role, ServiceRole::Storage);
-        // PRESERVE (Q8): with a META host, bit 15 is supported and still never required; nothing else changes
+        // PRESERVE (Q8): with a META host, bits 15 and 21 (the versions-mode ListObjects the host answers) are
+        // supported and still never required; nothing else changes
         let m = local_hello(true).expect("offer");
         assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
         assert_eq!(m.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
         assert_eq!(
             m.offer.supported(),
-            s.with(Feature::META_POLICY_STATE),
-            "bit 15 is the only difference"
+            s.with(Feature::META_POLICY_STATE)
+                .with(Feature::META_LIST_VERSIONS),
+            "bits 15 and 21 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
     }
@@ -5116,5 +5144,53 @@ mod tests {
         }
         // DENY: before HELLO the session's 64 KiB bound caps the window, whatever the socket takes
         assert_eq!(conn.window_cap(), 65_536 - WINDOW_EVENT_OVERHEAD);
+    }
+
+    /// An exec connection that only records when its answer hook runs.
+    #[cfg(feature = "data-path")]
+    struct OrderExec(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    #[cfg(feature = "data-path")]
+    impl ExecConn for OrderExec {
+        fn reserve(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::ReserveCredits,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn dispatch(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::Dispatch,
+            _: nv_stx_rpc::exec::TargetKind,
+            _: &mut dyn crate::exec::route_put::StreamIo,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn answered(&mut self, _: &proto::Envelope, _: &proto::ResponseEnvelope) {
+            self.0.lock().unwrap().push("answered");
+        }
+    }
+
+    /// SEAM-18 §3.7 (nv-stx3's ruling 4): the S1 hand-over runs after the answer was sent, also when the send failed.
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn an_exec_answer_is_sent_before_it_is_handed_to_the_audit() {
+        for ok in [true, false] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut exec = OrderExec(Arc::clone(&log));
+            let sent = send_then_answered(
+                |_| {
+                    log.lock().unwrap().push("sent");
+                    ok
+                },
+                &mut exec,
+                &proto::Envelope::default(),
+                &proto::ResponseEnvelope::default(),
+            );
+            assert_eq!(sent, ok);
+            assert_eq!(*log.lock().unwrap(), ["sent", "answered"]);
+        }
     }
 }

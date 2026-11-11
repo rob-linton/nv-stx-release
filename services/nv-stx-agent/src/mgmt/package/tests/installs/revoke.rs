@@ -24,11 +24,9 @@ use nv_stx_types::id::InstallationId;
 
 use super::updates::{desired, patch, registry_action, view};
 use super::*;
-use crate::mgmt::installations::instance_revoked;
-use crate::mgmt::providers::{
-    CP020, CP023, ProviderSet, SupervisorConfig, desired as desired_sets, run_set,
-};
+use crate::mgmt::providers::{CP020, CP023, ProviderSet, SupervisorConfig, run_set};
 use nv_stx_config::bootstrap::Providers;
+use nv_stx_config::provider_run;
 
 const RV_KEY: &str = "ik_install_revoke_0001";
 
@@ -144,8 +142,8 @@ fn a_revoke_needs_a_node_admin_and_writes_revoked_with_floor_security_version_pl
     let (restricted, admin) = tokens(&h);
     let helper = FakeHelper::start(&d.0, executes);
     let id = install(&h, &admin, KEY, &a, "cp-023", "0");
-    // harness: the install's UnitControl Start (S2.2 task 5d-b-1) is taken before the helper goes, so no install worker
-    // still holds the store (and the journal's lock) at the restart below
+    // harness: the install worker queues its provider-socket Start after the operation settles (5d-b-1) and holds the
+    // host until it is answered, so the restart below waits for it
     helper.verbs_after(3);
     drop(helper);
     let before = journal_frames(&h).len();
@@ -857,35 +855,47 @@ fn the_reason_rule_and_v12_share_one_format_character_table() {
     assert_eq!(cf, 170, "Unicode 16.0.0 has 170 Cf code points");
 }
 
-/// node.toml's interim `[providers]`, hosting cp-023 and cp-020.
-fn both_hosted() -> Providers {
-    Providers {
-        hosted: vec![CP023.instance.to_owned(), CP020.instance.to_owned()],
-    }
-}
-
-/// Whether `instance` is in the run set of `p`'s journal over cp-023 and cp-020 (S2.2 task 5d-b-1: the supervisors'
-/// boot start set is the run set, built from the journal at start and after every `0x8032` append).
+/// The supervisors' boot run set over cp-023 and cp-020 (node.toml hosting both), folded from `p`'s journal as
+/// serve.rs's `ProviderSet::reconcile` folds it (since 5d-b-1 the run set is the boot start set's rule).
 fn boot_start(p: &PackageHost, instance: &str) -> bool {
-    run_set(&*p.journal.lock().unwrap(), &both_hosted())
+    let hosted = Providers {
+        hosted: vec![CP023.instance.to_owned(), CP020.instance.to_owned()],
+    };
+    run_set(&*p.journal.lock().unwrap(), &hosted)
         .unwrap()
         .contains_key(instance)
 }
 
-/// The seq of `instance`'s entry in the stop set of `p`'s journal (S2.2 task 5d-b), if any.
-fn stop_seq(p: &PackageHost, instance: &str) -> Option<u64> {
-    desired_sets(&*p.journal.lock().unwrap(), &both_hosted())
-        .unwrap()
-        .1
-        .get(instance)
-        .copied()
+/// The state of `instance`'s deciding `0x8032` record in `p`'s journal (`provider_run::Fold::deciding`: the current
+/// installation's own latest record, or the newest when none was ever active); `None` with no record.
+fn deciding_state(p: &PackageHost, instance: &str) -> Option<InstallationState> {
+    let j = p.journal.lock().unwrap();
+    let f = provider_run::fold(j.frames().iter().map(|f| {
+        (
+            f.seq,
+            f.record_type,
+            f.payload_version,
+            f.payload.as_slice(),
+        )
+    }))
+    .unwrap();
+    f.deciding(instance).map(|(_, r)| r.state)
 }
 
-/// [`instance_revoked`] over `h`'s journal records.
-fn revoked_now(h: &Arc<ClaimHost>, instance: &str) -> bool {
-    let records = installs(h);
-    let all: Vec<&InstallationRecord> = records.iter().collect();
-    instance_revoked(&all, instance)
+/// The seq `instance` is bound to in the stop set of `p`'s journal (`provider_run::Fold::stop_set`, S2.2 task 5d-b),
+/// if it is in it.
+fn stop_seq(p: &PackageHost, instance: &str) -> Option<u64> {
+    let j = p.journal.lock().unwrap();
+    let f = provider_run::fold(j.frames().iter().map(|f| {
+        (
+            f.seq,
+            f.record_type,
+            f.payload_version,
+            f.payload.as_slice(),
+        )
+    }))
+    .unwrap();
+    f.stop_set().get(instance).copied()
 }
 
 /// The seq of installation `id`'s latest `0x8032` frame in `h`'s journal.
@@ -905,14 +915,13 @@ fn latest_seq_of(h: &Arc<ClaimHost>, id: &str) -> u64 {
         .seq
 }
 
-/// The XO's security ruling: a revoked installation never starts at boot. The start set (the run set since S2.2 task
-/// 5d-b-1) is rebuilt from the journal frames after a restart. DENY: cp-023's current installation (A, generation 1) is
-/// revoked through the route, then a create of another release on cp-023 fails, so the instance's newest `0x8032`
-/// record is that failed installation's, not A's `revoked` one. After the restart cp-023 is not in the run set (A is
-/// still the current installation), the stop set binds it to A's revoked record, and the provider set starts no
-/// supervisor for it. ALLOW: the hosted sibling cp-020, with an active installation of another
-/// package, stays in the set; a node.toml-hosted instance with no record starts; and once a newer release activates on
-/// cp-023 at generation 2, cp-023 is in the set again.
+/// The XO's security ruling: a revoked installation never starts at boot. The run set is rebuilt from the journal
+/// frames after a restart. DENY: cp-023's current installation (A, generation 1) is revoked through the route, then a
+/// create of another release on cp-023 fails, so the instance's newest `0x8032` record is that failed installation's,
+/// not A's `revoked` one. After the restart cp-023 is not in the run set (A is still the current installation, and its
+/// revoked record decides), and a provider set reconciled to the journal starts no supervisor for it. ALLOW: the hosted
+/// sibling cp-020, with an active installation of another package, stays in the set; a node.toml-hosted instance with
+/// no record starts; and once a newer release activates on cp-023 at generation 2, cp-023 is in the set again.
 #[test]
 fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
     let d = tmp("install-revoke-start-set");
@@ -932,7 +941,7 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
     let helper = FakeHelper::start(&d.0, executes);
     let id = install(&h, &admin, KEY, &a, "cp-023", "0");
     install(&h, &admin, "ik_install_start_0001", &other, "cp-020", "0");
-    // harness: both installs' UnitControl Starts are taken before the restart below
+    // harness: both installs' provider-socket Starts are answered before the restart below (5d-b-1)
     helper.verbs_after(6);
     drop(helper);
     assert!(boot_start(&p, CP023.instance) && boot_start(&p, CP020.instance));
@@ -963,16 +972,23 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
         .unwrap();
     assert_ne!(newest.installation_id.to_text(), id);
     assert_eq!(newest.state, InstallationState::Failed);
-    // DENY: the current installation, A, is revoked; it is not removed: the stop set binds cp-023 to A's own revoked
-    // record, not to the later failed installation's
-    assert!(revoked_now(&h, CP023.instance));
-    assert_eq!(stop_seq(&p, CP023.instance), Some(latest_seq_of(&h, &id)));
+    // DENY: the current installation, A, is revoked (its revoked record decides, not the newer failed one; not removed)
+    assert_eq!(
+        deciding_state(&p, CP023.instance),
+        Some(InstallationState::Revoked)
+    );
     assert!(!boot_start(&p, CP023.instance));
+    // DENY: the stop set binds cp-023 to A's own revoked record's seq, not to the later failed installation's
+    assert_eq!(stop_seq(&p, CP023.instance), Some(latest_seq_of(&h, &id)));
     // ALLOW: the sibling instance is neither, and starts
-    assert!(!revoked_now(&h, CP020.instance));
+    assert_eq!(
+        deciding_state(&p, CP020.instance),
+        Some(InstallationState::Active)
+    );
     assert_eq!(stop_seq(&p, CP020.instance), None);
     assert!(boot_start(&p, CP020.instance));
-    // DENY: the provider set starts no supervisor for the revoked instance and reports it not installed
+    // DENY: a provider set reconciled to the journal starts no supervisor for the revoked instance and reports it not
+    // installed, though node.toml hosts it
     let dir = d.0.clone();
     let set = ProviderSet::new(
         Providers {
@@ -990,7 +1006,10 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
     let helper = FakeHelper::start(&d.0, executes);
     install(&h, &admin, "ik_install_start_0003", &next, "cp-023", "1");
     drop(helper);
-    assert!(!revoked_now(&h, CP023.instance));
+    assert_eq!(
+        deciding_state(&p, CP023.instance),
+        Some(InstallationState::Active)
+    );
     assert_eq!(stop_seq(&p, CP023.instance), None);
     assert!(boot_start(&p, CP023.instance));
 }
@@ -1068,7 +1087,7 @@ fn the_revoke_route_hands_its_mode_to_the_provider_set() {
 /// The XO's ruling: revoking a replaced installation that is still `active` is allowed. A (generation 1) on cp-023 is
 /// replaced by B at generation 2, and B becomes current while A's latest record stays `active`. ALLOW: A's revoke is
 /// 202. DENY: A's re-enable is 403 `DEP_ARTIFACT_REVOKED`, with nothing journalled. ALLOW: after a restart, cp-023 (B
-/// current) is in the boot start set, and `instance_revoked` is false.
+/// current) is in the boot start set, and its deciding record is active.
 #[test]
 fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
     let d = tmp("install-revoke-replaced");
@@ -1079,7 +1098,7 @@ fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
     let helper = FakeHelper::start(&d.0, executes);
     let a_id = install(&h, &admin, KEY, &a, "cp-023", "0");
     let b_id = install(&h, &admin, "ik_install_replace_0001", &b, "cp-023", "1");
-    // harness: both installs' UnitControl Starts are taken before the restart below
+    // harness: both installs' provider-socket Starts are answered before the restart below (5d-b-1)
     helper.verbs_after(6);
     drop(helper);
     let latest = |h: &Arc<ClaimHost>, id: &str| {
@@ -1126,12 +1145,16 @@ fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
     let h = install_host(&d.0, Duration::from_secs(10));
     let p = Arc::clone(h.packages.as_ref().unwrap());
     assert_eq!(current(&h), Some((b_id, 2)));
-    assert!(!revoked_now(&h, CP023.instance));
+    assert_eq!(
+        deciding_state(&p, CP023.instance),
+        Some(InstallationState::Active)
+    );
     assert_eq!(stop_seq(&p, CP023.instance), None);
     assert!(boot_start(&p, CP023.instance));
 }
 
-/// [`instance_revoked`] over hand-built records, a pure function with no journal. It reads the current installation's
+/// The boot rule (`provider_run::Fold::deciding`, since 5d-b-1) over hand-built records, folded with no journal: an
+/// instance counts as revoked when its deciding record is `revoked`. It reads the current installation's
 /// own latest record, never the instance's newest. DENY: A's latest record is a version-1-shaped `revoked` (no reason),
 /// with a newer installation's `failed` record after it; an instance whose only installation was never active but
 /// whose latest record is `revoked` (fail closed). ALLOW: no record at all; another instance; A revoked once C activated
@@ -1152,7 +1175,8 @@ fn instance_revoked_reads_the_current_installations_own_latest_record() {
         generation,
         state,
         desired: DesiredState::Enabled,
-        dep_code: None,
+        // the records are folded through the codec, which requires a failed record's code
+        dep_code: (state == InstallationState::Failed).then(|| "DEP_HELPER_REFUSED".to_owned()),
         floor: (state == InstallationState::Revoked).then_some(6),
         removal: None,
         reason: None,
@@ -1163,7 +1187,31 @@ fn instance_revoked_reads_the_current_installations_own_latest_record() {
     let b_failed = rec(0xb1, 2, InstallationState::Failed);
     let c_active = rec(0xc1, 2, InstallationState::Active);
     let d_revoked = rec(0xd1, 1, InstallationState::Revoked);
-    let on = |records: &[&InstallationRecord], instance: &str| instance_revoked(records, instance);
+    let hosted = Providers {
+        hosted: vec![CP023.instance.to_owned(), CP020.instance.to_owned()],
+    };
+    let on = |records: &[&InstallationRecord], instance: &str| {
+        let frames: Vec<(u64, u16, u16, Vec<u8>)> = records
+            .iter()
+            .zip(1u64..)
+            .map(|(r, seq)| {
+                (
+                    seq,
+                    irec::RECORD_TYPE,
+                    r.payload_version(),
+                    irec::encode(r).unwrap(),
+                )
+            })
+            .collect();
+        let f = provider_run::fold(frames.iter().map(|(s, t, v, b)| (*s, *t, *v, b.as_slice())))
+            .unwrap();
+        let revoked = f
+            .deciding(instance)
+            .is_some_and(|(_, r)| r.state == InstallationState::Revoked);
+        // a revoked instance never runs, though node.toml hosts it
+        assert!(!revoked || !f.run_set(&hosted).contains_key(instance));
+        revoked
+    };
     // DENY
     assert!(on(&[&a_active, &a_revoked, &b_failed], CP023.instance));
     assert!(on(&[&d_revoked], CP023.instance));
