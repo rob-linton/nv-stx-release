@@ -126,6 +126,10 @@ pub(crate) enum LoginRefusal {
     Failed,
     /// `AUZ_RATE_LIMITED`: the login-attempt throttle (SEAM-14 §3.5.1).
     Throttled,
+    /// `AUZ_PROVIDER_UNAVAILABLE` at `POST /v1/auth/challenges/{challenge_id}/complete`: a refused sign-in, recorded
+    /// as a failed login with its reason (nv-stx3's SEAM-18 ruling for WP-D3-07 slice 4b). Never counted by the
+    /// throttle (SEAM-14 §3.5.1).
+    ProviderUnavailable,
 }
 
 /// The refused-login event `r` from `source_key`, carrying `suppressed` folded refusals, on `node` at
@@ -163,6 +167,11 @@ pub(crate) fn refused_event(
             MGT_SESSION_LOGIN_THROTTLED,
             "AUZ_RATE_LIMITED",
             Details::MgtSessionLoginThrottled(m),
+        ),
+        LoginRefusal::ProviderUnavailable => (
+            MGT_SESSION_LOGIN_FAILED,
+            "AUZ_PROVIDER_UNAVAILABLE",
+            Details::MgtSessionLoginFailed(m),
         ),
     };
     AuditEvent {

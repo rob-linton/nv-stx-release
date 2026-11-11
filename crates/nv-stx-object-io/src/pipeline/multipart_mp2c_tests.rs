@@ -187,7 +187,7 @@ fn mp2c_a_complete_acked_after_the_transition_but_before_the_stamp_keeps_its_par
     let md = Mem::default();
     four_parts(&md, &ctx, Versioning::Unversioned);
     let p1 = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let p2 = plan(&md, &ctx, &[(1, E1), (3, E3)]).unwrap();
+    let p2 = plan_as(&md, &ctx, &[(1, E1), (3, E3)], 0x6C).unwrap();
     assert_eq!(
         ordered(&md, &ctx, &p1, 0xD1, 10).unwrap().0,
         CompleteFate::Published
@@ -243,7 +243,7 @@ fn mp2c_a_noncurrent_completed_version_keeps_its_parts_and_so_does_the_second_co
     // unversioned and versioning is then enabled, which is how a completion becomes a noncurrent version today
     four_parts(&md, &ctx, Versioning::Unversioned);
     let p1 = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let p2 = plan(&md, &ctx, &[(1, E1), (3, E3)]).unwrap();
+    let p2 = plan_as(&md, &ctx, &[(1, E1), (3, E3)], 0x6C).unwrap();
     ordered(&md, &ctx, &p1, 0xD1, 10).unwrap();
     ordered(&md, &ctx, &p2, 0xD2, 20).unwrap();
     seed_bucket(&md, &ctx, Versioning::Enabled);

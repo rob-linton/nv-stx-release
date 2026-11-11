@@ -1,6 +1,7 @@
 //! `nv-stx-helper drain-queue --queue /run/nv-stx/helper/queue`: the helper's `UnitControl` verb (SEAM-19 §3.6,
-//! S1.18 slice 2a; S2.2 task 5d-b-1, the plan "installation-driven provider control" decisions 1-2 and amendments A1-A3
-//! of the SEAM-19 co-owners).
+//! S1.18 slice 2a, nv-stx-59's rulings (1)-(3) and R-D; S2.2 task 5d-b-1, the plan "installation-driven provider
+//! control" decisions 1-2 and amendments A1-A3 of the SEAM-19 co-owners; WP-D3-07 slice 4c, the compiled provider-unit
+//! table).
 //!
 //! One run:
 //! 1. takes one request and consumes the queue first (`queue.rs`);
@@ -8,22 +9,30 @@
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
 //!    result, and no systemctl call. The unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
-//!    the closed hostable list, Start or Stop, with no instance token. The helper then reads the host journal itself
-//!    ([`read_host_journal`], never the agent's word): the frame at the request's `journal_seq` must be a `0x8032`
-//!    installation record of instance `<i>`, and the record that decides for `<i>` (A2;
-//!    `nv_stx_config::provider_run::Fold::deciding`: its current installation's latest record, or with none ever
-//!    active its latest record, so a replaced installation's newer record never supersedes it). `Stop` needs that record
-//!    not to be active and enabled; when the journal cannot be read whole, `Stop` still passes on the unit rule alone
-//!    (a provider can always be stopped; logged at warn), while `Start` fails closed. `Start` needs the record active
-//!    and enabled, its artifact equal to `expected_release` and
-//!    to the admitted release, the persisted epoch, and the instance's service account (ruling (a): in the compiled
-//!    table, present in `/etc/passwd` and `/etc/group`, uid and gid not 0). node.toml is not read: the journal is the
-//!    start authority;
-//! 5. acts: `Start` writes the socket and service drop-ins (the service's carries `ExecStart=`, derived by the helper
-//!    from the admitted release, `exec_start.rs`, A3, plus `User=` and `Group=`), then `systemctl daemon-reload` and
-//!    `systemctl start nv-stx-provider@<i>.socket`; `Stop` runs `systemctl stop nv-stx-provider@<i>.socket` then
-//!    `systemctl stop nv-stx-provider@<i>.service`, and writes no drop-in (the existing ones stay; the next `Start`
-//!    rewrites them);
+//!    the closed hostable list, and the socket of a row of the compiled table
+//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`), Start or
+//!    Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
+//!    agent's word), and which rule binds the request depends on whether the journal holds any `0x8032` installation
+//!    record of `<i>` (the merged rule of #1931 and #1808, XO, 11 November 2026):
+//!    - **a record of `<i>` exists** (A2): the frame at the request's `journal_seq` must be a `0x8032` installation
+//!      record of instance `<i>`, and the record that decides for `<i>` (`nv_stx_config::provider_run::Fold::deciding`:
+//!      its current installation's latest record, or with none ever active its latest record, so a replaced
+//!      installation's newer record never supersedes it). `Stop` needs that record not to be active and enabled.
+//!      `Start` needs the record active and enabled, its artifact equal to `expected_release` and to the admitted
+//!      release, the persisted epoch, the instance's service account (ruling (a): in the compiled table, present in
+//!      `/etc/passwd` and `/etc/group`, uid and gid not 0), and the release's provider entrypoint (`exec_start.rs`, A3)
+//!      equal to the row's compiled entrypoint. node.toml is not read: the journal is the start authority;
+//!    - **no record of `<i>` ever** (the interim rule of #1808, nv-stx-59's rulings (a) and (b)): `journal_seq` is the
+//!      agent's last committed sequence and binds nothing. `Stop` needs only the unit and a valid request; `Start` also
+//!      needs `<i>` in `[providers] hosted` of the root-owned `/etc/nv-stx/node.toml`, its admitted release equal to
+//!      `expected_release`, the persisted epoch and its service account;
+//!    - when the journal cannot be read whole, `Stop` still passes on the unit rule alone (a provider can always be
+//!      stopped; logged at warn), while `Start` fails closed (whether a record exists is unknown);
+//! 5. acts: `Start` writes the socket and service drop-ins, both rendered by the row
+//!    (`InterimProviderUnit::socket_dropin`, `InterimProviderUnit::service_dropin`: the one `ExecStart=`, the row's
+//!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment), then
+//!    `systemctl daemon-reload` and `systemctl start <socket>`; `Stop` runs `systemctl stop <socket>` then
+//!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them);
 //! 6. writes `results/<request_id>.json` and records the request in the done ring (refusals too, so a re-delivered
 //!    request returns the same refusal).
 //!
@@ -43,13 +52,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_CP023_SOCKET_GROUP, interim_provider_entrypoint, interim_provider_service_account,
+    INTERIM_RELEASES_DIR, InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap,
+    interim_provider_service_account, interim_provider_unit,
 };
 use nv_stx_config::core_layout::AGENT_HOME;
 use nv_stx_config::devmode::NEVER_ENTERED;
 use nv_stx_config::devmode_record;
 use nv_stx_config::helper::{
-    ActivationTarget, HelperAction, HelperRequest, HelperResult, HostedInstance, Outcome, UnitOp,
+    ActivationTarget, HelperAction, HelperRequest, HelperResult, Outcome, UnitOp,
 };
 use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::provider_run::{self, Fold};
@@ -73,40 +83,41 @@ use crate::release::{self, CARD_STATE, ReleaseRoot};
 /// systemctl, by absolute path.
 pub(crate) const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
+/// CP-023's service unit (its row of the compiled table; kept for the tests).
+#[cfg(test)]
+pub(crate) const CP023_SERVICE: &str = "nv-stx-provider@cp-023.service";
+
 /// The runtime unit directory the drop-ins go beside (SEAM-19 §3.9: `/usr/local/lib/systemd/system/<unit>.d/`).
 const UNIT_DIR_REL: &str = "usr/local/lib/systemd/system";
 
 /// The drop-in file name (§3.9).
 pub(crate) const DROPIN: &str = "50-nv-stx.conf";
 
+/// The node bootstrap file, relative to `/`.
+const NODE_TOML_REL: &str = "etc/nv-stx/node.toml";
+
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The code of a request bound to an epoch that is no longer the persisted one (InstallRelease, ActivateGeneration).
 pub(crate) const MODE_EPOCH_STALE: &str = "DEP_MODE_EPOCH_STALE";
 
-/// `nv-stx-provider@<instance>.service`, the service its socket activates.
-pub(crate) fn provider_service(instance: HostedInstance) -> String {
-    format!("nv-stx-provider@{}.service", instance.as_str())
-}
-
-/// The fixed systemctl calls; nothing else is ever run. The instance is an entry of the closed hostable list.
+/// The fixed systemctl calls, each on a unit of a compiled row; nothing else is ever run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Call {
     DaemonReload,
-    StartSocket(HostedInstance),
-    StopSocket(HostedInstance),
-    StopService(HostedInstance),
+    StartSocket(&'static InterimProviderUnit),
+    StopSocket(&'static InterimProviderUnit),
+    StopService(&'static InterimProviderUnit),
 }
 
 impl Call {
     /// The argv, program first.
-    pub(crate) fn argv(self) -> Vec<String> {
-        let v = |verb: &str, unit: String| vec![SYSTEMCTL.to_owned(), verb.to_owned(), unit];
+    pub(crate) fn argv(self) -> Vec<&'static str> {
         match self {
-            Self::DaemonReload => vec![SYSTEMCTL.to_owned(), "daemon-reload".to_owned()],
-            Self::StartSocket(i) => v("start", provider_run::provider_socket(i)),
-            Self::StopSocket(i) => v("stop", provider_run::provider_socket(i)),
-            Self::StopService(i) => v("stop", provider_service(i)),
+            Self::DaemonReload => vec![SYSTEMCTL, "daemon-reload"],
+            Self::StartSocket(u) => vec![SYSTEMCTL, "start", u.socket],
+            Self::StopSocket(u) => vec![SYSTEMCTL, "stop", u.socket],
+            Self::StopService(u) => vec![SYSTEMCTL, "stop", u.service],
         }
     }
 }
@@ -131,10 +142,8 @@ pub(crate) struct SystemSystemctl;
 
 impl Systemctl for SystemSystemctl {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
-        let argv = call.argv();
-        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         // INV-DEP-34 helper: a fixed argv by absolute path, env_clear, stdin /dev/null, no shell
-        run_bounded(&argv, SYSTEMCTL_TIMEOUT)
+        run_bounded(&call.argv(), SYSTEMCTL_TIMEOUT)
             .map(|o| o.status)
             .map_err(|e| Refusal::transient(format!("systemctl: {e:?}")))
     }
@@ -534,33 +543,49 @@ pub(crate) enum Done {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Plan {
     Start {
-        /// The record's instance, an entry of the closed hostable list.
-        instance: HostedInstance,
+        /// The compiled row of the requested socket.
+        unit: &'static InterimProviderUnit,
         release: ArtifactDigest,
         host_uid: u32,
         /// The service drop-in's `User=`, from the compiled table.
         user: &'static str,
         /// The service drop-in's `Group=`, from the compiled table.
         group: &'static str,
-        /// The service drop-in's `ExecStart=`, derived from the admitted release (A3).
-        exec_start: String,
     },
-    Stop {
-        instance: HostedInstance,
-    },
+    Stop(&'static InterimProviderUnit),
 }
 
-/// The admitted release of `instance` (R-D; `release.rs`), keyed by its entrypoint in the compiled table.
+/// Whether `[providers] hosted` in the root-owned `/etc/nv-stx/node.toml` names `instance` (the rule for an instance
+/// with no `0x8032` record ever).
+fn hosted(h: &Host, instance: &str) -> Result<bool, Refusal> {
+    let fd = fsview::open_file(&h.root, NODE_TOML_REL).map_err(|e| match e {
+        Errno::NOENT => Refusal::refused("/etc/nv-stx/node.toml is missing"),
+        e => errno("/etc/nv-stx/node.toml", e),
+    })?;
+    let m = fsview::meta(&fd).map_err(|e| errno("/etc/nv-stx/node.toml", e))?;
+    if m.kind != Kind::Regular
+        || m.uid != h.root_uid
+        || m.group_writable()
+        || m.other_writable()
+        || m.size > MAX_BOOTSTRAP_BYTES
+    {
+        return Err(Refusal::refused("/etc/nv-stx/node.toml is not trusted"));
+    }
+    let b = fsview::read_bounded(fd, MAX_BOOTSTRAP_BYTES)
+        .map_err(|e| errno("/etc/nv-stx/node.toml", e))?;
+    let text =
+        String::from_utf8(b).map_err(|_| Refusal::refused("/etc/nv-stx/node.toml is not UTF-8"))?;
+    let node = NodeBootstrap::parse(&text)
+        .map_err(|e| Refusal::refused(format!("/etc/nv-stx/node.toml: {e}")))?;
+    Ok(node.providers.hosts(instance))
+}
+
+/// The admitted release of `unit`'s instance (R-D; `release.rs`), keyed by the row's entrypoint. The one source of
+/// both the `expected_release` comparison and the drop-in's `NVSTX_PROVIDER_RELEASE_DIGEST`.
 pub(crate) fn admitted_release(
     h: &Host,
-    instance: HostedInstance,
+    unit: &InterimProviderUnit,
 ) -> Result<ArtifactDigest, Refusal> {
-    let i = instance.as_str();
-    let Some(entrypoint) = interim_provider_entrypoint(i) else {
-        return Err(Refusal::refused(format!(
-            "{i} has no entrypoint in the compiled table"
-        )));
-    };
     release::admitted_release(
         &ReleaseRoot {
             root: &h.root,
@@ -568,9 +593,9 @@ pub(crate) fn admitted_release(
             state: &CARD_STATE,
             owner_uid: h.root_uid,
         },
-        (i, entrypoint),
+        (unit.instance, unit.entrypoint),
     )
-    .map_err(|e| Refusal::refused(format!("{i} has no admitted release: {e}")))
+    .map_err(|e| Refusal::refused(format!("{} has no admitted release: {e}", unit.instance)))
 }
 
 /// The authority of a provider `UnitControl` (module doc, step 4): every condition must hold, or the request is
@@ -592,6 +617,17 @@ pub(crate) fn authorize(
             "the request is not a unit_control request",
         ));
     };
+    // SEAM-19 INV-DEP-34: only nv-stx-provider@<hostable instance>.socket, closed charset, and only the socket of a
+    // compiled provider-unit row; no other unit
+    let (Some(instance), Some(row)) = (
+        provider_run::provider_socket_instance(unit.as_str()),
+        interim_provider_unit(unit.as_str()),
+    ) else {
+        return Err(Refusal::refused(format!(
+            "unit {} is not nv-stx-provider@<instance>.socket of a hostable provider instance with a compiled unit row, so it is not a provider socket the helper may control",
+            unit.as_str()
+        )));
+    };
     if !matches!(op, UnitOp::Start | UnitOp::Stop) {
         return Err(Refusal::refused(format!(
             "op {} is not start or stop",
@@ -604,27 +640,25 @@ pub(crate) fn authorize(
             "an instance_token is not accepted for a provider socket",
         ));
     }
-    // SEAM-19 INV-DEP-34: only nv-stx-provider@<hostable instance>.socket, closed charset; no other unit
-    let Some(instance) = provider_run::provider_socket_instance(unit.as_str()) else {
-        return Err(Refusal::refused(format!(
-            "unit {} is not nv-stx-provider@<instance>.socket of a hostable provider instance",
-            unit.as_str()
-        )));
-    };
-    let i = instance.as_str();
+    let i = row.instance;
     // the helper reads the journal itself: the agent's word is never the authority (decision 2)
     let fold = match journal.installations() {
         Ok(fold) => fold,
         // SEAM-19 INV-DEP-34: a provider can always be stopped (A2); an unreadable journal is when an operator may
         // need it most, so Stop skips the binding and the epoch there, never the unit rule above; Start fails closed
+        // (whether the journal holds a record of the instance is unknown)
         Err(r) if matches!(op, UnitOp::Stop) => {
             tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.unit = unit.as_str(),
                 f.journal_seq = req.journal_seq, f.transient = r.transient, f.detail = %r.detail,
                 "drain-queue: the host journal cannot be read whole; Stop proceeds without the record binding");
-            return Ok(Plan::Stop { instance });
+            return Ok(Plan::Stop(row));
         }
         Err(r) => return Err(r),
     };
+    // the merged rule (#1931 with #1808): an instance the journal has never recorded keeps the interim node.toml rule
+    if fold.deciding(i).is_none() {
+        return authorize_unrecorded(h, agent, req, row, journal);
+    }
     let seq = req.journal_seq;
     let Some(rec) = fold.at(seq) else {
         return Err(Refusal::refused(format!(
@@ -659,7 +693,7 @@ pub(crate) fn authorize(
                 "Stop of {i} is refused: its latest 0x8032 record (seq {seq}) is active and enabled"
             )));
         }
-        return Ok(Plan::Stop { instance });
+        return Ok(Plan::Stop(row));
     }
     // SEAM-19 INV-DEP-07: Start only on an active, enabled record
     if !provider_run::runs(rec) {
@@ -676,7 +710,7 @@ pub(crate) fn authorize(
             "expected_release is not the release of the 0x8032 record at seq {seq}"
         )));
     }
-    let release = admitted_release(h, instance)?;
+    let release = admitted_release(h, row)?;
     if release != *expected_release {
         return Err(Refusal::refused(format!(
             "expected_release is not the admitted release {release}"
@@ -697,41 +731,111 @@ pub(crate) fn authorize(
         root_gid: h.root_gid,
         agent_uid: agent.uid,
     };
-    // A3: ExecStart= comes from the admitted release itself, never from the request
+    // A3: the release's own provider entrypoint, checked whole (manifest bound to the digest, one service entrypoint
+    // below bin/, listed 0555, resolved beneath the release tree with no symlink) ...
     let exec_start = exec_start::provider_exec_start(&h.root, &owners, &release)?;
+    // ... and it must be the one the row's drop-in names, so the file A3 checked is the file that runs
+    let row_exec = format!(
+        "{INTERIM_RELEASES_DIR}/{}/bin/{}",
+        release_hex(&release),
+        row.entrypoint
+    );
+    if exec_start != row_exec {
+        return Err(Refusal::refused(format!(
+            "the release's provider entrypoint {exec_start} is not {row_exec}, the compiled entrypoint of {i}'s provider unit"
+        )));
+    }
     Ok(Plan::Start {
-        instance,
+        unit: row,
         release,
         host_uid: agent.uid,
         user,
         group,
-        exec_start,
     })
 }
 
-/// The service drop-in's exact text: `ExecStart=` from the admitted release (A3), the service account from the
-/// compiled table, the admitted release (64 lowercase hex, the form the provider parses) and the host account's uid,
+/// The interim authority for an instance with no `0x8032` record ever (#1808; nv-stx-59's rulings (2), (a) and (b)):
+/// `Stop` needs only the unit and a valid request (it does not check hosted, the release or the epoch, so a provider
+/// can always be stopped); `Start` needs the instance in `[providers] hosted`, its admitted release equal to
+/// `expected_release`, the persisted epoch and its service account. `journal_seq` binds nothing here.
+fn authorize_unrecorded(
+    h: &Host,
+    agent: &AgentIds,
+    req: &HelperRequest,
+    row: &'static InterimProviderUnit,
+    journal: &mut dyn JournalSource,
+) -> Result<Plan, Refusal> {
+    let HelperAction::UnitControl {
+        op,
+        expected_release,
+        ..
+    } = &req.action
+    else {
+        return Err(Refusal::refused(
+            "the request is not a unit_control request",
+        ));
+    };
+    if matches!(op, UnitOp::Stop) {
+        return Ok(Plan::Stop(row));
+    }
+    // SEAM-19 INV-DEP-07: with no installation record, only node.toml's interim [providers] lets an instance start
+    if !hosted(h, row.instance)? {
+        return Err(Refusal::refused(format!(
+            "{} is not in [providers] hosted of /etc/nv-stx/node.toml",
+            row.instance
+        )));
+    }
+    let release = admitted_release(h, row)?;
+    if *expected_release != release {
+        return Err(Refusal::refused(format!(
+            "expected_release is not the admitted release {release}"
+        )));
+    }
+    // INV-DEP-34 helper: a stale expected_development_epoch is refused
+    let persisted = journal.persisted()?;
+    if persisted != req.expected_development_epoch {
+        return Err(Refusal::refused(format!(
+            "expected_development_epoch {} is not the persisted epoch {}",
+            req.expected_development_epoch.get(),
+            persisted.get()
+        )));
+    }
+    let (user, group) = service_account(&h.root, h.root_uid, row.instance)?;
+    Ok(Plan::Start {
+        unit: row,
+        release,
+        host_uid: agent.uid,
+        user,
+        group,
+    })
+}
+
+/// `release` as 64 lowercase hex, the form the providers parse and the release directory's name.
+fn release_hex(release: &ArtifactDigest) -> String {
+    release
+        .to_string()
+        .strip_prefix("sha256:")
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The service drop-in's exact text (`InterimProviderUnit::service_dropin`): the one `ExecStart=` (the row's
+/// entrypoint under the admitted release's directory), the service account from the compiled table, the admitted
+/// release (64 lowercase hex, the form the providers parse), the host account's uid and the row's fixed environment,
 /// nothing from the request.
 pub(crate) fn service_dropin(
-    exec_start: &str,
+    unit: &InterimProviderUnit,
     release: &ArtifactDigest,
     host_uid: u32,
     user: &str,
     group: &str,
 ) -> String {
-    let hex = release
-        .to_string()
-        .strip_prefix("sha256:")
-        .unwrap_or_default()
-        .to_owned();
-    format!(
-        "[Service]\nExecStart={exec_start}\nUser={user}\nGroup={group}\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={hex}\nEnvironment=NVSTX_PROVIDER_HOST_UID={host_uid}\n"
-    )
+    unit.service_dropin(&release_hex(release), host_uid, user, group)
 }
 
-/// The socket drop-in's exact text (§3.9): the provider's account from the compiled table, its host's group.
-pub(crate) fn socket_dropin(user: &str) -> String {
-    format!("[Socket]\nSocketUser={user}\nSocketGroup={INTERIM_CP023_SOCKET_GROUP}\n")
+/// The socket drop-in's exact text: the row's fixed constants (§3.9).
+pub(crate) fn socket_dropin(unit: &InterimProviderUnit) -> String {
+    unit.socket_dropin()
 }
 
 /// A directory the drop-ins may go beneath: root-owned and not group- or other-writable.
@@ -809,36 +913,28 @@ fn ran(s: Result<ChildStatus, Refusal>, call: Call) -> Result<(), Refusal> {
 fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Refusal> {
     match plan {
         Plan::Start {
-            instance,
+            unit,
             release,
             host_uid,
             user,
             group,
-            exec_start,
         } => {
-            let socket = provider_run::provider_socket(*instance);
             // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
-            write_dropin(h, &socket, &socket_dropin(user))?;
+            write_dropin(h, unit.socket, &socket_dropin(unit))?;
             write_dropin(
                 h,
-                &provider_service(*instance),
-                &service_dropin(exec_start, release, *host_uid, user, group),
+                unit.service,
+                &service_dropin(unit, release, *host_uid, user, group),
             )?;
             ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
-            let start = Call::StartSocket(*instance);
-            ran(sys.run(start), start)?;
-            Ok(format!("{socket} started for release {release}"))
+            ran(sys.run(Call::StartSocket(unit)), Call::StartSocket(unit))?;
+            Ok(format!("{} started for release {release}", unit.socket))
         }
-        Plan::Stop { instance } => {
+        Plan::Stop(unit) => {
             // the socket first, so it cannot activate the service again, then the service if it runs
-            let (socket, service) = (Call::StopSocket(*instance), Call::StopService(*instance));
-            ran(sys.run(socket), socket)?;
-            ran(sys.run(service), service)?;
-            Ok(format!(
-                "{} and {} stopped",
-                provider_run::provider_socket(*instance),
-                provider_service(*instance)
-            ))
+            ran(sys.run(Call::StopSocket(unit)), Call::StopSocket(unit))?;
+            ran(sys.run(Call::StopService(unit)), Call::StopService(unit))?;
+            Ok(format!("{} and {} stopped", unit.socket, unit.service))
         }
     }
 }
@@ -968,3 +1064,8 @@ pub(crate) fn run_system() -> u8 {
 #[cfg(test)]
 #[path = "unit_control_tests.rs"]
 mod tests;
+
+/// #1808's suite for an instance with no `0x8032` record ever (the interim node.toml rule), kept whole by the merge.
+#[cfg(test)]
+#[path = "unit_control_unrecorded_tests.rs"]
+mod unrecorded_tests;

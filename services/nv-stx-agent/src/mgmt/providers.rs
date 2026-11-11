@@ -110,7 +110,24 @@ pub(crate) const CP020: ProviderSpec = ProviderSpec {
     thread: "nvstx-cp020-supervisor",
 };
 
-/// Every instance the agent can supervise, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`).
+/// The reference `AuthenticationProvider` (WP-D3-07 slice 4b), dialled by the node realm's login broker
+/// ([`super::authn`]) on `providers/authn-reference/nvpv.sock`, never by a [`Supervisor`]: it is not in [`HOSTED`].
+/// Its `HELLO` may list only `nv-stx.authn.v1` (nv-stx3's condition 2). Its admitted release follows CP-023's rule:
+/// `installations/authn-reference/active -> ../../releases/<d>`, with `bin/nv-stx-authn-reference` in it.
+// interim until S1.18 slice 3: session-owned liveness
+pub(crate) const AUTHN_REF: ProviderSpec = ProviderSpec {
+    instance: "authn-reference",
+    account: "nvstx-authnreference",
+    family: ("nv-stx.authn.v1", 1),
+    release: ("authn-reference", "nv-stx-authn-reference"),
+    socket: "providers/authn-reference/nvpv.sock",
+    unit_socket: "providers/authn-reference/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-authnref-broker",
+};
+
+/// Every instance the agent supervises, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`, which
+/// also names [`AUTHN_REF`], dialled by the login broker instead).
 pub(crate) const HOSTED: [&ProviderSpec; 2] = [&CP023, &CP020];
 
 /// CP-023's family (the slice 1 name, kept for its tests).
@@ -1416,8 +1433,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
     }
 }
 
-/// Why [`open`] did not bring a session up.
-struct OpenError {
+/// Why [`open`] did not bring a session up. Its `Display` is the reason text alone (the login broker logs it).
+pub(crate) struct OpenError {
     why: String,
     /// The unit is not listening ([`dial_missing`]): the dial found no socket at the path (`ChannelError::Missing`), or
     /// was refused (`ECONNREFUSED`, [`refused`]) while no listener is bound at the path (`/proc/net/unix`).
@@ -1433,9 +1450,17 @@ impl From<String> for OpenError {
     }
 }
 
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// Derive the admitted release, resolve the account, connect and run the handshake. Nothing is dialled unless the
-/// release is admitted and the account resolves.
-fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), OpenError> {
+/// release is admitted and the account resolves. The login broker runs it on every dial (nv-stx3's condition 2).
+pub(crate) fn open(
+    cfg: &SupervisorConfig,
+) -> Result<(HostSession, UnixStream, [u8; 32]), OpenError> {
     let spec = cfg.spec;
     let digest = admitted(cfg)?;
     let uid = provider_uid(&cfg.uid, spec.account)?;
