@@ -10180,6 +10180,7 @@ mod part_ready_gate {
         let deny = Arc::new(PartGate(
             Ok(GateOutcome::Deny {
                 reason: BoundedReason::new("part too small"),
+                code: None,
             }),
             Mutex::new(Vec::new()),
             true,
