@@ -52,7 +52,7 @@ fn put(md: &Mem, ctx: &RequestContext, g: u8, c: u8) {
 }
 
 fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxError> {
-    delete_full(md, ctx, g, None, None, &[])
+    delete_full(md, ctx, g, None, None, None, &[])
 }
 
 fn delete_withdrawing(
@@ -61,7 +61,17 @@ fn delete_withdrawing(
     g: u8,
     withdraw: &[(CommitId, InternalGenerationId)],
 ) -> Result<DeleteOutcome, NvStxError> {
-    delete_full(md, ctx, g, None, None, withdraw)
+    delete_full(md, ctx, g, None, None, None, withdraw)
+}
+
+/// [`delete`] naming `removed` as its `object.version-deleted` event ID (a node with a built-in index).
+fn delete_removing(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    removed: Option<OutboxEventId>,
+) -> Result<DeleteOutcome, NvStxError> {
+    delete_full(md, ctx, g, None, None, removed, &[])
 }
 
 fn delete_with(
@@ -71,15 +81,15 @@ fn delete_with(
     versioning: Option<&dyn VersionPolicy>,
     marker: Option<u8>,
 ) -> Result<DeleteOutcome, NvStxError> {
-    delete_full(md, ctx, g, versioning, marker, &[])
+    delete_full(md, ctx, g, versioning, marker, None, &[])
 }
-
 fn delete_full(
     md: &Mem,
     ctx: &RequestContext,
     g: u8,
     versioning: Option<&dyn VersionPolicy>,
     marker: Option<u8>,
+    removed: Option<OutboxEventId>,
     withdraw: &[(CommitId, InternalGenerationId)],
 ) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
@@ -92,12 +102,85 @@ fn delete_full(
             generation: generation(g),
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: removed,
             now_ns: 1_762_000_000_000_000_000,
             withdraw,
             versioning,
             marker_generation: marker.map(generation),
         },
     ))
+}
+
+/// Every outbox event of `class` as (partition, commit order, payload bytes), read back through SEAM-03's outbox
+/// codec.
+fn events_of(
+    md: &Mem,
+    ctx: &RequestContext,
+    class: nv_stx_metadata::outbox::EventClass,
+) -> Vec<(u16, u64, Vec<u8>)> {
+    use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope, p, 0).unwrap();
+        for (k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            if ev.r#type == event_type(class) {
+                let order = u64::from_be_bytes(k[k.len() - 24..k.len() - 16].try_into().unwrap());
+                out.push((p, order, ev.data));
+            }
+        }
+    }
+    out
+}
+
+/// S4.2 (h) follow-up: a DELETE that names an `object.version-deleted` event ID commits that event with the DELETE,
+/// right after its `gc.handoff` in the object's partition, naming the removed version's generation, logical length and
+/// content type (its version row is gone afterwards). DENY half: a DELETE that names none writes no such event (a node
+/// without a built-in index pays nothing).
+#[test]
+fn s42h_a_delete_naming_the_event_commits_the_removed_versions_index_values() {
+    use crate::pipeline::removed_event::Removed;
+    use nv_stx_metadata::outbox::EventClass;
+    let ctx = context();
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A))
+        .unwrap()
+        .record;
+    let id = OutboxEventId::from_bytes([0x27; 16]).unwrap();
+    delete_removing(&md, &ctx, GEN_A, Some(id)).unwrap();
+    let handoff = events_of(&md, &ctx, EventClass::GcHandoff);
+    let removed = events_of(&md, &ctx, EventClass::ObjectVersionDeleted);
+    assert_eq!(handoff.len(), 1);
+    assert_eq!(removed.len(), 1);
+    let (p, order, data) = &removed[0];
+    assert_eq!(
+        (*p, *order),
+        (handoff[0].0, handoff[0].1 + 1),
+        "the handoff's partition, the next order"
+    );
+    assert_eq!(
+        Removed::decode(data).unwrap(),
+        Removed {
+            bucket: bucket_ctx().bucket,
+            key,
+            generation: generation(GEN_A),
+            length: v.logical_length,
+            content_type: v.content_type,
+        }
+    );
+
+    // DENY: no ID, no event (the handoff alone)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert_eq!(events_of(&md, &ctx, EventClass::GcHandoff).len(), 1);
+    assert!(events_of(&md, &ctx, EventClass::ObjectVersionDeleted).is_empty());
 }
 
 /// The marker row of commit `c` (generation `g`'s given-up PUT), as stored: `None` when absent.
@@ -861,6 +944,7 @@ fn delete_named(
             generation: generation(g),
             commit_id: CommitId::from_bytes([g ^ 0x80; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([g ^ 0x40; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             versioning,
             marker_generation: Some(generation(MARKER)),
