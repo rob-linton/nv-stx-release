@@ -1788,6 +1788,61 @@ impl Store {
         self.write(e, |txn| self.add_version_in(txn, e, scope, key_id, c))
     }
 
+    /// `ListKeys` through `KmsAdmin` (SEAM-22 §3.19 op 0x0228, read-only), in one write transaction that changes no key
+    /// state: reads the lineages of `scope` only (the family's key is `13 ‖ tenant ‖ namespace ‖ key_id`, so the range
+    /// never leaves the prefix) after `after` (`None`: from the first), at most `limit` of them in `KeyId` byte order,
+    /// then persists the admitted `nonce` (SEAM-14 OD-AUZ-27). A namespace without lineages lists none.
+    ///
+    /// # Errors
+    /// `Corrupt` for a record whose key ID does not match its key; [`NonceWriteFailed`]. On any `Err` nothing is
+    /// written.
+    pub(crate) fn list_keys_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        after: Option<&KeyId>,
+        limit: usize,
+        nonce: &AdmittedNonce,
+    ) -> Result<KeyListRead, E> {
+        self.write_or(e, |txn| {
+            let read = {
+                let lt = Self::open_table(txn, Family::Lineage)?;
+                let prefix = lineage_prefix(scope);
+                let start = after.map_or_else(|| prefix.clone(), |k| lineage_key(scope, k));
+                let mut lineages = Vec::new();
+                let mut more = false;
+                for item in lt.range(start.as_slice()..).map_err(io)? {
+                    let (k, v) = item.map_err(io)?;
+                    let k = k.value();
+                    if !k.starts_with(&prefix) {
+                        break;
+                    }
+                    // the cursor itself is not listed again
+                    if after.is_some() && k == start.as_slice() {
+                        continue;
+                    }
+                    if lineages.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    let rec: KeyLineageRecord = self.open_value(k, v.value())?;
+                    if lineage_key(scope, &rec.key_id).as_slice() != k {
+                        return Err(StoreError::Corrupt {
+                            family: Family::Lineage.code(),
+                        }
+                        .into());
+                    }
+                    lineages.push(rec);
+                }
+                KeyListRead { lineages, more }
+            };
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits before its answer leaves
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(read)
+        })
+    }
+
     /// `GetKey` through `KmsAdmin` (SEAM-22 §3.19 op 0x0228, read-only), in one write transaction that changes no key
     /// state: reads the lineage under `scope` (another namespace's lineage is `NotFound("lineage")`, like an unknown
     /// one) and its versions above `after`, at most `limit` of them in version order, then persists the admitted `nonce`
@@ -2374,6 +2429,15 @@ pub(crate) struct KeyRead {
     /// Its versions above the asked one, ascending.
     pub(crate) versions: Vec<KeyVersionRecord>,
     /// Versions above the last one listed exist.
+    pub(crate) more: bool,
+}
+
+/// What op 0x0228 `ListKeys` reads ([`Store::list_keys_admitted`]): one page of a namespace's lineages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyListRead {
+    /// The lineages after the cursor, in `KeyId` byte order.
+    pub(crate) lineages: Vec<KeyLineageRecord>,
+    /// Lineages after the last one listed exist.
     pub(crate) more: bool,
 }
 

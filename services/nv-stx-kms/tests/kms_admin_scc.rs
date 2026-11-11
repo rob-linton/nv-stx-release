@@ -66,7 +66,8 @@ use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord, Namespac
 use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
 use nv_stx_kms_proto::admin::{
     self as wire, Body as _, DestroySubOp, GetKeyAnswer, GetKeyBody, KeyDestructionBody,
-    KeyVersionInfo, RevokeKeyBody, RotateKeyBody, STATUS_OK, STATUS_REFUSED,
+    KeySummary, KeyVersionInfo, ListKeysAnswer, RevokeKeyBody, RotateKeyBody, STATUS_OK,
+    STATUS_REFUSED,
 };
 use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
@@ -652,13 +653,37 @@ impl Bed {
         scope: NamespaceScope,
         tweak: impl FnOnce(&mut KmsAdminAssertion),
     ) -> Vec<u8> {
-        let op_body = GetKeyBody {
+        let body = GetKeyBody {
             key_id: key_id.as_bytes().to_vec(),
             after_version,
-        }
-        .encode_body()
-        .unwrap()
-        .to_vec();
+            sub_op: wire::KEY_QUERY_GET,
+        };
+        self.key_query_request(&body, scope, tweak)
+    }
+
+    /// A signed op 0x0228 `ListKeys` request in `scope` after `cursor` (`None`: from the first lineage).
+    fn list_keys_request(
+        &self,
+        cursor: Option<KeyId>,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let body = GetKeyBody {
+            key_id: cursor.map_or_else(Vec::new, |k| k.as_bytes().to_vec()),
+            after_version: 0,
+            sub_op: wire::KEY_QUERY_LIST,
+        };
+        self.key_query_request(&body, scope, tweak)
+    }
+
+    /// A signed op 0x0228 request carrying `body`.
+    fn key_query_request(
+        &self,
+        body: &GetKeyBody,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = body.encode_body().unwrap().to_vec();
         let mut a = self.assertion(&op_body, scope);
         a.op = 0x0228;
         tweak(&mut a);
@@ -1572,6 +1597,60 @@ fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
     b.assert_state(
         GENESIS_ENTRIES + 4,
         "the two refusals past verification and the two reads each wrote their nonce, no key state",
+    );
+}
+
+/// `ListKeys` (op 0x0228 sub-op 1) over the SCC on the real binary: a key admin lists its namespace's lineages (the
+/// genesis lineage: `Active` v2, next v3), with nothing of the material.
+///
+/// - DENY: an assertion without `namespace.key-admin` is `AUZ_DENIED`; a key admin of another tenant's namespace lists
+///   nothing of this namespace (an empty list).
+/// - ALLOW: status 0 with the `ListKeysAnswer` body.
+///
+/// The oracle beside the answers is the state store opened after serve stopped: every version record unchanged, and
+/// one entry (its nonce) per request admitted past verification (the role refusal is made in verification).
+#[test]
+fn binary_list_keys_over_scc_lists_only_the_callers_namespace() {
+    let mut b = bed("scc-list-keys");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.list_keys_request(None, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: another tenant's namespace lists none of this namespace's lineages
+    let (_, r) = a.admin(&b.list_keys_request(None, scope_b(), |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let other = ListKeysAnswer::decode_body(&r.body).unwrap();
+    assert_eq!(
+        other,
+        ListKeysAnswer {
+            keys: Vec::new(),
+            more: false
+        }
+    );
+
+    // ALLOW
+    let (_, r) = a.admin(&b.list_keys_request(None, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+    assert_eq!(
+        ListKeysAnswer::decode_body(&r.body).unwrap(),
+        ListKeysAnswer {
+            keys: vec![KeySummary {
+                key_id: b.fixture.key_id.as_bytes().to_vec(),
+                current_active: 2,
+                next_version: 3,
+            }],
+            more: false,
+        }
+    );
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 2,
+        "the other namespace's list and the allowed list each wrote their nonce, no key state",
     );
 }
 

@@ -58,9 +58,17 @@ pub const OP_REVOKE_KEY: u32 = 0x0222;
 /// rotate step only ([`ROTATE_SUB_OP_ROTATE`]). With [`OP_KEY_DESTRUCTION`], [`OP_REVOKE_KEY`] and [`OP_GET_KEY`], the
 /// ops this version carries.
 pub const OP_ROTATE_KEY: u32 = 0x0220;
-/// The op code of `ListKeys` / `GetKey` (§3.19 op table: namespace scope, key-admin, read-only, no state change); this
-/// version carries `GetKey` only ([`GetKeyBody`], answered with [`GetKeyAnswer`]).
+/// The op code of `ListKeys` / `GetKey` (§3.19 op table: namespace scope, key-admin, read-only, no state change), told
+/// apart by `GetKeyBody.sub_op`: [`KEY_QUERY_GET`] (answered with [`GetKeyAnswer`]) or [`KEY_QUERY_LIST`] (answered
+/// with [`ListKeysAnswer`]).
 pub const OP_GET_KEY: u32 = 0x0228;
+/// `GetKeyBody.sub_op` of `GetKey` (0, the field absent): one lineage and its versions.
+pub const KEY_QUERY_GET: u32 = 0;
+/// `GetKeyBody.sub_op` of `ListKeys`: the namespace's lineages after the cursor `key_id`.
+pub const KEY_QUERY_LIST: u32 = 1;
+/// The most lineages one [`ListKeysAnswer`] lists ([PROPOSED]): 64 entries of at most 42 bytes keep the answer below
+/// [`MAX_OP_BODY`]; more are read in pages through `GetKeyBody.key_id` as the cursor.
+pub const LIST_KEYS_MAX: usize = 64;
 /// `RotateKeyBody.sub_op` of `RotateKey`: the lineage's next version becomes `Active`, the previous one `DecryptOnly`.
 pub const ROTATE_SUB_OP_ROTATE: u32 = 1;
 /// The most versions one [`GetKeyAnswer`] lists ([PROPOSED]): 128 entries of at most 15 bytes keep the answer far
@@ -580,16 +588,24 @@ impl Body for RotateKeyBody {
     }
 }
 
-/// `GetKeyBody`: op `0x0228`'s `op_body` (`GetKey`): one lineage of the request's namespace and its versions above
-/// `after_version`, at most [`GET_KEY_MAX_VERSIONS`] of them.
+/// `GetKeyBody`: op `0x0228`'s `op_body`.
+///
+/// - `GetKey` ([`KEY_QUERY_GET`]): one lineage of the request's namespace and its versions above `after_version`, at
+///   most [`GET_KEY_MAX_VERSIONS`] of them.
+/// - `ListKeys` ([`KEY_QUERY_LIST`]): the namespace's lineages in `KeyId` byte order after the cursor `key_id` (absent:
+///   from the first), at most [`LIST_KEYS_MAX`] of them; `after_version` is absent.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct GetKeyBody {
-    /// 16-byte `KeyId` of the lineage.
+    /// `GetKey`: the 16-byte `KeyId` of the lineage. `ListKeys`: the cursor, the last lineage of the previous page, or
+    /// absent.
     #[prost(bytes = "vec", tag = "1")]
     pub key_id: Vec<u8>,
-    /// List the versions above this one: 0 from the first, or the last version of the previous page.
+    /// `GetKey`: list the versions above this one (0 from the first, or the last version of the previous page).
     #[prost(uint64, tag = "2")]
     pub after_version: u64,
+    /// [`KEY_QUERY_GET`] or [`KEY_QUERY_LIST`].
+    #[prost(uint32, tag = "3")]
+    pub sub_op: u32,
 }
 
 impl GetKeyBody {
@@ -600,11 +616,78 @@ impl GetKeyBody {
     pub fn key_id_typed(&self) -> Result<KeyId, FrameError> {
         id16(&self.key_id, KeyId::from_bytes, "key_id")
     }
+
+    /// `ListKeys`' cursor: `None` from the first lineage.
+    ///
+    /// # Errors
+    /// `Field("key_id")` for a present but zero or wrong-length ID.
+    pub fn list_cursor(&self) -> Result<Option<KeyId>, FrameError> {
+        if self.key_id.is_empty() {
+            Ok(None)
+        } else {
+            self.key_id_typed().map(Some)
+        }
+    }
 }
 
 impl Body for GetKeyBody {
     fn check(&self) -> Result<(), FrameError> {
-        self.key_id_typed().map(|_| ())
+        match self.sub_op {
+            KEY_QUERY_GET => self.key_id_typed().map(|_| ()),
+            KEY_QUERY_LIST => {
+                self.list_cursor()?;
+                ensure(self.after_version == 0, "after_version")
+            }
+            // SEAM-22 INV-KMS-34: an unknown step is refused before anything is issued
+            _ => Err(field("sub_op")),
+        }
+    }
+}
+
+/// One lineage in a [`ListKeysAnswer`]: its ID, its `Active` version and its next version, nothing of its material.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct KeySummary {
+    /// 16-byte `KeyId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The lineage's one `Active` version, 0 when it has none.
+    #[prost(uint64, tag = "2")]
+    pub current_active: u64,
+    /// The next version the lineage will create.
+    #[prost(uint64, tag = "3")]
+    pub next_version: u64,
+}
+
+/// `ListKeysAnswer`: the `KmsAdminResult.body` of a successful op `0x0228` `ListKeys`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ListKeysAnswer {
+    /// The lineages after the cursor, in `KeyId` byte order, at most [`LIST_KEYS_MAX`].
+    #[prost(message, repeated, tag = "1")]
+    pub keys: Vec<KeySummary>,
+    /// More lineages follow the last one listed: ask again with it as the cursor.
+    #[prost(bool, tag = "2")]
+    pub more: bool,
+}
+
+impl Body for ListKeysAnswer {
+    /// `keys` (field 1) is the one repeated field.
+    const REPEATED: &'static [u32] = &[1];
+
+    fn check(&self) -> Result<(), FrameError> {
+        ensure(self.keys.len() <= LIST_KEYS_MAX, "keys")?;
+        for k in &self.keys {
+            id16(&k.key_id, KeyId::from_bytes, "keys")?;
+            ensure(
+                k.next_version >= 1 && k.current_active < k.next_version,
+                "keys",
+            )?;
+        }
+        let ascending = self
+            .keys
+            .iter()
+            .zip(self.keys.iter().skip(1))
+            .all(|(a, b)| a.key_id < b.key_id);
+        ensure(ascending, "keys")
     }
 }
 
