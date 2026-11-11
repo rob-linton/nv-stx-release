@@ -1237,6 +1237,75 @@ impl Record for KeyVersionRecord {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// 0x2215 NamespaceRootsRecord (family 0x15): chosen here (S4.14 CP-022 slice 1)
+
+/// A namespace's software-custody roots under one ARR generation (struct 0x2215, family 0x15; chosen here, SEAM-22
+/// §3.4 hierarchy table): the NSK escrowed under ARR and the NRK sealed under the NSK. Neither secret is readable
+/// with the SEK alone (SEAM-22 INV-KMS-36): the NSK needs ARR, which only genesis and unseal hold, and the NRK needs
+/// the NSK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceRootsRecord {
+    /// `EscrowRecord` (0x2205): scope `Namespace`, kind NSK, `kms-kwp-ctx-v1(ARR, EscrowContext{Nsk}, NSK)`.
+    pub nsk: crate::seal::manifest::EscrowRecord,
+    /// The NRK version these bytes seal: the domain record's `nrk`.
+    pub nrk: KeyRef,
+    /// `kms-kwp-ctx-v1(NSK, SealContext{key_class NamespaceRoot (3), nrk, hierarchy, recovery_generation}, NRK)`.
+    pub nrk_sealed: [u8; crate::seal::manifest::WRAPPED_LEN],
+    /// `HMAC-SHA-256(NRK, "nvstx-kms-commit-v1" ‖ SealContext)`: checked after every unseal.
+    pub nrk_commitment: [u8; 32],
+}
+
+impl NamespaceRootsRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        use crate::seal::manifest::{EscrowScope, SecretKind};
+        // SEAM-22 INV-KMS-04: the escrow and the sealed NRK name one namespace, the NSK's own
+        match (self.nsk.secret_kind, self.nsk.scope) {
+            (SecretKind::Nsk, EscrowScope::Namespace(s)) if s == *self.nrk.domain().scope() => {
+                Ok(())
+            }
+            _ => Err(RecordError::Invalid("nsk")),
+        }
+    }
+}
+
+impl Record for NamespaceRootsRecord {
+    const FAMILY: Family = Family::NamespaceEscrow;
+    const STRUCT_CODE: u16 = 0x2215;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let nsk = self
+            .nsk
+            .to_cbe_bytes()
+            .map_err(|_| RecordError::Invalid("nsk"))?;
+        let mut w = writer_for::<Self>();
+        enc(w.bytes16(&nsk), "nsk")?;
+        write_keyref(&mut w, &self.nrk);
+        w.raw(&self.nrk_sealed);
+        w.raw(&self.nrk_commitment);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let nsk = crate::seal::manifest::EscrowRecord::from_cbe_bytes(prim(r.bytes16())?)
+            .map_err(|_| RecordError::Invalid("nsk"))?;
+        let nrk = read_keyref(&mut r, "nrk")?;
+        let nrk_sealed = prim(r.array())?;
+        let nrk_commitment = prim(r.array())?;
+        finish(&r)?;
+        let rec = NamespaceRootsRecord {
+            nsk,
+            nrk,
+            nrk_sealed,
+            nrk_commitment,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 0x221A VersionSealLog (family 0x1A): chosen here
 
 /// Most seal nonces one [`VersionSealLog`] holds; a write beyond it marks the log incomplete.

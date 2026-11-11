@@ -32,6 +32,10 @@ pub(crate) const CARD_STATE: [&str; 3] = ["var", "lib", "nv-stx"];
 
 /// CP-023's instance and entrypoint, from the one table `nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS`
 /// (which `ActivateGeneration` also reads).
+#[allow(
+    dead_code,
+    reason = "the agent's mgmt::providers and the tests read it; the helper keys by the compiled provider-unit row"
+)]
 pub(crate) const CP023: (&str, &str) = nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[0];
 
 /// Where the walk starts and what owner it expects.
@@ -188,25 +192,30 @@ pub(crate) mod tests {
 
     /// `root/<state>/releases/<D>/bin/<entrypoint>` and `installations/cp-023/active -> ../../releases/<D>`.
     pub(crate) fn lay_out(root: &Path, state: &[&str]) -> PathBuf {
+        lay_out_named(root, state, D)
+    }
+
+    /// [`lay_out`] with the release directory named `name` (a test whose release digest is its manifest's).
+    pub(crate) fn lay_out_named(root: &Path, state: &[&str], name: &str) -> PathBuf {
         let mut s = root.to_path_buf();
         s.extend(state);
-        std::fs::create_dir_all(s.join(format!("releases/{D}/bin"))).unwrap();
-        std::fs::write(s.join(format!("releases/{D}/bin/{}", CP023.1)), b"exe").unwrap();
+        std::fs::create_dir_all(s.join(format!("releases/{name}/bin"))).unwrap();
+        std::fs::write(s.join(format!("releases/{name}/bin/{}", CP023.1)), b"exe").unwrap();
         std::fs::create_dir_all(s.join("installations/cp-023")).unwrap();
         std::os::unix::fs::symlink(
-            format!("../../releases/{D}"),
+            format!("../../releases/{name}"),
             s.join("installations/cp-023/active"),
         )
         .unwrap();
         // umask-proof: the entrypoint 0555 (§3.9 release files), every directory 0755
         std::fs::set_permissions(
-            s.join(format!("releases/{D}/bin/{}", CP023.1)),
+            s.join(format!("releases/{name}/bin/{}", CP023.1)),
             std::fs::Permissions::from_mode(0o555),
         )
         .unwrap();
         for p in [
-            s.join(format!("releases/{D}/bin")),
-            s.join(format!("releases/{D}")),
+            s.join(format!("releases/{name}/bin")),
+            s.join(format!("releases/{name}")),
             s.join("releases"),
             s.join("installations/cp-023"),
             s.join("installations"),

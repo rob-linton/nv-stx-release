@@ -116,6 +116,22 @@ impl NodeLogin {
         })
     }
 
+    /// The login-attempt throttle, shared with the provider-mechanism login (WP-D3-07 slice 4b: one budget per
+    /// account key, whatever the mechanism).
+    pub(crate) fn limiter(&self) -> &AttemptLimiter {
+        &self.limiter
+    }
+
+    /// The throttle's account key of `login` under `mechanism` in this realm (SEAM-14 §3.5.1 "Account key").
+    pub(crate) fn account_key<'a>(&self, mechanism: &'a str, login: &'a str) -> AccountKey<'a> {
+        AccountKey {
+            authority: self.auth.store().store_scope(),
+            realm: self.realm,
+            mechanism,
+            login,
+        }
+    }
+
     /// Hash computations so far (tests: one per login, real or dummy).
     #[cfg(test)]
     pub(crate) fn computed(&self) -> u64 {
@@ -287,19 +303,37 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = s.shutdown().await;
         return None;
     };
-    let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source, host, authority, &request).await,
-        Err(r) => Answer::Refused(r),
+    let (answer, challenge) = match read_head(s).await {
+        Ok(head) => {
+            let challenge = (head.method == "POST")
+                .then(|| super::authn::kind(&head.target))
+                .flatten();
+            (
+                route(s, head, source, host, authority, &request).await,
+                challenge,
+            )
+        }
+        Err(r) => (Answer::Refused(r), None),
     };
     let answer = match answer {
         Answer::Stream(stream) => return Some(stream),
         a => a,
     };
-    // only the login route answers these two (SEAM-14 §3.5.1, INV-AUZ-41)
+    // only the login routes answer these (SEAM-14 §3.5.1, INV-AUZ-41): the password login, and a challenge's
+    // complete (WP-D3-07 slice 4b), whose provider being unavailable is a refused sign-in too (nv-stx3's ruling)
+    // A challenge's creation is no sign-in: its refusals (the budget's AUZ_RATE_LIMITED, an unavailable provider)
+    // record nothing here, and code 8 is never reused for it (nv-stx3's ruling)
+    let create = challenge == Some(super::authn::RouteKind::Create);
+    let complete = challenge == Some(super::authn::RouteKind::Complete);
     let refused_login = match &answer {
-        Answer::Throttled(_) => Some(LoginRefusal::Throttled),
+        Answer::Throttled(_) if !create => Some(LoginRefusal::Throttled),
         Answer::Refused(Refusal::Problem { code, .. }) if *code == auz::AUZ_LOGIN_FAILED => {
             Some(LoginRefusal::Failed)
+        }
+        Answer::Refused(Refusal::Problem { code, .. })
+            if complete && *code == auz::AUZ_PROVIDER_UNAVAILABLE =>
+        {
+            Some(LoginRefusal::ProviderUnavailable)
         }
         _ => None,
     };
@@ -502,6 +536,13 @@ async fn route<S: AsyncRead + Unpin>(
     if matches!(authority, Authority::Cluster) {
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
+    // WP-D3-07 slice 4b: the provider-mechanism login's two routes, the other entry points served without a session
+    if head.method == "POST" && super::authn::is_route(&head.target) {
+        return match small(s, head).await {
+            Ok(rq) => super::authn::route(&rq.target, &rq.body, source, host).await,
+            Err(r) => Answer::Refused(r),
+        };
+    }
     let session = match bearer(&head.headers, host) {
         Ok(s) => s,
         // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again; a
@@ -535,6 +576,17 @@ async fn route<S: AsyncRead + Unpin>(
             == nv_stx_mgmt_api::observability::VALIDATE_PATH
     {
         return super::observability::route(s, head, &session, host).await;
+    }
+    // S4.22 S1: the configuration PUT checks node.admin and Idempotency-Key before it reads a body that may exceed
+    // 16 KiB; a target with a query is refused there, never routed elsewhere
+    if head.method == "PUT"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::observability::CONFIG_PATH
+    {
+        return super::observability::update_route(s, head, &session, host, request).await;
     }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
@@ -666,6 +718,14 @@ async fn route<S: AsyncRead + Unpin>(
         "search.query" => super::search::search(&rq.body, &session, host).await,
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
+        // S4.22 S1: the stored export-sink configuration, for node.admin only
+        "system.observability.config.get" => {
+            super::observability::get_route(&rq.target, &session, host)
+        }
+        // served above, before the body is read (S4.22 S1)
+        "system.observability.config.update" => concealed(),
+        // S4.22 S6: the built-in alerts, for node.admin only
+        "system.observability.alerts.list" => super::alerts::list_route(&rq.target, &session, host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),
@@ -1527,48 +1587,55 @@ async fn login(
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
     match verified {
-        Ok((v, name)) => match host.issue_session(
-            &v.principal_id,
-            &name,
-            v.generation,
-            Restriction::None,
-            Factor::Password,
-        ) {
-            Ok(r) => {
-                // management audit before acknowledgement (WP-D0-11): the session's J1 mgt.session.created record is
-                // durable before the 201; one that is not written revokes the session and answers unavailable
-                let Ok(sid) = CredentialId::parse_text(&r.session.session_id) else {
-                    return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
-                };
-                let (h, principal) = (Arc::clone(host), v.principal_id);
-                let audited = tokio::task::spawn_blocking(move || {
-                    h.audit_session(&principal, &sid, SessionEvent::Created)
-                })
-                .await;
-                if !matches!(audited, Ok(Ok(()))) {
-                    tracing::warn!(
-                        f.session_id = %r.session.session_id,
-                        "node login: the session's audit record was not written; the session is revoked"
-                    );
-                    let _ = host.sessions.revoke(sid, RevokeReason::Administrative);
-                    return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
-                }
-                tracing::info!(
-                    f.principal_id = %v.principal_id.to_text(),
-                    f.session_id = %r.session.session_id,
-                    "node login on agent.mgmt"
-                );
-                serde_json::to_vec(&r).map_or_else(
-                    |_| Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
-                    |b| Answer::Json(201, b),
-                )
-            }
-            Err(()) => Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
-        },
+        Ok((v, name)) => {
+            issue_audited(host, &v.principal_id, &name, v.generation, Factor::Password).await
+        }
         Err(AuthError::RateLimited { retry_after_s }) => Answer::Throttled(retry_after_s),
         Err(AuthError::LoginFailed) => Answer::Refused(Refusal::problem(auz::AUZ_LOGIN_FAILED)),
         Err(_) => Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
     }
+}
+
+/// Issues an unrestricted `NodeMgmt` session to `principal` (`login`, at credential `generation`) verified by
+/// `factor`, and writes its J1 `mgt.session.created` record before the `201` (WP-D0-11): a session whose record is not
+/// written is revoked and answered unavailable. The password login and a challenge's `complete` (WP-D3-07 slice 4b)
+/// both end here.
+pub(crate) async fn issue_audited(
+    host: &Arc<ClaimHost>,
+    principal: &nv_stx_types::id::PrincipalId,
+    name: &LoginName,
+    generation: nv_stx_types::generation::CredentialGeneration,
+    factor: Factor,
+) -> Answer {
+    let Ok(r) = host.issue_session(principal, name, generation, Restriction::None, factor) else {
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    };
+    // management audit before acknowledgement (WP-D0-11): the session's J1 mgt.session.created record is durable
+    // before the 201; one that is not written revokes the session and answers unavailable
+    let Ok(sid) = CredentialId::parse_text(&r.session.session_id) else {
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    };
+    let (h, p) = (Arc::clone(host), *principal);
+    let audited =
+        tokio::task::spawn_blocking(move || h.audit_session(&p, &sid, SessionEvent::Created)).await;
+    if !matches!(audited, Ok(Ok(()))) {
+        tracing::warn!(
+            f.session_id = %r.session.session_id,
+            "node login: the session's audit record was not written; the session is revoked"
+        );
+        let _ = host.sessions.revoke(sid, RevokeReason::Administrative);
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
+    tracing::info!(
+        f.principal_id = %principal.to_text(),
+        f.session_id = %r.session.session_id,
+        f.factor = factor.name(),
+        "node login on agent.mgmt"
+    );
+    serde_json::to_vec(&r).map_or_else(
+        |_| Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+        |b| Answer::Json(201, b),
+    )
 }
 
 /// `GET /v1/me`: self-service, so also the claim's restricted session (SEAM-14 OD-AUZ-35 (a)).

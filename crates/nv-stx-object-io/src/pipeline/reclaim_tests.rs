@@ -333,8 +333,10 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             generation: generation(0x44),
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1137,8 +1139,10 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             generation: generation(0x44),
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1443,8 +1447,10 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             generation: generation(0x54),
             commit_id: CommitId::from_bytes([0xD4; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1575,8 +1581,10 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             generation: generation(0x52),
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1628,8 +1636,10 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             generation: generation(0x62),
             commit_id: CommitId::from_bytes([0xD2; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
             versioning: None,
             marker_generation: None,
         },
@@ -1823,7 +1833,7 @@ fn a_superseded_version_with_lock_state_is_never_retired() {
 fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     use crate::pipeline::gc_handoff::{Handoff, partition};
     use crate::pipeline::multipart::tests::{
-        E1, E2, T0, head_current, ordered, plan, two_parts, upload_id,
+        E1, E2, T0, head_current, ordered, plan, plan_as, two_parts, upload_id,
     };
     use crate::pipeline::publication::tests::handoffs;
     use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
@@ -1831,7 +1841,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     let md = Mem::default();
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let second = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let second = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
     let case = Case::new(0x43, 0x83, &[5]);
     let mut p = case.req(&ctx);
@@ -1872,8 +1882,10 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             generation: InternalGenerationId::from_bytes([0xD2 ^ 0x0F; 16]).unwrap(),
             commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: T0 + 300,
             withdraw: &[],
+            withdraw_ids: &[],
             marker_generation: None,
             versioning: None,
         },
@@ -1924,9 +1936,11 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
             now_ns: T0 + 300,
+            removed_event_id: None,
             marker_generation: None,
             versioning: None,
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
     .unwrap();

@@ -211,6 +211,10 @@ pub enum GetError {
     Integrity(Integrity),
     /// The GET pool or the read path has no room (plan M2: a grant refusal fails the stream, it never waits).
     Backpressure,
+    /// E4 (multi-node bed): the version's records sit in another allocation than the request's store scope (another
+    /// node's pool), so this worker reads none of them. Found at planning, before any read or lease: SEAM-08
+    /// `SOURCE_MOVED` (refresh, then an alternate source for the same version).
+    NotLocal,
     /// The `StoreScope` handed in is not bound to the request's context (X5-b1 `bind_store_scope`).
     Scope(NvStxError),
     /// The GET's metadata snapshot outlived its bound: `MD_DEADLINE` (the request's deadline, or the snapshot's hold
@@ -268,6 +272,8 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         // before the first byte; after it the failure is `Terminated` with this as its cause
         GetError::Integrity(_) => io::IO_INTEGRITY_FAILURE,
         GetError::Backpressure => err::ERR_RESERVE_EXHAUSTED,
+        // E4: not this worker's records; the transport status (SEAM-08 SOURCE_MOVED) is what the lb acts on
+        GetError::NotLocal => err::ERR_NOT_AVAILABLE,
         // before the first byte a snapshot bound is answered with its registered MD code as is
         GetError::Snapshot(e) => e.code(),
         GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) => e.code(),
@@ -1214,6 +1220,15 @@ impl<M: SnapshotSource> GetEngine<M> {
         exec: ExecutionGeneration,
         plan: Plan,
     ) -> Result<GetSession, GetError> {
+        // E4 (multi-node bed): a version whose records sit in another allocation is not read here; refused before any
+        // read or lease, so the lb routes the GET to the records' holder (SEAM-08 SOURCE_MOVED)
+        if plan
+            .reads
+            .iter()
+            .any(|r| r.req.locator.allocation_id != *store_scope.allocation.as_bytes())
+        {
+            return Err(GetError::NotLocal);
+        }
         let mut session = GetSession {
             meta: plan.meta,
             head: plan.head,

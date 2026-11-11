@@ -41,7 +41,9 @@ use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz,
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
-use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartFate, PartOutcome};
+use nv_stx_object_io::pipeline::multipart::{
+    CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
+};
 use nv_stx_object_io::pipeline::publication::{
     ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
 };
@@ -95,6 +97,16 @@ pub(crate) trait Publish {
         &self,
         req: &PartCommitRequest<'_>,
     ) -> Result<(PartOutcome, PartFate), NvStxError> {
+        let _ = req;
+        Err(code(err::ERR_UNSUPPORTED))
+    }
+    /// q87 MP2b: an early-answered CompleteMultipartUpload's background publication over its pinned root, ruled by its
+    /// order stamp (`nv_stx_object_io::pipeline::multipart::complete_upload_ordered`); the second value is the
+    /// Abort override. A port without it refuses every Complete.
+    async fn complete_upload_ordered(
+        &self,
+        req: &OrderedComplete<'_>,
+    ) -> Result<(CompleteFate, bool), NvStxError> {
         let _ = req;
         Err(code(err::ERR_UNSUPPORTED))
     }
@@ -440,7 +452,7 @@ thread_local! {
 }
 
 /// The unresolved outcome of a publication, with the reference that resolves it.
-fn commit_ambiguous(commit_id: CommitId) -> NvStxError {
+pub(crate) fn commit_ambiguous(commit_id: CommitId) -> NvStxError {
     // SEAM-20 INV-ERR-13: an unknown outcome is never answered as a definite failure
     NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
         .effect(Effect::Unknown)
@@ -1592,6 +1604,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 staged_event_id: None,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
+                // a part commits no version: its `+P` evidence is OD-BIL-16's later slice, not this field
+                metering_event_id: None,
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
                 job: None,
@@ -1708,6 +1722,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             staged_event_id,
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
+            // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`)
+            metering_event_id: None,
             gate: publish_gate,
             job: None,
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
@@ -1993,9 +2009,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(not(feature = "data-path"))]
         let meta_ok = true;
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): a PUT with a bound object.pre-publish gate is never answered
-        // before its publication: the gate runs at W5 on the synchronous path only, and the early job never runs it
+        // before its publication: the gate runs at W5 on the synchronous path only, and the early job never runs it;
+        // likewise an UploadPart with a bound multipart.part-ready gate (WP-D2-03 task 3, run before the part commit on
+        // the synchronous path only), so a part the gate would refuse is never answered PartStaged early
         #[cfg(feature = "data-path")]
-        let ungated = self.pre_publish.is_none();
+        let ungated = self.pre_publish.is_none() && self.part_ready.is_none();
         #[cfg(not(feature = "data-path"))]
         let ungated = true;
         // q87 MP1: a part is answered early only with its one record held (its OBJECT_META v3 rides that record)
@@ -2283,6 +2301,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     },
                 }
             }),
+            // a PUT or a part is never a Complete (q87 MP2b: the Complete's carrier is written by `complete_sync`)
+            complete: None,
         };
         meta.encode().ok()
     }
@@ -2613,6 +2633,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                         outbox_event_id,
                         handoff_event_id,
                         part: job_part,
+                        complete: None,
                     }),
                 )
             }

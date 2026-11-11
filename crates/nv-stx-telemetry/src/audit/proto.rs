@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -576,6 +576,9 @@ pub mod audit_details {
         /// 0x00020003 `io.publication.superseded` (SEAM-05; an S1 integrity alarm).
         #[prost(message, tag = "131075")]
         IoPublicationSuperseded(super::IoPublicationSuperseded),
+        /// 0x00020004 `io.object.withdrawn` (SEAM-05; S6.23 D2-2; SEAM-18 owner ruling, 11 November 2026).
+        #[prost(message, tag = "131076")]
+        IoObjectWithdrawn(super::IoObjectWithdrawn),
         /// 0x00030005 `lk.writer_lock.broken` (SEAM-06; S4.6 slice 3).
         #[prost(message, tag = "196613")]
         LkWriterLockBroken(super::LkWriterLockBroken),
@@ -702,6 +705,9 @@ pub mod audit_details {
         /// 0x000C0002 `tel.audit.refusal_ceiling_reached` (SEAM-18).
         #[prost(message, tag = "786434")]
         TelAuditRefusalCeilingReached(super::TelAuditRefusalCeilingReached),
+        /// 0x000C0003 `tel.observability.config_changed` (SEAM-18; S4.22 S1).
+        #[prost(message, tag = "786435")]
+        TelObservabilityConfigChanged(super::TelObservabilityConfigChanged),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -1328,6 +1334,30 @@ pub struct TelAuditRefusalCeilingReached {
     pub ceiling: u64,
 }
 
+/// `TelObservabilityConfigChanged` (S4.22 S1): the node's export-sink configuration replaced. Never a sink's name or
+/// endpoint (class S3, §3.2).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelObservabilityConfigChanged {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced configuration's generation; 0 when none existed.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// Greater than `from_generation`.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 64 lowercase hex: SHA-256 of the new document's exact JSON bytes.
+    #[prost(string, tag = "4")]
+    pub document_sha256: String,
+    /// 0..=16.
+    #[prost(uint32, tag = "5")]
+    pub sink_count: u32,
+    /// The sinks carrying the audit plane, at most `sink_count`.
+    #[prost(uint32, tag = "6")]
+    pub audit_sink_count: u32,
+}
+
 /// `TelAuditReserveTierChanged`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TelAuditReserveTierChanged {
@@ -1357,6 +1387,21 @@ pub struct IoObjectPublished {
     /// At least 1, SEAM-03 `VersionSeq`.
     #[prost(uint64, tag = "4")]
     pub version_seq: u64,
+}
+
+/// `IoObjectWithdrawn` (S6.23 D2-2): a given-up one-sync PUT withdrawn by a DELETE of its key. No object key.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IoObjectWithdrawn {
+    /// 16 bytes, the withdrawn PUT's `CommitId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// 16 bytes, the withdrawn PUT's `InternalGenerationId`; required.
+    #[prost(bytes = "vec", tag = "2")]
+    pub internal_generation: Vec<u8>,
+    /// Empty (absent) iff a blind withdraw-only DELETE (S6.23 D2-3) made the withdrawal, its request ID tying the record
+    /// to that DELETE; otherwise 16 bytes, the DELETE's own `CommitId`, never `commit_id`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub withdrawn_by: Vec<u8>,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

@@ -2014,6 +2014,7 @@ dependencies = [
  "http",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-authn-reference",
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
@@ -2705,6 +2706,7 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
@@ -2764,6 +2766,7 @@ dependencies = [
  "aws-lc-rs",
  "md-5",
  "nv-stx-alloc-count",
+ "nv-stx-billing",
  "nv-stx-encoded-store",
  "nv-stx-errors",
  "nv-stx-format",
@@ -3711,9 +3714,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",

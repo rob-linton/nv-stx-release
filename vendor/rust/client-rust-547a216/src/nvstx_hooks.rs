@@ -221,3 +221,40 @@ pub(crate) fn resolve_log(line: impl FnOnce() -> String) {
         g.push(line());
     }
 }
+
+// nv-stx patch 0008 (lane nv-stx5, XO order of 11 Nov 2026: where a c32 PUT waits): a lock-wait observer. Unlike the
+// switches above it is in every build: the embedding process registers one plain function, once, and each time a
+// request met locks (the resolve-lock plan) the function gets each lock's key and primary and the time from meeting
+// them to the request's retry, with `live` set when the locks were still live and the client backed off. With no
+// observer registered nothing is collected. The observer must not log key bytes (they carry object keys).
+
+/// `(key, primary)` of a lock a request met.
+pub type LockWaitKey = (Vec<u8>, Vec<u8>);
+
+/// The observer: the locks one request met (at most four), the time waited, and whether they were live.
+pub type LockWaitObserver = fn(&[LockWaitKey], std::time::Duration, bool);
+
+static LOCK_WAIT: std::sync::OnceLock<LockWaitObserver> = std::sync::OnceLock::new();
+
+/// Registers the process's lock-wait observer; false when one is already registered (the first stays).
+pub fn set_lock_wait_observer(f: LockWaitObserver) -> bool {
+    LOCK_WAIT.set(f).is_ok()
+}
+
+/// The keys to report for `locks` (none without an observer, so a process without one copies nothing).
+pub(crate) fn lock_wait_keys(locks: &[crate::proto::kvrpcpb::LockInfo]) -> Vec<LockWaitKey> {
+    if LOCK_WAIT.get().is_none() {
+        return Vec::new();
+    }
+    locks
+        .iter()
+        .take(4)
+        .map(|l| (l.key.clone(), l.primary_lock.clone()))
+        .collect()
+}
+
+pub(crate) fn lock_wait(met: &[LockWaitKey], waited: std::time::Duration, live: bool) {
+    if let (Some(f), false) = (LOCK_WAIT.get(), met.is_empty()) {
+        f(met, waited, live);
+    }
+}

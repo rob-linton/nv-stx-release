@@ -662,8 +662,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 24 tool names, in `tools/list` order.
-const NAMES: [&str; 24] = [
+/// The 28 tool names, in `tools/list` order.
+const NAMES: [&str; 28] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -688,10 +688,14 @@ const NAMES: [&str; 24] = [
     "dev_builds_list",
     "dev_builds_show",
     "dev_builds_cancel",
+    "dev_runs_submit",
+    "dev_runs_list",
+    "dev_runs_show",
+    "dev_runs_cancel",
 ];
 
-/// The eight writing tools, in `tools/list` order.
-const WRITERS: [&str; 8] = [
+/// The ten writing tools, in `tools/list` order.
+const WRITERS: [&str; 10] = [
     "dev_sessions_create",
     "dev_sessions_stop",
     "dev_os_actions_report",
@@ -700,12 +704,16 @@ const WRITERS: [&str; 8] = [
     "dev_core_bootstraps_record",
     "dev_builds_request",
     "dev_builds_cancel",
+    "dev_runs_submit",
+    "dev_runs_cancel",
 ];
 
-/// The listing is exactly 24 tools with closed schemas. Only the eight dev writes are not read-only; no tool name or
-/// word logs in, logs out, changes mode, delivers or reaches SSH.
+/// The listing is exactly 28 tools with closed schemas: 18 read-only and the ten dev writes, which are the only ones
+/// not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
-fn listing_is_closed_and_only_the_eight_dev_tools_write() {
+fn listing_is_closed_and_only_the_ten_dev_tools_write() {
+    assert_eq!((TOOLS.len(), WRITERS.len()), (28, 10));
+    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 18);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
     let writers: Vec<&str> = TOOLS
@@ -1013,7 +1021,7 @@ fn each_record_tool_builds_its_exact_argv() {
         assert_eq!(wait, None, "{name}");
     }
     // with a profile, `--profile` comes before the console words for every tool
-    for name in &NAMES[11..] {
+    for name in &NAMES[11..24] {
         let (argv, _) = find(name)
             .unwrap()
             .argv(Some(&record_with(name, "profile", json!("pdk"))))
@@ -1025,7 +1033,7 @@ fn each_record_tool_builds_its_exact_argv() {
         );
     }
     // every name served here has an exact-argv case above
-    for name in &NAMES[11..] {
+    for name in &NAMES[11..24] {
         assert!(cases.iter().any(|(n, _, _)| n == name), "{name}");
     }
 }
@@ -1263,7 +1271,7 @@ fn bad_record_tool_arguments_are_refused() {
             cases.push((tool, key, v.clone()));
         }
     };
-    for tool in NAMES[11..].iter().copied() {
+    for tool in NAMES[11..24].iter().copied() {
         add(tool, "session_id", &bad_ds);
         // a property no tool takes, and the other tools' members
         add(tool, "evil", &[json!(true)]);
@@ -1482,7 +1490,7 @@ fn bad_record_tool_arguments_are_refused() {
             .is_ok()
     );
     // each required member missing
-    for tool in &NAMES[11..] {
+    for tool in &NAMES[11..24] {
         let ok = record_ok(tool);
         assert!(find(tool).unwrap().argv(Some(&ok)).is_ok(), "{tool}");
         for key in ok.as_object().unwrap().keys() {
@@ -1525,7 +1533,7 @@ fn record_tool_annotations_and_descriptions() {
         assert_eq!(hints(n), (false, false, false), "{n}");
     }
     assert_eq!(hints("dev_builds_cancel"), (false, true, true));
-    for n in &NAMES[11..] {
+    for n in &NAMES[11..24] {
         if !WRITERS.contains(n) {
             assert_eq!(hints(n), (true, false, true), "{n}");
         }
@@ -1567,5 +1575,473 @@ fn record_tool_annotations_and_descriptions() {
             assert!(!p.contains(word), "{p}");
         }
         assert!(!p.contains("key") || p == "host_key_fingerprint", "{p}");
+    }
+}
+
+/// The four `console dev runs` tools, in `tools/list` order.
+const RUN_TOOLS: [&str; 4] = [
+    "dev_runs_submit",
+    "dev_runs_list",
+    "dev_runs_show",
+    "dev_runs_cancel",
+];
+
+/// A request of `tool` that passes every check; each refusal case changes one member of it.
+fn run_ok(tool: &str) -> Value {
+    match tool {
+        "dev_runs_submit" => json!({"session_id": DS, "scenario": "m0/put-get", "seed": 42}),
+        "dev_runs_show" | "dev_runs_cancel" => json!({"session_id": DS, "seq": 1}),
+        _ => json!({"session_id": DS}),
+    }
+}
+
+/// `run_ok(tool)` with `key` set to `v`.
+fn run_with(tool: &str, key: &str, v: Value) -> Value {
+    let mut a = run_ok(tool);
+    if let Some(m) = a.as_object_mut() {
+        m.insert(key.to_owned(), v);
+    }
+    a
+}
+
+/// ALLOW: the four runs tools build exactly the fixed grammar's `console dev runs` argv: `--output json` and
+/// `--profile` before the console words, the session ID (and a seq) as the positional words, then `--scenario`,
+/// `--seed`, each `--run-card`, `--heartbeat`, `--heartbeat-timeout` and `--run-cap`, each value as the one word after
+/// its option, and an absent optional member sends no option at all.
+#[test]
+fn each_runs_tool_builds_its_exact_argv() {
+    let pre = ["--output", "json", "console", "dev", "runs"];
+    let cases: Vec<(&str, Value, Vec<&str>)> = vec![
+        (
+            "dev_runs_submit",
+            run_ok("dev_runs_submit"),
+            vec!["submit", DS, "--scenario", "m0/put-get", "--seed", "42"],
+        ),
+        (
+            "dev_runs_submit",
+            json!({
+                "session_id": DS, "scenario": "_c.1/n_a-me.2", "seed": u64::MAX, "cards": [ND2, ND1],
+                "heartbeat": "session", "heartbeat_timeout_s": 1800, "run_cap_s": 1,
+            }),
+            vec![
+                "submit",
+                DS,
+                "--scenario",
+                "_c.1/n_a-me.2",
+                "--seed",
+                "18446744073709551615",
+                "--run-card",
+                ND2,
+                "--run-card",
+                ND1,
+                "--heartbeat",
+                "session",
+                "--heartbeat-timeout",
+                "1800",
+                "--run-cap",
+                "1",
+            ],
+        ),
+        (
+            "dev_runs_submit",
+            json!({"session_id": DS, "scenario": "0/9", "seed": 0, "heartbeat": "driver"}),
+            vec![
+                "submit",
+                DS,
+                "--scenario",
+                "0/9",
+                "--seed",
+                "0",
+                "--heartbeat",
+                "driver",
+            ],
+        ),
+        (
+            "dev_runs_submit",
+            json!({
+                "session_id": DS, "scenario": "a/b", "seed": 7, "cards": [ND1], "heartbeat_timeout_s": 1,
+                "run_cap_s": 1800,
+            }),
+            vec![
+                "submit",
+                DS,
+                "--scenario",
+                "a/b",
+                "--seed",
+                "7",
+                "--run-card",
+                ND1,
+                "--heartbeat-timeout",
+                "1",
+                "--run-cap",
+                "1800",
+            ],
+        ),
+        ("dev_runs_list", run_ok("dev_runs_list"), vec!["list", DS]),
+        (
+            "dev_runs_show",
+            json!({"session_id": DS, "seq": 4_294_967_295_u64}),
+            vec!["show", DS, "4294967295"],
+        ),
+        (
+            "dev_runs_cancel",
+            run_ok("dev_runs_cancel"),
+            vec!["cancel", DS, "1"],
+        ),
+    ];
+    for (name, args, words) in &cases {
+        let want: Vec<&str> = pre.iter().chain(words).copied().collect();
+        let (argv, wait) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv, want, "{name} {args}");
+        assert_eq!(wait, None, "{name}");
+    }
+    // with a profile, `--profile` comes before the console words for every tool
+    for name in RUN_TOOLS {
+        let (argv, _) = find(name)
+            .unwrap()
+            .argv(Some(&run_with(name, "profile", json!("pdk"))))
+            .unwrap();
+        assert_eq!(
+            argv[..7],
+            [
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "runs"
+            ],
+            "{name}"
+        );
+    }
+    // every runs tool has an exact-argv case above, and they are the last four served
+    assert_eq!(NAMES[24..], RUN_TOOLS);
+    for name in RUN_TOOLS {
+        assert!(cases.iter().any(|(n, _, _)| *n == name), "{name}");
+    }
+}
+
+/// The bounds themselves pass: a 128-byte scenario, 16 cards, seed 0 and u64::MAX, and 1 and 1800 s; one past each
+/// is refused, before anything runs.
+#[test]
+fn runs_tool_bounds_pass_and_one_past_is_refused() {
+    let t = find("dev_runs_submit").unwrap();
+    let sixteen: Vec<String> = (1..=16).map(|n| format!("nd_{n:026}")).collect();
+    let seventeen: Vec<String> = (1..=17).map(|n| format!("nd_{n:026}")).collect();
+    let s128 = format!("{}/{}", "c".repeat(63), "n".repeat(64));
+    let s129 = format!("{}/{}", "c".repeat(64), "n".repeat(64));
+    assert_eq!((s128.len(), s129.len()), (128, 129));
+    let full = |scenario: &str, cards: &[String], t_s: u64, cap: u64| {
+        json!({
+            "session_id": DS, "scenario": scenario, "seed": 1, "cards": cards,
+            "heartbeat_timeout_s": t_s, "run_cap_s": cap,
+        })
+    };
+    let (argv, _) = t.argv(Some(&full(&s128, &sixteen, 1800, 1800))).unwrap();
+    assert_eq!(argv.iter().filter(|a| *a == "--run-card").count(), 16);
+    assert!(argv.contains(&s128));
+    assert!(t.argv(Some(&full(&s129, &sixteen, 1, 1))).is_err());
+    assert!(t.argv(Some(&full(&s128, &seventeen, 1, 1))).is_err());
+    assert!(t.argv(Some(&full(&s128, &sixteen, 1801, 1))).is_err());
+    assert!(t.argv(Some(&full(&s128, &sixteen, 1, 1801))).is_err());
+    assert!(t.argv(Some(&full(&s128, &sixteen, 0, 1))).is_err());
+    assert!(t.argv(Some(&full(&s128, &sixteen, 1, 0))).is_err());
+    for seed in [json!(0), json!(1), json!(u64::MAX)] {
+        let (argv, _) = t
+            .argv(Some(&run_with("dev_runs_submit", "seed", seed.clone())))
+            .unwrap();
+        assert_eq!(argv[9..], ["--seed".to_owned(), seed.to_string()], "{seed}");
+    }
+}
+
+/// The scenario check is the grammar's and the console's `valid_scenario`: `<code>/<name>`, 1-128 of `[a-z0-9._/-]`,
+/// exactly one `/`, neither part empty nor starting with `.` or `-`.
+#[test]
+fn scenario_paths_follow_the_grammar() {
+    for ok in [
+        "a/b",
+        "0/9",
+        "_/_",
+        "m0/put-get",
+        "c.1/n_a-me.2",
+        "a-/b.",
+        "a../b..",
+    ] {
+        assert!(valid_scenario(ok), "{ok}");
+    }
+    for bad in [
+        "", "a", "/", "/a", "a/", "a/b/c", "a//b", ".a/b", "a/.b", "../b", "a/..", "-a/b", "a/-b",
+        "--seed/b", "A/b", "a/B", "a b/c", "a/b c", "a\\b", "a/b\n", "a/b;c", "é/b",
+    ] {
+        assert!(!valid_scenario(bad), "{bad:?}");
+    }
+}
+
+/// Every value the runs tools pass is one word, with no whitespace, that cannot start with `-`: after the six fixed
+/// words come the positional words, then options and values alternating, each option the grammar's own and each value
+/// not `-`-led.
+#[test]
+fn no_runs_tool_value_can_be_an_option() {
+    let flags = [
+        "--scenario",
+        "--seed",
+        "--run-card",
+        "--heartbeat",
+        "--heartbeat-timeout",
+        "--run-cap",
+    ];
+    let full: Vec<(&str, Value, usize)> = vec![
+        (
+            "dev_runs_submit",
+            json!({
+                "session_id": DS, "scenario": "_a/_b", "seed": 0, "cards": [ND1, ND2], "heartbeat": "driver",
+                "heartbeat_timeout_s": 15, "run_cap_s": 600,
+            }),
+            1,
+        ),
+        ("dev_runs_list", run_ok("dev_runs_list"), 1),
+        ("dev_runs_show", run_ok("dev_runs_show"), 2),
+        ("dev_runs_cancel", run_ok("dev_runs_cancel"), 2),
+    ];
+    for (name, args, positional) in &full {
+        let (argv, _) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv[4], "runs", "{name}");
+        for w in &argv {
+            assert!(
+                !w.is_empty() && !w.contains(char::is_whitespace),
+                "{name} {w:?}"
+            );
+        }
+        let tail = &argv[6..];
+        assert_eq!(tail[0], DS, "{name}");
+        for w in &tail[..*positional] {
+            assert!(!w.starts_with('-'), "{name} {w}");
+        }
+        let opts = &tail[*positional..];
+        assert_eq!(opts.len() % 2, 0, "{name} {argv:?}");
+        for pair in opts.chunks(2) {
+            assert!(flags.contains(&pair[0].as_str()), "{name} {pair:?}");
+            assert!(!pair[1].starts_with('-'), "{name} {pair:?}");
+        }
+    }
+}
+
+/// DENY: per runs tool, every bound of the grammar, each case one change to a request that passes: a leading `-` in
+/// every string argument, bad session IDs, scenarios, seeds (floats, strings, negatives, past u64::MAX), cards,
+/// heartbeat sources, timeouts and seqs, the other verbs' members and properties the tool does not take; each required
+/// member missing. Paired with `run_ok`.
+#[test]
+fn bad_runs_tool_arguments_are_refused() {
+    let bad_ds = [
+        json!("-ds_0123456789abcdefghjkmnpqrs"),
+        json!("--seed"),
+        json!(format!("{DS}/../../v1/system")),
+        json!(format!("{DS}/runs")),
+        json!("ds_0123456789abcdefghjkmnpqr"),
+        json!(ND1),
+        json!(1),
+        json!(null),
+    ];
+    let bad_seq = [
+        json!(0),
+        json!(-1),
+        json!(4_294_967_296_u64),
+        json!(1.5),
+        json!(1.0),
+        json!("1"),
+        json!("-1"),
+        json!([1]),
+        json!(null),
+    ];
+    let bad_seconds = [
+        json!(0),
+        json!(1801),
+        json!(-1),
+        json!(1.5),
+        json!(15.0),
+        json!("15"),
+        json!("-15"),
+        json!(null),
+    ];
+    let mut cases: Vec<(&str, &str, Value)> = Vec::new();
+    let mut add = |tool: &'static str, key: &'static str, vs: &[Value]| {
+        for v in vs {
+            cases.push((tool, key, v.clone()));
+        }
+    };
+    for tool in RUN_TOOLS {
+        add(tool, "session_id", &bad_ds);
+        add(tool, "profile", &[json!("-p"), json!("--endpoint=x")]);
+        add(tool, "evil", &[json!(true)]);
+        add(tool, "token", &[json!("t")]);
+        // the builds verbs' members
+        add(tool, "package", &[json!("p")]);
+        add(tool, "build_profile", &[json!("dev")]);
+    }
+    for tool in ["dev_runs_show", "dev_runs_cancel"] {
+        add(tool, "seq", &bad_seq);
+        add(tool, "scenario", &[json!("a/b")]);
+        add(tool, "seed", &[json!(1)]);
+    }
+    add("dev_runs_list", "seq", &[json!(1)]);
+    add("dev_runs_list", "scenario", &[json!("a/b")]);
+    let rs = "dev_runs_submit";
+    add(
+        rs,
+        "scenario",
+        &[
+            json!(""),
+            json!("a"),
+            json!("-a/b"),
+            json!("--scenario"),
+            json!("a/-b"),
+            json!(".a/b"),
+            json!("a/b/c"),
+            json!("A/b"),
+            json!(format!("{}/b", "a".repeat(127))),
+            json!(["a/b"]),
+            json!(1),
+            json!(null),
+        ],
+    );
+    add(
+        rs,
+        "seed",
+        &[
+            json!(-1),
+            json!(-9_223_372_036_854_775_808_i64),
+            json!(1.5),
+            json!(1.0),
+            json!(0.0),
+            json!(18_446_744_073_709_551_616.0_f64),
+            json!("1"),
+            json!("-1"),
+            json!("01"),
+            json!([1]),
+            json!(true),
+            json!(null),
+        ],
+    );
+    let seventeen: Vec<String> = (1..=17).map(|n| format!("nd_{n:026}")).collect();
+    add(
+        rs,
+        "cards",
+        &[
+            json!([]),
+            json!(seventeen),
+            json!([ND1, ND1]),
+            json!(["nd_0000000000000000000000000"]),
+            json!(["-nd_00000000000000000000000001"]),
+            json!(["--run-card"]),
+            json!([DS]),
+            json!(ND1),
+            json!([1]),
+            json!(null),
+        ],
+    );
+    add(
+        rs,
+        "heartbeat",
+        &[
+            json!(""),
+            json!("Driver"),
+            json!("-driver"),
+            json!("--heartbeat"),
+            json!("card"),
+            json!(["driver"]),
+            json!(1),
+            json!(null),
+        ],
+    );
+    add(rs, "heartbeat_timeout_s", &bad_seconds);
+    add(rs, "run_cap_s", &bad_seconds);
+    // the grammar's option names and the console's body names are not this tool's members
+    for key in [
+        "run_card",
+        "heartbeat_timeout",
+        "run_cap",
+        "timeout_s",
+        "source",
+        "seq",
+        "card",
+    ] {
+        add(rs, key, &[json!(1)]);
+    }
+    for (tool, key, v) in &cases {
+        assert!(
+            find(tool)
+                .unwrap()
+                .argv(Some(&run_with(tool, key, v.clone())))
+                .is_err(),
+            "{tool} {key} {v}"
+        );
+    }
+    // each required member missing
+    for tool in RUN_TOOLS {
+        let ok = run_ok(tool);
+        assert!(find(tool).unwrap().argv(Some(&ok)).is_ok(), "{tool}");
+        for key in ok.as_object().unwrap().keys() {
+            let mut a = ok.clone();
+            a.as_object_mut().unwrap().remove(key);
+            assert!(
+                find(tool).unwrap().argv(Some(&a)).is_err(),
+                "{tool} without {key}"
+            );
+        }
+        assert!(find(tool).unwrap().argv(None).is_err(), "{tool}");
+        assert!(
+            find(tool).unwrap().argv(Some(&json!([DS]))).is_err(),
+            "{tool}"
+        );
+    }
+}
+
+/// The runs tools' annotations and descriptions: `dev_runs_submit` writes and is not idempotent (each call records
+/// another run), says it only RECORDS a run request for the off-card runner and runs nothing; `dev_runs_cancel` is
+/// destructive and idempotent, like `dev_builds_cancel`; list and show are read-only.
+#[test]
+fn runs_tool_annotations_and_descriptions() {
+    let hints = |n: &str| {
+        let l = find(n).unwrap().listing();
+        let a = &l["annotations"];
+        (
+            a["readOnlyHint"].as_bool().unwrap(),
+            a["destructiveHint"].as_bool().unwrap(),
+            a["idempotentHint"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(hints("dev_runs_submit"), (false, false, false));
+    assert_eq!(hints("dev_runs_list"), (true, false, true));
+    assert_eq!(hints("dev_runs_show"), (true, false, true));
+    assert_eq!(hints("dev_runs_cancel"), (false, true, true));
+    assert_eq!(hints("dev_runs_cancel"), hints("dev_builds_cancel"));
+    assert!(find("dev_runs_submit").unwrap().writes());
+    assert!(find("dev_runs_cancel").unwrap().writes());
+    assert!(!find("dev_runs_list").unwrap().writes());
+    assert!(!find("dev_runs_show").unwrap().writes());
+    let submit = find("dev_runs_submit").unwrap().listing();
+    let text = submit["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES."), "{text}");
+    for needle in [
+        "RECORDS a run request",
+        "for the off-card runner",
+        "runs nothing",
+        "touches no card",
+        "Each call records another run",
+        "outcome_unknown (exit 12)",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let cancel = find("dev_runs_cancel").unwrap().listing();
+    let text = cancel["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES."), "{text}");
+    assert!(text.contains("conflict (exit 6)"), "{text}");
+    for n in ["dev_runs_list", "dev_runs_show"] {
+        let l = find(n).unwrap().listing();
+        assert!(
+            !l["description"].as_str().unwrap().starts_with("WRITES."),
+            "{n}"
+        );
     }
 }
