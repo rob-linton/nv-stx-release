@@ -42,6 +42,10 @@ tracing = { workspace = true }
 # PILOT multipart S2 (pipeline::multipart): the S3 multipart ETag, MD5 over the parts' binary MD5s (SEAM-07); aws-lc-rs
 # 1.18.2 has no MD5. md-5 0.11.0 is [library] (OD-S3-20), pure Rust, default features off, already in the graph (lb)
 md-5 = { workspace = true }
+# SEAM-25 §3.8 (S6.25 item 1(b); owner ruling STOP-2, nv-stx3): pipeline::metering_event encodes the kernel's captured
+# LifecycleDelta as the `metering.evidence` payload and checks it with the seam's own codec. L1, pure (no I/O); the
+# kernel captures values only and never links it (the kms and agent graphs stay billing-free, INV-BIL-18)
+nv-stx-billing = { workspace = true }
 
 [features]
 # Option (A) (small-put-parity.md; XO 8 and 9 November 2026): `PutSession::finish_keeping_lane` and `CommitLane`,
@@ -61,7 +65,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-05"]
-seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-04", "SEAM-06", "SEAM-07", "SEAM-08", "SEAM-09", "SEAM-11", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24"]
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-04", "SEAM-06", "SEAM-07", "SEAM-08", "SEAM-09", "SEAM-11", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24", "SEAM-25"]
 layer          = "engine"
 role           = "library"
 unsafe-policy  = "forbid"

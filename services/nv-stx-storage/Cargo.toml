@@ -47,12 +47,12 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # DoD row (C4)
 # D9 E2b: it also names CP-014, whose `PoolLifecycle::open` opens the bed file's pools and whose store the GET engine
 # reads (already in `default`; named here so the bed build never depends on the default set)
-# The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
-# an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
-# (tests/bed_log.rs).
+# The log subscriber (tracing-subscriber) is no longer bed-only: since the XO's S1.23 e2e finding (11 November 2026,
+# the lb's ruling of 10 November 2026) every build installs it (the plain dependency below, tests/bed_log.rs). The bed
+# keeps only the pool spool its lines move to.
 # WP-D0-15 task 5 (SEAM-11 §3.20): it also names CP-013, whose `local-dev` proposal the kernel placement guard
 # validates before the data path uses a pool's allocation (in `default` too; named for the same reason as CP-014)
-bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "data-path", "nv-stx-kernel/outbox-scan-mint"]
+bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "data-path", "nv-stx-kernel/outbox-scan-mint"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
@@ -142,8 +142,9 @@ rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"
 prost = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
-# The bed's stderr log, `bed-config-source` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
-tracing-subscriber = { workspace = true, optional = true }
+# The process log, every build (`src/log.rs`: the nvstx.log.v1 subscriber `main` installs first; the XO's S1.23 e2e
+# finding of 11 November 2026, as in nv-stx-lb; [library], confined to lb and storage)
+tracing-subscriber = { workspace = true }
 # D9-4 pilot: the exec server finds a namespace's allocation by decoding the open pool's ALLOC.desc files (decode only;
 # the [artifacts] row names it). Also the PUT executor's tests' `DurabilityReceipt` types (D9-3b)
 nv-stx-format = { workspace = true }
@@ -182,10 +183,6 @@ rustls = { workspace = true }
 # src/catalog_source/tests.rs builds a run-scoped P-384 cluster root and its signed trust bundle (the bed CA is P-256
 # and cannot sign a bundle); dev edge only, [library], already in the graph through nv-stx-identity
 rcgen = { workspace = true }
-# S6.20 E3b-2 / S6.25 slice 1 (P3b-2 S4: option (A) is data-path): the integrity-alarm tests capture the exec's WARN and
-# ERROR lines (`exec/put_tests.rs` `captured_log`) in every `data-path` build, not only the bed's (whose normal edge is
-# `dep:tracing-subscriber`); dev edge only, [library]
-tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

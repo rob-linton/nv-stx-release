@@ -6,16 +6,19 @@
 //! session's arena. Software custody makes no hardware non-exportability claim against the trusted OS
 //! (`non_exportable_roots = false`).
 //!
-//! Sessions are in memory only: encrypted private persistence lands with the store wiring.
+//! A KEK's persistence form is `kms-kwp-ctx-v1(NRK, KekWrapContext, KEK)` from `GenerateKekUnderRoot` (S4.14 CP-022
+//! slice 2): the caller stores it in the KEK version's `Software` material; the NRK is lent for the call from the
+//! unsealed member's locked slot. Sessions themselves are in memory only.
 
 use std::collections::HashMap;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_kms_core::custody::{
     CustodyCall, CustodyCapabilities, CustodyDescriptor, CustodyError, CustodyProvider,
-    CustodyProviderId, KEY_LEN, KMS_KWP_CTX_V1, KeyId, KeyRef, KeyVersion, NamespaceScope,
-    ProviderClass, ProviderCredentialRef, ProviderOperation, ProviderResult, ProviderSession,
-    SecretArena, SecretSlot, WorkingKeyWrapContext, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
+    CustodyProviderId, KEY_LEN, KMS_KWP_CTX_V1, KekWrapContext, KeyId, KeyRef, KeyVersion,
+    NamespaceScope, ProviderClass, ProviderCredentialRef, ProviderOperation, ProviderResult,
+    ProviderSession, SecretArena, SecretSlot, WorkingKeyWrapContext, kwp_ctx_v1_unwrap,
+    kwp_ctx_v1_wrap,
 };
 
 /// Default locked memory per namespace session: one page of [`KEY_LEN`]-byte slots (KEKs plus unwrapped secrets).
@@ -130,6 +133,40 @@ impl SoftwareSession {
         Ok(ProviderResult::KekGenerated { key })
     }
 
+    /// [`SoftwareSession::generate_kek`], then the KEK's persistence form under the NRK, read in place from the
+    /// caller's locked slot. If the wrap fails, the KEK is removed again (nothing half-made stays in the session).
+    fn generate_kek_under_root(
+        &mut self,
+        key: KeyRef,
+        nrk: &SecretSlot,
+        ctx: &KekWrapContext,
+    ) -> Result<ProviderResult, CustodyError> {
+        self.generate_kek(key)?;
+        let id = (*key.key_id(), key.version());
+        let wrapped = self
+            .keks
+            .get(&id)
+            .ok_or(CustodyError::KeyUnknown)
+            .and_then(|kek| {
+                nrk.expose(|n| {
+                    let n =
+                        <&[u8; KEY_LEN]>::try_from(n).map_err(|_| CustodyError::BadSecretLength)?;
+                    // SEAM-22 INV-KMS-03: a software KEK is persisted only wrapped under its NRK (§3.4)
+                    with_kek(kek, |k| {
+                        kwp_ctx_v1_wrap(n, ctx, k).map_err(|_| CustodyError::Crypto)
+                    })
+                })
+                .ok_or(CustodyError::BadSecretLength)?
+            });
+        match wrapped {
+            Ok(blob) => Ok(ProviderResult::KekWrapped { key, blob }),
+            Err(e) => {
+                self.keks.remove(&id);
+                Err(e)
+            }
+        }
+    }
+
     fn wrap(
         &self,
         wrapping: KeyRef,
@@ -195,6 +232,9 @@ impl ProviderSession for SoftwareSession {
     ) -> Result<ProviderResult, CustodyError> {
         match op {
             ProviderOperation::GenerateKek { key } => self.generate_kek(key),
+            ProviderOperation::GenerateKekUnderRoot { key, nrk, ctx, .. } => {
+                self.generate_kek_under_root(key, nrk, &ctx)
+            }
             ProviderOperation::Wrap {
                 wrapping,
                 ctx,

@@ -100,6 +100,15 @@ pub(crate) struct Store {
     /// D37 K2 (SEAM-05 INV-IO-04 accounting): the rows each applied commit wrote, in commit order, as (key, body);
     /// removals and the marker row are not listed.
     pub(crate) applied: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// S6.25 item 1(b): every outbox event write (`emit_all`'s puts) fails with this code, as CP-019 would answer a
+    /// full outbox budget (`MD_OUTBOX_BACKPRESSURE`, SEAM-03 §3.12); nothing of the transaction is applied.
+    pub(crate) fail_outbox_put: Option<nv_stx_errors::ErrorCode>,
+    /// S6.25 item 1(b): commit numbers (1-based) whose marker write fails after every conditional write was checked
+    /// and before any row is applied (`MD_QUORUM_UNAVAILABLE`): the whole transaction is lost, nothing is applied.
+    pub(crate) fail_marker_on: BTreeSet<usize>,
+    /// S6.25 item 1(b): how many times each key was read inside a transaction (every read path: `get`,
+    /// `get_for_update`, `get_many`, the fenced reads), for the "read once per attempt" oracle.
+    pub(crate) reads_of: BTreeMap<Vec<u8>, usize>,
 }
 
 /// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
@@ -268,7 +277,8 @@ impl MemTxn {
     }
     fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
         let kb = k.encode(&self.scope)?;
-        let s = self.store.lock().unwrap();
+        let mut s = self.store.lock().unwrap();
+        *s.reads_of.entry(kb.clone()).or_default() += 1;
         match s.rows.get(&kb) {
             None => Ok(None),
             Some((b, rev)) => Ok(Some(Versioned {
@@ -278,6 +288,11 @@ impl MemTxn {
         }
     }
     fn queue<R: Record>(&mut self, k: &R::Key, v: &R, expect: Expect) -> Result<(), NvStxError> {
+        if R::FAMILY == nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT
+            && let Some(code) = self.store.lock().unwrap().fail_outbox_put
+        {
+            return Err(refuse(code));
+        }
         let key = k.encode(&self.scope)?;
         // R9: a body that names its own key is stored only under it
         if !v.owns_key(&key)? {
@@ -525,6 +540,9 @@ impl GuardedTxn for MemTxn {
         }
         let mut marker_row = None;
         if let Some(m) = &marker {
+            if s.fail_marker_on.contains(&n) {
+                return Err(refuse(md::MD_QUORUM_UNAVAILABLE));
+            }
             let key = m.key().encode(&self.scope)?;
             if s.rows.contains_key(&key) {
                 return Err(nv_stx_metadata::authority::conflict());
@@ -868,6 +886,7 @@ impl Case {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            metering_event_id: None,
             gate: None,
             job: None,
             versioning: None,
@@ -2589,6 +2608,10 @@ fn a_present_owner_refuses_the_publication_and_nothing_commits() {
     assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
     assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
 }
+
+// S6.25 item 1(b): the version's metering.evidence event in the publication transaction (SEAM-25 §3.8)
+#[path = "metering_tests.rs"]
+mod metering_tests;
 
 // ---------------------------------------------------------------- WP-D2-05 slice 1: the job hook
 

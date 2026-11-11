@@ -9,10 +9,12 @@
 
 mod evaluator;
 pub mod nts;
+pub mod qualify;
 
 use core::num::NonZeroU64;
 
 pub use evaluator::{Evaluator, SourceKind, SourceRefusal, TimeSource};
+pub use qualify::{Qualifier, SourceSample, TimePolicyParams};
 
 use nv_stx_types::DomainError;
 use nv_stx_types::canon::{Cbe, Reader, Writer};

@@ -110,6 +110,22 @@ pub(crate) const DEPLOYMENT_JOBS_PATH: &str = "/v1/system/deployment-jobs";
 const JOB_KIND_STAGE: u32 = 1;
 /// `con.job.created`'s job kind for the `core_upgrade` action (code 2): the record names the operation the job runs.
 const JOB_KIND_CORE_UPGRADE: u32 = 2;
+/// `con.job.created`'s job kinds for the plugin-installation actions `install`, `update` and `set_state` (codes 3, 4
+/// and 5, appended after `core_upgrade`).
+const JOB_KIND_INSTALL: u32 = 3;
+const JOB_KIND_UPDATE: u32 = 4;
+const JOB_KIND_SET_STATE: u32 = 5;
+
+/// The `con.job.created` job kind of `action` (SEAM-18 INV-TEL-43: the record names the operation the job runs).
+fn job_kind(action: &str) -> u32 {
+    match action {
+        CORE_UPGRADE => JOB_KIND_CORE_UPGRADE,
+        "install" => JOB_KIND_INSTALL,
+        "update" => JOB_KIND_UPDATE,
+        "set_state" => JOB_KIND_SET_STATE,
+        _ => JOB_KIND_STAGE,
+    }
+}
 /// Jobs the console keeps (no retention policy yet): more is `ERR_LIMIT_EXCEEDED`.
 const MAX_JOBS: usize = 1024;
 /// The most entries a job lists in `excluded`, and separately in `target_warnings`. A longer list keeps its first
@@ -1167,11 +1183,7 @@ pub(crate) fn create_blocking(
                 details: Some(Details::ConJobCreated(ConJobCreated {
                     job_id: dj_id.as_bytes().to_vec(),
                     // SEAM-18 INV-TEL-43: the record names the operation the job runs
-                    job_kind: if job.action == CORE_UPGRADE {
-                        JOB_KIND_CORE_UPGRADE
-                    } else {
-                        JOB_KIND_STAGE
-                    },
+                    job_kind: job_kind(&job.action),
                     device_count: u32::try_from(job.targets.len())
                         .map_err(|_| err::ERR_INTERNAL)?,
                 })),

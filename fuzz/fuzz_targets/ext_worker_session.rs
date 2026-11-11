@@ -225,6 +225,31 @@ fn o5_body(t: FrameType, body: &[u8]) {
                 (Some(Some(hook_result::Result::Error(e))), Some(Some(ResultView::Error(x)))) => {
                     (e.code.as_str(), e.detail.as_str()) == (x.code, x.detail)
                 }
+                // WP-D2-02 task 3: the page's scalars and count, and the walk of its entries, against prost's
+                (Some(Some(hook_result::Result::ConfigCallback(c))), Some(Some(ResultView::ConfigCallback(x)))) => {
+                    let mut walked = Vec::new();
+                    let ok = recv::read_config_options(body, |o| walked.push((o.value, o.label, o.available, o.reason)));
+                    let want: Vec<_> = c
+                        .options
+                        .iter()
+                        .map(|o| (o.value.as_str(), o.label.as_str(), o.available, o.reason.as_str()))
+                        .collect();
+                    // and the config.validate verdict and the walk of its findings
+                    let mut found = Vec::new();
+                    let ok_found = recv::read_config_field_errors(body, |e| found.push((e.field_id, e.code, e.message)));
+                    let want_found: Vec<_> = c
+                        .field_errors
+                        .iter()
+                        .map(|e| (e.field_id.as_str(), e.code.as_str(), e.message.as_str()))
+                        .collect();
+                    ok.is_ok()
+                        && c.options.len() == x.options
+                        && (c.next_cursor.as_str(), c.options_revision) == (x.next_cursor, x.options_revision)
+                        && walked == want
+                        && ok_found.is_ok()
+                        && (c.field_errors.len(), c.verdict) == (x.field_errors, x.verdict)
+                        && found == want_found
+                }
                 _ => false,
             };
             outcome && v.unknown_critical == has_unknown_critical(&m.extensions)

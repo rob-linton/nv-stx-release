@@ -29,6 +29,12 @@ pub enum Family {
     Lineage = 0x13,
     /// `14 ‖ tenant ‖ namespace ‖ key_id ‖ version u64`: `KeyVersionRecord` (0x2214).
     Version = 0x14,
+    /// `15 ‖ tenant ‖ namespace ‖ recovery_generation u64`: the namespace's roots, `NamespaceRootsRecord` (0x2215):
+    /// its NSK escrowed under ARR (`EscrowRecord` 0x2205) and its NRK sealed under the NSK. SEAM-22 §3.12 lists the
+    /// value as the `EscrowRecord` alone; the sealed NRK rides beside it here (chosen here, S4.14 CP-022 slice 1, for
+    /// the docs PR) instead of as a version in family 0x14, so no lease, rotate, revoke or destroy path, which read
+    /// families 0x13 and 0x14 only, can name a root (SEAM-22 INV-KMS-03).
+    NamespaceEscrow = 0x15,
     /// `18 ‖ tenant ‖ namespace ‖ bep_id`: the BEP projection pool batches and unwraps check (0x2218; chosen here).
     BucketProfile = 0x18,
     /// `19 ‖ tenant ‖ namespace ‖ node_id ‖ instance_id`: an instance assigned to the namespace, from the agent
@@ -58,12 +64,13 @@ pub enum Family {
 
 impl Family {
     /// Every implemented family, in code order.
-    pub const ALL: [Family; 14] = [
+    pub const ALL: [Family; 15] = [
         Family::Authority,
         Family::Domain,
         Family::Policy,
         Family::Lineage,
         Family::Version,
+        Family::NamespaceEscrow,
         Family::BucketProfile,
         Family::Assignment,
         Family::VersionSealLog,
@@ -95,6 +102,7 @@ impl Family {
             Family::Policy => "kms.f12",
             Family::Lineage => "kms.f13",
             Family::Version => "kms.f14",
+            Family::NamespaceEscrow => "kms.f15",
             Family::BucketProfile => "kms.f18",
             Family::Assignment => "kms.f19",
             Family::VersionSealLog => "kms.f1a",
@@ -195,6 +203,17 @@ pub fn version_key(scope: &NamespaceScope, key_id: &KeyId, version: u64) -> Vec<
     push_scope(&mut k, scope);
     k.extend_from_slice(key_id.as_bytes());
     k.extend_from_slice(&version.to_be_bytes());
+    k
+}
+
+/// Length of a family-0x15 key.
+pub const NAMESPACE_ESCROW_KEY_LEN: usize = 41;
+
+/// `15 ‖ tenant ‖ namespace ‖ recovery_generation u64`: a namespace's roots under one ARR generation.
+pub fn namespace_escrow_key(scope: &NamespaceScope, recovery_generation: u64) -> Vec<u8> {
+    let mut k = key(Family::NamespaceEscrow, NAMESPACE_ESCROW_KEY_LEN);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(&recovery_generation.to_be_bytes());
     k
 }
 

@@ -627,6 +627,7 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
     /// S6.20 E3b-3: the T1 reserve check the early answer re-runs immediately before the carrier's flush
     /// ([`Self::set_reserve_check`]); `None`: none (no reserve configured).
+    #[cfg(feature = "data-path")]
     reserve: Option<super::audit_reserve::ReserveCheck>,
     /// S6.20 E3b-3: the re-check found the reserve Unknown: the early answer is sent only after its publication
     /// ([`Self::publish_before_answer`]), never one-sync.
@@ -829,6 +830,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             deferring: false,
             #[cfg(feature = "data-path")]
             deferred: None,
+            #[cfg(feature = "data-path")]
             reserve: None,
             publish_first: false,
             #[cfg(feature = "data-path")]
@@ -1809,6 +1811,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 staged_event_id: None,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
+                // a part commits no version: its `+P` evidence is OD-BIL-16's later slice, not this field
+                metering_event_id: None,
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
                 job: None,
@@ -1927,6 +1931,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             staged_event_id,
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
+            // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`)
+            metering_event_id: None,
             gate: publish_gate,
             job: None,
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
@@ -2222,9 +2228,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             })
         );
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): a PUT with a bound object.pre-publish gate is never answered
-        // before its publication: the gate runs at W5 on the synchronous path only, and the early job never runs it
+        // before its publication: the gate runs at W5 on the synchronous path only, and the early job never runs it;
+        // likewise an UploadPart with a bound multipart.part-ready gate (WP-D2-03 task 3, run before the part commit on
+        // the synchronous path only), so a part the gate would refuse is never answered PartStaged early
         #[cfg(feature = "data-path")]
-        let ungated = self.pre_publish.is_none();
+        let ungated = self.pre_publish.is_none() && self.part_ready.is_none();
         #[cfg(not(feature = "data-path"))]
         let ungated = true;
         // q87 MP1: a part is answered early only with its one record held (its OBJECT_META v3 rides that record)
@@ -2256,6 +2264,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
 
     /// S6.20 E3b-3: the T1 reserve check the early answer re-runs just before the carrier's flush
     /// (`route_put::bench_permit` set it after the check before the place passed).
+    #[cfg(feature = "data-path")]
     pub(crate) fn set_reserve_check(&mut self, check: Option<super::audit_reserve::ReserveCheck>) {
         self.reserve = check;
     }

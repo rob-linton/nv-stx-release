@@ -129,6 +129,9 @@ pub(crate) struct ClaimHost {
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
     pub(crate) observability: Option<Arc<super::observability_store::ObservabilityHost>>,
+    /// The start of each built-in alert's current state behind `GET /v1/system/observability/alerts` (S4.22 S6), in
+    /// memory only.
+    pub(crate) alert_clock: super::alerts::AlertClock,
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
@@ -288,6 +291,7 @@ impl ClaimHost {
                 footprint: None,
                 metrics: None,
                 observability: None,
+                alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
                 topology: None,
                 resource_policy: None,
