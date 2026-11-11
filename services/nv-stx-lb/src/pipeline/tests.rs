@@ -8804,6 +8804,167 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     );
 }
 
+/// (S6.23 D2-3) One dispatched DELETE as storage saw it: (key, generation, capability length).
+type BlindDispatch = (Vec<u8>, Vec<u8>, usize);
+/// (S6.23 D2-3) Every dispatched DELETE of a run.
+type BlindSeen = Arc<std::sync::Mutex<Vec<BlindDispatch>>>;
+
+/// (S6.23 D2-3) [`script`], answering the EXEC service as storage answers a key DELETE: `ReserveCredits` the golden
+/// grant; a `DeleteTarget` with no generation (a blind DELETE, withdraw-only at storage) `FAILED` `IO_NOT_FOUND`, as
+/// storage's `withdraw_only` answers whether or not it withdrew; one with a generation `Completed` for it. Each
+/// dispatched (key, generation, capability length) is recorded in `seen`.
+fn blind_delete_script(s: &StorageId, d: &Arc<Double>, seen: BlindSeen) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            let dispatch = match &e.body {
+                Some(proto::envelope::Body::Dispatch(x)) => Some(x.clone()),
+                _ => None,
+            };
+            let target = dispatch
+                .as_ref()
+                .and_then(|x| x.target.as_ref().and_then(|t| t.kind.clone()));
+            match (&e.body, target) {
+                (Some(proto::envelope::Body::ReserveCredits(_)), _) => {
+                    crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                }
+                (_, Some(px::target_identity::Kind::Delete(t))) => {
+                    let cap = dispatch.map_or(0, |x| x.capability.len());
+                    seen.lock()
+                        .unwrap()
+                        .push((t.key.clone(), t.generation.clone(), cap));
+                    if t.generation.is_empty() {
+                        return proto::ResponseEnvelope {
+                            status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+                            error: Some(
+                                NvStxError::builder(nv_stx_errors::io::IO_NOT_FOUND)
+                                    .build()
+                                    .to_status()
+                                    .into(),
+                            ),
+                            required: None,
+                            body: None,
+                        }
+                        .encode_to_vec();
+                    }
+                    proto::ResponseEnvelope {
+                        status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                        error: None,
+                        required: None,
+                        body: Some(proto::response_envelope::Body::Completed(px::Completed {
+                            outcome: Some(px::Outcome {
+                                kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                                    internal_generation: t.generation,
+                                    public_version_id: Vec::new(),
+                                    etag: Vec::new(),
+                                    commit_id: vec![0x7D; 16],
+                                    delete_marker: false,
+                                })),
+                            }),
+                            audit: Some(px::AuditEvidence {
+                                required: false,
+                                persisted: Vec::new(),
+                            }),
+                        })),
+                    }
+                    .encode_to_vec()
+                }
+                _ => panic!("harness: an unexpected EXEC request"),
+            }
+        },
+    ));
+    sc
+}
+
+/// One request through the pipeline over a real session with an EXEC pool answered by [`blind_delete_script`]: the
+/// answer and every dispatched DELETE.
+fn blind_delete_run(tag: &str, d: Double, head: Vec<u8>) -> (Answer, Vec<BlindDispatch>) {
+    let d = Arc::new(d);
+    let seen: BlindSeen = Arc::default();
+    let (c, storage) = case(tag);
+    let sc = blind_delete_script(&storage, &d, Arc::clone(&seen));
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut conn = tokio::io::join(&[][..], Vec::new());
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    let seen = seen.lock().unwrap().clone();
+    (a, seen)
+}
+
+/// S6.23 D2-3 (shape A; XO GO, SEAM-14 owner's OK, 10 November 2026). ALLOW: the owner's DELETE of a key with no current
+/// version (a `ResolveRead` miss) and of a key whose current version is a delete marker each still dispatch one blind
+/// DELETE, an empty generation under a capability, so storage can withdraw the key's given-up one-sync records, and
+/// answer 204 on storage's `IO_NOT_FOUND`. PRESERVE: a key with a released current version dispatches its generation
+/// and answers 204 on `Committed`. DENY (the SEAM-14 owner's condition 1): a non-owner's DELETE of the missing key is
+/// 403 `AUZ_DENIED` and dispatches nothing: authorization runs before the blind dispatch.
+#[test]
+fn d23_a_delete_with_no_current_version_still_dispatches_blind_and_answers_204() {
+    let miss = || {
+        let d = world();
+        d.resolve_codes
+            .lock()
+            .unwrap()
+            .push(err::ERR_CONCEALED_NOT_FOUND);
+        d
+    };
+    for (tag, d) in [
+        ("p-d23-miss", miss()),
+        ("p-d23-marker", world().serving_marker()),
+    ] {
+        let (a, seen) = blind_delete_run(tag, d, signed("DELETE", "/own/k", &[]));
+        assert_eq!(
+            (a.response.status, a.op),
+            (204, Some(S3OperationId::DeleteObject)),
+            "{tag}: got {:?} {}",
+            a.code.name(),
+            s3_code(&a)
+        );
+        assert_eq!(seen.len(), 1, "{tag}: one blind dispatch");
+        assert_eq!(seen[0].0, b"k".to_vec(), "{tag}");
+        assert!(seen[0].1.is_empty(), "{tag}: no generation");
+        assert!(seen[0].2 > 0, "{tag}: under a capability");
+    }
+    let (a, seen) = blind_delete_run(
+        "p-d23-current",
+        world().serving_plan(),
+        signed("DELETE", "/own/k", &[]),
+    );
+    assert_eq!(a.response.status, 204, "{:?}", a.code.name());
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1.len(), 16, "the resolved generation");
+    let (a, seen) = blind_delete_run(
+        "p-d23-deny",
+        miss(),
+        signed_at("DELETE", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0),
+    );
+    assert_refused(&a, 403, "AccessDenied", "a non-owner DELETE");
+    assert_eq!(a.code, auz::AUZ_DENIED);
+    assert!(seen.is_empty(), "nothing dispatched for a refused DELETE");
+}
+
 /// The defect (nv-stx2's card run, 10 November 2026): DeleteObjects ran its 1,000 entries one after another, each ~32 ms
 /// of round trips, so every warp cleanup call took ~30 s (lb span p50 29.8 s). DENY of the serial shape: 1,000 entries of
 /// 20 ms through the entries' runner finish in well under the serial 20 s, with more than one and at most

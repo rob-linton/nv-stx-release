@@ -2883,6 +2883,14 @@ mod bed_rerun {
                 );
                 assert_eq!(ack.counts(), (1, 0));
                 assert_eq!(sync.count(), 0, "the normal port published nothing");
+                // S6.23 (q81): the lag from the answer to the publication is measured, and covers the time it was held
+                assert_eq!(ack.lag().count(), 1);
+                let p50 = ack.lag().quantile_us(500).unwrap();
+                assert!(
+                    (200_000..10_000_000).contains(&p50),
+                    "the measured lag {p50} µs covers the 200 ms the publication was held"
+                );
+                assert!(ack.lag().max_us() >= 200_000);
             }
 
             /// Option (A) 1-sync: an eligible one-record PUT writes nothing until its verdict, then exactly one
@@ -6121,6 +6129,7 @@ mod bed_rerun {
                             commit_id: tid(0x65),
                             handoff_event_id: tid(0x66),
                             now_ns: 0,
+                            withdraw: &[],
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,

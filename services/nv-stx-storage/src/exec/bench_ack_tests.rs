@@ -941,6 +941,37 @@ fn e5_the_floor_waits_for_every_publication_answered_before_its_epoch_only() {
     assert!(ack.settled_before(ack.floor_epoch(), Duration::ZERO));
 }
 
+/// S6.23 (q81): the publication lag's quantiles are bucket upper bounds (never below the true value, at most 2x
+/// above), capped at the largest lag; nothing counted answers none; an absurd lag lands in the last bucket.
+#[test]
+fn the_publication_lag_answers_bounded_quantiles() {
+    use super::bench_ack::PublicationLag;
+    let lag = PublicationLag::default();
+    assert_eq!(lag.quantile_us(500), None);
+    assert_eq!(lag.count(), 0);
+    for _ in 0..99 {
+        lag.record(Duration::from_micros(1_000));
+    }
+    lag.record(Duration::from_secs(1));
+    assert_eq!(lag.count(), 100);
+    // 1,000 µs is in [512, 1024): its upper bound 1,023
+    assert_eq!(lag.quantile_us(500), Some(1_023));
+    assert_eq!(lag.quantile_us(990), Some(1_023));
+    // the slowest one: its bucket's bound capped at the max
+    assert_eq!(lag.quantile_us(1000), Some(1_000_000));
+    assert_eq!(lag.max_us(), 1_000_000);
+    // never below the true value, at most 2x above
+    for us in [0u64, 1, 2, 3, 1_000, 65_536, 999_999] {
+        let one = PublicationLag::default();
+        one.record(Duration::from_micros(us));
+        let q = one.quantile_us(500).unwrap();
+        assert!(q >= us && q <= us.max(1) * 2, "{us} µs answered {q}");
+    }
+    lag.record(Duration::MAX);
+    assert_eq!(lag.count(), 101);
+    assert_eq!(lag.max_us(), u64::MAX);
+}
+
 /// A versioning read a fallback test must never make.
 fn no_read(why: &str) -> Result<Vec<(Vec<u8>, i32)>, nv_stx_errors::NvStxError> {
     panic!("{why}")

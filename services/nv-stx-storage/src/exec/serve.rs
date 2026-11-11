@@ -45,7 +45,9 @@ use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
-use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current, written_marker};
+use nv_stx_object_io::pipeline::delete::{
+    DeleteRequest, WithdrawRequest, delete_current, withdraw_given_up_only, written_marker,
+};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
@@ -520,6 +522,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
     /// ([`ExecHost::with_bench`]); `None` in every other start.
     bench: Option<Arc<super::bench_ack::BenchAck>>,
+    /// S6.23 slice D2-1 (Z′): the answered PUTs the start replay gave up on, per key; a committed DELETE of the key
+    /// withdraws them ([`super::bench_replay::GivenUp`]). In every build: main builds the replay port (`MdReplay`) under
+    /// `data-path`; only a bed DELETE withdraws (a product one's withdraw list is empty).
+    given_up: Arc<super::bench_replay::GivenUp>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -708,6 +714,7 @@ impl<S: ExecSource> ExecHost<S> {
             gate_buckets: None,
             index: None,
             bench: None,
+            given_up: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pre_publish: None,
             get_admit: None,
@@ -1104,6 +1111,7 @@ impl<S: ExecSource> ExecHost<S> {
                 },
                 rt: self.rt.clone(),
                 upto,
+                given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
             let meta_segments: std::collections::HashSet<[u8; 16]> =
@@ -3541,6 +3549,11 @@ impl<S: ExecSource> SessionExec<S> {
         // no head, and the answered PUT still publishes (pinned by `e3b_a_delete_before_the_publication_keeps_its_audit`).
         // Once S6.23's `Deleted{order_ts}` tombstone gives it a commit time, it calls `bench_ack::fence_key_writer`
         // before taking it, as the normal-path PUT and the Complete do.
+        // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
+        #[cfg(feature = "bed-config-source")]
+        let withdraw = self.host.given_up.of(bucket, &key);
+        #[cfg(not(feature = "bed-config-source"))]
+        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
         // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
         let Some(now_ns) = self.host.stamp.unix_ns() else {
             return time_untrusted();
@@ -3563,6 +3576,7 @@ impl<S: ExecSource> SessionExec<S> {
             commit_id,
             handoff_event_id,
             now_ns,
+            withdraw: &withdraw,
             versioning,
             marker_generation,
         };
@@ -3625,6 +3639,17 @@ impl<S: ExecSource> SessionExec<S> {
         match done {
             Ok((deleted, _root, marker)) => {
                 tracing::info!(delete_marker = marker.is_some(), "exec: DELETE committed");
+                // S6.23 slice D2-1: the withdrawals committed with the DELETE (a reconciled-committed DELETE too)
+                for (c, _) in &withdraw {
+                    tracing::warn!(
+                        commit_id = %c,
+                        "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
+                    );
+                }
+                #[cfg(feature = "bed-config-source")]
+                if !withdraw.is_empty() {
+                    self.host.given_up.withdrawn(bucket, &key, &withdraw);
+                }
                 // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
@@ -3659,6 +3684,69 @@ impl<S: ExecSource> SessionExec<S> {
                     engine_status(&e)
                 };
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, admitted under an
+    /// unresolved `ObjectDelete` token. It withdraws the key's given-up one-sync records (object-io's
+    /// `withdraw_given_up_only`: no head, version or versioning read, so it never removes a version and works on any
+    /// bucket) and nothing else. Whether there was anything to withdraw or not, a success answers `IO_NOT_FOUND`, which
+    /// the lb renders as the 204 of a key with no current version, so the answer says nothing about given-up state. A
+    /// failed withdrawal is an error (the client retries), never a 204: the given-up record could still be published.
+    fn withdraw_only(&mut self, a: &Admitted, t: &px::DeleteTarget) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let gone = NvStxError::builder(io::IO_NOT_FOUND).build();
+        #[cfg(feature = "bed-config-source")]
+        let withdraw = self.host.given_up.of(bucket, &key);
+        #[cfg(not(feature = "bed-config-source"))]
+        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        // nothing given up: no transaction at all
+        if withdraw.is_empty() {
+            return failure(engine_status(&gone), &gone);
+        }
+        let req = WithdrawRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            withdraw: &withdraw,
+        };
+        let meta = self.host.meta.authority();
+        let done = self.host.rt.block_on(async {
+            match withdraw_given_up_only(meta, &req).await {
+                // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
+                // its marker read skips what landed, and a late landing writes the same Abandoned bytes
+                Err(e) if e.effect() == Effect::Unknown => {
+                    tracing::info!("exec: blind DELETE withdrawal undetermined; settling by re-reading its markers");
+                    withdraw_given_up_only(meta, &req).await
+                }
+                done => done,
+            }
+        });
+        match done {
+            Ok(w) => {
+                for c in &w.withdrawn {
+                    tracing::warn!(
+                        commit_id = %c,
+                        "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
+                    );
+                }
+                // every listed commit is settled now (withdrawn here or before), so none is offered again
+                #[cfg(feature = "bed-config-source")]
+                self.host.given_up.withdrawn(bucket, &key, &withdraw);
+                failure(engine_status(&gone), &gone)
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: blind DELETE withdrawal refused");
                 failure(status, &e)
             }
         }
@@ -4599,6 +4687,10 @@ impl<S: ExecSource> SessionExec<S> {
             }
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
+            }
+            // S6.23 D2-3: the blind DELETE reaches only the withdrawal, never `delete` (the head-removing path)
+            (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Withdraw) => {
+                self.withdraw_only(&admitted, t)
             }
             (
                 Some(px::target_identity::Kind::Metadata(t)),
