@@ -4432,6 +4432,13 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
+        // S6.20 E3b-3 B8 (nv-stx6's finding): the namespace's T1 audit reserve before the place, as a one-sync PUT's:
+        // at the floor refused with nothing taken or written, Unknown two-sync, below the floor unchanged
+        match super::audit_reserve::complete_gate(ack, &a.ctx, bucket) {
+            super::audit_reserve::CompleteGate::Refused(e) => return Some(complete_answer(Err(e))),
+            super::audit_reserve::CompleteGate::TwoSync => return two_sync(),
+            super::audit_reserve::CompleteGate::OneSync => {}
+        }
         // SEAM-02 INV-DM-24: kernel-issued and random
         let mut entropy = OsEntropy::new();
         let (Ok(lease), Ok(record_id), Ok(audit_event_id), Ok(outbox_event_id)) = (

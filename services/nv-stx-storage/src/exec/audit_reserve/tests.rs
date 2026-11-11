@@ -266,3 +266,206 @@ fn e3b3_a_complete_counts_its_upper_bound_before_any_seal() {
         );
     }
 }
+
+/// B8 for Complete (nv-stx6's finding of 11 November 2026): the bench start a one-sync Complete runs under, its host's
+/// sealer at T1 budget 10 and, when `preload` is set, every namespace known at once with that many unsealed events (the
+/// sealer paused: nothing drains it); `None` leaves every namespace without a reading.
+fn complete_start(
+    preload: Option<u64>,
+) -> (
+    std::sync::Arc<crate::exec::bench_ack::BenchAck>,
+    std::sync::Arc<AuditSealer>,
+) {
+    let sealer = std::sync::Arc::new(AuditSealer::new(
+        [1; 16],
+        None,
+        None,
+        crate::stamp::tests::ANY,
+    ));
+    sealer.reserve().set_budget(10);
+    if let Some(n) = preload {
+        sealer.reserve().preload(n);
+    }
+    let ack = std::sync::Arc::new(crate::exec::bench_ack::BenchAck::default());
+    ack.set_sealer(std::sync::Arc::clone(&sealer));
+    (ack, sealer)
+}
+
+/// B8 for Complete, the fail-closed pair (SEAM-18 INV-TEL-02; budget 10, sealer paused), through `complete_gate`, the
+/// step `SessionExec::complete_one_sync` runs before the key's place. DENY: at the floor (9 unsealed: mutation-floor) the
+/// one-sync Complete is refused with `TEL_AUDIT_RESERVE_FULL`, `Effect::None`, no place taken, and the fallback count
+/// rises. ALLOW: one event below the floor (8: warn) it goes on one-sync, with no fallback counted. Neither moves the
+/// reading.
+#[test]
+fn b8_a_one_sync_complete_at_the_floor_is_refused_and_one_below_goes_on() {
+    for (unsealed, refused) in [(9u64, true), (8, false)] {
+        let (ack, sealer) = complete_start(Some(unsealed));
+        let before = ack.fallbacks();
+        let gate = complete_gate(&ack, &ctx(), bucket());
+        if refused {
+            let CompleteGate::Refused(e) = &gate else {
+                panic!("a Complete at the floor was not refused: {gate:?}");
+            };
+            assert_eq!(e.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+            assert_eq!(e.effect(), nv_stx_errors::Effect::None);
+            assert_eq!(ack.fallbacks(), before + 1, "fell_back counts it");
+        } else {
+            assert!(
+                matches!(gate, CompleteGate::OneSync),
+                "a Complete below the floor did not go on one-sync: {gate:?}"
+            );
+            assert_eq!(ack.fallbacks(), before, "no fallback below the floor");
+        }
+        assert_eq!(ack.pending(bucket()), 0, "the gate takes no place");
+        assert_eq!(sealer.reserve().unsealed(ns_key(&ctx())), Some(unsealed));
+    }
+}
+
+/// B8 for Complete: a namespace with no reading (never loaded, or Unknown after an ambiguous commit) sends the Complete
+/// to two-sync, never refused and never answered one-sync, and counts a fallback, as a one-sync PUT's Unknown does.
+#[test]
+fn b8_a_one_sync_complete_with_no_reading_goes_two_sync() {
+    let (ack, _sealer) = complete_start(None);
+    let before = ack.fallbacks();
+    let gate = complete_gate(&ack, &ctx(), bucket());
+    assert!(
+        matches!(gate, CompleteGate::TwoSync),
+        "Unknown did not go two-sync: {gate:?}"
+    );
+    assert_eq!(ack.fallbacks(), before + 1);
+    // PRESERVE: a start with no sealer reads no reserve (the bench path alone)
+    let bare = std::sync::Arc::new(crate::exec::bench_ack::BenchAck::default());
+    assert!(matches!(
+        complete_gate(&bare, &ctx(), bucket()),
+        CompleteGate::OneSync
+    ));
+}
+
+/// The ordered publication of a one-sync Complete of `key` (its pinned root and lengths are never read here).
+fn ordered<'a>(
+    ctx: &'a nv_stx_types::context::RequestContext,
+    key: &'a nv_stx_types::name::ObjectKey,
+    committed_event: bool,
+) -> nv_stx_object_io::pipeline::multipart::OrderedComplete<'a> {
+    use nv_stx_types::id::{CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId};
+    nv_stx_object_io::pipeline::multipart::OrderedComplete {
+        ctx,
+        bucket: bucket(),
+        key,
+        upload_id: UploadId::from_bytes([0x31; 16]).unwrap(),
+        generation: InternalGenerationId::from_bytes([0x32; 16]).unwrap(),
+        commit_id: CommitId::from_bytes([0x33; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([0x34; 16]).unwrap(),
+        order_ns: 1,
+        placement_generation: 1,
+        root_page: &[],
+        logical_length: 0,
+        etag: &[],
+        handoff_event_id: OutboxEventId::from_bytes([0x35; 16]).unwrap(),
+        committed_event_id: committed_event.then(|| OutboxEventId::from_bytes([0x36; 16]).unwrap()),
+    }
+}
+
+/// An outbox event of `class` at `(partition, order)`, as the Complete's publication committed it.
+fn complete_event(
+    mem: &Mem,
+    partition: u16,
+    order: u64,
+    class: nv_stx_metadata::outbox::EventClass,
+) {
+    use nv_stx_metadata::authority::OutboxEventKey;
+    use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+    let id = nv_stx_types::id::OutboxEventId::from_bytes([u8::try_from(order).unwrap() + 0x40; 16])
+        .unwrap();
+    let k = OutboxEventKey {
+        partition,
+        commit_order: order,
+        event: id,
+    };
+    let e = OutboxEvent {
+        bytes_through: None,
+        id: id.as_bytes().to_vec(),
+        r#type: event_type(class),
+        time_ns: 1,
+        partition: u32::from(partition),
+        commit_order: order,
+        commit_id: Vec::new(),
+        policy_generation: 1,
+        trace_id: Vec::new(),
+        data: vec![7; 40],
+    };
+    mem.outbox
+        .lock()
+        .unwrap()
+        .insert((partition, order), (k, e));
+}
+
+/// B8 for Complete, ALLOW (nv-stx6's finding: #1804's background publication never fed the sealer): the one-sync
+/// Complete's publication reports to the sealer through `route_put::complete_ordered_to_sealer`, the step
+/// `MdPublisher::complete_upload_ordered` runs after its commit. Committed, its events count in the namespace's
+/// reserve at once (1: its gc.handoff; 2 with a minted object.committed), its partition is queued, and the sealer's next
+/// pass over the committed events (in the double's outbox, with the partition head after them) acks them: the
+/// reading is 0 again.
+#[test]
+fn b8_a_one_sync_completes_publication_counts_in_the_reserve_and_is_sealed() {
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_object_io::pipeline::multipart::CompleteFate;
+    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap();
+    for minted in [false, true] {
+        let (mem, c) = (Mem::default(), ctx());
+        let s = scope(&c);
+        let ns = ns_key(&c);
+        let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+        sealer.reserve().set_budget(10);
+        sealer.reserve().preload(0);
+        sealer.reserve().note(&c, bucket());
+        let p = nv_stx_object_io::pipeline::committed_event::partition_of(bucket(), &key);
+        let req = ordered(&c, &key, minted);
+        crate::exec::route_put::complete_ordered_to_sealer(
+            &sealer,
+            &req,
+            &Ok((CompleteFate::Published, false)),
+        );
+        let n = 1 + u64::from(minted);
+        assert_eq!(
+            sealer.reserve().unsealed(ns),
+            Some(n),
+            "the Complete's publication (object.committed minted: {minted}) did not count in the reserve"
+        );
+        complete_event(&mem, p, 1, EventClass::GcHandoff);
+        if minted {
+            complete_event(&mem, p, 2, EventClass::ObjectCommitted);
+        }
+        head(&mem, &s, p, n + 1);
+        let run = block_on(sealer.run_once(&mem));
+        assert_eq!(run.failed, 0);
+        assert_eq!(
+            sealer.reserve().unsealed(ns),
+            Some(0),
+            "the sealer's pass did not ack the Complete's events (minted: {minted})"
+        );
+    }
+}
+
+/// B8 for Complete, DENY: a one-sync Complete's publication that failed naming a reconcile (it may have committed) turns
+/// the namespace Unknown, so the next one-sync Complete or PUT goes two-sync until its reload lands. PRESERVE: one refused
+/// outright (no reconcile) committed nothing and changes nothing.
+#[test]
+fn b8_a_one_sync_completes_ambiguous_publication_turns_the_reserve_unknown() {
+    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap();
+    let c = ctx();
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    sealer.reserve().set_budget(10);
+    sealer.reserve().preload(0);
+    sealer.reserve().note(&c, bucket());
+    let req = ordered(&c, &key, true);
+    crate::exec::route_put::complete_ordered_to_sealer(&sealer, &req, &Err(conflict()));
+    assert_eq!(verdict(&sealer), Verdict::Below(ReserveTier::Normal));
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x33; 16]).unwrap();
+    crate::exec::route_put::complete_ordered_to_sealer(
+        &sealer,
+        &req,
+        &Err(ambiguous_commit(&commit)),
+    );
+    assert_eq!(verdict(&sealer), Verdict::Unknown);
+}

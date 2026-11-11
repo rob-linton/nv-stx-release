@@ -181,6 +181,28 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
     }
 }
 
+/// The sealer step of an ordered (one-sync) Complete's publication `out` of `req`: committed, its outbox events (a
+/// superseded version's `gc.handoff` and, when an ID was drawn, the `object.committed` event) count in the namespace's
+/// T1 reserve now, in the object's partition, and the partition is queued for sealing (`serve::complete_committed`,
+/// the two-sync Complete's own step); failed, the namespace turns Unknown until its next load
+/// (`serve::complete_failed`: a failure that names a reconcile may have committed).
+pub(crate) fn complete_ordered_to_sealer(
+    sealer: &AuditSealer,
+    req: &multipart::OrderedComplete<'_>,
+    out: &Result<(multipart::CompleteFate, bool), NvStxError>,
+) {
+    match out {
+        Ok(_) => super::serve::complete_committed(
+            sealer,
+            req.ctx,
+            req.bucket,
+            req.key,
+            req.committed_event_id.is_some(),
+        ),
+        Err(e) => super::serve::complete_failed(sealer, req.ctx, req.bucket, e),
+    }
+}
+
 /// [`Publish`] over a `MetadataAuthority`: SEAM-05 W6-W7 through object-io's `publish`, the rows the GET engine and
 /// the lb's `ResolveRead` read. With a [`Reclaimer`] and the request's capability, a committed unversioned overwrite
 /// hands the version it took out of the head to CP-017 after the commit (WP-D0-13 task 6; no read is added to the
@@ -332,6 +354,11 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let t = super::spans::Timer::start();
         let out = multipart::complete_upload_ordered(self.0, req).await;
         t.end("cp019.complete_ordered", out.is_ok());
+        // S6.20 E3b-3 B8 (nv-stx6's finding): the background publication of a one-sync Complete reports to the sealer
+        // as the two-sync Complete does, so its outbox events count in the namespace's T1 reserve and are sealed
+        if let Some(sealer) = self.3 {
+            complete_ordered_to_sealer(sealer, req, &out);
+        }
         // as the two-sync Complete (serve's `complete`): a supersede's gc.handoff may have committed with it, and the
         // assembled version's object.committed event; a failure that may have committed queues its namespace
         let partition =
