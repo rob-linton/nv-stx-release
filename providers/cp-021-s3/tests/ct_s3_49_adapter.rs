@@ -2206,7 +2206,22 @@ fn ct_s3_49_error_code_header_names_only_exposed_codes() {
     let r = render(nv_stx_errors::io::IO_PUBLISH_CONFLICT, true);
     assert_eq!(r.status, 503);
     assert_eq!(r.header("x-nv-stx-error-code"), Some("IO_PUBLISH_CONFLICT"));
+    // PRESERVE (S2.7 step B): a put.admit gate's veto renders 403 AccessDenied and names EXT_HOOK_DENIED, on a HEAD
+    // too; the plugin's own reason never reaches the response
+    let r = render(nv_stx_errors::ext::EXT_HOOK_DENIED, false);
+    assert_eq!(
+        (r.status, element(&r, "Code")),
+        (403, "AccessDenied".into())
+    );
+    assert_eq!(r.header("x-nv-stx-error-code"), Some("EXT_HOOK_DENIED"));
+    assert_eq!(r.header("Retry-After"), None);
+    let r = render(nv_stx_errors::ext::EXT_HOOK_DENIED, true);
+    assert_eq!(r.status, 403);
+    assert_eq!(r.header("x-nv-stx-error-code"), Some("EXT_HOOK_DENIED"));
+    // DENY: an authorization denial with the same 403 stays unnamed (the other gate codes:
+    // ct_s3_49_put_admit_gate_outcomes_name_their_code)
     for other in [
+        auz::AUZ_DENIED,
         adm::ADM_RATE_LIMITED,
         auz::AUZ_CREDENTIAL_UNKNOWN,
         md::MD_AMBIGUOUS_COMMIT,
