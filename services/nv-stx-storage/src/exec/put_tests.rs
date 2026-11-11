@@ -5302,6 +5302,7 @@ mod bed_rerun {
                         outbox_event_id: self.outbox_event_id,
                         handoff_event_id: self.handoff_event_id,
                         part: None,
+                        complete: None,
                     }
                 }
 
@@ -5338,6 +5339,7 @@ mod bed_rerun {
                         outbox_event_id: tid(g),
                         handoff_event_id: tid(g.wrapping_add(1)),
                         part: None,
+                        complete: None,
                     }
                 }
             }
