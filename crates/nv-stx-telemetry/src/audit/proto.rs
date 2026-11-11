@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
+        tags = "131073, 131074, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -600,6 +600,15 @@ pub mod audit_details {
         /// 0x0008000A `ext.installation.removed` (SEAM-16; S2.2 task 5d-a).
         #[prost(message, tag = "524298")]
         ExtInstallationRemoved(super::ExtInstallationRemoved),
+        /// 0x0008000B `ext.installation.revoked` (SEAM-16; the revoke writer).
+        #[prost(message, tag = "524299")]
+        ExtInstallationRevoked(super::ExtInstallationRevoked),
+        /// 0x000A0009 `dep.upgrade.planned` (SEAM-19).
+        #[prost(message, tag = "655369")]
+        DepUpgradePlanned(super::DepUpgradePlanned),
+        /// 0x000A000A `dep.upgrade.started` (SEAM-19).
+        #[prost(message, tag = "655370")]
+        DepUpgradeStarted(super::DepUpgradeStarted),
         /// 0x00070002 `mgt.claim.renewed` (SEAM-17).
         #[prost(message, tag = "458754")]
         MgtClaimRenewed(super::MgtClaimRenewed),
@@ -768,6 +777,44 @@ pub struct MgtTrustUpdated {
     /// `production`, `pre-release` or `fixture`.
     #[prost(string, tag = "5")]
     pub policy_class: String,
+}
+
+/// `DepUpgradePlanned` (SEAM-19 §3.18.1, `POST /v1/system/upgrades`): identifiers and digests only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepUpgradePlanned {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the upgrade's `OperationId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upgrade_id: Vec<u8>,
+    /// 32 bytes: the `ArtifactDigest` loaded when planned; all zero = unknown (the bootstrap `from_digest`).
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_digest: Vec<u8>,
+    /// 32 bytes: the staged core's `ArtifactDigest`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_digest: Vec<u8>,
+}
+
+/// `DepUpgradeStarted` (SEAM-19 §3.18.1, `POST /v1/system/upgrades/{upgrade_id}/start`, or the local verb
+/// `local.core.update`): identifiers, digests and the drain flag only.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DepUpgradeStarted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 bytes: the upgrade's `OperationId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upgrade_id: Vec<u8>,
+    /// 32 bytes: as [`DepUpgradePlanned::from_digest`].
+    #[prost(bytes = "vec", tag = "3")]
+    pub from_digest: Vec<u8>,
+    /// 32 bytes: the staged core's `ArtifactDigest`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub to_digest: Vec<u8>,
+    /// The plan's drain is `required`.
+    #[prost(bool, tag = "5")]
+    pub drain_required: bool,
 }
 
 /// `MgtRecoveryPolicySet` (WP-D1-18 slice 1a, D118a-R5): never key bytes, only the keys' SHA-256 digests.
@@ -1493,6 +1540,27 @@ pub struct ExtInstallationRemoved {
     /// [`ExtTeardownMode`]: `Drain` or `Cancel`, as asked for.
     #[prost(enumeration = "ExtTeardownMode", tag = "4")]
     pub teardown: i32,
+}
+
+/// `ExtInstallationRevoked` (SEAM-16; the revoke writer): the details of `ext.installation.revoked`, an active
+/// installation revoked in the batch of its `0x8032` `revoked` record, whose key 7 holds `revocation_floor`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ExtInstallationRevoked {
+    /// 16 bytes, the SEAM-02 `InstallationId` revoked, never all-zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub installation_id: Vec<u8>,
+    /// 32 bytes, the SEAM-19 `ArtifactDigest` the installation pinned.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact_digest: Vec<u8>,
+    /// [`InstallStateCode`]: the effective state read in the revoking transaction (only `Active` is revocable).
+    #[prost(enumeration = "InstallStateCode", tag = "3")]
+    pub prior_state: i32,
+    /// The node-scope revocation floor the record holds (key 7), at least 1.
+    #[prost(uint64, tag = "4")]
+    pub revocation_floor: u64,
+    /// [`ExtTeardownMode`]: the revoke's `mode` as asked for (`Drain` or `Cancel`); recorded only, no stop path yet.
+    #[prost(enumeration = "ExtTeardownMode", tag = "5")]
+    pub mode: i32,
 }
 
 /// `RpcRejectReason`: closed and append-only (SEAM-08 §7).

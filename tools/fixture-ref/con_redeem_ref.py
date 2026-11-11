@@ -10,7 +10,8 @@ code:
 - the credential profile, checked over DER the RUST issuer produced (the reference parses, Rust issues): ECDSA
   signatures and the serial are random, so the bytes cannot be regenerated here. The committed fixture
   crates/nv-stx-identity/tests/vectors/con-mgmt-credential-v1.txt is the output of
-  `cargo run -p nv-stx-identity --example crypto-probe -- mgmt-credential-fixture`; `--check` parses it and checks:
+  `cargo run -p nv-stx-identity --features mgmt-report --example crypto-probe -- mgmt-credential-fixture`; `--check`
+  parses it and checks:
   * leaf: X.509 v3, ecdsa-with-SHA256, empty subject, subject key = the card's MK SPKI, exactly one SAN entry, a URI
     equal to the expected string, the SAN extension critical, EKU exactly [clientAuth], keyUsage digitalSignature only,
     not a CA, a positive 16-byte serial, notBefore = issue, notAfter = issue + 604800 s (7 d), issuer = the CA's

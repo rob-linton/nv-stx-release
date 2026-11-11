@@ -176,6 +176,7 @@ fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityRece
             request_id: carried_request(g),
             audit_event_id: carried_event(g),
         }),
+        part: None,
     };
     let tag = |code| ReprTag { code, version: 1 };
     let r = DurabilityReceipt {
@@ -1069,6 +1070,7 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 audit_event_id: job.audit_event_id,
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,
+                part: job.part.clone(),
             }));
             Ok(())
         }
@@ -2756,4 +2758,114 @@ fn a2_parallel_one_sync_puts_get_distinct_stamps_and_the_last_acked_is_the_head(
         (gen_id(last), at, true),
         "the last acked PUT is the head"
     );
+}
+
+/// q87 MP1: the publication port of a replayed part: `publish` is never a part's step; each part commit is recorded
+/// and answered `fate`.
+struct PartsMd {
+    fate: nv_stx_object_io::pipeline::multipart::PartFate,
+    /// (part number, checksum, unguarded) of each part commit.
+    seen: std::sync::Mutex<Vec<SeenPart>>,
+}
+
+type SeenPart = (u16, Option<Vec<u8>>, bool);
+
+impl super::put::Publish for PartsMd {
+    async fn publish(
+        &self,
+        _: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        panic!("a part is never published as a version")
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &nv_stx_object_io::pipeline::multipart::PartCommitRequest<'_>,
+    ) -> Result<
+        (
+            nv_stx_object_io::pipeline::multipart::PartOutcome,
+            nv_stx_object_io::pipeline::multipart::PartFate,
+        ),
+        NvStxError,
+    > {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        self.seen.lock().unwrap().push((
+            req.part_number,
+            req.checksum.map(<[u8]>::to_vec),
+            matches!(req.staged.put.conditional, PutCondition::None),
+        ));
+        Ok((
+            nv_stx_object_io::pipeline::multipart::PartOutcome {
+                part_generation: u64::try_from(req.staged.committed_at_ns).unwrap(),
+                commit_ts: 1,
+            },
+            self.fate,
+        ))
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("never reconciled")
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
+}
+
+/// q87 MP1: an UploadPart's meta (v3) replays as its part, never as a version of its key: the job names its upload,
+/// number and checksum, and its publication is the order-ruled part commit, unguarded (no head-age guard). DENY (a part
+/// published after its upload's Abort): the commit's `Orphaned` fate settles it and is counted, never retried and never
+/// an error. ALLOW: `Stored` settles it uncounted.
+#[test]
+fn mp1_a_replayed_part_commits_as_its_part_and_an_orphan_is_counted() {
+    use super::bench_ack::{ORPHANED_PARTS, publish_settled};
+    use nv_stx_format::object_meta::MetaPart;
+    use nv_stx_object_io::pipeline::multipart::PartFate;
+    use std::sync::atomic::Ordering;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (mut m, r) = meta(BUCKET, b"k", 1, 100);
+    m.part = Some(MetaPart {
+        upload_id: [0x55; 16],
+        part_number: 3,
+        checksum_alg: 2,
+        checksum: vec![0xC5; 4],
+    });
+    let job = job_of((m, r));
+    let part = job
+        .part
+        .as_ref()
+        .expect("a part's meta replays as its part");
+    assert_eq!(part.upload_id.as_bytes(), &[0x55; 16]);
+    assert_eq!((part.part_number, part.checksum_alg), (3, 2));
+    assert_eq!(part.checksum.as_deref(), Some(&[0xC5; 4][..]));
+    let orphan = PartsMd {
+        fate: PartFate::Orphaned,
+        seen: std::sync::Mutex::default(),
+    };
+    let before = ORPHANED_PARTS.load(Ordering::Relaxed);
+    publish_settled(&orphan, rt.handle(), &job).expect("an orphan settles");
+    assert!(ORPHANED_PARTS.load(Ordering::Relaxed) > before, "counted");
+    assert_eq!(
+        *orphan.seen.lock().unwrap(),
+        vec![(3, Some(vec![0xC5; 4]), true)],
+        "one unguarded part commit"
+    );
+    let stored = PartsMd {
+        fate: PartFate::Stored,
+        seen: std::sync::Mutex::default(),
+    };
+    publish_settled(&stored, rt.handle(), &job).expect("a stored part settles");
+    assert_eq!(stored.seen.lock().unwrap().len(), 1);
 }

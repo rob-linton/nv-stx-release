@@ -846,7 +846,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 )
             };
             let current = match self.meta.resolve_read(&eh, &resolve).await {
-                // a current marker has no object to remove, and storage writes no second marker over one (S4.6 slice 2)
+                // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
                 Ok(plan) if plan.kind == VersionKind::DeleteMarker => None,
                 Ok(plan) => Some(plan.generation),
                 // XO ruling R2 (SEAM-07 §3.19): a DELETE of a key with no current version answers 204 after

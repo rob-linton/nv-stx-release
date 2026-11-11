@@ -311,6 +311,9 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_ENABLED, &LEAF),
         (kinds::EXT_PACKAGE_STAGED_REMOVED, &LEAF),
         (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
+        (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
+        (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
+        (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -406,6 +409,9 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationEnabled(_) => kinds::EXT_INSTALLATION_ENABLED,
         Details::ExtPackageStagedRemoved(_) => kinds::EXT_PACKAGE_STAGED_REMOVED,
         Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
+        Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
+        Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
+        Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -870,6 +876,29 @@ fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), Audi
     )
 }
 
+/// `ExtInstallationRevoked` (the revoke writer): a 16-byte installation ID that is not all-zero, a 32-byte digest, a
+/// prior state of `Active` (the only revocable state), a revocation floor of at least 1 and a mode of `Drain` or
+/// `Cancel`. Nothing else.
+fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), AuditCodecError> {
+    ensure(id16(&r.installation_id), "details.installation_id")?;
+    ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
+    ensure(
+        matches!(
+            proto::InstallStateCode::try_from(r.prior_state),
+            Ok(proto::InstallStateCode::Active)
+        ),
+        "details.prior_state",
+    )?;
+    ensure(r.revocation_floor >= 1, "details.revocation_floor")?;
+    ensure(
+        matches!(
+            proto::ExtTeardownMode::try_from(r.mode),
+            Ok(proto::ExtTeardownMode::Drain | proto::ExtTeardownMode::Cancel)
+        ),
+        "details.mode",
+    )
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -885,8 +914,34 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
+/// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
+fn upgrade_ok(
+    common: Option<&proto::MgtCommon>,
+    upgrade_id: &[u8],
+    from: &[u8],
+    to: &[u8],
+) -> Result<(), AuditCodecError> {
+    common_ok(common)?;
+    ensure(id16(upgrade_id), "details.upgrade_id")?;
+    ensure(from.len() == 32, "details.from_digest")?;
+    ensure(to.len() == 32, "details.to_digest")
+}
+
 fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     match d {
+        Details::DepUpgradePlanned(m) => upgrade_ok(
+            m.common.as_ref(),
+            &m.upgrade_id,
+            &m.from_digest,
+            &m.to_digest,
+        ),
+        Details::DepUpgradeStarted(m) => upgrade_ok(
+            m.common.as_ref(),
+            &m.upgrade_id,
+            &m.from_digest,
+            &m.to_digest,
+        ),
         Details::MgtClaimRenewed(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
@@ -1243,6 +1298,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ExtPackageStagedRemoved(r) => staged_removed_ok(r),
         Details::ExtInstallationRemoved(r) => installation_removed_ok(r),
+        Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")

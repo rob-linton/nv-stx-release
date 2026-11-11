@@ -52,7 +52,7 @@ fn put(md: &Mem, ctx: &RequestContext, g: u8, c: u8) {
 }
 
 fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxError> {
-    delete_full(md, ctx, g, &[], None, None)
+    delete_full(md, ctx, g, None, None, &[])
 }
 
 fn delete_withdrawing(
@@ -61,7 +61,7 @@ fn delete_withdrawing(
     g: u8,
     withdraw: &[(CommitId, InternalGenerationId)],
 ) -> Result<DeleteOutcome, NvStxError> {
-    delete_full(md, ctx, g, withdraw, None, None)
+    delete_full(md, ctx, g, None, None, withdraw)
 }
 
 fn delete_with(
@@ -71,16 +71,16 @@ fn delete_with(
     versioning: Option<&dyn VersionPolicy>,
     marker: Option<u8>,
 ) -> Result<DeleteOutcome, NvStxError> {
-    delete_full(md, ctx, g, &[], versioning, marker)
+    delete_full(md, ctx, g, versioning, marker, &[])
 }
 
 fn delete_full(
     md: &Mem,
     ctx: &RequestContext,
     g: u8,
-    withdraw: &[(CommitId, InternalGenerationId)],
     versioning: Option<&dyn VersionPolicy>,
     marker: Option<u8>,
+    withdraw: &[(CommitId, InternalGenerationId)],
 ) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     let ids = ids_for(withdraw);
@@ -1119,6 +1119,7 @@ fn delete_named(
             withdraw_ids: &[],
             versioning,
             marker_generation: Some(generation(MARKER)),
+            withdraw: &[],
         },
     ))
 }

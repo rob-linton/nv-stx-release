@@ -491,6 +491,12 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+    elif name in ("dep_upgrade_planned", "dep_upgrade_started"):
+        # WP-D0-10 task 2: the OperationId and the two digests; from_digest all zero = the bootstrap's unknown core
+        common_ok(m.get("common"))
+        need(id16(m.get("upgrade_id", b"")), "details.upgrade_id")
+        need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
+        need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
     elif name == "mgt_trust_updated":
         common_ok(m.get("common"))
         f, t = m.get("from_generation", 0), m.get("to_generation", 0)
@@ -565,6 +571,13 @@ def validate_member(name, m):
         need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
         need(m.get("prior_state", 0) in INSTALL_STATES, "details.prior_state")
         need(m.get("teardown", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.teardown")
+    elif name == "ext_installation_revoked":
+        # the revoke writer: the installation, its artifact, the prior state (active only) and the floor (>= 1)
+        need(id16(m.get("installation_id", b"")), "details.installation_id")
+        need(len(m.get("artifact_digest", b"")) == 32, "details.artifact_digest")
+        need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
+        need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
+        need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
     elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
@@ -852,12 +865,22 @@ PLUGIN_INSTALLATIONS_DELETE = 76
 INSTALL_STATES = (1, 2, 3, 4, 5)  # InstallStateCode: the 0x8032 key 5 table
 STATE_ACTIVE, STATE_FAILED = 2, 3
 TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
+# the revoke writer: POST /v1/system/plugin-installations/{installation_id}/revoke revoked an active installation
+# (ExtInstallationRevoked); action 77 = system.plugin_installations.revoke; the target is the installation
+K_INST_REVOKED = 0x0008000B
+PLUGIN_INSTALLATIONS_REVOKE = 77
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
 K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
+# WP-D0-10 task 2: the core-upgrade routes' J1 records, in the batch of their 0x8041 record; actions 82 =
+# system.upgrades.create and 78 = system.upgrades.start (SEAM-17 MGT audit_code; SEAM-17 owner ruling: create 77->82,
+# 77 taken by #1909)
+K_UPGRADE_PLANNED, K_UPGRADE_STARTED = 0x000A0009, 0x000A000A
+SYSTEM_UPGRADES_CREATE, SYSTEM_UPGRADES_START = 82, 78
+TO_CORE = bytes(range(0x60, 0x80))  # the staged core's 32-byte ArtifactDigest
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
 K_CON_REQUESTED = 0x000B0001
@@ -1168,6 +1191,17 @@ def goldens():
                   "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
                   "teardown": TEARDOWN_CANCEL}})
     g["kind-ext-installation-removed"] = ev
+    # the revoke writer: node-root revoked an active installation in the batch of its 0x8032 revoked record, whose
+    # key 7 holds the floor 6 (the release's security_version 5 + 1); action 77; mode cancel as asked for (the reason
+    # stays in the record, never in the audit details)
+    ev = base(69, K_INST_REVOKED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_REVOKE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_revoked": {
+                  "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
+                  "revocation_floor": 6, "mode": TEARDOWN_CANCEL}})
+    g["kind-ext-installation-revoked"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -1336,6 +1370,27 @@ def goldens():
     ev["details"] = {"mgt_account_disabled": {
         "common": common("system.accounts.disable", origin=1), "principal_id": ACCOUNT, "role_set": ROLE_READ_ONLY}}
     g["kind-mgt-account-disabled"] = ev
+    # WP-D0-10 task 2: a node.admin session plans a core upgrade on a node whose loaded core is unknown (the bootstrap
+    # from_digest, all zero), then the binding's console delegate starts it over the channel (origin console_channel,
+    # accepted async: the 202 names the operation) with a drain; the upgrade's OperationId is the target and the
+    # operation, the staged core's digest the destination
+    ev = base(50, K_UPGRADE_PLANNED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_UPGRADES_CREATE, operation_id=OPER, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "core_upgrade", "resource_id": OPER})
+    ev["details"] = {"dep_upgrade_planned": {
+        "common": common("system.upgrades.create", origin=1), "upgrade_id": OPER, "from_digest": bytes(32),
+        "to_digest": TO_CORE}}
+    g["kind-dep-upgrade-planned"] = ev
+    ev = base(51, K_UPGRADE_STARTED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_UPGRADES_START, operation_id=OPER, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "core_upgrade", "resource_id": OPER},
+              mode={"development": {"epoch": 2, "signature_policy": 2}})
+    ev["details"] = {"dep_upgrade_started": {
+        "common": common("system.upgrades.start", origin=4, accepted_async=True), "upgrade_id": OPER,
+        "from_digest": ARTIFACT, "to_digest": TO_CORE, "drain_required": True}}
+    g["kind-dep-upgrade-started"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -1731,6 +1786,33 @@ def refusals(g):
            lambda e: e["details"][irn].update(teardown=0))
     mutate("refuse-installation-removed-teardown-3", irm, "Invalid(details.teardown)",
            lambda e: e["details"][irn].update(teardown=3))
+    # WP-D0-10 task 2: the upgrade's OperationId is 16 non-zero bytes, each digest 32 bytes, and the common block is
+    # required
+    planned, started = "kind-dep-upgrade-planned", "kind-dep-upgrade-started"
+    mutate("refuse-upgrade-id-zero", planned, "Invalid(details.upgrade_id)",
+           lambda e: e["details"]["dep_upgrade_planned"].update(upgrade_id=bytes(16)))
+    mutate("refuse-upgrade-to-digest-31", planned, "Invalid(details.to_digest)",
+           lambda e: e["details"]["dep_upgrade_planned"].update(to_digest=TO_CORE[:31]))
+    mutate("refuse-upgrade-from-digest-missing", started, "Invalid(details.from_digest)",
+           lambda e: e["details"]["dep_upgrade_started"].pop("from_digest"))
+    mutate("refuse-upgrade-started-no-common", started, "Missing(details.common)",
+           lambda e: e["details"]["dep_upgrade_started"].pop("common"))
+    # the revoke writer: ExtInstallationRevoked's installation, digest, prior state (active only) and floor (>= 1)
+    irv, irw = "kind-ext-installation-revoked", "ext_installation_revoked"
+    mutate("refuse-installation-revoked-id-zero", irv, "Invalid(details.installation_id)",
+           lambda e: e["details"][irw].update(installation_id=bytes(16)))
+    mutate("refuse-installation-revoked-digest-31", irv, "Invalid(details.artifact_digest)",
+           lambda e: e["details"][irw].update(artifact_digest=ARTIFACT[:31]))
+    mutate("refuse-installation-revoked-prior-failed", irv, "Invalid(details.prior_state)",
+           lambda e: e["details"][irw].update(prior_state=STATE_FAILED))
+    mutate("refuse-installation-revoked-prior-unspecified", irv, "Invalid(details.prior_state)",
+           lambda e: e["details"][irw].update(prior_state=0))
+    mutate("refuse-installation-revoked-floor-zero", irv, "Invalid(details.revocation_floor)",
+           lambda e: e["details"][irw].update(revocation_floor=0))
+    mutate("refuse-installation-revoked-mode-unspecified", irv, "Invalid(details.mode)",
+           lambda e: e["details"][irw].update(mode=0))
+    mutate("refuse-installation-revoked-mode-3", irv, "Invalid(details.mode)",
+           lambda e: e["details"][irw].update(mode=3))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

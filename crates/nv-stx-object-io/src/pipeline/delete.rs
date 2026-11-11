@@ -436,14 +436,28 @@ async fn delete_named<T: GuardedTxn + Send>(
         key: req.key.clone(),
         generation: req.generation,
     })?;
-    // as a key DELETE: the removed version's handoff (a marker has no manifest, so none)
+    // as a key DELETE: the removed version's handoff (a marker has no manifest, so none); a Complete's version (linked,
+    // field 23; only ever a null version) owns no record, so it hands off its upload, never its root (design v2 H1):
+    // only the upload-level gate retires its parts, the unlisted ones included
     // (S6.23 D2-2) queued, not emitted: the caller emits it with the withdrawals' audit events in one `emit_all`
     if let Some(root) = &version.record.manifest_root {
-        let h = Handoff::Deleted {
-            bucket: req.bucket,
-            key: req.key.clone(),
-            generation: req.generation,
-            root: root.clone(),
+        let link = version
+            .record
+            .upload_link()
+            .and_then(|u| UploadId::from_bytes(u).ok());
+        let h = match link {
+            Some(upload) => Handoff::CompletionRemoved {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                upload,
+            },
+            None => Handoff::Deleted {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                root: root.clone(),
+            },
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;

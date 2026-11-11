@@ -1897,3 +1897,69 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     consume(&md);
     assert_eq!(state(&md, &ctx, record_of(0x22)), ProtectionState::Retiring);
 }
+
+/// q87 MP2c over S4.6 3c (design v2 H1): a DELETE naming a Complete's version (`?versionId=null`; a Complete is only
+/// ever a bucket's null version, multipart being refused while versioned) removes a version that owns no record, so it
+/// hands off its upload (`CompletionRemoved`), as a key DELETE of it does, never its root (`Deleted`). With no live
+/// completion left, consuming that handoff runs the upload-level gate, which retires the upload's parts.
+#[test]
+fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
+    use crate::pipeline::gc_handoff::{Handoff, partition};
+    use crate::pipeline::multipart::tests::{
+        E1, T0, head_current, ordered, plan, two_parts, upload_id,
+    };
+    use crate::pipeline::publication::tests::{context_naming, handoffs};
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    // part 2 is uploaded but never listed: only the upload-level gate retires it
+    let first = plan(&md, &ctx, &[(1, E1)]).unwrap();
+    ordered(&md, &ctx, &first, 0xD1, 100).unwrap();
+    let completed = [0xD1 ^ 0x0F; 16];
+    assert_eq!(head_current(&md, &ctx), completed.to_vec());
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let named = context_naming(nv_stx_types::PublicVersionSelector::Null);
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &named,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: InternalGenerationId::from_bytes(completed).unwrap(),
+            commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
+            now_ns: T0 + 300,
+            marker_generation: None,
+            versioning: None,
+            withdraw: &[],
+        },
+    ))
+    .unwrap();
+    let (_, _, last) = handoffs(&md, &ctx)
+        .into_iter()
+        .max_by_key(|(_, o, _)| *o)
+        .unwrap();
+    let upload_handoff =
+        matches!(&last, Handoff::CompletionRemoved { upload, .. } if *upload == upload_id());
+    block_on(consume_handoffs(
+        &md,
+        &maintenance(&ctx),
+        partition(bucket_ctx().bucket, &key),
+        bucket_ctx().bucket,
+        &LiveLeases::default(),
+        u64::MAX,
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            upload_handoff,
+            state(&md, &ctx, record_of(0x21)),
+            state(&md, &ctx, record_of(0x22)),
+        ),
+        (true, ProtectionState::Retiring, ProtectionState::Retiring),
+        "handoff {last:?}"
+    );
+}

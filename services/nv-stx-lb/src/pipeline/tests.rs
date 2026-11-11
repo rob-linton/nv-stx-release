@@ -5842,6 +5842,20 @@ impl nv_stx_extension_api::dispatch::HookDispatcher for ScriptedGate {
             .pop_front()
             .expect("harness: one scripted answer per put.admit")
     }
+
+    fn pre_publish(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        _: nv_stx_extension_api::hooks::HookId,
+        _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+        _: Duration,
+    ) -> Result<
+        nv_stx_extension_api::dispatch::PrePublishOutcome,
+        nv_stx_extension_api::errors::ExtError,
+    > {
+        // object.pre-publish runs at storage's publication (WP-D2-02/03), never at the lb's put.admit gate
+        panic!("harness: the lb never asks object.pre-publish")
+    }
 }
 
 /// S2.7 (SEAM-16 INV-EXT-18, INV-EXT-39, OD-EXT-04 (a)): the lb's `put.admit` gate runs on a PutObject's metadata

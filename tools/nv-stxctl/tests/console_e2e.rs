@@ -8,7 +8,18 @@
 //! - WP-D1-04 `console dev sessions`: ALLOW `list` equals the console's own answer; DENY `create` on a card the
 //!   console never registered, and `show`/`stop` of a session the caller does not own, are its concealed 404 (5).
 //! - WP-D1-04 `console dev os-actions`: DENY `report` and `list` on a session the console does not hold are its
-//!   concealed 404 (5). There is no real ALLOW: a live session needs an enrolled card that delegates `dev`.
+//!   concealed 404 (5).
+//! - WP-D1-04 `console dev artifacts`: DENY `record`, `list` and `show` on a session the console does not hold are its
+//!   concealed 404 (5).
+//! - WP-D1-04 `console dev bundles`: DENY `create`, `list` and `show` on a session the console does not hold are its
+//!   concealed 404 (5), each equal to the console's own answer to the same request.
+//! - WP-D1-04 `console dev core-bootstraps`: DENY `record`, `list` and `show` on a session the console does not hold
+//!   are its concealed 404 (5), each equal to the console's own answer to the same request.
+//! - WP-D1-04 `console dev builds`: DENY `request`, `list`, `show` and `cancel` on a session the console does not
+//!   hold are its concealed 404 (5), each equal to the console's own answer to the same request.
+//! - WP-D1-04 `console dev runs`: DENY `submit`, `list`, `show` and `cancel` on a session the console does not hold
+//!   are its concealed 404 (5), each equal to the console's own answer to the same request. There is no real ALLOW: a
+//!   live session needs an enrolled card that delegates `dev`.
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -644,6 +655,373 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         token.trim_end()
     ));
     assert_eq!(sessions_after, sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev artifacts`, DENY: record, list and show on a session the console does not hold (another
+    // administrator's is answered alike by the router's owner rule) are its concealed 404, exit 5, and nothing is
+    // recorded. The record carries every optional member: the console parses and checks the whole body before it
+    // looks the session up, so its 404 (not a 400 `protocol_violation`, exit 2) also shows the body the CLI built
+    // passes the console's own rules. No ALLOW here: a live session needs a registered card whose binding delegates
+    // `dev`, which this test cannot enroll without a card
+    let ds = "ds_00000000000000000000000002";
+    let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    let hex = "fedcba9876543210".repeat(4);
+    let get = |path: &str| {
+        console.ask(&format!(
+            "GET {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             connection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ))
+    };
+    let sessions_before = get("/dev/v1/sessions");
+    assert_eq!(sessions_before.0, 200, "{}", sessions_before.1);
+    let record = [
+        "console",
+        "dev",
+        "artifacts",
+        "record",
+        ds,
+        "--artifact-digest",
+        &digest,
+        "--package",
+        "hello-plugin",
+        "--artifact-target",
+        "aarch64-unknown-linux-gnu",
+        "--abi",
+        "nvx-abi-1",
+        "--source-digest",
+        &hex,
+        "--symbol-digest",
+        &hex,
+        "--build-seq",
+        "1",
+    ];
+    let list = ["console", "dev", "artifacts", "list", ds];
+    let show = ["console", "dev", "artifacts", "show", ds, &digest];
+    for (verb, path) in [
+        (&record[..], None),
+        (&list[..], Some(format!("/dev/v1/sessions/{ds}/artifacts"))),
+        (
+            &show[..],
+            Some(format!("/dev/v1/sessions/{ds}/artifacts/{digest}")),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        // the console's own answer for the same read, over this test's client, is the same concealed 404
+        if let Some(path) = path {
+            let (st, oracle) = get(&path);
+            assert_eq!(st, 404, "{oracle}");
+            let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+            assert_eq!(
+                (&ours["code"], &ours["status"], &ours["detail"]),
+                (&theirs["code"], &theirs["status"], &theirs["detail"])
+            );
+        }
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev bundles`, DENY: create, list and show on a session the console does not hold (another
+    // administrator's is answered alike) are its concealed 404, exit 5, and nothing is recorded. The router's owner
+    // rule answers before the handler reads the body, so this proves the refusal, not the body's shape (the double
+    // tests pin that). Each verb's answer equals the console's own answer to the same request over this test's
+    // client. No ALLOW here: a live session needs a registered card whose binding delegates `dev`, which this test
+    // cannot enroll without a card
+    let ds = "ds_00000000000000000000000003";
+    let bundle_body = serde_json::json!({
+        "label": "repro-e2e",
+        "cards": ["nd_00000000000000000000000001"],
+        "artifact_digests": [digest],
+    })
+    .to_string();
+    let create = [
+        "console",
+        "dev",
+        "bundles",
+        "create",
+        ds,
+        "--bundle-label",
+        "repro-e2e",
+        "--bundle-card",
+        "nd_00000000000000000000000001",
+        "--bundle-artifact",
+        &digest,
+    ];
+    let list = ["console", "dev", "bundles", "list", ds];
+    let show = ["console", "dev", "bundles", "show", ds, "1"];
+    for (verb, oracle_req) in [
+        (
+            &create[..],
+            format!(
+                "POST /dev/v1/sessions/{ds}/bundles HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+                 content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{bundle_body}",
+                console.port,
+                token.trim_end(),
+                bundle_body.len()
+            ),
+        ),
+        (&list[..], {
+            let p = format!("/dev/v1/sessions/{ds}/bundles");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+        (&show[..], {
+            let p = format!("/dev/v1/sessions/{ds}/bundles/1");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have recorded"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev core-bootstraps`, DENY: record, list and show on a session the console does not hold
+    // (another administrator's is answered alike) are its concealed 404, exit 5, and nothing is written. The router's
+    // owner rule answers before the handler reads the body, so this proves the refusal, not the body's shape (the
+    // double tests pin that). Each verb's answer equals the console's own answer to the same request over this test's
+    // client. No ALLOW here: a live session needs a registered card whose binding delegates `dev`, which this test
+    // cannot enroll without a card
+    let ds = "ds_00000000000000000000000004";
+    let host_key = format!("SHA256:{}", "AbCdEfGh+/".repeat(4) + "xyz");
+    let bootstrap_body = serde_json::json!({
+        "host_key_fingerprint": host_key,
+        "account": "ubuntu",
+        "artifact_digest": digest,
+        "verification": "verified",
+        "trust_anchors": ["nv-stx-dev-root"],
+    })
+    .to_string();
+    let record = [
+        "console",
+        "dev",
+        "core-bootstraps",
+        "record",
+        ds,
+        "--host-key",
+        &host_key,
+        "--bootstrap-account",
+        "ubuntu",
+        "--bootstrap-artifact",
+        &digest,
+        "--verification",
+        "verified",
+        "--trust-anchor",
+        "nv-stx-dev-root",
+    ];
+    let list = ["console", "dev", "core-bootstraps", "list", ds];
+    let show = ["console", "dev", "core-bootstraps", "show", ds, "1"];
+    for (verb, oracle_req) in [
+        (
+            &record[..],
+            format!(
+                "POST /dev/v1/sessions/{ds}/core-bootstraps HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+                 content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{bootstrap_body}",
+                console.port,
+                token.trim_end(),
+                bootstrap_body.len()
+            ),
+        ),
+        (&list[..], {
+            let p = format!("/dev/v1/sessions/{ds}/core-bootstraps");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+        (&show[..], {
+            let p = format!("/dev/v1/sessions/{ds}/core-bootstraps/1");
+            format!(
+                "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+                console.port,
+                token.trim_end()
+            )
+        }),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have written"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev builds`, DENY: request, list, show and cancel on a session the console does not hold
+    // (another administrator's is answered alike) are its concealed 404, exit 5, and nothing is requested or
+    // cancelled. The router's owner rule answers before the handler reads the body, so this proves the refusal, not
+    // the body's shape (the double tests pin that). Each verb's answer equals the console's own answer to the same
+    // request over this test's client. No ALLOW here: a live session needs a registered card whose binding delegates
+    // `dev`, which this test cannot enroll without a card
+    let ds = "ds_00000000000000000000000005";
+    let build_body =
+        serde_json::json!({"package": "nv-stx-plugin-hello", "profile": "dev"}).to_string();
+    let request = [
+        "console",
+        "dev",
+        "builds",
+        "request",
+        ds,
+        "--build-package",
+        "nv-stx-plugin-hello",
+        "--build-profile",
+        "dev",
+    ];
+    let list = ["console", "dev", "builds", "list", ds];
+    let show = ["console", "dev", "builds", "show", ds, "1"];
+    let cancel = ["console", "dev", "builds", "cancel", ds, "1"];
+    let post = |p: &str, body: &str| {
+        format!(
+            "POST {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            console.port,
+            token.trim_end(),
+            body.len()
+        )
+    };
+    let get_req = |p: &str| {
+        format!(
+            "GET {p} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\nconnection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        )
+    };
+    for (verb, oracle_req) in [
+        (
+            &request[..],
+            post(&format!("/dev/v1/sessions/{ds}/builds"), &build_body),
+        ),
+        (&list[..], get_req(&format!("/dev/v1/sessions/{ds}/builds"))),
+        (
+            &show[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/builds/1")),
+        ),
+        (
+            &cancel[..],
+            post(&format!("/dev/v1/sessions/{ds}/builds/1/cancel"), "{}"),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev runs`, DENY: submit (every option given, a card included), list, show and cancel on a
+    // session the console does not hold (another administrator's is answered alike) are its concealed 404, exit 5,
+    // and nothing is submitted or cancelled. The router's owner rule answers before the handler reads the body, so this
+    // proves the refusal, not the body's shape (the double tests pin that byte for byte). Each verb's answer equals the
+    // console's own answer to the same request over this test's client. No ALLOW, and no real `CON_TARGET_MISMATCH`
+    // for an unpinned card: both need a live session, so a registered card whose binding delegates `dev`, which this
+    // test cannot enroll without a card (the double tests pin the 403's exit, 4)
+    let ds = "ds_00000000000000000000000006";
+    let nd = "nd_00000000000000000000000001";
+    let run_body = format!(
+        r#"{{"scenario":"mgt/login","seed":7,"cards":["{nd}"],"heartbeat":{{"source":"session","timeout_s":15}},"run_cap_s":600}}"#
+    );
+    let runs_submit = [
+        "console",
+        "dev",
+        "runs",
+        "submit",
+        ds,
+        "--scenario",
+        "mgt/login",
+        "--seed",
+        "7",
+        "--run-card",
+        nd,
+        "--heartbeat",
+        "session",
+        "--heartbeat-timeout",
+        "15",
+        "--run-cap",
+        "600",
+    ];
+    let runs_list = ["console", "dev", "runs", "list", ds];
+    let runs_show = ["console", "dev", "runs", "show", ds, "1"];
+    let runs_cancel = ["console", "dev", "runs", "cancel", ds, "1"];
+    for (verb, oracle_req) in [
+        (
+            &runs_submit[..],
+            post(&format!("/dev/v1/sessions/{ds}/runs"), &run_body),
+        ),
+        (
+            &runs_list[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/runs")),
+        ),
+        (
+            &runs_show[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/runs/1")),
+        ),
+        (
+            &runs_cancel[..],
+            post(&format!("/dev/v1/sessions/{ds}/runs/1/cancel"), "{}"),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
 }
 
 /// Standard base64 with padding (the console's `b64(_, false)`), for the card's create and redeem bodies.
