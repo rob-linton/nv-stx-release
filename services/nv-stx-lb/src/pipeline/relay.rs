@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use nv_stx_auth::capability::CapKind;
-use nv_stx_errors::{ErrorCode, auz, dm, err, io, s3 as s3_codes};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -58,7 +58,8 @@ use zeroize::Zeroizing;
 use super::Pipeline;
 use super::authz::Decided;
 use super::exec::{
-    BODY_IDLE, DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW, PutMetadata, PutStream,
+    BODY_IDLE, DispatchParts, ExecClient, ExecFail, ExecPool, GetOut, INLINE_WINDOW, Picked,
+    PutMetadata, PutStream,
 };
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
@@ -69,6 +70,10 @@ use crate::session::ExecPeer;
 pub(super) const BODY_PROGRESS: std::time::Duration = BODY_IDLE;
 /// The interim response to `Expect: 100-continue` (RFC 9110 §15.2.1), sent once storage has accepted the PUT.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// S4.6 slice 2: the origin of the `IO_NOT_FOUND` a current delete marker answers; the response adds
+/// `x-amz-delete-marker: true` for it, and for no other refusal.
+pub(crate) const DELETE_MARKER_ORIGIN: &str = "nv-stx-lb/relay.delete-marker";
 
 /// SEAM-05 `ValidatedChecks` (SEAM-08 permit `validated`): framing complete, declared length == actual length.
 pub(super) const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
@@ -127,6 +132,11 @@ pub(crate) struct Relay<'r, 'p> {
     /// read and no `100 Continue` sent and the request may be decided again ([`super::Pipeline::redecide`]). `None`:
     /// the caller never decides again (a redecided relay, a COPY, a DeleteObjects entry).
     pub(crate) before_accepted: Option<&'r std::sync::atomic::AtomicBool>,
+    /// E4b: the key's current version as [`Pipeline::route`] resolved it to pick the holder's session on a multi-target
+    /// pool (a GET's is always `Ok`; a DELETE's miss, marker or refusal is answered from it with no dispatch); the
+    /// relay uses it and resolves nothing again (one snapshot, so no PUT in between can move the holder).
+    /// `None`: the relay resolves as before (a single-target pool keeps B3's unresolved GET).
+    pub(crate) resolved: Option<&'r Result<LbReadPlan, crate::meta::MetaError>>,
 }
 
 /// What a relay produced.
@@ -155,6 +165,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutBucketPolicy
             | S3OperationId::PutBucketVersioning
             | S3OperationId::PutObjectTagging
+            | S3OperationId::PutObjectLegalHold
     )
 }
 
@@ -180,6 +191,17 @@ pub(super) fn code(c: ErrorCode) -> S3Error {
 pub(super) fn unresolved_get_code(c: ErrorCode) -> ErrorCode {
     if c == io::IO_NOT_FOUND {
         err::ERR_CONCEALED_NOT_FOUND
+    } else {
+        c
+    }
+}
+
+/// The code a `ResolveRead` refusal renders with: for a `Null` selector, CP-019's `ERR_FEATURE_DISABLED` (a versioned or
+/// suspended bucket) is the `S3_OPERATION_UNSUPPORTED` 501 the request got before the null version was served, so the
+/// versioned answer is unchanged; every other code, and every code of a `Current` resolve, is as answered.
+pub(super) fn null_refusal(version: PublicVersionSelector, c: ErrorCode) -> ErrorCode {
+    if version == PublicVersionSelector::Null && c == err::ERR_FEATURE_DISABLED {
+        s3_codes::S3_OPERATION_UNSUPPORTED
     } else {
         c
     }
@@ -333,6 +355,71 @@ pub(super) fn issue_object(
     range: ByteRange,
     kind: CapKind,
 ) -> Result<capability::IssuedCapability, S3Error> {
+    issue_object_io(
+        ctx,
+        decided,
+        authority,
+        peer,
+        capability_id,
+        (write, read),
+        range,
+        kind,
+        None,
+    )
+}
+
+/// [`put_lock`]'s answer: the token bytes `PutTarget.lock_token` forwards (wiped on drop) and the capability's io bytes.
+pub(super) type PutLock = (Option<Zeroizing<Vec<u8>>>, Option<Vec<u8>>);
+
+/// S4.6 slice 3: a whole PutObject's presented writer-lock token `text` (`None`: none), as the lb forwards it in
+/// `PutTarget.lock_token`, and the capability's SEAM-05 `io` bytes naming it: `IoCapabilityFields` (0x0501) with
+/// `lock_token_fp` over exactly the forwarded bytes. SEAM-06 §3.8 steps 2-3 (`check_plaintext`, against `cluster` and
+/// the endpoint's namespace `scope`) run first; the lb holds no ring and never opens the token (INV-LK-15). No token:
+/// `(None, None)`, so the capability's io stays `None`.
+///
+/// # Errors
+/// `LK_TOKEN_INVALID` for every step 2-3 failure, a foreign namespace's or cluster's token included (INV-LK-17).
+pub(super) fn put_lock(
+    text: Option<&str>,
+    cluster: nv_stx_types::id::ClusterId,
+    scope: &NamespaceScope,
+) -> Result<PutLock, S3Error> {
+    let Some(text) = text else {
+        return Ok((None, None));
+    };
+    // SEAM-06 INV-LK-17: one refusal for every cause, before any capability exists
+    let checked = nv_stx_locks::token::check_plaintext(text, cluster, scope)
+        .map_err(|_| code(nv_stx_errors::lk::LK_TOKEN_INVALID))?;
+    let bytes = Zeroizing::new(checked.token().as_bytes().to_vec());
+    // the one fingerprint function, over the bytes forwarded (SEAM-14 owner's condition (a), as the lock operations)
+    let io = nv_stx_types::io_capability::IoCapabilityFields {
+        lock_token_fp: Some(nv_stx_locks::token::lock_token_fp(&bytes)),
+    }
+    .to_cbe_vec();
+    Ok((Some(bytes), Some(io)))
+}
+
+/// [`issue_object`] with the SEAM-05 `io` slot (S4.6 slice 3): the encoded `IoCapabilityFields` (0x0501) a whole
+/// PutObject's token carries when the request presents a writer-lock token, `None` for every other token. The kernel
+/// issuer takes the bytes as they are and binds them under the MAC; storage decodes them.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one issuance's inputs, each from its own source"
+)]
+pub(super) fn issue_object_io(
+    ctx: &nv_stx_types::context::RequestContext,
+    decided: &Decided,
+    authority: &AuthenticatedNamespaceAuthority,
+    peer: &ExecPeer,
+    capability_id: nv_stx_types::id::ScopedCapabilityId,
+    (write, read): (
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<nv_stx_types::id::InternalGenerationId>,
+    ),
+    range: ByteRange,
+    kind: CapKind,
+    io: Option<&[u8]>,
+) -> Result<capability::IssuedCapability, S3Error> {
     // a row is the kind's for this operation: ObjectStage serves a PUT and three multipart steps
     let ops = capability::issue_row(kind, ctx.operation())
         .map(|row| row.ops)
@@ -357,7 +444,7 @@ pub(super) fn issue_object(
             // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
             // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
             ttl_ms: Some(DATA_TOKEN_TTL_MS),
-            io: None,
+            io,
         },
         capability_id,
         &peer.cap_key,
@@ -380,9 +467,92 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
     }
 }
 
+/// E4b: the holder a plan names: page 0's first candidate (a hint from the holder directory, SEAM-03 §3.16).
+pub(crate) fn plan_holder(plan: &LbReadPlan) -> Option<nv_stx_types::topology::InstanceRef> {
+    plan.pages
+        .first()
+        .and_then(|p| p.candidates.first())
+        .map(|c| c.worker)
+}
+
 impl<C: MonotonicClock> Pipeline<C> {
-    /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
-    fn resolve_request(r: &Relay<'_, '_>, scope: NamespaceScope, key_bytes: &[u8]) -> ResolveRead {
+    /// E4b (multi-node bed): the session a relayed `op` on `key_bytes` runs on, and the plan it was routed by.
+    /// - One storage target: the pool's least-loaded session and no plan (unchanged; B3's GET resolves nothing).
+    /// - A GET or key DELETE on several targets: C2 `ResolveRead` first, then the least-loaded session of the plan's
+    ///   holder ([`plan_holder`]), with the plan, so the relay resolves nothing again. A holder no session of the pool is
+    ///   is 503 (retryable), never another node's miss. A plan with no candidate (an inline or empty version, which any
+    ///   storage serves from its own snapshot; a multi-page manifest, page-0 hints only, OD-MD-29) goes to any session,
+    ///   as SEAM-03 §3.16 says (E4b-1 review H1). A GET's refused resolution is its answer (as the relay's own resolved
+    ///   path); a DELETE's miss, current marker or refusal is carried to the relay, which answers it with no dispatch.
+    /// - A multipart step on several targets: target 0 (sticky until the upload names its node, E4b-2).
+    /// - Anything else (a PUT, a lock op): the least-loaded session on any target.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn route<'a>(
+        &self,
+        pool: &'a ExecPool,
+        r: &Relay<'_, '_>,
+        op: S3OperationId,
+        key_bytes: &[u8],
+    ) -> Result<
+        (
+            Picked<'a, ExecClient>,
+            Option<Result<LbReadPlan, crate::meta::MetaError>>,
+        ),
+        S3Error,
+    > {
+        if pool.targets() <= 1 {
+            return Ok((pool.pick(), None));
+        }
+        if super::multipart::operation_code(op).is_some() {
+            return Ok((pool.pick_target(0).unwrap_or_else(|| pool.pick()), None));
+        }
+        let get = match op {
+            S3OperationId::GetObject => true,
+            S3OperationId::DeleteObject => false,
+            _ => return Ok((pool.pick(), None)),
+        };
+        let scope = *r.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &r.decided.view),
+            ..r.header.clone()
+        };
+        let plan = if get {
+            // the request's own selector (main's `versionId=null`, SEAM-07 INV-S3-32): the relay reuses this plan, so it
+            // is resolved exactly as the relay would resolve it
+            let selector = self.adapter.normalize(r.p, r.ev)?.version;
+            self.resolve_version(r, &eh, scope, key_bytes, selector)
+                .await?
+        } else {
+            match self
+                .meta
+                .resolve_read(
+                    &eh,
+                    &Self::resolve_request_of(r, scope, key_bytes, PublicVersionSelector::Current),
+                )
+                .await
+            {
+                Ok(plan) if plan.kind != VersionKind::DeleteMarker => plan,
+                // E4b-1 review M1: the miss, marker or refusal itself goes to the relay (no second snapshot)
+                other => return Ok((pool.pick(), Some(other))),
+            }
+        };
+        let Some(picked) = pool.pick_holder(plan_holder(&plan)) else {
+            tracing::warn!("E4b: the key's holder is no session of this lb; answered 503");
+            return Err(code(nv_stx_errors::dep::DEP_NOT_READY));
+        };
+        Ok((picked, Some(Ok(plan))))
+    }
+
+    /// The C2 `ResolveRead` of the version `version` selects (`Current`, or S4.6 slice 3a: a GET's or HEAD's
+    /// `versionId`), in the accepted decision's context.
+    fn resolve_request_of(
+        r: &Relay<'_, '_>,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+        version: PublicVersionSelector,
+    ) -> ResolveRead {
         ResolveRead {
             ctx: LbVerifiedContext {
                 endpoint: r.ev.endpoint,
@@ -398,7 +568,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             bucket: r.decided.bucket.bucket,
             key: key_bytes.to_vec(),
-            version: PublicVersionSelector::Current,
+            version,
             range: None,
             window_pages: 1,
         }
@@ -413,10 +583,27 @@ impl<C: MonotonicClock> Pipeline<C> {
         scope: NamespaceScope,
         key_bytes: &[u8],
     ) -> Result<LbReadPlan, S3Error> {
-        let resolve = Self::resolve_request(r, scope, key_bytes);
+        self.resolve_version(r, eh, scope, key_bytes, PublicVersionSelector::Current)
+            .await
+    }
+
+    /// [`Self::resolve_current`] of the version `version` selects (S4.6 slice 3a). CP-019 looks a named version up under
+    /// this exact key, so a version ID copied from another key, bucket or namespace misses (SEAM-02 INV-DM-06). A miss
+    /// renders `404 NoSuchVersion` (the error target knows a version was named). A named delete marker is the same
+    /// refusal marked with `x-amz-delete-marker: true`: S3's `405 MethodNotAllowed` needs a §3.23 code that the docs PR
+    /// owes, so until then it fails closed as a version with nothing to read.
+    pub(super) async fn resolve_version(
+        &self,
+        r: &Relay<'_, '_>,
+        eh: &MetaHeader,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+        version: PublicVersionSelector,
+    ) -> Result<LbReadPlan, S3Error> {
+        let resolve = Self::resolve_request_of(r, scope, key_bytes, version);
         let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ResolveRead refused");
-            let c = e.resolve_code();
+            let c = null_refusal(version, e.resolve_code());
             // SEAM-14 INV-AUZ-29: the decision's generation or a guard moved since it was read, so a cached answer for
             // this credential and bucket is dropped, and the request is refused (never served on the old answer)
             if c == auz::AUZ_POLICY_CHANGED {
@@ -427,8 +614,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             code(c)
         })?;
         if plan.kind == VersionKind::DeleteMarker {
-            // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
-            return Err(code(io::IO_NOT_FOUND));
+            // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19), marked so the
+            // response carries `x-amz-delete-marker: true` (S4.6 slice 2)
+            return Err(S3Error::new(
+                NvStxError::builder(io::IO_NOT_FOUND)
+                    .origin(DELETE_MARKER_ORIGIN)
+                    .build(),
+            ));
         }
         if plan.release_state != ReleaseState::Released {
             // SEAM-07 INV-S3-35: a version not released is never readable
@@ -453,9 +645,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err(code(err::ERR_INTERNAL));
         };
         // SEAM-05 INV-IO-29: a HEAD discloses only what the resolved, released version's plan holds
-        let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        let plan = self
+            .resolve_version(&r, &eh, scope, key_bytes, normalized.version)
+            .await?;
         precondition(&normalized.conditions, &plan)?;
-        let version = plan.public_version.map(|v| v.to_string());
+        let version = version_header(&plan, normalized.version);
         // LbReadPlan 15: the resolved version's stored user metadata
         let meta = pairs(plan.user_metadata.iter().map(|e| (&e.name, &e.value)));
         Ok(self.adapter.render_success(
@@ -533,6 +727,28 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await
     }
 
+    /// E4b: [`Self::relay`] on the session [`Self::route`] picks from `pool` (one session for the whole relay, D9-4c),
+    /// with the plan it was routed by.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn relay_pooled<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        pool: &ExecPool,
+        r: Relay<'_, '_>,
+        body: &mut R,
+    ) -> Result<Relayed, S3Error> {
+        let Some(key_bytes) = r.p.key() else {
+            return Err(code(err::ERR_INTERNAL));
+        };
+        let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
+        let r = Relay {
+            resolved: plan.as_ref(),
+            ..r
+        };
+        self.relay(&exec, r, body).await
+    }
+
     /// [`Self::relay`] past normalization: `normalized` is the operation relayed and `key_bytes` its key. A
     /// DeleteObjects entry comes here directly, as the key DELETE CP-021 normalized it to
     /// (`delete::normalize_entry`), so every key DELETE takes this one path.
@@ -608,7 +824,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }),
                 object: Some(ObjectTarget::Unresolved {
                     key: key.clone(),
-                    selector: PublicVersionSelector::Current,
+                    // S4.6 slice 3a: the version the request names (`versionId=null` included: CP-019 resolves `Null`
+                    // to the key's null version and the token binds the generation it named, SEAM-07 INV-S3-32), so
+                    // the kernel's resolution check (SEAM-02 0.33, `with_resolved`) holds the bound generation to it;
+                    // the kernel's `read_from_unresolved` binds a named version's resolved generation under the
+                    // same selector
+                    selector: normalized.version,
                 }),
                 authorized_range: None,
                 writer: None,
@@ -663,32 +884,35 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .await
                 .map(Relayed::Response);
         }
-        if delete {
-            // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
-            let resolve = Self::resolve_request(&r, scope, key_bytes);
-            let deleted = || {
-                Relayed::Response(
-                    self.adapter
-                        .render_success(SuccessOutcome::DeleteObject, &r.header.request_id),
-                )
-            };
-            let plan = match self.meta.resolve_read(&eh, &resolve).await {
-                Ok(plan) => plan,
-                // XO ruling R2 (SEAM-07 §3.19): a DELETE of a key with no current version answers 204 after
-                // authentication and authorization, with no dispatch
-                Err(e) if e.is_not_found() => return Ok(deleted()),
-                Err(e) => {
-                    tracing::debug!(class = e.class(), "ResolveRead refused");
-                    // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
-                    return Err(code(e.resolve_code()));
-                }
-            };
-            if plan.kind == VersionKind::DeleteMarker {
-                // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
-                return Ok(deleted());
+        if delete && normalized.version != PublicVersionSelector::Current {
+            // S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"): a DELETE naming a version removes exactly it.
+            // An older storage would run it as a key DELETE (a marker, or a conflict), so it goes only to one that
+            // negotiated bit 22; otherwise 501 before any read, never a key DELETE in its place
+            if !exec.negotiated(nv_stx_rpc::features::Feature::EXEC_DELETE_VERSION) {
+                return Err(code(err::ERR_FEATURE_NOT_INSTALLED));
             }
-            // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits only
-            // while it is still current, on an unversioned bucket
+            let selected = normalized.version;
+            // SEAM-05 INV-IO-29: resolved (C2) under this exact key before a delete capability exists; a version CP-019
+            // does not find is 404 NoSuchVersion (the error target knows a version was named). A delete marker is a
+            // version too, and removable
+            let resolve = Self::resolve_request_of(&r, scope, key_bytes, selected);
+            let plan = self.meta.resolve_read(&eh, &resolve).await.map_err(|e| {
+                tracing::debug!(class = e.class(), "ResolveRead refused");
+                let c = e.resolve_code();
+                // SEAM-14 INV-AUZ-29: as `resolve_version`
+                if c == auz::AUZ_POLICY_CHANGED {
+                    self.policy_cache
+                        .evict(&r.ev.credential, &r.decided.bucket.bucket);
+                }
+                code(c)
+            })?;
+            let version_id = match selected {
+                PublicVersionSelector::Id(t) => PublicVersionId::Versioned(t),
+                _ => PublicVersionId::Null,
+            }
+            .to_string();
+            // SEAM-14 INV-AUZ-68: the token binds the generation just resolved for the named version (K1: `Id(t)` only
+            // `t`'s own); storage removes that version only while it still exists, as named, under this key
             let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
             parts.capability = Zeroizing::new(token.into_token());
@@ -698,7 +922,76 @@ impl<C: MonotonicClock> Pipeline<C> {
                 generation: plan.generation.as_bytes().to_vec(),
             };
             return match exec.delete(&eh, parts, target).await {
-                Ok(()) => Ok(deleted()),
+                // a version's kind never changes, so the resolved plan says whether it was a delete marker
+                Ok(None) => Ok(Relayed::Response(self.adapter.render_success(
+                    SuccessOutcome::DeleteVersion {
+                        version_id: version_id.as_bytes(),
+                        delete_marker: plan.kind == VersionKind::DeleteMarker,
+                    },
+                    &r.header.request_id,
+                ))),
+                // a storage that negotiated bit 22 never writes a marker for a version DELETE
+                Ok(Some(_)) => {
+                    tracing::error!("a version DELETE was answered with a delete marker");
+                    Err(code(err::ERR_INTERNAL))
+                }
+                // removed by a concurrent DELETE, or not a version the client can see: NoSuchVersion
+                Err(e) if e.code == io::IO_NOT_FOUND => Err(code(err::ERR_CONCEALED_NOT_FOUND)),
+                Err(e) => Err(exec_err(e)),
+            };
+        }
+        if delete {
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
+            let resolve =
+                Self::resolve_request_of(&r, scope, key_bytes, PublicVersionSelector::Current);
+            let deleted = || {
+                Relayed::Response(
+                    self.adapter
+                        .render_success(SuccessOutcome::DeleteObject, &r.header.request_id),
+                )
+            };
+            // E4b: the plan the session was routed by, when there is one (never a second snapshot)
+            let resolved = match r.resolved {
+                Some(routed) => routed.clone(),
+                None => self.meta.resolve_read(&eh, &resolve).await,
+            };
+            let current = match resolved {
+                // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
+                Ok(plan) if plan.kind == VersionKind::DeleteMarker => None,
+                Ok(plan) => Some(plan.generation),
+                // XO ruling R2 (SEAM-07 §3.19): a DELETE of a key with no current version answers 204 after
+                // authentication and authorization
+                Err(e) if e.is_not_found() => None,
+                Err(e) => {
+                    tracing::debug!(class = e.class(), "ResolveRead refused");
+                    // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
+                    return Err(code(e.resolve_code()));
+                }
+            };
+            // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits only
+            // while it is still current, on an unversioned bucket. S6.23 D2-3 (shape A): with no current version (a
+            // miss or a current marker) the DELETE is still dispatched, blind: an unresolved ObjectDelete token and an
+            // empty generation, which storage admits only to withdraw the key's given-up one-sync records, never to
+            // touch a head; it answers IO_NOT_FOUND, the 204 below, whether or not it withdrew anything. The
+            // authorization above (s3:DeleteObject on the key) ran first, as for a resolved DELETE
+            let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            let token = issue_with(None, current, range, CapKind::ObjectDelete)?;
+            parts.capability = Zeroizing::new(token.into_token());
+            let target = px::DeleteTarget {
+                bucket: bucket.bucket.as_bytes().to_vec(),
+                key: key_bytes.to_vec(),
+                generation: current.map(|g| g.as_bytes().to_vec()).unwrap_or_default(),
+            };
+            return match exec.delete(&eh, parts, target).await {
+                Ok(None) => Ok(deleted()),
+                // S4.6 slice 2: the provider made a delete marker current; the exec machine checked its version is
+                // text of the SEAM-02 form, so it is rendered, never raw bytes of another form
+                Ok(Some(version_id)) => Ok(Relayed::Response(self.adapter.render_success(
+                    SuccessOutcome::DeleteMarker {
+                        version_id: &version_id,
+                    },
+                    &r.header.request_id,
+                ))),
                 // removed between the resolution and the commit: the key is gone, as the client asked
                 Err(e) if e.code == io::IO_NOT_FOUND => Ok(deleted()),
                 Err(e) => Err(exec_err(e)),
@@ -706,8 +999,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         // B3: one metadata snapshot per GET. Unless If-Match lists more than one tag (or one too long for the wire), the
         // lb resolves nothing: the worker resolves the current version once, in the snapshot it admits from, checks
-        // the range and If-Match against it and confirms the head the response is rendered from
+        // the range and If-Match against it and confirms the head the response is rendered from. A named version (S4.6
+        // slice 3a) is never the unresolved current one: the lb resolves it under this key and pins its generation
+        let selected = normalized.version;
         let unresolved_if_match = match &conditions.if_match {
+            _ if selected != PublicVersionSelector::Current => None,
             None | Some(IfMatch::Any) => Some(Vec::new()),
             Some(IfMatch::Tags(t)) => match t.as_slice() {
                 [one] if one.len() <= nv_stx_rpc::exec::MAX_ETAG => Some(one.clone()),
@@ -718,12 +1014,28 @@ impl<C: MonotonicClock> Pipeline<C> {
         // which checks the client's region against the resolved length before any transfer and writes the body there;
         // the unresolved read would serve it inline over the connection, a transport the client did not ask for
         let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
+        // S4.6 slice 2 (XO): in an Enabled or Suspended bucket the current version may be a delete marker, whose GET is
+        // 404 with `x-amz-delete-marker: true`; storage answers a marker exactly as an absent key (SEAM-20 INV-ERR-06),
+        // so the lb resolves first there (one C2 read, versioned buckets only) and `resolve_current` refuses a marker. A
+        // GET routed by its holder's plan (E4b) was resolved by `route` already, which refuses a marker the same way
+        let versioned_bucket = r
+            .decided
+            .bucket_versioning
+            .is_some_and(|v| v != nv_stx_metadata::records::policy_state::Versioning::Unversioned);
+        if get && versioned_bucket && unresolved_if_match.is_some() && r.resolved.is_none() {
+            self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        }
+        // E4b: a GET routed by its holder's plan (a multi-target pool) takes the resolved path with that plan
+        let unresolved_if_match = unresolved_if_match.filter(|_| r.resolved.is_none());
+        // SEAM-07 INV-S3-32: a GET of `versionId=null` (or of a named version) takes the resolved path below, never this
+        // unresolved one (`unresolved_if_match` is `None` unless the selector is `Current`): CP-019 names the generation,
+        // which the capability binds before any read
         if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
             // R4: the GET's capability is the child span `lb.capability`, as the PUT's (bed_spans)
-            let timer = crate::bed_spans::Timer::start();
+            let timer = crate::spans::Timer::start();
             let token = issue_with(None, None, all, CapKind::ObjectRead);
             timer.end("lb.capability", token.is_ok());
             let token = token?;
@@ -864,7 +1176,14 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Some((w, d))
                 }
             };
-            let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            // E4b: the plan the session was routed by, when there is one (never a second snapshot)
+            let plan = match r.resolved {
+                Some(Ok(plan)) => plan.clone(),
+                _ => {
+                    self.resolve_version(&r, &eh, scope, key_bytes, selected)
+                        .await?
+                }
+            };
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             if let Some(answered) =
@@ -880,7 +1199,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .resolve(total)
                     .ok_or_else(|| code(dm::DM_RANGE_INVALID))?,
             };
-            let version = plan.public_version.map(|v| v.to_string());
+            let version = version_header(&plan, selected);
             let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let len = end.saturating_sub(first);
             // the bytes read must fit the client's region, else 416 before any transfer (the SEAM-07 §3.20 "Ranges" row)
@@ -889,7 +1208,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
             let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let timer = crate::bed_spans::Timer::start();
+            let timer = crate::spans::Timer::start();
             let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead);
             timer.end("lb.capability", token.is_ok());
             let token = token?;
@@ -994,12 +1313,32 @@ impl<C: MonotonicClock> Pipeline<C> {
             Some((_, _, n, _)) => *n,
             None => declared_len(r.p, r.ev)?,
         };
+        // S4.6 slice 3: the holder's own PutObject under its lock. A signed x-nv-stx-lock-token (CP-021 admits it on a
+        // whole PutObject only) passes SEAM-06 §3.8 steps 2-3 against this endpoint's namespace first, every failure the
+        // one LK_TOKEN_INVALID (INV-LK-17); the lb holds no ring (INV-LK-15), so it never opens it. The capability's
+        // io slot (SEAM-05) then names its lock_token_fp, the one fingerprint function over the bytes forwarded in
+        // PutTarget.lock_token. A PUT with no token keeps io None
+        let presented = match normalized.op {
+            S3OperationId::PutObject => nv_stx_cp_021_s3::adapter::put_lock_token(r.p)?,
+            _ => None,
+        };
+        let (lock_token, io_fields) = put_lock(presented.as_deref(), self.cluster, &scope)?;
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         // D37 item C: the PUT's own steps are child spans (bed_spans): the capability, the body, the finish
-        let timer = crate::bed_spans::Timer::start();
-        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage);
+        let timer = crate::spans::Timer::start();
+        let token = issue_object_io(
+            &ctx,
+            r.decided,
+            r.authority,
+            peer,
+            capability_id,
+            (Some(generation), None),
+            range,
+            CapKind::ObjectStage,
+            io_fields.as_deref(),
+        );
         timer.end("lb.capability", token.is_ok());
         let token = token?;
         parts.capability = Zeroizing::new(token.into_token());
@@ -1035,7 +1374,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                 PutMetadata::from_args(p).with_tags(nv_stx_cp_021_s3::tagging::put_tagging(r.p)?)
             }
             _ => PutMetadata::default(),
-        };
+        }
+        // S4.6 slice 3: PutTarget field 8, the bytes the io slot's fingerprint names (empty: no token)
+        .with_lock_token(lock_token);
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): a PutObject's put.admit, before its Dispatch, its 100 Continue and its first body
+        // byte; a refusal is the final answer and storage sees nothing of the PUT
+        if normalized.op == S3OperationId::PutObject {
+            super::put_admit::admit(self.gate.as_ref(), &ctx, &metadata)
+                .await
+                .map_err(code)?;
+        }
         let begun = exec
             .begin_put(
                 &eh,
@@ -1104,13 +1452,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Ok(Relayed::Response(rendered));
         };
         Self::send_continue(&r, body).await?;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let pumped = self
             .pump(&r, body, validator, left, declared, Sink::Put(&mut put))
             .await;
         timer.end("lb.body", pumped.is_ok());
         let (md5, sha256, validated) = pumped?;
-        let timer = crate::bed_spans::Timer::start();
+        let timer = crate::spans::Timer::start();
         let committed = put.finish(peer, md5, sha256, validated).await;
         timer.end("exec.finish", committed.is_ok());
         let committed = committed.map_err(exec_err)?;
@@ -1399,7 +1747,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
         .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
     let framed = super::render::frame(&rendered, true, close);
     // R4: the reply after the last RDMA write is the child span `lb.reply_head` (bed_spans)
-    let timer = crate::bed_spans::Timer::start();
+    let timer = crate::spans::Timer::start();
     let replied = body.write_all(&framed).await.and(body.flush().await);
     timer.end("lb.reply_head", replied.is_ok());
     replied.map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
@@ -1462,6 +1810,18 @@ fn tag_count(plan: &LbReadPlan) -> u32 {
     u32::try_from(plan.tags.len()).unwrap_or(u32::MAX)
 }
 
+/// The `x-amz-version-id` of a resolved read: the version's own ID, or (S4.6 slice 3a) `null` for a null version the
+/// request named, as S3 answers `versionId=null`. A current null version read without a `versionId` names none.
+fn version_header(plan: &LbReadPlan, selected: PublicVersionSelector) -> Option<String> {
+    match plan.public_version {
+        Some(v) => Some(v.to_string()),
+        None if selected != PublicVersionSelector::Current => {
+            Some(nv_stx_types::version::PublicVersionId::Null.to_string())
+        }
+        None => None,
+    }
+}
+
 /// Stored `(name, value)` pairs as the borrowed slices [`SuccessOutcome`]'s `user_metadata` takes.
 fn pairs<'a>(
     entries: impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
@@ -1519,7 +1879,7 @@ mod md5_lane_tests {
             .collect();
         for len in [0, 1, INLINE_WINDOW, body.len()] {
             let part = body.get(..len).unwrap_or_default();
-            let got = crate::session::tests::rt().block_on(async {
+            let got = crate::session::harness::rt().block_on(async {
                 let mut lane = Md5Lane::spawn();
                 for w in part.chunks(INLINE_WINDOW) {
                     lane.push(w.to_vec()).await.expect("push");
@@ -1536,5 +1896,34 @@ mod md5_lane_tests {
                 .collect::<String>(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
+    }
+}
+
+#[cfg(test)]
+mod e4b_route_tests {
+    use super::plan_holder;
+    use nv_stx_metadata::lb_adapter::wire;
+
+    /// E4b: a GET or key DELETE on a multi-target pool runs on page 0's first candidate. ALLOW: the golden plan's
+    /// candidate is the holder. DENY: a plan with no candidate (or no page) names no holder, so `route` answers 503 and
+    /// never picks another node's session.
+    #[test]
+    fn e4b_the_holder_is_page_zeros_first_candidate_and_none_without_one() {
+        let mut plan =
+            wire::decode_lb_read_plan(&super::super::double::md_golden("lb-read-plan"), 4)
+                .expect("the golden plan");
+        let first = plan
+            .pages
+            .first()
+            .and_then(|p| p.candidates.first())
+            .map(|c| c.worker)
+            .expect("the golden plan names a holder");
+        assert_eq!(plan_holder(&plan), Some(first));
+        if let Some(p) = plan.pages.first_mut() {
+            p.candidates.clear();
+        }
+        assert_eq!(plan_holder(&plan), None, "no candidate: no holder");
+        plan.pages.clear();
+        assert_eq!(plan_holder(&plan), None, "no page: no holder");
     }
 }

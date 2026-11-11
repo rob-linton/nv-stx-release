@@ -400,3 +400,148 @@ fn a_put_whose_sync_fails_drops_its_lane_and_the_next_put_opens_a_fresh_segment(
     assert_eq!(back.payload, &pb[..]);
     failpoints::disarm(o.pool_id);
 }
+
+/// The store and its WRITE+READ scope over a fresh pool of `o` (an active allocation), as the test above builds them.
+fn store_on(pool: &Pool, o: &SegmentOwner) -> (XfsStore, StoreScope) {
+    let desc = AllocationDescriptorV1 {
+        optional_features: 0,
+        xfs_project_id: 0,
+        allocation_id: o.allocation_id,
+        pool_id: o.pool_id,
+        tenant_id: o.tenant_id,
+        namespace_id: o.namespace_id,
+        allocation_generation: o.allocation_generation,
+        segment_generation_reserved_to: 1024,
+        state: AllocationState::Active,
+        granted_by_capability: CAPABILITY,
+        descriptor_seq: 1,
+        tlvs: Vec::new(),
+    };
+    std::fs::write(
+        pool.file(&format!("{}/ALLOC.desc", allocation_dir(&o.allocation_id))),
+        encode_allocation_descriptor(&desc).unwrap(),
+    )
+    .unwrap();
+    let st = XfsStore::new(
+        pool.root.try_clone().unwrap(),
+        XfsStoreConfig {
+            node: NodeId::from_bytes(NODE).unwrap(),
+            pool_id: o.pool_id,
+            flush_profile: FlushProfile::DevelopmentUnqualified,
+            qualification: Qualification::DevelopmentOnly,
+            provider_digest: ArtifactDigest([0xAD; 32]),
+            record_alignment: ALIGN,
+            check_block_size: CHECK_BLOCK,
+            target_size_bytes: 1 << 30,
+            first_segment_generation: 1,
+        },
+        Arc::new(Counter(AtomicU64::new(0))),
+        Arc::new(RawCodes),
+    );
+    let sc = StoreScope {
+        capability: ScopedCapabilityId::from_bytes(CAPABILITY).unwrap(),
+        tenant: TenantId::from_bytes(o.tenant_id).unwrap(),
+        namespace: NamespaceId::from_bytes(o.namespace_id).unwrap(),
+        allocation: AllocationId::from_bytes(o.allocation_id).unwrap(),
+        allocation_generation: o.allocation_generation,
+        ops: StoreOps::WRITE.union(StoreOps::READ),
+        writer_epoch: Some(7),
+    };
+    (st, sc)
+}
+
+/// Lane fan-out keeps SEAM-04 INV-PF-11 on every lane (XO, 10 Nov 2026): with four lanes per key, four 64 KiB PUTs
+/// take four lanes in turn.
+/// - DENY: every lane's sync fails (the point armed for four hits): every PUT is refused with `PF_FLUSH_FAILED` and
+///   no receipt, and each failure is its own lane's (the point fires exactly four times, no sync retried).
+/// - ALLOW: the next four PUTs take four fresh lanes (the failed ones dropped, never resumed); each receipt is issued
+///   after its own lane's first covering sync (`sync_seq` 1) on its own segment, and every record reads back.
+#[test]
+fn every_fanned_out_lane_issues_a_receipt_only_after_its_own_covering_sync() {
+    let o = owner(0xD5);
+    let pool = Pool::new(&o);
+    let (st, sc) = store_on(&pool, &o);
+    let st = st.with_small_record_lanes(4);
+    let rep = Representation {
+        representation_version: 1,
+        chunking: ReprTag {
+            code: CHUNKING_RAW,
+            version: 1,
+        },
+        checksum_code: CHECKSUM_CRC32C_BLOCKED,
+        compression: ReprTag {
+            code: COMPRESSION_NONE,
+            version: 1,
+        },
+        encryption: ReprTag {
+            code: ENCRYPTION_NONE,
+            version: 1,
+        },
+    };
+    let tlvs = [profile_context()];
+    let put = |id: u64, p: &[u8]| {
+        let recs = [nv_stx_encoded_store::store::RecordWrite {
+            record_id: RecordId::from_bytes(test_id(0xB3, id)).unwrap(),
+            kind: RecordKind::DataChunk,
+            security_domain: SecurityDomainId::from_bytes(o.security_domain_id).unwrap(),
+            representation: rep,
+            logical_length: p.len() as u64,
+            payload: p,
+            tlvs: &tlvs,
+            staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+        }];
+        block_on(st.write_records(
+            &sc,
+            WriteBatch {
+                lane: LaneClass::SmallActiveIngest,
+                media: MediaClass::Nvme,
+                records: &recs,
+                stream: None,
+            },
+        ))
+    };
+    let ps: Vec<Vec<u8>> = (0..8).map(|i| pattern(20 + i, 64 << 10)).collect();
+    // DENY: every lane's sync fails, so no lane issues a receipt
+    failpoints::arm(o.pool_id, Failpoint::Fdatasync, 4);
+    for (i, p) in ps.iter().take(4).enumerate() {
+        let e = put(i as u64, p).expect_err("a PUT whose lane's sync failed has no receipt");
+        assert_eq!(e.code(), pf::PF_FLUSH_FAILED, "PUT {i}");
+    }
+    assert_eq!(
+        failpoints::remaining(o.pool_id, Failpoint::Fdatasync),
+        0,
+        "one failed sync per lane, none retried"
+    );
+    assert_eq!(segments(&pool, &o), 4, "the four PUTs took four lanes");
+    // ALLOW: four fresh lanes, each receipt after its own lane's first covering sync
+    let rs: Vec<_> = ps
+        .iter()
+        .enumerate()
+        .skip(4)
+        .map(|(i, p)| put(i as u64, p).unwrap().remove(0))
+        .collect();
+    let segs: std::collections::HashSet<_> = rs.iter().map(|r| r.locator.segment_id).collect();
+    assert_eq!(segs.len(), 4, "four lanes, four segments");
+    assert_eq!(
+        segments(&pool, &o),
+        8,
+        "the failed lanes were dropped, never resumed"
+    );
+    for (r, p) in rs.iter().zip(ps.iter().skip(4)) {
+        assert_eq!(r.sync_seq, 1, "its own lane's first sync covers it");
+        let mut buf = vec![0u8; p.len()];
+        let back = block_on(st.read_record(
+            &sc,
+            ReadRequest {
+                record_id: r.record_id,
+                security_domain: r.security_domain,
+                locator: r.locator,
+                range: None,
+            },
+            &mut buf,
+        ))
+        .unwrap();
+        assert_eq!(back.payload, &p[..]);
+    }
+    failpoints::disarm(o.pool_id);
+}

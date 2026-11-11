@@ -54,7 +54,9 @@ use nv_stx_types::principal::AuthorityScope;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 
-use crate::journal::store::{AUDIT_RECORD, AuditWindow, LocalOnlyMutation, PersistError, Store};
+use crate::journal::store::{
+    AUDIT_RECORD, AuditWindow, LocalOnlyMutation, PersistError, Store, Teardown,
+};
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
 pub(crate) trait Journal: Send {
@@ -72,6 +74,10 @@ pub(crate) trait Journal: Send {
     fn node_id(&self) -> Option<[u8; 16]> {
         None
     }
+    /// The SEAM-18 §3.9 tier of the audit share (`GET /v1/recovery`); `None` when the journal cannot say (a double).
+    fn audit_tier(&self) -> Option<nv_stx_telemetry::audit::proto::ReserveTier> {
+        None
+    }
     /// Appends one SEAM-18 audit event not tied to a state mutation as its own batch: the agent's [`Store`] admits it
     /// up to `mutation-floor` ([`Store::append_audit_event`]), where an ordinary batch is already refused. A test
     /// double without tiers appends it as an ordinary one-record batch.
@@ -83,6 +89,12 @@ pub(crate) trait Journal: Send {
     /// `agent.admin.local`) as one batch, acknowledged after its `fdatasync`: the agent's [`Store`] gives it
     /// `BatchClass::LocalOnly` (the shares and the capped reserve); a test double appends it as an ordinary batch.
     fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        self.append_batch(records)
+    }
+    /// Appends one teardown (SEAM-17 §3.13.1 budget row: disable, revoke, remove) as one batch, acknowledged after its
+    /// `fdatasync`: the agent's [`Store`] gives it `BatchClass::Recovery` (both audit floors pass, the whole reserve);
+    /// a test double appends it as an ordinary batch. SEAM-13 §3.3 item 8 maps the console unregister here.
+    fn append_teardown(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
         self.append_batch(records)
     }
     /// The `0x0100` frames compaction moved to `audit-` files, in seq order (SEAM-19 §3.20 layout): the agent's
@@ -109,8 +121,14 @@ impl Journal for Store {
     fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
         Store::append::<LocalOnlyMutation>(self, records)
     }
+    fn append_teardown(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        Store::append::<Teardown>(self, records)
+    }
     fn node_id(&self) -> Option<[u8; 16]> {
         Some(Store::node_id(self))
+    }
+    fn audit_tier(&self) -> Option<nv_stx_telemetry::audit::proto::ReserveTier> {
+        Some(Store::audit_tier(self))
     }
     fn append_audit_event(&mut self, ev: &DecodedAuditEvent) -> Result<u64, PersistError> {
         Store::append_audit_event(self, ev)
@@ -421,6 +439,16 @@ impl JournalBootstrapStore {
         let (_, _, bytes) = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
             .map_err(|_| StoreError::Unavailable)?;
         self.append_audit_bytes(&bytes)
+    }
+
+    /// The highest sequence number the host journal has given (its last committed frame; `None` for an empty journal).
+    /// Every record appended later has a higher one, and every audit record already held, live or compacted, a lower
+    /// or equal one (compaction leaves its header frame above them), so it is "now" for `GET /v1/events`.
+    ///
+    /// # Errors
+    /// `Unavailable` for a damaged or read-only handle.
+    pub(crate) fn journal_head(&self) -> Result<Option<u64>, StoreError> {
+        self.with(|_, j| Ok(j.frames().iter().map(|f| f.seq).max()))
     }
 
     /// The host journal's `0x0100` records above `after` (every one for `None`), at most `limit` of them, as

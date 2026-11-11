@@ -407,7 +407,9 @@ fn bucket_name<'a>(r: &'a Relay<'_, '_>) -> Result<&'a str, S3Error> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    #[cfg(feature = "bed-file-identity")]
     use nv_stx_rpc::features::FeatureSet;
+    #[cfg(feature = "bed-file-identity")]
     use nv_stx_rpc::proto;
 
     fn target(parts: u32) -> px::CompleteTarget {
@@ -461,6 +463,7 @@ mod tests {
     }
 
     /// A Complete `Dispatch` envelope (the golden exec Dispatch with `target`), requiring `required`.
+    #[cfg(feature = "bed-file-identity")]
     fn complete_envelope(target: px::CompleteTarget, required: FeatureSet) -> Vec<u8> {
         let golden = crate::session::tests::acceptor::golden_exec("dispatch-guards-32-max-bytes");
         let mut e =
@@ -481,7 +484,9 @@ mod tests {
     ///   `CompleteParts` EVENTs of at most 64 KiB, the last with END_STREAM; storage receives every frame, and its
     ///   side (`validate_envelope`, `CompletePartList`) collects the same 10,000 parts in order.
     /// - DENY (paired, the same session): the whole list in one Dispatch is over the kernel's packet bound
-    ///   (`request_cap`), refused before anything is sent; and without bit 17 the list is `EntityTooLarge`.
+    ///   (`request_cap`), refused before anything is sent; and without bit 17 the list is `EntityTooLarge`. On the bed's
+    ///   session harness (`session::tests`).
+    #[cfg(feature = "bed-file-identity")]
     #[test]
     fn a_10000_part_sha256_complete_goes_through_a_stock_send_buffer() {
         use crate::session::streams::{Client, EventError, OpenError};

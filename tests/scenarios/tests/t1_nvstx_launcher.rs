@@ -576,7 +576,10 @@ fn the_launcher_refuses_a_wildcard_or_public_listen_and_starts_nothing() {
 /// max(1024, `net.ipv4.ip_unprivileged_port_start`) before anything starts.
 /// - **DENY:** 443 and 1023 are a usage error (2) naming the floor, with no binary run; an injected higher floor
 ///   (`T1_TEST_UNPRIV_PORT_FILE`, honoured only with `T1_TEST=1`) refuses a port under it; an injected 0 never lowers
-///   the floor below 1024; the launcher script holds no sudo, setcap, capsh, setuid, setpriv or runuser.
+///   the floor below 1024; the launcher script holds no setcap, capsh, setuid, setpriv or runuser, and sudo only as
+///   the generic profile's two-account prefixes and their host guard (S1.23 blocker 1, XO GO of 10 November 2026;
+///   the guard an allowlist, XO ruling of the same day); the one-user start, pid and stop never call sudo (a
+///   recording stand-in first in PATH is never run; M3 of the review of 1d88baa59).
 /// - **PRESERVE:** a port at or above the floor (a claimed one, `t1_bed.claim_port`, held for the test) starts; the
 ///   stub lb binds that address and port from its own config; the lb process runs with the launcher's uid and no
 ///   capability beyond the launcher's own (none, when not root).
@@ -617,6 +620,19 @@ fn the_lb_s3_port_is_one_its_own_uid_binds_and_no_capability_is_granted() {
             .lines()
             .filter(|l| !l.trim_start().starts_with('#') && l.contains(word))
             .collect();
+        if word == "sudo" {
+            // the generic profile's two-account switch only (S1.23 blocker 1, XO GO of 10 November 2026): the two
+            // prefix defaults and the host guard's test stand-in rule (a prefix not named sudo, with T1_TEST=1);
+            // every other line holds none
+            let allowed = ["AS_USER=(sudo -n -u)", "AS_ROOT=(sudo -n)", "!= sudo ]"];
+            let other: Vec<&&str> = code_lines
+                .iter()
+                .filter(|l| !allowed.iter().any(|a| l.contains(a)))
+                .collect();
+            assert!(other.is_empty(), "the launcher uses sudo: {other:?}");
+            assert_eq!(code_lines.len(), 3, "sudo lines: {code_lines:?}");
+            continue;
+        }
         assert!(
             code_lines.is_empty(),
             "the launcher uses {word}: {code_lines:?}"
@@ -642,8 +658,28 @@ fn the_lb_s3_port_is_one_its_own_uid_binds_and_no_capability_is_granted() {
     .unwrap();
     let port: u16 = line.trim().parse().expect("a claimed port");
     let b = Bed::new("portok", &format!("127.0.0.1:{port}"));
-    let o = b.run("start", &[("STUB_BIND", "1")]);
+    // a `sudo` first in PATH that records any call and refuses: the one-user arm must never call it
+    let nosudo = b.root.join("nosudo");
+    std::fs::create_dir_all(&nosudo).unwrap();
+    let ran = b.root.join("sudo-ran");
+    std::fs::write(
+        nosudo.join("sudo"),
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", ran.display()),
+    )
+    .unwrap();
+    chmod(&nosudo.join("sudo"), "755");
+    let path = format!(
+        "{}:{}",
+        nosudo.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let o = b.run("start", &[("STUB_BIND", "1"), ("PATH", path.as_str())]);
     assert_eq!(code(&o), 0, "start: {o:?}");
+    assert!(
+        !ran.exists(),
+        "the one-user start called sudo: {:?}",
+        std::fs::read_to_string(&ran)
+    );
     assert!(
         b.order().contains(&format!("bound {port}")),
         "the lb did not bind its port: {:?}",
@@ -683,7 +719,21 @@ fn the_lb_s3_port_is_one_its_own_uid_binds_and_no_capability_is_granted() {
             assert_eq!(l, 0, "{cap} a non-root lb holds a capability: {l:x}");
         }
     }
-    assert_eq!(code(&b.run("stop", &[])), 0);
+    // M3: pid and stop in the one-user profile never call sudo either (the lb's own PID, signalled directly)
+    assert_eq!(code(&b.run("pid", &[("PATH", path.as_str())])), 0);
+    assert_eq!(code(&b.run("stop", &[("PATH", path.as_str())])), 0);
+    assert!(
+        !ran.exists(),
+        "the one-user stop called sudo: {:?}",
+        std::fs::read_to_string(&ran)
+    );
+    let order = b.order();
+    assert!(
+        ["stop nv-stx-lb", "stop nv-stx-storage"]
+            .iter()
+            .all(|s| order.iter().any(|l| l == s)),
+        "stop did not stop both: {order:?}"
+    );
     drop(holder.stdin.take());
     let _ = holder.wait();
 }

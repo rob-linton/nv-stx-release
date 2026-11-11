@@ -4,8 +4,9 @@
 //!
 //! `NVSTX_BED_FAILPOINTS` arms them by object-key prefix, read once at start:
 //! `io.w6.before_commit=<prefix>,io.w6.after_commit_before_reply=<prefix>`. A key matching no armed prefix is never
-//! touched, so the bed's other traffic runs as it does without the variable. The module exists only in a
-//! `bed-config-source` build (no product build compiles it or reads the variable).
+//! touched, so the bed's other traffic runs as it does without the variable. Since P3b-2 S4 the module compiles in every
+//! `data-path` build, but only a `bed-config-source` build reads the variable ([`Failpoints::from_env`]); a product host
+//! has [`Failpoints::none`].
 //!
 //! - `io.w6.before_commit`: the transaction is never run and the commit answers "outcome unknown". Its marker is
 //!   absent, so the reconcile writes `Abandoned` by CAS and the client gets the retryable 503.
@@ -90,7 +91,24 @@ pub(crate) struct Failpoints {
 }
 
 impl Failpoints {
-    /// From [`ENV`]; unset arms nothing. An unknown name or an empty prefix is logged and ignored, never armed.
+    /// None armed: a product host's (P3b-2 S4, F5), which reads no environment variable.
+    pub(crate) fn none() -> Self {
+        Self::default()
+    }
+
+    /// Whether any failpoint is armed (tests).
+    #[cfg(test)]
+    pub(crate) fn armed(&self) -> bool {
+        #[cfg(feature = "dev-failpoints")]
+        if !self.after_ack.is_empty() {
+            return true;
+        }
+        !self.arms.is_empty()
+    }
+
+    /// From [`ENV`]; unset arms nothing. An unknown name or an empty prefix is logged and ignored, never armed. A bed
+    /// build only: no product build reads the variable.
+    #[cfg(feature = "bed-config-source")]
     pub(crate) fn from_env() -> Self {
         let Ok(spec) = std::env::var(ENV) else {
             return Self::default();

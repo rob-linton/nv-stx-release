@@ -147,6 +147,16 @@ fn entry(rd: &mut impl Read, want: &str, cap: u64) -> Result<Vec<u8>, String> {
 /// # Errors
 /// A message naming the file.
 pub(crate) fn read_artifact(path: &Path) -> Result<(File, UploadReservation), String> {
+    read_manifest(path).map(|(file, reservation, _)| (file, reservation))
+}
+
+/// [`read_artifact`], also returning the parsed `manifest.json` (`plugins import-dir` reads a profile's pins from it).
+///
+/// # Errors
+/// A message naming the file.
+pub(crate) fn read_manifest(
+    path: &Path,
+) -> Result<(File, UploadReservation, serde_json::Value), String> {
     let shown = path.display();
     let file = File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
     let meta = file
@@ -194,7 +204,7 @@ pub(crate) fn read_artifact(path: &Path) -> Result<(File, UploadReservation), St
         total_size,
         expires_in_s: None,
     };
-    Ok((file, reservation))
+    Ok((file, reservation, m))
 }
 
 fn state_name(s: UploadState) -> &'static str {
@@ -419,8 +429,52 @@ pub(crate) fn run_over(
             return EXIT_USAGE;
         }
     };
+    open(
+        Flow {
+            link,
+            client,
+            out,
+            err,
+            identified: false,
+        },
+        &f,
+        &want,
+        resume,
+    )
+}
+
+/// Uploads the already opened artifact `file`, whose reservation `want` was read from it (`plugins import-dir`).
+pub(super) fn run_open(
+    r: &Remote,
+    pin: MgmtPin,
+    client: &UploadClient<'_>,
+    file: &File,
+    want: &UploadReservation,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    open(
+        Flow {
+            link: &NodeLink { r, pin },
+            client,
+            out,
+            err,
+            identified: false,
+        },
+        file,
+        want,
+        None,
+    )
+}
+
+fn open<O: Write, E: Write>(
+    mut flow: Flow<'_, O, E>,
+    f: &File,
+    want: &UploadReservation,
+    resume: Option<&str>,
+) -> u8 {
     let _ = writeln!(
-        err,
+        flow.err,
         "artifact {} ({} bytes): {} {} {} ({})",
         want.expected_digest,
         want.total_size,
@@ -429,14 +483,7 @@ pub(crate) fn run_over(
         want.release.version,
         want.release.release_id
     );
-    let mut flow = Flow {
-        link,
-        client,
-        out,
-        err,
-        identified: false,
-    };
-    match flow.go(&f, &want, resume) {
+    match flow.go(f, want, resume) {
         Ok(code) | Err(code) => code,
     }
 }
