@@ -15,13 +15,23 @@
 //! 4. Test-clock state is accepted only in the bed build (`bed-config-source`); every other read applies the bodies'
 //!    `check_production`, and every other write refuses a test-clock frontier.
 //! 5. One snapshot: both records come from the same read timestamp, which the answer carries.
+//!
+//! [`TikvAuthority::put_node_time_status`] publishes this node's NodeTimeStatus `0x18` under the same rules: the key
+//! and the body's `node_id` are the authority's writer node (a status naming another node is refused, and an
+//! authority without a writer refuses), a test-clock status only in the bed build, and the record revision advances
+//! from the stored one in one optimistic transaction. nv-stx's conditions for 0x18 (11 November 2026): a stored value
+//! is never overwritten unless it decodes at this build's version (an undecodable or newer record, own node included,
+//! is an operator alarm, never self-repaired), and readers fail closed through
+//! `records::time_state::peer_node_status` plus the peer check's observer-local age (a record that stops changing
+//! ages out), so a stuck record never holds its node Qualified.
 
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::MdError;
 use nv_stx_metadata::records::publication::Body;
 use nv_stx_metadata::records::time_state::{
-    FrontierRefusal, TimeFrontier, TimePolicy, check_frontier_advance, decode_time_record,
-    encode_time_record, time_frontier_key, time_policy_key,
+    FrontierRefusal, NodeTimeStatus, TimeFrontier, TimePolicy, check_frontier_advance,
+    decode_time_record, encode_time_record, node_time_status_key, time_frontier_key,
+    time_policy_key,
 };
 use tikv_client::{CheckLevel, TimestampExt, TransactionOptions};
 
@@ -101,6 +111,38 @@ pub(crate) fn decide_frontier_cas(
     let revision = current.map_or(Some(1), |(_, rev)| rev.checked_add(1));
     let revision = revision.ok_or(MdCodecError::ValueMalformed("frontier revision overflow"))?;
     Ok(CasStep::Write(encode_time_record(key, new, revision)?))
+}
+
+/// The value bytes and revision a NodeTimeStatus put writes over the `stored` value (pure; the decision of
+/// [`TikvAuthority::put_node_time_status`]). `key` is `writer`'s NodeTimeStatus key.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a status naming another node; `MD_VALUE_MALFORMED` for a malformed `new`, a test-clock
+/// status outside the bed, or a stored value that does not decode (never overwritten blindly).
+pub(crate) fn decide_node_status_put(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    new: &NodeTimeStatus,
+    writer: &[u8; 16],
+    allow_test_clock: bool,
+) -> Result<(Vec<u8>, u64), MdError> {
+    if new.node_id.as_slice() != writer {
+        return Err(MdCodecError::ScopeViolation("a time status naming another node").into());
+    }
+    if allow_test_clock {
+        new.check()?;
+    } else {
+        new.check_production()?;
+    }
+    let current = stored
+        .map(|v| decode_time_record::<NodeTimeStatus>(key, v))
+        .transpose()?;
+    let revision = current
+        .map_or(Some(1), |(_, rev)| rev.checked_add(1))
+        .ok_or(MdCodecError::ValueMalformed(
+            "node time status revision overflow",
+        ))?;
+    Ok((encode_time_record(key, new, revision)?, revision))
 }
 
 fn production_read(
@@ -214,6 +256,56 @@ impl TikvAuthority {
                 Ok(FrontierCas::Applied)
             }
         }
+    }
+
+    /// Publishes this node's NodeTimeStatus `0x18`: `status.node_id` must be this authority's writer node. One
+    /// optimistic transaction reads the stored record and writes `status` at its revision + 1 (1 when absent); the
+    /// answer is the revision written.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` when no writer node is configured or `status` names another node; `MD_VALUE_MALFORMED`
+    /// for a malformed `status`, a test-clock status outside the bed, or a stored value that does not decode; the
+    /// store's failure class (a concurrent publisher of the same node surfaces as a conflict).
+    pub async fn put_node_time_status(&self, status: &NodeTimeStatus) -> Result<u64, MdError> {
+        let writer = self.time_writer().ok_or(MdCodecError::ScopeViolation(
+            "no time writer node on this authority",
+        ))?;
+        let key = node_time_status_key(&writer)?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client()
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get(key.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let (value, revision) = match decide_node_status_put(
+            &key,
+            stored.as_deref(),
+            status,
+            &writer,
+            ALLOW_TEST_CLOCK,
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = txn.put(key, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        txn.commit().await.map_err(|e| map_client_error(&e, None))?;
+        Ok(revision)
     }
 }
 
@@ -338,5 +430,93 @@ mod tests {
             ..TimePolicy::with_defaults(vec![])
         };
         assert!(production_read(Some(&bed_policy), None, false).is_err());
+    }
+
+    fn st(node: [u8; 16]) -> NodeTimeStatus {
+        NodeTimeStatus {
+            node_id: node.to_vec(),
+            state: nv_stx_metadata::records::time_state::NodeTimeState::Qualified as i32,
+            block_reason: 0,
+            lower_ms: 1_000,
+            upper_ms: 1_030,
+            uncertainty_ms: 30,
+            sources_agreeing: 2,
+            last_sample_age_ms: 5,
+            test_clock: false,
+            policy_generation: 1,
+        }
+    }
+
+    /// ALLOW: this node publishes its own status at revision 1, then the stored revision + 1.
+    #[test]
+    fn allow_a_node_to_publish_its_own_status() {
+        let key = node_time_status_key(&ME).unwrap();
+        let (v1, r1) = decide_node_status_put(&key, None, &st(ME), &ME, false).unwrap();
+        assert_eq!(r1, 1);
+        assert_eq!(
+            decode_time_record::<NodeTimeStatus>(&key, &v1).unwrap(),
+            (st(ME), 1)
+        );
+        let next = NodeTimeStatus {
+            last_sample_age_ms: 9,
+            ..st(ME)
+        };
+        let (v2, r2) = decide_node_status_put(&key, Some(&v1), &next, &ME, false).unwrap();
+        assert_eq!(r2, 2);
+        assert_eq!(
+            decode_time_record::<NodeTimeStatus>(&key, &v2).unwrap(),
+            (next, 2)
+        );
+    }
+
+    /// DENY: a status naming another node (the writer is the authority's verified node, never the caller's claim), a
+    /// test-clock status outside the bed (the bed build takes it), a malformed status, and a stored value that does
+    /// not decode.
+    #[test]
+    fn deny_a_status_for_another_node_or_a_production_test_clock() {
+        let key = node_time_status_key(&ME).unwrap();
+        let foreign = decide_node_status_put(&key, None, &st([9; 16]), &ME, false).unwrap_err();
+        assert_eq!(
+            foreign.code(),
+            MdError::from(MdCodecError::ScopeViolation("x")).code()
+        );
+        let tc = NodeTimeStatus {
+            test_clock: true,
+            ..st(ME)
+        };
+        assert!(decide_node_status_put(&key, None, &tc, &ME, false).is_err());
+        assert!(decide_node_status_put(&key, None, &tc, &ME, true).is_ok());
+        let broken = NodeTimeStatus {
+            uncertainty_ms: 1,
+            ..st(ME)
+        };
+        assert!(decide_node_status_put(&key, None, &broken, &ME, false).is_err());
+        assert!(decide_node_status_put(&key, Some(b"junk"), &st(ME), &ME, false).is_err());
+    }
+
+    /// DENY (nv-stx's condition, 11 November 2026: never overwrite a stored value, own node included): a stored
+    /// status from a newer build (schema_version 2) is refused, not downgraded, as is an undecodable one. The v1 value
+    /// it was made from is still overwritten (PRESERVE).
+    #[test]
+    fn deny_overwriting_a_newer_version_status_even_on_the_own_node() {
+        use nv_stx_metadata::key::read_header;
+        use nv_stx_metadata::value::{decode_value, encode_value};
+        let key = node_time_status_key(&ME).unwrap();
+        let v1 = encode_time_record(&key, &st(ME), 4).unwrap();
+        let (kh, _) = read_header(&key).unwrap();
+        let mut d = decode_value(&kh, &v1, &[]).unwrap();
+        d.header.schema_version = 2;
+        let v2 = encode_value(&kh, &d.header, &d.body).unwrap();
+        let refused = decide_node_status_put(&key, Some(&v2), &st(ME), &ME, false).unwrap_err();
+        assert_eq!(
+            refused.code(),
+            MdError::from(MdCodecError::ValueMalformed("x")).code()
+        );
+        assert_eq!(
+            decide_node_status_put(&key, Some(&v1), &st(ME), &ME, false)
+                .unwrap()
+                .1,
+            5
+        );
     }
 }
