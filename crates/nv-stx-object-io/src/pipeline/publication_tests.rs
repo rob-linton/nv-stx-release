@@ -81,6 +81,12 @@ pub(crate) struct Store {
     /// Keys another in-flight transaction holds locked: `get_for_update` on one is `MD_CONFLICT`, as CP-019 maps
     /// TiKV's pessimistic-lock conflict; a plain `get` still reads it.
     pub(crate) held: BTreeSet<Vec<u8>>,
+    /// S6.25 slice 2b: when set, a commit conflicts (`MD_CONFLICT`, nothing applied) when a key this transaction read
+    /// locked (`get_for_update`, `get_many` with `lock`), absent ones included, changed before the commit (a
+    /// `before_commit` writer). The outcome CP-019's pessimistic lock gives such a writer: it cannot change the key under
+    /// the lock, so either it lands first and this transaction's lock conflicts and is retried, or it lands after.
+    /// Unset (every earlier test): locked reads are not checked at commit, as before.
+    pub(crate) locked_reads_conflict: bool,
     /// WP-D0-13 task 5: when set, `Guard::NamespaceEpoch` refuses an absent fence row as CP-019 does. Unset, an
     /// absent row passes (the tests that predate the fence seed none); a present row is always checked.
     pub(crate) enforce_fence: bool,
@@ -132,6 +138,9 @@ pub(crate) struct MemTxn {
     store: Arc<Mutex<Store>>,
     scope: MetadataScope,
     ops: Vec<Op>,
+    /// Each key read locked and the revision it read (`None`: absent), checked at commit under
+    /// [`Store::locked_reads_conflict`].
+    locked: Vec<(Vec<u8>, Option<u64>)>,
     /// S4.6 slice 3: each `Guard::WriterLockHeld` declared, as (encoded 0x0602 key, holder). Evaluated at commit, after
     /// `before_commit`, against the rows as they then stand, as CP-019 evaluates it inside apply's one locked batch
     /// (nv-stx5's condition), never from a read earlier in the attempt.
@@ -204,6 +213,7 @@ impl MetadataAuthority for Mem {
             store: self.0.clone(),
             scope: scope.clone(),
             ops: Vec::new(),
+            locked: Vec::new(),
             held: Vec::new(),
             start_ts,
         })
@@ -246,12 +256,15 @@ impl MemTxn {
     }
 
     /// A locking read: `MD_CONFLICT` on a key another transaction holds, as CP-019 maps a pessimistic-lock conflict.
-    fn locked_read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
+    /// The key and the revision read are noted for [`Store::locked_reads_conflict`].
+    fn locked_read<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
         let kb = k.encode(&self.scope)?;
         if self.store.lock().unwrap().held.contains(&kb) {
             return Err(nv_stx_metadata::authority::conflict());
         }
-        self.read(k)
+        let got = self.read(k)?;
+        self.locked.push((kb, got.as_ref().map(|v| v.revision)));
+        Ok(got)
     }
     fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
         let kb = k.encode(&self.scope)?;
@@ -319,15 +332,15 @@ impl GuardedTxn for MemTxn {
     ) -> Result<Vec<Option<Versioned<R>>>, NvStxError> {
         // as CP-019: one call, and a held key among the locked ones conflicts the read as the per-key lock would
         self.store.lock().unwrap().batch_reads += 1;
-        ks.iter()
-            .map(|k| {
-                if lock {
-                    self.locked_read(k)
-                } else {
-                    self.read(k)
-                }
-            })
-            .collect()
+        let mut out = Vec::with_capacity(ks.len());
+        for k in ks {
+            out.push(if lock {
+                self.locked_read(k)?
+            } else {
+                self.read(k)?
+            });
+        }
+        Ok(out)
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), NvStxError> {
         self.queue(k, v, Expect::Any)
@@ -446,6 +459,14 @@ impl GuardedTxn for MemTxn {
         if let Some(mut hook) = s.before_commit.take() {
             hook(n, &mut s.rows);
             s.before_commit = Some(hook);
+        }
+        if s.locked_reads_conflict
+            && self
+                .locked
+                .iter()
+                .any(|(k, rev)| s.rows.get(k).map(|(_, r)| *r) != *rev)
+        {
+            return Err(nv_stx_metadata::authority::conflict());
         }
         if s.conflict_on.contains(&n) {
             return Err(nv_stx_metadata::authority::conflict());
@@ -870,6 +891,7 @@ pub(crate) fn read<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key) -> Opt
         store: md.0.clone(),
         scope: scope(ctx),
         ops: vec![],
+        locked: vec![],
         held: vec![],
         start_ts: 0,
     }

@@ -42,6 +42,9 @@ pub mod destination_grant;
 pub mod bucket_limits;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
+// The infrastructure time state: TimePolicy 0x0F (0x0603) and TimeFrontier 0x16 (0x0604), SEAM-06 §3.15.2 (TrustedTime
+// T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
+pub mod time_state;
 // BackupRecord 0xB0 kinds 0x0C BackupCoverage and 0x0B BackupKeyDependency (SEAM-24 §3.12.1; pilot 0x0325/0x0326).
 pub mod backup;
 // NodeWindow 0x1B: one node's pending one-sync buckets and settled mark (q90 Q1; pilot schema 0x0327).

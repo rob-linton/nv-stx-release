@@ -7150,7 +7150,14 @@ mod bed_rerun {
                         &BucketRecordKey {
                             bucket: tid(BUCKET),
                         },
-                        &bed_view::bucket_record(BucketState::Active),
+                        // unversioned: the S6.25 tests drain one-sync PUTs, and a versioned record with no lifecycle
+                        // provider bound (every build without `provider-version-lifecycle`) refuses their publication
+                        &nv_stx_metadata::records::policy_state::BucketRecord {
+                            versioning:
+                                nv_stx_metadata::records::policy_state::Versioning::Unversioned
+                                    as i32,
+                            ..bed_view::bucket_record(BucketState::Active)
+                        },
                     )
                     .unwrap();
                     let marker = MarkerPut::standalone(PublicationMarker {
@@ -7191,6 +7198,7 @@ mod bed_rerun {
                         audit_outbox: [tid(0x72), tid(0x73)],
                         audit: [tid(0x74), tid(0x75)],
                     },
+                    window: None,
                 };
                 let op = LockOp::Acquire {
                     session: tid(0x5C),
@@ -7267,6 +7275,578 @@ mod bed_rerun {
                 );
                 assert_eq!(ack.answered_publications_lock_refused(), 0);
                 assert_eq!(ack.answered_publications_superseded(), 0);
+            }
+
+            // ------------------------------------------------ S6.25 slice 2b: `writer_lock::lock_change`, the handler's
+            // one call, over the in-memory store (the handler itself is concrete over CP-019's TiKV authority)
+
+            fn s625_node(n: u8) -> nv_stx_types::id::NodeId {
+                nv_stx_types::id::NodeId::from_bytes([n; 16]).unwrap()
+            }
+
+            /// S6.25 slice 2b: a kernel-minted write context for (`BUCKET`, `KEY`) in namespace `A` (as the exec tests'
+            /// `put_ctx`), with a 30 s deadline; `lock_change` takes its own deadline.
+            fn s625_ctx() -> Arc<RequestContext> {
+                let parts = RequestParts {
+                    request_id: tid(REQUEST),
+                    target_scope: ns(A),
+                    operation: OperationCode(21),
+                    access: AccessClass::Write,
+                    bucket: Some(OwnedBucket {
+                        scope: BucketScope {
+                            ns: ns(A),
+                            bucket: tid(BUCKET),
+                        },
+                        context: bucket_ctx(BUCKET),
+                    }),
+                    object: Some(ObjectTarget::Unresolved {
+                        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                        selector: PublicVersionSelector::Current,
+                    }),
+                    authorized_range: None,
+                    writer: None,
+                    placement: None,
+                    deadline: Deadline::after(std::time::Instant::now(), Duration::from_secs(30)),
+                };
+                mint_request_context(&lb_authority(A), &lb_service(), parts).unwrap()
+            }
+
+            /// S6.25 slice 2b: node `n`'s NodeWindow `0x1B` row listing `buckets`, committed to `mem` under `ctx`'s
+            /// scope (as that node's writer commits it; the store keeps its record type, so [`S625Rows`] reads it).
+            // the q90 window is a bed's only (`exec::node_window`)
+            #[cfg(feature = "bed-config-source")]
+            fn s625_put_window(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                rt: &tokio::runtime::Runtime,
+                n: u8,
+                buckets: &[BucketId],
+                s: u64,
+            ) {
+                use nv_stx_metadata::authority::{
+                    GuardedTxn as _, MarkerPut, MetadataAuthority as _, MetadataScope,
+                    NodeWindowKey, ScopePurpose, TxnOptions,
+                };
+                use nv_stx_metadata::records::node_window::NodeWindow;
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+                rt.block_on(async {
+                    let mut txn = mem
+                        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+                        .await
+                        .unwrap();
+                    txn.put(
+                        &NodeWindowKey { node: s625_node(n) },
+                        &NodeWindow {
+                            node: vec![n; 16],
+                            s,
+                            mark: s,
+                            buckets: buckets.iter().map(|b| b.as_bytes().to_vec()).collect(),
+                            epoch: 1,
+                            seen: 0,
+                        },
+                    )
+                    .unwrap();
+                    let marker = MarkerPut::standalone(PublicationMarker {
+                        commit_id: vec![0x6E; 16],
+                        outcome: MarkerOutcome::Committed as i32,
+                        bucket_id: raw(BUCKET).to_vec(),
+                        key: Vec::new(),
+                        generation: vec![0x6F; 16],
+                        expires_after_ns: 0,
+                    })
+                    .unwrap();
+                    txn.commit(Some(marker)).await.unwrap();
+                });
+            }
+
+            /// S6.25 slice 2b: the q90 window port over the SAME store the lock transaction reads: the barrier and the
+            /// in-transaction check see one world. Each `rows` read takes a TSO counting up by 10 from 1000.
+            #[cfg(feature = "bed-config-source")]
+            struct S625Rows {
+                md: Arc<Outbox>,
+                tso: std::sync::atomic::AtomicU64,
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            impl crate::exec::node_window::WindowPort for S625Rows {
+                fn tso(&self) -> Result<u64, NvStxError> {
+                    Ok(self.tso.fetch_add(10, AtomicOrdering::SeqCst) + 1_010)
+                }
+                fn read(
+                    &self,
+                    _: &nv_stx_types::NamespaceScope,
+                    _: nv_stx_types::id::NodeId,
+                ) -> Result<
+                    Option<(nv_stx_metadata::records::node_window::NodeWindow, u64)>,
+                    NvStxError,
+                > {
+                    Ok(None)
+                }
+                fn rows(
+                    &self,
+                    _: &nv_stx_types::NamespaceScope,
+                ) -> Result<(u64, Vec<nv_stx_metadata::records::node_window::NodeWindow>), NvStxError>
+                {
+                    Ok((
+                        self.tso()?,
+                        self.md
+                            .mem
+                            .rows_of::<nv_stx_metadata::records::node_window::NodeWindow>(),
+                    ))
+                }
+                fn write(
+                    &self,
+                    _: &nv_stx_types::NamespaceScope,
+                    _: &nv_stx_metadata::records::node_window::NodeWindow,
+                    _: Option<u64>,
+                ) -> Result<u64, NvStxError> {
+                    Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
+                }
+            }
+
+            /// S6.25 slice 2b: a one-sync `BenchAck` of node 1 with its q90 window over `md` (more than one storage
+            /// node on the bed).
+            #[cfg(feature = "bed-config-source")]
+            fn s625_windowed_ack(md: &Arc<Outbox>) -> Arc<BenchAck> {
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_window(Arc::new(crate::exec::node_window::NodeWindows::new(
+                    s625_node(1),
+                    Arc::new(S625Rows {
+                        md: Arc::clone(md),
+                        tso: std::sync::atomic::AtomicU64::new(0),
+                    }),
+                )));
+                ack
+            }
+
+            /// S6.25 slice 2b: `op` on (`BUCKET`, `key`) through `writer_lock::lock_change` over `mem` (the bucket seeded
+            /// first), with the bed's `holders` and a deadline `within` from now; the outcome and how long it took.
+            #[allow(clippy::too_many_arguments)]
+            fn s625_change(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                key: &nv_stx_types::name::ObjectKey,
+                ack: Option<&Arc<BenchAck>>,
+                holders: &[nv_stx_types::id::NodeId],
+                within: Duration,
+                op: &nv_stx_object_io::pipeline::writer_lock::LockOp<'_>,
+                commit: u8,
+            ) -> (
+                Result<nv_stx_object_io::pipeline::writer_lock::LockOutcome, NvStxError>,
+                Duration,
+            ) {
+                s625_change_as(
+                    mem,
+                    ctx,
+                    key,
+                    ack,
+                    holders,
+                    Some(s625_node(1)),
+                    within,
+                    op,
+                    commit,
+                )
+            }
+
+            /// [`s625_change`] as the node `own` (`None`: a node that cannot name itself).
+            #[allow(clippy::too_many_arguments)]
+            fn s625_change_as(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                key: &nv_stx_types::name::ObjectKey,
+                ack: Option<&Arc<BenchAck>>,
+                holders: &[nv_stx_types::id::NodeId],
+                own: Option<nv_stx_types::id::NodeId>,
+                within: Duration,
+                op: &nv_stx_object_io::pipeline::writer_lock::LockOp<'_>,
+                commit: u8,
+            ) -> (
+                Result<nv_stx_object_io::pipeline::writer_lock::LockOutcome, NvStxError>,
+                Duration,
+            ) {
+                use nv_stx_object_io::pipeline::writer_lock::LockRequest;
+                let rt = timed_runtime();
+                s625_seed_bucket(mem, ctx, &rt);
+                let req = LockRequest {
+                    ctx,
+                    bucket: tid(BUCKET),
+                    key,
+                    caller: ctx.principal().principal,
+                    now: nv_stx_locks::time::UnixMillis::from_millis(0),
+                    commit_id: tid(commit),
+                    marker_generation: tid(commit.wrapping_add(1)),
+                    occurred_at_ns: 1,
+                    // slice 3 step 2's event IDs, apart per commit (the tests' commit bytes are 0x5A, 0x60, 0x62)
+                    events: nv_stx_object_io::pipeline::writer_lock_events::LockEventIds {
+                        lock_changed: [tid(commit ^ 0x80), tid(commit ^ 0x81)],
+                        audit_outbox: [tid(commit ^ 0xC0), tid(commit ^ 0xC1)],
+                        audit: [tid(commit ^ 0x40), tid(commit ^ 0x41)],
+                    },
+                    window: None,
+                };
+                let began = std::time::Instant::now();
+                let out = crate::exec::writer_lock::lock_change(
+                    mem,
+                    rt.handle(),
+                    ack,
+                    holders,
+                    own,
+                    nv_stx_errors::Deadline::after(began, within),
+                    req,
+                    op,
+                );
+                (out, began.elapsed())
+            }
+
+            fn s625_acquire_op() -> nv_stx_object_io::pipeline::writer_lock::LockOp<'static> {
+                nv_stx_object_io::pipeline::writer_lock::LockOp::Acquire {
+                    session: tid(0x5C),
+                    idempotency_key_digest: [0x5D; 32],
+                    token_key_generation: nv_stx_types::generation::LockTokenKeyGeneration::new(1)
+                        .unwrap(),
+                }
+            }
+
+            /// The lock record of (`BUCKET`, `key`) the store holds, if any.
+            fn s625_lock_record(
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                ctx: &RequestContext,
+                key: &nv_stx_types::name::ObjectKey,
+            ) -> Option<nv_stx_metadata::records::writer_lock::WriterLock> {
+                use nv_stx_metadata::authority::{MetadataScope, ScopePurpose, WriterLockKey};
+                mem.get::<nv_stx_metadata::records::writer_lock::WriterLock>(
+                    &MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap(),
+                    &WriterLockKey {
+                        bucket: tid(BUCKET),
+                        key: key.clone(),
+                    },
+                )
+            }
+
+            /// S6.25 slice 2b DENY (plan item 1's original test, now over the handler's function; SEAM-06 INV-LK-04): a
+            /// one-sync PUT A of the key is answered and its REAL background publication held. An acquire through
+            /// `lock_change` (one storage node: no window) is still waiting 200 ms later; once A is released A lands
+            /// first, and the lock record's `base_generation` (read from the head inside the lock transaction, an oracle
+            /// independent of the fence) is A's generation, with no post-ack lock refusal. Falsification: a
+            /// `lock_change` that runs the transaction unfenced acquires at once, `base_generation` `None`.
+            #[test]
+            fn s625_2b_lock_change_waits_for_the_keys_answered_put_on_this_node() {
+                use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_, a) = answered_and_held(&ack, &gate, &rt);
+                let done = AtomicBool::new(false);
+                let (out, waited) = std::thread::scope(|sc| {
+                    let acquire = sc.spawn(|| {
+                        let (out, _) = s625_change(
+                            &md.mem,
+                            &a.ctx,
+                            &a.put.key,
+                            Some(&ack),
+                            &[s625_node(1)],
+                            Duration::from_secs(30),
+                            &s625_acquire_op(),
+                            0x5A,
+                        );
+                        done.store(true, AtomicOrdering::SeqCst);
+                        out
+                    });
+                    std::thread::sleep(Duration::from_millis(200));
+                    let waited = !done.load(AtomicOrdering::SeqCst);
+                    gate.release();
+                    (acquire.join().unwrap(), waited)
+                });
+                assert!(
+                    waited,
+                    "the lock change ran while the answered PUT was unpublished"
+                );
+                let lock = out.expect("acquired");
+                assert_eq!(
+                    lock.record.base_generation,
+                    Some(a.put.generation),
+                    "the lock was taken over the answered PUT's published version"
+                );
+                assert_eq!(
+                    md.marker_on(rt.handle(), &a.ctx, &a.put, a.commit_id)
+                        .unwrap(),
+                    MarkerState::Committed
+                );
+                assert_eq!(ack.answered_publications_lock_refused(), 0);
+            }
+
+            /// S6.25 slice 2b PRESERVE (E4): another key's answered PUT is never waited for. With A's publication held,
+            /// an acquire of another key of the bucket through `lock_change` commits at once (well before the 200 ms
+            /// the DENY above waits).
+            #[test]
+            fn s625_2b_lock_change_never_waits_for_another_keys_answered_put() {
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_, a) = answered_and_held(&ack, &gate, &rt);
+                let other =
+                    nv_stx_types::name::ObjectKey::from_wire_bytes(b"s625-other-key").unwrap();
+                let (out, took) = s625_change(
+                    &md.mem,
+                    &a.ctx,
+                    &other,
+                    Some(&ack),
+                    &[s625_node(1)],
+                    Duration::from_secs(30),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                gate.release();
+                assert_eq!(out.expect("acquired").record.base_generation, None);
+                assert!(took < Duration::from_millis(150), "waited {took:?}");
+            }
+
+            /// S6.25 slice 2b PRESERVE: with one storage node the barrier and the window check cost nothing. Another
+            /// node's (stale) row listing the bucket is in the store, yet the acquire commits at once: with no window
+            /// (one holder on the bed), and with a window whose only holder is this node.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn s625_2b_one_storage_node_reads_no_window_row() {
+                for windowed in [false, true] {
+                    let rt = timed_runtime();
+                    let md = Arc::new(Outbox::default());
+                    let ack = if windowed {
+                        s625_windowed_ack(&md)
+                    } else {
+                        crate::exec::bench_ack::object_meta_gate(None, true).unwrap()
+                    };
+                    let ctx = s625_ctx();
+                    let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                    s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                    let (out, took) = s625_change(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        Some(&ack),
+                        &[s625_node(1)],
+                        Duration::from_secs(30),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    assert!(out.is_ok(), "windowed {windowed}: {out:?}");
+                    assert!(
+                        took < Duration::from_millis(150),
+                        "windowed {windowed}: {took:?}"
+                    );
+                }
+            }
+
+            /// S6.25 slice 2b DENY (plan item 4; SEAM-06 INV-LK-04): node 2 cannot be drained (down, or its replay
+            /// pending: its row lists the bucket and is never rewritten). An acquire through `lock_change` on node 1 is
+            /// refused `MD_AUTHORITY_UNAVAILABLE` within its bound, `min(READ_BARRIER, deadline)` = the 400 ms
+            /// deadline, never the 5 s READ_BARRIER, and nothing is written: no lock record. Never "acquired over unknown
+            /// pendings". Falsification: a `lock_change` without the cross-node half acquires.
+            ///
+            /// The same row then refuses a release of a lock taken before it appeared, the record unchanged; a heartbeat
+            /// of that lock is never held by it (PRESERVE: a heartbeat changes no state, so a busy bucket elsewhere
+            /// never orphans a live lock).
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn s625_2b_an_undrainable_node_refuses_the_lock_change_within_its_bound() {
+                use nv_stx_object_io::pipeline::writer_lock::LockOp;
+                let rt = timed_runtime();
+                let md = Arc::new(Outbox::default());
+                let ack = s625_windowed_ack(&md);
+                let ctx = s625_ctx();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let holders = [s625_node(1), s625_node(2)];
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                let (out, took) = s625_change(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    Some(&ack),
+                    &holders,
+                    Duration::from_millis(400),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                let e = out.expect_err("refused while node 2 is undrainable");
+                assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+                assert!(
+                    took >= Duration::from_millis(250) && took < Duration::from_secs(2),
+                    "bounded by the deadline: {took:?}"
+                );
+                assert!(
+                    s625_lock_record(&md.mem, &ctx, &key).is_none(),
+                    "nothing written"
+                );
+                // a lock taken while node 2 lists nothing, then node 2 lists the bucket and never settles
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[], 5);
+                let (taken, _) = s625_change(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    Some(&ack),
+                    &holders,
+                    Duration::from_secs(30),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                let r = taken.expect("acquired while node 2 lists nothing").record;
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                let before = s625_lock_record(&md.mem, &ctx, &key).unwrap();
+                let p = nv_stx_locks::token::LockTokenPayload {
+                    workflow: true,
+                    identity_digest: [0; 32],
+                    namespace_epoch: r.acquired_epoch,
+                    fencing_counter: r.fencing_counter,
+                    lock_session_id: r.owner_session,
+                    owner_principal_id: r.owner_principal,
+                    issued_at_ms: 0,
+                };
+                let (hb, _) = s625_change(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    Some(&ack),
+                    &holders,
+                    Duration::from_millis(400),
+                    &LockOp::Heartbeat { presented: &p },
+                    0x60,
+                );
+                assert_eq!(
+                    hb.expect("a heartbeat is never held").record.heartbeat_seq,
+                    1
+                );
+                let after_hb = s625_lock_record(&md.mem, &ctx, &key).unwrap();
+                let (rel, _) = s625_change(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    Some(&ack),
+                    &holders,
+                    Duration::from_millis(400),
+                    &LockOp::Release { presented: &p },
+                    0x62,
+                );
+                assert_eq!(
+                    rel.expect_err("a release is drained as an acquire").code(),
+                    md::MD_AUTHORITY_UNAVAILABLE
+                );
+                assert_eq!(
+                    s625_lock_record(&md.mem, &ctx, &key).unwrap(),
+                    after_hb,
+                    "the release wrote nothing"
+                );
+                assert_eq!(before.state, after_hb.state);
+            }
+
+            /// S6.25 slice 2b PRESERVE: a node that settles within the bound is waited for, then the change commits.
+            /// Pilot review HIGH-1. DENY: a node with no window of its own still drains the others. Node 1 serves the
+            /// acquire with one-sync off (no `BenchAck`), or with a `BenchAck` that never got a window (two-sync at its
+            /// start); node 2 lists the bucket (an answered one-sync PUT there, unpublished): the acquire is refused
+            /// 503 `MD_AUTHORITY_UNAVAILABLE` within its bound with no lock record, never committed over node 2's
+            /// pending. A node that cannot name itself is refused the same way, at once. PRESERVE: once node 2 lists
+            /// nothing, the same windowless node acquires.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn s625_2b_a_node_without_its_own_window_still_drains_the_others() {
+                let rt = timed_runtime();
+                let md = Arc::new(Outbox::default());
+                let ctx = s625_ctx();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let holders = [s625_node(1), s625_node(2)];
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                let two_sync = crate::exec::bench_ack::object_meta_gate(None, true).expect("on");
+                for (what, ack) in [
+                    ("one-sync off", None),
+                    ("two-sync, no window", Some(&two_sync)),
+                ] {
+                    let (out, took) = s625_change(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        ack,
+                        &holders,
+                        Duration::from_millis(400),
+                        &s625_acquire_op(),
+                        0x5A,
+                    );
+                    let e = out.expect_err(what);
+                    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE, "{what}");
+                    assert!(
+                        took >= Duration::from_millis(250) && took < Duration::from_secs(2),
+                        "{what}: bounded by the deadline: {took:?}"
+                    );
+                    assert!(
+                        s625_lock_record(&md.mem, &ctx, &key).is_none(),
+                        "{what}: nothing written"
+                    );
+                }
+                let (out, took) = s625_change_as(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    None,
+                    &holders,
+                    None,
+                    Duration::from_secs(30),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                assert_eq!(
+                    out.expect_err("no identity").code(),
+                    md::MD_AUTHORITY_UNAVAILABLE
+                );
+                assert!(took < Duration::from_secs(1), "refused at once: {took:?}");
+                assert!(s625_lock_record(&md.mem, &ctx, &key).is_none());
+                // PRESERVE: node 2 settled (lists nothing), the windowless node acquires
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[], 6);
+                let (out, _) = s625_change(
+                    &md.mem,
+                    &ctx,
+                    &key,
+                    None,
+                    &holders,
+                    Duration::from_secs(3),
+                    &s625_acquire_op(),
+                    0x5A,
+                );
+                out.expect("acquired once node 2 lists nothing");
+                assert!(s625_lock_record(&md.mem, &ctx, &key).is_some());
+            }
+
+            /// Node 2 lists the bucket; 300 ms later its writer rewrites the row without it. The acquire through
+            /// `lock_change` (deadline 3 s) commits after that, not before.
+            #[cfg(feature = "bed-config-source")]
+            #[test]
+            fn s625_2b_a_node_that_settles_within_the_bound_lets_the_lock_change_commit() {
+                let rt = timed_runtime();
+                let md = Arc::new(Outbox::default());
+                let ack = s625_windowed_ack(&md);
+                let ctx = s625_ctx();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                s625_put_window(&md.mem, &ctx, &rt, 2, &[tid(BUCKET)], 5);
+                let (out, took) = std::thread::scope(|sc| {
+                    sc.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        s625_put_window(&md.mem, &ctx, &timed_runtime(), 2, &[], 2_000);
+                    });
+                    s625_change(
+                        &md.mem,
+                        &ctx,
+                        &key,
+                        Some(&ack),
+                        &[s625_node(1), s625_node(2)],
+                        Duration::from_secs(3),
+                        &s625_acquire_op(),
+                        0x5A,
+                    )
+                });
+                assert!(out.is_ok(), "{out:?}");
+                assert!(
+                    took >= Duration::from_millis(250),
+                    "waited for node 2: {took:?}"
+                );
             }
 
             /// S6.25 slice 1 (plan DENY: "io.w7.after_ack failpoint plus an acquire: the acked PUT is visible, never
