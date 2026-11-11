@@ -211,17 +211,25 @@ pub(crate) fn resolve(
     groups: &[String],
     roles: &[DeploymentRole],
 ) -> Option<Vec<String>> {
+    // linear in the request and the registry, never quadratic, because it runs under the store lock: a set of the
+    // cards already resolved, and each listed group resolved once however often the request repeats it
+    // (task 6 review MED-cap-1)
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut add = |n: String| {
-        if !out.contains(&n) {
+        if seen.insert(n.clone()) {
             out.push(n);
         }
     };
     for d in devices {
         add(d.clone());
     }
+    let mut seen_groups: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for gp in groups {
         e.device_group(gp)?;
+        if !seen_groups.insert(gp.as_str()) {
+            continue;
+        }
         for m in e.device_group_members(gp) {
             add(m);
         }
@@ -303,21 +311,44 @@ pub(crate) fn role_verdict(
     }
 }
 
-/// The verdict on `node` for a job using the channel `groups` ([`job_groups`]) on an artifact whose role class is
-/// `allowed`: the card checks first ([`device_refusal`]), then the roles ([`role_verdict`]).
+/// The verdict on the registered card `d` (`None`: not registered) for a job using the channel `groups`
+/// ([`job_groups`]) on an artifact whose role class is `allowed`: the card checks first ([`device_refusal_of`]), then
+/// the roles ([`role_verdict`]).
 pub(crate) fn card_verdict(
-    e: &Enrollment,
-    node: &str,
+    d: Option<&RegisteredDevice>,
     groups: &[ActionGroup],
     allowed: Option<&[DeploymentRole]>,
 ) -> CardVerdict {
-    if let Some(code) = device_refusal(e, node, groups) {
+    if let Some(code) = device_refusal_of(d, groups) {
         return CardVerdict::Refused(code, exclusion_reason(code));
     }
-    match e.device(node) {
+    match d {
         Some(d) => role_verdict(d, allowed),
         None => CardVerdict::Refused(con::CON_TARGET_INELIGIBLE, Some(EXCLUDED_TARGET_INELIGIBLE)),
     }
+}
+
+/// [`card_verdict`] for each of `nodes`, in order. Linear in `nodes` and the registry, because it runs under the store
+/// lock: one id-to-card index per call instead of a registry scan per card (MED-1 of the MED-cap-1 review). The index
+/// keeps a node's first card, as [`Enrollment::device`] does.
+pub(crate) fn card_verdicts(
+    e: &Enrollment,
+    nodes: Vec<String>,
+    groups: &[ActionGroup],
+    allowed: Option<&[DeploymentRole]>,
+) -> Vec<(String, CardVerdict)> {
+    let mut by_id: std::collections::HashMap<&str, &RegisteredDevice> =
+        std::collections::HashMap::with_capacity(e.devices.len());
+    for d in &e.devices {
+        by_id.entry(d.node_id.as_str()).or_insert(d);
+    }
+    nodes
+        .into_iter()
+        .map(|n| {
+            let verdict = card_verdict(by_id.get(n.as_str()).copied(), groups, allowed);
+            (n, verdict)
+        })
+        .collect()
 }
 
 /// The actions this console runs (SEAM-23 §3.18.1 `JobAction`, snake case).
@@ -519,7 +550,15 @@ pub(crate) fn device_refusal(
     node: &str,
     groups: &[ActionGroup],
 ) -> Option<ErrorCode> {
-    match e.device(node) {
+    device_refusal_of(e.device(node), groups)
+}
+
+/// [`device_refusal`] for the registered card `d` (`None`: not registered).
+pub(crate) fn device_refusal_of(
+    d: Option<&RegisteredDevice>,
+    groups: &[ActionGroup],
+) -> Option<ErrorCode> {
+    match d {
         None => Some(con::CON_TARGET_INELIGIBLE),
         Some(d) if d.state == REMOVED || d.state == REVOKED => Some(con::CON_TARGET_INELIGIBLE),
         Some(d) if !groups.iter().all(|g| d.delegates(g.name())) => {
@@ -944,14 +983,8 @@ pub(crate) fn create_blocking(
     // target resolution and rule 1, the cards (module doc): refused with nothing recorded and nothing sent, or one
     // eligible card with the others excluded
     let resolved = c.store.read(|e: &Enrollment| {
-        resolve(e, &targets.devices, &targets.groups, &roles).map(|all| {
-            all.into_iter()
-                .map(|n| {
-                    let verdict = card_verdict(e, &n, &groups, allowed);
-                    (n, verdict)
-                })
-                .collect::<Vec<_>>()
-        })
+        resolve(e, &targets.devices, &targets.groups, &roles)
+            .map(|all| card_verdicts(e, all, &groups, allowed))
     });
     let resolved = match resolved {
         Ok(Some(r)) => r,
