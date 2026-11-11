@@ -24,8 +24,8 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::IndexValue;
 use nv_stx_metadata::records::index::{
-    INDEX_DEFINITION_SCHEMA_ID, INDEX_ENTRY_SCHEMA_ID, IndexDefinition, IndexEntry, IndexState,
-    IndexWatermark, SourceKind,
+    FIELD_SIZE, INDEX_DEFINITION_SCHEMA_ID, INDEX_ENTRY_SCHEMA_ID, IndexDefinition, IndexEntry,
+    IndexState, IndexWatermark, SourceKind,
 };
 use nv_stx_metadata::records::publication::{decode_body, encode_body};
 use nv_stx_types::NamespaceScope;
@@ -104,6 +104,14 @@ fn entry_key(value: &str, key: &[u8]) -> IndexEntryKey {
     }
 }
 
+fn size_key(size: u64, key: &[u8]) -> IndexEntryKey {
+    IndexEntryKey {
+        field_id: FIELD_SIZE,
+        value: IndexValue::U64(size),
+        ..entry_key("", key)
+    }
+}
+
 fn wm() -> IndexWatermark {
     IndexWatermark {
         snapshot_ts: 7,
@@ -155,6 +163,18 @@ fn expected(name: &str) -> Expect {
             .encode_in(&ns())
             .unwrap(),
         ),
+        // S4.2 (h): the built-in size index and its u64 entry keys
+        "builtin-size-ready" => Expect::Def(IndexDefinition::builtin_size(
+            [0x33; 16],
+            IndexState::Ready,
+            Some(wm()),
+        )),
+        "entry-key-size" => Expect::Key(
+            size_key(1_048_576, b"photos/a.jpg")
+                .encode_in(&ns())
+                .unwrap(),
+        ),
+        "entry-key-size-max" => Expect::Key(size_key(u64::MAX, b"z").encode_in(&ns()).unwrap()),
         other => panic!("no expected value for ok case {other}"),
     }
 }
@@ -218,7 +238,25 @@ fn ct_md_04_index_golden_cases() {
         }
     }
     // non-vacuity: the generator's counts
-    assert_eq!((ok, bad), (9, 25));
+    assert_eq!((ok, bad), (12, 27));
+}
+
+/// S4.2 (h): a size entry key's typed value is big-endian, so the key order is (size, object key) and one size range
+/// is one key range.
+#[test]
+fn ct_md_04_size_entries_order_by_size_then_key() {
+    let k = |size: u64, key: &[u8]| size_key(size, key).encode_in(&ns()).unwrap();
+    let ordered = [
+        k(0, b"z"),
+        k(255, b"a"),
+        k(256, b"a"),
+        k(256, b"b"),
+        k(1 << 32, b"a"),
+        k(u64::MAX, b"a"),
+    ];
+    assert!(ordered.windows(2).all(|w| w[0] < w[1]));
+    // every size entry sorts after every content-type entry of the bucket (field 2 after field 1)
+    assert!(entry_key("zzz", b"z").encode_in(&ns()).unwrap() < ordered[0]);
 }
 
 #[test]

@@ -6,6 +6,9 @@
 //! The built-in index (S4.2 slice (d), XO ruling of 8 November 2026) is [`IndexDefinition::builtin_content_type`]:
 //! SystemField `content_type`, field 1, utf8, `required: false`. Its entries are written by an outbox consumer, never by
 //! the publication transaction, and a search through it reports the definition's [`IndexWatermark`] (INV-MD-28).
+//! S4.2 (h) adds the second built-in, [`IndexDefinition::builtin_size`]: SystemField `size` (the version's logical
+//! length), field 2, u64 (its entry key's typed value is big-endian, so a size range is one key range), written by the
+//! same consumer and backfill.
 //!
 //! Pilot status (the namespace-fence pattern): the §3.6.11 table row and the generated `key-layout.v1.toml` `schemas`
 //! entry are owed with the seam text (the daily docs PR); golden fixtures come from
@@ -23,8 +26,14 @@ pub const INDEX_DEFINITION_SCHEMA_ID: u16 = 0x031C;
 pub const INDEX_ENTRY_SCHEMA_ID: u16 = 0x031D;
 /// The built-in content-type index's `field_id`.
 pub const FIELD_CONTENT_TYPE: u32 = 1;
+/// The built-in size index's `field_id` (S4.2 (h)).
+pub const FIELD_SIZE: u32 = 2;
 /// SystemField code of `content_type` (ObjectVersion field `content_type`).
 pub const SYSTEM_FIELD_CONTENT_TYPE: u32 = 1;
+/// SystemField code of `size` (ObjectVersion field `logical_length`, S4.2 (h)).
+pub const SYSTEM_FIELD_SIZE: u32 = 2;
+/// The §3.4.2 typed-value tag of a u64 (big-endian, so the key order is the numeric order).
+pub const VALUE_TYPE_U64: u32 = 0x03;
 /// The §3.4.2 typed-value tag of a utf8 string.
 pub const VALUE_TYPE_UTF8: u32 = 0x06;
 /// `user_metadata_name` is 1..=this many bytes.
@@ -155,6 +164,37 @@ impl IndexDefinition {
         }
     }
 
+    /// The built-in size index of `bucket` (S4.2 (h)): SystemField `size` (the version's logical length), field 2, u64,
+    /// not required (async, as the content-type index), at definition generation 1 in `state`.
+    #[must_use]
+    pub fn builtin_size(
+        bucket: [u8; 16],
+        state: IndexState,
+        watermark: Option<IndexWatermark>,
+    ) -> Self {
+        Self {
+            field_id: FIELD_SIZE,
+            system_field: SYSTEM_FIELD_SIZE,
+            value_type: VALUE_TYPE_U64,
+            ..Self::builtin_content_type(bucket, state, watermark)
+        }
+    }
+
+    /// The built-in definition of `field_id` ([`FIELD_CONTENT_TYPE`] or [`FIELD_SIZE`]); `None` for any other field.
+    #[must_use]
+    pub fn builtin(
+        field_id: u32,
+        bucket: [u8; 16],
+        state: IndexState,
+        watermark: Option<IndexWatermark>,
+    ) -> Option<Self> {
+        match field_id {
+            FIELD_CONTENT_TYPE => Some(Self::builtin_content_type(bucket, state, watermark)),
+            FIELD_SIZE => Some(Self::builtin_size(bucket, state, watermark)),
+            _ => None,
+        }
+    }
+
     /// The decoded `state` (a checked body always has a listed one).
     ///
     /// # Errors
@@ -193,8 +233,8 @@ impl Body for IndexDefinition {
             1 if sys && !meta && !rich => {
                 in_range(
                     self.system_field,
-                    1,
-                    1,
+                    SYSTEM_FIELD_CONTENT_TYPE,
+                    SYSTEM_FIELD_SIZE,
                     "system_field is not a listed field",
                 )?;
             }
@@ -217,10 +257,18 @@ impl Body for IndexDefinition {
             0x07,
             "value_type is not a typed-value tag",
         )?;
-        if self.source_kind == SourceKind::SystemField as u32 && self.value_type != VALUE_TYPE_UTF8
-        {
-            // content_type, the one listed system field, is a utf8 string
-            return Err(bad("system field content_type is not utf8"));
+        // a listed system field has one value type: content_type a utf8 string, size a u64
+        match (
+            self.source_kind == SourceKind::SystemField as u32,
+            self.system_field,
+        ) {
+            (true, SYSTEM_FIELD_CONTENT_TYPE) if self.value_type != VALUE_TYPE_UTF8 => {
+                return Err(bad("system field content_type is not utf8"));
+            }
+            (true, SYSTEM_FIELD_SIZE) if self.value_type != VALUE_TYPE_U64 => {
+                return Err(bad("system field size is not u64"));
+            }
+            _ => {}
         }
         let state = self.index_state()?;
         if self.definition_generation == 0 {
@@ -287,6 +335,39 @@ mod tests {
         assert!(encode_body(&IndexEntry {}).unwrap().is_empty());
         assert_eq!(decode_body::<IndexEntry>(&[]).unwrap(), IndexEntry {});
         assert!(decode_body::<IndexEntry>(&[0x08, 0x01]).is_err());
+    }
+
+    #[test]
+    fn the_builtin_size_definition_round_trips_and_is_u64_only() {
+        let d = IndexDefinition::builtin_size([9; 16], IndexState::Ready, Some(wm(4)));
+        assert_eq!(
+            (d.field_id, d.system_field, d.value_type, d.required),
+            (FIELD_SIZE, SYSTEM_FIELD_SIZE, VALUE_TYPE_U64, false)
+        );
+        let bytes = encode_body(&d).unwrap();
+        assert_eq!(decode_body::<IndexDefinition>(&bytes).unwrap(), d);
+        assert_eq!(
+            IndexDefinition::builtin(FIELD_SIZE, [9; 16], IndexState::Ready, Some(wm(4))),
+            Some(d.clone())
+        );
+        assert!(IndexDefinition::builtin(3, [9; 16], IndexState::Building, None).is_none());
+        // DENY: size as utf8, content_type as u64, an unlisted system field
+        for bad_one in [
+            IndexDefinition {
+                value_type: VALUE_TYPE_UTF8,
+                ..d.clone()
+            },
+            IndexDefinition {
+                system_field: SYSTEM_FIELD_CONTENT_TYPE,
+                ..d.clone()
+            },
+            IndexDefinition {
+                system_field: 3,
+                ..d
+            },
+        ] {
+            assert!(encode_body(&bad_one).is_err(), "{bad_one:?}");
+        }
     }
 
     #[test]

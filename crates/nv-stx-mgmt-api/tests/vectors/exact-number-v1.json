@@ -1,0 +1,686 @@
+{
+ "admission": [
+  {
+   "expect": "admit",
+   "name": "plain-decimal",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "multiple-of-zero",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0",
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "multiple-of-negative",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "-1",
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "step-size-zero",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "step": {
+     "base": "0",
+     "size": "0"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "integer-fractional-multiple",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "multiple_of": "0.5",
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "integer-fractional-step-base",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "step": {
+     "base": "0.5",
+     "size": "2"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "admit",
+   "name": "integer-integral-step",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "step": {
+     "base": "1",
+     "size": "2"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "range-inverted",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "maximum": {
+     "exclusive": false,
+     "value": "4"
+    },
+    "minimum": {
+     "exclusive": false,
+     "value": "5"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "range-single-exclusive",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "maximum": {
+     "exclusive": true,
+     "value": "4"
+    },
+    "minimum": {
+     "exclusive": false,
+     "value": "4"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "admit",
+   "name": "range-single-inclusive",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "maximum": {
+     "exclusive": false,
+     "value": "4"
+    },
+    "minimum": {
+     "exclusive": false,
+     "value": "4"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "lattices-disjoint",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "multiple_of": "2",
+    "step": {
+     "base": "1",
+     "size": "2"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "admit",
+   "name": "lattices-intersect",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.5",
+    "step": {
+     "base": "0.1",
+     "size": "0.3"
+    },
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "token-limit-zero",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 0,
+    "wire": "json"
+   }
+  },
+  {
+   "expect": "unusable",
+   "name": "token-limit-65",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 65,
+    "wire": "json"
+   }
+  }
+ ],
+ "cases": [
+  {
+   "expect": "accept:0.85",
+   "name": "seam-0.85-multiple-of-0.05",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.05",
+    "wire": "json"
+   },
+   "token": "0.85"
+  },
+  {
+   "expect": "accept:0.3",
+   "name": "seam-0.3-step-0.2-base-0.1",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "step": {
+     "base": "0.1",
+     "size": "0.2"
+    },
+    "wire": "json"
+   },
+   "token": "0.3"
+  },
+  {
+   "expect": "reject:multiple_of",
+   "name": "seam-0.83-multiple-of-0.05",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.05",
+    "wire": "json"
+   },
+   "token": "0.83"
+  },
+  {
+   "expect": "reject:type",
+   "name": "seam-3.5-integer-field",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "3.5"
+  },
+  {
+   "expect": "accept:18446744073709551617",
+   "name": "seam-u64-max-plus-2-exact-integer",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "18446744073709551617"
+  },
+  {
+   "expect": "reject:non_canonical",
+   "name": "seam-exponent-exact",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "1e3"
+  },
+  {
+   "expect": "reject:non_canonical",
+   "name": "seam-leading-plus-exact",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "+1"
+  },
+  {
+   "expect": "reject:non_canonical",
+   "name": "seam-leading-zero-exact",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "01"
+  },
+  {
+   "expect": "reject:non_canonical",
+   "name": "seam-negative-zero-exact",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "-0"
+  },
+  {
+   "expect": "accept:0.3",
+   "name": "float-trap-0.3-multiple-of-0.1",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.1",
+    "wire": "json"
+   },
+   "token": "0.3"
+  },
+  {
+   "expect": "accept:0.7",
+   "name": "float-trap-0.7-step-0.1-base-0",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "step": {
+     "base": "0",
+     "size": "0.1"
+    },
+    "wire": "json"
+   },
+   "token": "0.7"
+  },
+  {
+   "expect": "accept:150",
+   "name": "json-exponent-expanded",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "50",
+    "wire": "json"
+   },
+   "token": "1.5e2"
+  },
+  {
+   "expect": "accept:0.01",
+   "name": "json-negative-exponent",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1E-2"
+  },
+  {
+   "expect": "accept:1.5",
+   "name": "json-trailing-zeros-value",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1.50"
+  },
+  {
+   "expect": "reject:type",
+   "name": "json-integer-with-fraction-zero",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "3.0"
+  },
+  {
+   "expect": "reject:type",
+   "name": "json-integer-with-exponent",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1e2"
+  },
+  {
+   "expect": "accept:0",
+   "name": "json-integer-negative-zero",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "-0"
+  },
+  {
+   "expect": "reject:syntax",
+   "name": "json-trailing-dot",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1."
+  },
+  {
+   "expect": "reject:syntax",
+   "name": "json-leading-dot",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": ".5"
+  },
+  {
+   "expect": "reject:syntax",
+   "name": "json-hex",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "0x10"
+  },
+  {
+   "expect": "reject:syntax",
+   "name": "json-nan",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "NaN"
+  },
+  {
+   "expect": "reject:syntax",
+   "name": "json-leading-plus",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "+1"
+  },
+  {
+   "expect": "accept:1000000000000000000000000000000000000000000000000000000000000000",
+   "name": "json-exponent-64-digits",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1e63"
+  },
+  {
+   "expect": "reject:too_long",
+   "name": "json-exponent-65-digits",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1e64"
+  },
+  {
+   "expect": "reject:too_long",
+   "name": "json-huge-exponent",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1e999999999"
+  },
+  {
+   "expect": "reject:scale",
+   "name": "json-huge-negative-exponent",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "1e-999999999"
+  },
+  {
+   "expect": "accept:0",
+   "name": "json-zero-huge-exponent",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "json"
+   },
+   "token": "0e999999999"
+  },
+  {
+   "expect": "reject:non_canonical",
+   "name": "exact-decimal-redundant-zero",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "1.50"
+  },
+  {
+   "expect": "accept:1.5",
+   "name": "exact-decimal-canonical",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "1.5"
+  },
+  {
+   "expect": "reject:type",
+   "name": "exact-integer-with-fraction",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "2.5"
+  },
+  {
+   "expect": "accept:9999999999999999999999999999999999999999999999999999999999999999",
+   "name": "exact-64-digit-integer",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "9999999999999999999999999999999999999999999999999999999999999999"
+  },
+  {
+   "expect": "reject:too_long",
+   "name": "exact-65-digit-integer",
+   "spec": {
+    "kind": "integer",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "99999999999999999999999999999999999999999999999999999999999999999"
+  },
+  {
+   "expect": "accept:0.00000000000000000000000000000000000001",
+   "name": "exact-scale-38",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "0.00000000000000000000000000000000000001"
+  },
+  {
+   "expect": "reject:scale",
+   "name": "exact-scale-39",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "wire": "exact_string"
+   },
+   "token": "0.000000000000000000000000000000000000001"
+  },
+  {
+   "expect": "accept:0.1234567890123456789012345678901234567",
+   "name": "exact-high-precision-lattice",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.0000000000000000000000000000000000001",
+    "wire": "exact_string"
+   },
+   "token": "0.1234567890123456789012345678901234567"
+  },
+  {
+   "expect": "accept:-12.5",
+   "name": "exact-negative-within-bounds",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "minimum": {
+     "exclusive": false,
+     "value": "-20"
+    },
+    "wire": "exact_string"
+   },
+   "token": "-12.5"
+  },
+  {
+   "expect": "reject:too_long",
+   "name": "lowered-token-limit",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 4,
+    "wire": "json"
+   },
+   "token": "12345"
+  },
+  {
+   "expect": "accept:1",
+   "name": "minimum-inclusive-equal",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "minimum": {
+     "exclusive": false,
+     "value": "1"
+    },
+    "wire": "json"
+   },
+   "token": "1"
+  },
+  {
+   "expect": "reject:minimum",
+   "name": "minimum-exclusive-equal",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "minimum": {
+     "exclusive": true,
+     "value": "1"
+    },
+    "wire": "json"
+   },
+   "token": "1"
+  },
+  {
+   "expect": "reject:maximum",
+   "name": "maximum-exclusive-equal",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "maximum": {
+     "exclusive": true,
+     "value": "10"
+    },
+    "wire": "json"
+   },
+   "token": "10"
+  },
+  {
+   "expect": "accept:9.99",
+   "name": "maximum-exclusive-below",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "maximum": {
+     "exclusive": true,
+     "value": "10"
+    },
+    "wire": "json"
+   },
+   "token": "9.99"
+  },
+  {
+   "expect": "reject:maximum",
+   "name": "maximum-inclusive-above",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "maximum": {
+     "exclusive": false,
+     "value": "10"
+    },
+    "wire": "json"
+   },
+   "token": "10.000000000000000000000000000000000001"
+  },
+  {
+   "expect": "accept:1",
+   "name": "both-on-both-lattices",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.5",
+    "step": {
+     "base": "0.1",
+     "size": "0.3"
+    },
+    "wire": "json"
+   },
+   "token": "1"
+  },
+  {
+   "expect": "reject:step",
+   "name": "both-off-step",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.5",
+    "step": {
+     "base": "0.1",
+     "size": "0.3"
+    },
+    "wire": "json"
+   },
+   "token": "0.5"
+  },
+  {
+   "expect": "reject:multiple_of",
+   "name": "both-off-multiple",
+   "spec": {
+    "kind": "decimal",
+    "max_token_chars": 64,
+    "multiple_of": "0.5",
+    "step": {
+     "base": "0.1",
+     "size": "0.3"
+    },
+    "wire": "json"
+   },
+   "token": "0.4"
+  }
+ ],
+ "ct": "CT-MGT-19",
+ "seam": "SEAM-17",
+ "section": "3.16.4"
+}
