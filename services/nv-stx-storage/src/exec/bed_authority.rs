@@ -293,6 +293,24 @@ impl<G: GuardStandIns> ExecReads<crate::meta_serve::SharedAuthority, G> {
     }
 }
 
+impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
+    /// (WP-D2-05 slice 1) A derived publication's fresh read of `scope` and `bucket`: the namespace view and the
+    /// bucket's context in one snapshot. No peer is involved: the namespace is the source event's, from a
+    /// kernel-minted context, and the job context is built from this read alone (XO ruling, 9 November 2026).
+    ///
+    /// # Errors
+    /// `ReadFailed` when the snapshot or a record read fails (the publication is retried later).
+    pub(crate) async fn job_facts(
+        &self,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+    ) -> Result<ExecFacts, ReadFailed> {
+        read_exec_facts(&self.store, &self.stand_ins, scope, Some(bucket))
+            .await
+            .map_err(|e| read_failed(&e, scope))
+    }
+}
+
 fn read_failed(e: &md_error::MdError, scope: &NamespaceScope) -> ReadFailed {
     // SEAM-18 INV-TEL-10: the code and the scope IDs only, never a bucket name, key or record byte; stored state
     // failing its integrity check is an error, as on the LB adapter's path

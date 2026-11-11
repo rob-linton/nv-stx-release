@@ -42,6 +42,10 @@ pub enum PrincipalKind {
     ServiceIdentity,
     /// A node-maintenance principal.
     NodeMaintenance,
+    /// (Interim, WP-D2-05 slice 1; XO ruling, 9 November 2026) An extension job publishing derived output: keyed by
+    /// the extension's release digest and binding, homed in the source namespace's tenant, never a node authority. Its
+    /// shape is SEAM-14's to confirm (nv-stx7); the kernel mints it only through `mint_job_context`.
+    ExtensionJob,
 }
 
 /// Where a principal lives: the system, or one tenant; never a namespace (SEAM-02 INV-DM-30).
@@ -89,6 +93,7 @@ impl Cbe for PrincipalKind {
             Self::MappedExternal => 0x0003,
             Self::ServiceIdentity => 0x0004,
             Self::NodeMaintenance => 0x0005,
+            Self::ExtensionJob => 0x0006,
         });
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
@@ -98,6 +103,7 @@ impl Cbe for PrincipalKind {
             0x0003 => Ok(Self::MappedExternal),
             0x0004 => Ok(Self::ServiceIdentity),
             0x0005 => Ok(Self::NodeMaintenance),
+            0x0006 => Ok(Self::ExtensionJob),
             _ => Err(DomainError::MalformedEncoding),
         }
     }

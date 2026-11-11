@@ -149,6 +149,74 @@ struct State {
     lwm_floors: BTreeMap<u64, u64>,
 }
 
+/// S6.23 (q81, eventual cross-node visibility): the publication lag, from a one-sync PUT's answer to its background
+/// publication's commit, over every committed publication since the start. Bounded and lock-free: power-of-two
+/// buckets of microseconds (bucket `i` counts lags below `2^(i+1)` µs and at least `2^i`, bucket 0 everything under 2
+/// µs, the last everything from `2^(LAG_BUCKETS-1)` µs, about 36 min, up), so a quantile is answered as its bucket's
+/// upper bound (at most 2x high, never low). Read through `BenchAck::log_counts`'s `lag_*` fields.
+#[derive(Debug, Default)]
+pub(crate) struct PublicationLag {
+    buckets: [AtomicU64; LAG_BUCKETS],
+    max_us: AtomicU64,
+}
+
+/// The buckets of [`PublicationLag`].
+const LAG_BUCKETS: usize = 32;
+
+impl PublicationLag {
+    /// Counts one publication that became visible `lag` after its answer.
+    pub(crate) fn record(&self, lag: Duration) {
+        let us = u64::try_from(lag.as_micros()).unwrap_or(u64::MAX);
+        let i = (u64::BITS - us.leading_zeros()).saturating_sub(1) as usize;
+        self.buckets[i.min(LAG_BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// How many publications were counted.
+    pub(crate) fn count(&self) -> u64 {
+        self.buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The largest lag counted, in µs.
+    pub(crate) fn max_us(&self) -> u64 {
+        self.max_us.load(Ordering::Relaxed)
+    }
+
+    /// An upper bound, in µs, of the `permille`/1000 quantile (500 the median, 990 p99): the upper edge of the bucket
+    /// holding it, capped at [`PublicationLag::max_us`]. `None` before any publication.
+    pub(crate) fn quantile_us(&self, permille: u64) -> Option<u64> {
+        let counts: Vec<u64> = self
+            .buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        let n = counts.iter().copied().fold(0, u64::saturating_add);
+        if n == 0 {
+            return None;
+        }
+        // the rank of the quantile, 1-based: ceil(n * permille / 1000), at least 1
+        let rank = (u128::from(n) * u128::from(permille.min(1000)))
+            .div_ceil(1000)
+            .max(1);
+        let mut seen = 0u128;
+        for (i, c) in counts.iter().enumerate() {
+            seen += u128::from(*c);
+            if seen >= rank {
+                let upper = if i + 1 >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << (i + 1)) - 1
+                };
+                return Some(upper.min(self.max_us()));
+            }
+        }
+        Some(self.max_us())
+    }
+}
+
 impl State {
     /// Records `stamp` as an answered stamp of `k` (its highest one is kept), then evicts down to [`ANSWERED_STAMPS`]
     /// keys, oldest-entered first, never a key that still has a place or a writer (those are re-queued).
@@ -186,6 +254,9 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
+    /// S6.23 (q81): how long each committed background publication took from its PUT's answer, the time another node
+    /// may still miss the write (the "small delay" q81 accepts).
+    lag: PublicationLag,
     /// E3b-2 HIGH safety net: answered PUTs whose live publication found a newer version current (superseded after
     /// their answer). On a single node each is also an integrity alarm ([`publish_answered`]), unreachable while every
     /// key writer takes [`fence_key_writer`]; the name stays generic because a cluster build (S6.23) makes it a
@@ -294,22 +365,6 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<
          windows",
     );
     Some(ack)
-}
-
-/// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
-/// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
-/// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,
-/// #1830, plus the in-transaction `0x1B` check). It is separate from [`cluster_window`] on purpose: q90 (#1830)
-/// removed the single-node rule this used to ride on, and this one must survive that (nv-stx5, 10 November 2026). `true`
-/// means the fallback applies.
-#[cfg(feature = "bed-config-source")]
-pub(crate) fn writer_lock_multi_node_fallback(
-    one_sync: bool,
-    acquire: bool,
-    holders: usize,
-) -> bool {
-    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock it was not drained for
-    one_sync && acquire && holders > 1
 }
 
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
@@ -746,6 +801,10 @@ impl BenchAck {
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
+            lag_n = self.lag.count(),
+            lag_p50_us = self.lag.quantile_us(500).unwrap_or(0),
+            lag_p99_us = self.lag.quantile_us(990).unwrap_or(0),
+            lag_max_us = self.lag.max_us(),
             answered_publications_superseded = self
                 .answered_publications_superseded
                 .load(Ordering::Relaxed),
@@ -757,6 +816,12 @@ impl BenchAck {
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
+    }
+
+    /// S6.23 (q81): the publication lag so far (cumulative since the start).
+    #[cfg(test)]
+    pub(crate) fn lag(&self) -> &PublicationLag {
+        &self.lag
     }
 
     /// E3b-2 HIGH safety net: the answered PUTs whose live publication was superseded after their answer (on a single
@@ -1171,8 +1236,9 @@ impl Drop for KeyWriterFence {
 ///
 /// Scope: this storage node. The marks, places and commit clock this gate orders are this process's; with more than
 /// one storage node (q90, [`cluster_window`]) the other nodes' answered PUTs are ordered by [`cross_node_barrier`],
-/// which callers run after this fence, and writer-lock acquire keeps the process two-sync
-/// ([`writer_lock_multi_node_fallback`]) until S6.25 slice 2b. The start's crash replay runs before anything is served ([`replay_write_gate`]), so no writer races it.
+/// which callers run after this fence (a writer-lock change also checks the other nodes' window rows inside its
+/// transaction, S6.25 slice 2b: `super::writer_lock::lock_change`). The start's crash replay runs before anything is
+/// served ([`replay_write_gate`]), so no writer races it.
 ///
 /// `Ok(None)` with no `ack` (no early answers: nothing to order against).
 ///
@@ -1357,17 +1423,41 @@ pub(crate) fn cross_node_barrier(
     scope: &nv_stx_types::NamespaceScope,
     bucket: BucketId,
 ) -> bool {
+    cross_node_barrier_within(ack, scope, bucket, READ_BARRIER)
+}
+
+/// [`cross_node_barrier`] bounded by `bound` (at most [`READ_BARRIER`]): S6.25 slice 2b's lock change spends one bound,
+/// `min(READ_BARRIER, its deadline)`, over all its barrier rounds.
+pub(crate) fn cross_node_barrier_within(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+    bound: Duration,
+) -> bool {
     #[cfg(feature = "bed-config-source")]
     {
         ack.window
             .get()
-            .is_none_or(|w| w.hold_for(scope, bucket, READ_BARRIER, &std::thread::sleep))
+            .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
     }
     #[cfg(not(feature = "bed-config-source"))]
     {
-        let _ = (ack, scope, bucket);
+        let _ = (ack, scope, bucket, bound);
         true
     }
+}
+
+/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
+/// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
+/// window row read). `own` is this node's service identity, never its window: a node with no window of its own
+/// (two-sync at its start, or one-sync off) still drains the others, whose answered one-sync PUTs it cannot see
+/// (pilot review HIGH-1).
+pub(crate) fn lock_window(
+    own: nv_stx_types::id::NodeId,
+    holders: &[nv_stx_types::id::NodeId],
+) -> Option<(nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>)> {
+    let others: Vec<_> = holders.iter().copied().filter(|n| *n != own).collect();
+    (!others.is_empty()).then_some((own, others))
 }
 
 /// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's
@@ -2191,6 +2281,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         committed_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
+        // a client PUT, never a derived output (WP-D2-05)
+        job: None,
         // S4.6 slice 3: a PUT presenting a writer-lock token is never eligible (`PutExec::early_eligible`), so an
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
@@ -2222,7 +2314,8 @@ impl core::fmt::Debug for BenchPut {
 /// publishes nothing and the place is released.
 #[derive(Debug)]
 pub(crate) struct Slot {
-    jobs: mpsc::SyncSender<(Box<Job>, Pending)>,
+    /// The job, with the instant it was handed over (its PUT's answer, S6.23 publication lag) and its place.
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
     /// E3b-2 HIGH fix: the request holds its key's place until the job is handed to the thread, so a dead thread
     /// never lets the place go before the inline fallback has published ([`Unsent`]).
     place: Pending,
@@ -2243,8 +2336,8 @@ impl Slot {
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
         self.jobs
-            .send((job, self.place))
-            .map_err(|mpsc::SendError((job, place))| Unsent { job, place })
+            .send((Instant::now(), job, self.place))
+            .map_err(|mpsc::SendError((_, job, place))| Unsent { job, place })
     }
 }
 
@@ -2320,7 +2413,7 @@ impl BenchPut {
         #[cfg(not(feature = "bed-config-source"))]
         let _ = scope;
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
-        let (jobs, rx) = mpsc::sync_channel::<(Box<Job>, Pending)>(1);
+        let (jobs, rx) = mpsc::sync_channel::<(Instant, Box<Job>, Pending)>(1);
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
@@ -2330,8 +2423,10 @@ impl BenchPut {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
                 let _hold = live.as_ref().map(|r| r.live().hold(lease));
                 let _ = held_tx.send(());
-                // the place arrives with the job; a slot dropped without one released it already
-                let Ok((job, pending)) = rx.recv() else {
+                // the job is handed over as its PUT is answered (`route_put`), stamped on the sending side, so the lag
+                // runs from the answer, never from this thread's wake-up; the place arrives with the job, and a slot
+                // dropped without one released it already
+                let Ok((answered, job, pending)) = rx.recv() else {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
@@ -2340,6 +2435,8 @@ impl BenchPut {
                 let published = publish_answered(&*publisher, &rt, &job, &pending.ack);
                 match published {
                     Ok(()) => {
+                        // S6.23 (q81): visible on every node from now on
+                        pending.ack.lag.record(answered.elapsed());
                         let n = pending
                             .ack
                             .published

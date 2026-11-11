@@ -1587,6 +1587,8 @@ mod recycling {
             records: Vec::new(),
             carrier_is_object: true,
             audit: None,
+            part: None,
+            complete: None,
         };
         object_meta_tlv(meta.encode().unwrap())
     }

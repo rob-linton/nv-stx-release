@@ -1200,11 +1200,11 @@
       "channel_group": "core_upgrade",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": null,
+      "audit_code": 82,
       "request_schema": "UpgradePlanRequest",
       "response_schema": "UpgradeView",
       "openapi": {
-        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one 0x8041 planned record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
+        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one host-journal batch of the 0x8041 planned record and its dep.upgrade.planned audit record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
         "success": { "status": 201, "description": "Planned (or the replay of the same key and body)" },
         "problems": [400, 401, 403, 409, 422, 500, 503]
       }
@@ -1251,10 +1251,10 @@
       "channel_group": "core_upgrade",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": null,
+      "audit_code": 78,
       "response_schema": "UpgradeView",
       "openapi": {
-        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one 0x8041 started record and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
+        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one host-journal batch of the 0x8041 started record and its dep.upgrade.started audit record, and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
         "success": { "status": 202, "description": "Started (or the replay of the same key)" },
         "problems": [400, 401, 403, 404, 409, 422, 500, 503]
       }
@@ -1315,7 +1315,7 @@
       "request_schema": "InstallationPatch",
       "response_schema": "InstallationAccepted",
       "openapi": {
-        "summary": "Record an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; ADMIN §3 L103; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). Only the desired state is recorded: the effective state (activating, active, failed, removed, revoked) follows the provider unit and is never changed here (the unit edge is a later slice). If-Match is required: the installation's revision as its ETag, \"r<n>\" with n the number of its 0x8032 records (GET /v1/system/plugin-installations/{installation_id}); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. While an install of the installation is pending (activating, or its operation not terminal) the PATCH is 409 DEP_GENERATION_CONFLICT. disabled is gated by nothing else (authorization, If-Match and Idempotency-Key only): any state, a revoked installation included. enabled is refused on a revoked installation (403 DEP_ARTIFACT_REVOKED), on a failed one (501 ERR_UNSUPPORTED: the retry edge is a later slice), on a removed or replaced one (ERR_FAILED_PREREQUISITE), and needs its pinned release still staged (ERR_FAILED_PREREQUISITE) and eligible under the node's mode (DEP_DEV_ONLY_ARTIFACT); it keeps the release and its generation. The desired state it already has is an idempotent no-op that journals nothing and answers the operation that set it with the current revision. Otherwise one host-journal batch (the 0x8032 record with the new desired state, payload version 2 when disabled; the plugin_installation operation already succeeded; ext.installation.disabled or ext.installation.enabled, action 74) before the 202, whose revision is the next If-Match. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that created the installation (another binding's is the concealed 404)",
+        "summary": "Record an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; ADMIN §3 L103; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). Only the desired state is recorded: the effective state (activating, active, failed, removed, revoked) follows the provider unit and is never changed here (the unit edge is a later slice). If-Match is required: the installation's revision as its ETag, \"r<n>\" with n the number of its 0x8032 records (GET /v1/system/plugin-installations/{installation_id}); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. While an install of the installation is pending (activating, or its operation not terminal) the PATCH is 409 DEP_GENERATION_CONFLICT. disabled is gated by nothing else (authorization, If-Match and Idempotency-Key only): any state, except a revoked installation whose record carries its revoke reason (0x8032 payload version 4, which holds no desired state: 403 DEP_ARTIFACT_REVOKED, nothing journalled). enabled is refused on a revoked installation (403 DEP_ARTIFACT_REVOKED), on a failed one (501 ERR_UNSUPPORTED: the retry edge is a later slice), on a removed or replaced one (ERR_FAILED_PREREQUISITE), and needs its pinned release still staged (ERR_FAILED_PREREQUISITE) and eligible under the node's mode (DEP_DEV_ONLY_ARTIFACT); it keeps the release and its generation. The desired state it already has is an idempotent no-op that journals nothing and answers the operation that set it with the current revision. Otherwise one host-journal batch (the 0x8032 record with the new desired state, payload version 2 when disabled; the plugin_installation operation already succeeded; ext.installation.disabled or ext.installation.enabled, action 74) before the 202, whose revision is the next If-Match. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that created the installation (another binding's is the concealed 404)",
         "success": {
           "status": 202,
           "description": "Recorded (or the replay of the same key and body, or the no-op of the desired state it already has): the installation ID, the plugin_installation operation that set that desired state, the plugin-change warning and the installation's revision",
@@ -1385,6 +1385,41 @@
       "openapi": {
         "summary": "Remove an installation that is not running (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). Removable: a failed installation, or one whose desired state is disabled with no provider session from its release; anything else (active and enabled, activating or pending, waiting for its dependencies, revoked, a live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record and ext.installation.removed (action 76), before the answer. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
         "success": { "status": 200, "description": "Removed (or the replay of the same key): the installation, its prior state, the teardown mode, the kept release files and the plugin-change warning" },
+        "problems": [400, 401, 403, 404, 409, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.plugin_installations.revoke",
+      "method": "POST",
+      "path_template": "/v1/system/plugin-installations/{installation_id}/revoke",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.revoke" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": "plugin_installation",
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 77,
+      "request_schema": "RevokeRequest",
+      "response_schema": "InstallationRevoked",
+      "openapi": {
+        "summary": "Revoke an active installation (SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 Active -> Revoked and §3.3 RevocationFloor; code first). v1 body RevokeRequest: reason required (1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key; otherwise 422 MGT_FIELD_INVALID naming reason), mode drain (default) or cancel (otherwise 422 naming mode; recorded in the audit details only: no provider unit is stopped yet); unknown members (deadline_s among them) are 422. No If-Match; Idempotency-Key required, replayed from the journal (the same key with the same reason and mode on the same installation answers the first revoke and writes nothing; any other use is ERR_IDEMPOTENCY_KEY_REUSED). A release whose kept manifest has no readable security_version is refused 422 DEP_MANIFEST_UNKNOWN_REQUIRED with nothing journalled (no floor is guessed). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or a removed ID is the same concealed 404). Revocable: an active installation (desired enabled or disabled) with nothing pending; activating or pending, failed, or already revoked is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. The revocation floor is the revoked release's manifest security_version + 1, raised to the highest floor already recorded for the installation's instance or the release's package and never lowered. One host-journal batch (the 0x8032 version-4 revoked record with the floor as key 7 and the reason as key 25, the plugin_installation operation already succeeded, ext.installation.revoked action 77 with the mode and never the reason) before the 202. A later create of a release in that scope (the same instance, or the same package name) below the floor is 403 DEP_ROLLBACK_REFUSED, after removal too; the revoked digest itself stays 403 DEP_ARTIFACT_REVOKED, and the revoked installation takes no desired-state change (403 DEP_ARTIFACT_REVOKED). GET shows the reason and the floor. The provider unit is not stopped by this slice (the unit edge is a later slice)",
+        "success": {
+          "status": 202,
+          "description": "Revoked (or the replay of the same key and body): the installation, state revoked, its prior state, the revocation floor, the plugin_installation operation, the installation's revision and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
         "problems": [400, 401, 403, 404, 409, 422, 500, 503]
       }
     },

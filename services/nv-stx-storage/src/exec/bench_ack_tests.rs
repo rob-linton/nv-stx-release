@@ -16,7 +16,7 @@ use super::bench_ack::{
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
 #[cfg(feature = "bed-config-source")]
-use super::bench_ack::{reader_only, starts_window, writer_lock_multi_node_fallback};
+use super::bench_ack::{lock_window, reader_only, starts_window};
 
 fn scope() -> nv_stx_types::NamespaceScope {
     nv_stx_types::NamespaceScope {
@@ -56,26 +56,87 @@ fn the_key_without_the_marker_refuses_the_start() {
     assert!(gate(false, Some(MARKER)).unwrap().is_none());
 }
 
-/// S6.25 slice 1 is single-node: a lock fences only its own node's answered PUTs. DENY: writer-lock acquire on, with
-/// one-sync on and more than one storage node, sends the whole process to two-sync, on its own (it holds when q90
-/// removes the single-node rule). PRESERVE: one storage node keeps one-sync (slice 1's per-key read and fence), and so
-/// does acquire off or one-sync off.
-// a bed's rule (the window and the multi-node writer-lock fallback are bed-only)
+/// A q90 window port with no rows (this test file never reads them).
+#[cfg(feature = "bed-config-source")]
+struct NoRows;
+
+#[cfg(feature = "bed-config-source")]
+impl super::node_window::WindowPort for NoRows {
+    fn tso(&self) -> Result<u64, nv_stx_errors::NvStxError> {
+        Ok(1)
+    }
+    fn read(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: nv_stx_types::id::NodeId,
+    ) -> Result<
+        Option<(nv_stx_metadata::records::node_window::NodeWindow, u64)>,
+        nv_stx_errors::NvStxError,
+    > {
+        Ok(None)
+    }
+    fn rows(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+    ) -> Result<
+        (u64, Vec<nv_stx_metadata::records::node_window::NodeWindow>),
+        nv_stx_errors::NvStxError,
+    > {
+        Ok((1, Vec::new()))
+    }
+    fn write(
+        &self,
+        _: &nv_stx_types::NamespaceScope,
+        _: &nv_stx_metadata::records::node_window::NodeWindow,
+        _: Option<u64>,
+    ) -> Result<u64, nv_stx_errors::NvStxError> {
+        Ok(1)
+    }
+}
+
+/// S6.25 slice 2b lifts slice 1's process-wide fallback (writer-lock acquire on with more than one storage node sent
+/// every PUT to two-sync): a lock change now drains every storage node itself (`writer_lock::lock_change`, driven over
+/// the in-memory store by `put_tests`' `s625_2b_*`). PRESERVE: with more than one storage node the q90 window applies,
+/// a lock change drains every other holder (`lock_window` names exactly them) and an eligible PUT still takes an early
+/// place (one-sync kept). One storage node (no window), or a window whose only holder is this node: no drain.
+// a bed's rule (the window is bed-only)
 #[cfg(feature = "bed-config-source")]
 #[test]
-fn s625_writer_lock_acquire_on_more_than_one_node_falls_back_to_two_sync() {
-    for holders in [2, 3, 64] {
-        assert!(writer_lock_multi_node_fallback(true, true, holders));
+fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
+    let node = |n: u8| nv_stx_types::id::NodeId::from_bytes([n; 16]).unwrap();
+    let windowed = || {
+        let ack = object_meta_gate(None, true).expect("on");
+        ack.set_window(Arc::new(super::node_window::NodeWindows::new(
+            node(1),
+            Arc::new(NoRows),
+        )));
+        ack
+    };
+    for n in [2u8, 3, 64] {
+        assert!(cluster_window(true, usize::from(n)));
+        let ack = windowed();
+        let holders: Vec<_> = (1..=n).map(node).collect();
+        let (own, others) =
+            lock_window(node(1), &holders).expect("a lock change drains the others");
+        assert_eq!(own, node(1));
+        assert_eq!(others, (2..=n).map(node).collect::<Vec<_>>());
+        assert!(
+            ack.admit(bucket(1), b"k").is_some(),
+            "{n} holders: one-sync kept"
+        );
     }
-    assert!(!writer_lock_multi_node_fallback(true, true, 1));
-    assert!(!writer_lock_multi_node_fallback(true, false, 2));
-    assert!(!writer_lock_multi_node_fallback(false, true, 2));
+    // DENY (review HIGH-1): the drain set is the node's identity against the holders, never its window, so a node
+    // with no window of its own (two-sync at its start, or one-sync off) still drains the others
+    let (own, others) =
+        lock_window(node(1), &[node(1), node(2)]).expect("no window still drains the others");
+    assert_eq!((own, others), (node(1), vec![node(2)]));
+    assert!(lock_window(node(1), &[node(1)]).is_none(), "only this node");
 }
 
 /// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
 /// more than one storage node the switch keeps one-sync under the cross-node window; one node needs none, and with the
 /// switch off nothing applies. ALLOW: a process with no fallback set takes an early place. DENY (kept): a process
-/// fallback for another reason (writer-lock acquire, unreadable versioning) still sends every PUT to two-sync.
+/// fallback for another reason (unreadable versioning) still sends every PUT to two-sync.
 #[test]
 fn q90_a_multi_node_bed_keeps_one_sync_under_the_window() {
     for holders in [2, 3, 16] {
@@ -908,6 +969,37 @@ fn mp2b_the_window_floor_holds_below_an_unpublished_answer_and_rises_when_it_fin
     );
     ack.finish(&t);
     assert_eq!(ack.window_floor(310), 310, "released once it finishes");
+}
+
+/// S6.23 (q81): the publication lag's quantiles are bucket upper bounds (never below the true value, at most 2x
+/// above), capped at the largest lag; nothing counted answers none; an absurd lag lands in the last bucket.
+#[test]
+fn the_publication_lag_answers_bounded_quantiles() {
+    use super::bench_ack::PublicationLag;
+    let lag = PublicationLag::default();
+    assert_eq!(lag.quantile_us(500), None);
+    assert_eq!(lag.count(), 0);
+    for _ in 0..99 {
+        lag.record(Duration::from_micros(1_000));
+    }
+    lag.record(Duration::from_secs(1));
+    assert_eq!(lag.count(), 100);
+    // 1,000 µs is in [512, 1024): its upper bound 1,023
+    assert_eq!(lag.quantile_us(500), Some(1_023));
+    assert_eq!(lag.quantile_us(990), Some(1_023));
+    // the slowest one: its bucket's bound capped at the max
+    assert_eq!(lag.quantile_us(1000), Some(1_000_000));
+    assert_eq!(lag.max_us(), 1_000_000);
+    // never below the true value, at most 2x above
+    for us in [0u64, 1, 2, 3, 1_000, 65_536, 999_999] {
+        let one = PublicationLag::default();
+        one.record(Duration::from_micros(us));
+        let q = one.quantile_us(500).unwrap();
+        assert!(q >= us && q <= us.max(1) * 2, "{us} µs answered {q}");
+    }
+    lag.record(Duration::MAX);
+    assert_eq!(lag.count(), 101);
+    assert_eq!(lag.max_us(), u64::MAX);
 }
 
 /// A versioning read a fallback test must never make.

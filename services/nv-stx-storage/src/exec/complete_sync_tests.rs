@@ -159,6 +159,9 @@ fn run(fake: &Fake) -> EarlyComplete {
         placement_generation: 1,
         handoff_event_id: tid(0x64),
         committed_event_id: None,
+        metadata: None,
+        gated: None,
+        gate: None,
     };
     complete_early(fake, &req, ids())
 }

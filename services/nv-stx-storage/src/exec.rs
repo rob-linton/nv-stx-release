@@ -104,6 +104,8 @@ mod node_window_q4_tests;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
+#[cfg(feature = "dev-gate")]
+pub(crate) mod derived;
 // WP-D1-07 task 3, interim: the list of buckets bound to the development gate (the type only: only a bed's
 // `[dev_gate]` table configures one; a product host binds none)
 #[cfg(feature = "data-path")]
@@ -153,6 +155,18 @@ pub(crate) mod spans;
 pub(crate) mod put;
 #[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
+// WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal. Compiled with the exec server
+// (`data-path`, P3b-2 S4); its gates are set only by the `dev-gate` bed's `[dev_gate]`, so a product build runs none
+#[cfg(feature = "data-path")]
+pub(crate) mod pre_publish;
+// WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (gate set on a `dev-gate` bed only)
+#[cfg(feature = "data-path")]
+pub(crate) mod put_inspect;
+#[cfg(feature = "data-path")]
+pub(crate) mod receipts;
+// WP-D2-03 task 3: multipart.part-ready before a part's commit (gate set on a `dev-gate` bed only)
+#[cfg(feature = "data-path")]
+pub(crate) mod part_ready;
 // WP-D0-13 task 6 (basic CP-017): the reclaimer, fed by the PUT and DELETE arms after their commits
 #[cfg(feature = "data-path")]
 pub(crate) mod reclaim;
@@ -316,6 +330,8 @@ pub(crate) enum AdmitCheck {
     Route,
     /// c.
     Epoch,
+    /// c2: with gates bound, the pinned binding generation is not the one they run under (WP-D2-03 task 6).
+    Binding,
     /// b0.
     ClaimDecode,
     /// b.
@@ -663,6 +679,10 @@ pub(crate) enum AdmittedTarget {
         /// The generation the DELETE removes while it is still current.
         generation: InternalGenerationId,
     },
+    /// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker, under an
+    /// unresolved `ObjectDelete` token. It withdraws the key's given-up one-sync records and nothing else: it never
+    /// reads, removes or replaces a head (SEAM-14 INV-AUZ-68).
+    Withdraw,
     /// PILOT multipart: an UploadPart, streamed like a PUT. `generation` is `PartTarget.generation`, the lb-minted one
     /// the token was checked against; the part's marker names it, and no version is published under it.
     Part {
@@ -741,6 +761,9 @@ pub(crate) struct ExecSession {
     revoked: BTreeSet<[u8; 16]>,
     torn_down: bool,
     epoch: Instant,
+    /// WP-D2-03 task 6: the binding generation the session's bound gates run under; `None` while no gate is bound
+    /// (the zero-plugin host, INV-EXT-79), when no binding pin is checked.
+    bindings: Option<u64>,
 }
 
 impl core::fmt::Debug for ExecSession {
@@ -797,7 +820,14 @@ impl ExecSession {
             revoked: BTreeSet::new(),
             torn_down: false,
             epoch: p.epoch,
+            bindings: None,
         }
+    }
+
+    /// WP-D2-03 task 6: the binding generation the bound gates run under (`None`: no gate bound). Set once, by the
+    /// host that binds the gates, before the session's first admission.
+    pub(crate) fn set_bindings(&mut self, generation: Option<u64>) {
+        self.bindings = generation;
     }
 
     /// Live dedupe entries.
@@ -1098,6 +1128,14 @@ pub(crate) fn admit(
     {
         return Err(stale(AdmitCheck::Epoch));
     }
+    // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, the lb's pinned binding generation
+    // must be the one storage's gates run under; a stale pin is refused here, before any gate runs or any byte is
+    // staged, so nothing is committed. A current pin authorizes nothing on its own: storage runs every bound gate itself
+    if let Some(g) = s.bindings
+        && pins.binding != g
+    {
+        return Err(stale(AdmitCheck::Binding));
+    }
     // b0
     let claim = ContextClaim::from_cbe_slice(&d.context).map_err(|_| {
         refused(
@@ -1155,7 +1193,10 @@ pub(crate) fn admit(
     // SEAM-08 INV-RPC-37: for a PUT this is `PutTarget.generation`, which validate_target refused when absent, short
     // or all zeros. B3: a Read target with no generation reads the current version, which this worker resolves once
     // in its own snapshot (validate_target admits the empty generation only on a Read)
-    let unresolved = kind == TargetKind::Read && generation_wire.is_empty();
+    // S6.23 D2-3: a DELETE with no generation is the blind DELETE of a key the lb resolved as absent or as a delete
+    // marker; step 5 then admits only an unresolved ObjectDelete token, and the target is withdraw-only (below)
+    let unresolved =
+        matches!(kind, TargetKind::Read | TargetKind::Delete) && generation_wire.is_empty();
     let named = if unresolved {
         BoundGeneration::UnresolvedCurrent
     } else {
@@ -1369,6 +1410,10 @@ pub(crate) fn admit(
     // B3: a Read keeps its bound generation, unresolved or not; every other target names one
     let target = if kind == TargetKind::Read {
         AdmittedTarget::Read { generation: named }
+    } else if delete && named == BoundGeneration::UnresolvedCurrent {
+        // SEAM-14 INV-AUZ-68: (S6.23 D2-3, the owner's condition 2) the unresolved ObjectDelete reaches only the
+        // withdrawal of the key's given-up records, never a head; the enforcement point is this target, not the lb
+        AdmittedTarget::Withdraw
     } else {
         let BoundGeneration::Resolved(generation) = named else {
             return Err(structure());
