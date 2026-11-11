@@ -2005,9 +2005,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         #[cfg(not(feature = "data-path"))]
         let meta_ok = true;
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): a PUT with a bound object.pre-publish gate is never answered
-        // before its publication: the gate runs at W5 on the synchronous path only, and the early job never runs it
+        // before its publication: the gate runs at W5 on the synchronous path only, and the early job never runs it;
+        // likewise an UploadPart with a bound multipart.part-ready gate (WP-D2-03 task 3, run before the part commit on
+        // the synchronous path only), so a part the gate would refuse is never answered PartStaged early
         #[cfg(feature = "data-path")]
-        let ungated = self.pre_publish.is_none();
+        let ungated = self.pre_publish.is_none() && self.part_ready.is_none();
         #[cfg(not(feature = "data-path"))]
         let ungated = true;
         // q87 MP1: a part is answered early only with its one record held (its OBJECT_META v3 rides that record)
