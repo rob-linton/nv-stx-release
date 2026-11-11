@@ -729,6 +729,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             withdraw_ids: &ids,
             versioning: None,
             marker_generation: None,
+            removed_event_id: None,
         },
     ));
     assert_eq!(current.unwrap_err().code(), err::ERR_INTERNAL);
