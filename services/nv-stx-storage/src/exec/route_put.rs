@@ -305,6 +305,61 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         out
     }
 
+    async fn complete_upload_ordered(
+        &self,
+        req: &multipart::OrderedComplete<'_>,
+    ) -> Result<(multipart::CompleteFate, bool), NvStxError> {
+        // as `publish`: with a feed or an index, the assembled version's object.committed event commits with it (its ID
+        // drawn here; no ID refuses the publication rather than publish it without its event)
+        let with_event;
+        let minted = self
+            .4
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.5.map(IndexFeed::event_id));
+        let req = match minted {
+            Some(id) => {
+                let Some(id) = id else {
+                    return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+                };
+                with_event = multipart::OrderedComplete {
+                    committed_event_id: Some(id),
+                    ..*req
+                };
+                &with_event
+            }
+            None => req,
+        };
+        let t = super::spans::Timer::start();
+        let out = multipart::complete_upload_ordered(self.0, req).await;
+        t.end("cp019.complete_ordered", out.is_ok());
+        // as the two-sync Complete (serve's `complete`): a supersede's gc.handoff may have committed with it, and the
+        // assembled version's object.committed event; a failure that may have committed queues its namespace
+        let partition =
+            nv_stx_object_io::pipeline::committed_event::partition_of(req.bucket, req.key);
+        match &out {
+            Ok(_) => {
+                if let Some((reclaimer, cap)) = self.1 {
+                    reclaimer.note(req.ctx, cap);
+                }
+                if let Some(feed) = self.4 {
+                    feed.committed(req.ctx, req.bucket, partition);
+                }
+                if let Some(index) = self.5 {
+                    index.committed(req.ctx, req.bucket, partition);
+                }
+            }
+            Err(e) => {
+                if let Some(feed) = self.4 {
+                    feed.publish_failed(req.ctx, req.bucket, e);
+                }
+                if let Some(index) = self.5 {
+                    index.publish_failed(req.ctx, req.bucket, e);
+                }
+            }
+        }
+        out
+    }
+
     async fn reconcile(
         &self,
         ctx: &RequestContext,
@@ -427,6 +482,13 @@ impl Publish for MdBackground {
         req: &PartCommitRequest<'_>,
     ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
         self.port().commit_part_ordered(req).await
+    }
+
+    async fn complete_upload_ordered(
+        &self,
+        req: &multipart::OrderedComplete<'_>,
+    ) -> Result<(multipart::CompleteFate, bool), NvStxError> {
+        self.port().complete_upload_ordered(req).await
     }
 
     async fn reconcile(
