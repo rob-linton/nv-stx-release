@@ -506,3 +506,145 @@ fn profile_context_policy_generation_zero_and_set_both_decode() {
         "the generation is inside the CRC-covered prefix"
     );
 }
+
+/// Segment recycling (XO format approval, 10 Nov 2026; nv-stx7 C2): the SEGMENT_BINDING TLV (0x0009) and the segment
+/// header's RECYCLED required bit.
+mod recycling {
+    use super::*;
+    use nv_stx_format::desc::MediaClass;
+    use nv_stx_format::segment::{
+        LaneClass, SEG_REQ_RECYCLED, SegmentHeaderV1, decode_segment_header, encode_segment_header,
+    };
+
+    fn binding(value: Vec<u8>, flags: u16) -> Tlv {
+        Tlv {
+            typ: TLV_SEGMENT_BINDING,
+            flags,
+            value,
+        }
+    }
+
+    /// A segment header owning the fixture record (its tenant, namespace, domain, allocation and generation).
+    fn owner_of(h: &RecordHeaderV1, required_features: u32) -> SegmentHeaderV1 {
+        let mut pc = vec![0u8; 40];
+        pc[..16].copy_from_slice(&[0x77; 16]);
+        pc[24..26].copy_from_slice(&1u16.to_le_bytes());
+        SegmentHeaderV1 {
+            required_features,
+            optional_features: 0,
+            record_alignment: 4096,
+            check_block_size: 4096,
+            segment_id: [0x5E; 16],
+            pool_id: [0x51; 16],
+            allocation_id: h.allocation_id,
+            tenant_id: h.tenant,
+            namespace_id: h.namespace,
+            security_domain_id: h.security_domain,
+            segment_generation: h.segment_generation,
+            allocation_generation: h.allocation_generation,
+            target_size_bytes: 1 << 30,
+            media_class: MediaClass::Nvme,
+            lane_class: LaneClass::SmallActiveIngest,
+            created_by_node_id: [0x52; 16],
+            writer_epoch: 1,
+            tlvs: vec![Tlv {
+                typ: TLV_PROFILE_CONTEXT,
+                flags: TLV_CRITICAL | TLV_IN_AAD,
+                value: pc,
+            }],
+        }
+    }
+
+    /// ALLOW: a record bound to a recycled segment round-trips, and its binding is inside the CRC'd prefix. DENY: a
+    /// binding that is not critical, is in the AAD, is not 16 bytes, is the zero ID or is duplicated is refused by
+    /// the codec (encode and decode share the rule).
+    #[test]
+    fn a_segment_binding_round_trips_and_every_malformed_one_is_refused() {
+        let d = decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default())
+            .unwrap();
+        let mut h = d.header.clone();
+        h.tlvs.push(binding(vec![0x5E; 16], TLV_CRITICAL));
+        let (enc, crc) = encode_record_prefix(&h, &d.block_crcs, &V1Codes).unwrap();
+        let back = decode_record_prefix(&enc, &V1Codes, DecodeOptions::default()).unwrap();
+        assert_eq!(back.header, h);
+        // the binding is CRC-covered: another segment ID gives another prefix CRC
+        let mut other = h.clone();
+        other.tlvs.last_mut().unwrap().value = vec![0x5F; 16];
+        let (_, crc2) = encode_record_prefix(&other, &d.block_crcs, &V1Codes).unwrap();
+        assert_ne!(crc, crc2);
+        for (why, bad) in [
+            ("not critical", binding(vec![0x5E; 16], 0)),
+            (
+                "in the AAD",
+                binding(vec![0x5E; 16], TLV_CRITICAL | TLV_IN_AAD),
+            ),
+            ("15 bytes", binding(vec![0x5E; 15], TLV_CRITICAL)),
+            ("the zero ID", binding(vec![0; 16], TLV_CRITICAL)),
+        ] {
+            let mut b = d.header.clone();
+            b.tlvs.push(bad);
+            let e = encode_record_prefix(&b, &d.block_crcs, &V1Codes).unwrap_err();
+            assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED", "{why}");
+        }
+        let mut dup = h.clone();
+        dup.tlvs.push(binding(vec![0x5E; 16], TLV_CRITICAL));
+        let e = encode_record_prefix(&dup, &d.block_crcs, &V1Codes).unwrap_err();
+        assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED", "duplicate");
+    }
+
+    /// INV-PF-04: the RECYCLED bit is bit 0 of the header's `required_features` (bytes 12..16). A v1 reader before
+    /// this change refused every non-zero value there (segment.rs on main ba3f26ae2: `if c.u32()? != 0`); this reader
+    /// still refuses every bit it does not know, shown with bit 1. The header round-trips with the bit.
+    #[test]
+    fn the_recycled_bit_is_a_required_bit_and_unknown_bits_still_refuse() {
+        let d = decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default())
+            .unwrap();
+        let sh = owner_of(&d.header, SEG_REQ_RECYCLED);
+        let img = encode_segment_header(&sh).unwrap();
+        assert_eq!(img[12..16], 1u32.to_le_bytes());
+        let back = decode_segment_header(&img, DecodeOptions::default()).unwrap();
+        assert!(back.is_recycled());
+        assert_eq!(back, sh);
+        let plain = encode_segment_header(&owner_of(&d.header, 0)).unwrap();
+        assert_eq!(plain[12..16], [0; 4]);
+        let e = encode_segment_header(&owner_of(&d.header, 1 << 1)).unwrap_err();
+        assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED");
+        // the same unknown bit in stored bytes, CRC re-closed: refused on decode
+        let mut forged = plain.clone();
+        forged[12..16].copy_from_slice(&(1u32 << 1).to_le_bytes());
+        let n = forged.len();
+        let c = nv_stx_format::crc32c::crc32c(&forged[..n - 4]);
+        forged[n - 4..].copy_from_slice(&c.to_le_bytes());
+        let e = decode_segment_header(&forged, DecodeOptions::default()).unwrap_err();
+        assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED");
+    }
+
+    /// INV-PF-18 (nv-stx7 C2): a recycled segment owns only records bound to its own `segment_id`; a plain segment
+    /// owns no bound record; the owner and generation checks stay.
+    #[test]
+    fn a_recycled_segment_owns_only_records_bound_to_it() {
+        let d = decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default())
+            .unwrap();
+        let unbound = d.header.clone();
+        let mut bound = d.header.clone();
+        bound.tlvs.push(binding(vec![0x5E; 16], TLV_CRITICAL));
+        let mut wrong = d.header.clone();
+        wrong.tlvs.push(binding(vec![0x5F; 16], TLV_CRITICAL));
+        let recycled = owner_of(&d.header, SEG_REQ_RECYCLED);
+        let plain = owner_of(&d.header, 0);
+        // ALLOW
+        assert!(recycled.owns_record(&bound));
+        assert!(plain.owns_record(&unbound));
+        // DENY: an unbound record (a forgery of the predicted generation, or the earlier life's), another binding,
+        // a bound record in a plain segment, and a bound record of another generation
+        assert!(!recycled.owns_record(&unbound));
+        assert!(!recycled.owns_record(&wrong));
+        assert!(!plain.owns_record(&bound));
+        let mut older = bound.clone();
+        older.segment_generation = older.segment_generation.wrapping_sub(1);
+        assert!(!recycled.owns_record(&older));
+        let mut twice = bound.clone();
+        twice.tlvs.push(binding(vec![0x5E; 16], TLV_CRITICAL));
+        assert!(!recycled.owns_record(&twice));
+    }
+}

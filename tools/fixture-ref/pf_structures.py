@@ -168,7 +168,7 @@ pairs(sd, "profile-reserved-set", "PROFILE_CONTEXT reserved u16 at value byte 26
 pairs(sd, "bad-magic", "magic NVSTXSEX instead of NVSTXSEG (ruling on #113)", lambda: seg(magic=b"NVSTXSEX"))
 write(f"{sd}/confidential-trust-class.hex", ["PROFILE_CONTEXT trust_class 2 in a baseline reader", "expect: PF_PROFILE_UNSUPPORTED"], image(seg(tlvs=profile(trust=2))))
 write(f"{sd}/ec-lane.hex", ["lane_class 4 EC fragments (M2)", "expect: PF_FORMAT_UNSUPPORTED"], image(seg(lane=4)))
-write(f"{sd}/unknown-required-bit.hex", ["required_features bit 0: no segment bit is defined in v1", "expect: PF_FORMAT_UNSUPPORTED"], image(seg(req=1)))
+write(f"{sd}/unknown-required-bit.hex", ["required_features bit 1: bit 0 (RECYCLED) is the only segment bit defined", "expect: PF_FORMAT_UNSUPPORTED"], image(seg(req=2)))
 write(f"{sd}/other-namespace.hex", ["well-formed segment naming namespace 0x23.., checked against active.hex", "stage: owner", "expect: PF_OWNERSHIP_MISMATCH"], image(seg(ns=0x23)))
 write(f"{sd}/generation-above-reserved.hex", ["segment_generation 2000 above the allocation's reserved high-water 1024", "stage: owner", "expect: PF_OWNERSHIP_MISMATCH"], image(seg(sgen=2000)))
 

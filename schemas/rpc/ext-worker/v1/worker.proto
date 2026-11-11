@@ -95,11 +95,47 @@ message CandidateInput {
   map<string, string> user_metadata = 5;
 }
 
+// What a `put.inspect` gate sees of the PUT besides its window bytes (WP-D2-03 task 3, SEAM-16 §3.9 0x0002, M1 bounded
+// inspection at W2): its identity, its declared length and its request metadata. The window follows on the same
+// stream as one INVOKE_EVENT carrying `StreamWindow`, then DATA frames (raw bytes, each at most `max_control_body`,
+// END_STREAM on the last) whose lengths sum to `StreamWindow.len`. The answer is a `Decision` or a `WorkerError`; a
+// CONTINUE is no verdict over bytes the gate was not shown (§3.9 "no final clean verdict without coverage").
+message InspectInput {
+  string bucket = 1;
+  string key = 2;
+  uint64 size = 3;
+  string content_type = 4;
+  map<string, string> user_metadata = 5;
+}
+
+// 0x12 INVOKE_EVENT for `put.inspect`, broker -> worker, on the invocation's stream: one window's place in the stream
+// (SEAM-16 §3.11 stream envelope; the stream identity is the invocation's).
+message StreamWindow {
+  uint64 offset = 1;
+  uint32 len = 2;
+  bool eos = 3;
+  map<string, Extension> extensions = 100;
+}
+
+// INVOKE input of `multipart.part-ready` (SEAM-16 §3.9 0x0004, WP-D2-03 task 3; M1: a sync gate declaring no byte
+// access): one UploadPart after its records are durable and before its part commit, so a veto or a failure refuses
+// the part with nothing committed. Per-part results never establish whole-object coverage (INV-IO-24). The answer is a
+// `Decision` or a `WorkerError`.
+message PartInput {
+  string bucket = 1;
+  string key = 2;
+  string upload_id = 3;                       // the upload's canonical ID text
+  uint32 part_number = 4;                     // 1..=10000
+  uint64 size = 5;                            // the part's length in bytes
+}
+
 message HookInput {
   oneof input {
     MetadataInput metadata = 1;
     CommittedInput committed = 2;
     CandidateInput candidate = 3;
+    InspectInput inspect = 4;
+    PartInput part = 5;
   }
 }
 
