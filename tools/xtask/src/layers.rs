@@ -1818,16 +1818,29 @@ fn check_mgmt_report_confined(ws: &Workspace) -> Findings {
 const LOCAL_LAUNCH: &str = "local-launch";
 /// The one package that may enable it (`dev --invoke`).
 const LOCAL_LAUNCH_HOLDER: &str = "nv-stx-plugin";
-/// WP-D1-07 task 2 t2b: the one service that may forward it, and only from a bed feature (`dev-worker`).
-const LOCAL_LAUNCH_BED_HOLDER: &str = "nv-stx-storage";
+/// The services that may forward it, each only from a feature whose closure reaches its bed feature (`dev-worker`):
+/// nv-stx-storage (WP-D1-07 task 2 t2b) and nv-stx-lb (S2.7, its put.admit gate; SEAM-16 OD-EXT-04 (a)).
+const LOCAL_LAUNCH_BED_HOLDERS: &[(&str, &str)] = &[
+    ("nv-stx-storage", "bed-config-source"),
+    ("nv-stx-lb", "bed-file-identity"),
+];
+
+/// The bed feature `name` may forward the local-development launch from, if it is a bed holder.
+fn local_launch_bed_feature(name: &str) -> Option<&'static str> {
+    LOCAL_LAUNCH_BED_HOLDERS
+        .iter()
+        .find(|(p, _)| *p == name)
+        .map(|(_, f)| *f)
+}
 
 /// SEAM-16 §3.21 "Local development launch" (SEAM-01 §3.6, 1.0): `SpawnPlan::local_dev` runs a worker with no
 /// namespace, mount, uid map or cgroup, so it is compiled only into nv-stx-plugin. No package but nv-stx-plugin
 /// enables `nv-stx-extension/local-launch`, on a normal or build edge or through a feature forward (`<dep>/…` or
 /// `<dep>?/…`, any dependency key), and no other feature of `nv-stx-extension` chains to it (the services enable
-/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. One exception (WP-D1-07
-/// task 2 t2b): nv-stx-storage may forward it from a feature whose closure includes `bed-config-source` (its
-/// `dev-worker`, the supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
+/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. The exceptions
+/// ([`LOCAL_LAUNCH_BED_HOLDERS`]): nv-stx-storage may forward it from a feature whose closure includes
+/// `bed-config-source`, and nv-stx-lb from one whose closure includes `bed-file-identity` (each its `dev-worker`, the
+/// supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
 fn check_local_launch_confined(ws: &Workspace) -> Findings {
     let mut f = Findings::default();
     let forwards = |v: &str| {
@@ -1858,29 +1871,35 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
         }
         for (feat, vals) in &p.features {
             if vals.iter().any(|v| forwards(v)) {
-                let bed_only = p.name == LOCAL_LAUNCH_BED_HOLDER
-                    && feat != "default"
-                    && feat != "generic"
-                    && feature_closure(p, feat).contains(DEV_GATE_BED_FEATURE);
+                let bed_only = local_launch_bed_feature(&p.name).is_some_and(|bed| {
+                    feat != "default" && feat != "generic" && feature_closure(p, feat).contains(bed)
+                });
                 if !bed_only {
                     f.err(format!(
                         "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
-                         {LOCAL_LAUNCH_HOLDER} may, and {LOCAL_LAUNCH_BED_HOLDER} from a {DEV_GATE_BED_FEATURE} \
-                         feature",
-                        p.name
+                         {LOCAL_LAUNCH_HOLDER} may, and a bed holder ({}) from its bed feature",
+                        p.name,
+                        LOCAL_LAUNCH_BED_HOLDERS
+                            .iter()
+                            .map(|(p, b)| format!("{p}: {b}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
             }
         }
     }
-    // the bed holder's release sets never reach the forward through another feature
-    if let Some(p) = ws.pkgs.get(LOCAL_LAUNCH_BED_HOLDER) {
+    // a bed holder's release sets never reach the forward through another feature
+    for (holder, _) in LOCAL_LAUNCH_BED_HOLDERS {
+        let Some(p) = ws.pkgs.get(*holder) else {
+            continue;
+        };
         for root in ["default", "generic"] {
             if p.features.contains_key(root) && feature_closure(p, root).iter().any(|v| forwards(v))
             {
                 f.err(format!(
-                    "SEAM-16 §3.21: {LOCAL_LAUNCH_BED_HOLDER}'s `{root}` feature set enables \
-                     nv-stx-extension/{LOCAL_LAUNCH}; the local-development launch stays out of every release graph"
+                    "SEAM-16 §3.21: {holder}'s `{root}` feature set enables nv-stx-extension/{LOCAL_LAUNCH}; the \
+                     local-development launch stays out of every release graph"
                 ));
             }
         }
@@ -7043,11 +7062,54 @@ mod tests {
             f.has("SEAM-16 §3.21: nv-stx-storage's `default` feature set enables"),
             "{f:?}"
         );
-        let mut lb = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
-        lb.name = "nv-stx-lb".into();
-        let f = check_local_launch_confined(&ws(vec![lb]));
+        // S2.7 (SEAM-16 OD-EXT-04 (a)): lb is a bed holder too, from a feature whose closure reaches bed-file-identity
+        let bed_lb = |feat: &str, vals: &[&str]| {
+            let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+            p.features.insert("bed-file-identity".into(), vec![]);
+            p.features
+                .insert(feat.into(), vals.iter().map(|v| (*v).into()).collect());
+            p
+        };
+        // PRESERVE: lb's dev-worker, through bed-file-identity
+        let ok = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        assert!(check_local_launch_confined(&ws(vec![ok])).ok());
+        // DENY: an lb feature that does not reach its bed feature, and lb's `default` naming it
+        for (feat, vals) in [
+            ("dev-worker", vec!["nv-stx-extension/local-launch"]),
+            (
+                "default",
+                vec!["bed-file-identity", "nv-stx-extension/local-launch"],
+            ),
+        ] {
+            let f = check_local_launch_confined(&ws(vec![bed_lb(feat, &vals)]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-lb feature `{feat}` enables"
+                )),
+                "{feat}: {f:?}"
+            );
+        }
+        let mut reach = bed_lb(
+            "dev-worker",
+            &["bed-file-identity", "nv-stx-extension/local-launch"],
+        );
+        reach
+            .features
+            .insert("generic".into(), vec!["dev-worker".into()]);
+        let f = check_local_launch_confined(&ws(vec![reach]));
         assert!(
-            f.has("SEAM-16 §3.21: nv-stx-lb feature `dev-worker` enables"),
+            f.has("SEAM-16 §3.21: nv-stx-lb's `generic` feature set enables"),
+            "{f:?}"
+        );
+        // DENY: a service that is no bed holder, with storage's shape
+        let mut kms = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        kms.name = "nv-stx-kms".into();
+        let f = check_local_launch_confined(&ws(vec![kms]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-kms feature `dev-worker` enables"),
             "{f:?}"
         );
         // DENY: nv-stx-extension's own `full` chaining to it
@@ -8993,16 +9055,112 @@ mod tests {
         assert!(f.has("kernel feature object"));
     }
 
-    /// A temporary package directory with `files` written (path relative to it, text).
-    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-23-g-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+    /// A temporary package directory with `files` written (path relative to it, text). The package is `pkg/` inside a
+    /// directory of this run's own, so its parent (where a test puts an out-of-package target such as `elsewhere.rs`)
+    /// is private to the run: never the shared temp root, where another lane's run on the same builder could write or
+    /// delete the same name mid-test.
+    fn pkg_dir(tag: &str, files: &[(&str, &str)]) -> PkgDir {
+        let root = RunDir::new(&format!("nvstx-ct-ws-23-g-{tag}"));
+        let path = root.0.join("pkg");
         for (rel, text) in files {
-            let p = d.join(rel);
+            let p = path.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, text).unwrap();
         }
-        d
+        PkgDir { _root: root, path }
+    }
+
+    /// A directory this run created (`create_dir`, which fails on an existing path, so it is never another run's) and
+    /// the only path it ever removes: on drop, its own stored path, never one derived from a parent.
+    struct RunDir(PathBuf);
+
+    /// The suffix counter of [`RunDir::new`] (one per process).
+    static RUN_DIR_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    impl RunDir {
+        /// A fresh directory under the temp root. A leftover of an earlier process with the same pid (pid wrap on a
+        /// long-lived builder /tmp) is never adopted or removed: the next suffix is tried, up to 64 times, then it fails.
+        fn new(prefix: &str) -> RunDir {
+            for _ in 0..64 {
+                let n = RUN_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let p = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return RunDir(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", p.display()),
+                }
+            }
+            panic!(
+                "no free {prefix}-{}-<n> under the temp root in 64 tries",
+                std::process::id()
+            )
+        }
+
+        fn create(p: PathBuf) -> RunDir {
+            std::fs::create_dir(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            RunDir(p)
+        }
+    }
+
+    impl Drop for RunDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A `pkg_dir` package: `pkg/` inside its own `RunDir`, removed with it.
+    struct PkgDir {
+        _root: RunDir,
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for PkgDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl PkgDir {
+        /// The package path for a caller that keeps it past this value (stored in a `Pkg`): the run directory is then
+        /// left in place (still private to the run, never the temp root), as these callers did before.
+        fn keep(self) -> PathBuf {
+            std::mem::ManuallyDrop::new(self).path.clone()
+        }
+    }
+
+    impl AsRef<Path> for PkgDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    /// A leftover directory with the next suffix (an earlier process with the same pid) is skipped, neither adopted
+    /// nor removed, and `new` still returns a fresh directory (review M1 of #1904).
+    #[test]
+    fn ct_ws_23_run_dir_skips_a_leftover_name() {
+        let prefix = "nvstx-ct-ws-23-g-wrap";
+        let next = RUN_DIR_N.load(std::sync::atomic::Ordering::Relaxed);
+        // the leftovers are this test's own directories (create, never adopt), removed by their own drop
+        let leftovers: Vec<RunDir> = (next..next + 4)
+            .map(|n| {
+                RunDir::create(
+                    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id())),
+                )
+            })
+            .collect();
+        let fresh = RunDir::new(prefix);
+        assert!(fresh.0.is_dir());
+        assert!(leftovers.iter().all(|l| l.0 != fresh.0 && l.0.is_dir()));
+    }
+
+    /// DENY: a `RunDir` never adopts an existing directory, the shared temp root included: creating one there panics
+    /// before a `RunDir` exists, so nothing is owned and nothing is removed.
+    #[test]
+    #[should_panic(expected = "File exists")]
+    fn ct_ws_23_run_dir_never_adopts_an_existing_directory() {
+        // ManuallyDrop: even if creation ever succeeded, this RunDir must never drop and remove the temp root
+        let _never_dropped = std::mem::ManuallyDrop::new(RunDir::create(std::env::temp_dir()));
     }
 
     /// What `check-layers` reports for `entry` of a package at `dir` (SEAM-01 0.43): the follow refusals plus the
@@ -9084,8 +9242,37 @@ mod tests {
             let e = scan_with_includes(&d, entry, true);
             assert!(e.iter().any(|x| x.contains(needle)), "{entry}: {e:?}");
         }
-        let _ = std::fs::remove_file(&elsewhere);
-        let _ = std::fs::remove_dir_all(&d);
+        // `d`'s RunDir removes the package and `elsewhere.rs` with it on drop
+    }
+
+    /// The out-of-package target of CT-WS-23 is private to the run. Two lanes' runs share one builder and one temp
+    /// root, and the target once sat at `<temp root>/elsewhere.rs`, where another run's cleanup deleted it mid-test
+    /// (the refusal then read "names no readable file"). Deleting that shared name, as another run does, must leave
+    /// this run's target and its "reaches outside the package" refusal untouched.
+    #[test]
+    fn ct_ws_23_out_of_package_target_is_private_to_the_run() {
+        let d = pkg_dir(
+            "private",
+            &[(
+                "src/outside.rs",
+                "#[path = \"../../elsewhere.rs\"]\nmod m;\n",
+            )],
+        );
+        let parent = d.parent().unwrap();
+        assert_ne!(
+            parent,
+            std::env::temp_dir().as_path(),
+            "the package's parent is the shared temp root"
+        );
+        let elsewhere = parent.join("elsewhere.rs");
+        // never the shared name another lane's run writes and deletes (this test touches nothing outside its RunDir)
+        assert_ne!(elsewhere, std::env::temp_dir().join("elsewhere.rs"));
+        std::fs::write(&elsewhere, "fn clean() {}\n").unwrap();
+        let e = scan_with_includes(&d, "src/outside.rs", true);
+        assert!(
+            e.iter().any(|x| x.contains("reaches outside the package")),
+            "{e:?}"
+        );
     }
 
     /// PRESERVE: a clean included file, an out-of-package `#[path]` from test code, `include_str!` of text naming the
@@ -11229,7 +11416,7 @@ mod tests {
                 walked.push((rel, text));
             }
         }
-        (d, walked)
+        (d.keep(), walked)
     }
 
     /// The CT-WS-64 finding text for `at` (from the repository root), as `proc_self_reader_findings` writes it.
@@ -11774,7 +11961,7 @@ mod tests {
     /// (`test_pkg` has no source directory; plan-check L5).
     fn src_pkg(name: &str, tag: &str, files: &[(&str, &str)]) -> Pkg {
         let mut p = test_pkg(name, meta(None), &[]);
-        p.dir = pkg_dir(&format!("ws63-{tag}"), files);
+        p.dir = pkg_dir(&format!("ws63-{tag}"), files).keep();
         p
     }
 
@@ -12252,7 +12439,7 @@ mod tests {
             "nv-stx-verifier",
             include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
         );
-        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]);
+        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]).keep();
         let topology = src_pkg(
             "nv-stx-topology",
             "p-topology",

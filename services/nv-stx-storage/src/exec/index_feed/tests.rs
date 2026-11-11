@@ -35,6 +35,7 @@ fn emitted(mem: &Mem, p: u16, order: u64, class: EventClass, data: Vec<u8>) {
         event: id,
     };
     let e = OutboxEvent {
+        bytes_through: None,
         id: id.as_bytes().to_vec(),
         r#type: event_type(class),
         time_ns: 1,
@@ -217,7 +218,7 @@ fn s42d_the_watermark_is_behind_until_the_consumer_runs_then_names_the_partition
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     // before the consumer runs: no definition, no entry
     assert!(definition(&mem, &c).is_none());
     assert!(entry_rows(&mem).is_empty());
@@ -299,7 +300,7 @@ fn s42d_no_content_type_a_gone_version_and_a_bad_payload_advance_with_no_entry()
         committed(b"gone", 0x32),
     );
     emitted(&mem, P, 3, EventClass::ObjectCommitted, vec![0xFF; 3]);
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let run = block_on(f.run_once(&mem));
     assert_eq!((run.indexed, run.pages, run.failed), (0, 1, 0));
@@ -323,7 +324,7 @@ fn s42d_a_partition_longer_than_a_page_drains_in_one_run() {
         );
     }
     version(&mem, &c, b"k7", 0x41, b"text/csv");
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let _ = mem.counts();
     let run = block_on(f.run_once(&mem));
@@ -337,7 +338,7 @@ fn s42d_a_partition_longer_than_a_page_drains_in_one_run() {
 #[test]
 fn s42d_a_publish_that_may_have_committed_queues_its_namespace() {
     let (mem, c) = (Mem::default(), ctx());
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     let _ = block_on(f.run_once(&mem));
     version(&mem, &c, b"lost", 0x51, b"text/plain");
@@ -365,7 +366,7 @@ fn s42d_a_publish_that_may_have_committed_queues_its_namespace() {
 #[test]
 fn s42d_first_sight_is_building_and_a_stored_ready_state_is_kept() {
     let (mem, c) = (Mem::default(), ctx());
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     version(&mem, &c, b"k1", 0x21, b"text/plain");
     emitted(
         &mem,
@@ -433,7 +434,7 @@ fn s42d_the_backfill_indexes_objects_without_events_then_marks_the_definition_re
         EventClass::ObjectCommitted,
         committed(b"k1", 0x21),
     );
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     block_on(f.run_once(&mem));
     // the consumer alone: Building, only k1's entry
@@ -535,7 +536,7 @@ fn s42d_an_interrupted_backfill_resumes_from_its_stored_position_in_a_fresh_feed
         .unwrap()
         .retain(|k, _| read_header(k).unwrap().0.record_family != FAMILY_INDEX_ENTRY);
     // a fresh process: one PUT notes the namespace (no event names the bucket)
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     f.committed(&c, bucket(), P);
     block_on(f.run_once(&mem));
     let run = block_on(f.backfill_once(&mem));
@@ -563,7 +564,7 @@ fn s42d_a_building_definition_no_page_names_is_backfilled_after_the_first_drain(
     let (mem, c) = (Mem::default(), ctx());
     let objects = objects_without_events(&mem, &c, 3);
     store_definition(&mem, &c, &building_at(b""));
-    let f = IndexFeed::default();
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
     // nothing queued before a drain of the namespace
     assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
     f.committed(&c, bucket(), P);
@@ -618,4 +619,65 @@ fn s42d_ready_clears_the_stored_backfill_position() {
         }
     ));
     assert_eq!(mem.counts().1, 0, "no commit");
+}
+
+/// WP-D3-02 task 2: the first page registers the index consumer for `object.committed` only, and that stored
+/// registration, not the feed's code, bounds every later read. DENY: with the row's registration replaced by another
+/// class set, an `object.committed` event is never served, so nothing is indexed (the cursor still passes it, as a
+/// class-filter skip). ALLOW: under its own registration, the event is indexed.
+#[test]
+fn s42_the_stored_registration_bounds_the_index_consumers_reads() {
+    let (mem, c) = (Mem::default(), ctx());
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"a", 0x41),
+    );
+    version(&mem, &c, b"a", 0x41, b"text/csv");
+    let f = IndexFeed::new(crate::stamp::tests::ANY);
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.indexed, run.failed), (1, 0), "ALLOW: indexed");
+    let ck = OutboxConsumerKey {
+        consumer_id: CONSUMER.into(),
+        partition: P,
+    };
+    let row = mem.get::<OutboxConsumer>(&scope(&c), &ck).unwrap();
+    assert_eq!(row.class_filter, vec!["object.committed".to_string()]);
+    // the stored registration is replaced by another class set
+    block_on(async {
+        let s = scope(&c);
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        t.put(
+            &ck,
+            &OutboxConsumer {
+                class_filter: vec!["metering.evidence".into()],
+                ..row.clone()
+            },
+        )
+        .unwrap();
+        commit_index(t, bucket()).await.unwrap();
+    });
+    emitted(
+        &mem,
+        P,
+        2,
+        EventClass::ObjectCommitted,
+        committed(b"b", 0x42),
+    );
+    version(&mem, &c, b"b", 0x42, b"text/csv");
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.indexed, run.failed), (0, 0), "DENY: never served");
+    assert_eq!(entry_rows(&mem).len(), 1);
+    assert_eq!(
+        acked(&mem, &c),
+        2,
+        "the skipped event is passed, never a gap"
+    );
 }

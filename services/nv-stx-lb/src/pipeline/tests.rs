@@ -45,6 +45,8 @@ use crate::session::tests::acceptor::{Script, StorageId};
 use crate::session::tests::{case, with_streams};
 
 // S4.6 tagging slice 2: its own file, a child of this module so it reuses these helpers
+#[path = "legal_hold_tests.rs"]
+mod legal_hold_tests;
 #[path = "tag_write_tests.rs"]
 mod tag_write_tests;
 
@@ -273,7 +275,9 @@ fn pipeline_clocked(
         exec: None,
         direct: None,
         direct_read: None,
+        gate: None,
         stage: super::stage::LbStage::default(),
+        metering: None,
         warns: &super::warn_gate::PRE_AUTH,
         probe: Probe::default(),
     }
@@ -283,6 +287,8 @@ fn script(s: &StorageId, d: &Arc<Double>) -> Script {
     let d = Arc::clone(d);
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
+    // S4.6 slice 3b: a storage before slice 3b offers no bit 21
+    sc.list_versions = !d.no_list_versions;
     sc.responder = Some(Arc::new(
         move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
             d.record_envelope(&seen.request_id, &seen.trace);
@@ -1372,6 +1378,7 @@ fn list_answer(
                 logical_length: 5,
                 etag: double::PLAN_ETAG.as_bytes().to_vec(),
                 last_modified_ms: 1_762_000_000_000,
+                version: None,
             })
             .collect(),
         common_prefixes: prefixes.iter().map(|p| p.as_bytes().to_vec()).collect(),
@@ -3009,11 +3016,10 @@ fn get_bucket_versioning_is_unversioned_for_the_owner_and_never_reaches_another_
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
-/// The unversioned answers (#1043's review): GetBucketVersioning answers unversioned and ListObjectVersions lists each
-/// key's one head as its null, latest version only because no bucket can be versioned. S4.6 slice 1 serves
-/// PutBucketVersioning through storage, whose version-lifecycle provider decides, so the condition moved there: no
-/// build installs a provider, the tripwire `exec::versioning::tests::the_default_build_answers_501_not_installed` fails
-/// once one does, and both answers must then read the bucket's versioning state first.
+/// The versioning answers (#1043's review): all three operations are served. Since S4.6 slice 2 both reads take the
+/// bucket's versioning state from the policy answer (field 7) and no longer assume Unversioned: GetBucketVersioning
+/// renders it, and ListObjectVersions lists heads only for an Unversioned bucket and is 501 otherwise
+/// (`get_bucket_versioning_reads_the_state_and_list_versions_fails_closed_on_a_versioned_bucket`) until slice 3.
 #[test]
 fn versioning_is_answered_unversioned_only_while_storage_installs_no_versioning_provider() {
     assert!(SERVED.contains(&S3OperationId::GetBucketVersioning));
@@ -3190,6 +3196,141 @@ fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
     let (a, d) = one("p-head-owner-ok", world().serving_plan(), own);
     assert_head_served(&a, "PRESERVE the owner's HEAD");
     assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
+}
+
+/// The warp-mixed fix (XO and the SEAM-07 owner, 10 November 2026), through the pipeline, carried over S4.6 slice 3a
+/// (#1620 supersedes #1705's interim 501s; XO ruling, 10 November 2026).
+/// ALLOW: the owner's `HEAD ?versionId=null` is served (200, the plan's length and ETag), and its ResolveRead names
+/// `Null` (a plain HEAD names `Current`). DENY: a non-owner gets 403 before any ResolveRead, decided as
+/// `s3:GetObjectVersion`. When CP-019 finds no null version, its concealed answer is a 404, never the current version
+/// served instead. `Null`, `NULL` and an empty value are bad version-id text: 400 `DM_INVALID_ID` at parse, with no
+/// ResolveRead.
+#[test]
+fn a_head_of_the_null_version_is_served_and_bad_version_text_is_refused() {
+    let null = |m, q, key, secret| signed_query_at(m, NAME, "/own/k", q, &[], key, secret, 0);
+    let (a, d) = one(
+        "p-head-null",
+        world().serving_plan(),
+        null("HEAD", "versionId=null", OWNER_KEY, SECRET),
+    );
+    // the header renders the plan's `public_version` (the double's golden plan is a Versioned version); CP-019 answers
+    // none for the null version (`a_null_selector_on_a_legacy_head_resolves_only_on_a_never_versioned_bucket`)
+    assert_head_served(&a, "ALLOW the owner's HEAD of versionId=null");
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Null]
+    );
+    let (_, d) = one(
+        "p-head-current",
+        world().serving_plan(),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Current],
+        "PRESERVE a plain HEAD names the current version"
+    );
+
+    let (a, d) = one(
+        "p-head-null-other",
+        world().serving_plan(),
+        null("HEAD", "versionId=null", OTHER_KEY, OTHER_SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.code, a.head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY a non-owner's HEAD of versionId=null"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0);
+
+    let mut no_null = world().serving_plan();
+    no_null.resolve_refusals = vec![(0, err::ERR_CONCEALED_NOT_FOUND)];
+    let (a, _) = one(
+        "p-head-null-absent",
+        no_null,
+        null("HEAD", "versionId=null", OWNER_KEY, SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.code, a.head_only),
+        (404, err::ERR_CONCEALED_NOT_FOUND.into(), true),
+        "DENY no null version: the concealed 404, never the current version"
+    );
+
+    for q in ["versionId=Null", "versionId=NULL", "versionId="] {
+        let (a, d) = one(
+            "p-null-spelling",
+            world().serving_plan(),
+            null("HEAD", q, OWNER_KEY, SECRET),
+        );
+        assert_eq!(
+            (a.response.status, a.code),
+            (400, nv_stx_errors::dm::DM_INVALID_ID.into()),
+            "DENY HEAD {q}: bad version-id text"
+        );
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "HEAD {q}");
+    }
+    // a GET with bad text is never read as the current version either. This harness has no EXEC pool, so the GET stops
+    // at the not-ready gate (503) before its relay reads the text; cp-021's
+    // `a_version_id_classifies_a_get_head_or_delete_and_bad_text_is_refused` pins the GET's 400
+    for q in ["versionId=NULL", "versionId="] {
+        let (a, d) = one(
+            "p-null-spelling-get",
+            world().serving_plan(),
+            null("GET", q, OWNER_KEY, SECRET),
+        );
+        assert_ne!(a.response.status, 200, "DENY GET {q}");
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "GET {q}");
+    }
+}
+
+/// The action and the refusal mapping of the null version, and (b) the PUT answer's version header.
+/// - `versionId=null` on a GET or HEAD is `s3:GetObjectVersion` (AWS); without it, and on every other operation, the
+///   action is unchanged.
+/// - A `Null` resolve's `ERR_FEATURE_DISABLED` is `S3_OPERATION_UNSUPPORTED`; a `Current` resolve's, and every other
+///   code, is unchanged.
+/// - A PUT answer naming no version (storage's answer for a never-versioned bucket) has no `x-amz-version-id`; one
+///   naming `null` (a versioned or suspended bucket) still has it.
+#[test]
+fn the_null_versions_action_refusal_and_put_header() {
+    use nv_stx_s3::adapter::{S3ProtocolAdapter as _, SuccessOutcome};
+    use nv_stx_types::PublicVersionSelector as V;
+    for op in [S3OperationId::GetObject, S3OperationId::HeadObject] {
+        assert_eq!(authz::action_for(op, true), Some("s3:GetObjectVersion"));
+        assert_eq!(authz::action_for(op, false), Some("s3:GetObject"));
+    }
+    assert_eq!(
+        authz::action_for(S3OperationId::PutObject, true),
+        Some("s3:PutObject")
+    );
+    let s3 = nv_stx_errors::s3::S3_OPERATION_UNSUPPORTED;
+    assert_eq!(
+        super::relay::null_refusal(V::Null, err::ERR_FEATURE_DISABLED),
+        s3
+    );
+    assert_eq!(
+        super::relay::null_refusal(V::Current, err::ERR_FEATURE_DISABLED),
+        err::ERR_FEATURE_DISABLED
+    );
+    for c in [err::ERR_CONCEALED_NOT_FOUND, auz::AUZ_POLICY_CHANGED] {
+        assert_eq!(super::relay::null_refusal(V::Null, c), c);
+    }
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let rid = mint();
+    let put = |v: &[u8]| {
+        adapter.render_success(
+            SuccessOutcome::PutObject {
+                etag: b"\"e\"",
+                version_id: Some(v),
+            },
+            &rid,
+        )
+    };
+    assert_eq!(put(b"").header("x-amz-version-id"), None, "never versioned");
+    assert_eq!(
+        put(b"null").header("x-amz-version-id"),
+        Some("null"),
+        "PRESERVE a versioned or suspended bucket"
+    );
 }
 
 /// D37 policy cache, PRESERVE: repeated GetObject/HeadObject decisions reuse read #2's answer. Three owner HEADs on
@@ -5167,6 +5308,9 @@ struct PutSeen {
     /// `PutTarget` fields 5 and 6 as storage received them: the content type, and (name, value) in wire order.
     content_type: Vec<u8>,
     user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    /// S4.6 slice 3: `PutTarget.lock_token` and the `Dispatch` capability's bytes, as storage received them.
+    lock_token: Vec<u8>,
+    capability: Vec<u8>,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -5228,6 +5372,8 @@ fn put_script(
                             .iter()
                             .map(|e| (e.name.clone(), e.value.clone()))
                             .collect(),
+                        lock_token: t.lock_token.clone(),
+                        capability: x.capability.clone(),
                     });
                     let (status, code) = refusals
                         .get(n)
@@ -5262,6 +5408,18 @@ fn put_through_storage(
     lbs: usize,
     reqs: Vec<(usize, Vec<u8>)>,
 ) -> (Vec<Answer>, Vec<PutSeen>, Vec<u8>, Arc<Double>) {
+    put_through_gated_storage(tag, d, refusals, lbs, None, reqs)
+}
+
+/// [`put_through_storage`] with every pipeline's `put.admit` gate set to `gate` (S2.7).
+fn put_through_gated_storage(
+    tag: &str,
+    d: Double,
+    refusals: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
+    lbs: usize,
+    gate: Option<Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
+    reqs: Vec<(usize, Vec<u8>)>,
+) -> (Vec<Answer>, Vec<PutSeen>, Vec<u8>, Arc<Double>) {
     let d = Arc::new(d);
     let seen: Arc<std::sync::Mutex<Vec<PutSeen>>> = Arc::default();
     let (c, storage) = case(tag);
@@ -5277,6 +5435,7 @@ fn put_through_storage(
                 .map(|_| {
                     let mut p = pipeline(directory(NAME), true, client.clone());
                     p.exec = pool.clone();
+                    p.gate = gate.clone();
                     p
                 })
                 .collect();
@@ -5492,6 +5651,279 @@ fn a_put_carries_its_content_type_and_user_metadata_and_over_bound_metadata_is_n
     );
     assert!(seen[1].content_type.is_empty() && seen[1].user_metadata.is_empty());
     assert_refused(&a[2], 400, "MetadataTooLarge", "DENY: over 2,048 bytes");
+}
+
+/// A sealed SEAM-06 §3.8 writer-lock token for bucket `[0x0B; 16]` of namespace (T, `ns`) under the pipeline's
+/// cluster `[0x5C; 16]`. The lb never opens it, so the key is arbitrary.
+fn sealed_lock_token(ns: [u8; 16]) -> nv_stx_locks::token::LockToken {
+    use nv_stx_locks::token::{LockTokenHeader, LockTokenPayload, seal};
+    use nv_stx_types::generation::{FencingCounter, LockTokenKeyGeneration, NamespaceEpoch};
+    let header = LockTokenHeader {
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
+        scope: NamespaceScope {
+            tenant: TenantId::from_bytes(T).unwrap(),
+            namespace: NamespaceId::from_bytes(ns).unwrap(),
+        },
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x0B; 16]).unwrap(),
+        scope_generation: NamespaceEpoch::new(1).unwrap(),
+        expires_at_ms: NonZeroU64::MAX,
+        sealing_key_id: LockTokenKeyGeneration::new(1).unwrap(),
+    };
+    let payload = LockTokenPayload {
+        workflow: true,
+        identity_digest: [0x1D; 32],
+        namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        fencing_counter: FencingCounter::new(4).unwrap(),
+        lock_session_id: nv_stx_types::id::LockSessionId::from_bytes([0x5E; 16]).unwrap(),
+        owner_principal_id: PrincipalId::from_bytes(OWNER).unwrap(),
+        issued_at_ms: 0,
+    };
+    seal(
+        &header,
+        &payload,
+        &[0x42; 32],
+        [0x3B; nv_stx_types::token::NONCE_LEN],
+    )
+    .unwrap()
+}
+
+/// S4.6 slice 3, the lb's half of the holder's own PutObject under its lock (`put_lock`, the oracle being
+/// `IoCapabilityFields`' own decoder and `lock_token_fp` over the sealed bytes). ALLOW: a token of the endpoint's
+/// namespace gives its 210 bytes and io `IoCapabilityFields { Some(lock_token_fp(bytes)) }`. PRESERVE: no token gives
+/// neither (io stays `None`). DENY: a token of another namespace, of another cluster, and text that is not a token are
+/// each the one `LK_TOKEN_INVALID`.
+#[test]
+fn put_lock_names_the_forwarded_token_in_io_and_refuses_a_foreign_one() {
+    use nv_stx_types::Cbe as _;
+    use nv_stx_types::io_capability::IoCapabilityFields;
+    let cluster = nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap();
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes(T).unwrap(),
+        namespace: NamespaceId::from_bytes(A).unwrap(),
+    };
+    let token = sealed_lock_token(A);
+    let (bytes, io) = super::relay::put_lock(Some(&token.to_text()), cluster, &scope).unwrap();
+    assert_eq!(
+        bytes.as_deref().map(Vec::as_slice),
+        Some(&token.as_bytes()[..])
+    );
+    let io = IoCapabilityFields::from_cbe_slice(&io.unwrap()).unwrap();
+    assert_eq!(
+        io.lock_token_fp,
+        Some(nv_stx_locks::token::lock_token_fp(token.as_bytes()))
+    );
+    let (none, no_io) = super::relay::put_lock(None, cluster, &scope).unwrap();
+    assert!(none.is_none() && no_io.is_none());
+    let other_cluster = nv_stx_types::id::ClusterId::from_bytes([0x5D; 16]).unwrap();
+    for (what, text, cluster) in [
+        ("another namespace", sealed_lock_token(B).to_text(), cluster),
+        ("another cluster", token.to_text(), other_cluster),
+        ("not a token", "AAAA".to_owned(), cluster),
+    ] {
+        let e = super::relay::put_lock(Some(&text), cluster, &scope).unwrap_err();
+        assert_eq!(
+            e.error().code(),
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+            "{what}"
+        );
+    }
+}
+
+/// S4.6 slice 3 through the pipeline and a scripted storage. ALLOW: the owner's PutObject presenting its signed
+/// `x-nv-stx-lock-token` is dispatched with the token's 210 bytes in `PutTarget.lock_token`, and the capability carries
+/// the io bytes naming its `lock_token_fp` (found as the length-prefixed `IoCapabilityFields` in the token: the oracle
+/// is the fingerprint of the bytes sealed here). PRESERVE: a PUT without one carries an empty field and no io. DENY: a
+/// token of another namespace is `400 InvalidArgument` (`LK_TOKEN_INVALID`) and is never dispatched.
+#[test]
+fn the_holders_put_carries_its_token_and_the_io_fingerprint() {
+    use nv_stx_types::Cbe as _;
+    use nv_stx_types::io_capability::IoCapabilityFields;
+    let token = sealed_lock_token(A);
+    let with = signed(
+        "PUT",
+        "/own/k",
+        &[
+            ("content-length", "5"),
+            ("expect", "100-continue"),
+            ("x-nv-stx-lock-token", &token.to_text()),
+        ],
+    );
+    let foreign = signed(
+        "PUT",
+        "/own/k",
+        &[
+            ("content-length", "5"),
+            ("expect", "100-continue"),
+            ("x-nv-stx-lock-token", &sealed_lock_token(B).to_text()),
+        ],
+    );
+    let (a, seen, _, _) = put_through_storage(
+        "p-put-lock",
+        world(),
+        vec![ENDED, ENDED],
+        1,
+        vec![(0, with), (0, expect_put("plain")), (0, foreign)],
+    );
+    assert_eq!(a[0].code, err::ERR_UNSUPPORTED, "ALLOW: dispatched");
+    assert_eq!(a[1].code, err::ERR_UNSUPPORTED, "PRESERVE: dispatched");
+    assert_eq!(
+        seen.len(),
+        2,
+        "DENY: the foreign token was never dispatched"
+    );
+    assert_eq!(seen[0].lock_token, token.as_bytes().to_vec());
+    let io = IoCapabilityFields {
+        lock_token_fp: Some(nv_stx_locks::token::lock_token_fp(token.as_bytes())),
+    }
+    .to_cbe_vec();
+    let mut prefixed = u16::try_from(io.len()).unwrap().to_be_bytes().to_vec();
+    prefixed.extend_from_slice(&io);
+    let holds = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    assert!(
+        holds(&seen[0].capability, &prefixed),
+        "ALLOW: io names the fingerprint"
+    );
+    assert!(seen[1].lock_token.is_empty(), "PRESERVE: no token");
+    assert!(
+        !holds(&seen[1].capability, &io[..4]),
+        "PRESERVE: no io struct in the token"
+    );
+    assert_refused(&a[2], 400, "InvalidArgument", "a foreign namespace's token");
+    assert_eq!(a[2].code, nv_stx_errors::lk::LK_TOKEN_INVALID);
+}
+
+/// S2.7: a `put.admit` gate answering from a script, one answer per call, recording what it was shown.
+type GateSeen = (Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+
+struct ScriptedGate {
+    answers: std::sync::Mutex<
+        std::collections::VecDeque<
+            Result<
+                nv_stx_extension_api::hooks::GateOutcome,
+                nv_stx_extension_api::errors::ExtError,
+            >,
+        >,
+    >,
+    seen: std::sync::Mutex<Vec<GateSeen>>,
+}
+
+impl nv_stx_extension_api::dispatch::HookDispatcher for ScriptedGate {
+    fn plan(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        _: nv_stx_extension_api::plan::PlanOperation,
+    ) -> Result<nv_stx_extension_api::plan::PlanRef, nv_stx_extension_api::errors::ExtError> {
+        Ok(nv_stx_extension_api::plan::PlanRef::Empty)
+    }
+
+    fn metadata_gate(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        hook: nv_stx_extension_api::hooks::HookId,
+        input: nv_stx_extension_api::dispatch::MetadataView<'_>,
+        _: Duration,
+    ) -> Result<nv_stx_extension_api::hooks::GateOutcome, nv_stx_extension_api::errors::ExtError>
+    {
+        assert_eq!(
+            Some(hook),
+            nv_stx_extension_api::hooks::HookId::from_name("put.admit")
+        );
+        self.seen.lock().unwrap().push((
+            input.content_type.to_vec(),
+            input
+                .user_metadata
+                .iter()
+                .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                .collect(),
+        ));
+        self.answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("harness: one scripted answer per put.admit")
+    }
+}
+
+/// S2.7 (SEAM-16 INV-EXT-18, INV-EXT-39, OD-EXT-04 (a)): the lb's `put.admit` gate runs on a PutObject's metadata
+/// before its Dispatch, its `100 Continue` and its body.
+/// - ALLOW: `Continue` dispatches the PUT, and the gate saw its `Content-Type` and `x-amz-meta-*` (sorted).
+/// - DENY: a veto is 403 AccessDenied (`EXT_HOOK_DENIED`), a crashed worker its own `EXT_WORKER_CRASHED` and an
+///   outcome the lb cannot apply (`Restrict`) a veto; none reaches storage or sends `100 Continue`.
+/// - PRESERVE: with no gate (the zero-plugin host) every other PUT test here dispatches unchanged.
+#[test]
+fn the_put_admit_gate_runs_before_the_dispatch_and_a_veto_or_failure_never_reaches_storage() {
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome};
+    let gate = Arc::new(ScriptedGate {
+        answers: std::sync::Mutex::new(
+            [
+                Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("dataset ds-1 is closed"),
+                }),
+                Err(ExtError::WorkerCrashed),
+                Ok(GateOutcome::Restrict {
+                    restriction: BoundedReason::new("narrowed"),
+                }),
+                Ok(GateOutcome::Continue),
+            ]
+            .into(),
+        ),
+        seen: std::sync::Mutex::default(),
+    });
+    let meta = |key: &str| {
+        signed(
+            "PUT",
+            &format!("/own/{key}"),
+            &[
+                ("content-length", "5"),
+                ("expect", "100-continue"),
+                ("content-type", "text/csv"),
+                ("x-amz-meta-zeta", "last"),
+                ("x-amz-meta-Dataset-Id", "ds-1"),
+            ],
+        )
+    };
+    let (a, seen, written, _) = put_through_gated_storage(
+        "p-put-admit",
+        world(),
+        vec![ENDED],
+        1,
+        Some(Arc::clone(&gate) as Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>),
+        vec![
+            (0, meta("veto")),
+            (0, meta("crash")),
+            (0, meta("restrict")),
+            (0, meta("pass")),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a put.admit veto");
+    assert_eq!(a[0].code, nv_stx_errors::ext::EXT_HOOK_DENIED);
+    assert_eq!(
+        a[1].code,
+        nv_stx_errors::ext::EXT_WORKER_CRASHED,
+        "DENY: a crashed worker keeps its cause and is never a pass"
+    );
+    assert_eq!(
+        a[2].code,
+        nv_stx_errors::ext::EXT_HOOK_DENIED,
+        "DENY: a restriction the lb cannot apply"
+    );
+    assert_eq!(a[3].code, err::ERR_UNSUPPORTED, "ALLOW: dispatched");
+    assert_eq!(seen.len(), 1, "only the Continue PUT reached storage");
+    assert!(
+        !String::from_utf8_lossy(&written).contains("100 Continue"),
+        "no refused PUT sent 100 Continue"
+    );
+    let shown = gate.seen.lock().unwrap().clone();
+    assert_eq!(shown.len(), 4, "every PUT ran put.admit once");
+    assert_eq!(shown[3].0, b"text/csv");
+    assert_eq!(
+        shown[3].1,
+        vec![
+            (b"dataset-id".to_vec(), b"ds-1".to_vec()),
+            (b"zeta".to_vec(), b"last".to_vec()),
+        ]
+    );
 }
 
 /// D37 item C (b) step 2, bounded and fail-closed re-decision:
@@ -6226,7 +6658,26 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     const POLICY: Headers = &[("content-length", "64")];
     // S4.6 writer locks: CP-021 checks only the token's presence and ASCII (its shape is the kernel's and storage's)
     const LOCK: Headers = &[("x-nv-stx-lock-token", "t")];
-    let cases: [Case; 35] = [
+    // slice 3: a break's two signed headers (CP-021 checks their forms)
+    const BREAK: Headers = &[
+        ("x-nv-stx-lock-expected-counter", "3"),
+        ("x-nv-stx-lock-reason", "owner host lost"),
+    ];
+    let cases: [Case; 39] = [
+        (
+            O::WriterLockReconcile,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-reconcile",
+            LOCK,
+        ),
+        (
+            O::WriterLockBreak,
+            "POST",
+            "/own/k",
+            "x-nv-stx-lock-break",
+            BREAK,
+        ),
         (
             O::CreateDestinationGrant,
             "POST",
@@ -6298,6 +6749,15 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         // a tag document is required (an empty body is 400 MissingRequestBody)
         (O::PutObjectTagging, "PUT", "/own/k", "tagging", TAG_DOC),
         (O::DeleteObjectTagging, "DELETE", "/own/k", "tagging", &[]),
+        // S4.6 Object Lock slice 1: a LegalHold document is required, a named version allowed
+        (
+            O::PutObjectLegalHold,
+            "PUT",
+            "/own/k",
+            "legal-hold",
+            TAG_DOC,
+        ),
+        (O::GetObjectLegalHold, "GET", "/own/k", "legal-hold", &[]),
         (O::DeleteObject, "DELETE", "/own/k", "", &[]),
         (O::CreateMultipartUpload, "POST", "/own/k", "uploads", &[]),
         (
@@ -6386,7 +6846,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::bucket::revoke_destination_grant_args(p).map(|_| ())
             } else if matches!(
                 p.op(),
-                O::WriterLockAcquire | O::WriterLockHeartbeat | O::WriterLockRelease
+                O::WriterLockAcquire
+                    | O::WriterLockHeartbeat
+                    | O::WriterLockRelease
+                    | O::WriterLockReconcile
+                    | O::WriterLockBreak
             ) {
                 // S4.6 writer locks: a WriterLock target, never normalized: CP-021's writer-lock checks
                 nv_stx_cp_021_s3::adapter::writer_lock_args(p).map(|_| ())
@@ -6398,6 +6862,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::adapter::put_object_tagging_args(p).map(|_| ())
             } else if p.op() == O::DeleteObjectTagging {
                 nv_stx_cp_021_s3::adapter::delete_object_tagging_args(p)
+            } else if p.op() == O::PutObjectLegalHold {
+                // S4.6 Object Lock slice 1: a Metadata target, never normalized: CP-021's legal-hold checks
+                nv_stx_cp_021_s3::adapter::put_object_legal_hold_args(p).map(|_| ())
+            } else if p.op() == O::GetObjectLegalHold {
+                nv_stx_cp_021_s3::adapter::get_object_legal_hold_args(p).map(|_| ())
             } else if p.op() == O::UploadPartCopy {
                 // S4.6: relayed as a ranged GET of the source and an UploadPart, never normalized: CP-021's checks
                 nv_stx_cp_021_s3::adapter::upload_part_copy_args(p).map(|_| ())
@@ -6428,6 +6897,16 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     assert!(
         SERVED.iter().all(|op| normalized.contains(op)) && SERVED.len() == normalized.len(),
         "SERVED {SERVED:?} against normalized {normalized:?}"
+    );
+    // S4.6 slice 3: the SEAM-14 owner's action names; the break is the administrative override the owner-only
+    // evaluator denies (CT-AUZ-64)
+    assert_eq!(
+        authz::action_of(S3OperationId::WriterLockReconcile),
+        Some("nvstx:WriterLockReconcile")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::WriterLockBreak),
+        Some("nvstx:WriterLockBreak")
     );
     assert_eq!(
         authz::action_of(S3OperationId::GetObject),
@@ -6785,7 +7264,8 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
             S3OperationId::PutBucketVersioning,
             S3OperationId::UploadPart,
             S3OperationId::CompleteMultipartUpload,
-            S3OperationId::PutBucketPolicy
+            S3OperationId::PutBucketPolicy,
+            S3OperationId::PutObjectLegalHold
         ]
     );
 }
@@ -7549,12 +8029,14 @@ fn delete_objects_body_refusals_come_before_any_decision() {
 /// gets, after `delay` (slept on the acceptor's thread, as a worker's commit takes time), an OK `Completed` holding
 /// `Committed` for the dispatched generation (no public version, no ETag, storage's own commit) with `AuditEvidence {
 /// required: false }`. Each deleted key is recorded in `deleted`; any other EXEC request is refused `ERR_UNSUPPORTED`.
-/// META requests go to the double.
+/// META requests go to the double. With `marker` (S4.6 slice 2), the `Committed` is a delete marker's: `delete_marker`
+/// set and the marker's public version as `public_version_id`, as storage answers on an Enabled or Suspended bucket.
 fn delete_script(
     s: &StorageId,
     d: &Arc<Double>,
     delay: Duration,
     deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    marker: Option<Vec<u8>>,
 ) -> Script {
     use nv_stx_rpc::proto::{self, exec as px};
     use prost::Message as _;
@@ -7589,9 +8071,10 @@ fn delete_script(
                             outcome: Some(px::Outcome {
                                 kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
                                     internal_generation: t.generation,
-                                    public_version_id: Vec::new(),
+                                    public_version_id: marker.clone().unwrap_or_default(),
                                     etag: Vec::new(),
                                     commit_id: vec![0x7D; 16],
+                                    delete_marker: marker.is_some(),
                                 })),
                             }),
                             audit: Some(px::AuditEvidence {
@@ -7618,6 +8101,562 @@ fn delete_script(
         },
     ));
     sc
+}
+
+/// `heads` through one pipeline with an EXEC pool whose storage answers as [`delete_script`] (with `marker`).
+fn exec_answers(tag: &str, d: Double, marker: Option<Vec<u8>>, heads: Vec<Vec<u8>>) -> Vec<Answer> {
+    exec_answers_with(tag, &Arc::new(d), marker, true, &Arc::default(), heads)
+}
+
+/// [`exec_answers`] over `d` (kept, for its call counts), with storage offering bit 22 `exec.delete-version` only when
+/// `delete_version`, and the key of every DELETE storage received pushed to `deleted`.
+fn exec_answers_with(
+    tag: &str,
+    d: &Arc<Double>,
+    marker: Option<Vec<u8>>,
+    delete_version: bool,
+    deleted: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    heads: Vec<Vec<u8>>,
+) -> Vec<Answer> {
+    let (c, storage) = case(tag);
+    let mut sc = delete_script(&storage, d, Duration::ZERO, Arc::clone(deleted), marker);
+    sc.delete_version = delete_version;
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for head in heads {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    a
+}
+
+/// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"), security-relevant: a DELETE naming a version
+/// (`?versionId=`) is decided as `s3:DeleteObjectVersion` and removes exactly that version.
+/// ALLOW: the owner's DELETE of a versioned ID and of `null` is resolved under the request's selector, dispatched with an
+/// ObjectDelete capability for that generation, and answered `204` naming the removed version in `x-amz-version-id`; a
+/// removed delete marker is also marked `x-amz-delete-marker: true`.
+/// DENY: a key restricted to `s3:DeleteObject`, and a member who does not own the bucket, are 403 at authorization with
+/// no read and no DELETE sent; a storage that does not offer bit 22 `exec.delete-version` gets no DELETE and the client
+/// 501 (never a key DELETE in its place); a version CP-019 does not find is 404 `NoSuchVersion`.
+/// PRESERVE: the `s3:DeleteObject` key's DELETE of the current version is still served.
+#[test]
+fn a_named_version_delete_is_decided_as_delete_object_version_and_removes_only_it() {
+    use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let id_q = format!("versionId={v}");
+    let del = |akid: &str, secret: &str, q: &str| {
+        signed_query_at("DELETE", NAME, "/own/k", q, &[], akid, secret, 0)
+    };
+    // the GET-only key, restricted to s3:DeleteObject instead
+    let delete_only = || {
+        let mut d = world().serving_plan();
+        d.restrictions[0].2 = vec!["s3:DeleteObject".into()];
+        d
+    };
+    // ALLOW: a versioned ID, then `null`
+    for (q, selector, named) in [
+        (id_q.as_str(), PublicVersionSelector::Id(t), v.as_str()),
+        ("versionId=null", PublicVersionSelector::Null, "null"),
+    ] {
+        let d = Arc::new(world().serving_plan());
+        let deleted = Arc::default();
+        let a = exec_answers_with(
+            "p-vdel",
+            &d,
+            None,
+            true,
+            &deleted,
+            vec![del(OWNER_KEY, SECRET, q)],
+        );
+        assert_eq!(
+            (a[0].response.status, a[0].stage, a[0].op),
+            (204, Stage::Served, Some(S3OperationId::DeleteObject)),
+            "{q}: got {:?} {}",
+            a[0].code.name(),
+            s3_code(&a[0])
+        );
+        assert_eq!(a[0].response.header("x-amz-version-id"), Some(named));
+        assert_eq!(a[0].response.header("x-amz-delete-marker"), None);
+        assert_eq!(*d.resolved_versions.lock().unwrap(), vec![selector]);
+        assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()], "{q}");
+    }
+    // ALLOW: a named delete marker is removable, and the answer says it was one
+    let mut marked = world().serving_delete_marker();
+    marked.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+    let a = exec_answers(
+        "p-vdel-marker",
+        marked,
+        None,
+        vec![del(OWNER_KEY, SECRET, &id_q)],
+    );
+    assert_eq!(a[0].response.status, 204, "{}", s3_code(&a[0]));
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(a[0].response.header("x-amz-version-id"), Some(v.as_str()));
+    // DENY: s3:DeleteObject alone, and a member who does not own the bucket
+    for (akid, secret, d, what) in [
+        (
+            GET_ONLY_KEY,
+            SECRET,
+            delete_only(),
+            "the s3:DeleteObject key",
+        ),
+        (
+            OTHER_KEY,
+            OTHER_SECRET,
+            world().serving_plan(),
+            "a member who does not own the bucket",
+        ),
+    ] {
+        let d = Arc::new(d);
+        let deleted = Arc::default();
+        let a = exec_answers_with(
+            "p-vdel-deny",
+            &d,
+            None,
+            true,
+            &deleted,
+            vec![del(akid, secret, &id_q)],
+        );
+        assert_eq!(
+            (a[0].response.status, a[0].stage, a[0].code),
+            (403, Stage::Authz, auz::AUZ_DENIED.into()),
+            "{what}"
+        );
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{what}: no read");
+        assert!(deleted.lock().unwrap().is_empty(), "{what}: no DELETE");
+    }
+    // PRESERVE: that key still deletes the current version
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_with(
+        "p-vdel-key",
+        &d,
+        None,
+        true,
+        &deleted,
+        vec![del(GET_ONLY_KEY, SECRET, "")],
+    );
+    assert_eq!(a[0].response.status, 204, "{}", s3_code(&a[0]));
+    assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
+    // DENY (version skew): a storage without bit 22 would run it as a key DELETE; 501, and nothing is sent or read
+    let d = Arc::new(world().serving_plan());
+    let deleted = Arc::default();
+    let a = exec_answers_with(
+        "p-vdel-skew",
+        &d,
+        None,
+        false,
+        &deleted,
+        vec![del(OWNER_KEY, SECRET, &id_q)],
+    );
+    assert_refused(
+        &a[0],
+        501,
+        "NotImplemented",
+        "a version DELETE over a storage without bit 22",
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0);
+    assert!(deleted.lock().unwrap().is_empty());
+    // DENY: a version CP-019 does not find
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(0, err::ERR_CONCEALED_NOT_FOUND)];
+    let a = exec_answers("p-vdel-miss", d, None, vec![del(OWNER_KEY, SECRET, &id_q)]);
+    assert_refused(
+        &a[0],
+        404,
+        "NoSuchVersion",
+        "the DELETE of a version CP-019 does not find",
+    );
+}
+
+/// S4.6 slice 2, the XO's fail-closed rows on the lb: a DELETE storage answers with a delete marker is `204` with
+/// `x-amz-delete-marker: true` and the marker's version; a GET or HEAD whose current version is a marker is `404
+/// NoSuchKey` with `x-amz-delete-marker: true` and no body bytes.
+/// PRESERVE: an unversioned DELETE is `204` with neither header; an Enabled bucket's live version is still served (HEAD).
+/// DENY: the marker's GET is refused at the lb's own `ResolveRead` (storage would answer it as an absent key, without the
+/// header), so it never reaches a read dispatch.
+#[test]
+fn a_delete_marker_is_named_on_its_delete_and_its_get_and_head_are_404_marked() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let g = nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap();
+    let version = PublicVersionId::Versioned(VersionToken::of(g)).to_string();
+    let versioned = |v| {
+        let mut d = world().serving_plan();
+        d.versioning = Some(v);
+        d
+    };
+    let a = exec_answers(
+        "p-marker-delete",
+        versioned(Versioning::Enabled),
+        Some(version.clone().into_bytes()),
+        vec![signed("DELETE", "/own/k", &[])],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].op),
+        (204, Stage::Served, Some(S3OperationId::DeleteObject)),
+        "the marker's DELETE: got {:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(
+        a[0].response.header("x-amz-version-id"),
+        Some(version.as_str())
+    );
+    let a = exec_answers(
+        "p-marker-delete-unv",
+        world().serving_plan(),
+        None,
+        vec![signed("DELETE", "/own/k", &[])],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (204, Stage::Served),
+        "PRESERVE an unversioned DELETE"
+    );
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), None);
+    assert_eq!(a[0].response.header("x-amz-version-id"), None);
+
+    let mut marked = world().serving_delete_marker();
+    marked.versioning = Some(Versioning::Enabled);
+    let a = exec_answers(
+        "p-marker-get",
+        marked,
+        None,
+        vec![signed("GET", "/own/k", &[])],
+    );
+    assert_refused(&a[0], 404, "NoSuchKey", "the GET of a current marker");
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), Some("true"));
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let mut marked = world().serving_delete_marker();
+        marked.versioning = Some(v);
+        let (x, d) = one("p-marker-head", marked, signed("HEAD", "/own/k", &[]));
+        assert_eq!(
+            (x.response.status, x.head_only),
+            (404, true),
+            "the HEAD of a current marker ({v:?})"
+        );
+        assert_eq!(x.response.header("x-amz-delete-marker"), Some("true"));
+        assert!(x.response.body.is_empty() || x.head_only);
+        assert_eq!(d.calls(double::RESOLVE_READ), 1);
+    }
+    let (x, _) = one(
+        "p-marker-head-live",
+        versioned(Versioning::Enabled),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_head_served(&x, "PRESERVE an Enabled bucket's live version");
+    assert_eq!(x.response.header("x-amz-delete-marker"), None);
+}
+
+/// S4.6 slice 3a: a GET or HEAD naming a version (`?versionId=`) is decided as `s3:GetObjectVersion` and reads exactly
+/// that version: the lb's ResolveRead carries the request's selector (CP-019 looks it up under this exact key,
+/// `version_reads_resolve_under_the_exact_key_only`).
+/// ALLOW: the owner's HEAD of a versioned ID and of `null` is served from the resolved plan, `null` named in
+/// `x-amz-version-id`; the GET-only key's HEAD of the current version is still served.
+/// DENY: the GET-only key (restricted to `s3:GetObject`) and a member who does not own the bucket are 403 at authorization
+/// with no ResolveRead; a malformed, empty or repeated `versionId` is 400 `InvalidArgument`; a version CP-019 does not
+/// find is 404 `NoSuchVersion`; a named delete marker is 404 `NoSuchVersion` marked `x-amz-delete-marker: true` (S3's
+/// 405 awaits its §3.23 code).
+#[test]
+fn a_named_version_is_read_as_get_object_version_and_only_that_version() {
+    use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let head = |akid: &str, secret: &str, q: &str| {
+        signed_query_at("HEAD", NAME, "/own/k", q, &[], akid, secret, 0)
+    };
+    let id_q = format!("versionId={v}");
+    let selectors =
+        |d: &Double| -> Vec<PublicVersionSelector> { d.resolved_versions.lock().unwrap().clone() };
+    // ALLOW: a versioned ID and `null`
+    let (x, d) = one(
+        "p-ver-id",
+        world().serving_plan(),
+        head(OWNER_KEY, SECRET, &id_q),
+    );
+    assert_head_served(&x, "the owner's HEAD of a named version");
+    assert_eq!(x.op, Some(S3OperationId::HeadObject));
+    assert_eq!(selectors(&d), vec![PublicVersionSelector::Id(t)]);
+    let (x, d) = one(
+        "p-ver-null",
+        world().serving_plan(),
+        head(OWNER_KEY, SECRET, "versionId=null"),
+    );
+    assert_head_served(&x, "the owner's HEAD of the null version");
+    assert_eq!(selectors(&d), vec![PublicVersionSelector::Null]);
+    // DENY: a key restricted to s3:GetObject, and a member who does not own the bucket
+    for (akid, secret, what) in [
+        (GET_ONLY_KEY, SECRET, "the GET-only key"),
+        (
+            OTHER_KEY,
+            OTHER_SECRET,
+            "a member who does not own the bucket",
+        ),
+    ] {
+        let (x, d) = one(
+            "p-ver-deny",
+            world().serving_plan(),
+            head(akid, secret, &id_q),
+        );
+        assert_eq!(
+            (x.response.status, x.stage, x.code),
+            (403, Stage::Authz, auz::AUZ_DENIED.into()),
+            "{what}"
+        );
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{what}: no read");
+    }
+    // PRESERVE: the GET-only key still reads the current version
+    let (x, _) = one(
+        "p-ver-getonly",
+        world().serving_plan(),
+        head(GET_ONLY_KEY, SECRET, ""),
+    );
+    assert_head_served(&x, "the GET-only key's HEAD of the current version");
+    // DENY: a malformed, an empty and a repeated versionId, before any read
+    for q in [
+        "versionId=1abc",
+        "versionId=",
+        "versionId=NULL",
+        "versionId=null&versionId=null",
+    ] {
+        let (x, d) = one(
+            "p-ver-bad",
+            world().serving_plan(),
+            head(OWNER_KEY, SECRET, q),
+        );
+        assert_eq!(x.response.status, 400, "{q}");
+        assert_eq!(x.code, dm::DM_INVALID_ID, "{q}");
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{q}: no read");
+    }
+    // DENY: a version CP-019 does not find, and a named delete marker
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(0, err::ERR_CONCEALED_NOT_FOUND)];
+    let (x, _) = one("p-ver-miss", d, head(OWNER_KEY, SECRET, &id_q));
+    // a HEAD's refusal carries the status alone (no body to name the code), so the code is read from the answer
+    assert_eq!(
+        (x.response.status, x.code),
+        (404, err::ERR_CONCEALED_NOT_FOUND.into()),
+        "a version CP-019 does not find"
+    );
+    // the GET's body names it: NoSuchVersion, never NoSuchKey (the request named a version)
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(0, err::ERR_CONCEALED_NOT_FOUND)];
+    let a = exec_answers(
+        "p-ver-miss-get",
+        d,
+        None,
+        vec![signed_query_at(
+            "GET",
+            NAME,
+            "/own/k",
+            &id_q,
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )],
+    );
+    assert_refused(
+        &a[0],
+        404,
+        "NoSuchVersion",
+        "the GET of a version CP-019 does not find",
+    );
+    // ALLOW (review H1): a GET of a version CP-019 finds gets its ObjectRead capability and is dispatched to storage.
+    // The stand-in answers every read `ERR_UNSUPPORTED`, so that code (never `AUZ_CAPABILITY_INVALID`, the kernel's
+    // refusal at issue) proves the capability for the named generation was issued and sent
+    for q in [id_q.as_str(), "versionId=null"] {
+        let a = exec_answers(
+            "p-ver-get",
+            world().serving_plan(),
+            None,
+            vec![signed_query_at(
+                "GET",
+                NAME,
+                "/own/k",
+                q,
+                &[],
+                OWNER_KEY,
+                SECRET,
+                0,
+            )],
+        );
+        assert!(
+            a[0].code == err::ERR_UNSUPPORTED,
+            "the GET {q} reached storage dispatch: stage {:?}, err {:?}",
+            a[0].stage,
+            a[0].code.name()
+        );
+    }
+    assert_eq!(x.response.header("x-amz-delete-marker"), None);
+    let (x, _) = one(
+        "p-ver-marker",
+        world().serving_delete_marker(),
+        head(OWNER_KEY, SECRET, &id_q),
+    );
+    assert_eq!(x.response.status, 404, "a named delete marker");
+    assert_eq!(x.response.header("x-amz-delete-marker"), Some("true"));
+}
+
+/// S4.6 slice 2 (XO Q6): GetBucketVersioning renders the bucket's real state from the policy answer (field 7). S4.6
+/// slice 3b: ListObjectVersions on an Enabled or Suspended bucket asks CP-019 for its versions page (never a listing of
+/// heads that hides noncurrent versions and markers) and renders each version's ID, `IsLatest` and delete markers.
+/// PRESERVE: `Enabled` and `Suspended` render their `Status`; an Unversioned bucket keeps the empty configuration and
+/// its head listing (no versions mode).
+#[test]
+fn get_bucket_versioning_reads_the_state_and_list_versions_lists_a_versioned_buckets_versions() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let q = |query| {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own",
+            query,
+            &[("content-length", "0")],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    for (v, status) in [
+        (Versioning::Enabled, "Enabled"),
+        (Versioning::Suspended, "Suspended"),
+    ] {
+        let mut d = world();
+        d.versioning = Some(v);
+        let (x, _) = one("p-ver-state", d, q("versioning"));
+        assert_eq!((x.response.status, x.stage), (200, Stage::Served), "{v:?}");
+        let body = String::from_utf8(x.response.body.clone()).unwrap();
+        assert!(
+            body.contains(&format!("<Status>{status}</Status>")),
+            "{v:?}: {body}"
+        );
+        let mut d = world();
+        d.versioning = Some(v);
+        let g = |b: u8| nv_stx_types::id::InternalGenerationId::from_bytes([b; 16]).unwrap();
+        let entry =
+            |n: u8, latest: bool, delete_marker: bool| nv_stx_metadata::lb_adapter::ListEntry {
+                key: b"k".to_vec(),
+                logical_length: if delete_marker { 0 } else { 5 },
+                etag: if delete_marker {
+                    Vec::new()
+                } else {
+                    double::PLAN_ETAG.as_bytes().to_vec()
+                },
+                last_modified_ms: 1_762_000_000_000,
+                version: Some(nv_stx_metadata::lb_adapter::EntryVersion {
+                    generation: g(n),
+                    null: false,
+                    latest,
+                    delete_marker,
+                }),
+            };
+        d.list_script =
+            std::sync::Mutex::new(vec![nv_stx_metadata::lb_adapter::ListObjectsAnswer {
+                entries: vec![entry(0x63, true, true), entry(0x62, false, false)],
+                common_prefixes: Vec::new(),
+                is_truncated: false,
+                next_continuation: None,
+            }]);
+        let (x, d) = one("p-ver-list", d, q("versions"));
+        assert_eq!(x.op, Some(S3OperationId::ListObjectVersions));
+        assert_eq!((x.response.status, x.stage), (200, Stage::Served), "{v:?}");
+        assert_eq!(
+            *d.list_versions_mode.lock().unwrap(),
+            [true],
+            "{v:?}: the versions page, never the head scan"
+        );
+        let body = String::from_utf8(x.response.body.clone()).unwrap();
+        let id = |b: u8| {
+            nv_stx_types::version::PublicVersionId::Versioned(
+                nv_stx_types::version::VersionToken::of(g(b)),
+            )
+            .to_string()
+        };
+        assert!(
+            body.contains(&format!(
+                "<DeleteMarker><Key>k</Key><VersionId>{}</VersionId><IsLatest>true</IsLatest>",
+                id(0x63)
+            )),
+            "{v:?}: {body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "<Version><Key>k</Key><VersionId>{}</VersionId><IsLatest>false</IsLatest>",
+                id(0x62)
+            )),
+            "{v:?}: {body}"
+        );
+    }
+    let mut d = world();
+    d.versioning = Some(Versioning::Unversioned);
+    let (x, _) = one("p-ver-unv", d, q("versioning"));
+    assert_eq!(x.response.status, 200);
+    assert!(
+        !String::from_utf8(x.response.body.clone())
+            .unwrap()
+            .contains("<Status>"),
+        "PRESERVE Unversioned renders no Status"
+    );
+    // DENY (review H2, version skew): a storage that does not offer bit 21 `meta.list-versions` would answer a head
+    // page, which renders hidden versions as null and latest; a versioned bucket's ListObjectVersions is then 501
+    // NotImplemented, as before slice 3b, and no ListObjects is sent
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let mut d = world();
+        d.versioning = Some(v);
+        d.no_list_versions = true;
+        d.list_entry = true;
+        let (x, d) = one("p-ver-old-storage", d, q("versions"));
+        assert_refused(
+            &x,
+            501,
+            "NotImplemented",
+            "ListObjectVersions over a storage without bit 21",
+        );
+        assert_eq!(d.calls(double::LIST_OBJECTS), 0, "{v:?}: nothing sent");
+    }
+    // PRESERVE on the same storage: an Unversioned bucket still lists (no bit needed for the head page)
+    let mut d = world();
+    d.versioning = Some(Versioning::Unversioned);
+    d.no_list_versions = true;
+    d.list_entry = true;
+    let (x, _) = one("p-ver-old-storage-unv", d, q("versions"));
+    assert_eq!(x.response.status, 200);
+    // PRESERVE: an Unversioned bucket's ListObjectVersions is the head page, each object its null latest version
+    let mut d = world();
+    d.versioning = Some(Versioning::Unversioned);
+    d.list_entry = true;
+    let (x, d) = one("p-ver-unv-list", d, q("versions"));
+    assert_eq!(x.response.status, 200);
+    assert_eq!(*d.list_versions_mode.lock().unwrap(), [false]);
+    assert!(
+        String::from_utf8(x.response.body.clone())
+            .unwrap()
+            .contains("<VersionId>null</VersionId><IsLatest>true</IsLatest>")
+    );
 }
 
 /// The defect (warp's 1,000-key cleanup on the card, 7 November 2026): DeleteObjects ran every entry under the
@@ -7656,7 +8695,7 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     let d = Arc::new(world().serving_plan());
     let deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
     let (c, storage) = case("p-dobj-1000");
-    let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted));
+    let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted), None);
     let started = Instant::now();
     let ((a, peak), held, _) =
         crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
@@ -8761,6 +9800,40 @@ fn one_served_get(
     (a, d, written)
 }
 
+/// The warp-mixed fix, end to end through capability issuance and the EXEC read (pilot review HIGH-1: the kernel mints a
+/// resolved-generation read only under a `Current` context, so a `Null` context refused every such GET as 403).
+/// ALLOW: the owner's `GET ?versionId=null` resolves once with `Null`, gets its capability, and is served 200 with the
+/// object's bytes inline. PRESERVE: a plain GET takes the unresolved read (no ResolveRead).
+#[test]
+fn a_get_of_the_null_version_is_served_through_its_capability() {
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let head = signed_query_at(
+        "GET",
+        NAME,
+        "/own/k",
+        "versionId=null",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d, written) = one_served_get("get-null", w.clone(), head);
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(
+        written.ends_with(SERVED_BYTES),
+        "the body inline: {written:?}"
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 1);
+    assert_eq!(
+        *d.resolve_versions.lock().unwrap(),
+        vec![nv_stx_types::PublicVersionSelector::Null]
+    );
+    assert!(w.0.lock().unwrap().is_empty(), "no RDMA write");
+    let (a, d, _) = one_served_get("get-current", w, get_own());
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
 #[test]
 fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     // WP RDMA R1 after B3 (main, 8 November 2026): the unresolved-GET branch ran before the cuObject check, so a signed
@@ -8821,4 +9894,203 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
         String::from_utf8_lossy(&written)
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
+/// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to
+/// the lb range have no unit, so no systemctl call is ever made for them. ALLOW: both edges name their
+/// `nvstx-lbworker@` unit and a broker socket under `/run/nv-stx/lbworkers`.
+#[cfg(feature = "dev-worker")]
+#[test]
+fn the_lb_worker_pool_is_the_lb_slots_only() {
+    use crate::pipeline::put_admit::LB_POOL;
+    for uid in [0, 1_000_000, 1_001_023, 1_065_535, 1_069_632, u32::MAX] {
+        assert_eq!(LB_POOL.unit(uid), None, "{uid}");
+    }
+    for uid in [1_065_536_u32, 1_069_631] {
+        assert_eq!(
+            LB_POOL.unit(uid),
+            Some(format!("nvstx-lbworker@{uid}.service"))
+        );
+        assert_eq!(
+            LB_POOL.socket(uid),
+            std::path::PathBuf::from(format!("/run/nv-stx/lbworkers/{uid}.sock"))
+        );
+    }
+}
+
+/// WP-D3-20 task 1: `reqs` answered on one pipeline carrying `metering`, then one cut of it; the answers, the double
+/// and the sealed checkpoints' series as (bucket, principal, meter ordinal, delta), read back through
+/// `evidence::decode`.
+#[allow(clippy::type_complexity)]
+fn answers_metered(
+    tag: &str,
+    d: Double,
+    metering: Arc<super::metering::LbMetering>,
+    reqs: Vec<Vec<u8>>,
+) -> (
+    Vec<Answer>,
+    Arc<Double>,
+    Vec<(NamespaceId, Vec<(Vec<u8>, Vec<u8>, u32, u64)>)>,
+) {
+    let d = Arc::new(d);
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let m = Arc::clone(&metering);
+    let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let mut p = pipeline(directory(NAME), true, client);
+        p.metering = Some(m);
+        let mut out = Vec::new();
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        for head in reqs {
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            out.push(
+                Box::pin(p.answer(
+                    &facts(NAME),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
+            );
+        }
+        out
+    });
+    let sealed = metering
+        .cut(false, true)
+        .into_iter()
+        .map(|s| {
+            let series = s
+                .parts
+                .iter()
+                .flat_map(
+                    |b| match nv_stx_billing::evidence::decode(b).expect("decodes").body {
+                        Some(nv_stx_billing::evidence::Body::Counter(c)) => c.series,
+                        other => panic!("{other:?}"),
+                    },
+                )
+                .map(|x| (x.bucket_id, x.principal_id, x.meter_ordinal, x.delta))
+                .collect();
+            (s.namespace, series)
+        })
+        .collect();
+    (out, d, sealed)
+}
+
+fn metered(tag: &str) -> Arc<super::metering::LbMetering> {
+    let dir = std::env::temp_dir().join(format!("nvstx-lb-pmeter-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let m = crate::config::MeteringConfig {
+        producer_id: nv_stx_types::id::ProducerId::from_bytes([0x3C; 16]).unwrap(),
+        producer_index: 0,
+    };
+    Arc::new(super::metering::LbMetering::open(m, &dir, None).expect("producer"))
+}
+
+/// CT-BIL-25 (unit part, SEAM-25 §3.7) through `Pipeline::answer`: the owner's HeadBucket (200) and HeadBucket of an
+/// absent bucket (an authenticated 404) count once each under `requests.other`, attributed to namespace A, the owner and
+/// (for the 200) the bucket authorization resolved. DENY: a wrong signature (403 before SigV4 verified), another
+/// member's refused HeadBucket (403 at authorization) and an authorized GET answered 503 (no EXEC client) count nothing.
+/// One RequestId is one add although answering it took several META calls (an internal re-dispatch is never counted).
+#[test]
+fn ct_bil_25_requests_are_counted_once_at_the_terminal_response() {
+    let m = metered("rule");
+    let (a, d, sealed) = answers_metered(
+        "p-meter-rule",
+        world(),
+        Arc::clone(&m),
+        vec![
+            signed("HEAD", "/own", &[]),
+            signed_at("HEAD", NAME, "/own", &[], OWNER_KEY, "not-the-secret", 0),
+            signed_at("HEAD", NAME, "/own", &[], OTHER_KEY, OTHER_SECRET, 0),
+            signed("HEAD", "/nowhere", &[]),
+            signed("GET", "/own/k", &[]),
+        ],
+    );
+    assert_eq!((a[0].response.status, a[0].stage), (200, Stage::Served));
+    assert_eq!(a[1].response.status, 403);
+    assert_eq!((a[2].response.status, a[2].stage), (403, Stage::Authz));
+    assert_eq!((a[3].response.status, a[3].stage), (404, Stage::Authz));
+    assert_eq!(a[4].response.status, 503);
+    drop(d);
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    assert_eq!(sealed.len(), 1, "one checkpoint, namespace A's: {sealed:?}");
+    let (ns, mut series) = sealed.into_iter().next().unwrap();
+    assert_eq!(ns, ns_a);
+    series.sort();
+    let other = u32::from(nv_stx_billing::request_class::OTHER.0);
+    let mut want = vec![
+        (Vec::new(), OWNER.to_vec(), other, 1),
+        (
+            double::bucket_id(&A, b"own").to_vec(),
+            OWNER.to_vec(),
+            other,
+            1,
+        ),
+    ];
+    want.sort();
+    assert_eq!(series, want, "two counted responses, each once");
+
+    // one request, several internal META calls, one add
+    let m = metered("one");
+    let (a, d, sealed) = answers_metered(
+        "p-meter-one",
+        world(),
+        Arc::clone(&m),
+        vec![signed("HEAD", "/own", &[])],
+    );
+    assert_eq!(a[0].response.status, 200);
+    assert!(
+        d.seen.lock().unwrap().len() >= 2,
+        "harness: the request took several META calls"
+    );
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(
+        sealed[0].1.iter().map(|s| s.3).sum::<u64>(),
+        1,
+        "one add per RequestId"
+    );
+}
+
+/// B3 (SEAM-25 §3.22.1 row 2, §3.22.4) through `Pipeline::answer`: with namespace A's counter reserve full, the owner's
+/// HeadBucket is still served 200 (never refused while metering is disabled), and namespace A's existing series keep
+/// counting. B2: the same request on a pipeline with no producer is served alike and nothing exists to count it.
+#[test]
+fn b3_a_full_reserve_never_refuses_a_request() {
+    let m = metered("full");
+    let ns_a = NamespaceId::from_bytes(A).unwrap();
+    let owner = PrincipalId::from_bytes(OWNER).unwrap();
+    for b in
+        0..u16::try_from(nv_stx_billing::producer::CounterLimits::DEFAULT.per_namespace).unwrap()
+    {
+        let [hi, lo] = b.to_be_bytes();
+        let mut id = [0x77u8; 16];
+        id[0] = hi;
+        id[1] = lo;
+        m.count(
+            &super::metering::MeterFacts {
+                namespace: Some(ns_a),
+                principal: Some(owner),
+                bucket: Some(nv_stx_types::id::BucketId::from_bytes(id).unwrap()),
+            },
+            Some(S3OperationId::GetObject),
+            Stage::Served,
+            200,
+        );
+    }
+    let (a, _, _) = answers_metered(
+        "p-meter-full",
+        world(),
+        Arc::clone(&m),
+        vec![signed("HEAD", "/own", &[])],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (200, Stage::Served),
+        "PRESERVE: served although the reserve is full"
+    );
+    // B2: no producer, the same answer
+    let (b, _) = one("p-meter-none", world(), signed("HEAD", "/own", &[]));
+    assert_eq!((b.response.status, b.stage), (200, Stage::Served));
 }

@@ -9,7 +9,10 @@ use crate::desc::{
     check_image_tlvs, close_image, decode_tlv_area, encode_tlv_area, open_image,
 };
 use crate::error::FormatError;
-use crate::record::{Cur, DecodeOptions, MAX_RECORD_PAYLOAD, Tlv, malformed, torn, zero};
+use crate::record::{
+    Cur, DecodeOptions, MAX_RECORD_PAYLOAD, RecordHeaderV1, TLV_CRITICAL, TLV_SEGMENT_BINDING, Tlv,
+    malformed, torn, zero,
+};
 
 pub const SEGMENT_MAGIC: [u8; 8] = *b"NVSTXSEG";
 pub const SEGMENT_FORMAT_V1: u16 = 1;
@@ -25,6 +28,15 @@ pub const SEAL_BLOCK_V1: u16 = 1;
 /// The segment header block occupies bytes `0..4096`. No record starts below this; the first record span starts at
 /// [`first_record_offset`], which equals this for every alignment up to 4096.
 pub const FIRST_RECORD_OFFSET: u64 = 4096;
+/// Segment-header required feature bit 0, `RECYCLED` (XO format approval of 10 November 2026; plan
+/// segment-recycling, nv-stx7 C1-C4, nv-stx R1-R2): the segment file is a reclaimed file of the same allocation,
+/// allocation generation and security domain, so bytes of its earlier life lie past this life's records. Every
+/// record of this life carries [`crate::record::TLV_SEGMENT_BINDING`] equal to the header's `segment_id`, and the log
+/// ends at the first offset that is not a complete record so bound ([`SegmentHeaderV1::owns_record`]). A reader
+/// without the bit refuses the segment (`PF_FORMAT_UNSUPPORTED`, INV-PF-04), never misreads it.
+pub const SEG_REQ_RECYCLED: u32 = 1 << 0;
+/// Every segment-header required feature bit this reader knows.
+const SEG_REQ_KNOWN: u32 = SEG_REQ_RECYCLED;
 
 /// §3.7 (0.9) `first_record_offset = max(4096, record_alignment)`: the smallest multiple of the segment's
 /// `record_alignment` outside the header block. For an alignment above 4096, `[4096, first_record_offset)` is an
@@ -74,6 +86,8 @@ impl LaneClass {
 /// Segment header block (§3.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentHeaderV1 {
+    /// Required feature bits: 0, or [`SEG_REQ_RECYCLED`]. Any other bit is refused.
+    pub required_features: u32,
     pub optional_features: u32,
     /// Copies of the pool values at creation; a later pool change does not alter an existing segment.
     pub record_alignment: u32,
@@ -129,9 +143,48 @@ impl SegmentHeaderV1 {
         }
         Ok(())
     }
+
+    /// Whether the segment is a recycled file ([`SEG_REQ_RECYCLED`]).
+    pub fn is_recycled(&self) -> bool {
+        self.required_features & SEG_REQ_RECYCLED != 0
+    }
+
+    /// The `SEGMENT_BINDING` TLV every record of a recycled segment carries: this segment's `segment_id`.
+    pub fn binding_tlv(&self) -> Tlv {
+        Tlv {
+            typ: TLV_SEGMENT_BINDING,
+            flags: TLV_CRITICAL,
+            value: self.segment_id.to_vec(),
+        }
+    }
+
+    /// SEAM-04 INV-PF-09 and INV-PF-18: whether a decoded record prefix is one of this segment's records: its tenant,
+    /// namespace, security domain, allocation and segment generation are the header's, and its `SEGMENT_BINDING` is
+    /// this header's `segment_id` in a recycled segment and absent otherwise. A prefix CRC authenticates nothing
+    /// (INV-PF-46) and the generation is predictable, so in a recycled file only the binding (a CSPRNG ID drawn after
+    /// any earlier payload was written, INV-PF-34) tells this life's records from bytes of the earlier one shaped
+    /// like a record.
+    pub fn owns_record(&self, h: &RecordHeaderV1) -> bool {
+        let mut bindings = h.tlvs.iter().filter(|t| t.typ == TLV_SEGMENT_BINDING);
+        let bound = match (bindings.next(), bindings.next()) {
+            (None, _) => !self.is_recycled(),
+            (Some(b), None) => self.is_recycled() && b.value == self.segment_id,
+            (Some(_), Some(_)) => false,
+        };
+        bound
+            && h.tenant == self.tenant_id
+            && h.namespace == self.namespace_id
+            && h.security_domain == self.security_domain_id
+            && h.allocation_id == self.allocation_id
+            && h.segment_generation == self.segment_generation
+    }
 }
 
 fn validate_segment(h: &SegmentHeaderV1, opts: DecodeOptions) -> Result<(), FormatError> {
+    // SEAM-04 INV-PF-04: a required bit this reader does not know is never written or accepted
+    if h.required_features & !SEG_REQ_KNOWN != 0 {
+        return Err(FormatError::Unsupported("unknown required feature bit"));
+    }
     // SEAM-04 INV-PF-07 OD-PF-04: one namespace and one security domain per segment, all named explicitly
     if [
         &h.segment_id,
@@ -162,7 +215,7 @@ pub fn encode_segment_header(h: &SegmentHeaderV1) -> Result<Vec<u8>, FormatError
     v.extend_from_slice(&SEGMENT_MAGIC);
     v.extend_from_slice(&SEGMENT_FORMAT_V1.to_le_bytes());
     v.extend_from_slice(&SEGMENT_FIXED_LEN.to_le_bytes());
-    v.extend_from_slice(&0u32.to_le_bytes()); // required_features: none defined in v1
+    v.extend_from_slice(&h.required_features.to_le_bytes());
     v.extend_from_slice(&h.optional_features.to_le_bytes());
     v.extend_from_slice(&h.record_alignment.to_le_bytes());
     v.extend_from_slice(&h.check_block_size.to_le_bytes());
@@ -212,8 +265,9 @@ pub fn decode_segment_header(
     if c.u16()? != SEGMENT_FIXED_LEN {
         return Err(FormatError::Unsupported("unknown fixed_len"));
     }
-    // SEAM-04 INV-PF-04: v1 defines no segment required feature bit, so any set bit is unknown and rejects
-    if c.u32()? != 0 {
+    // SEAM-04 INV-PF-04: RECYCLED is the one known required bit; any other set bit is unknown and rejects
+    let required_features = c.u32()?;
+    if required_features & !SEG_REQ_KNOWN != 0 {
         return Err(FormatError::Unsupported("unknown required feature bit"));
     }
     let optional_features = c.u32()?;
@@ -242,6 +296,7 @@ pub fn decode_segment_header(
         return Err(malformed("segment reserved u64 at 184 set"));
     }
     let h = SegmentHeaderV1 {
+        required_features,
         optional_features,
         record_alignment,
         check_block_size,

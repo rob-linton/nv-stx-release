@@ -10,6 +10,7 @@
 
 use nv_stx_billing::BilError;
 use nv_stx_billing::evidence::EvidenceError;
+use nv_stx_billing::producer::ReserveFull;
 use nv_stx_errors::registry::{entries, lookup_name};
 
 const SEAM: &str = include_str!("../../../PLANS/architecture/seams/SEAM-25-billing-metering.md");
@@ -78,13 +79,15 @@ fn every_code_raised_is_registered() {
         EvidenceError::Rejected("x"),
     ]
     .map(EvidenceError::code);
+    // the producer reserve (§3.22.1 row 2), raised only while metering is enabled
+    let reserve = [ReserveFull::Namespace, ReserveFull::Process].map(ReserveFull::code);
     // CP-023 `RatingError::code` (rating/v1.rs), which this crate cannot link
     let rating = [
         "BIL_RATE_VERSION_INVALID",
         "BIL_INTERVAL_NOT_CLOSED",
         "BIL_UNRESOLVED_GAP",
     ];
-    for code in bil.iter().chain(&evidence).chain(&rating) {
+    for code in bil.iter().chain(&evidence).chain(&reserve).chain(&rating) {
         let e = lookup_name(code).unwrap_or_else(|| panic!("{code} is not registered"));
         assert_eq!(e.code().domain(), 0x19, "{code}");
     }
