@@ -540,6 +540,8 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
 fn ct_dep_40_another_unit_or_op_is_refused() {
     for unit in [
         "nv-stx-provider@cp-020.socket",
+        // S2a: cp-006 is hosted but has no unit row, so the helper never controls its socket
+        "nv-stx-provider@cp-006.socket",
         "nv-stx-agent.service",
         "nv-stx-provider@cp-023.service",
     ] {
