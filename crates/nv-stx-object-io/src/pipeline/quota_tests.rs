@@ -469,6 +469,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             versioning: None,
             marker_generation: None,
             withdraw: &[],
+            removed_event_id: None,
         },
     ));
     assert!(out.is_ok(), "{out:?}");
