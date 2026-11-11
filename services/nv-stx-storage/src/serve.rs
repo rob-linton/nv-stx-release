@@ -1300,6 +1300,7 @@ async fn start_and_serve(
             tokio::runtime::Handle::current(),
             rows,
             product_node,
+            cfg.small_record_lanes,
             host,
         ))
     };

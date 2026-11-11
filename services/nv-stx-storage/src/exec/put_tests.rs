@@ -3738,6 +3738,22 @@ mod bed_rerun {
                 StoreScope,
                 Vec<crate::exec::bench_replay::RecordAt>,
             ) {
+                real_carriers_on(product, carriers, tag, 1)
+            }
+
+            /// [`real_carriers`] on a store with `lanes` small-record lanes per key (CP-014 lane fan-out).
+            #[cfg(feature = "dev-failpoints")]
+            fn real_carriers_on(
+                product: &MemStore,
+                carriers: &[(RecordId, &[u8])],
+                tag: &str,
+                lanes: u8,
+            ) -> (
+                RealPool,
+                nv_stx_cp_014_xfs_store::store::XfsStore,
+                StoreScope,
+                Vec<crate::exec::bench_replay::RecordAt>,
+            ) {
                 use nv_stx_cp_014_xfs_store::lane::allocation_dir;
                 use nv_stx_cp_014_xfs_store::store::{BaselineRepr, XfsStore, XfsStoreConfig};
                 use nv_stx_encoded_store::store::RecordWrite;
@@ -3817,7 +3833,8 @@ mod bed_rerun {
                     },
                     Arc::new(SegIds(std::sync::atomic::AtomicU64::new(0))),
                     Arc::new(BaselineRepr),
-                );
+                )
+                .with_small_record_lanes(lanes);
                 let write = StoreScope {
                     capability: r.scope_capability,
                     tenant: r.tenant,
@@ -3914,6 +3931,78 @@ mod bed_rerun {
                     listed,
                     scanned: scan.scanned,
                 })
+            }
+
+            /// Lane fan-out, spread replay (XO, 10 Nov 2026): four answered one-sync PUTs of ONE key, crashed before any
+            /// publication, their carriers on a REAL CP-014 store with four lanes per key, so each sits on its own
+            /// lane's segment, written in `committed_at_ns` order 2, 4, 1, 3. The start replay (`scan_replay` +
+            /// `replay_namespace_quarantining`, as the product runs it) lists every lane's carrier and the newest
+            /// `committed_at_ns` is the key's current version: lane order is never an ordering.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn a_keys_answered_puts_spread_over_every_lane_replay_with_the_newest_current() {
+                use crate::exec::bench_replay::ReplayPort as _;
+                use nv_stx_format::object_meta::{MetaAudit, ObjectMetaV1};
+                let crash = tagged_crash(&[]);
+                let reader = Arc::clone(&crash.job.ctx);
+                let bucket = reader.bucket().unwrap().bucket;
+                let key = crash.job.put.key.clone();
+                drop(crash.job);
+                let v = crash.store.metas.lock().unwrap()[0].1.clone();
+                let m = ObjectMetaV1::decode(&v).unwrap();
+                let main_id = crash.store.meta_receipts.lock().unwrap()[0].record_id;
+                let t = m.committed_at_ns;
+                let ats = [t + 2, t + 4, t + 1, t + 3];
+                // four versions of the key, each with its own generation, commit, manifest and T1 IDs and record
+                let versions: Vec<(RecordId, Vec<u8>, [u8; 16])> = ats
+                    .iter()
+                    .zip([0x81u8, 0x82, 0x83, 0x84])
+                    .map(|(at, x)| {
+                        // byte 0 (the harness IDs are small integers, so a byte-15 flip could zero one)
+                        let flip = |mut id: [u8; 16]| {
+                            id[0] ^= x;
+                            id
+                        };
+                        let mut n = m.clone();
+                        n.generation = flip(n.generation);
+                        n.commit_id = flip(n.commit_id);
+                        n.manifest_id = flip(n.manifest_id);
+                        n.audit = n.audit.map(|a| MetaAudit {
+                            request_id: flip(a.request_id),
+                            audit_event_id: flip(a.audit_event_id),
+                        });
+                        n.committed_at_ns = *at;
+                        (
+                            RecordId::from_bytes(flip(*main_id.as_bytes())).unwrap(),
+                            n.encode().unwrap(),
+                            n.generation,
+                        )
+                    })
+                    .collect();
+                let carriers: Vec<(RecordId, &[u8])> =
+                    versions.iter().map(|(id, b, _)| (*id, &b[..])).collect();
+                let (_pool, st, read, at) = real_carriers_on(&crash.store, &carriers, "spread", 4);
+                let segs: std::collections::HashSet<_> = at.iter().map(|(s, _)| *s).collect();
+                assert_eq!(
+                    segs.len(),
+                    4,
+                    "harness: each carrier on its own lane's segment"
+                );
+                let md = Outbox::default();
+                let out = start_replay(&st, &read, &md, &crash.live, &Default::default())
+                    .map_err(|f| f.error)
+                    .unwrap();
+                assert!(out.quarantined.is_empty(), "nothing quarantined");
+                assert_eq!(out.listed.len(), 4, "the scan lists every lane's carrier");
+                let head = md
+                    .head(&reader, bucket, &key)
+                    .unwrap()
+                    .expect("the key has a head");
+                assert_eq!(
+                    head.generation, versions[1].2,
+                    "the newest committed_at_ns is current"
+                );
+                assert_eq!(head.committed_at_ns, Some(ats[1]));
             }
 
             /// `f`'s result and every line it logged at WARN or above, as plain text.
