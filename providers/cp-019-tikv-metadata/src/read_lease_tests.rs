@@ -1620,6 +1620,7 @@ mod put_view {
                 written: vec![credential()],
                 wait: true,
                 waited: Vec::new(),
+                unknown: false,
             },
             None,
             WAIT,
