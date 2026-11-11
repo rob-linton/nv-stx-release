@@ -1924,6 +1924,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
             now_ns: T0 + 300,
+            removed_event_id: None,
             marker_generation: None,
             versioning: None,
         },
