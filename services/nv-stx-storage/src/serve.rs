@@ -454,6 +454,30 @@ fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");
 }
 
+/// The product start's first-tenant step (S1.23 P6): `crate::first_tenant::start` on `authority`, the product META
+/// host's one shared store, as the instance the own-admission probe `own` answers for at the claim. An admission no
+/// longer held at the claim and a latch of another statement (or an expired statement no latch records) are 78; PD
+/// unreached or any other store failure is 70.
+#[cfg(feature = "first-tenant")]
+async fn first_tenant_step<A: nv_stx_metadata::authority::MetadataAuthority>(
+    authority: &A,
+    own: &crate::acceptor::OwnAdmission,
+    checked: &crate::product_start::Checked,
+) -> Result<(), StartError> {
+    // SEAM-13 INV-ID-01: the probe re-verifies the start's decision at the identity's clock immediately before the claim
+    crate::first_tenant::start(authority, &|| own.admitted_now().ok(), checked)
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            tracing::error!(reason = %e, "storage: the first-tenant step refused the start");
+            match e {
+                // SEAM-19 INV-DEP-30: a decision a restart cannot change is 78, never restarted
+                crate::first_tenant::StartRefused::Config(s) => StartError::Config(s),
+                crate::first_tenant::StartRefused::Internal(s) => StartError::Internal(s),
+            }
+        })
+}
+
 /// S1.23 P3b: what a product start verified and built before anything is written, in [`product_prestart`]'s order.
 #[cfg_attr(
     feature = "bed-file-identity",
@@ -602,7 +626,10 @@ fn product_refused(e: String) -> StartError {
 ///    unreachable or of another layout 70), served over the process runtime with its lease keeper; and (P3b-2 S5, a
 ///    `data-path` build) the product exec server over the same authority and rings, as the instance the catalog's
 ///    `holders[]` row names for this node (no row is 78, checked before the dial), with option (A) one-sync on unless
-///    `object_meta_one_sync = false` (P3b-2 S6), its two-sync fallbacks read from the catalog and the authority.
+///    `object_meta_one_sync = false` (P3b-2 S6), its two-sync fallbacks read from the catalog and the authority;
+/// 5. (S1.23 P6, `first-tenant`) between the META build and the exec server, a configured bootstrap statement claims or
+///    resumes the first-tenant latch on the META host's one shared store ([`first_tenant_step`]: 78 for a decision a
+///    restart cannot change, 70 otherwise); a statement without a meta-plane credential is 78.
 pub(crate) async fn product_prestart(
     cfg: &StorageConfig,
     store: &crate::config::IdentityStore,
@@ -656,6 +683,15 @@ pub(crate) async fn product_prestart(
     #[cfg(feature = "provider-cp-019")]
     let meta = match &start.meta {
         None => {
+            // S1.23 P6: a configured statement is claimed through the META host's store, so it needs one (78)
+            #[cfg(feature = "first-tenant")]
+            if start.bootstrap.is_some() {
+                return Err(product_refused(
+                    "identity.store.bootstrap_statement: the first-tenant latch is written through the product META \
+                     host, and identity.store names no meta-plane credential"
+                        .into(),
+                ));
+            }
             tracing::warn!(
                 "identity.store names no meta-plane credential: no product META host (C2 META is refused) and no exec \
                  server (EXEC is refused)"
@@ -690,6 +726,16 @@ pub(crate) async fn product_prestart(
                     StartError::Internal(format!("META host: {s}"))
                 }
             })?;
+            // one own-admission probe for the first-tenant claim and the exec server's crash replay
+            #[cfg(any(feature = "first-tenant", feature = "data-path"))]
+            let own = Arc::new(start.identity.own_admission());
+            // S1.23 P6: a configured statement claims or resumes the first tenant on this host's one shared store,
+            // after the META build and the holders-row check, before the exec server, the acceptor and READY; a
+            // refusal never reports READY
+            #[cfg(feature = "first-tenant")]
+            if let Some(checked) = &start.bootstrap {
+                first_tenant_step(adapter.ports().store.authority(), &own, checked).await?;
+            }
             // SEAM-03 INV-MD-21: (§3.14) one TikvAuthority, so one broker instance and one MVCC lease, kept by the
             // META host's keeper alone (`product_meta::serve`); the exec server starts no keeper and no GC coordinator
             // (R-GC)
@@ -704,7 +750,7 @@ pub(crate) async fn product_prestart(
                     service,
                     // SEAM-13 INV-ID-09: (#1745 M4) the crash replay mints only while storage's own decision verifies
                     // now, on the synchronised kernel clock, re-verified on every call
-                    Arc::new(start.identity.own_admission()),
+                    own,
                     digest,
                     tokio::runtime::Handle::current(),
                     start.identity.audit_seal_key(),
@@ -982,8 +1028,73 @@ async fn start_and_serve(
                         g.release_digest,
                         cfg.dev_gate_buckets.clone(),
                     );
+                    // WP-D2-02 slice 2: object.pre-publish at W5 too, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_pre_publish {
+                        host.with_pre_publish(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 8: get.admit on every GET, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_get_admit {
+                        host.with_get_admit(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 3: put.inspect on a whole PUT's first window, on its own session, when asked
+                    let host = if cfg.dev_gate_put_inspect {
+                        host.with_put_inspect(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 3: multipart.part-ready on every UploadPart, on its own session, when asked
+                    let host = if cfg.dev_gate_part_ready {
+                        host.with_part_ready(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 5: the gates the bed declares optional take skip-on-timeout
+                    let host = host
+                        .with_optional(&cfg.dev_gate_optional)
+                        .with_binding_generation(cfg.dev_gate_binding_generation);
+                    // WP-D2-03 task 1: pre-publish answers mint receipts on this node (reuse only when the bed asks)
+                    let host = match bed
+                        .as_ref()
+                        .and_then(|b| nv_stx_types::id::NodeId::from_bytes(b.own_node).ok())
+                    {
+                        Some(node) => host.with_receipts(node, cfg.dev_gate_receipt_reuse_ms),
+                        // fail closed (task 2): a pre-publish gate always mints the receipts its release needs
+                        None if cfg.dev_gate_pre_publish => {
+                            return Err(StartError::Config(
+                                "dev_gate: pre_publish needs the bed's own node to mint receipts"
+                                    .into(),
+                            ));
+                        }
+                        None => host,
+                    };
+                    // WP-D2-05 slice 1: the feed publishes the observer's derived outputs, under the DestinationGrant
+                    // `[dev_gate] output_grant` names (slice D)
+                    let sink = host.derived_sink(
+                        cfg.dev_gate_output_grant,
+                        crate::exec::derived::ExtensionRef {
+                            release_digest: g.release_digest,
+                            provider_uid: g.provider_uid,
+                            binding: [0u8; 16],
+                        },
+                    );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
-                        Some(d) => host.with_committed(Box::new(d)),
+                        Some(d) => host.with_committed(Box::new(d), Some(sink)),
                         None => host,
                     }
                 }
@@ -1003,7 +1114,10 @@ async fn start_and_serve(
                 },
                 None => host,
             };
-            Some(Arc::new(host))
+            let host = Arc::new(host);
+            // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing
+            host.start_without_pool();
+            Some(host)
         }
         (Some(_), None) => {
             tracing::error!(
@@ -1196,6 +1310,7 @@ async fn start_and_serve(
             tokio::runtime::Handle::current(),
             rows,
             product_node,
+            cfg.small_record_lanes,
             host,
         ))
     };

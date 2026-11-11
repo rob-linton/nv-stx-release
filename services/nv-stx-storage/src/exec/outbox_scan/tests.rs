@@ -184,6 +184,7 @@ fn emitted(mem: &Mem, p: u16, order: u64) {
                 policy_generation: 4,
                 trace_id: Vec::new(),
                 data: vec![1; 8],
+                bytes_through: None,
             },
         ),
     );
@@ -198,6 +199,7 @@ fn cursor(consumer: &str, acked: u64) -> OutboxConsumer {
         acked_order: acked,
         consumer_fence: 1,
         updated_ns: 1,
+        bytes_acked: None,
     }
 }
 
@@ -725,6 +727,7 @@ fn s625f_condition_3_end_to_end_a_delivery_under_the_grant_equals_one_under_a_li
             content_type: b"image/png".to_vec(),
             user_metadata: vec![(b"colour".to_vec(), b"blue".to_vec())],
             generation: [0x45; 16],
+            bucket_id: bucket(),
         }]
     );
     let (jg, jc) = (jobs(&granted), jobs(&noted));

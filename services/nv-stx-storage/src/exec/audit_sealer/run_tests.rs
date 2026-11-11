@@ -165,6 +165,7 @@ fn event(p: u16, order: u64) -> (OutboxEventKey, OutboxEvent) {
             event: id,
         },
         OutboxEvent {
+            bytes_through: None,
             id: id.as_bytes().to_vec(),
             r#type: event_type(EventClass::AuditRequired),
             time_ns: 1,
@@ -459,6 +460,7 @@ impl GuardedTxn for MemTxn<'_> {
                 policy_generation: ev.policy_generation,
                 trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
                 data: ev.data,
+                bytes_through: None,
             };
             if let Err(e) = self.put(&key, &event) {
                 failed = Some(e);
@@ -496,20 +498,50 @@ impl GuardedTxn for MemTxn<'_> {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
         // S6.25 (F) D3: the range read through the purpose's family gate (OutboxEvent 0x70)
-        let page = self
+        let gate = self
             .gate
-            .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT)
-            .map(|()| {
-                self.mem
-                    .outbox
-                    .lock()
-                    .unwrap()
-                    .range((partition, after + 1)..=(partition, u64::MAX))
-                    .take(usize::try_from(limit).unwrap())
-                    .map(|(_, v)| v.clone())
-                    .collect::<Vec<_>>()
-            });
-        async move { page }
+            .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT);
+        let outbox = self.mem.outbox.lock().unwrap();
+        let page: Vec<_> = outbox
+            .range((partition, after + 1)..=(partition, u64::MAX))
+            .take(usize::try_from(limit).unwrap())
+            .map(|(_, v)| v.clone())
+            .collect();
+        // as CP-019: a run past `after + 1` with nothing retained at or below `after` is a trimmed prefix
+        let gap = nv_stx_metadata::authority::outbox_leading_gap(after, &page)
+            && outbox
+                .range((partition, 0)..=(partition, after))
+                .next()
+                .is_none();
+        drop(outbox);
+        async move {
+            gate?;
+            if gap {
+                Err(nv_stx_metadata::authority::feed_gap())
+            } else {
+                Ok(page)
+            }
+        }
+    }
+    fn outbox_from(
+        &mut self,
+        partition: u16,
+        from: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
+        let gate = self
+            .gate
+            .scan(nv_stx_metadata::authority::FAMILY_OUTBOX_EVENT);
+        let page: Vec<_> = self
+            .mem
+            .outbox
+            .lock()
+            .unwrap()
+            .range((partition, from)..=(partition, u64::MAX))
+            .take(usize::try_from(limit).unwrap())
+            .map(|(_, v)| v.clone())
+            .collect();
+        async move { gate.map(|()| page) }
     }
     fn heads_after(
         &mut self,
@@ -680,7 +712,11 @@ impl GuardedTxn for MemTxn<'_> {
                     return Err(conflict());
                 }
             }
-            assert!(marker.is_some(), "a sealing commit carries its marker");
+            // as CP-019's commit: a marker is required unless the scope is self-marked (the first-tenant latch, P6)
+            assert!(
+                marker.is_some() || self.scope.self_marked_commit().is_some(),
+                "a sealing commit carries its marker"
+            );
             self.mem.markers.lock().unwrap().extend(marker);
             self.mem.types.lock().unwrap().extend(self.typed);
             let mut outbox = self.mem.outbox.lock().unwrap();
@@ -698,6 +734,11 @@ impl GuardedTxn for MemTxn<'_> {
                         rows.insert(k, (rev, b));
                     }
                     None => {
+                        // the retention trim deletes 0x70 rows, which this double keeps in its typed outbox
+                        if let Ok(ok) = OutboxEventKey::decode_under(&self.scope, &k) {
+                            // through the guard this commit already holds (a second lock() would self-deadlock)
+                            outbox.remove(&(ok.partition, ok.commit_order));
+                        }
                         rows.remove(&k);
                     }
                 }
@@ -784,6 +825,41 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_q
     let run = block_on(sealer.run_once(&mem));
     assert_eq!((run.batches, run.failed), (0, 0));
     assert_eq!(mem.counts(), (0, 0, 0));
+}
+
+/// Outbox byte budget (PR-1): the sealer's cursor copies the partition's running byte count from the last event it
+/// passed, whatever its class (here a gc.handoff before the audit event), and stays unknown after a pre-PR event.
+#[test]
+fn the_sealers_cursor_copies_the_bytes_through_of_the_last_event_it_passed() {
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = primed(&mem, &c);
+    let bytes_acked = || {
+        mem.get::<OutboxConsumer>(
+            &scope(&c),
+            &OutboxConsumerKey {
+                consumer_id: CONSUMER.into(),
+                partition: P,
+            },
+        )
+        .and_then(|r| r.bytes_acked)
+    };
+    // a pre-PR event (no count): the cursor moves, its byte count stays unknown
+    mem.publish(P, 1);
+    sealer.committed(&c, bucket(), P);
+    assert_eq!(block_on(sealer.run_once(&mem)).batches, 1);
+    assert_eq!(bytes_acked(), None);
+    // counted events: a gc.handoff, then the audit event the batch ends at
+    let (k2, mut e2) = event(P, 2);
+    e2.r#type = event_type(EventClass::GcHandoff);
+    e2.bytes_through = Some(500);
+    let (k3, mut e3) = event(P, 3);
+    e3.bytes_through = Some(900);
+    mem.outbox.lock().unwrap().insert((P, 2), (k2, e2));
+    mem.outbox.lock().unwrap().insert((P, 3), (k3, e3));
+    sealer.committed(&c, bucket(), P);
+    assert_eq!(block_on(sealer.run_once(&mem)).batches, 1);
+    assert_eq!(chain(&mem, &c, P).0, 3);
+    assert_eq!(bytes_acked(), Some(900));
 }
 
 /// XO HIGH on #1667: a start replay's quarantine, with no PUT after it, is sealed on the sealer's next tick and

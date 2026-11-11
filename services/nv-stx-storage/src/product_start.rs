@@ -14,8 +14,10 @@
 //!    verifies under the bundle's admission-sign members, is addressed to this leaf and never rolls back). No ring
 //!    configured, or any ring refused: the start is refused (78), fail closed.
 //! 4. The first-tenant bootstrap statement (`identity.store.bootstrap_statement`), when configured: verified under the
-//!    bundle's tenant-bootstrap members (`verify_bootstrap`) and held for the T1 writer (9b-2+); an unsigned, foreign
-//!    or expired statement refuses the start (78).
+//!    bundle's tenant-bootstrap members ([`check_statement`]) and held for the first-tenant start (P6,
+//!    `crate::first_tenant`); an unsigned or foreign statement refuses the start (78). An expired one whose signature,
+//!    signer and binding still verify is held by its digest only, which the first-tenant start accepts only when the
+//!    latch already records it (a restart after the claim; XO ruling of 10 November 2026).
 //! 5. (S1.23 P7b) The signed metadata catalog (`[metadata] catalog`), after every refuse-only step so a refused start
 //!    never raises its floor file: [`crate::catalog_source::stand_ins`] under the bundle step 2 verified, loaded once and
 //!    held for the pools' registration rows and P5b's product META host. SEAM-03 OD-MD-36 C1: none configured, or one
@@ -29,10 +31,13 @@
 use std::io::{self, Read};
 use std::path::Path;
 
-use nv_stx_identity::bootstrap::{BOOTSTRAP_CAP, VerifiedBootstrap, verify_bootstrap};
+use nv_stx_identity::bootstrap::{
+    BOOTSTRAP_CAP, BootstrapError, VerifiedBootstrap, verify_bootstrap, verify_bootstrap_digest,
+};
 use nv_stx_identity::cert::UnixTime;
 use nv_stx_identity::secrets::{RingInstall, RingPurpose, RingScope};
 use nv_stx_identity::service_identity::install_ring_file;
+use nv_stx_identity::trust::VerifiedTrustBundle;
 use nv_stx_kernel_clock::KernelClockReading;
 
 use crate::acceptor::{Clock, Identity};
@@ -93,8 +98,8 @@ pub(crate) struct ProductStart {
     /// The installed rings, `s3-credential-seal` then `cp019-token-root`; moved into the product META host's ports
     /// (`product_rings`) when it is built, so the key bytes are held once.
     pub(crate) rings: Vec<RingInstall>,
-    /// The verified first-tenant statement, for the T1 writer (9b-2+).
-    pub(crate) bootstrap: Option<VerifiedBootstrap>,
+    /// The checked first-tenant statement, for the first-tenant start (P6).
+    pub(crate) bootstrap: Option<Checked>,
     /// Step 5: the catalog's stand-ins, for the pools' rows and P5b's product META host.
     #[cfg(feature = "provider-cp-019")]
     #[cfg_attr(
@@ -108,6 +113,44 @@ pub(crate) struct ProductStart {
     /// Step 6: the product META host's identity half; `None` when `identity.store` names no meta-plane credential.
     #[cfg(feature = "provider-cp-019")]
     pub(crate) meta: Option<crate::product_meta::ProductIdentity>,
+}
+
+/// A configured statement after its check (step 4).
+pub(crate) enum Checked {
+    /// Verified in its window.
+    Current(VerifiedBootstrap),
+    /// Expired, every other check passed: its payload digest only.
+    Expired([u8; 32]),
+}
+
+impl Checked {
+    /// The statement's payload digest, the latch's key fact.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        match self {
+            Checked::Current(v) => v.payload_digest(),
+            Checked::Expired(d) => *d,
+        }
+    }
+}
+
+/// Step 4 at the caller's synchronised time `now_ms`.
+///
+/// # Errors
+/// Every [`BootstrapError`] of [`verify_bootstrap`] but `Expired`, and for an expired statement every error of
+/// [`verify_bootstrap_digest`].
+pub(crate) fn check_statement(
+    bytes: &[u8],
+    bundle: &VerifiedTrustBundle,
+    now_ms: u64,
+) -> Result<Checked, BootstrapError> {
+    match verify_bootstrap(bytes, bundle, now_ms) {
+        Ok(v) => Ok(Checked::Current(v)),
+        // an expired statement is never acted on (XO ruling, 10 November 2026): its digest may only match a latch
+        Err(BootstrapError::Expired) => {
+            Ok(Checked::Expired(verify_bootstrap_digest(bytes, bundle)?))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Why a product start was refused; it reads as its reason.
@@ -193,14 +236,7 @@ fn check_at(
     }
     let bootstrap = match &store.bootstrap_statement {
         None => None,
-        Some(p) => {
-            let bytes = read_capped(p, BOOTSTRAP_CAP)
-                .map_err(|e| format!("identity.store.bootstrap_statement: {e}"))?;
-            Some(
-                verify_bootstrap(&bytes, si.bundle(), now_ms)
-                    .map_err(|e| format!("identity.store.bootstrap_statement: {e}"))?,
-            )
-        }
+        Some(p) => Some(read_statement(p, si.bundle(), now_ms)?),
     };
     #[cfg(feature = "provider-cp-019")]
     let catalog = crate::catalog_source::stand_ins(catalog, si.bundle());
@@ -227,6 +263,22 @@ fn check_at(
         #[cfg(feature = "provider-cp-019")]
         meta,
     })
+}
+
+/// Step 4 on the statement file at `path` (`identity.store.bootstrap_statement`), under `bundle` at `now_ms`; the
+/// start and `check-front` read it alike.
+///
+/// # Errors
+/// The file unread, or [`check_statement`]'s refusal, naming the key.
+pub(crate) fn read_statement(
+    path: &Path,
+    bundle: &VerifiedTrustBundle,
+    now_ms: u64,
+) -> Result<Checked, String> {
+    let bytes = read_capped(path, BOOTSTRAP_CAP)
+        .map_err(|e| format!("identity.store.bootstrap_statement: {e}"))?;
+    check_statement(&bytes, bundle, now_ms)
+        .map_err(|e| format!("identity.store.bootstrap_statement: {e}"))
 }
 
 /// A regular file (never a symlink) of at most `cap` bytes.
