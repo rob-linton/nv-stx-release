@@ -5,6 +5,7 @@
   "registry_version": 1,
   "description": "The compiled management route registry (SEAM-17 §3.2). One row per route: the 20 nv-stx-agent serves today (19 on agent.mgmt, local.node.claim on agent.mgmt.local), the three discovery routes and two Reserved rows. Each row's fields are §3.2's RouteSpec fields; request_schema and response_schema name components.schemas entries of schemas/openapi/components.v1.json; audit_code is §3.2's; the openapi object holds documentation only (summary, success response, problem statuses, extra headers) and never reaches ROUTES. path_params gives the schema of every template parameter. `cargo xtask codegen` (generator route-registry) generates crates/nv-stx-mgmt-api/src/generated/routes.rs and schemas/openapi/nv-stx-management.v1.openapi.json from this file; adding a row is a seam change (§13).",
   "path_params": {
+    "challenge_id": { "type": "string", "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$" },
     "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
     "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -40,6 +41,58 @@
       "response_schema": "LoginResponse",
       "openapi": {
         "summary": "Local-account login (SEAM-17 §3.10.1; SEAM-14 §3.4)",
+        "success": { "status": 201, "description": "Session issued" },
+        "problems": [400, 401, 429, 503]
+      }
+    },
+    {
+      "operation": "auth.challenges.create",
+      "method": "POST",
+      "path_template": "/v1/auth/challenges",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:auth.challenges.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "ChallengeRequest",
+      "response_schema": "ChallengeResponse",
+      "openapi": {
+        "summary": "Begin a provider-mechanism login transaction (SEAM-17 §3.10.1; SEAM-14 §3.5)",
+        "success": { "status": 201, "description": "Transaction begun; its first challenge" },
+        "problems": [400, 422, 429, 503]
+      }
+    },
+    {
+      "operation": "auth.challenges.complete",
+      "method": "POST",
+      "path_template": "/v1/auth/challenges/{challenge_id}/complete",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:auth.challenges.complete" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 8,
+      "request_schema": "ChallengeCompleteRequest",
+      "response_schema": "LoginResponse",
+      "openapi": {
+        "summary": "Complete a login transaction's step (SEAM-17 §3.10.1; SEAM-14 §3.5)",
         "success": { "status": 201, "description": "Session issued" },
         "problems": [400, 401, 429, 503]
       }

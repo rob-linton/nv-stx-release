@@ -66,8 +66,9 @@ const MAX_BLOCKING_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 /// The `STATUS=` text after `READY=1`. Its claim is checked against the documented routes, not this literal
 /// (`mgmt::session::tests::status_started_says_what_agent_mgmt_serves`): a malformed or oversized request is refused
 /// before authentication (400, 413 or a close), hence "well-formed".
-pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; any \
-     other well-formed request without a valid session bearer is 401)";
+pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; \
+     provider-mechanism login at POST /v1/auth/challenges when authn-reference is hosted; any other well-formed \
+     request without a valid session bearer is 401)";
 /// The test-only state-root flag (sealed feature `bed-probe-root`): the node identity's directory instead of
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]
@@ -608,7 +609,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         },
     );
     let ([cp023_status, cp020_status], mut provider_supervisors) =
-        mgmt::providers::start_hosted(start, provider_cfg);
+        mgmt::providers::start_hosted(&start, provider_cfg);
     // S2.2 task 5d-a: the packages store reads which provider runs from which release (the removals' checks)
     if let Some(p) = &packages {
         p.set_providers(vec![
@@ -616,9 +617,37 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             (mgmt::providers::CP020.instance, cp020_status.clone()),
         ]);
     }
+    // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
+    // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
+    // installed. Under the persisted development epoch; nothing without the mode state (fail closed). "Hosted" is the
+    // supervisors' own set: an instance whose current installation is removed (S2.2 task 5d-a) gets a Stop, never a
+    // Start of its kept release
+    mgmt::unit_requests::start(
+        mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
+        mgmt::unit_requests::plan(&start, &provider_cfg),
+        &*node.journal,
+        devmode.as_deref(),
+    );
+    // WP-D3-07 slice 4b: the node realm's provider-mechanism login, only when node.toml's interim [providers] names
+    // authn-reference; the broker dials the provider on the first request, never at start
+    #[cfg(feature = "bed-probe-root")]
+    let authn = a.state_root.as_ref().map_or_else(
+        || mgmt::authn::AuthnBroker::production(&runtime_dir),
+        |s| {
+            let uid =
+                std::fs::metadata(s).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+            mgmt::authn::AuthnBroker::bed(s, uid)
+        },
+    );
+    #[cfg(not(feature = "bed-probe-root"))]
+    let authn = mgmt::authn::AuthnBroker::production(&runtime_dir);
+    let authn = providers
+        .hosts(mgmt::providers::AUTHN_REF.instance)
+        .then(|| std::sync::Arc::new(authn));
     let claim_host = claim_host
         .with_provider(cp023_status)
-        .with_cp020_provider(cp020_status);
+        .with_cp020_provider(cp020_status)
+        .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {
