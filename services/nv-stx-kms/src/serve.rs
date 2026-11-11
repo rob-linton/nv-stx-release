@@ -8,7 +8,8 @@
 //!                  --client-uid U [--client-uid U ...] [--client-group G] [--socket S]
 //!                  [--agent-uid U [--agent-group G] [--supervisor-socket S]
 //!                   [--svc-ca F] [--trust-domain T] [--cluster-id HEX] [--node-id HEX] [--feed-file F]
-//!                   [--verifier-members F]]
+//!                   [--verifier-members F]
+//!                   [--verifier-api ADDR --verifier-node HEX --svc-cert-chain F --svc-key-dir D]]
 //! ```
 //!
 //! - **Supervisor channel** (with `--agent-uid`): the launch's `NVSTX_INSTANCE_TOKEN` (64 lowercase hex digits, not
@@ -248,7 +249,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
         opts.push((name, value));
     }
-    const KNOWN: [&str; 19] = [
+    const KNOWN: [&str; 23] = [
+        "verifier-api",
+        "verifier-node",
+        "svc-cert-chain",
+        "svc-key-dir",
         "svc-ca",
         "trust-domain",
         "cluster-id",
@@ -322,11 +327,16 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         node_id: one("node-id")?.map(str::to_owned),
         feed_file: one("feed-file")?.map(PathBuf::from),
         verifier_members: one("verifier-members")?.map(PathBuf::from),
+        verifier_api: one("verifier-api")?.map(str::to_owned),
+        verifier_node: one("verifier-node")?.map(str::to_owned),
+        svc_cert_chain: one("svc-cert-chain")?.map(PathBuf::from),
+        svc_key_dir: one("svc-key-dir")?.map(PathBuf::from),
     };
     // the KmsAdmin inputs serve only the supervisor channel: never silently ignored without it
     if agent_uid.is_none() && admin != AdminArgs::default() {
         return Err(
-            "--svc-ca, --trust-domain, --cluster-id, --node-id, --feed-file and --verifier-members need --agent-uid"
+            "--svc-ca, --trust-domain, --cluster-id, --node-id, --feed-file, --verifier-members, --verifier-api, \
+             --verifier-node, --svc-cert-chain and --svc-key-dir need --agent-uid"
                 .to_owned(),
         );
     }

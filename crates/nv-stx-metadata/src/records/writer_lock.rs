@@ -34,7 +34,8 @@ pub struct IdempotencyEntry {
     /// SHA-256 of the idempotency key, 32 bytes.
     #[prost(bytes = "vec", tag = "1")]
     pub key_digest: Vec<u8>,
-    /// The action code (SEAM-06 §3.7: 1 acquire, 2 heartbeat, 3 release).
+    /// The action code (SEAM-06 §3.7: 1 acquire, 2 heartbeat, 3 release; 4 reconcile, S4.6 slice 3 pilot, the §3.6
+    /// row owed in the docs PR).
     #[prost(uint32, tag = "2")]
     pub op: u32,
 }
@@ -157,7 +158,7 @@ impl Body for WriterLock {
         if self
             .idempotency
             .iter()
-            .any(|e| e.key_digest.len() != 32 || !(1..=3).contains(&e.op))
+            .any(|e| e.key_digest.len() != 32 || !(1..=4).contains(&e.op))
         {
             return Err(bad("an idempotency entry is malformed"));
         }
@@ -183,6 +184,60 @@ impl WriterLock {
             _ => Some(lk::LK_UNSUPPORTED_RECORD),
         }
     }
+
+    /// SEAM-06 §3.9 rows 4-13 for a mutation that presents a writer-lock token, under SEAM-03 `Guard::WriterLockHeld`
+    /// (S4.6 slice 3; nv-stx5's ruling of 9 November 2026): `None` when `holder` is this record's current holder, else
+    /// the refusal. In order: an unknown format, kind or state is [`Self::publish_refusal`]'s `LK_UNSUPPORTED_RECORD`;
+    /// a `released` record is `LK_FENCED` (row 4: the token outlived its lock); another fencing counter or session is
+    /// `LK_FENCED` (row 7: a break or a reconcile since); then another owner or epoch, or a state other than `active`,
+    /// is this record's [`Self::publish_refusal`] (`active` `LK_LOCK_HELD`, row 6 indistinguishable from row 5;
+    /// `orphaned` and `recovery-blocked` their own codes). An absent record is [`held_absent_refusal`]'s. The one
+    /// mapping CP-019's guard and every double use.
+    #[must_use]
+    pub fn held_refusal(&self, holder: &LockHolder) -> Option<nv_stx_errors::ErrorCode> {
+        use nv_stx_errors::lk;
+        let refusal = self.publish_refusal();
+        if refusal == Some(lk::LK_UNSUPPORTED_RECORD) {
+            return refusal;
+        }
+        // SEAM-06 INV-LK-05: a released lock, or another incarnation of it, fences the token's holder
+        if self.state == 4
+            || self.fencing_counter != holder.fencing_counter
+            || self.owner_session.as_slice() != holder.session.as_slice()
+        {
+            return Some(lk::LK_FENCED);
+        }
+        if self.state != 1
+            || self.owner_principal.as_slice() != holder.owner.as_slice()
+            || self.acquired_epoch != holder.namespace_epoch
+        {
+            // a non-active state answers by its own code; an active lock of another owner or epoch as held (row 6)
+            return refusal.or(Some(lk::LK_LOCK_HELD));
+        }
+        None
+    }
+}
+
+/// What a mutation presenting a writer-lock token claims about the lock it holds (S4.6 slice 3): the values of the
+/// opened token's payload and the request's principal, compared by [`WriterLock::held_refusal`] with the record read
+/// inside the publication transaction. Plain bytes and integers, as the record stores them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockHolder {
+    /// The fencing counter the token was issued at.
+    pub fencing_counter: u64,
+    /// The token's 16-byte lock session.
+    pub session: [u8; 16],
+    /// The publishing principal (row 6: never another than the record's owner).
+    pub owner: [u8; 16],
+    /// The namespace epoch the token was issued under (the record's `acquired_epoch`).
+    pub namespace_epoch: u64,
+}
+
+/// SEAM-06 §3.9 row 4 under `Guard::WriterLockHeld`: a token presented for a key with no writer-lock record is
+/// `LK_FENCED` (the lock it names is gone, never "unlocked").
+#[must_use]
+pub fn held_absent_refusal() -> nv_stx_errors::ErrorCode {
+    nv_stx_errors::lk::LK_FENCED
 }
 
 /// WriterLockStateIndex `0x18` entry v1: no fields. The key `(state, bucket_id, key)` is the whole fact; the value is
@@ -241,6 +296,18 @@ mod tests {
         ] {
             assert!(decode_body::<WriterLock>(&encode_body(&newer).unwrap()).is_ok());
         }
+        // slice 3: a reconcile's idempotency entry (action 4) decodes
+        let reconciled = WriterLock {
+            idempotency: vec![IdempotencyEntry {
+                key_digest: vec![1; 32],
+                op: 4,
+            }],
+            ..active()
+        };
+        assert_eq!(
+            decode_body::<WriterLock>(&encode_body(&reconciled).unwrap()).unwrap(),
+            reconciled
+        );
         // R4: a reserved tag (20, commit_id) is an unknown field, refused
         let mut extra = bytes.clone();
         extra.extend_from_slice(&[0xA2, 0x01, 0x00]); // field 20, length-delimited, empty
@@ -301,6 +368,14 @@ mod tests {
                 }],
                 ..active()
             },
+            // slice 3: 4 (reconcile) is the last action code; 5 is unknown
+            WriterLock {
+                idempotency: vec![IdempotencyEntry {
+                    key_digest: vec![1; 32],
+                    op: 5,
+                }],
+                ..active()
+            },
         ];
         for (i, b) in bad_ones.iter().enumerate() {
             assert!(b.check().is_err(), "case {i} passed: {b:?}");
@@ -308,6 +383,105 @@ mod tests {
                 decode_body::<WriterLock>(&b.encode_to_vec()).is_err(),
                 "case {i}"
             );
+        }
+    }
+
+    /// S4.6 slice 3, `Guard::WriterLockHeld`'s mapping (nv-stx5's ruling; SEAM-06 §3.9 rows 4-13). ALLOW: the active
+    /// record's own holder (counter, session, owner, epoch). DENY: absent, released (a released lock and a broken one,
+    /// whose counter moved too) `LK_FENCED`; another counter or session `LK_FENCED`; another owner or epoch on an active
+    /// lock `LK_LOCK_HELD`; orphaned, recovery-blocked and an unknown format their own codes, even for the exact holder.
+    #[test]
+    fn the_held_guard_admits_only_the_records_current_holder() {
+        use nv_stx_errors::lk;
+        let holder = LockHolder {
+            fencing_counter: 1,
+            session: [9; 16],
+            owner: [8; 16],
+            namespace_epoch: 1,
+        };
+        assert_eq!(active().held_refusal(&holder), None);
+        assert_eq!(held_absent_refusal(), lk::LK_FENCED);
+        let broken = WriterLock {
+            state: 4,
+            fencing_counter: 2,
+            ..active()
+        };
+        for (what, l, h, want) in [
+            (
+                "released",
+                WriterLock {
+                    state: 4,
+                    ..active()
+                },
+                holder,
+                lk::LK_FENCED,
+            ),
+            ("broken", broken, holder, lk::LK_FENCED),
+            (
+                "other counter",
+                active(),
+                LockHolder {
+                    fencing_counter: 2,
+                    ..holder
+                },
+                lk::LK_FENCED,
+            ),
+            (
+                "other session",
+                active(),
+                LockHolder {
+                    session: [7; 16],
+                    ..holder
+                },
+                lk::LK_FENCED,
+            ),
+            (
+                "other owner",
+                active(),
+                LockHolder {
+                    owner: [6; 16],
+                    ..holder
+                },
+                lk::LK_LOCK_HELD,
+            ),
+            (
+                "other epoch",
+                active(),
+                LockHolder {
+                    namespace_epoch: 2,
+                    ..holder
+                },
+                lk::LK_LOCK_HELD,
+            ),
+            (
+                "orphaned",
+                WriterLock {
+                    state: 2,
+                    ..active()
+                },
+                holder,
+                lk::LK_LOCK_ORPHANED,
+            ),
+            (
+                "recovery-blocked",
+                WriterLock {
+                    state: 3,
+                    ..active()
+                },
+                holder,
+                lk::LK_LOCK_RECOVERY_BLOCKED,
+            ),
+            (
+                "unknown state",
+                WriterLock {
+                    state: 9,
+                    ..active()
+                },
+                holder,
+                lk::LK_UNSUPPORTED_RECORD,
+            ),
+        ] {
+            assert_eq!(l.held_refusal(&h), Some(want), "{what}");
         }
     }
 }

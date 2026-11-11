@@ -1,0 +1,201 @@
+//! `PublicationSink`: the only way derived output is published (SEAM-16 §3.15; INV-EXT-26). WP-D2-05 slice 1.
+//!
+//! OD-EXT-01 interim (a), 6 November 2026: the trait lives here and `nv-stx-storage` implements and wires it. The
+//! kernel side rechecks authority, locks, retention, quota, encryption and fencing and publishes through the ordinary
+//! SEAM-05 publication (`PublishDerivedOutput`, the same final gates as a PUT); a provider only proposes.
+//!
+//! Slice 1 carries one inline output per `object.committed` job, into the source object's bucket under
+//! [`GENERATED_PREFIX`]. [`DerivedOutput::check`] holds the bounds both the provider side and the kernel apply before
+//! any publication work (nv-stx6's minor-2 conditions, 9 November 2026).
+
+use core::future::Future;
+use core::pin::Pin;
+
+use nv_stx_errors::ErrorCode;
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::BucketId;
+use nv_stx_types::name::ObjectKey;
+
+use crate::errors::ExtError;
+
+/// The generated prefix every derived output's key starts with. The `object.committed` feed never dispatches an event
+/// under it (SEAM-16 INV-EXT-35, own outputs excluded: an output never re-triggers a binding), and an output key outside
+/// it is refused, so no chain source → output → output exists.
+pub const GENERATED_PREFIX: &[u8] = b".nvstx-derived/";
+/// The largest inline output body. The provider channel's `max_body` bounds the whole reply too, and the smaller wins.
+pub const MAX_OUTPUT_BODY: usize = 1 << 20;
+/// The largest output `Content-Type`.
+pub const MAX_CONTENT_TYPE: usize = 256;
+
+/// Whether `key` is under [`GENERATED_PREFIX`].
+pub fn is_generated(key: &[u8]) -> bool {
+    key.starts_with(GENERATED_PREFIX)
+}
+
+/// One derived output a provider proposed: the key it is published at, its `Content-Type` and its bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DerivedOutput {
+    /// The output's object key (SEAM-02 `ObjectKey` bytes), under [`GENERATED_PREFIX`].
+    pub key: Vec<u8>,
+    /// Its `Content-Type`; empty for none.
+    pub content_type: Vec<u8>,
+    /// Its bytes.
+    pub body: Vec<u8>,
+}
+
+impl core::fmt::Debug for DerivedOutput {
+    /// Never the body (provider output is untrusted data, INV-EXT-62): only its length.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DerivedOutput")
+            .field("key_len", &self.key.len())
+            .field("content_type_len", &self.content_type.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl DerivedOutput {
+    /// The bounds of an output proposed for the object at `source_key`: a valid SEAM-02 `ObjectKey` under
+    /// [`GENERATED_PREFIX`] and never `source_key`; a `Content-Type` of at most [`MAX_CONTENT_TYPE`] bytes with no
+    /// control character; a body of at most [`MAX_OUTPUT_BODY`] bytes.
+    ///
+    /// # Errors
+    /// `ProviderUnavailable` (a broken provider) for the first bound it breaks; nothing may be published from it.
+    pub fn check(&self, source_key: &[u8]) -> Result<(), ExtError> {
+        let key_ok = ObjectKey::from_wire_bytes(&self.key).is_ok()
+            && is_generated(&self.key)
+            && self.key.len() > GENERATED_PREFIX.len()
+            && self.key != source_key;
+        let type_ok = self.content_type.len() <= MAX_CONTENT_TYPE
+            && self.content_type.iter().all(|&b| (0x20..0x7F).contains(&b));
+        if key_ok && type_ok && self.body.len() <= MAX_OUTPUT_BODY {
+            Ok(())
+        } else {
+            Err(ExtError::ProviderUnavailable)
+        }
+    }
+}
+
+/// The job a publication runs under and the fence its lease holds (SEAM-16 §3.18.2): the kernel checks it inside the
+/// publication transaction (INV-EXT-33), so a cancelled or taken-over job publishes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobFence {
+    /// The job's ID bytes (`jb`).
+    pub job: [u8; 16],
+    /// The fence its lease was claimed at.
+    pub fence: u64,
+}
+
+/// A derived output proposed for publication (SEAM-16 §3.15 `DerivedOutputProposal`, slice 1 subset: inline bytes,
+/// the source object's bucket, no lineage record yet).
+#[derive(Clone, Debug)]
+pub struct DerivedOutputProposal {
+    /// The source object's bucket, from the committed event (kernel authority, never provider input).
+    pub bucket: BucketId,
+    /// The source object's key.
+    pub source_key: Vec<u8>,
+    /// The output.
+    pub output: DerivedOutput,
+    /// The job's §3.18.3 idempotency key.
+    pub idempotency: [u8; 32],
+    /// The job and fence it runs under.
+    pub job: JobFence,
+}
+
+/// What a publication came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedVersion {
+    /// The published version's internal generation bytes.
+    pub generation: [u8; 16],
+    /// Its length, counted by the engine over the output bytes.
+    pub length: u64,
+    /// Its ETag, computed over the output bytes, never the source's (SEAM-07 INV-S3-34).
+    pub etag: String,
+    /// `true` when the job had already published this output: nothing was published again (MKT §10 L499).
+    pub replayed: bool,
+}
+
+/// Why nothing was published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishFailure {
+    /// The job's fence moved (cancelled or taken over): nothing was published, and the job is not this caller's.
+    Fenced,
+    /// Refused for good with this registered code (authority, the bounds, a lock or retention, a key, quota): nothing
+    /// was published, and a retry would be refused the same way.
+    Refused(ErrorCode),
+    /// Not decided (metadata unavailable, the conflict budget spent): nothing is known published; retried later.
+    Retry(ErrorCode),
+}
+
+/// The future [`PublicationSink::publish_derived`] returns.
+pub type PublishFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<PublishedVersion, PublishFailure>> + Send + 'a>>;
+
+/// Publishes derived output (SEAM-16 §3.15). Implemented by `nv-stx-storage` (OD-EXT-01 (a)); the broker publishes
+/// nothing any other way (INV-EXT-26).
+pub trait PublicationSink: Send + Sync {
+    /// Rechecks and publishes `p` under `ctx` (the namespace the job runs in, kernel-derived): the same final gates as
+    /// a PUT, plus the job fence and the job's recorded output, in one publication transaction.
+    fn publish_derived<'a>(
+        &'a self,
+        ctx: &'a RequestContext,
+        p: &'a DerivedOutputProposal,
+    ) -> PublishFuture<'a>;
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)] // a test module; SEAM-01 §3.11 allows these in tests
+    use super::*;
+
+    fn out(key: &[u8], ct: &[u8], body: usize) -> DerivedOutput {
+        DerivedOutput {
+            key: key.to_vec(),
+            content_type: ct.to_vec(),
+            body: vec![0x41; body],
+        }
+    }
+
+    /// ALLOW: a bounded output under the prefix. DENY: every bound, each alone, is a broken provider.
+    #[test]
+    fn an_output_is_checked_against_every_bound() {
+        let src = b"photos/a.jpg";
+        assert_eq!(
+            out(b".nvstx-derived/a.txt", b"text/plain", MAX_OUTPUT_BODY).check(src),
+            Ok(())
+        );
+        let long_key = [b".nvstx-derived/".as_slice(), &[b'k'; 1024]].concat();
+        for bad in [
+            out(b"photos/a.txt", b"", 1),    // outside the prefix: would re-trigger
+            out(b".nvstx-derived/", b"", 1), // the prefix alone
+            out(&long_key, b"", 1),          // over 1024 bytes
+            out(b".nvstx-derived/\xff", b"", 1), // not UTF-8
+            out(b".nvstx-derived/a", &[b'a'; 257], 1), // content type too long
+            out(b".nvstx-derived/a", b"text/plain\r\nX: y", 1), // header injection
+            out(b".nvstx-derived/a", b"", MAX_OUTPUT_BODY + 1), // body too long
+        ] {
+            assert_eq!(
+                bad.check(src),
+                Err(ExtError::ProviderUnavailable),
+                "{bad:?}"
+            );
+        }
+        // DENY: the source key itself (an output never replaces its source)
+        let gen_src = b".nvstx-derived/x";
+        assert_eq!(
+            out(gen_src, b"", 1).check(gen_src),
+            Err(ExtError::ProviderUnavailable)
+        );
+    }
+
+    /// The body never reaches a log line through `Debug`.
+    #[test]
+    fn debug_never_prints_the_body() {
+        let o = DerivedOutput {
+            key: b".nvstx-derived/k".to_vec(),
+            content_type: Vec::new(),
+            body: b"secret-bytes".to_vec(),
+        };
+        assert!(!format!("{o:?}").contains("secret"));
+    }
+}
