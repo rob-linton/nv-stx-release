@@ -2684,7 +2684,7 @@ impl<S: ExecSource> SessionExec<S> {
         use super::writer_lock::is_acquire_denial;
         use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
         use nv_stx_locks::token::{LockTokenHeader, seal};
-        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe, writer_lock};
+        use nv_stx_object_io::pipeline::writer_lock::{LockOp, LockRequest, observe};
         use nv_stx_object_io::pipeline::writer_lock_events::audit_acquire_denied;
         if let Some(refused) = writer_lock_time_gate(self.host.stamp.trusted_time()) {
             tracing::info!(
@@ -2862,32 +2862,31 @@ impl<S: ExecSource> SessionExec<S> {
             #[cfg(not(feature = "bed-file-identity"))]
             occurred_at_ns: 1,
             events,
+            window: None,
         };
-        // S6.25 slice 1 item 2 (note 3): every writer of the key's lock record fences the key first
-        let fenced = fenced_lock_txn(
+        // S6.25 slices 1 and 2b: the local fence, the cross-node barrier and the transaction's window check, in one place
+        // a bed's holders[] (`ExecSource::holder_nodes`); a product source keeps no window and so drains no other node
+        #[cfg(feature = "bed-config-source")]
+        let holders = self.host.source.holder_nodes();
+        #[cfg(not(feature = "bed-config-source"))]
+        let holders: Vec<nv_stx_types::id::NodeId> = Vec::new();
+        // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
+        let own =
+            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
+        let done = match super::writer_lock::lock_change(
+            self.host.meta.authority(),
+            &self.host.rt,
             self.host.bench.as_ref(),
-            bucket,
-            &admitted.key,
+            &holders,
+            own,
             admitted.ctx.deadline(),
-            || {
-                self.host
-                    .rt
-                    .block_on(writer_lock(self.host.meta.authority(), &req, &op))
-            },
-        );
-        let done = match fenced {
+            req,
+            &op,
+        ) {
+            Ok(done) => done,
             Err(e) => {
-                tracing::info!(
-                    op = t.op,
-                    code = %e.code(),
-                    "exec: a writer-lock operation refused: an answered PUT of the key is still being published"
-                );
-                return failure(RpcStatus::AuthorityUnavailable, &e);
-            }
-            Ok(Ok(done)) => done,
-            Ok(Err(e)) => {
                 let status = engine_status(&e);
-                tracing::info!(status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
+                tracing::info!(op = t.op, status = status.name(), code = %e.code(), "exec: writer-lock operation refused");
                 // SEAM-06 INV-LK-36: a reconcile or break refused because the lock is still held records what this
                 // process now sees of it, so a first sight starts the clock and a changed seq restarts it
                 if matches!(op, LockOp::Reconcile { .. } | LockOp::Break { .. })
@@ -3858,6 +3857,9 @@ where
 /// transaction begins, so its `order_ts` is below the lock's commit timestamp; every later PUT of the key either is
 /// refused an early place (the mark) and is checked in its own transaction, or reads its permit view after the lock
 /// committed and sees it (item 1, `KeyLock::Refuses`). The publication guard and the answer can never disagree.
+///
+/// S6.25 slice 2b: this is the local part (step 1) of [`super::writer_lock::lock_change`], the handler's one call; with
+/// more than one storage node `txn` is that function's cross-node barrier and window-checked transaction.
 ///
 /// `Err` (outer): the fence was refused (`MD_AUTHORITY_UNAVAILABLE`, retryable 503): `txn` never ran and nothing was
 /// written. `Ok(r)`: the transaction's own result.
