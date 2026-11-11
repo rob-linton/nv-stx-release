@@ -7,7 +7,8 @@
 //! - Stream: `Namespace(<tenant, namespace>)`, T1, partition = the outbox partition (2 bytes big-endian), the same
 //!   number as the event's [`OutboxPosition`](nv_stx_metadata::authority::OutboxPosition).
 //! - Source: live, `storage` on the context issuer's node; actor: the request's principal; target: the bucket; action:
-//!   the request's operation code; request and trace ID: the request ID (the lb roots the trace there, INV-TEL-45).
+//!   the publishing operation (a PUT's request operation; a Complete's is always CompleteMultipartUpload, also under a
+//!   crash replay's recovery context, which names PutObject); request and trace ID: the request ID (the lb roots the trace there, INV-TEL-45).
 //! - Details: commit ID, internal generation, public version ID (`null`: the pilot publishes unversioned) and the
 //!   version's sequence number.
 //! - The two IDs are kernel-minted by the caller (SEAM-02 0x00A3 and 0x0022): object-io mints nothing.
