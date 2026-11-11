@@ -153,10 +153,70 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
+    /// WP-D2-02 slice 2: also run `object.pre-publish` through the gate at W5, as a required gate (policy `deny`).
+    /// Absent or `false`: no pre-publish gate runs, as before.
+    #[serde(default)]
+    pre_publish: bool,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate (S3 bucket names). Absent: every bucket. Listed: only
     /// these run `put.admit` and get `object.committed`; every other bucket takes the empty plan (INV-EXT-38).
     #[serde(default)]
     buckets: Option<Vec<String>>,
+    /// WP-D2-03 task 8: also run `get.admit` through the gate on every GET's resolved version, before any byte.
+    /// Absent or `false`: no get.admit gate runs, as before.
+    #[serde(default)]
+    get_admit: bool,
+    /// WP-D2-03 task 3: also run `put.inspect` through the gate on every whole PUT's first window, before it is staged.
+    /// Absent or `false`: no put.inspect gate runs, as before.
+    #[serde(default)]
+    put_inspect: bool,
+    /// WP-D2-03 task 3: also run `multipart.part-ready` through the gate on every UploadPart, before its commit.
+    /// Absent or `false`: no part-ready gate runs, as before.
+    #[serde(default)]
+    part_ready: bool,
+    /// WP-D2-03 task 5 (SEAM-16 §3.10.4): the gates the bed declares optional, by hook name, each at most once; an
+    /// optional gate's failure (timeout, author error, crash, missing provider socket) is skipped under
+    /// `skip-on-timeout` and grants nothing, and its answers (deny, indeterminate) still refuse. Absent or empty: every
+    /// gate is required (`deny`), as before.
+    #[serde(default)]
+    optional: Vec<String>,
+    /// WP-D2-03 task 6: the binding generation the bed's gates run under, at least 1; every gated Dispatch's pinned
+    /// `binding` must equal it (a stale pin is refused). Absent: 1, as the bed's lb pins.
+    #[serde(default)]
+    binding_generation: Option<u64>,
+    /// WP-D2-03 task 1: keep the pre-publish gate's allowing receipts this many milliseconds (at least 1) and reuse one
+    /// for a later candidate that satisfies the whole SEAM-16 §3.16.1 predicate. Absent: no reuse; every answer still
+    /// mints and logs a receipt.
+    #[serde(default)]
+    receipt_reuse_ms: Option<u64>,
+}
+
+/// The gates `[dev_gate] optional` may name: the bed's gates of class `gate` (SEAM-16 §3.9.1).
+#[cfg(feature = "dev-gate")]
+pub(crate) const OPTIONAL_GATES: [&str; 5] = [
+    "put.admit",
+    "get.admit",
+    "object.pre-publish",
+    "put.inspect",
+    "multipart.part-ready",
+];
+
+/// The validated `[dev_gate] optional` list: each name one of [`OPTIONAL_GATES`], none twice.
+#[cfg(feature = "dev-gate")]
+fn optional_gates(v: Option<&DevGateValues>) -> Result<Vec<&'static str>, StorageConfigError> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for name in v.map_or(&[][..], |v| v.optional.as_slice()) {
+        let Some(known) = OPTIONAL_GATES.iter().find(|g| **g == name.as_str()) else {
+            return Err(field(
+                DEV_GATE_KEY,
+                "optional names only put.admit, get.admit, object.pre-publish, put.inspect or multipart.part-ready",
+            ));
+        };
+        if out.contains(known) {
+            return Err(field(DEV_GATE_KEY, "optional names each gate at most once"));
+        }
+        out.push(known);
+    }
+    Ok(out)
 }
 
 /// The key path of the development gate's table.
@@ -858,6 +918,28 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_pre_publish: bool,
+    /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_get_admit: bool,
+    /// WP-D2-03 task 3: `[dev_gate] put_inspect = true`, the gate also answers `put.inspect` on a PUT's first window.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_put_inspect: bool,
+    /// WP-D2-03 task 3: `[dev_gate] part_ready = true`, the gate also answers `multipart.part-ready` on every part.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_part_ready: bool,
+    /// WP-D2-03 task 5: `[dev_gate] optional`, the gates whose failures are skipped (`skip-on-timeout`).
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_optional: Vec<&'static str>,
+    /// WP-D2-03 task 6: `[dev_gate] binding_generation` (default 1), the generation a gated Dispatch must pin.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_binding_generation: u64,
+    /// WP-D2-03 task 1: `[dev_gate] receipt_reuse_ms`, how long an allowing pre-publish receipt may be reused; `None`
+    /// is no reuse.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_receipt_reuse_ms: Option<u64>,
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
     pub(crate) catalog: Option<CatalogConfig>,
@@ -1340,6 +1422,27 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_part_ready: v.dev_gate.as_ref().is_some_and(|g| g.part_ready),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_optional: optional_gates(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_binding_generation: match v.dev_gate.as_ref().and_then(|g| g.binding_generation) {
+            None => 1,
+            Some(0) => return Err(field(DEV_GATE_KEY, "binding_generation must be at least 1")),
+            Some(g) => g,
+        },
+        #[cfg(feature = "dev-gate")]
+        dev_gate_receipt_reuse_ms: match v.dev_gate.as_ref().and_then(|g| g.receipt_reuse_ms) {
+            Some(0) => return Err(field(DEV_GATE_KEY, "receipt_reuse_ms must be at least 1")),
+            ms => ms,
+        },
         catalog,
         generation: eff.generation,
     })

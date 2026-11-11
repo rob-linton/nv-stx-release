@@ -146,6 +146,18 @@ pub(crate) mod spans;
 pub(crate) mod put;
 #[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
+// WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal. Compiled with the exec server
+// (`data-path`, P3b-2 S4); its gates are set only by the `dev-gate` bed's `[dev_gate]`, so a product build runs none
+#[cfg(feature = "data-path")]
+pub(crate) mod pre_publish;
+// WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (gate set on a `dev-gate` bed only)
+#[cfg(feature = "data-path")]
+pub(crate) mod put_inspect;
+#[cfg(feature = "data-path")]
+pub(crate) mod receipts;
+// WP-D2-03 task 3: multipart.part-ready before a part's commit (gate set on a `dev-gate` bed only)
+#[cfg(feature = "data-path")]
+pub(crate) mod part_ready;
 // WP-D0-13 task 6 (basic CP-017): the reclaimer, fed by the PUT and DELETE arms after their commits
 #[cfg(feature = "data-path")]
 pub(crate) mod reclaim;
@@ -309,6 +321,8 @@ pub(crate) enum AdmitCheck {
     Route,
     /// c.
     Epoch,
+    /// c2: with gates bound, the pinned binding generation is not the one they run under (WP-D2-03 task 6).
+    Binding,
     /// b0.
     ClaimDecode,
     /// b.
@@ -734,6 +748,9 @@ pub(crate) struct ExecSession {
     revoked: BTreeSet<[u8; 16]>,
     torn_down: bool,
     epoch: Instant,
+    /// WP-D2-03 task 6: the binding generation the session's bound gates run under; `None` while no gate is bound
+    /// (the zero-plugin host, INV-EXT-79), when no binding pin is checked.
+    bindings: Option<u64>,
 }
 
 impl core::fmt::Debug for ExecSession {
@@ -790,7 +807,14 @@ impl ExecSession {
             revoked: BTreeSet::new(),
             torn_down: false,
             epoch: p.epoch,
+            bindings: None,
         }
+    }
+
+    /// WP-D2-03 task 6: the binding generation the bound gates run under (`None`: no gate bound). Set once, by the
+    /// host that binds the gates, before the session's first admission.
+    pub(crate) fn set_bindings(&mut self, generation: Option<u64>) {
+        self.bindings = generation;
     }
 
     /// Live dedupe entries.
@@ -1090,6 +1114,14 @@ pub(crate) fn admit(
         || wire.namespace_epoch != live.namespace_epoch.get()
     {
         return Err(stale(AdmitCheck::Epoch));
+    }
+    // c2, WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, the lb's pinned binding generation
+    // must be the one storage's gates run under; a stale pin is refused here, before any gate runs or any byte is
+    // staged, so nothing is committed. A current pin authorizes nothing on its own: storage runs every bound gate itself
+    if let Some(g) = s.bindings
+        && pins.binding != g
+    {
+        return Err(stale(AdmitCheck::Binding));
     }
     // b0
     let claim = ContextClaim::from_cbe_slice(&d.context).map_err(|_| {
