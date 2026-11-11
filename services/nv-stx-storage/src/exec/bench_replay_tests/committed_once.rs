@@ -123,7 +123,15 @@ struct Port<'a> {
 
 impl Publish for Port<'_> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
-        crate::exec::route_put::MdPublisher(self.mem, None, None, None, Some(self.feed), None)
+        crate::exec::route_put::MdPublisher(
+            self.mem,
+            None,
+            None,
+            None,
+            Some(self.feed),
+            None,
+            nv_stx_kernel::resources::metering::Metering::Disabled,
+        )
             .publish(req)
             .await
     }
