@@ -403,9 +403,9 @@ impl DerivedSink {
             fresh,
             request_id,
         )?;
-        // SEAM-21 INV-ADM-02 (XO ruling, 11 November 2026): the output takes a PUT's bucket-limits decision before
-        // anything is written; E8 counts it against the destination bucket and refuses it over the limit
-        // (`ADM_QUOTA_EXCEEDED`, dead-lettered), and a limits read that fails fails closed
+        // SEAM-21 INV-ADM-02: the output takes a PUT's bucket-limits decision before anything is written; E8 counts
+        // it against the destination bucket and refuses it over the limit (`ADM_QUOTA_EXCEEDED`, dead-lettered), and a
+        // limits read that fails fails closed (XO ruling, 11 November 2026)
         let quota = quota_decision(
             nv_stx_object_io::pipeline::quota::derived(self.meta.authority(), &ctx, p.bucket).await,
         )?;
