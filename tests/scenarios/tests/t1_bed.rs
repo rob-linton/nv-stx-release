@@ -1739,9 +1739,12 @@ import os
 import t1_bed, t1_bed_run
 D = {d:?}
 OUT = {{}}
+WARPS = []
 class T:
     def run(self, h, argv, timeout=0, env=None):
         a = [str(x) for x in argv]
+        if '--obj.size' in a:
+            WARPS.append(a)
         if a[:1] == ['cat'] and '/warp-minio-' in a[1]:
             return 0, OUT['put' if a[1].endswith('-put.stdout') else 'get'], ''
         return 0, '', ''
@@ -1756,7 +1759,7 @@ cases = {{
     'clean': (clean('PUT'), clean('GET')),
     # warp retried 3 SlowDowns silently: its report is clean, the count is not (DENY)
     'retried 503': (HTTP_503 + bare.format(op='PUT'), clean('GET')),
-    # a figure with no count: the 5xx it may hide are unknown, never 0 (DENY)
+    # a scored run carries no count (no --debug): scored, its 5xx not measured (PRESERVE)
     'no count': (bare.format(op='PUT'), clean('GET')),
     'report errors': ('Report: PUT. Concurrency: 32. Ran: 16s\n * Average: 29.32 MiB/s, 0.77 obj/s, 4 errors\n',
                       clean('GET')),
@@ -1778,7 +1781,10 @@ for case, (put, get) in cases.items():
     rows = r.oracle()
     out[case] = {{'rows': sorted([w['mix'], round(w['warp_gb_per_s'], 3)] for w in rows),
                  'errors': s.session.get('warp_errors'),
-                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio']}}
+                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio'],
+                 'http': [h['counts'] for h in s.session.get('warp_http', [])]}}
+out['debug_in_scored_argv'] = [w for w in WARPS if '--debug' in w]
+out['scored_runs'] = len(WARPS)
 print(json.dumps(out))
 "##
     ));
@@ -1823,12 +1829,17 @@ print(json.dumps(out))
             .contains("<ERROR>"),
         "{r}"
     );
-    // T1-37 plan §2.3: the 503s warp retried silently make the mix NoData (WARP_5XX_MAX 0), and so does a figure whose
-    // count is missing; the other mix still scores (PRESERVE)
-    for (case, why) in [
-        ("retried 503", "3 5xx responses"),
-        ("no count", "no warp_glue http status count"),
-    ] {
+    // pilot review HIGH (12 Nov 2026): --debug halves warp's 64 MiB PUT figure, so no scored run carries it
+    assert!(r["scored_runs"].as_u64().unwrap() > 0, "{r}");
+    assert_eq!(r["debug_in_scored_argv"], json!([]), "{r}");
+    // a scored run has no count: both mixes score, the count recorded as None (not measured, never 0)
+    let nc = &r["no count"];
+    assert_eq!(nc["rows"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(nc["errors"], Value::Null, "{r}");
+    assert_eq!(nc["http"][0], Value::Null, "{r}");
+    // T1-37 plan §2.3: where a count is present, the 503s warp retried silently make the mix NoData (WARP_5XX_MAX 0);
+    // the other mix still scores (PRESERVE)
+    for (case, why) in [("retried 503", "3 5xx responses")] {
         let c = &r[case];
         assert_eq!(
             c["rows"],
