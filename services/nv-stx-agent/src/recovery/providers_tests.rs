@@ -183,11 +183,14 @@ fn registry_audit_code() -> Option<u16> {
         .and_then(|r| r.audit_code)
 }
 
+/// A helper request and the journal's frames when the fake helper took it.
+type Taken = (HelperRequest, Vec<Frame>);
+
 /// A fake helper: drains `d/hq`, snapshots the host journal's frames at the moment it takes each request, answers
 /// `executed` (a `HelperResult` written through a rename, as the helper does) and keeps the requests, until dropped.
 struct FakeHelper {
     stop: Arc<AtomicBool>,
-    seen: Arc<Mutex<Vec<(HelperRequest, Vec<Frame>)>>>,
+    seen: Arc<Mutex<Vec<Taken>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -230,7 +233,7 @@ impl FakeHelper {
     }
 
     /// The requests taken, once at least `n` were (or after 10 s, whatever they are then).
-    fn seen_after(&self, n: usize) -> Vec<(HelperRequest, Vec<Frame>)> {
+    fn seen_after(&self, n: usize) -> Vec<Taken> {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.seen.lock().unwrap().len() < n && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
