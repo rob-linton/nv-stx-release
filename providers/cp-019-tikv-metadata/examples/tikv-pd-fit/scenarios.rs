@@ -57,6 +57,9 @@
 //! - S26 (D37 cut 5b, the first lock at the start timestamp): a publication whose first lock meets a head written after
 //!   its start timestamp locks the newer head (revision 1, after the lock batch's retry), never the stale view, and
 //!   commits at revision 2. S17-S19 count one timestamp fewer per publication.
+//! - S35 (the 7 November 2026 distinct-key PUT 503): 32 publications of distinct keys in one bucket, in the kernel's
+//!   order, all emitting into one outbox partition (one shared head, locked last), each run once with no whole-
+//!   transaction retry: all 32 commit and resolve, at 32 consecutive orders (a lost head lock is taken again in place).
 //! - S33 (S4.2 (h) review M1 option (b); bed + test-doubles builds): storage's start-time rewrite of switched-off index
 //!   definitions moves 300 `Ready` rows back to `Building` across three transactions (ALLOW), rewrites nothing on a
 //!   second call, refuses a foreign-stamped row with nothing rewritten (DENY), and never answers `Ok` for a partial
@@ -1745,6 +1748,107 @@ async fn committed_marker(
     }
 }
 
+/// S35 (the 7 November 2026 PUT 503, "commit conflicted after bounded retries" on distinct keys): 32 publications of
+/// distinct keys in one bucket race in the kernel's order (`Guard::NoWriterLock`, one `lock_ahead` of head and
+/// version, then the T1 audit event through `emit_all`), every one into the same outbox partition, so all 32 lock one
+/// shared partition head last (the worst case of SHA-256(bucket ‖ key) mod P). Each runs ONCE, with no whole-
+/// transaction retry, as a PUT's first attempt. ALLOW: all 32 commit and resolve, and the partition holds 32 events
+/// at consecutive orders: a waiter that loses the head to a committed writer takes its lock again in place
+/// (PessimisticRetry, `LOCK_RETRIES`) instead of failing the transaction as `MD_CONFLICT`. DENY: none is lost, and no
+/// two share an order.
+async fn s35_distinct_keys_share_one_outbox_head(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{OutboxEventDraft, OutboxPartitionHeadKey};
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+    const N: u8 = 32;
+    const P: u16 = 211;
+    let one = |i: u8| async move {
+        let k = format!("s35-obj-{i}");
+        let (g, commit) = (generation(0x40 + i)?, run_bytes(0x40 + i)?);
+        let mut t = auth
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("{k} begin: {:?}", e.code()))?;
+        let staged = async {
+            t.guard(Guard::NoWriterLock {
+                bucket,
+                key: key(&k).map_err(|_| md_malformed())?,
+            })
+            .await?;
+            let hk = ObjectHeadKey {
+                bucket,
+                key: key(&k).map_err(|_| md_malformed())?,
+            };
+            let vk = ObjectVersionKey {
+                bucket,
+                key: key(&k).map_err(|_| md_malformed())?,
+                generation: g,
+            };
+            t.lock_ahead(&[&hk, &vk]).await?;
+            t.put_if_revision(&vk, &version(&g, 1, &commit), None)?;
+            t.put_if_revision(&hk, &head(&g, 1, 1, &commit), None)?;
+            let ev = OutboxEventDraft {
+                event_id: nv_stx_types::id::OutboxEventId::from_bytes(commit)
+                    .map_err(|_| md_malformed())?,
+                class: EventClass::AuditRequired,
+                partition: P,
+                time_ns: 1,
+                commit_id: None,
+                policy_generation: 4,
+                trace_id: None,
+                data: vec![i; 8],
+            };
+            t.emit_all(vec![ev]).await
+        }
+        .await;
+        if let Err(e) = staged {
+            let _ = t.rollback().await;
+            return Err(format!("{k} stage: {:?}", e.code()));
+        }
+        t.commit(Some(marker_s(&commit, bucket, &k, &g)?))
+            .await
+            .map(|_| g)
+            .map_err(|e| format!("{k} commit: {:?}", e.code()))
+    };
+    let got = join_all((0..N).map(one).collect()).await;
+    let failed: Vec<&String> = got.iter().filter_map(|r| r.as_ref().err()).collect();
+    if !failed.is_empty() {
+        return Err(format!(
+            "{} of {N} distinct-key publications lost: {failed:?}",
+            failed.len()
+        ));
+    }
+    for (i, g) in got.iter().flatten().enumerate() {
+        let k = format!("s35-obj-{i}");
+        match resolve(auth, s, bucket, &k).await? {
+            Ok(r) if &r == g.as_bytes() => {}
+            other => return Err(format!("{k} resolved as {other:?}")),
+        }
+    }
+    // the shared head took one consecutive order per publication: 32 events, orders 1..=32, no gap and no repeat
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("head begin: {:?}", e.code()))?;
+    let h: Result<Option<Versioned<OutboxPartitionHead>>, MdError> =
+        t.get(&OutboxPartitionHeadKey { partition: P }).await;
+    let _ = t.rollback().await;
+    let next = h
+        .map_err(|e| format!("head read: {:?}", e.code()))?
+        .map(|h| h.record.next_order);
+    if next != Some(u64::from(N) + 1) {
+        return Err(format!(
+            "partition {P} head next_order {next:?}, not {}",
+            u64::from(N) + 1
+        ));
+    }
+    Ok(())
+}
+
 /// S26 (D37 cut 5b, the first lock at the start timestamp, vendored patch 0005): a publication whose first lock request
 /// meets a write committed to its head after its start timestamp never locks the stale view. TiKV refuses that lock
 /// (a PessimisticRetry write conflict) and CP-019's lock batch takes it again under a fresh timestamp, so the head read
@@ -2858,6 +2962,10 @@ pub(crate) async fn run(
     out.push((
         "s26_first_lock_meets_a_newer_write",
         s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
+    ));
+    out.push((
+        "s35_distinct_keys_share_one_outbox_head",
+        s35_distinct_keys_share_one_outbox_head(auth, &a, bucket).await,
     ));
     out.push((
         "s29_grouped_publication",
