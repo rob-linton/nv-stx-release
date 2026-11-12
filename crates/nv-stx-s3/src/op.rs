@@ -123,9 +123,22 @@ pub enum S3OperationId {
     /// `x-nv-stx-lock-expected-counter` and `x-nv-stx-lock-reason`: the administrative break of an orphaned lock
     /// (SEAM-06 §3.7, §3.11, `nvstx:WriterLockBreak`).
     WriterLockBreak,
+    /// 63 (S4.7, WP-D3-07 task 2, pilot allocation; 58-62 are the writer locks): `PUT
+    /// /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>`, an nv-stx extension of the S3 surface that maps one
+    /// principal or group of the endpoint's namespace to a SID (SEAM-14 §3.14 SID realm), for the namespace owner only
+    /// (`nvstx:PutIdentityMapping`). The SEAM-07 §3.8/§3.9 rows are owed in the docs PR.
+    PutIdentityMapping,
+    /// 64 (S4.7, pilot): `GET /?x-nv-stx-identity-mapping=<subject>`, that subject's mapping
+    /// (`nvstx:GetIdentityMapping`).
+    GetIdentityMapping,
+    /// 65 (S4.7, pilot): `DELETE /?x-nv-stx-identity-mapping=<subject>`, its removal (`nvstx:DeleteIdentityMapping`).
+    DeleteIdentityMapping,
+    /// 66 (S4.7, pilot): `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]`, the namespace's
+    /// mappings in subject order (`nvstx:ListIdentityMappings`).
+    ListIdentityMappings,
 }
 
-const CODES: [(S3OperationId, u16); 48] = [
+const CODES: [(S3OperationId, u16); 52] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -174,6 +187,10 @@ const CODES: [(S3OperationId, u16); 48] = [
     (S3OperationId::WriterLockRelease, 60),
     (S3OperationId::WriterLockReconcile, 61),
     (S3OperationId::WriterLockBreak, 62),
+    (S3OperationId::PutIdentityMapping, 63),
+    (S3OperationId::GetIdentityMapping, 64),
+    (S3OperationId::DeleteIdentityMapping, 65),
+    (S3OperationId::ListIdentityMappings, 66),
 ];
 
 impl S3OperationId {

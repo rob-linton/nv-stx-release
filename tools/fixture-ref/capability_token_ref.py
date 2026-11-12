@@ -97,11 +97,13 @@ def capability_binding(op, range_end=1024, fence=None):
 BUCKET_ADMIN = 1 << 8                                            # CapOps bit 8 (bucket ops PR2b)
 
 
-def bucket_admin_binding(op, name=None, bucket=None, namespace=2, policy=9, principal=False):
+def bucket_admin_binding(op, name=None, bucket=None, namespace=2, policy=9, principal=False, identity=False):
     # BucketAdminBinding v1, SEAM-14 block struct 0x1403: scope, target, operation, worker, policy
     out = u16(0x1403) + u16(1)
     out += ident(1) + ident(namespace)                           # NamespaceScope: tenant, namespace
-    if principal:
+    if identity:
+        out += u8(4)                                             # target IdentityAdmin (S4.7), no payload
+    elif principal:
         out += u8(3)                                             # target CreatePrincipal (S1.14 task 3), no payload
     elif name is not None:
         out += u8(1) + u16(len(name)) + name                     # target Create { name }, bytes16
@@ -198,6 +200,12 @@ def render():
         # issued from a namespace context over CreateBucket's one-key guard set
         "token-kcap-principal-create=" + bucket_token(bucket_admin_binding(55, principal=True),
                                                       guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex(),
+        # S4.7 (WP-D3-07 task 2): the four identity-mapping operations (63 put, 64 get, 65 delete, 66 list) in
+        # namespace 2, target IdentityAdmin (tag 4, no payload), issued from a namespace context over the same guard set
+    ] + [
+        f"token-kcap-identity-{name}=" + bucket_token(bucket_admin_binding(op, identity=True),
+                                                      guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex()
+        for name, op in (("put", 63), ("get", 64), ("delete", 65), ("list", 66))
     ]
     return "\n".join(lines) + "\n"
 

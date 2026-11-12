@@ -83,7 +83,8 @@ fn the_classes_equal_the_seam_table() {
     // its meter, and the document either does not list it yet or lists it with the same meter, so the docs PR can land
     // in either order without turning main red; after it lands, PILOT_PENDING_DOC is emptied.
     // WP-D2-05 task 2 PR-2 (pilot): CreateDestinationGrant 56 and RevokeDestinationGrant 57 likewise
-    // The S4.6 writer-lock codes 58-62 (pilot; 61 and 62 since slice 3) follow the same rule.
+    // The S4.6 writer-lock codes 58-62 (pilot; 61 and 62 since slice 3) follow the same rule, and so do the S4.7
+    // identity-mapping codes 63-66.
     const PILOT_PENDING_DOC: &[(u16, &str)] = &[
         (55, "requests.other"),
         (56, "requests.other"),
@@ -93,6 +94,10 @@ fn the_classes_equal_the_seam_table() {
         (60, "requests.other"),
         (61, "requests.other"),
         (62, "requests.other"),
+        (63, "requests.other"),
+        (64, "requests.other"),
+        (65, "requests.other"),
+        (66, "requests.other"),
     ];
     let mut ours = ours();
     for &(code, meter) in PILOT_PENDING_DOC {
@@ -112,8 +117,9 @@ fn lookups() {
         assert!(by_ordinal(m).unwrap().id.as_str().starts_with("requests."));
     }
     // unassigned codes (55 is CreateTenantPrincipal since S1.14 task 3, 56 and 57 the destination-grant writes since
-    // WP-D2-05 task 2 PR-2, and 58-62 the S4.6 writer-lock operations, so the probe past the last code is 63)
-    for c in [0, 14, 19, 29, 37, 46, 63, 0x7FFF, u16::MAX] {
+    // WP-D2-05 task 2 PR-2, 58-62 the S4.6 writer-lock operations, and 63-66 the S4.7 identity-mapping operations, so
+    // the probe past the last code is 67)
+    for c in [0, 14, 19, 29, 37, 46, 67, 0x7FFF, u16::MAX] {
         assert_eq!(class_of(c), None, "{c}");
     }
     assert_eq!(class_of(8), Some(OTHER));

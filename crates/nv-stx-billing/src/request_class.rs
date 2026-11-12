@@ -78,6 +78,13 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     // lock-record requests too, `requests.other`; the SEAM-25 §3.7 rows are owed in the docs PR
     (61, OTHER),
     (62, OTHER),
+    // SEAM-25 INV-BIL-24: the S4.7 identity-mapping operations (pilot) PutIdentityMapping 63, GetIdentityMapping 64,
+    // DeleteIdentityMapping 65 and ListIdentityMappings 66 are namespace admin requests, `requests.other` like
+    // CreateTenantPrincipal; the SEAM-25 §3.7 rows are owed in the docs PR
+    (63, OTHER),
+    (64, OTHER),
+    (65, OTHER),
+    (66, OTHER),
 ];
 
 /// The class meter of the operation with SEAM-07 code `code`; `None` for a code with no class, which is a CT-BIL-05

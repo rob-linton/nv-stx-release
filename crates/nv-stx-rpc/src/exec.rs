@@ -564,6 +564,31 @@ pub enum TargetKind {
     Metadata,
     /// `TargetIdentity::WriterLock` (S4.6 writer locks, pilot): unary; its `Completed` is `WriterLock`.
     WriterLock,
+    /// `TargetIdentity::IdentityMapping` (S4.7, pilot Put/Get/Delete/ListIdentityMappings): unary; its `Completed` is
+    /// `IdentityMapping`.
+    IdentityMapping,
+}
+
+/// (S4.7, WP-D3-07 task 2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of PutIdentityMapping: an `IdentityMapping`
+/// Dispatch's `op` for `PUT` (2 bytes, big-endian).
+pub const IDENTITY_MAPPING_OPERATION_PUT: u16 = 63;
+/// SEAM-07 §3.9 `S3OperationId` of GetIdentityMapping.
+pub const IDENTITY_MAPPING_OPERATION_GET: u16 = 64;
+/// SEAM-07 §3.9 `S3OperationId` of DeleteIdentityMapping.
+pub const IDENTITY_MAPPING_OPERATION_DELETE: u16 = 65;
+/// SEAM-07 §3.9 `S3OperationId` of ListIdentityMappings.
+pub const IDENTITY_MAPPING_OPERATION_LIST: u16 = 66;
+/// The shortest MS-DTYP binary SID with a sub-authority: 8 + 4 bytes.
+pub const MIN_SID: usize = 12;
+/// The longest MS-DTYP binary SID: 8 + 4 × 15 bytes.
+pub const MAX_SID: usize = 68;
+
+/// (S4.7) Whether `sid` is an MS-DTYP binary SID (revision 1) with 1..=15 sub-authorities and exactly their bytes.
+fn binary_sid(sid: &[u8]) -> bool {
+    match sid {
+        [1, n, ..] if (1..=15).contains(n) => sid.len() == 8 + 4 * usize::from(*n),
+        _ => false,
+    }
 }
 
 /// (S4.6 writer locks, pilot allocation) SEAM-07 §3.9 `S3OperationId` of WriterLockAcquire: a `WriterLock` Dispatch's
@@ -1119,6 +1144,23 @@ pub fn validate_dispatch(
             });
         }
     }
+    // S4.7: an IdentityMapping Dispatch's op is its target's S3OperationId
+    if let Some(px::target_identity::Kind::IdentityMapping(m)) =
+        d.target.as_ref().and_then(|t| t.kind.as_ref())
+    {
+        // validate_target refused every other op above
+        let want = match m.op {
+            px::IDENTITY_MAPPING_OP_PUT => IDENTITY_MAPPING_OPERATION_PUT,
+            px::IDENTITY_MAPPING_OP_GET => IDENTITY_MAPPING_OPERATION_GET,
+            px::IDENTITY_MAPPING_OP_DELETE => IDENTITY_MAPPING_OPERATION_DELETE,
+            _ => IDENTITY_MAPPING_OPERATION_LIST,
+        };
+        if d.op.as_slice() != want.to_be_bytes() {
+            return Err(ExecError::Inconsistent {
+                rule: "an IdentityMapping Dispatch's op is its target's S3OperationId",
+            });
+        }
+    }
     // S4.6 writer locks: a WriterLock Dispatch's op is its target's S3OperationId
     if let Some(px::target_identity::Kind::WriterLock(w)) =
         d.target.as_ref().and_then(|t| t.kind.as_ref())
@@ -1606,6 +1648,73 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             Ok(TargetKind::WriterLock)
         }
+        // S4.7: a put names a subject and a binary SID; a get or delete a subject only; a list its page size and, when
+        // resuming, the cursor's subject (kind and ID together, or neither)
+        Some(px::target_identity::Kind::IdentityMapping(m)) => {
+            let subject_kind_ok =
+                |k: u32| matches!(k, px::SUBJECT_KIND_PRINCIPAL | px::SUBJECT_KIND_GROUP);
+            match m.op {
+                px::IDENTITY_MAPPING_OP_PUT
+                | px::IDENTITY_MAPPING_OP_GET
+                | px::IDENTITY_MAPPING_OP_DELETE => {
+                    if !subject_kind_ok(m.subject_kind) {
+                        return Err(ExecError::BadCode {
+                            field: "target.subject_kind",
+                            code: m.subject_kind,
+                        });
+                    }
+                    id(&m.subject, "target.subject")?;
+                    if m.max_keys != 0 {
+                        return Err(ExecError::Unexpected {
+                            field: "target.max_keys",
+                        });
+                    }
+                    if m.op == px::IDENTITY_MAPPING_OP_PUT {
+                        bounded(&m.sid, MIN_SID, MAX_SID, "target.sid")?;
+                        if !binary_sid(&m.sid) {
+                            return Err(ExecError::Inconsistent {
+                                rule: "a PUT's sid is an MS-DTYP binary SID with 1..=15 sub-authorities",
+                            });
+                        }
+                    } else if !m.sid.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.sid",
+                        });
+                    }
+                }
+                px::IDENTITY_MAPPING_OP_LIST => {
+                    if m.max_keys == 0 || m.max_keys > px::IDENTITY_MAPPING_LIST_MAX {
+                        return Err(ExecError::BadCode {
+                            field: "target.max_keys",
+                            code: m.max_keys,
+                        });
+                    }
+                    if !m.sid.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.sid",
+                        });
+                    }
+                    match (m.subject_kind, m.subject.is_empty()) {
+                        (0, true) => {}
+                        (k, false) if subject_kind_ok(k) => {
+                            id(&m.subject, "target.subject")?;
+                        }
+                        _ => {
+                            return Err(ExecError::Inconsistent {
+                                rule: "a LIST cursor names its subject's kind and ID together",
+                            });
+                        }
+                    }
+                }
+                code => {
+                    return Err(ExecError::BadCode {
+                        field: "target.op",
+                        code,
+                    });
+                }
+            }
+            Ok(TargetKind::IdentityMapping)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -1697,6 +1806,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Principal
         | TargetKind::Metadata
         | TargetKind::WriterLock
+        | TargetKind::IdentityMapping
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -1709,7 +1819,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Bucket
         | TargetKind::Principal
         | TargetKind::Metadata
-        | TargetKind::WriterLock => Err(ExecError::Unexpected {
+        | TargetKind::WriterLock
+        | TargetKind::IdentityMapping => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -1795,7 +1906,8 @@ pub fn validate_accepted(
         | TargetKind::Bucket
         | TargetKind::Principal
         | TargetKind::Metadata
-        | TargetKind::WriterLock => {
+        | TargetKind::WriterLock
+        | TargetKind::IdentityMapping => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -2183,6 +2295,11 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             }
             id(&w.commit_id, "commit_id")?;
         }
+        // S4.7: at most a full page of well-formed rows and an optional commit; the lb, which knows the op it sent,
+        // requires the per-op shape (one row for PUT and GET, none for DELETE, a commit for the writes)
+        (Some(px::outcome::Kind::IdentityMapping(m)), TargetKind::IdentityMapping) => {
+            validate_identity_mapping_done(m)?;
+        }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
     }
@@ -2193,6 +2310,39 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         return Err(ExecError::Missing {
             field: "audit.persisted",
         });
+    }
+    Ok(())
+}
+
+/// (S4.7) An `IdentityMappingDone`: at most [`px::IDENTITY_MAPPING_LIST_MAX`] entries, each a known subject kind, a
+/// 16-byte subject and admin, a binary SID and a generation >= 1; a commit that is empty or 16 bytes. Values are never
+/// named in the error.
+fn validate_identity_mapping_done(m: &px::IdentityMappingDone) -> Result<()> {
+    if u32::try_from(m.mappings.len()).map_or(true, |n| n > px::IDENTITY_MAPPING_LIST_MAX) {
+        return Err(ExecError::Length { field: "mappings" });
+    }
+    for e in &m.mappings {
+        if !matches!(
+            e.subject_kind,
+            px::SUBJECT_KIND_PRINCIPAL | px::SUBJECT_KIND_GROUP
+        ) {
+            return Err(ExecError::BadCode {
+                field: "mappings.subject_kind",
+                code: e.subject_kind,
+            });
+        }
+        id(&e.subject, "mappings.subject")?;
+        id(&e.admin, "mappings.admin")?;
+        bounded(&e.sid, MIN_SID, MAX_SID, "mappings.sid")?;
+        if !binary_sid(&e.sid) {
+            return Err(ExecError::Inconsistent {
+                rule: "a mapping's sid is an MS-DTYP binary SID",
+            });
+        }
+        nonzero(e.generation, "mappings.generation")?;
+    }
+    if !m.commit_id.is_empty() {
+        id(&m.commit_id, "commit_id")?;
     }
     Ok(())
 }

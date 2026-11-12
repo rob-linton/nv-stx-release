@@ -88,6 +88,45 @@ pub enum Op {
     /// (S4.6 writer locks slice 3, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-break` with a signed
     /// `x-nv-stx-lock-expected-counter` and `x-nv-stx-lock-reason` (`S3OperationId::WriterLockBreak`, 62).
     WriterLockBreak,
+    /// (S4.7, pilot) `PUT /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>`: the namespace owner maps one
+    /// subject to a SID (`S3OperationId::PutIdentityMapping`, 63). An nv-stx extension of the S3 surface; its SEAM-07
+    /// §3.8 row is owed in the docs PR. The two values are checked by `identity::identity_mapping_args` (400, never 501).
+    PutIdentityMapping,
+    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mapping=<subject>` (64).
+    GetIdentityMapping,
+    /// (S4.7, pilot) `DELETE /?x-nv-stx-identity-mapping=<subject>` (65).
+    DeleteIdentityMapping,
+    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` (66).
+    ListIdentityMappings,
+}
+
+/// (S4.7) The parameters ListIdentityMappings accepts besides its flag.
+const LIST_MAPPINGS_PARAMS: &[&[u8]] =
+    &[b"x-nv-stx-identity-mappings", b"max-keys", b"start-after"];
+
+/// (S4.7) Exactly one parameter, `name`, whatever its value (the args check reads the value).
+fn only_param(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
+    matches!(ps, [(n, _)] if *n == name)
+}
+
+/// (S4.7) PutIdentityMapping's two parameters, each exactly once, and nothing else.
+fn mapping_put_params(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    ps.len() == 2
+        && has(ps, b"x-nv-stx-identity-mapping")
+        && has(ps, b"x-nv-stx-sid")
+        && names_within(ps, &[b"x-nv-stx-identity-mapping", b"x-nv-stx-sid"])
+}
+
+/// (S4.7) ListIdentityMappings: its flag once with no value (or an empty one), and each other parameter at most once.
+fn mapping_list_params(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    let count = |name: &[u8]| ps.iter().filter(|(n, _)| *n == name).count();
+    names_within(ps, LIST_MAPPINGS_PARAMS)
+        && count(b"x-nv-stx-identity-mappings") == 1
+        && count(b"max-keys") <= 1
+        && count(b"start-after") <= 1
+        && ps
+            .iter()
+            .all(|(n, v)| *n != b"x-nv-stx-identity-mappings" || v.is_none_or(<[u8]>::is_empty))
 }
 
 /// The query parameters ListMultipartUploads accepts besides `uploads` (`mpl_list::uploads_args` refuses the ones the
@@ -229,6 +268,12 @@ pub fn classify<'a>(
         (true, true) => match method {
             b"GET" if ps.is_empty() => Op::ListBuckets,
             b"POST" if only_flag(&ps, b"x-nv-stx-principals") => Op::CreateTenantPrincipal,
+            // S4.7: exactly the nv-stx parameters (names are case-sensitive); their values are checked by
+            // `identity::identity_mapping_args` (400, never 501)
+            b"PUT" if mapping_put_params(&ps) => Op::PutIdentityMapping,
+            b"GET" if only_param(&ps, b"x-nv-stx-identity-mapping") => Op::GetIdentityMapping,
+            b"DELETE" if only_param(&ps, b"x-nv-stx-identity-mapping") => Op::DeleteIdentityMapping,
+            b"GET" if mapping_list_params(&ps) => Op::ListIdentityMappings,
             _ => return Classified::NotImplemented,
         },
         (true, false) => return Classified::NotImplemented,
@@ -736,6 +781,105 @@ mod tests {
             (Op::WriterLockRelease, 60),
             (Op::WriterLockReconcile, 61),
             (Op::WriterLockBreak, 62),
+        ] {
+            assert_eq!(crate::adapter::operation_id(op).code(), code);
+        }
+    }
+
+    /// S4.7: the four identity-mapping operations classify only on the service path with exactly their parameters,
+    /// whatever the values (the args check reads them). PRESERVE each form; DENY another method, a bucket or object
+    /// path, an extra or repeated parameter, a missing SID on a put and a valued list flag.
+    #[test]
+    fn identity_mapping_operations_classify_only_as_their_service_forms() {
+        for (m, q, op) in [
+            (
+                "PUT",
+                "x-nv-stx-identity-mapping=principal:x&x-nv-stx-sid=S-1-5-1",
+                Op::PutIdentityMapping,
+            ),
+            (
+                "PUT",
+                "x-nv-stx-sid=S-1-5-1&x-nv-stx-identity-mapping=group:x",
+                Op::PutIdentityMapping,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mapping=group:x",
+                Op::GetIdentityMapping,
+            ),
+            ("GET", "x-nv-stx-identity-mapping", Op::GetIdentityMapping),
+            (
+                "DELETE",
+                "x-nv-stx-identity-mapping=principal:x",
+                Op::DeleteIdentityMapping,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mappings",
+                Op::ListIdentityMappings,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mappings=",
+                Op::ListIdentityMappings,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mappings&max-keys=5&start-after=group:x",
+                Op::ListIdentityMappings,
+            ),
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), b"/", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op,
+                    bucket: None,
+                    key: None
+                },
+                "{m} /?{q}"
+            );
+        }
+        for (m, p, q) in [
+            ("POST", "/", "x-nv-stx-identity-mapping=principal:x"), // another method
+            ("PUT", "/", "x-nv-stx-identity-mapping=principal:x"),  // a put without its SID
+            (
+                "GET",
+                "/",
+                "x-nv-stx-identity-mapping=a&x-nv-stx-sid=S-1-5-1",
+            ), // a SID on a read
+            ("DELETE", "/", "x-nv-stx-identity-mappings"), // the listing's flag on a DELETE
+            (
+                "PUT",
+                "/b",
+                "x-nv-stx-identity-mapping=a&x-nv-stx-sid=S-1-5-1",
+            ), // a bucket path
+            ("GET", "/b/k", "x-nv-stx-identity-mapping=a"), // an object path
+            (
+                "PUT",
+                "/",
+                "x-nv-stx-identity-mapping=a&x-nv-stx-identity-mapping=b&x-nv-stx-sid=S-1-5-1",
+            ), // a repeated subject
+            ("GET", "/", "x-nv-stx-identity-mapping=a&acl"), // an extra parameter
+            ("GET", "/", "x-nv-stx-identity-mappings=1"),  // a valued list flag
+            (
+                "GET",
+                "/",
+                "x-nv-stx-identity-mappings&max-keys=1&max-keys=2",
+            ), // a repeated max-keys
+            ("GET", "/", "x-nv-stx-identity-mappings&prefix=a"), // a parameter the listing does not take
+            ("GET", "/", "max-keys=1"),                          // no list flag
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), p.as_bytes(), Some(q.as_bytes()), false),
+                Classified::NotImplemented,
+                "{m} {p}?{q}"
+            );
+        }
+        for (op, code) in [
+            (Op::PutIdentityMapping, 63),
+            (Op::GetIdentityMapping, 64),
+            (Op::DeleteIdentityMapping, 65),
+            (Op::ListIdentityMappings, 66),
         ] {
             assert_eq!(crate::adapter::operation_id(op).code(), code);
         }
