@@ -206,12 +206,15 @@ pub const RELAY_SLOT_REF_LEN: usize = 12;
 /// the worker serves inline and says so in `Accepted.served_inline`. #40 (arm64, R-E against main): 1 MiB +8.1 % c32,
 /// +1.5 % c1; 8 MiB +6.0 % c32, +1.2 % c1; 256 KiB neutral; 64 KiB and 64 MiB lose. Lengths between the measured sizes
 /// stay inline. R-E read-into-slot (XO order, 8 November 2026) widens the top to 64 MiB in the same change, on a
-/// no-loss ABAB at 64 MiB and 1 MiB c32 (x86 and arm64, MinIO beside).
+/// no-loss ABAB at 64 MiB and 1 MiB c32 (x86 and arm64, MinIO beside). S6.29 B1 (XO ruling, 12 November 2026) drops
+/// the top: a relayed GET streams through the session's slots window by window whatever its length, and the 64 MiB
+/// top was only the largest length measured. Inline, a ~146 MB unet3d GET sent 512 KiB windows whose packets needed
+/// order-7 kernel allocations and failed with ENOBUFS under page-cache pressure.
 pub const RELAY_BAND: core::ops::RangeInclusive<u64> = RELAY_BAND_MIN..=RELAY_BAND_MAX;
-/// The band's smallest served length: 1 MiB (#40).
+/// The band's smallest served length: 1 MiB (#40). Below it the inline path, and a one-window read in place, win.
 pub const RELAY_BAND_MIN: u64 = 1024 * 1024;
-/// The band's largest served length: 64 MiB (R-E read-into-slot; 8 MiB before it, #40).
-pub const RELAY_BAND_MAX: u64 = 64 * 1024 * 1024;
+/// The band's largest served length: none (S6.29 B1; 64 MiB with read-into-slot, 8 MiB before it, #40).
+pub const RELAY_BAND_MAX: u64 = u64::MAX;
 
 /// `ReserveCredits.op_class` codes (SEAM-08 0.5).
 pub const KNOWN_OP_CLASSES: core::ops::RangeInclusive<u32> = 1..=3;

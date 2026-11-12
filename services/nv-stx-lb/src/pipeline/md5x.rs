@@ -1,124 +1,32 @@
 //! Multi-buffer MD5: the ETag MD5 of many PUT bodies hashed side by side (MASTER_PLAN S6.13 follow-on).
 //!
 //! MD5 is serial within one message, so one body cannot go faster than one core's scalar MD5. Independent bodies can:
-//! [`compress`] runs the MD5 block function over `N` messages at once, one 64-byte block per lane, with every step
-//! written as a loop over the lanes' `u32` words. The compiler turns those loops into vector instructions of the
-//! target's baseline (NEON on aarch64, SSE2 on x86-64), so this module needs no `unsafe` and no runtime feature
-//! detection. [`compress`] with `N = 1` is the scalar block function; padding and the length block go through it too,
-//! so a digest is the same function of the same bytes whatever lane, batch or worker hashed it (checked against the
-//! `md-5` crate in the tests).
+//! [`compress`] (crate nv-stx-md5x) runs the MD5 block function over `N` messages at once, one 64-byte block per lane.
+//! [`Level`] runs it compiled for the widest instruction set the CPU has, chosen once per process (S6.27 b1): 16 lanes
+//! on AVX-512, 8 on AVX2, 4 on the target's baseline (SSE2, NEON). The `unsafe` of that dispatch lives in nv-stx-md5x,
+//! so this crate stays `forbid(unsafe_code)`. [`compress`] with `N = 1` is the scalar block function; padding and the
+//! length block go through it too, so a digest is the same function of the same bytes whatever lane, batch, level or
+//! worker hashed it (checked against the `md-5` crate in the tests here and in nv-stx-md5x).
 //!
-//! [`Md5Pool`] is the lb-wide batching hasher: worker threads take up to [`LANES`] bodies that have a window waiting
-//! and hash their windows in lockstep; a body is in at most one batch at a time, so its windows are hashed in order.
+//! [`Md5Pool`] is the lb-wide batching hasher: worker threads take up to [`Level::lanes`] bodies that have a window
+//! waiting and hash their windows in lockstep; a body is in at most one batch at a time, so its windows are hashed in
+//! order. The pool counts how full its batches are and logs it every [`FILL_LOG_EVERY`] (`lb: md5 batch fill`).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-/// Lanes per batch: four `u32` words, one 128-bit vector (NEON, SSE2) per MD5 word. Measured on the block function
-/// alone (7 November 2026, aggregate over the lanes vs the `md-5` crate's one stream): x86-64 (b1) 4 lanes 1,656 MB/s,
-/// 8 lanes 1,410, 16 lanes 1,116, crate 646; aarch64 (c8g, Graviton4) 4 lanes 1,367, 8 lanes 1,226, 16 lanes 1,097,
-/// crate 602. Wider batches lose: four is the fastest on both.
-pub(crate) const LANES: usize = 4;
+pub(crate) use nv_stx_md5x::{INIT, Level, MAX_LANES, compress};
+
+/// The widest batch at any level (array sizes); a batch holds at most [`Level::lanes`] of the detected level. Measured
+/// on the block function (12 November 2026, one core, 16 bodies in 64 KiB windows): Xeon 8488C 4 lanes baseline 1,552
+/// MiB/s, 8 lanes AVX2 3,410, 16 lanes AVX-512 5,873; Graviton4 4 lanes 1,304, and wider portable lanes lose there (8:
+/// 1,167, 16: 1,021), so aarch64 stays at the baseline's 4.
+pub(crate) const LANES: usize = MAX_LANES;
 
 /// The posted windows a body may have waiting before its relay waits for the pool: about 1 MiB per PUT.
 pub(crate) const BODY_DEPTH: usize = 16;
-
-/// RFC 1321 per-step additive constants `floor(abs(sin(i + 1)) * 2^32)`, eight to a line as the RFC prints them.
-#[rustfmt::skip]
-const K: [u32; 64] = [
-    0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
-    0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be, 0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
-    0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
-    0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed, 0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
-    0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c, 0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
-    0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
-    0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
-    0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1, 0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
-];
-
-/// RFC 1321 initial chaining value.
-pub(crate) const INIT: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-
-#[inline(always)]
-fn f(b: u32, c: u32, d: u32) -> u32 {
-    d ^ (b & (c ^ d))
-}
-#[inline(always)]
-fn g(b: u32, c: u32, d: u32) -> u32 {
-    c ^ (d & (b ^ c))
-}
-#[inline(always)]
-fn h(b: u32, c: u32, d: u32) -> u32 {
-    b ^ c ^ d
-}
-#[inline(always)]
-fn i(b: u32, c: u32, d: u32) -> u32 {
-    c ^ (b | !d)
-}
-
-/// One MD5 step on every lane: `a = b + rotl(a + fun(b, c, d) + k + m, s)`.
-macro_rules! step {
-    ($fun:ident, $a:ident, $b:ident, $c:ident, $d:ident, $m:expr, $k:expr, $s:expr) => {
-        for l in 0..N {
-            // `a + k + m` does not wait for the previous step (a is four steps old), so only `fun` and one add sit
-            // on the step-to-step dependency chain before the rotate
-            let t = $a[l]
-                .wrapping_add($k.wrapping_add($m[l]))
-                .wrapping_add($fun($b[l], $c[l], $d[l]));
-            $a[l] = $b[l].wrapping_add(t.rotate_left($s));
-        }
-    };
-}
-
-/// Four steps with the (a, b, c, d) roles rotated, as RFC 1321 writes each line of a round.
-macro_rules! four {
-    ($fun:ident, $a:ident, $b:ident, $c:ident, $d:ident, $m:ident, $i:expr,
-     [$g0:expr, $g1:expr, $g2:expr, $g3:expr], [$s0:expr, $s1:expr, $s2:expr, $s3:expr]) => {
-        step!($fun, $a, $b, $c, $d, $m[$g0], K[$i], $s0);
-        step!($fun, $d, $a, $b, $c, $m[$g1], K[$i + 1], $s1);
-        step!($fun, $c, $d, $a, $b, $m[$g2], K[$i + 2], $s2);
-        step!($fun, $b, $c, $d, $a, $m[$g3], K[$i + 3], $s3);
-    };
-}
-
-/// The MD5 block function on `N` lanes: lane `l`'s chaining value (`state[0..4][l]`) absorbs `blocks[l]`.
-#[inline(always)]
-pub(crate) fn compress<const N: usize>(state: &mut [[u32; N]; 4], blocks: [&[u8; 64]; N]) {
-    let mut m = [[0u32; N]; 16];
-    for (w, word) in m.iter_mut().enumerate() {
-        for (l, block) in blocks.iter().enumerate() {
-            word[l] = u32::from_le_bytes([
-                block[4 * w],
-                block[4 * w + 1],
-                block[4 * w + 2],
-                block[4 * w + 3],
-            ]);
-        }
-    }
-    let [mut a, mut b, mut c, mut d] = *state;
-    four!(f, a, b, c, d, m, 0, [0, 1, 2, 3], [7, 12, 17, 22]);
-    four!(f, a, b, c, d, m, 4, [4, 5, 6, 7], [7, 12, 17, 22]);
-    four!(f, a, b, c, d, m, 8, [8, 9, 10, 11], [7, 12, 17, 22]);
-    four!(f, a, b, c, d, m, 12, [12, 13, 14, 15], [7, 12, 17, 22]);
-    four!(g, a, b, c, d, m, 16, [1, 6, 11, 0], [5, 9, 14, 20]);
-    four!(g, a, b, c, d, m, 20, [5, 10, 15, 4], [5, 9, 14, 20]);
-    four!(g, a, b, c, d, m, 24, [9, 14, 3, 8], [5, 9, 14, 20]);
-    four!(g, a, b, c, d, m, 28, [13, 2, 7, 12], [5, 9, 14, 20]);
-    four!(h, a, b, c, d, m, 32, [5, 8, 11, 14], [4, 11, 16, 23]);
-    four!(h, a, b, c, d, m, 36, [1, 4, 7, 10], [4, 11, 16, 23]);
-    four!(h, a, b, c, d, m, 40, [13, 0, 3, 6], [4, 11, 16, 23]);
-    four!(h, a, b, c, d, m, 44, [9, 12, 15, 2], [4, 11, 16, 23]);
-    four!(i, a, b, c, d, m, 48, [0, 7, 14, 5], [6, 10, 15, 21]);
-    four!(i, a, b, c, d, m, 52, [12, 3, 10, 1], [6, 10, 15, 21]);
-    four!(i, a, b, c, d, m, 56, [8, 15, 6, 13], [6, 10, 15, 21]);
-    four!(i, a, b, c, d, m, 60, [4, 11, 2, 9], [6, 10, 15, 21]);
-    for l in 0..N {
-        state[0][l] = state[0][l].wrapping_add(a[l]);
-        state[1][l] = state[1][l].wrapping_add(b[l]);
-        state[2][l] = state[2][l].wrapping_add(c[l]);
-        state[3][l] = state[3][l].wrapping_add(d[l]);
-    }
-}
 
 /// One message's MD5 state: the chaining value, the byte count so far, and the bytes of an unfinished block.
 #[derive(Clone)]
@@ -208,22 +116,36 @@ impl Md5State {
     }
 }
 
-/// Hashes up to [`LANES`] messages' block-aligned runs side by side: `runs[l]` (whole blocks only) into `states[l]`.
-/// Runs of different lengths are fine: a lane that runs out leaves the batch and the others go on.
+/// Hashes messages' block-aligned runs side by side at the detected [`Level`]: `runs[l]` (whole blocks only) into
+/// `states[l]`. Runs of different lengths are fine: a lane that runs out leaves the batch and the others go on. The
+/// pool's workers call [`hash_runs_at`] with the level they read once.
+#[cfg(test)]
 pub(crate) fn hash_runs(states: &mut [&mut Md5State], runs: &[&[u8]]) {
-    debug_assert!(states.len() == runs.len() && states.len() <= LANES);
+    hash_runs_at(Level::detected(), states, runs);
+}
+
+/// [`hash_runs`] at `level`, in batches of at most [`Level::lanes`] messages.
+pub(crate) fn hash_runs_at(level: Level, states: &mut [&mut Md5State], runs: &[&[u8]]) {
+    debug_assert!(states.len() == runs.len());
     debug_assert!(runs.iter().all(|r| r.len() % 64 == 0));
-    // the batch's width follows the bodies in it: a body hashed alone runs the scalar function, not four lanes of
-    // which three hash zeros (arm64 A/B, 7 November 2026: 64 MiB PUT c1 on four lanes cost the lb +26 % CPU/GiB)
-    match states.len() {
-        0 => {}
-        1 => hash_runs_w::<1>(states, runs),
-        2 => hash_runs_w::<2>(states, runs),
-        _ => hash_runs_w::<LANES>(states, runs),
+    for (states, runs) in states
+        .chunks_mut(level.lanes())
+        .zip(runs.chunks(level.lanes()))
+    {
+        // the batch's width follows the bodies in it: a body hashed alone runs the scalar function, not four lanes of
+        // which three hash zeros (arm64 A/B, 7 November 2026: 64 MiB PUT c1 on four lanes cost the lb +26 % CPU/GiB)
+        match level.width(states.len()) {
+            0 => {}
+            1 => hash_runs_w::<1>(level, states, runs),
+            2 => hash_runs_w::<2>(level, states, runs),
+            4 => hash_runs_w::<4>(level, states, runs),
+            8 => hash_runs_w::<8>(level, states, runs),
+            _ => hash_runs_w::<LANES>(level, states, runs),
+        }
     }
 }
 
-fn hash_runs_w<const W: usize>(states: &mut [&mut Md5State], runs: &[&[u8]]) {
+fn hash_runs_w<const W: usize>(level: Level, states: &mut [&mut Md5State], runs: &[&[u8]]) {
     let n = states.len();
     let zero = [0u8; 64];
     let mut st = [[0u32; W]; 4];
@@ -247,7 +169,7 @@ fn hash_runs_w<const W: usize>(states: &mut [&mut Md5State], runs: &[&[u8]]) {
                     at[l] += 64;
                 }
             }
-            compress::<W>(&mut st, blocks);
+            level.compress::<W>(&mut st, blocks);
         }
         for l in 0..n {
             if left[l] == 0 {
@@ -373,11 +295,87 @@ fn lock(slot: &Slot) -> std::sync::MutexGuard<'_, SlotInner> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A worker: takes up to [`LANES`] ready bodies, one window from each, hashes them side by side, hands each body back
-/// (scheduled again if it has more windows) and wakes its waiters.
+/// How often the pool logs its batch fill (`lb: md5 batch fill`), at most.
+pub(crate) const FILL_LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// S6.27 b1: how full the pool's batches are, so a run shows whether wider lanes are used. `batches[k]` counts the
+/// batches of `k` bodies since the last log line; one worker at a time takes and logs them.
+struct Fill {
+    batches: [AtomicU64; MAX_LANES + 1],
+    /// Milliseconds after `start` of the last log line.
+    logged_ms: AtomicU64,
+    start: Instant,
+}
+
+static FILL: OnceLock<Fill> = OnceLock::new();
+
+fn fill() -> &'static Fill {
+    FILL.get_or_init(|| Fill {
+        batches: std::array::from_fn(|_| AtomicU64::new(0)),
+        logged_ms: AtomicU64::new(0),
+        start: Instant::now(),
+    })
+}
+
+impl Fill {
+    /// Counts one batch of `bodies` bodies, then logs the counts if [`FILL_LOG_EVERY`] has passed since the last line.
+    fn record(&self, level: Level, bodies: usize) {
+        if let Some(c) = self.batches.get(bodies) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        let now = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last = self.logged_ms.load(Ordering::Relaxed);
+        let every = u64::try_from(FILL_LOG_EVERY.as_millis()).unwrap_or(u64::MAX);
+        if now.saturating_sub(last) < every
+            || self
+                .logged_ms
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let (batches, bodies, hist) = self.take();
+        if batches == 0 {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)] // counts of batches in ten seconds
+        let mean_fill = bodies as f64 / batches as f64;
+        tracing::info!(
+            md5_level = level.name(),
+            md5_lanes = level.lanes(),
+            batches,
+            bodies,
+            mean_fill,
+            fill_hist = %hist,
+            "lb: md5 batch fill"
+        );
+    }
+
+    /// Takes the counts since the last line: (batches, bodies over them, the non-zero `k:count` pairs).
+    fn take(&self) -> (u64, u64, String) {
+        let (mut batches, mut bodies, mut hist) = (0u64, 0u64, String::new());
+        for (k, c) in self.batches.iter().enumerate() {
+            let n = c.swap(0, Ordering::Relaxed);
+            if n == 0 {
+                continue;
+            }
+            batches += n;
+            bodies += n * k as u64;
+            if !hist.is_empty() {
+                hist.push(' ');
+            }
+            hist.push_str(&format!("{k}:{n}"));
+        }
+        (batches, bodies, hist)
+    }
+}
+
+/// A worker: takes up to [`Level::lanes`] ready bodies, one window from each, hashes them side by side, hands each
+/// body back (scheduled again if it has more windows) and wakes its waiters.
 fn worker(shared: &Shared) {
+    let level = Level::detected();
     loop {
-        let mut batch: Vec<(Arc<Slot>, Vec<u8>, Md5State)> = Vec::with_capacity(LANES);
+        let mut batch: Vec<(Arc<Slot>, Vec<u8>, Md5State)> = Vec::with_capacity(level.lanes());
         {
             let mut q = shared
                 .ready
@@ -389,7 +387,7 @@ fn worker(shared: &Shared) {
                     .wait(q)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            while batch.len() < LANES {
+            while batch.len() < level.lanes() {
                 let Some(slot) = q.pop_front() else { break };
                 let mut s = lock(&slot);
                 match s.queue.pop_front() {
@@ -410,9 +408,11 @@ fn worker(shared: &Shared) {
         if batch.is_empty() {
             continue;
         }
-        let hashed =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hash_batch(&mut batch)))
-                .is_ok();
+        fill().record(level, batch.len());
+        let hashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hash_batch(level, &mut batch);
+        }))
+        .is_ok();
         for (slot, _, st) in batch {
             let mut s = lock(&slot);
             s.state = st;
@@ -438,7 +438,8 @@ fn worker(shared: &Shared) {
 }
 
 /// One window per body: the unfinished block completed scalar, the aligned run hashed in lanes, the tail kept.
-fn hash_batch(batch: &mut [(Arc<Slot>, Vec<u8>, Md5State)]) {
+fn hash_batch(level: Level, batch: &mut [(Arc<Slot>, Vec<u8>, Md5State)]) {
+    debug_assert!(batch.len() <= level.lanes());
     let mut cuts = [(0usize, 0usize); LANES];
     for (k, (_, w, st)) in batch.iter_mut().enumerate() {
         let start = w.len() - st.prelude(w).len();
@@ -452,7 +453,7 @@ fn hash_batch(batch: &mut [(Arc<Slot>, Vec<u8>, Md5State)]) {
             states.push(st);
             runs.push(&w[cuts[k].0..cuts[k].1]);
         }
-        hash_runs(&mut states, &runs);
+        hash_runs_at(level, &mut states, &runs);
     }
     for (k, (_, w, st)) in batch.iter_mut().enumerate() {
         st.keep_tail(&w[cuts[k].1..]);

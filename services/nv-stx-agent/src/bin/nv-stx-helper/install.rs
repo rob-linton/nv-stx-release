@@ -6,18 +6,28 @@
 //! 1. the epoch (in `unit_control.rs`, before this module runs);
 //! 2. `packages/staged/<artifact>.manifest.json`, opened beneath `/` with no symlink in any component, a regular
 //!    `nvstx-agent` file with one link, then [`PinnedManifest::open`]: bytes that do not hash to `artifact` are
-//!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider` and `plugin` are installed (Q7); `core` stays with the updater;
-//! 3. an existing `releases/<hex>` is verified against the manifest (listed files only, root-owned, exact mode, size
-//!    and SHA-256, directories 0755): a match is Executed, anything else is refused and never overwritten;
-//! 4. a stale `releases/.tmp-<hex>` is removed (descriptor walk, `unlinkat`, never following a link) and created again
-//!    0700;
+//!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider`, `plugin` (Q7) and `native-dependency` (the SEAM-19 joint ruling
+//!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026) are installed; `core`
+//!    stays with the updater;
+//! 3. the destination: `releases/<hex>` for a provider or plugin; `releases/native-deps/<name>/<release_id>` for a
+//!    native-dependency, where `<name>` and `<release_id>` come only from the verified manifest and each must be one
+//!    plain path component (non-empty, at most 128 bytes, no `/` or NUL, no leading `.`, so never `.`, `..` or a
+//!    `.tmp-` name), and `native-deps/` and `native-deps/<name>/` are created root 0755 when absent and opened with no
+//!    symlink. A native-dependency lists no entrypoint, no `0555` file and nothing under `bin/`; its files are written
+//!    0644 (no execute bit). An existing destination is verified against the manifest (listed files only,
+//!    root-owned, exact mode, size and SHA-256, directories 0755): a match is Executed, anything else is refused and
+//!    never overwritten;
+//! 4. a stale `.tmp-<leaf>` beside the destination is removed (descriptor walk, `unlinkat`, never following a link)
+//!    and created again 0700;
 //! 5. for each manifest file in order: a plain relative path; its directories created 0755 beneath the tmp tree; the
 //!    staged file opened beneath the staged tree with no symlink in any component and `O_NONBLOCK`, a regular
 //!    `nvstx-agent` file with one link and the manifest's size; one read pass that hashes while it copies into an
 //!    `O_CREAT|O_EXCL|O_NOFOLLOW` 0600 file; the SHA-256 compared, `fsync`, then `fchown` to root and `fchmod` to the
-//!    manifest's 0444 or 0555 (the staged mode, setuid included, is never copied);
-//! 6. every directory `fsync`ed, the tmp root `fchmod`ed 0755, `renameat2(.tmp-<hex>, <hex>, RENAME_NOREPLACE)`, then
-//!    `releases/` `fsync`ed. A `.tmp-` name is never 64 hex digits, so the reader never admits a partial tree.
+//!    manifest's 0444 or 0555, or 0644 for a native-dependency (the staged mode, setuid included, is never copied);
+//! 6. every directory `fsync`ed, the tmp root `fchmod`ed 0755, `renameat2(.tmp-<leaf>, <leaf>, RENAME_NOREPLACE)`,
+//!    then the parent `fsync`ed. A `.tmp-` name is never 64 hex digits, so the reader never admits a partial tree;
+//!    `native-deps` is not 64 hex digits either, so the reader never takes it for a release (it opens only the name
+//!    an `active` link gives, and refuses any name that is not a digest).
 //!
 //! **ActivateGeneration** `{target: {installation}, artifact, generation}` (Q2, Q3, Q5):
 //! 1. the epoch; the instance is an entry of the closed `HOSTABLE_PROVIDERS` list (the parser's [`HostedInstance`]);
@@ -26,15 +36,31 @@
 //!    `bin/<entrypoint>` (the one table `INTERIM_PROVIDER_ENTRYPOINTS`, which the reader also uses) as a 0555
 //!    entrypoint;
 //! 3. `releases/<hex>` must pass InstallRelease's step 3;
-//! 4. `installations/<instance>/` created 0755 when absent, and opened with no symlink;
-//! 5. `generation` (u64 text, root 0444; absent = 0) must equal the request's `generation`, else
-//!    `DEP_GENERATION_CONFLICT` and nothing changes. A state already at (`generation + 1`, `<hex>`) is Executed. A link
-//!    with no generation file is refused, except the one state a crashed first activation leaves: the link already at
-//!    `<hex>` and an expected generation of 0, which the re-run finishes (Q3 "a re-run after a crash is idempotent on
-//!    the identical release"). A generation file with no link is refused;
-//! 6. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, renamed over `active`,
+//! 4. every `dependencies[]` entry of kind `native-dependency` (joint ruling of 12 November 2026; there is no
+//!    ActivationTarget for a native-dependency): its staged manifest read through the same digest-bound path as step 2
+//!    at the pin's `artifact_digest`, which must be kind `native-dependency` and carry the pin's `name`; then
+//!    `releases/native-deps/<name>/<release_id>` must pass step 3 against it. A missing staged manifest or tree is
+//!    `DEP_DEPENDENCY_MISSING`; a kind or name other than the pin's, or a tree that fails step 3, is
+//!    `DEP_ARTIFACT_DIGEST_MISMATCH`; either refuses the whole activation before anything changes. Dependencies of any
+//!    other kind are not bound here;
+//! 5. `installations/<instance>/` created 0755 when absent, and opened with no symlink; then each bind's current
+//!    state is read, never followed: `installations/<instance>/native-deps/<name>` absent, or a root-owned symlink
+//!    whose `readlinkat` text is exactly `../../../releases/native-deps/<name>/<release_id>` (left as it is) or the
+//!    same form for another plain `<release_id>` of that name (replaced: a dependency upgrade). Anything else (a file,
+//!    a directory, an absolute target, an extra `..`, another name, a planted `<name>.tmp` directory, or a
+//!    `native-deps` that is not a directory reached with no symlink) is refused before anything changes;
+//! 6. `generation` (u64 text, root 0444; absent = 0) must equal the request's `generation`, else
+//!    `DEP_GENERATION_CONFLICT` and nothing changes. A state already at (`generation + 1`, `<hex>`) is Executed, after
+//!    step 7 restores a bind that is missing or older. A link with no generation file is refused, except the one state
+//!    a crashed first activation leaves: the link already at `<hex>` and an expected generation of 0, which the re-run
+//!    finishes (Q3 "a re-run after a crash is idempotent on the identical release"). A generation file with no link is
+//!    refused;
+//! 7. the binds, before the `active` switch: `installations/<instance>/native-deps/` created root 0755 when absent;
+//!    for each bind not already in place, `<name>.tmp` unlinked (never followed), `symlinkat` of the relative target,
+//!    `renameat` over `<name>`, then the directory `fsync`ed. Links of dependencies no longer pinned are left alone;
+//! 8. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, renamed over `active`,
 //!    the directory `fsync`ed;
-//! 7. then `generation` written `n + 1` through `write_atomic` (0444). Link first, generation second: a crash between
+//! 9. then `generation` written `n + 1` through `write_atomic` (0444). Link first, generation second: a crash between
 //!    leaves the link at `n + 1` and the generation at `n`, and a re-run with the expected `n` finishes the job.
 //!
 //! Every path below `/` is opened beneath its parent's descriptor: no symlink is followed in any component (owner
@@ -75,6 +101,20 @@ pub(crate) const DIGEST_MISMATCH: &str = "DEP_ARTIFACT_DIGEST_MISMATCH";
 
 /// The code of a stale expected generation (SEAM-19 §6; registered by S1.7, owner ruling Q5).
 pub(crate) const GENERATION_CONFLICT: &str = "DEP_GENERATION_CONFLICT";
+
+/// The code of a pinned native-dependency whose staged manifest or installed tree is absent (SEAM-19 §6, step 7's
+/// registered code).
+pub(crate) const DEPENDENCY_MISSING: &str = "DEP_DEPENDENCY_MISSING";
+
+/// The native-dependency trees beneath the release root, and an installation's links to them (joint ruling,
+/// 12 November 2026).
+const NATIVE_DEPS: &str = "native-deps";
+
+/// A bind link's target, from `installations/<instance>/native-deps/`: three levels up is the state directory.
+const DEP_TARGET_PREFIX: &str = "../../../releases/native-deps/";
+
+/// The longest `<name>` or `<release_id>` path component.
+const MAX_COMPONENT_BYTES: usize = 128;
 
 const ACTIVE: &str = "active";
 const ACTIVE_TMP: &str = "active.tmp";
@@ -134,11 +174,19 @@ fn plain_relative(rel: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-const fn mode_of(f: &FileEntry) -> u32 {
-    match f.mode {
-        FileMode::ReadOnly => 0o444,
-        FileMode::Executable => 0o555,
-    }
+/// `s` is one plain path component a native-dependency tree is named by: non-empty, bounded, no `/` or NUL, and no
+/// leading `.` (so never `.`, `..`, or a `.tmp-` name the writer uses beside it).
+fn plain_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_COMPONENT_BYTES
+        && !s.starts_with('.')
+        && !s.contains('/')
+        && !s.contains('\0')
+}
+
+/// A bind link's target text for `<name>` at `<release_id>`.
+fn dep_target(name: &str, release_id: &str) -> String {
+    format!("{DEP_TARGET_PREFIX}{name}/{release_id}")
 }
 
 fn dir_flags() -> OFlags {
@@ -255,9 +303,9 @@ fn staged_dir(root: &OwnedFd) -> Result<OwnedFd, Refusal> {
     fsview::open_dir(root, STAGED_REL).map_err(|e| staged_err("the staged directory", e))
 }
 
-/// The verified manifest of `artifact`, bound to it, of a kind InstallRelease installs (module doc, step 2). Also the
-/// source of a provider's `ExecStart=` (`exec_start.rs`, S2.2 task 5d-b-1).
-pub(crate) fn pinned(
+/// The verified manifest of `artifact`, bound to it, of any kind (module doc, step 2): each caller refuses the kinds it
+/// does not take.
+fn pinned_any(
     root: &OwnedFd,
     artifact: &ArtifactDigest,
     o: &Owners,
@@ -270,25 +318,109 @@ pub(crate) fn pinned(
         .read_to_end(&mut bytes)
         .map_err(|e| Refusal::transient(format!("{what}: {}", e.kind())))?;
     // SEAM-19 INV-DEP-13: the manifest is the verified one only when its bytes hash to the artifact digest
-    let m = PinnedManifest::open(&bytes, artifact)
-        .map_err(|r| Refusal::coded(r.code.as_str(), format!("{what}: {}", r.detail)))?;
-    // SEAM-19 INV-DEP-20: core goes only through the core updater; InstallRelease takes provider and plugin (Q7)
+    PinnedManifest::open(&bytes, artifact)
+        .map_err(|r| Refusal::coded(r.code.as_str(), format!("{what}: {}", r.detail)))
+}
+
+/// The verified manifest of `artifact`, bound to it, of kind provider or plugin (module doc, step 2): the releases an
+/// installation's `active` link may name. Also the source of a provider's `ExecStart=` (`exec_start.rs`, S2.2 task
+/// 5d-b-1).
+pub(crate) fn pinned(
+    root: &OwnedFd,
+    artifact: &ArtifactDigest,
+    o: &Owners,
+) -> Result<PinnedManifest, Refusal> {
+    let m = pinned_any(root, artifact, o)?;
+    // SEAM-19 INV-DEP-20: core goes only through the core updater (Q7)
     if !matches!(m.kind(), ArtifactKind::Provider | ArtifactKind::Plugin) {
         return Err(Refusal::refused(format!(
-            "a {:?} artifact is not installed by InstallRelease (provider and plugin only)",
+            "a {:?} artifact is not a release an installation runs (provider and plugin only)",
             m.kind()
         )));
     }
     Ok(m)
 }
 
-/// The tree a manifest describes: its files by path and every directory they imply.
+/// The verified manifest of `artifact`, of a kind InstallRelease installs: provider, plugin (Q7) or native-dependency
+/// (joint ruling, 12 November 2026).
+fn installable(
+    root: &OwnedFd,
+    artifact: &ArtifactDigest,
+    o: &Owners,
+) -> Result<PinnedManifest, Refusal> {
+    let m = pinned_any(root, artifact, o)?;
+    // SEAM-19 INV-DEP-20: core goes only through the core updater
+    if !matches!(
+        m.kind(),
+        ArtifactKind::Provider | ArtifactKind::Plugin | ArtifactKind::NativeDependency
+    ) {
+        return Err(Refusal::refused(format!(
+            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency)",
+            m.kind()
+        )));
+    }
+    Ok(m)
+}
+
+/// The tree a manifest describes: its files by path and every directory they imply, and the kind that sets the modes.
 struct Expect<'a> {
     files: BTreeMap<&'a str, &'a FileEntry>,
     dirs: BTreeSet<&'a str>,
+    kind: ArtifactKind,
+}
+
+impl Expect<'_> {
+    /// The installed mode of `f`: the manifest's 0444 or 0555; 0644 for every native-dependency file, which the
+    /// native-dependency rules have already held to `0444` in the manifest (never an execute bit).
+    const fn mode(&self, f: &FileEntry) -> u32 {
+        match (self.kind, f.mode) {
+            (ArtifactKind::NativeDependency, _) => 0o644,
+            (_, FileMode::ReadOnly) => 0o444,
+            (_, FileMode::Executable) => 0o555,
+        }
+    }
+}
+
+/// The native-dependency rules of the joint ruling (12 November 2026): `<name>` and `<release_id>` each one plain path
+/// component, no entrypoint, no `0555` file and nothing under `bin/`.
+fn native_rules(m: &PinnedManifest) -> Result<(), Refusal> {
+    let mf = m.manifest();
+    for (what, v) in [("name", &mf.name), ("release_id", &mf.release_id)] {
+        // SEAM-19 INV-DEP-36: a tree is named only by components the verified manifest gives, never a path
+        if !plain_component(v) {
+            return Err(Refusal::refused(format!(
+                "the native-dependency {what} {v:?} is not one plain path component"
+            )));
+        }
+    }
+    // SEAM-19 INV-DEP-36: a native-dependency is data a provider loads, never code the card runs
+    if let Some(e) = m.entrypoints().first() {
+        return Err(Refusal::refused(format!(
+            "a native-dependency lists no entrypoint, and this one lists {}",
+            e.path
+        )));
+    }
+    for f in m.files() {
+        if f.mode != FileMode::ReadOnly {
+            return Err(Refusal::refused(format!(
+                "{} is listed executable: a native-dependency carries no execute bit",
+                f.path
+            )));
+        }
+        if f.path == "bin" || f.path.starts_with("bin/") {
+            return Err(Refusal::refused(format!(
+                "{} is under bin/: a native-dependency installs nothing there",
+                f.path
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn expect(m: &PinnedManifest) -> Result<Expect<'_>, Refusal> {
+    if m.kind() == ArtifactKind::NativeDependency {
+        native_rules(m)?;
+    }
     let mut files = BTreeMap::new();
     let mut dirs = BTreeSet::new();
     for f in m.files() {
@@ -310,7 +442,11 @@ fn expect(m: &PinnedManifest) -> Result<Expect<'_>, Refusal> {
             "{both} is listed as a file and implied as a directory"
         )));
     }
-    Ok(Expect { files, dirs })
+    Ok(Expect {
+        files,
+        dirs,
+        kind: m.kind(),
+    })
 }
 
 /// One read pass of at most `size + 1` bytes: hashed, and copied into `dst` when given.
@@ -410,7 +546,7 @@ fn walk(
                     .files
                     .get(rel.as_str())
                     .ok_or_else(|| format!("{rel} is not listed"))?;
-                if perm != mode_of(f)
+                if perm != exp.mode(f)
                     || u64::try_from(st.st_size).ok() != Some(f.size)
                     || st.st_nlink != 1
                 {
@@ -513,6 +649,7 @@ fn ensure_dirs(
 fn copy_tree(
     root: &OwnedFd,
     m: &PinnedManifest,
+    exp: &Expect<'_>,
     top: &OwnedFd,
     o: &Owners,
     ports: &mut dyn InstallPorts,
@@ -573,15 +710,24 @@ fn copy_tree(
         }
         dst.sync_all()
             .map_err(|e| Refusal::transient(format!("{}: {}", f.path, e.kind())))?;
-        // SEAM-19 INV-DEP-36: code is root-owned and read-only; the mode is the manifest's, never the staged one
+        // SEAM-19 INV-DEP-36: code is root-owned and read-only; the mode is the manifest's (0644 for a native-dependency,
+        // never executable), never the staged one
         chown_root(&dst, o, &f.path)?;
-        fchmod(&dst, Mode::from_raw_mode(mode_of(f))).map_err(|e| errno(&f.path, e))?;
+        fchmod(&dst, Mode::from_raw_mode(exp.mode(f))).map_err(|e| errno(&f.path, e))?;
         ports.failpoint(Failpoint::AfterFile(i));
     }
     for (rel, fd) in dirs.iter().rev() {
         fsync(fd).map_err(|e| errno(rel, e))?;
     }
     Ok(())
+}
+
+/// Where an installed tree goes: `leaf` beneath the open directory `parent`, shown as `shown` (below the state
+/// directory).
+struct Dest<'a> {
+    parent: &'a OwnedFd,
+    leaf: &'a str,
+    shown: String,
 }
 
 /// InstallRelease (module doc).
@@ -591,14 +737,44 @@ pub(crate) fn install_release(
     artifact: &ArtifactDigest,
     ports: &mut dyn InstallPorts,
 ) -> Result<String, Refusal> {
-    let m = pinned(root, artifact, o)?;
+    let m = installable(root, artifact, o)?;
     let exp = expect(&m)?;
-    let name = hex(&artifact.0);
     let state = state_dir(root, o)?;
     let releases = dir_at(&state, "releases", o.root_uid)?;
+    if m.kind() == ArtifactKind::NativeDependency {
+        // the name and release id come only from the verified manifest, each one plain component (`expect` checked)
+        let (name, rid) = (m.manifest().name.as_str(), m.manifest().release_id.as_str());
+        let deps = ensure_dir(&releases, NATIVE_DEPS, o)?;
+        let named = ensure_dir(&deps, name, o)?;
+        let dest = Dest {
+            parent: &named,
+            leaf: rid,
+            shown: format!("releases/{NATIVE_DEPS}/{name}/{rid}"),
+        };
+        return install_tree(root, &m, &exp, &dest, o, ports);
+    }
+    let name = hex(&artifact.0);
+    let dest = Dest {
+        parent: &releases,
+        leaf: &name,
+        shown: format!("releases/{name}"),
+    };
+    install_tree(root, &m, &exp, &dest, o, ports)
+}
+
+/// InstallRelease's steps 3 to 6 (module doc) into `dest`.
+fn install_tree(
+    root: &OwnedFd,
+    m: &PinnedManifest,
+    exp: &Expect<'_>,
+    dest: &Dest<'_>,
+    o: &Owners,
+    ports: &mut dyn InstallPorts,
+) -> Result<String, Refusal> {
+    let (parent, leaf, shown) = (dest.parent, dest.leaf, dest.shown.as_str());
     match openat(
-        &releases,
-        name.as_str(),
+        parent,
+        leaf,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
@@ -606,25 +782,25 @@ pub(crate) fn install_release(
             // SEAM-19 INV-DEP-13: an existing release is verified and kept, never overwritten
             let differs = |e: String| {
                 Refusal::refused(format!(
-                    "releases/{name} exists and is not the verified release ({e}); it is never overwritten"
+                    "{shown} exists and is not the verified release ({e}); it is never overwritten"
                 ))
             };
-            let d = openat(&releases, name.as_str(), dir_flags(), Mode::empty())
+            let d = openat(parent, leaf, dir_flags(), Mode::empty())
                 .map_err(|e| differs(e.to_string()))?;
-            verify_release(&d, &exp, o).map_err(differs)?;
-            return Ok(format!("release {name} is already installed"));
+            verify_release(&d, exp, o).map_err(differs)?;
+            return Ok(format!("{shown} is already installed"));
         }
         Err(Errno::NOENT) => {}
         Err(e) => return Err(errno("the release directory", e)),
     }
-    let tmp = format!(".tmp-{name}");
-    remove_named(&releases, &tmp).map_err(|e| errno("a stale release tmp tree", e))?;
-    mkdirat(&releases, tmp.as_str(), Mode::from_raw_mode(0o700)).map_err(|e| errno(&tmp, e))?;
+    let tmp = format!(".tmp-{leaf}");
+    remove_named(parent, &tmp).map_err(|e| errno("a stale release tmp tree", e))?;
+    mkdirat(parent, tmp.as_str(), Mode::from_raw_mode(0o700)).map_err(|e| errno(&tmp, e))?;
     let top =
-        openat(&releases, tmp.as_str(), dir_flags(), Mode::empty()).map_err(|e| errno(&tmp, e))?;
-    if let Err(r) = copy_tree(root, &m, &top, o, ports) {
+        openat(parent, tmp.as_str(), dir_flags(), Mode::empty()).map_err(|e| errno(&tmp, e))?;
+    if let Err(r) = copy_tree(root, m, exp, &top, o, ports) {
         // a refusal leaves nothing behind; a crash leaves the tmp tree, which the next run removes
-        let _ = remove_named(&releases, &tmp);
+        let _ = remove_named(parent, &tmp);
         return Err(r);
     }
     chown_root(&top, o, &tmp)?;
@@ -632,19 +808,10 @@ pub(crate) fn install_release(
     fchmod(&top, Mode::from_raw_mode(0o755)).map_err(|e| errno(&tmp, e))?;
     ports.failpoint(Failpoint::BeforeRename);
     // SEAM-19 INV-DEP-13: the release appears whole or not at all, and never replaces another
-    renameat_with(
-        &releases,
-        tmp.as_str(),
-        &releases,
-        name.as_str(),
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(|e| errno("the release rename", e))?;
-    fsync(&releases).map_err(|e| errno("releases/", e))?;
-    Ok(format!(
-        "release {name} installed ({} files)",
-        exp.files.len()
-    ))
+    renameat_with(parent, tmp.as_str(), parent, leaf, RenameFlags::NOREPLACE)
+        .map_err(|e| errno("the release rename", e))?;
+    fsync(parent).map_err(|e| errno("the release's parent directory", e))?;
+    Ok(format!("{shown} installed ({} files)", exp.files.len()))
 }
 
 /// The generation file of an installation directory: `None` when absent.
@@ -701,22 +868,221 @@ fn read_link(dir: &OwnedFd, o: &Owners) -> Result<Option<String>, Refusal> {
         .map_err(|_| Refusal::refused("the active target is not UTF-8"))
 }
 
+/// The directory `name` beneath `parent`, created root 0755 when absent, opened with no symlink.
+fn ensure_dir(parent: &OwnedFd, name: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
+    match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+        Ok(()) => {
+            let fd =
+                openat(parent, name, dir_flags(), Mode::empty()).map_err(|e| errno(name, e))?;
+            chown_root(&fd, o, name)?;
+            fchmod(&fd, Mode::from_raw_mode(0o755)).map_err(|e| errno(name, e))?;
+            fsync(parent).map_err(|e| errno("the parent of a new directory", e))?;
+        }
+        Err(Errno::EXIST) => {}
+        Err(e) => return Err(errno(name, e)),
+    }
+    // SEAM-19 INV-DEP-36: a planted symlink in place of the directory is refused, never followed
+    dir_at(parent, name, o.root_uid)
+}
+
 /// `installations/<instance>/`, created 0755 when absent, opened with no symlink.
 fn installation_dir(state: &OwnedFd, instance: &str, o: &Owners) -> Result<OwnedFd, Refusal> {
     let installs = dir_at(state, "installations", o.root_uid)?;
-    match mkdirat(&installs, instance, Mode::from_raw_mode(0o700)) {
-        Ok(()) => {
-            let fd = openat(&installs, instance, dir_flags(), Mode::empty())
-                .map_err(|e| errno(instance, e))?;
-            chown_root(&fd, o, instance)?;
-            fchmod(&fd, Mode::from_raw_mode(0o755)).map_err(|e| errno(instance, e))?;
-            fsync(&installs).map_err(|e| errno("installations/", e))?;
+    ensure_dir(&installs, instance, o)
+}
+
+/// A native-dependency an activation binds: the pin's `name` and the verified manifest's `release_id`.
+struct Bind {
+    name: String,
+    release_id: String,
+}
+
+/// A directory of the dependency's installed tree, opened with no symlink: absent is `DEP_DEPENDENCY_MISSING`.
+fn dep_dir_at(parent: &OwnedFd, name: &str, o: &Owners, shown: &str) -> Result<OwnedFd, Refusal> {
+    let fd = openat(parent, name, dir_flags(), Mode::empty()).map_err(|e| match e {
+        Errno::NOENT => Refusal::coded(DEPENDENCY_MISSING, format!("{shown} is not installed")),
+        Errno::NOTDIR | Errno::LOOP => Refusal::refused(format!(
+            "{shown} is not a directory reached without a symlink"
+        )),
+        e => errno(shown, e),
+    })?;
+    trust(&fd, shown, o.root_uid, FileType::Directory)?;
+    Ok(fd)
+}
+
+/// ActivateGeneration's step 4 (module doc): every pinned native-dependency, verified installed, before anything
+/// changes.
+fn native_dependencies(
+    root: &OwnedFd,
+    o: &Owners,
+    m: &PinnedManifest,
+    releases: &OwnedFd,
+) -> Result<Vec<Bind>, Refusal> {
+    let mut binds: Vec<Bind> = Vec::new();
+    for dep in m
+        .manifest()
+        .dependencies
+        .iter()
+        .filter(|d| d.artifact_kind == ArtifactKind::NativeDependency)
+    {
+        let what = format!("the native dependency {}", dep.name);
+        if binds.iter().any(|b| b.name == dep.name) {
+            return Err(Refusal::refused(format!("{what} is pinned twice")));
         }
-        Err(Errno::EXIST) => {}
-        Err(e) => return Err(errno(instance, e)),
+        let pin: ArtifactDigest = dep
+            .artifact_digest
+            .parse()
+            .map_err(|_| Refusal::refused(format!("{what} has no artifact digest")))?;
+        let staged = staged_dir(root)?;
+        if matches!(
+            stat_beneath(&staged, &format!("{pin}{MANIFEST_SUFFIX}")),
+            Err(Errno::NOENT)
+        ) {
+            // joint ruling A4 (12 November 2026): a pinned dependency that is not on the card refuses the
+            // activation, fail closed
+            return Err(Refusal::coded(
+                DEPENDENCY_MISSING,
+                format!("{what}: its staged manifest {pin} is missing"),
+            ));
+        }
+        // SEAM-19 INV-DEP-13: the dependency's manifest is the one the pin names, by hash
+        let dm = pinned_any(root, &pin, o)?;
+        if dm.kind() != ArtifactKind::NativeDependency || dm.manifest().name != dep.name {
+            return Err(Refusal::coded(
+                DIGEST_MISMATCH,
+                format!(
+                    "{what}: the pinned artifact is a {:?} named {}, not a native-dependency of that name",
+                    dm.kind(),
+                    dm.manifest().name
+                ),
+            ));
+        }
+        let exp = expect(&dm)?;
+        let rid = dm.manifest().release_id.as_str();
+        let shown = format!("releases/{NATIVE_DEPS}/{}/{rid}", dep.name);
+        let deps = dep_dir_at(releases, NATIVE_DEPS, o, &shown)?;
+        let named = dep_dir_at(&deps, &dep.name, o, &shown)?;
+        let tree = dep_dir_at(&named, rid, o, &shown)?;
+        // SEAM-19 INV-DEP-13: the installed tree is exactly the verified dependency, or nothing is bound
+        verify_release(&tree, &exp, o).map_err(|e| {
+            Refusal::coded(
+                DIGEST_MISMATCH,
+                format!("{shown} is not the verified dependency ({e})"),
+            )
+        })?;
+        binds.push(Bind {
+            name: dep.name.clone(),
+            release_id: rid.to_owned(),
+        });
     }
-    // SEAM-19 INV-DEP-36: a planted symlink in place of the instance directory is refused, never followed
-    dir_at(&installs, instance, o.root_uid)
+    Ok(binds)
+}
+
+/// Whether `bind`'s link in `installations/<inst>/native-deps/` (`nd`) must be written: `false` when it already names
+/// the wanted target, `true` when absent or a link to another release of the same name; anything else is refused.
+fn needs_link(nd: &OwnedFd, inst: &str, bind: &Bind, o: &Owners) -> Result<bool, Refusal> {
+    let name = bind.name.as_str();
+    let shown = format!("installations/{inst}/{NATIVE_DEPS}/{name}");
+    let tmp = format!("{name}.tmp");
+    match openat(
+        nd,
+        tmp.as_str(),
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let st = fstat(&fd).map_err(|e| errno(&tmp, e))?;
+            if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+                return Err(Refusal::refused(format!(
+                    "a planted {shown}.tmp directory could not be removed"
+                )));
+            }
+        }
+        Err(Errno::NOENT) => {}
+        Err(e) => return Err(errno(&tmp, e)),
+    }
+    let fd = match openat(
+        nd,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(true),
+        Err(e) => return Err(errno(&shown, e)),
+    };
+    let st = fstat(&fd).map_err(|e| errno(&shown, e))?;
+    // SEAM-19 INV-DEP-36: a planted file, directory or foreign link is refused, never followed or trusted
+    if FileType::from_raw_mode(st.st_mode) != FileType::Symlink || st.st_uid != o.root_uid {
+        return Err(Refusal::refused(format!(
+            "{shown} exists and is not a root-owned symlink"
+        )));
+    }
+    let t = readlinkat(nd, name, Vec::new())
+        .map_err(|e| errno(&shown, e))?
+        .into_string()
+        .map_err(|_| Refusal::refused(format!("{shown}'s target is not UTF-8")))?;
+    if t == dep_target(name, &bind.release_id) {
+        return Ok(false);
+    }
+    let upgrade = t
+        .strip_prefix(DEP_TARGET_PREFIX)
+        .and_then(|r| r.strip_prefix(name))
+        .and_then(|r| r.strip_prefix('/'))
+        .is_some_and(plain_component);
+    if !upgrade {
+        return Err(Refusal::refused(format!(
+            "{shown} points at {t:?}, not into the release root's {NATIVE_DEPS}/{name}/"
+        )));
+    }
+    Ok(true)
+}
+
+/// ActivateGeneration's step 5 (module doc): which binds must be written, read before anything changes.
+fn plan_binds(dir: &OwnedFd, inst: &str, binds: &[Bind], o: &Owners) -> Result<Vec<bool>, Refusal> {
+    if binds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nd = match openat(dir, NATIVE_DEPS, dir_flags(), Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(vec![true; binds.len()]),
+        Err(Errno::NOTDIR | Errno::LOOP) => {
+            return Err(Refusal::refused(format!(
+                "installations/{inst}/{NATIVE_DEPS} is not a directory reached without a symlink"
+            )));
+        }
+        Err(e) => return Err(errno(NATIVE_DEPS, e)),
+    };
+    trust(&nd, NATIVE_DEPS, o.root_uid, FileType::Directory)?;
+    binds.iter().map(|b| needs_link(&nd, inst, b, o)).collect()
+}
+
+/// ActivateGeneration's step 7 (module doc): each planned bind written atomically, as `active` is.
+fn write_binds(dir: &OwnedFd, binds: &[Bind], needs: &[bool], o: &Owners) -> Result<(), Refusal> {
+    if !needs.iter().any(|n| *n) {
+        return Ok(());
+    }
+    let nd = ensure_dir(dir, NATIVE_DEPS, o)?;
+    for (b, _) in binds.iter().zip(needs).filter(|(_, n)| **n) {
+        let tmp = format!("{}.tmp", b.name);
+        match unlinkat(&nd, tmp.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => {
+                return Err(Refusal::refused(format!(
+                    "a planted {tmp} could not be removed ({e})"
+                )));
+            }
+        }
+        symlinkat(
+            dep_target(&b.name, &b.release_id).as_str(),
+            &nd,
+            tmp.as_str(),
+        )
+        .map_err(|e| errno(&tmp, e))?;
+        renameat(&nd, tmp.as_str(), &nd, b.name.as_str())
+            .map_err(|e| errno("a native-dependency link rename", e))?;
+    }
+    fsync(&nd).map_err(|e| errno("installations/<instance>/native-deps/", e))
 }
 
 /// ActivateGeneration (module doc).
@@ -779,12 +1145,18 @@ pub(crate) fn activate_generation(
     verify_release(&rel, &exp, o).map_err(|e| {
         Refusal::refused(format!("releases/{name} is not the verified release ({e})"))
     })?;
+    // joint ruling A4 (12 November 2026): every pinned native-dependency is verified installed before anything
+    // changes, or none is bound
+    let binds = native_dependencies(root, o, &m, &releases)?;
     let dir = installation_dir(&state, inst, o)?;
     let current = read_generation(&dir, o)?;
     let link = read_link(&dir, o)?;
+    let needs = plan_binds(&dir, inst, &binds, o)?;
     let target = format!("../../releases/{name}");
     match (current, link.as_deref()) {
         (Some(g), Some(t)) if g == next && t == target => {
+            // a bind removed or left older since this generation was activated is put back; none is normally
+            write_binds(&dir, &binds, &needs, o)?;
             return Ok(format!(
                 "{inst} generation {next} is already active at release {name}"
             ));
@@ -810,6 +1182,8 @@ pub(crate) fn activate_generation(
             format!("expected generation {expected}, but {inst} is at generation {cur}"),
         ));
     }
+    // the dependency links first: a refusal or crash before the switch leaves `active` and `generation` as they were
+    write_binds(&dir, &binds, &needs, o)?;
     match unlinkat(&dir, ACTIVE_TMP, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => {}
         Err(e) => {
