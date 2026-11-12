@@ -143,6 +143,59 @@ pub struct RecordWrite<'a> {
     pub staging_lease: StagingLeaseId,
 }
 
+/// S6.27 (the PUT copy-cut): a [`RecordWrite`] whose stored bytes are the concatenation of `parts`, in order, each
+/// borrowed for the whole call (the received windows of a PUT, never gathered into one buffer by the caller). Every
+/// other field means what it means on `RecordWrite`; the bytes written are those of the `RecordWrite` whose `payload`
+/// is `parts` joined.
+#[derive(Clone, Copy, Debug)]
+pub struct GatherWrite<'a> {
+    pub record_id: RecordId,
+    pub kind: RecordKind,
+    pub security_domain: SecurityDomainId,
+    pub representation: Representation,
+    pub logical_length: u64,
+    /// The stored bytes, in order.
+    pub parts: &'a [&'a [u8]],
+    pub tlvs: &'a [Tlv],
+    pub staging_lease: StagingLeaseId,
+}
+
+impl<'a> GatherWrite<'a> {
+    /// The stored length: the parts' lengths summed; `None` on overflow.
+    pub fn stored_len(&self) -> Option<usize> {
+        self.parts
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.len()))
+    }
+
+    /// This record's fields with `payload` as its bytes.
+    pub fn with_payload<'b>(&self, payload: &'b [u8]) -> RecordWrite<'b>
+    where
+        'a: 'b,
+    {
+        RecordWrite {
+            record_id: self.record_id,
+            kind: self.kind,
+            security_domain: self.security_domain,
+            representation: self.representation,
+            logical_length: self.logical_length,
+            payload,
+            tlvs: self.tlvs,
+            staging_lease: self.staging_lease,
+        }
+    }
+}
+
+/// S6.27: a [`WriteBatch`] of [`GatherWrite`]s.
+#[derive(Clone, Copy, Debug)]
+pub struct GatherBatch<'a> {
+    pub lane: LaneClass,
+    pub media: MediaClass,
+    pub records: &'a [GatherWrite<'a>],
+    /// As [`WriteBatch::stream`].
+    pub stream: Option<StagingLeaseId>,
+}
+
 /// §3.21 `WriteBatch`.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteBatch<'a> {
@@ -355,6 +408,38 @@ pub trait EncodedStore: Send + Sync + 'static {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> impl Future<Output = Result<Vec<DurabilityReceipt>, PfError>> + Send;
+
+    /// S6.27 (the PUT copy-cut): [`EncodedStore::write_records`] for records whose bytes arrive in parts
+    /// ([`GatherWrite`]). Same contract, same receipts and the same bytes on disk as `write_records` of the joined
+    /// payloads; a store that writes from the parts themselves (CP-014: one `pwritev` over them) never joins them.
+    ///
+    /// The default is for stores without a gathered writer: it joins each record's parts into one buffer (a copy) and
+    /// calls `write_records`.
+    fn write_records_gathered(
+        &self,
+        scope: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> impl Future<Output = Result<Vec<DurabilityReceipt>, PfError>> + Send {
+        async move {
+            let joined: Vec<Vec<u8>> = batch.records.iter().map(|r| r.parts.concat()).collect();
+            let records: Vec<RecordWrite<'_>> = batch
+                .records
+                .iter()
+                .zip(&joined)
+                .map(|(r, p)| r.with_payload(p))
+                .collect();
+            self.write_records(
+                scope,
+                WriteBatch {
+                    lane: batch.lane,
+                    media: batch.media,
+                    records: &records,
+                    stream: batch.stream,
+                },
+            )
+            .await
+        }
+    }
 
     /// Reads `req` into `buf[0 ..]`, verifying every check block it touches. A whole read (`range: None`) needs `buf`
     /// at least `stored_length` long and returns `blocks: None`. A range read (0.12, §3.17 step 4) reads the range's

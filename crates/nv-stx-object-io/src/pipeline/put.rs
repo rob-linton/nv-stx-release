@@ -93,7 +93,8 @@
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
-    EncodedStore, RecordWrite, Representation, StoreOps, StoreScope, WriteBatch,
+    EncodedStore, GatherBatch, GatherWrite, RecordWrite, Representation, StoreOps, StoreScope,
+    WriteBatch,
 };
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::desc::MediaClass;
@@ -570,6 +571,33 @@ impl Stripe<'_> {
     }
 }
 
+/// A cut record's stored bytes: one buffer ([`PutSession::write`]), or (S6.27, [`PutSession::write_shared`]) the
+/// received windows' slices, in order, never copied.
+#[derive(Debug)]
+enum Payload {
+    Flat(Vec<u8>),
+    Parts(Vec<bytes::Bytes>),
+}
+
+impl Payload {
+    fn len(&self) -> Option<usize> {
+        match self {
+            Self::Flat(v) => Some(v.len()),
+            Self::Parts(p) => p.iter().try_fold(0usize, |n, b| n.checked_add(b.len())),
+        }
+    }
+
+    /// The bytes as one buffer (a copy for parts): for a record held for the caller, which a shared session never
+    /// holds ([`PutSession::write_shared`]), and for an erasure-coded stripe's data fragments (S4.12 slice 1), whose
+    /// parity is computed over whole buffers.
+    fn into_flat(self) -> Vec<u8> {
+        match self {
+            Self::Flat(v) => v,
+            Self::Parts(p) => p.concat(),
+        }
+    }
+}
+
 /// One PUT's ingest. Not `Clone`; dropped on any error.
 pub struct PutSession<'s, St: EncodedStore> {
     store: &'s St,
@@ -583,7 +611,7 @@ pub struct PutSession<'s, St: EncodedStore> {
     sha: Context,
     receipts: Vec<DurabilityReceipt>,
     /// Cut records not yet written: fewer than `batch`, and none once the last planned record is cut.
-    pending: Vec<Vec<u8>>,
+    pending: Vec<Payload>,
     /// Records per `write_records` call: [`BATCH_RECORDS`] with a gather hold, else 1.
     batch: usize,
     /// The plan's record count.
@@ -805,11 +833,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return Err(refuse(err::ERR_INTERNAL));
         }
         self.sha.update(window);
-        let mut done: Vec<Vec<u8>> = Vec::new();
+        let mut done: Vec<Payload> = Vec::new();
         let inline = self.inline.is_some();
         let fed = self.cutter.feed(window, |_, r| {
             if !inline {
-                done.push(r.to_vec());
+                done.push(Payload::Flat(r.to_vec()));
             }
             Ok(())
         });
@@ -822,6 +850,48 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             buf.extend_from_slice(window);
             return Ok(());
         }
+        self.cut(done, ids).await
+    }
+
+    /// S6.27 (the PUT copy-cut): [`Self::write`] for a window held as `Bytes` (a slice of the frame it arrived in). The
+    /// same digest pass (`self.sha` over the window, once), the same cuts, batches, receipts and bytes on disk; but each
+    /// record is kept as its windows' slices and written from them ([`EncodedStore::write_records_gathered`], or a
+    /// drive job's `OwnedRecord::parts`): the payload bytes are never copied between the window and the store's
+    /// `pwritev`. An inline body (B4) or a held record (the 1-sync bench arm) is buffered as `write` buffers it: its
+    /// bytes go to TiKV or to a deferred record, so this delegates to `write`.
+    ///
+    /// # Errors
+    /// As [`Self::write`]. A session fed by both `write` and `write_shared` mid-record refuses (`ERR_INTERNAL`).
+    pub async fn write_shared(
+        &mut self,
+        window: bytes::Bytes,
+        ids: &mut impl RecordIds,
+    ) -> Result<(), NvStxError> {
+        if self.failed {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        if self.inline.is_some() || self.holds_record() {
+            return self.write(&window, ids).await;
+        }
+        self.sha.update(&window);
+        let mut done: Vec<Payload> = Vec::new();
+        let fed = self.cutter.feed_shared(window, |_, parts| {
+            done.push(Payload::Parts(parts));
+            Ok(())
+        });
+        if let Err(e) = fed {
+            self.failed = true;
+            return Err(e);
+        }
+        self.cut(done, ids).await
+    }
+
+    /// The records a window completed: gathered, and written a batch at a time.
+    async fn cut(
+        &mut self,
+        done: Vec<Payload>,
+        ids: &mut impl RecordIds,
+    ) -> Result<(), NvStxError> {
         for payload in done {
             self.pending.push(payload);
             let cut = self.issued().saturating_add(self.pending.len());
@@ -955,14 +1025,23 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let payloads = core::mem::take(&mut self.pending);
         let mut records = Vec::with_capacity(payloads.len());
         for payload in payloads {
+            let logical_length = payload
+                .len()
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            // S6.27: a shared session's record goes to the drive as its parts, never joined
+            let (payload, parts) = match payload {
+                Payload::Flat(v) => (v, Vec::new()),
+                Payload::Parts(p) => (Vec::new(), p),
+            };
             records.push(OwnedRecord {
                 record_id: ids.record_id()?,
                 kind: RecordKind::DataChunk,
                 security_domain: self.security_domain,
                 representation: RAW,
-                logical_length: u64::try_from(payload.len())
-                    .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                logical_length,
                 payload,
+                parts,
                 tlvs: vec![self.profile_context.clone()],
                 staging_lease: self.staging_lease,
             });
@@ -1051,9 +1130,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return self.write_striped(ids).await;
         }
         let payloads = core::mem::take(&mut self.pending);
+        if payloads.iter().any(|p| matches!(p, Payload::Parts(_))) {
+            return self.write_pending_gathered(payloads, ids).await;
+        }
         let tlvs = [self.profile_context.clone()];
         let mut records = Vec::with_capacity(payloads.len());
         for payload in &payloads {
+            let Payload::Flat(payload) = payload else {
+                return Err(refuse(err::ERR_INTERNAL));
+            };
             records.push(RecordWrite {
                 record_id: ids.record_id()?,
                 kind: RecordKind::DataChunk,
@@ -1071,6 +1156,63 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .write_records(
                 &self.scope,
                 WriteBatch {
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: &records,
+                    stream: self.stream,
+                },
+            )
+            .await?;
+        // SEAM-04 INV-PF-11: exactly one receipt per written record, in order, or the batch is not durable
+        if receipts.len() != records.len()
+            || receipts
+                .iter()
+                .zip(&records)
+                .any(|(r, w)| r.record_id != w.record_id)
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        self.receipts.extend(receipts);
+        Ok(())
+    }
+
+    /// S6.27: [`Self::write_pending`] for records held as parts: one `write_records_gathered` call (one `fdatasync`),
+    /// the parts handed to the store as they are.
+    async fn write_pending_gathered(
+        &mut self,
+        payloads: Vec<Payload>,
+        ids: &mut impl RecordIds,
+    ) -> Result<(), NvStxError> {
+        // a one-part slice for a flat record (none is mixed in today: a session feeds one way)
+        let parts: Vec<Vec<&[u8]>> = payloads
+            .iter()
+            .map(|p| match p {
+                Payload::Flat(v) => vec![v.as_slice()],
+                Payload::Parts(ps) => ps.iter().map(|b| &b[..]).collect(),
+            })
+            .collect();
+        let tlvs = [self.profile_context.clone()];
+        let mut records = Vec::with_capacity(payloads.len());
+        for (payload, parts) in payloads.iter().zip(&parts) {
+            records.push(GatherWrite {
+                record_id: ids.record_id()?,
+                kind: RecordKind::DataChunk,
+                security_domain: self.security_domain,
+                representation: RAW,
+                logical_length: payload
+                    .len()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                parts,
+                tlvs: &tlvs,
+                staging_lease: self.staging_lease,
+            });
+        }
+        let receipts = self
+            .store
+            .write_records_gathered(
+                &self.scope,
+                GatherBatch {
                     lane: LaneClass::LargeSequential,
                     media: MediaClass::Nvme,
                     records: &records,
@@ -1197,6 +1339,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             && self.planned == 1
             && self.receipts.is_empty()
             && self.pending.is_empty()
+            // S6.27: never once shared windows hold part of the record (it would be cut from parts, not held)
+            && !self.cutter.holds_parts()
         {
             self.defer = true;
         }
@@ -1256,7 +1400,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 }),
             ));
         }
-        let payload = self.pending.pop();
+        // a held record is always one buffer: a shared session buffers a held body as `write` does (`write_shared`)
+        let payload = self.pending.pop().map(Payload::into_flat);
         // SEAM-05 INV-IO-01: the one record is still in hand, so no receipt may exist yet
         let (Some(payload), true, true) =
             (payload, self.pending.is_empty(), self.receipts.is_empty())
