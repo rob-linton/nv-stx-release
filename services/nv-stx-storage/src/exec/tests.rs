@@ -3283,6 +3283,8 @@ fn retention_admitted_only_with_its_own_token_grant_and_bypass_bit() {
 /// S4.6 Object Lock slice 2 (the XO's route A condition): the product wiring has no qualified time, so a retention
 /// change that needs it is refused `LK_TIME_UNQUALIFIED`, carried as FAILED (23) with that code, which the S3 front
 /// renders 503; a test build's injected time is the only qualified one (`ExecHost::test_now`, `cfg(test)` only).
+// `exec::serve` exists only with the data path (the zero-provider build checks without it)
+#[cfg(feature = "data-path")]
 #[test]
 fn product_retention_time_is_unqualified_and_answers_503() {
     use nv_stx_errors::map::s3::{S3Resource, to_s3};
