@@ -5008,6 +5008,7 @@ mod put_admit_gate {
             scratch: dir.clone(),
             release_digest: DIGEST,
             slot: None,
+            committed: false,
         })
         .unwrap();
         assert_eq!(
@@ -5064,6 +5065,7 @@ mod put_admit_gate {
             scratch: scratch.clone(),
             release_digest,
             slot: None,
+            committed: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -5158,6 +5160,7 @@ mod put_admit_gate {
             scratch: scratch.clone(),
             release_digest: digest,
             slot: None,
+            committed: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {

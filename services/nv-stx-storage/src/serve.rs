@@ -1213,8 +1213,19 @@ async fn start_and_serve(
             // replaces itself (the worker supervisor; SEAM-16 §3.21). The config refuses it beside `[dev_gate]`
             #[cfg(feature = "dev-worker")]
             let host = match &cfg.dev_worker {
-                Some(w) => match crate::exec::put_admit::supervised_gate(w) {
-                    Ok(gate) => host.with_gate(gate, w.release_digest, None),
+                Some(w) => match crate::exec::put_admit::supervised(w) {
+                    Ok(s) => {
+                        let host = host.with_gate(s.gate, w.release_digest, None);
+                        // S3.4 (`[dev_worker] committed`): the same worker observes object.committed, each event a job
+                        // whose lease it heartbeats and checkpoints; no derived output is published (no sink)
+                        match crate::exec::committed_feed::WorkerDeliver::new(
+                            s.observe,
+                            w.release_digest,
+                        ) {
+                            Some(d) if w.committed => host.with_committed(Box::new(d), None),
+                            _ => host,
+                        }
+                    }
                     Err(e) => {
                         rpc.unlink();
                         payload.file.unlink();

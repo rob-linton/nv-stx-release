@@ -1854,7 +1854,7 @@ impl GateDeliver {
 
 /// The registered code name of a failed delivery, as `put.admit` refuses with it (`EXT_*`).
 #[cfg(feature = "dev-gate")]
-fn failure_name(e: nv_stx_extension_api::errors::ExtError) -> &'static str {
+fn failure_name(e: ExtError) -> &'static str {
     nv_stx_errors::registry::lookup(super::put_admit::gate_failure(e))
         .map_or("ERR_INTERNAL", |c| c.name())
 }
@@ -1878,7 +1878,6 @@ impl Deliver for GateDeliver {
         &self,
         ev: &CommittedEvent,
     ) -> (Delivery, &'static str, Option<DerivedOutput>) {
-        use nv_stx_extension_api::errors::ExtError;
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata
             .iter()
@@ -1891,40 +1890,153 @@ impl Deliver for GateDeliver {
             content_type: &ev.content_type,
             user_metadata: &md,
         };
-        match self
-            .gate
-            .committed(ev.operation_id, self.hook, view, Self::DEADLINE)
-        {
-            Ok(output) => {
-                tracing::debug!(
-                    output = output.is_some(),
-                    "object.committed feed: acknowledged"
-                );
-                (Delivery::Delivered, ACK, output)
-            }
-            Err(ExtError::HookError) => {
-                tracing::warn!("object.committed feed: the observer answered an error (consumed)");
-                (Delivery::Delivered, OBSERVER_ERROR, None)
-            }
-            Err(
-                e @ (ExtError::HookDenied
-                | ExtError::BindingSuspended
-                | ExtError::BindingRevoked
-                | ExtError::CapabilityDenied),
-            ) => {
-                tracing::warn!(error = ?e, "object.committed feed: the provider refused the delivery; dead-lettered (the PUT stands)");
-                let name = if e == ExtError::HookDenied {
-                    "EXT_HOOK_DENIED"
-                } else {
-                    failure_name(e)
-                };
-                (Delivery::Refused, name, None)
-            }
-            Err(e) => {
-                tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");
-                (Delivery::Retry, failure_name(e), None)
-            }
+        delivered(
+            self.gate
+                .committed(ev.operation_id, self.hook, view, Self::DEADLINE),
+        )
+    }
+}
+
+/// What a port's answer for one event comes to (the development gate's and, S3.4, the supervised worker's): the
+/// observer's acknowledgement (with its output), its own error (consumed), a provider's refusal for good
+/// (dead-lettered), or any other failure (delivered again; the PUT stands either way, SEAM-16 INV-EXT-24).
+#[cfg(feature = "dev-gate")]
+fn delivered(
+    r: Result<Option<DerivedOutput>, ExtError>,
+) -> (Delivery, &'static str, Option<DerivedOutput>) {
+    match r {
+        Ok(output) => {
+            tracing::debug!(
+                output = output.is_some(),
+                "object.committed feed: acknowledged"
+            );
+            (Delivery::Delivered, ACK, output)
         }
+        Err(ExtError::HookError) => {
+            tracing::warn!("object.committed feed: the observer answered an error (consumed)");
+            (Delivery::Delivered, OBSERVER_ERROR, None)
+        }
+        Err(
+            e @ (ExtError::HookDenied
+            | ExtError::BindingSuspended
+            | ExtError::BindingRevoked
+            | ExtError::CapabilityDenied),
+        ) => {
+            tracing::warn!(error = ?e, "object.committed feed: the provider refused the delivery; dead-lettered (the PUT stands)");
+            let name = if e == ExtError::HookDenied {
+                "EXT_HOOK_DENIED"
+            } else {
+                failure_name(e)
+            };
+            (Delivery::Refused, name, None)
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");
+            (Delivery::Retry, failure_name(e), None)
+        }
+    }
+}
+
+/// (S3.4) The supervised dev-worker's `object.committed` delivery (`nv_stx_extension::supervisor::SupervisedGate`),
+/// as the committed feed's port needs it: one event, as a job under `lease` when one is given.
+#[cfg(feature = "dev-worker")]
+pub(crate) trait Observe: Send + Sync {
+    /// Delivers one event; `Ok` is the observer's `Ack`.
+    fn observe(
+        &self,
+        hook: nv_stx_extension_api::hooks::HookId,
+        object: nv_stx_extension::supervisor::ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn JobLease>,
+    ) -> Result<(), ExtError>;
+}
+
+#[cfg(feature = "dev-worker")]
+impl<L: nv_stx_extension::supervisor::WorkerLauncher> Observe
+    for nv_stx_extension::supervisor::SupervisedGate<L>
+{
+    fn observe(
+        &self,
+        hook: nv_stx_extension_api::hooks::HookId,
+        object: nv_stx_extension::supervisor::ObservedObject<'_>,
+        deadline: Duration,
+        lease: Option<&dyn JobLease>,
+    ) -> Result<(), ExtError> {
+        nv_stx_extension::supervisor::SupervisedGate::observe(self, hook, object, deadline, lease)
+    }
+}
+
+/// (S3.4, bed `dev-worker` builds with `[dev_worker] committed = true`) The supervised worker as the feed's delivery
+/// port: each event is delivered as a job, and the worker's heartbeats and checkpoints reach the job coordinator
+/// through the event's lease ([`Deliver::deliver_job`]). The same worker process serves the binding's `put.admit`.
+#[cfg(feature = "dev-worker")]
+pub(crate) struct WorkerDeliver {
+    worker: Arc<dyn Observe>,
+    hook: nv_stx_extension_api::hooks::HookId,
+    /// The release digest the worker is pinned to, named on each delivery's `ext.hook` span.
+    package: [u8; 32],
+}
+
+#[cfg(feature = "dev-worker")]
+impl WorkerDeliver {
+    /// How long one delivery may take: a job's worker heartbeats through it, so it is longer than a gate's.
+    pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
+
+    /// A deliverer over `worker`; `None` if the catalogue lacks the hook.
+    pub(crate) fn new(worker: Arc<dyn Observe>, package: [u8; 32]) -> Option<Self> {
+        Some(Self {
+            worker,
+            hook: nv_stx_extension_api::hooks::HookId::from_name("object.committed")?,
+            package,
+        })
+    }
+
+    fn observe(
+        &self,
+        ev: &CommittedEvent,
+        lease: Option<&dyn JobLease>,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        let md: Vec<(&[u8], &[u8])> = ev
+            .user_metadata
+            .iter()
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .collect();
+        let object = nv_stx_extension::supervisor::ObservedObject {
+            bucket: &ev.bucket,
+            key: &ev.key,
+            size: ev.size,
+            content_type: &ev.content_type,
+            user_metadata: &md,
+        };
+        delivered(
+            self.worker
+                .observe(self.hook, object, Self::DEADLINE, lease)
+                .map(|()| None),
+        )
+    }
+}
+
+#[cfg(feature = "dev-worker")]
+impl Deliver for WorkerDeliver {
+    fn package(&self) -> Option<[u8; 32]> {
+        Some(self.package)
+    }
+
+    fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
+        let (d, o, _) = self.observe(ev, None);
+        (d, o)
+    }
+
+    fn takes_job(&self) -> bool {
+        true
+    }
+
+    fn deliver_job(
+        &self,
+        ev: &CommittedEvent,
+        lease: &dyn JobLease,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        self.observe(ev, Some(lease))
     }
 }
 
