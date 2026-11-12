@@ -23,6 +23,8 @@ mod config;
 mod admission;
 // S1.23 (XO ruling, 10 November 2026): the nvstx.log.v1 subscriber `main` installs first, every build
 mod log;
+// S6.29 (XO ruling): the soft open-file limit raised to the hard limit at start
+mod nofile;
 // WP-D0-11 PR-3: the bed's log spool (where the bed's log lines go once attached) and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
 mod bed_log;
@@ -227,6 +229,9 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         storage_payload = %cfg.storage_payload_socket().display(),
         "configuration valid"
     );
+    // S6.29: the soft open-file limit to the hard limit, before any socket (a failure is a warning, never a refused
+    // start). After the usage and configuration checks, so a refused start logs only its refusal
+    nofile::raise_to_hard();
     // Quiet placement (SEAM-19 §3.10, default off): the lb's load is its relays in flight to storage
     if let Some(p) = &cfg.placement {
         nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
