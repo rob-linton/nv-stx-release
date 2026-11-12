@@ -221,6 +221,7 @@ async fn put(bed: &Bed, key: &[u8], body: &[u8], ec: bool) -> (Mem, PutRequest) 
             versioning: None,
             writer: None,
             quota: None,
+            retention: Default::default(),
             ec: ready.ec(),
         },
     )
