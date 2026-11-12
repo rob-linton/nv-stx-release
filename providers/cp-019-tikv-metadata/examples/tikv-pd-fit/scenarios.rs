@@ -2919,6 +2919,8 @@ pub(crate) async fn run(
         "s23_fenced_read_with_locks",
         s23_fenced_read_with_locks(auth, raw).await,
     ));
+    // S40 (TrustedTime T2b-3): before S24 moves the GC safe point, since it reads one snapshot at an earlier timestamp
+    out.push(("s40_time_state", s40_time_state(raw).await));
     // S27 after S18's split (head and version families in two regions, so a publication is not one-phase); its crash
     // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
     #[cfg(feature = "test-doubles")]
@@ -2957,6 +2959,141 @@ pub(crate) async fn run(
         s30_metadata_layout_refusals(auth, raw).await,
     ));
     out
+}
+
+/// S40 (TrustedTime T2b-3; owed by #1897's review M1 and nv-stx's SEAM-03 ruling (b)): CP-019's time state on real
+/// TiKV, through an authority whose time writer is node `0x40…`.
+/// - One snapshot: `read_time_state` answers TimePolicy and TimeFrontier from one timestamp. A raw snapshot at the
+///   answer's `read_ts` holds exactly the bytes it answered, and a later CAS is not in it.
+/// - A lost race: two CASes from the same expected bytes run at once. Exactly one is `Applied`; the other loses, as
+///   `Conflict` or as the optimistic commit's `MD_CONFLICT`. The store holds the winner at revision 2.
+/// - A stale expected value (the bytes before the race) is a `Conflict` naming the winner, and nothing is written.
+///
+/// The TimePolicy is seeded raw (CP-019 has no writer for it); both keys are deleted at the end.
+async fn s40_time_state(raw: &TransactionClient) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::time_state::FrontierCas;
+    use nv_stx_metadata::records::time_state::{
+        TimeFrontier, TimePolicy, TimePolicySource, TimeSourceKind, decode_time_record,
+        encode_time_record, time_frontier_key, time_policy_key,
+    };
+    use tikv_client::TimestampExt;
+    let fail = |e: nv_stx_metadata::MdCodecError| e.to_string();
+    let code = |e: MdError| e.code().to_string();
+    let node = nv_stx_types::id::NodeId::from_bytes([0x40; 16]).map_err(|e| e.to_string())?;
+    let auth = TikvAuthority::new(raw.clone()).with_time_writer(&node);
+    let (pk, fk) = (
+        time_policy_key().map_err(fail)?,
+        time_frontier_key().map_err(fail)?,
+    );
+    let src = |id: &str| TimePolicySource {
+        id: id.to_owned(),
+        kind: TimeSourceKind::Nts as i32,
+        endpoint_ref: format!("{id}.example:4460"),
+        trust_anchor_ref: "file:/etc/ssl/certs/ca-certificates.crt".to_owned(),
+    };
+    let policy = TimePolicy::with_defaults(vec![src("a"), src("b")]);
+    let f1 = TimeFrontier {
+        hwm_lower_ms: 1_794_268_800_000,
+        certified_by: node.as_bytes().to_vec(),
+        generation: 1,
+        test_clock: false,
+    };
+    let opts = || TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn);
+    let mut t = raw
+        .begin_with_options(opts())
+        .await
+        .map_err(|e| e.to_string())?;
+    t.put(
+        pk.clone(),
+        encode_time_record(&pk, &policy, 1).map_err(fail)?,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    t.commit().await.map_err(|e| e.to_string())?;
+    match auth.cas_time_frontier(None, &f1).await.map_err(code)? {
+        FrontierCas::Applied => {}
+        o => return Err(format!("first frontier write: {o:?}")),
+    }
+    let r1 = auth.read_time_state().await.map_err(code)?;
+    if r1.policy.as_ref() != Some(&(policy.clone(), 1))
+        || r1.frontier.as_ref() != Some(&(f1.clone(), 1))
+    {
+        return Err(format!("first read: {r1:?}"));
+    }
+    let raw1 = r1
+        .frontier_raw
+        .clone()
+        .ok_or("first read: no frontier bytes")?;
+
+    // the race: both from raw1, generation 2, different values
+    let next = |ms: i64| TimeFrontier {
+        hwm_lower_ms: f1.hwm_lower_ms + ms,
+        generation: 2,
+        ..f1.clone()
+    };
+    let (fa, fb) = (next(32_000), next(33_000));
+    let (a, b) = tokio::join!(
+        auth.cas_time_frontier(Some(&raw1), &fa),
+        auth.cas_time_frontier(Some(&raw1), &fb)
+    );
+    let won = |r: &Result<FrontierCas, MdError>| matches!(r, Ok(FrontierCas::Applied));
+    let lost = |r: &Result<FrontierCas, MdError>| match r {
+        Ok(FrontierCas::Conflict { .. }) => true,
+        Err(e) => e.code() == md::MD_CONFLICT,
+        _ => false,
+    };
+    let winner = if won(&a) && lost(&b) {
+        &fa
+    } else if won(&b) && lost(&a) {
+        &fb
+    } else {
+        return Err(format!(
+            "race: exactly one must win, the other lose: {a:?} / {b:?}"
+        ));
+    };
+    let r2 = auth.read_time_state().await.map_err(code)?;
+    if r2.frontier.as_ref() != Some(&(winner.clone(), 2)) {
+        return Err(format!("after the race: {:?}", r2.frontier));
+    }
+
+    // a stale expected: the pre-race bytes
+    let f3 = TimeFrontier {
+        hwm_lower_ms: winner.hwm_lower_ms + 1,
+        generation: 3,
+        ..f1.clone()
+    };
+    match auth
+        .cas_time_frontier(Some(&raw1), &f3)
+        .await
+        .map_err(code)?
+    {
+        FrontierCas::Conflict { current: Some(c) } if &c == winner => {}
+        o => return Err(format!("stale expected: {o:?}")),
+    }
+
+    // one snapshot: at r1's timestamp both keys hold exactly what r1 answered
+    let mut snap = raw.snapshot(
+        tikv_client::Timestamp::from_version(r1.read_ts),
+        TransactionOptions::new_optimistic().read_only(),
+    );
+    let at_f = snap.get(fk.clone()).await.map_err(|e| e.to_string())?;
+    let at_p = snap.get(pk.clone()).await.map_err(|e| e.to_string())?;
+    if at_f.as_deref() != Some(raw1.as_slice()) {
+        return Err("the snapshot at read_ts does not hold the frontier bytes answered".to_owned());
+    }
+    let p = at_p.ok_or("the snapshot at read_ts has no policy")?;
+    if decode_time_record::<TimePolicy>(&pk, &p).map_err(fail)? != (policy, 1) {
+        return Err("the snapshot at read_ts holds another policy".to_owned());
+    }
+
+    let mut t = raw
+        .begin_with_options(opts())
+        .await
+        .map_err(|e| e.to_string())?;
+    t.delete(pk).await.map_err(|e| e.to_string())?;
+    t.delete(fk).await.map_err(|e| e.to_string())?;
+    t.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The namespace-domain class of a key: `ns.fam=0xNN` (the family byte after the 34-byte header) for scope(1, 2)'s
