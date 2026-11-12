@@ -46,8 +46,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current, withdraw_given_up_only,
-    written_marker,
+    DeleteOutcome, DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current,
+    withdraw_given_up_only, written_marker,
 };
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -1580,6 +1580,43 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
 }
 
 /// WP-D0-11 (e) slice 2c-2: the sealer's thread, one pass every [`SEAL_TICK`] for the life of the process (bed only).
+/// A DELETE's two metadata steps, each its own span class under the Dispatch (nv-stx2's card profile of 10 November
+/// 2026 found 71 ms of an 82.5 ms DELETE outside every span): `cp019.version_root`, the version's root read before the
+/// DELETE (WP-D0-13 task 6: so that a DELETE whose answer is lost and is reconciled as committed still hands it to
+/// CP-017; a generation's version row never changes), then `cp019.delete`, the DELETE's transaction, whose begin, lock,
+/// read and commit split is CP-019's `cp019.phase` debug line. `fp` is the W6 bed failpoint armed for the key.
+pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &M,
+    req: &DeleteRequest<'_>,
+    fp: Option<W6>,
+) -> (
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Result<DeleteOutcome, NvStxError>,
+) {
+    let root_before = match MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo) {
+        Ok(scope) => {
+            let t = super::spans::Timer::start();
+            let r = version_root(meta, &scope, req.bucket, req.key, req.generation).await;
+            t.end("cp019.version_root", r.is_ok());
+            r.unwrap_or_else(|e| {
+                tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
+                None
+            })
+        }
+        Err(_) => None,
+    };
+    let t = super::spans::Timer::start();
+    let deleted = match fp {
+        Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, req.commit_id)),
+        Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
+            .await
+            .and_then(|_| Err(failpoint::ambiguous(p, req.commit_id))),
+        None => delete_current(meta, req).await,
+    };
+    t.end("cp019.delete", deleted.is_ok());
+    (root_before, deleted)
+}
+
 /// S6 B1 (q40 B): the read-lease keeper's thread (populates, renewals, releases), one pass every
 /// `read_lease::KEEPER_TICK` for the life of the process, when the bed holds read leases. A failed pass only caches
 /// less; no request waits on it.
@@ -4376,24 +4413,8 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
     let (ctx, bucket, key, generation, commit_id) =
         (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
     let done = rt.block_on(async {
-        // WP-D0-13 task 6: the version's root, read before the DELETE, so that a DELETE whose answer is lost and is
-        // reconciled as committed still hands it to CP-017 (a generation's version row never changes)
-        let root_before = match MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo) {
-            Ok(scope) => version_root(meta, &scope, bucket, key, generation)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
-                    None
-                }),
-            Err(_) => None,
-        };
-        let deleted = match fp {
-            Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
-            Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
-                .await
-                .and_then(|_| Err(failpoint::ambiguous(p, commit_id))),
-            None => delete_current(meta, req).await,
-        };
+        // the version's root read, then the DELETE's transaction, each its own span class (`delete_steps`)
+        let (root_before, deleted) = delete_steps(meta, req, fp).await;
         match deleted {
             // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
             Err(e) if e.effect() == Effect::Unknown => {
