@@ -630,6 +630,9 @@ pub(crate) struct DciEngine {
     slots: usize,
     /// Writes posted through [`Engine::post_write`] and not yet reaped.
     posted: usize,
+    /// The address handle each of those writes uses, by post id: an AH one of them names is never destroyed
+    /// ([`evict`]).
+    in_flight: Vec<(u64, *mut IbvAh)>,
     poll_cq: PollCq,
     ahs: Vec<(AhKey, *mut IbvAh)>,
     next_wr: u64,
@@ -658,6 +661,7 @@ impl DciEngine {
             slot_bytes,
             slots,
             posted: 0,
+            in_flight: Vec::new(),
             poll_cq: noop_poll,
             ahs: Vec::new(),
             next_wr: 1,
@@ -839,9 +843,12 @@ impl DciEngine {
             return Ok(*ah);
         }
         if self.ahs.len() >= AH_CACHE_MAX {
-            for (_, ah) in self.ahs.drain(..) {
-                // SAFETY: ownership: an AH this engine created and no posted write uses (one write at a time, each
-                // reaped before the next); bounds: none; aliasing: removed from the cache first; lifetime: ends here.
+            let in_use: Vec<*mut IbvAh> = self.in_flight.iter().map(|(_, ah)| *ah).collect();
+            for ah in evict(&mut self.ahs, &in_use) {
+                // SAFETY: ownership: an AH this engine created, already removed from the cache; bounds: none;
+                // aliasing: no posted write names it (`evict` keeps every AH in `in_flight`, the posts not yet
+                // reaped, and a read runs only with nothing posted and is reaped before the next `ah_for`); lifetime:
+                // ends here.
                 unsafe { (self.f.destroy_ah)(ah) };
             }
         }
@@ -1005,12 +1012,14 @@ impl DciEngine {
         if to_error && !moved {
             self.quiesce();
             self.posted = 0;
+            self.in_flight.clear();
             return;
         }
         let mut deadline = Instant::now() + FLUSH_DEADLINE;
         while self.posted > 0 {
-            if self.poll_once().is_some() {
+            if let Some(wc) = self.poll_once() {
                 self.posted -= 1;
+                self.in_flight.retain(|(id, _)| *id != wc.wr_id);
                 continue;
             }
             std::thread::sleep(Duration::from_micros(5));
@@ -1028,8 +1037,10 @@ impl DciEngine {
             );
             self.quiesce();
             self.posted = 0;
+            self.in_flight.clear();
             return;
         }
+        self.in_flight.clear();
         self.recover();
     }
 
@@ -1076,6 +1087,27 @@ impl DciEngine {
     }
 }
 
+/// The address-handle cache at its bound: removes from `cache`, and returns, every handle no posted write names
+/// (`in_use`); the handles in use stay cached (#2030 review M1: with several writes posted, destroying an AH one of
+/// them names is a use after free in the HCA's view). `in_use` holds at most [`MAX_BOUNCE_SLOTS`] handles, below
+/// `AH_CACHE_MAX`, so eviction always makes room.
+const _: () = assert!(
+    MAX_BOUNCE_SLOTS < AH_CACHE_MAX,
+    "eviction always makes room"
+);
+
+fn evict<K, H: Copy + PartialEq>(cache: &mut Vec<(K, H)>, in_use: &[H]) -> Vec<H> {
+    let mut gone = Vec::new();
+    cache.retain(|(_, h)| {
+        let keep = in_use.contains(h);
+        if !keep {
+            gone.push(*h);
+        }
+        keep
+    });
+    gone
+}
+
 impl Engine for DciEngine {
     fn slots(&self) -> usize {
         self.slots
@@ -1107,6 +1139,7 @@ impl Engine for DciEngine {
         let n32 = u32::try_from(bytes.len()).map_err(|_| DirectError::OutOfRegion)?;
         let id = self.post(d, ah, remote, local, n32, false)?;
         self.posted += 1;
+        self.in_flight.push((id, ah));
         Ok(id)
     }
 
@@ -1122,6 +1155,7 @@ impl Engine for DciEngine {
         loop {
             if let Some(wc) = self.poll_once() {
                 self.posted = self.posted.saturating_sub(1);
+                self.in_flight.retain(|(id, _)| *id != wc.wr_id);
                 if wc.status == IBV_WC_SUCCESS {
                     return Ok(wc.wr_id);
                 }
@@ -1748,5 +1782,31 @@ mod tests {
             Err(libc::ENOSYS),
             "a provider without a function never posts"
         );
+    }
+
+    /// #2030 review M1: at the cache bound, only the address handles no posted write names are destroyed; the ones
+    /// in flight stay cached, and with nothing posted every handle goes.
+    #[test]
+    fn eviction_never_destroys_an_address_handle_a_posted_write_names() {
+        let mut cache: Vec<(u16, u32)> = (0..64u16).map(|k| (k, u32::from(k) + 100)).collect();
+        let mut gone = evict(&mut cache, &[103, 107]);
+        gone.sort_unstable();
+        assert_eq!(gone.len(), 62, "every handle not in flight is destroyed");
+        assert!(
+            !gone.contains(&103) && !gone.contains(&107),
+            "DENY: a handle in flight is never destroyed"
+        );
+        assert_eq!(
+            cache,
+            vec![(3, 103), (7, 107)],
+            "the handles in flight stay cached"
+        );
+        let mut idle: Vec<(u16, u32)> = (0..64u16).map(|k| (k, u32::from(k))).collect();
+        assert_eq!(
+            evict(&mut idle, &[]).len(),
+            64,
+            "PRESERVE: with nothing posted, the whole cache is freed"
+        );
+        assert!(idle.is_empty());
     }
 }
