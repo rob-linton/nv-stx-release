@@ -25,7 +25,11 @@
 //! `describe` answers that object's metadata for that handle only; any other handle is `EXT_HANDLE_INVALID`. 0x0001
 //! `read_range` (`source.read`, which only a source-read hook such as `object.committed` keeps) reads that object's
 //! bytes sequentially from the host's `set_source_bytes`, as a `HOST_RESULT` then `DATA` on the call's stream. The
-//! invocation's deadline keeps running through its host calls. A `HOST_RESULT` that would not fit the worker's
+//! invocation's deadline keeps running through its host calls. S3.4 adds the job context: `notify_job` delivers an
+//! `object.committed` event as a job under the host's `JobLease`, with one Job handle (`HandleRef` kind 3) in
+//! `CommittedInput.job_handle`; 0x0009 `heartbeat` and 0x0008 `checkpoint` are allowed only in such an invocation and
+//! act only for that handle, answered from the coordinator's record (`EXT_LEASE_FENCED` once it no longer names the
+//! lease). A `HOST_RESULT` that would not fit the worker's
 //! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
 //!
 //! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
@@ -65,6 +69,7 @@ use super::proto;
 use super::recv::{self, ReadError};
 use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
 use crate::broker::handles::{self, Handle, HandleKind, HandleTable, SourceBytes};
+use crate::broker::job::{self, JobLease};
 use crate::broker::metrics::{
     DeclaredMetrics, METRIC_CALLS_PER_INVOCATION, METRIC_MAX_ARGS, METRIC_TARGET, MetricRate,
 };
@@ -217,13 +222,14 @@ enum HostPolicy {
 }
 
 impl HostPolicy {
-    /// The allowlist of one exchange of `hook`.
-    fn for_hook(&self, hook: HookId) -> Allowlist {
+    /// The allowlist of one exchange of `hook`; `job` when the exchange delivers a job (S3.4: only then may it call
+    /// `checkpoint` and `heartbeat`).
+    fn for_hook(&self, hook: HookId, job: bool) -> Allowlist {
         match self {
             HostPolicy::Fixed(a) => a.clone(),
             // SEAM-16 INV-EXT-14: the allowlist is per (binding generation, hook): the binding generation's
             // capabilities, intersected with this hook's mask (INV-EXT-32: a metadata hook gets no body capability)
-            HostPolicy::PerHook(caps) => Allowlist::compute(&hook.descriptor().mask(caps), false),
+            HostPolicy::PerHook(caps) => Allowlist::compute(&hook.descriptor().mask(caps), job),
         }
     }
 }
@@ -260,6 +266,9 @@ struct InFlight {
     /// S3.2: the Source handle issued for the object this hook is invoked on, and that object's metadata: the only
     /// object `describe` can answer for.
     source: Option<(Handle, proto::PermittedMetadata)>,
+    /// S3.4: the Job handle issued for the job this invocation delivers (`notify_job`): the only handle `heartbeat` and
+    /// `checkpoint` act for.
+    job: Option<Handle>,
 }
 
 /// How a host call that passed the stream and invocation checks is answered.
@@ -298,6 +307,15 @@ const METHOD_STATE_GET: u16 = 0x0006;
 const METHOD_STATE_CAS: u16 = 0x0007;
 /// Host method 0x000A `emit_metric` (SEAM-16 §3.12.4; WP-D2-02 slice 7).
 const METHOD_EMIT_METRIC: u16 = 0x000A;
+/// Host method 0x0008 `checkpoint` (SEAM-16 §3.12.4, job context; S3.4).
+const METHOD_CHECKPOINT: u16 = 0x0008;
+/// Host method 0x0009 `heartbeat` (SEAM-16 §3.12.4, job context; S3.4).
+const METHOD_HEARTBEAT: u16 = 0x0009;
+/// The most bytes `heartbeat`'s args may have, checked before they are read (a 17-byte `HandleRef` and its tag).
+const HEARTBEAT_MAX_ARGS: usize = 64;
+/// The most bytes `checkpoint`'s args may have, checked before they are read: the progress and 64 bytes for the handle
+/// and the fields' tags and lengths.
+const CHECKPOINT_MAX_ARGS: usize = job::MAX_CHECKPOINT + 64;
 /// The most bytes a state call's `args` may have, checked before they are read: a key, a value and 64 bytes for the
 /// fields' own tags, lengths and version. (Under the 64 KiB `max_control_body` the frame bound is the tighter one.)
 const STATE_MAX_ARGS: usize = state::MAX_STATE_KEY + state::MAX_STATE_VALUE + 64;
@@ -508,6 +526,7 @@ impl<T: Transport> BrokerSession<T> {
             context,
             input,
             None,
+            None,
             deadline,
             |r, _, declared| gate_outcome(r, declared),
         )
@@ -532,6 +551,7 @@ impl<T: Transport> BrokerSession<T> {
             Invoked::Callback(callbacks::CONFIG_OPTIONS),
             context,
             input,
+            None,
             None,
             deadline.min(callback::CALLBACK_WALL_TIME),
             |r, body, _| callback::accept_page(r, body, page_size),
@@ -558,6 +578,7 @@ impl<T: Transport> BrokerSession<T> {
             context,
             input,
             None,
+            None,
             deadline.min(callback::CALLBACK_WALL_TIME),
             |r, body, _| callback::accept_verdict(r, body),
         )
@@ -579,6 +600,7 @@ impl<T: Transport> BrokerSession<T> {
             Invoked::Hook(hook),
             context,
             input,
+            None,
             None,
             deadline,
             |r, _, declared| prepublish_outcome(r, declared),
@@ -607,6 +629,7 @@ impl<T: Transport> BrokerSession<T> {
             context,
             input,
             Some((window, bytes)),
+            None,
             deadline,
             |r, _, declared| gate_outcome(r, declared),
         )
@@ -626,6 +649,7 @@ impl<T: Transport> BrokerSession<T> {
             Invoked::Hook(hook),
             context,
             input,
+            None,
             None,
             deadline,
             |r, _, declared| gate_outcome(r, declared),
@@ -648,6 +672,33 @@ impl<T: Transport> BrokerSession<T> {
             context,
             input,
             None,
+            None,
+            deadline,
+            |r, _, declared| event_outcome(r, declared),
+        )
+    }
+
+    /// As [`Self::notify`], for an event delivered as a job under `lease` (S3.4, WP-D2-04 slice 1; SEAM-16 §3.18): the
+    /// invocation gets one Job handle in `CommittedInput.job_handle`, and its allowlist the job-context methods
+    /// 0x0009 `heartbeat` and 0x0008 `checkpoint` (with `set_host_capabilities`), which the broker answers through
+    /// `lease` for that handle only. The handle dies with the invocation. A refusal the port answers
+    /// (`EXT_LEASE_FENCED`) reaches the worker as the call's status; the outcome of the delivery itself is the worker's
+    /// answer, as for [`Self::notify`]. The host's coordinator still checks the lease on its own when it ends the job.
+    pub fn notify_job(
+        &mut self,
+        hook: HookId,
+        context: proto::InvocationContext,
+        input: proto::CommittedInput,
+        deadline: Duration,
+        lease: &dyn JobLease,
+    ) -> Result<(), ExtError> {
+        let input = proto::hook_input::Input::Committed(input);
+        self.exchange(
+            Invoked::Hook(hook),
+            context,
+            input,
+            None,
+            Some(lease),
             deadline,
             |r, _, declared| event_outcome(r, declared),
         )
@@ -663,12 +714,15 @@ impl<T: Transport> BrokerSession<T> {
         context: proto::InvocationContext,
         input: proto::hook_input::Input,
         window: Option<(proto::StreamWindow, &[u8])>,
+        lease: Option<&dyn JobLease>,
         deadline: Duration,
         map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8], &[String]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
         self.exchanges = self.exchanges.saturating_add(1);
         let invocation = self.exchanges;
-        let r = self.exchange_in(invocation, invoked, context, input, window, deadline, map);
+        let r = self.exchange_in(
+            invocation, invoked, context, input, window, lease, deadline, map,
+        );
         self.send_until = None;
         // SEAM-16 INV-EXT-32: an invocation's handles are revoked when it ends, however it ends (§3.14.3)
         self.handles.end_invocation(invocation);
@@ -683,6 +737,7 @@ impl<T: Transport> BrokerSession<T> {
         mut context: proto::InvocationContext,
         mut input: proto::hook_input::Input,
         window: Option<(proto::StreamWindow, &[u8])>,
+        lease: Option<&dyn JobLease>,
         deadline: Duration,
         map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8], &[String]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
@@ -708,9 +763,10 @@ impl<T: Transport> BrokerSession<T> {
                 hook,
                 invocation_id: context.invocation_id.clone(),
                 binding_set_generation: context.binding_set_generation,
-                allow: self.host_policy.for_hook(hook),
+                allow: self.host_policy.for_hook(hook, lease.is_some()),
                 invocation,
                 source: None,
+                job: None,
             }),
             Invoked::Callback(_) => None,
         };
@@ -728,6 +784,19 @@ impl<T: Transport> BrokerSession<T> {
                     .issue(HandleKind::Source, invocation, now + deadline, now)?;
                 *granted.0 = handles::handle_ref(h, self.session_tag).to_vec();
                 inv.source = Some((h, granted.1));
+            }
+        }
+        // S3.4: the Job handle of the job this delivery runs as, only with a lease; a handle the caller put in the input
+        // is never forwarded
+        if let proto::hook_input::Input::Committed(c) = &mut input {
+            c.job_handle = Vec::new();
+            if let (Some(inv), Some(_)) = (inflight.as_mut(), lease) {
+                let now = Instant::now();
+                let h = self
+                    .handles
+                    .issue(HandleKind::Job, invocation, now + deadline, now)?;
+                c.job_handle = handles::handle_ref(h, self.session_tag).to_vec();
+                inv.job = Some(h);
             }
         }
         self.host_logs = 0;
@@ -778,7 +847,7 @@ impl<T: Transport> BrokerSession<T> {
                 }
                 // A host call of the running handler; the invocation's deadline keeps running
                 FrameType::HostCall => match &inflight {
-                    Some(inv) => self.host_call(h, n, inv)?,
+                    Some(inv) => self.host_call(h, n, inv, lease)?,
                     // SEAM-16 INV-EXT-47: a configuration callback is side-effect free and holds no host handle; a
                     // HOST_CALL during one is a protocol violation, refused before its body is read, so nothing is
                     // served (no log, no binding state, no metric), and the session ends
@@ -861,7 +930,13 @@ impl<T: Transport> BrokerSession<T> {
     /// Serves one `HOST_CALL` of the invocation in flight: stream and invocation checks, the allowlist, then the
     /// method. `Err` ends the invocation (the session is closed); a refused call is answered and the invocation goes
     /// on.
-    fn host_call(&mut self, h: FrameHeader, n: usize, inv: &InFlight) -> Result<(), ExtError> {
+    fn host_call(
+        &mut self,
+        h: FrameHeader,
+        n: usize,
+        inv: &InFlight,
+        lease: Option<&dyn JobLease>,
+    ) -> Result<(), ExtError> {
         // §3.12.2: HOST_CALL opens a new even (worker) stream that no earlier frame of the session used
         if !h.stream_id.is_multiple_of(2) || h.stream_id <= self.last_worker_stream {
             self.violation("HOST_CALL stream is not a new even stream");
@@ -901,6 +976,17 @@ impl<T: Transport> BrokerSession<T> {
                                 &self.handles,
                                 self.session_tag,
                                 &mut self.describe_calls,
+                                Instant::now(),
+                            ))
+                        }
+                        CallDecision::Allow if m == METHOD_HEARTBEAT || m == METHOD_CHECKPOINT => {
+                            Answer::Reply(host_job(
+                                m,
+                                c.args,
+                                inv,
+                                &self.handles,
+                                self.session_tag,
+                                lease,
                                 Instant::now(),
                             ))
                         }
@@ -1282,8 +1368,8 @@ fn host_read_range(
     };
     // SEAM-16 INV-EXT-32: only the invocation's own handle reads, and only its object's bytes (§3.14.3); every other
     // handle is refused before anything about the object is consulted
-    let h =
-        handles::parse_handle_ref(a.source_handle, session_tag).ok_or(ExtError::HandleInvalid)?;
+    let h = handles::parse_handle_ref(a.source_handle, HandleKind::Source, session_tag)
+        .ok_or(ExtError::HandleInvalid)?;
     table.resolve(h, HandleKind::Source, inv.invocation, now)?;
     let object = match &inv.source {
         Some((issued, meta)) if *issued == h => meta,
@@ -1336,8 +1422,8 @@ fn host_describe(
     // SEAM-16 INV-EXT-32: a handle grants only its operation, scope and lifetime (§3.14.3): one issued by another
     // session (another binding: another bucket or namespace), for an earlier invocation, or forged, never resolves,
     // and the refusal carries nothing of any object
-    let h =
-        handles::parse_handle_ref(a.source_handle, session_tag).ok_or(ExtError::HandleInvalid)?;
+    let h = handles::parse_handle_ref(a.source_handle, HandleKind::Source, session_tag)
+        .ok_or(ExtError::HandleInvalid)?;
     table.resolve(h, HandleKind::Source, inv.invocation, now)?;
     match &inv.source {
         Some((issued, meta)) if *issued == h => {
@@ -1349,6 +1435,53 @@ fn host_describe(
         }
         _ => Err(ExtError::HandleInvalid),
     }
+}
+
+/// Host methods 0x0009 `heartbeat` and 0x0008 `checkpoint` (S3.4): the job context of the job this invocation
+/// delivers, answered by the host's [`JobLease`]. Args over [`HEARTBEAT_MAX_ARGS`] / [`CHECKPOINT_MAX_ARGS`], that do not
+/// read or carry an unknown critical extension, or a progress over [`job::MAX_CHECKPOINT`]:
+/// `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the invocation's own Job handle (a Source handle, another session's or
+/// invocation's, forged, absent, or none issued): `EXT_HANDLE_INVALID`, and the port is not asked. The port's refusal
+/// (`EXT_LEASE_FENCED` from the coordinator's record) is the call's status.
+fn host_job(
+    method: u16,
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    lease: Option<&dyn JobLease>,
+    now: Instant,
+) -> Result<Vec<u8>, ExtError> {
+    let max = if method == METHOD_HEARTBEAT {
+        HEARTBEAT_MAX_ARGS
+    } else {
+        CHECKPOINT_MAX_ARGS
+    };
+    if args.len() > max {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_job_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-32: only the invocation's own Job handle acts for its job; a Source handle never names it
+    let h = handles::parse_handle_ref(a.job_handle, HandleKind::Job, session_tag)
+        .ok_or(ExtError::HandleInvalid)?;
+    table.resolve(h, HandleKind::Job, inv.invocation, now)?;
+    let lease = match (inv.job, lease) {
+        (Some(issued), Some(lease)) if issued == h => lease,
+        _ => return Err(ExtError::HandleInvalid),
+    };
+    // SEAM-16 §3.18: the coordinator's durable record answers; its refusal is the worker's EXT_LEASE_FENCED
+    if method == METHOD_HEARTBEAT {
+        lease.heartbeat()?;
+    } else {
+        if a.progress.len() > job::MAX_CHECKPOINT {
+            return Err(ExtError::WorkerResourceExceeded);
+        }
+        lease.checkpoint(a.progress)?;
+    }
+    Ok(Vec::new())
 }
 
 /// Dispatches an allowed host call: `log` (slice 3), `state_get` and `state_compare_exchange` (slice 5). `Ok` is the
@@ -1739,6 +1872,7 @@ mod state_tests {
             allow: Allowlist::default(),
             invocation: 1,
             source: None,
+            job: None,
         }
     }
 
