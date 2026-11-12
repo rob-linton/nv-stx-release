@@ -508,6 +508,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         });
         // the core-upgrade records an earlier process left, reconciled by the loaded digest at start (SEAM-19 §3.18.2)
         p.reconcile_upgrades(true);
+        // S2.2 task 7b: a native-dependency service upgrade left installing asks the helper's InstallRelease again,
+        // which verifies an installed tree and never overwrites it (a reconciliation, SEAM-20 INV-ERR-13)
+        mgmt::package::service_upgrades::resume(p);
     }
     // owner ruling G2-R3: report_seq is the host journal's committed head after startup recovery (the frame sequence
     // the audit list's positions are, read by the one `journal_head` GET /v1/events starts from), fixed for this

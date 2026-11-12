@@ -19,7 +19,8 @@
 //!      `removed` that pins the digest (`revoked` and `failed` count), an upload of the digest still `open` or
 //!      `completing`, a provider process running from its release (5c-1 "mapped": a hosted provider's supervisor
 //!      session up whose admitted release is the digest, even after its installation is gone), or, for a `core`
-//!      artifact, the running core or a core upgrade not settled that names it, is
+//!      artifact, the running core or a core upgrade not settled that names it, or, for a `native-dependency`, a
+//!      service upgrade that names it and has not failed (S2.2 task 7b, `super::service_upgrades::pins`), is
 //!      `409` `EXT_PACKAGE_REFERENCED` with nothing journalled and the tree kept. The problem's `installations` param
 //!      lists at most [`MAX_NAMED`] referencing installation IDs, and for the delegate only those its own binding
 //!      created (no other binding's data);
@@ -205,8 +206,13 @@ impl PackageHost {
             });
             // nv-stx6's SEAM-16 ruling 5c-1: a provider running from the release maps it, installation row or not
             let mapped = self.release_running(&digest.0);
+            // S2.2 task 7b: a native-dependency service upgrade that has not failed keeps its artifact, whose staged
+            // manifest a dependent's ActivateGeneration reads to bind it
+            let upgrading = rec.kind == ArtifactKind::NativeDependency
+                && super::service_upgrades::pins(frames, &digest.0);
             if uploading
                 || mapped
+                || upgrading
                 || (rec.kind == ArtifactKind::Core && self.core_in_use(frames, &digest.0))
             {
                 return Ok((Removed::Referenced(Vec::new()), None));
