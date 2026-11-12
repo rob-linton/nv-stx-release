@@ -65,6 +65,11 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
+// S6.20 E3b-3: the namespace T1 audit reserve a one-sync PUT reads before its answer, kept by the sealer (which compiles
+// under `data-path` since S1.23 P3b-2 S4, so the reserve compiles there too; it is armed only by the bed's
+// `BenchAck::set_sealer` (nv-stx5 10 Nov: bed-only, product one-sync unchanged: no sealer, no check)
+#[cfg(feature = "data-path")]
+pub(crate) mod audit_reserve;
 // the S1 slice (SEAM-18 §3.7): the node spool and the after-the-answer hand-over of refused exec requests
 pub(crate) mod audit_s1;
 // S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and

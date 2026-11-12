@@ -1431,10 +1431,13 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
     let scanned = segments.len();
     for seg in segments {
         if !seg.clean {
+            // per pass, never a mark: every tick rescans every segment (cp-014 `scan_blocking` keeps no state), so a
+            // segment scanned while a write was landing is reclaimed on a later, clean pass (cp-014 store_io
+            // `a_segment_scanned_mid_write_is_clean_on_a_later_scan_and_is_then_reclaimed`)
             tracing::warn!(
                 records = seg.records.len(),
                 origin = ORIGIN,
-                "io.reclaim: a scanned segment is not clean; it is never reclaimed"
+                "io.reclaim: a scanned segment is not clean on this pass; it is not reclaimed until a clean scan"
             );
             continue;
         }

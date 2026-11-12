@@ -46,7 +46,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteRequest, WithdrawRequest, delete_current, withdraw_given_up_only, written_marker,
+    DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current, withdraw_given_up_only,
+    written_marker,
 };
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -67,8 +68,8 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{AdmissionRef, BoundGeneration, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
-    InternalGenerationId, InternalGenerationKind, ManifestKind, NamespaceId, NodeId,
+    AllocationId, AuditEventKind, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind,
+    InstanceId, InternalGenerationId, InternalGenerationKind, ManifestKind, NamespaceId, NodeId,
     OutboxEventKind, SecurityDomainKind, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
@@ -534,6 +535,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// S6.25 item 1(b): the node's metering switch ([`ExecHost::with_metering`]), carried by every PUT publisher
+    /// (two-sync, the one-sync background and the start's replay). `Disabled` (the default) writes no evidence.
+    metering: nv_stx_kernel::resources::metering::Metering,
     /// WP-D2-02 slice 2: the `object.pre-publish` gate every whole PutObject runs at W5 ([`ExecHost::with_pre_publish`]).
     /// `None` (every build and bed without `[dev_gate] pre_publish = true`): no pre-publish hook runs (INV-EXT-38).
     pre_publish: Option<super::pre_publish::PrePublishGate>,
@@ -736,6 +740,7 @@ impl<S: ExecSource> ExecHost<S> {
             bench: None,
             given_up: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
             get_admit: None,
             put_inspect: None,
@@ -746,6 +751,16 @@ impl<S: ExecSource> ExecHost<S> {
             stamp,
             early_cap: knobs.early_cap,
         }
+    }
+
+    /// S6.25 item 1(b): the node's metering switch (`[billing] metering_enabled`, through
+    /// [`super::route_put::metering_at_start`]); every PUT publisher of this host carries it.
+    pub(crate) fn with_metering(
+        mut self,
+        metering: nv_stx_kernel::resources::metering::Metering,
+    ) -> Self {
+        self.metering = metering;
+        self
     }
 
     /// S4.2 slice (d), (h): with any built-in index of `fields` enabled, every PutObject and CompleteMultipartUpload
@@ -944,11 +959,23 @@ impl<S: ExecSource> ExecHost<S> {
     /// product start's; on a bed over the BENCH CEILING's `bench_ack::gate`); `Some` answers eligible PUTs before their
     /// publication and puts the read barrier in front of this server's GET, DELETE and Complete.
     pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
+        // S6.20 E3b-3: a one-sync PUT reads this host's T1 audit reserve (the sealer's) before its place and its answer
+        #[cfg(feature = "bed-config-source")]
+        if let Some(ack) = &bench {
+            ack.set_sealer(Arc::clone(&self.sealer));
+        }
         // q87 MP2b: CP-017's upload gate waits for the local window (an answered one-sync Complete is published first)
         if let Some(b) = &bench {
             self.reclaim.set_window(Arc::clone(b));
         }
         self.bench = bench;
+        self
+    }
+
+    /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events (`one_sync_audit_reserve_events`).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_audit_reserve_budget(self, events: u64) -> Self {
+        self.sealer.reserve().set_budget(events);
         self
     }
 
@@ -1226,6 +1253,8 @@ impl<S: ExecSource> ExecHost<S> {
                     sealer: Arc::clone(&self.sealer),
                     feed: self.committed.clone(),
                     index: self.index.clone(),
+                    // S6.25 item 1(b): a replayed publication is metered as the PUT's own would have been
+                    metering: self.metering,
                 },
                 rt: self.rt.clone(),
                 upto,
@@ -1728,6 +1757,21 @@ fn replay_read_scope(a: &Allocation, cap: [u8; 16]) -> Result<StoreScope, NvStxE
         ops: StoreOps::READ,
         writer_epoch: None,
     })
+}
+
+/// S6.23 D2-2: the `io.object.withdrawn` audit event and `audit.required` outbox event IDs of `n` withdrawals,
+/// kernel-minted (SEAM-02 0x00A3, 0x0022); `None` on an entropy failure, which refuses the DELETE, never a substitute
+/// ID (SEAM-02 INV-DM-24).
+fn mint_withdrawal_ids(n: usize) -> Option<Vec<WithdrawalIds>> {
+    (0..n)
+        .map(|_| {
+            Some(WithdrawalIds {
+                audit_event_id: ids::mint::<Storage, AuditEventKind>(&mut OsEntropy::new()).ok()?,
+                outbox_event_id: ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+                    .ok()?,
+            })
+        })
+        .collect()
 }
 
 /// A segment ID as the §3.4 path form's hex (for the replay's reports).
@@ -2440,6 +2484,12 @@ impl<S: ExecSource> SessionExec<S> {
         t.end("cp019.resolve", got.is_ok());
         let mut get = match got {
             Ok(g) => g,
+            // E4 (a): the version's records are another node's: SEAM-08 SOURCE_MOVED before Accepted, so the lb drops
+            // its holder hint and routes the GET by C2 ResolveRead to the records' holder
+            Err(nv_stx_object_io::pipeline::get::GetError::NotLocal) => {
+                tracing::debug!("exec: a GET's records are another node's; answered SOURCE_MOVED");
+                return code(RpcStatus::SourceMoved, err::ERR_NOT_AVAILABLE);
+            }
             Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
         };
         let meta = *get.meta();
@@ -2768,6 +2818,7 @@ impl<S: ExecSource> SessionExec<S> {
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
             self.host.index.as_deref(),
+            self.host.metering,
         );
         let args = PutArgs {
             session: &self.session,
@@ -2798,6 +2849,7 @@ impl<S: ExecSource> SessionExec<S> {
                         sealer: Arc::clone(&self.host.sealer),
                         feed: self.host.committed.clone(),
                         index: self.host.index.clone(),
+                        metering: self.host.metering,
                     }),
                     live: Some(Arc::clone(&self.host.reclaim)),
                     rt: self.host.rt.clone(),
@@ -3685,6 +3737,10 @@ impl<S: ExecSource> SessionExec<S> {
         let withdraw = self.host.given_up.of(bucket, &key);
         #[cfg(not(feature = "bed-config-source"))]
         let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
+        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         // P3b-2 S2: informational (SEAM-06 INV-LK-31); none refuses before the DELETE's transaction
         let Some(now_ns) = self.host.stamp.unix_ns() else {
             return time_untrusted();
@@ -3709,68 +3765,22 @@ impl<S: ExecSource> SessionExec<S> {
             removed_event_id,
             now_ns,
             withdraw: &withdraw,
+            withdraw_ids: &withdraw_ids,
             versioning,
             marker_generation,
         };
-        let meta = self.host.meta.authority();
-        let fp = self.host.failpoints.at(&key);
-        let done = self.host.rt.block_on(async {
-            // WP-D0-13 task 6: the version's root, read before the DELETE, so that a DELETE whose answer is lost and is
-            // reconciled as committed still hands it to CP-017 (a generation's version row never changes)
-            let root_before = match MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo) {
-                Ok(scope) => version_root(meta, &scope, bucket, &key, generation)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
-                        None
-                    }),
-                Err(_) => None,
-            };
-            let deleted = match fp {
-                Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
-                Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, &req)
-                    .await
-                    .and_then(|_| Err(failpoint::ambiguous(p, commit_id))),
-                None => delete_current(meta, &req).await,
-            };
-            match deleted {
-                // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
-                Err(e) if e.effect() == Effect::Unknown => {
-                    let target = CommitTarget {
-                        bucket,
-                        key: &key,
-                        generation,
-                    };
-                    match reconcile_commit(meta, &a.ctx, commit_id, &target).await {
-                        // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
-                        Ok(Resolution::Committed { .. }) => {
-                            tracing::info!("exec: DELETE reconciled committed");
-                            // S4.6 slice 2: whether it wrote a marker is read back (the marker's own version row),
-                            // never assumed from the provider's answer to a state the lost attempt may not have seen
-                            let marker = match (marker_generation, MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo)) {
-                                (Some(g), Ok(scope)) => written_marker(meta, &scope, bucket, &key, g).await?,
-                                (Some(_), Err(e)) => return Err(e),
-                                (None, _) => None,
-                            };
-                            Ok((generation, root_before, marker))
-                        }
-                        // the store failed it before it applied; definite and retryable, never a 500
-                        Ok(Resolution::Withdrawn) => {
-                            tracing::info!("exec: DELETE reconciled withdrawn");
-                            Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
-                        }
-                        Ok(Resolution::Abandoned) => {
-                            Err(NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build())
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                done => done.map(|o| (o.generation, o.manifest_root, o.marker)),
-            }
-        });
+        let cap = *a.capability.header().capability_id.as_bytes();
+        let done = delete_commit(
+            self.host.meta.authority(),
+            &self.host.rt,
+            self.host.failpoints.at(&key),
+            &self.host.reclaim,
+            &self.host.sealer,
+            cap,
+            &req,
+        );
         match done {
             Ok((deleted, _root, marker)) => {
-                tracing::info!(delete_marker = marker.is_some(), "exec: DELETE committed");
                 // S6.23 slice D2-1: the withdrawals committed with the DELETE (a reconciled-committed DELETE too)
                 for (c, _) in &withdraw {
                     tracing::warn!(
@@ -3782,10 +3792,7 @@ impl<S: ExecSource> SessionExec<S> {
                 if !withdraw.is_empty() {
                     self.host.given_up.withdrawn(bucket, &key, &withdraw);
                 }
-                // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
-                // namespace is noted so CP-017's consumer reads it
-                let cap = *a.capability.header().capability_id.as_bytes();
-                self.host.reclaim.note(&a.ctx, cap);
+                // (delete_commit noted the namespace for CP-017's consumer and counted the T1 reserve)
                 // S4.2 (h) follow-up: its object.version-deleted event committed with it, in the object's partition
                 if let Some(index) = index.as_deref() {
                     index.committed(
@@ -3857,11 +3864,23 @@ impl<S: ExecSource> SessionExec<S> {
         if withdraw.is_empty() {
             return failure(engine_status(&gone), &gone);
         }
+        // S6.23 D2-2: each withdrawal's audit record, minted once here, so a settling re-run writes the same records
+        let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        // P3b-2 S2: the record time from the trusted stamp, as the key DELETE's (SEAM-06 INV-LK-31)
+        let Some(now_ns) = self.host.stamp.unix_ns() else {
+            return time_untrusted();
+        };
+        // the records' scope, principal and request ID come from this DELETE's kernel-minted context (`a.ctx`), never
+        // from the records (D2-3's owner ruling); the principal goes only into the audit record, never into a log line
         let req = WithdrawRequest {
             ctx: &a.ctx,
             bucket,
             key: &key,
             withdraw: &withdraw,
+            withdraw_ids: &withdraw_ids,
+            now_ns,
         };
         let meta = self.host.meta.authority();
         let done = self.host.rt.block_on(async {
@@ -4112,16 +4131,14 @@ impl<S: ExecSource> SessionExec<S> {
         let md = self.host.meta.authority();
         let done = match op {
             UploadOp::Create => self.host.rt.block_on(create_upload(md, &req)),
-            UploadOp::Abort => {
-                let done = self.host.rt.block_on(abort_upload(md, &req));
-                // WP-D0-13 task 6: the parts' handoff committed with the Abort (its gc.handoff event; SEAM-05
-                // INV-IO-23); the namespace is noted so CP-017's consumer reads it
-                if done.is_ok() {
-                    let cap = *a.capability.header().capability_id.as_bytes();
-                    self.host.reclaim.note(&a.ctx, cap);
-                }
-                done
-            }
+            UploadOp::Abort => abort_commit(
+                md,
+                &self.host.rt,
+                &self.host.reclaim,
+                &self.host.sealer,
+                *a.capability.header().capability_id.as_bytes(),
+                &req,
+            ),
         };
         upload_answer(op, upload_id, done)
     }
@@ -4264,6 +4281,15 @@ impl<S: ExecSource> SessionExec<S> {
                 if done.is_ok() {
                     let cap = *a.capability.header().capability_id.as_bytes();
                     self.host.reclaim.note(&a.ctx, cap);
+                    complete_committed(
+                        &self.host.sealer,
+                        &a.ctx,
+                        bucket,
+                        &key,
+                        req.committed_event_id.is_some(),
+                    );
+                } else if let Err(e) = &done {
+                    complete_failed(&self.host.sealer, &a.ctx, bucket, e);
                 }
                 // WP-D1-07 task 5: the event's partition is queued for delivery, as after a PUT (a failure that names a
                 // reconcile may have committed: its namespace is queued)
@@ -4292,6 +4318,182 @@ impl<S: ExecSource> SessionExec<S> {
             None => code(RpcStatus::Internal, err::ERR_INTERNAL),
         }
     }
+}
+
+/// The exec AbortMultipartUpload arm's commit of `req` and its post-commit steps (`SessionExec::upload`), generic over
+/// the metadata authority so a test runs it over the in-memory store (the arm's `SharedAuthority` is TiKV; S6.20 E3b-3,
+/// extracted with no behaviour change, as [`delete_commit`]).
+///
+/// # Errors
+/// The Abort's own (`abort_upload`).
+pub(crate) fn abort_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    reclaim: &Reclaimer,
+    sealer: &AuditSealer,
+    cap: [u8; 16],
+    req: &UploadRequest<'_>,
+) -> Result<(), NvStxError> {
+    let done = rt.block_on(abort_upload(meta, req));
+    // WP-D0-13 task 6: the parts' handoff committed with the Abort (its gc.handoff event; SEAM-05
+    // INV-IO-23); the namespace is noted so CP-017's consumer reads it
+    if done.is_ok() {
+        reclaim.note(req.ctx, cap);
+        // S6.20 E3b-3 (review MED-3, no undercount): the Abort's gc.handoff counts in the T1 reserve now, as a DELETE's
+        sealer.committed(
+            req.ctx,
+            req.bucket,
+            nv_stx_object_io::pipeline::committed_event::partition_of(req.bucket, req.key),
+        );
+    }
+    done
+}
+
+/// The exec DELETE arm's commit of `req` and its post-commit steps (`SessionExec::delete`), generic over the metadata
+/// authority so a test runs it over the in-memory store (the arm's `SharedAuthority` is TiKV, S6.20 E3b-3; extracted
+/// with no behaviour change). Answers the removed generation, the version's root and the delete marker written (S4.6
+/// slice 2), as the arm reads them.
+///
+/// # Errors
+/// The DELETE's own refusal; an undetermined commit is settled by its `CommitId` first (`MD_QUORUM_UNAVAILABLE` when
+/// it was withdrawn, `IO_CANDIDATE_ABANDONED` when abandoned).
+pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    fp: Option<W6>,
+    reclaim: &Reclaimer,
+    sealer: &AuditSealer,
+    cap: [u8; 16],
+    req: &DeleteRequest<'_>,
+) -> Result<
+    (
+        InternalGenerationId,
+        Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+        Option<nv_stx_object_io::pipeline::delete::WrittenMarker>,
+    ),
+    NvStxError,
+> {
+    let (ctx, bucket, key, generation, commit_id) =
+        (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
+    let done = rt.block_on(async {
+        // WP-D0-13 task 6: the version's root, read before the DELETE, so that a DELETE whose answer is lost and is
+        // reconciled as committed still hands it to CP-017 (a generation's version row never changes)
+        let root_before = match MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo) {
+            Ok(scope) => version_root(meta, &scope, bucket, key, generation)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
+                    None
+                }),
+            Err(_) => None,
+        };
+        let deleted = match fp {
+            Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
+            Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
+                .await
+                .and_then(|_| Err(failpoint::ambiguous(p, commit_id))),
+            None => delete_current(meta, req).await,
+        };
+        match deleted {
+            // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
+            Err(e) if e.effect() == Effect::Unknown => {
+                let target = CommitTarget {
+                    bucket,
+                    key,
+                    generation,
+                };
+                match reconcile_commit(meta, ctx, commit_id, &target).await {
+                    // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
+                    Ok(Resolution::Committed { .. }) => {
+                        tracing::info!("exec: DELETE reconciled committed");
+                        // S4.6 slice 2: whether it wrote a marker is read back (the marker's own version row), never
+                        // assumed from the provider's answer to a state the lost attempt may not have seen
+                        let marker = match (
+                            req.marker_generation,
+                            MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+                        ) {
+                            (Some(g), Ok(scope)) => {
+                                match written_marker(meta, &scope, bucket, key, g).await {
+                                    Ok(m) => m,
+                                    // the DELETE committed its gc.handoff: the T1 reserve is Unknown until reloaded
+                                    Err(e) => {
+                                        sealer.committed_somewhere(ctx, bucket);
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                            (Some(_), Err(e)) => {
+                                sealer.committed_somewhere(ctx, bucket);
+                                return Err(e);
+                            }
+                            (None, _) => None,
+                        };
+                        Ok((generation, root_before, marker))
+                    }
+                    // the store failed it before it applied; definite and retryable, never a 500
+                    Ok(Resolution::Withdrawn) => {
+                        tracing::info!("exec: DELETE reconciled withdrawn");
+                        Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
+                    }
+                    Ok(Resolution::Abandoned) => {
+                        Err(NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build())
+                    }
+                    // the DELETE may have committed its gc.handoff: the namespace's T1 reserve is Unknown until reloaded
+                    Err(e) => {
+                        sealer.committed_somewhere(ctx, bucket);
+                        Err(e)
+                    }
+                }
+            }
+            done => done.map(|o| (o.generation, o.manifest_root, o.marker)),
+        }
+    });
+    if let Ok((_, _, marker)) = &done {
+        tracing::info!(delete_marker = marker.is_some(), "exec: DELETE committed");
+        // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
+        // namespace is noted so CP-017's consumer reads it
+        reclaim.note(ctx, cap);
+        // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox event (its gc.handoff, in the object's
+        // partition) counts in the namespace's T1 reserve now, not at the next reload (one at most: a DELETE
+        // without a root wrote none and is overcounted, the safe direction)
+        sealer.committed(
+            ctx,
+            bucket,
+            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key),
+        );
+    }
+    done
+}
+
+/// The exec Complete arm's T1 reserve step after its commit (`SessionExec::complete`, the arm itself is concrete over
+/// TiKV; S6.20 E3b-3, extracted with no behaviour change). `minted`: an `object.committed` event ID was minted for it.
+pub(crate) fn complete_committed(
+    sealer: &AuditSealer,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    key: &ObjectKey,
+    minted: bool,
+) {
+    // S6.20 E3b-3 (nv-stx5, no undercount): the Complete's outbox events count in the namespace's T1
+    // reserve now, in the object's partition: at most a superseded version's gc.handoff plus, with a
+    // consumer, its object.committed, so the upper bound is counted (an overcount is the safe direction)
+    let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
+    // a Complete can commit a gc.handoff and an object.committed; counting both overcounts at worst, which only makes the sealer wake sooner (SEAM-03 owner, 9 Nov)
+    for _ in 0..1 + usize::from(minted) {
+        sealer.committed(ctx, bucket, partition);
+    }
+}
+
+/// The exec Complete arm's T1 reserve step after a failed commit (`SessionExec::complete`, the arm itself is concrete
+/// over TiKV; S6.20 E3b-3, extracted with no behaviour change, as [`complete_committed`]).
+pub(crate) fn complete_failed(
+    sealer: &AuditSealer,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    e: &NvStxError,
+) {
+    // a failure that names a reconcile may have committed: the namespace's T1 reserve turns Unknown
+    sealer.publish_failed(ctx, bucket, e);
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -4344,6 +4546,7 @@ impl<S: ExecSource> SessionExec<S> {
                 sealer: Arc::clone(&self.host.sealer),
                 feed: self.host.committed.clone(),
                 index: self.host.index.clone(),
+                metering: self.host.metering,
             }),
             live: Some(Arc::clone(&self.host.reclaim)),
             rt: self.host.rt.clone(),

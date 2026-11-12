@@ -184,8 +184,9 @@ impl Subscription {
     }
 }
 
-/// One binding generation, body v1 (`0x0318`, R22).
+/// One binding generation, body v1 (`0x0318`, R22). `Debug` shows `settings` by its length only (tenant data).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct PluginBinding {
     /// `BindingId`, 16 non-zero bytes, equal to the key's.
     #[prost(bytes = "vec", tag = "1")]
@@ -222,9 +223,46 @@ pub struct PluginBinding {
     /// ≥ 1: the position in the owner-selected order.
     #[prost(uint32, tag = "13")]
     pub order: u32,
+    /// The binding's settings values (field 32, [`super::binding_settings`]): canonical JSON of one object, present
+    /// exactly when the value header requires `md.binding-settings`; absent for a configless binding.
+    #[prost(bytes = "vec", optional, tag = "32")]
+    pub settings: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for PluginBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PluginBinding")
+            .field("binding_id", &self.binding_id)
+            .field("generation", &self.generation)
+            .field("bucket_id", &self.bucket_id)
+            .field("installation_id", &self.installation_id)
+            .field("installation_generation", &self.installation_generation)
+            .field("release_digest", &self.release_digest)
+            .field("schema_digest", &self.schema_digest)
+            .field("desired_state", &self.desired_state)
+            .field("disable_mode", &self.disable_mode)
+            .field("effective_state", &self.effective_state)
+            .field("reason", &self.reason)
+            .field("subscriptions", &self.subscriptions)
+            .field("order", &self.order)
+            // tenant data: the length only, never the values
+            .field("settings_len", &self.settings.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 impl PluginBinding {
+    /// The capability codes this body's value header must name (SEAM-02 §3.12): `md.binding-settings` exactly when
+    /// it carries settings, otherwise none.
+    #[must_use]
+    pub fn required_caps(&self) -> Vec<u16> {
+        if self.settings.is_some() {
+            vec![super::binding_settings::BINDING_SETTINGS_CAP]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The binding.
     ///
     /// # Errors
@@ -387,6 +425,10 @@ impl Body for PluginBinding {
         }
         if self.order == 0 {
             return Err(bad("order is 0"));
+        }
+        if let Some(settings) = &self.settings {
+            // SEAM-03 INV-MD-38: a bounded canonical object under a schema that has settings (C2 rule 2)
+            super::binding_settings::check_settings(settings, &self.schema_digest)?;
         }
         Ok(())
     }

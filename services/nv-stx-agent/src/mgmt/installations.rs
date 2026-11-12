@@ -87,10 +87,15 @@
 //!   node-scope floor, key 25 = the reason; version 4 keeps no desired state), the `plugin_installation` operation
 //!   (`succeeded`) and `ext.installation.revoked` (action 77, with the mode; never the reason: free operator text stays
 //!   out of the audit stream); the 202 follows its `fdatasync`. The floor is the release's manifest `security_version`
-//!   plus 1, raised to the highest floor already in its scope ([`scope_floor`]) and never lowered. No provider unit is
-//!   stopped, so the mode has no effect yet beyond being recorded: the agent has no stop path to the hosted
-//!   supervisors (owed). A revoked installation then takes no desired-state change (`DEP_ARTIFACT_REVOKED`): its
-//!   version-4 record has no desired state to change.
+//!   plus 1, raised to the highest floor already in its scope ([`scope_floor`]) and never lowered. After the commit
+//!   the route hands the instance, the `revoked` record's seq and the mode to the provider set in process (S2.2 M3;
+//!   the mode is in the audit details only, never on the record) and asks for a reconcile: while that record decides
+//!   for the instance, `drain` sends `SHUTDOWN` and waits up to the drain grace before the helper's Stop, and `cancel`
+//!   (or no mode in process, after a restart) stops at once. An instance the provider set does not supervise
+//!   (authn-reference) gets its Stop bound to the `revoked` record's seq at once, through the agent-start request
+//!   path (`unit_requests::route`, `run_bound`; [`stop_unsupervised`]; the mode does not apply). A revoked
+//!   installation then takes no desired-state change (`DEP_ARTIFACT_REVOKED`): its version-4 record has no desired
+//!   state to change.
 //! - **The floor at create**: a release whose manifest `security_version` is below the highest floor in scope
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
@@ -140,8 +145,9 @@ use super::package::{InstallTxn, PackageHost, eligible, idempotency_key};
 use super::session::{Answer, Head, read_body};
 use crate::journal::store::{AUDIT_RECORD, PersistPhase};
 
-/// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`).
-pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 25;
+/// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`): 73, moved from
+/// 25, which the console's `administrators.role_change` already held (SEAM-17 owner ruling, 10 November 2026).
+pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 73;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.update` (S2.2 task 5b; the registry row's `audit_code`).
 pub(crate) const ACTION_PLUGIN_INSTALLATION_UPDATE: u32 = 74;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.delete` (S2.2 task 5d-a; the registry row's `audit_code`).
@@ -282,7 +288,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
             };
             update_installation(p, &ask, &body)
         }
-        _ => create(p, owner, origin, &key, &body),
+        _ => create(p, owner, origin, &key, &body).await,
     }
 }
 
@@ -334,7 +340,7 @@ enum Accepted {
 
 /// `POST /v1/system/plugin-installations` for `owner`, once the caller is authorized (module doc); the operation
 /// records `origin`.
-pub(crate) fn create(
+pub(crate) async fn create(
     p: &Arc<PackageHost>,
     owner: PrincipalId,
     origin: Origin,
@@ -354,6 +360,18 @@ pub(crate) fn create(
     let Ok(instance) = HostedInstance::from_str(&req.target_instance) else {
         return refuse(Refusal::field("target_instance"));
     };
+    // S2.2 M3 (the XO's fail-closed ruling): a revoke drain pending on the instance stops its provider before this
+    // installation journals anything, while the revoked record still decides; otherwise the newer record would make
+    // the helper refuse that Stop as superseded and leave the revoked binary running. A Stop that does not execute
+    // refuses the installation, nothing journalled. Off the async runtime: the wait is bounded (PREEMPT_WAIT)
+    let host = Arc::clone(p);
+    let preempted = tokio::task::spawn_blocking(move || host.preempt_drain(instance.as_str()))
+        .await
+        .unwrap_or(false);
+    if !preempted {
+        // SEAM-16 INV-EXT-13: the revoked provider is fenced before anything else takes the instance
+        return refuse(Refusal::problem(ext::EXT_REVOKE_STOP_PENDING));
+    }
     let ask = Ask {
         owner,
         origin,
@@ -1266,6 +1284,77 @@ fn reconcile_after_append(p: &PackageHost) {
     p.request_provider_reconcile();
 }
 
+/// A committed revoke of an instance the provider set does not supervise (authn-reference today; XO ruling of
+/// 11 November 2026, the fail-closed HIGH on S2.2 M3): its `UnitControl Stop` bound to the revoked record's `seq` is
+/// sent now, never left to the next agent start. The request is the agent-start one: [`super::unit_requests::route`]
+/// over the current journal, keeping only this instance's `Stop` bound to `seq`, sent by
+/// [`super::unit_requests::run_bound`] on its own thread. No session, so no mode: it is a cancel, sent at once. A
+/// supervised instance gets nothing here (`route` leaves it to the provider set), nor does one whose deciding record
+/// is no longer `seq`. The request is sent under the helper queue's lock, the one `helper::submit` takes, so it never
+/// sits beside another producer's request. A journal that cannot say which instances it decides, or a queue that does
+/// not lock, sends nothing (fail closed; the next agent start's `route` stops it).
+fn stop_unsupervised(p: &PackageHost, instance: HostedInstance, seq: u64) {
+    let read = p.install_txn(|t| {
+        let (_, bound) = super::unit_requests::route(Vec::new(), &*t.journal).map_err(|why| {
+            tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq, reason = %why,
+                "installations: which providers the host journal decides is unknown; the revoked provider is not stopped now");
+            err::ERR_DEPENDENCY_UNAVAILABLE
+        })?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        // SEAM-16 INV-EXT-13: exactly this revoke's Stop, bound to the revoked record while it decides (A2)
+        let bound: Vec<_> = bound
+            .into_iter()
+            .filter(|(row, op, _, s)| {
+                row.instance == instance.as_str() && *op == UnitOp::Stop && *s == seq
+            })
+            .collect();
+        Ok((bound, node, t.mode.epoch))
+    });
+    let (bound, node, epoch) = match read {
+        Ok(r) => r,
+        Err(code) => {
+            tracing::warn!(f.instance = instance.as_str(), f.journal_seq = seq, f.dep_code = %name(code),
+                "installations: the revoked provider's stop was not sent; the next agent start sends it");
+            return;
+        }
+    };
+    if bound.is_empty() {
+        return;
+    }
+    let (queue, results, wait) = p.helper();
+    let producer = super::unit_requests::Producer {
+        queue: queue.to_owned(),
+        results: results.to_owned(),
+        node,
+        wait,
+        retry: super::unit_requests::RETRY_PAUSE,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("revoke-unit-stop".into())
+        .spawn(move || {
+            // the lock `helper::submit` holds: one request in the helper queue at a time, for every producer
+            let lock = std::fs::File::open(&producer.queue).and_then(|f| f.lock().map(|()| f));
+            let Ok(_lock) = lock else {
+                tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq,
+                    "installations: the helper queue does not lock; the revoked provider's stop was not sent");
+                return;
+            };
+            drop(super::unit_requests::run_bound(
+                &producer,
+                &bound,
+                Some(epoch),
+            ));
+        });
+    if let Err(e) = spawned {
+        tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq, error = %e,
+            "installations: the revoked provider's stop thread did not start; the next agent start sends it");
+    }
+}
+
 /// The 200 body of a removal: the record at frame `at` of `records` (the removal record), the state it removed
 /// from (the installation's record before it) and the revision it made.
 fn removed_body(
@@ -1449,14 +1538,21 @@ struct RevokeAsk<'a> {
     id: InstallationId,
     /// The checked `reason` (key 25), exactly as received.
     reason: &'a str,
-    /// The checked `mode`: recorded in the audit details only (no stop path exists yet).
+    /// The checked `mode`: recorded in the audit details only, and handed to the provider set in process (S2.2 M3).
+    mode: Teardown,
+}
+
+/// What a committed revoke hands the provider set (S2.2 M3): the instance, its `revoked` record's seq and the mode.
+struct RevokeHandoff {
+    instance: HostedInstance,
+    seq: u64,
     mode: Teardown,
 }
 
 /// What a revoke's store step answers.
 enum Revoked {
-    /// Journalled now: the 202 body and the operation's `Location`.
-    New(Vec<u8>, String),
+    /// Journalled now: the 202 body, the operation's `Location` and the provider set's handoff.
+    New(Vec<u8>, String, Option<RevokeHandoff>),
     /// The same key on the same installation again: the first answer's body, recomputed from the journal.
     Replay(Vec<u8>),
 }
@@ -1505,7 +1601,16 @@ async fn revoke_route<S: AsyncRead + Unpin>(
         mode: asked.mode,
     };
     match p.install_txn(|t| revoke(p, t, &ask)) {
-        Ok(Revoked::New(body, location)) => Answer::Located(202, body, location),
+        Ok(Revoked::New(body, location, h)) => {
+            // S2.2 M3: the batch has committed; the mode reaches the provider set in process (never the record), then
+            // the reconcile that stops the provider by it runs at the ticker's next tick
+            if let Some(h) = h {
+                p.note_revoke(h.instance.as_str(), h.seq, h.mode);
+                stop_unsupervised(p, h.instance, h.seq);
+            }
+            reconcile_after_append(p);
+            Answer::Located(202, body, location)
+        }
         Ok(Revoked::Replay(body)) => Answer::Replayed(202, body),
         Err(code) => Answer::Refused(Refusal::problem(code)),
     }
@@ -1566,8 +1671,8 @@ fn revoke_mode(frames: &[Frame], at: usize) -> Option<Teardown> {
 ///    operation (`succeeded`) and `ext.installation.revoked` with the mode (SEAM-17 INV-MGT-07: the 202 only after
 ///    its `fdatasync`).
 ///
-/// No provider unit is stopped here: the agent has no stop path to the hosted supervisors (owed), so the mode is
-/// recorded and has no other effect yet.
+/// No provider unit is stopped here, under the store's hold: the route hands the mode to the provider set after the
+/// commit ([`RevokeHandoff`]; S2.2 M3).
 fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revoked, ErrorCode> {
     // S6-R18b: an unreadable store is never appended to
     if t.ops.unreadable() {
@@ -1713,6 +1818,15 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         e.code(PersistPhase::Append)
     })?;
     t.ops.apply(op.clone());
+    // the batch's one 0x8032 frame, just committed: the revoked record's seq the provider set binds the mode to (none
+    // found cannot happen after a committed batch; it would leave no mode, so the stop is a cancel: fail closed)
+    let seq = t
+        .journal
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .map(|f| f.seq);
     tracing::info!(
         f.installation_id = %a.id.to_text(),
         f.operation_id = %operation_id.to_text(),
@@ -1721,7 +1835,8 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         f.security_version = sv,
         f.floor = floor,
         f.mode = a.mode.name(),
-        "plugin installation revoked; its provider unit is not stopped (no stop path)"
+        f.journal_seq = seq.unwrap_or(0),
+        "plugin installation revoked; its provider is stopped by the mode while this record decides for the instance"
     );
     // the revision the batch made: the installation's records before it, plus this one
     let revision = revision_before(&records, &a.id, usize::MAX).saturating_add(1);
@@ -1729,6 +1844,11 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
     Ok(Revoked::New(
         body,
         format!("{OPERATIONS_PATH}/{}", operation_id.to_text()),
+        seq.map(|seq| RevokeHandoff {
+            instance: latest.instance,
+            seq,
+            mode: a.mode,
+        }),
     ))
 }
 
