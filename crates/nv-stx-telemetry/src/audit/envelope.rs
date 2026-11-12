@@ -1194,7 +1194,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConDevSessionOperation(c) => {
             ensure(id16(&c.session_id), "details.session_id")?;
-            ensure((1..=7).contains(&c.op), "details.op")?;
+            ensure((1..=9).contains(&c.op), "details.op")?;
             ensure(c.seq.is_none_or(|s| s >= 1), "details.seq")?;
             ensure(opt_len(&c.digest, 32), "details.digest")
         }

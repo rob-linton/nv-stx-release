@@ -69,7 +69,7 @@ pub fn check_settings(settings: &[u8], schema_digest: &[u8]) -> Result<(), MdCod
         return Err(bad("settings is not a JSON object"));
     }
     let mut p = Canonical {
-        s: text.as_bytes(),
+        s: input(text.as_bytes()),
         i: 0,
     };
     p.value(0)?;
@@ -97,9 +97,68 @@ pub fn check_caps(required_caps: &[u16], has_settings: Option<bool>) -> Result<(
 /// UTF-16 code-unit order and no duplicate, arrays, strings in JCS escaping, `true`, `false`, `null`, and integers in
 /// shortest form within ±(2^53 - 1). No whitespace. A fraction or an exponent is refused: the admission subset has no
 /// `number` type (SEAM-17 PCFG V9 subset), so no admitted value carries one.
+///
+/// `s` is the text `check_settings` validated as UTF-8 once; `i` stays on a character boundary, and every byte the
+/// reader looks at comes out of `s.get`, so one pass reads each byte a bounded number of times.
 struct Canonical<'a> {
-    s: &'a [u8],
+    s: Input<'a>,
     i: usize,
+}
+
+/// The reader's input: the plain bytes in a build, and in a test build [`counted::Counted`], which counts every byte
+/// it hands out, so the linear-work test sees any re-scan of the remaining text.
+#[cfg(not(test))]
+type Input<'a> = &'a [u8];
+#[cfg(test)]
+type Input<'a> = counted::Counted<'a>;
+
+#[cfg(not(test))]
+fn input(b: &[u8]) -> Input<'_> {
+    b
+}
+#[cfg(test)]
+fn input(b: &[u8]) -> Input<'_> {
+    counted::Counted::new(b)
+}
+
+/// Test-only input boundary. The buffer is private to this module: the reader reaches it only through `get` and
+/// `len`, and `get` adds the size of every byte or slice it returns to `handed`.
+#[cfg(test)]
+mod counted {
+    use core::cell::Cell;
+    use core::slice::SliceIndex;
+
+    pub(super) struct Counted<'a> {
+        bytes: &'a [u8],
+        handed: Cell<usize>,
+    }
+
+    impl<'a> Counted<'a> {
+        pub(super) fn new(bytes: &'a [u8]) -> Self {
+            Self {
+                bytes,
+                handed: Cell::new(0),
+            }
+        }
+
+        pub(super) fn get<I: SliceIndex<[u8]>>(&self, index: I) -> Option<&'a I::Output> {
+            let out = self.bytes.get(index)?;
+            self.handed.set(
+                self.handed
+                    .get()
+                    .saturating_add(core::mem::size_of_val(out)),
+            );
+            Some(out)
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.bytes.len()
+        }
+
+        pub(super) fn handed(&self) -> usize {
+            self.handed.get()
+        }
+    }
 }
 
 impl Canonical<'_> {
@@ -230,9 +289,23 @@ impl Canonical<'_> {
                     self.i = self.i.saturating_add(len);
                 }
                 _ => {
-                    let rest = core::str::from_utf8(self.s.get(self.i..).ok_or_else(not)?)
-                        .map_err(|_| not())?;
-                    let ch = rest.chars().next().ok_or_else(not)?;
+                    // the text is UTF-8 already: decode one character from its own bytes, never the rest
+                    let width = match b {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf7 => 4,
+                        _ => return Err(not()),
+                    };
+                    let one = self
+                        .s
+                        .get(self.i..self.i.saturating_add(width))
+                        .ok_or_else(not)?;
+                    let ch = core::str::from_utf8(one)
+                        .map_err(|_| not())?
+                        .chars()
+                        .next()
+                        .ok_or_else(not)?;
                     text.push(ch);
                     self.i = self.i.saturating_add(ch.len_utf8());
                 }
@@ -354,6 +427,40 @@ mod tests {
         );
         assert!(!is_configless(real.as_ref()));
         check_settings(br#"{"mode":"enforce"}"#, real.as_ref()).unwrap();
+    }
+
+    /// The reader does linear work: on a string-heavy object at the 16,384-byte limit, every byte the reader is handed
+    /// through its input (`counted::Counted::get`, the one way to the bytes in a test build) totals at most 4·n,
+    /// where a reader that re-scans the remaining text per character (the old per-character `from_utf8` over the rest)
+    /// is handed about n²/2 bytes, 134 MB at the limit. Both an ASCII and a two-byte-character body are accepted.
+    #[test]
+    fn c2_settings_string_scan_is_linear() {
+        let n = MAX_SETTINGS_LEN;
+        let body = n.saturating_sub(8);
+        let ascii = format!("{{\"a\":\"{}\"}}", "x".repeat(body));
+        let wide = format!("{{\"a\":\"{}\"}}", "\u{e9}".repeat(body / 2));
+        let bound = n.saturating_mul(4);
+        let quadratic = n.saturating_mul(n) / 2;
+        // the bound is three orders of magnitude below what the quadratic reader visits at this size
+        assert_eq!(quadratic, 134_217_728);
+        assert!(
+            bound.saturating_mul(1000) < quadratic,
+            "{bound} vs {quadratic}"
+        );
+        for text in [ascii, wide] {
+            assert_eq!(text.len(), n);
+            ok(&text);
+            let mut p = Canonical {
+                s: input(text.as_bytes()),
+                i: 0,
+            };
+            p.value(0).unwrap();
+            assert_eq!(p.i, n);
+            let handed = p.s.handed();
+            // the counter sees the scan: every byte is handed out at least once
+            assert!(handed >= n, "handed {handed} < n {n}");
+            assert!(handed <= bound, "handed {handed} > 4n = {bound}");
+        }
     }
 
     /// The configless digest constants against an independent SHA-256 of the literal bytes they name: the scopes
