@@ -60,9 +60,10 @@
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
-//! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> --idempotency-key <k>` and
-//!   `accounts disable <principal_id> --idempotency-key <k>` (S0.7 WP-M0-07 task 7): the node's local accounts
-//!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv;
+//! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> [--idempotency-key <k>]` and
+//!   `accounts disable <principal_id> [--idempotency-key <k>]` (S0.7 WP-M0-07 task 7): the node's local accounts
+//!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv. Without
+//!   `--idempotency-key` a key is generated (WP-D1-14 task 3), and a failure ends with the key and its replay command;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only);
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
@@ -190,8 +191,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      accounts list\n          \
-     accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
-     accounts disable <principal_id> --idempotency-key <key>\n          \
+     accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent)\n          \
+     accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      trust show\n          \
@@ -478,10 +479,15 @@ pub(crate) enum Command {
         login: String,
         roles: Vec<String>,
         password_file: PathBuf,
-        key: String,
+        /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
+        key: Option<String>,
     },
     /// `accounts disable <principal_id>` (S0.7 WP-M0-07 task 7): `POST /v1/system/accounts/{principal_id}/disable`.
-    AccountDisable { principal: String, key: String },
+    AccountDisable {
+        principal: String,
+        /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
+        key: Option<String>,
+    },
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
@@ -1555,15 +1561,6 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if !matches!(words.as_slice(), ["accounts", "create"]) && (login, roles) != (None, None) {
         return Err("--login and --roles belong to `accounts create` only".to_owned());
     }
-    // S0.7 WP-M0-07 task 7: the account verbs require the key (the same validator)
-    let account_key = |k: &str| {
-        nv_stx_mgmt_api::package::idempotency(k)
-            .map(|_| k.to_owned())
-            .map_err(|_| {
-                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
-                    .to_owned()
-            })
-    };
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
@@ -1730,11 +1727,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["config", "export"], None) => Command::ConfigExport,
         (["accounts", "list"], None) => Command::AccountsList,
         (["accounts", "create"], None) => {
-            let (Some(l), Some(r), Some(f), Some(k)) = (login, roles, password_file, key) else {
-                return Err(
-                    "accounts create needs --login, --roles, --password-file and --idempotency-key"
-                        .to_owned(),
-                );
+            let (Some(l), Some(r), Some(f)) = (login, roles, password_file) else {
+                return Err("accounts create needs --login, --roles and --password-file".to_owned());
             };
             // the node decides which roles are grantable; the CLI only splits the list
             let roles: Vec<String> = r.split(',').map(str::to_owned).collect();
@@ -1745,18 +1739,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 login: l.to_owned(),
                 roles,
                 password_file: PathBuf::from(f),
-                key: account_key(k)?,
+                key: valid_key(key)?,
             }
         }
-        (["accounts", "disable", id], None) => {
-            let Some(k) = key else {
-                return Err("accounts disable needs --idempotency-key".to_owned());
-            };
-            Command::AccountDisable {
-                principal: principal_id(id)?,
-                key: account_key(k)?,
-            }
-        }
+        (["accounts", "disable", id], None) => Command::AccountDisable {
+            principal: principal_id(id)?,
+            key: valid_key(key)?,
+        },
         (["me", "show"], None) => Command::MeShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
@@ -2813,6 +2802,14 @@ pub(crate) fn run_paced(
             password_file,
             key,
         } => {
+            // WP-D1-14 task 3: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
             let password = match load_password(password_file, owned) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2828,10 +2825,21 @@ pub(crate) fn run_paced(
                 Ok(b) => b,
                 Err(_) => return EXIT_INTERNAL,
             };
-            (client.account_create_head(key, payload.len()), true)
+            replay = Some(account_create_replay_line(&key, login, roles));
+            (client.account_create_head(&key, payload.len()), true)
         }
         Command::AccountDisable { principal, key } => {
-            (client.account_disable(principal, key), true)
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... accounts disable {principal} --idempotency-key {key})"
+            ));
+            (client.account_disable(principal, &key), true)
         }
         // S4.2 c: the search body is the request's JSON
         Command::Search(q) => {
@@ -3066,6 +3074,16 @@ pub(crate) fn install_replay_line(
     format!(
         "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
          --expected-generation {expected_generation} --idempotency-key {key})"
+    )
+}
+
+/// The stderr line a failed `accounts create` ends with (WP-D1-14 task 3): the key and the command that replays it. A
+/// fixed form: the password file's path is never echoed, and the password never leaves its file.
+pub(crate) fn account_create_replay_line(key: &str, login: &str, roles: &[String]) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... accounts create --login {login} --roles {} \
+         --password-file <same file> --idempotency-key {key})",
+        roles.join(",")
     )
 }
 
