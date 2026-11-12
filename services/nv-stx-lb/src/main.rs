@@ -23,6 +23,8 @@ mod config;
 mod admission;
 // S1.23 (XO ruling, 10 November 2026): the nvstx.log.v1 subscriber `main` installs first, every build
 mod log;
+// S6.29 (XO ruling): the soft open-file limit raised to the hard limit at start
+mod nofile;
 // XO, 12 November 2026: the S3 responses the lb answered, by status class, as one summary log line, every build
 mod status_count;
 // WP-D0-11 PR-3: the bed's log spool (where the bed's log lines go once attached) and the spool's bounded file
@@ -233,6 +235,9 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         md5_workers = ?cfg.md5_workers,
         "configuration valid"
     );
+    // S6.29: the soft open-file limit to the hard limit, before any socket (a failure is a warning, never a refused
+    // start). After the usage and configuration checks, so a refused start logs only its refusal
+    nofile::raise_to_hard();
     // S6.27: the PUT-ETag MD5 pool's size, before any PUT can start the pool
     #[cfg(feature = "provider-cp-021")]
     pipeline::configure_md5_workers(cfg.md5_workers);
