@@ -231,6 +231,11 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
     if let Some(p) = &cfg.placement {
         nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
     }
+    // the configured per-source cap of lb.s3 replaces the default (net.listeners.lb_s3.max_connections_per_source)
+    let start = &Start {
+        serve: start.serve.with_per_source(cfg.lb_s3_per_source),
+        ..*start
+    };
     start_client(&cfg, start)
 }
 

@@ -1342,6 +1342,66 @@ fn the_gate_caps_connections_in_aggregate_and_per_source() {
     );
 }
 
+/// The per-source cap is a configuration key (calibrated 12 November 2026: one MLPerf DLIO client host drives 256
+/// sockets per simulated accelerator). ALLOW: the default admits 1,024 connections from one source, and every one up
+/// to 4,096; the 4,097th is refused per source. DENY: a configured lower cap still refuses past its limit while
+/// another source is admitted; the aggregate cap holds whatever the per-source cap, and a configured cap above it is
+/// clamped to it.
+#[test]
+fn the_per_source_cap_is_configurable_with_a_default_of_4096() {
+    let g = Gate::new(Limits::s3());
+    let mut held = Vec::new();
+    for i in 0..1_024 {
+        held.push(
+            g.admit(ip("10.0.0.1"))
+                .unwrap_or_else(|e| panic!("ALLOW: connection {i} from one source: {e:?}")),
+        );
+    }
+    for _ in 1_024..4_096 {
+        held.push(g.admit(ip("10.0.0.1")).expect("ALLOW: up to the default"));
+    }
+    assert_eq!(
+        g.admit(ip("10.0.0.1")).err(),
+        Some(Refusal::PerSource),
+        "DENY: past the default of 4,096"
+    );
+    let _other = g.admit(ip("10.0.0.2")).expect("PRESERVE: another source");
+    drop(held);
+
+    // a configured lower cap still refuses past its limit
+    let g = Gate::new(Limits::s3().with_per_source(Some(16)));
+    let mine: Vec<_> = (0..16)
+        .map(|_| g.admit(ip("10.0.0.1")).expect("ALLOW: within 16"))
+        .collect();
+    assert_eq!(
+        g.admit(ip("10.0.0.1")).err(),
+        Some(Refusal::PerSource),
+        "DENY: past the configured 16"
+    );
+    let _other = g.admit(ip("10.0.0.2")).expect("PRESERVE: another source");
+    drop(mine);
+
+    // the aggregate cap still holds: 8,192 in all, from sources each under their own cap
+    let g = Gate::new(Limits::s3());
+    let mut all = Vec::new();
+    for i in 0..8_192u32 {
+        let [_, _, a, b] = (i / 4_000).to_be_bytes();
+        let src = IpAddr::from([10, a, b, 1]);
+        all.push(g.admit(src).expect("ALLOW: within the aggregate"));
+    }
+    assert_eq!(
+        g.admit(ip("10.9.9.9")).err(),
+        Some(Refusal::Connections),
+        "DENY: the aggregate cap, from a new source"
+    );
+    // a configured cap above the aggregate is clamped to it
+    assert_eq!(
+        Limits::s3().with_per_source(Some(100_000)).per_source,
+        8_192
+    );
+    assert_eq!(Limits::s3().with_per_source(None), Limits::s3());
+}
+
 #[test]
 fn the_source_key_is_an_ipv4_address_or_an_ipv6_slash_64() {
     assert_eq!(SourceKey::of(ip("10.0.0.1")), SourceKey::V4([10, 0, 0, 1]));
@@ -1538,6 +1598,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             address: None,
             disabled: false,
         },
+        lb_s3_per_source: None,
         runtime_dir: PathBuf::from("/run/nvstx-bed"),
         placement: None,
         storage_rpc_rel: crate::config::storage_socket(crate::config::STORAGE_RPC)
@@ -1764,7 +1825,11 @@ fn the_lb_s3_spec_matches_the_seam_12_rows() {
     let l = Limits::s3();
     assert_eq!(n(&s3[2]), ACCEPT_BACKLOG as u64);
     assert_eq!(n(&s3[3]), l.connections as u64);
-    assert_eq!(n(&s3[4]), l.per_source as u64);
+    // the per-source cell is the default, then the key that configures it in parentheses
+    assert_eq!(
+        n(s3[4].split(" (").next().unwrap_or_default()),
+        l.per_source as u64
+    );
     let (factor, queue) = (
         factor_in(&s3[5], " × CPU cores"),
         queue_in(&s3[5], "a queue of up to "),
