@@ -106,6 +106,10 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // slice 3, the SEAM-14 owner's ruling: the administrative override; the owner-only evaluator denies it for
         // everyone (CT-AUZ-64), so it is served only where a selected evaluator grants it
         S3OperationId::WriterLockBreak => Some("nvstx:WriterLockBreak"),
+        // Slice 1 of SEAM-21 (pilot): nv-stx actions on the bucket target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
+        S3OperationId::GetBucketLimits => Some("nvstx:GetBucketLimits"),
+        S3OperationId::PutBucketLimits => Some("nvstx:PutBucketLimits"),
         _ => None,
     }
 }
@@ -156,6 +160,8 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::DeleteBucketPolicy
             | S3OperationId::CreateDestinationGrant
             | S3OperationId::RevokeDestinationGrant
+            | S3OperationId::GetBucketLimits
+            | S3OperationId::PutBucketLimits
     )
 }
 

@@ -2002,6 +2002,7 @@ dependencies = [
  "nv-stx-admission",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2191,8 +2192,10 @@ dependencies = [
 name = "nv-stx-cp-006-telemetry-export"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-extension-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "tracing",
 ]
 
 [[package]]
@@ -2276,6 +2279,7 @@ name = "nv-stx-cp-019-tikv-metadata"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-errors",
  "nv-stx-format",
@@ -2328,6 +2332,7 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",
@@ -2765,6 +2770,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-alloc-count",
  "nv-stx-billing",
  "nv-stx-encoded-store",

@@ -27,8 +27,11 @@
 //!   (SEAM-12 0x0063), where the provider's `HELLO` may list only `nv-stx.mgmt-handler.v1`
 //!   ([`HostSession::handshake_exclusive`]). "Hosted" in `[providers]` means, for CP-020, that the agent supervises
 //!   that session. CP-020 feeds no discovery fact (`session::host_facts` reads only CP-023's status).
+//! - [`CP006`] (S4.22 S2a): the agent is CP-006's host, on `providers/cp-006/nvpv.sock`, family
+//!   `nv-stx.telemetry-export.v1`. Its state also feeds the observability view's `provider` member
+//!   (`GET /v1/system/observability/config`), never a discovery fact.
 //!
-//! Both instances' admitted releases come from the same rule and the same layout (SEAM-19 §3.9
+//! Every instance's admitted releases come from the same rule and the same layout (SEAM-19 §3.9
 //! `installations/<installation-id>/active -> ../../releases/<d>`); only the `(instance, entrypoint)` key differs
 //! ([`ProviderSpec::release`]). There is no second digest mechanism.
 //!
@@ -128,9 +131,26 @@ pub(crate) const AUTHN_REF: ProviderSpec = ProviderSpec {
     thread: "nvstx-authnref-broker",
 };
 
+/// CP-006, the telemetry export provider (S4.22 S2a), hosted by the agent itself on its `nvpv/1` socket
+/// `providers/cp-006/nvpv.sock` (SEAM-12 0x0062; the SEAM-18 owner's ruling Q11 and nv-stx6's C1: no
+/// management-handler socket), as CP-023 is, so its `HELLO` is not held to one family (`exclusive` is CP-020's
+/// `mgmt.sock` rule only). Its family is `nv-stx.telemetry-export.v1` (ruling Q1). Its admitted release follows the
+/// same rule: `installations/cp-006/active -> ../../releases/<d>`, with `bin/nv-stx-cp-006-telemetry-export` in it.
+// SEAM-19 INV-DEP-06: the agent derives the release and handshakes only; no cp-006 code runs in it
+pub(crate) const CP006: ProviderSpec = ProviderSpec {
+    instance: "cp-006",
+    account: "nvstx-cp006",
+    family: ("nv-stx.telemetry-export.v1", 1),
+    release: nv_stx_config::bootstrap::INTERIM_PROVIDER_ENTRYPOINTS[2],
+    socket: "providers/cp-006/nvpv.sock",
+    unit_socket: "providers/cp-006/nvpv.sock",
+    exclusive: false,
+    thread: "nvstx-cp006-supervisor",
+};
+
 /// Every instance the agent supervises, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`, which
 /// also names [`AUTHN_REF`], dialled by the login broker instead).
-pub(crate) const HOSTED: [&ProviderSpec; 2] = [&CP023, &CP020];
+pub(crate) const HOSTED: [&ProviderSpec; 3] = [&CP023, &CP020, &CP006];
 
 /// CP-023's family (the slice 1 name, kept for its tests).
 #[cfg(test)]
@@ -874,16 +894,16 @@ fn listening_in(table: &str, path: &Path) -> bool {
 /// S2.2 task 5d-b).
 pub(crate) struct ProviderSet {
     hosted: Providers,
-    statuses: [ProviderStatus; 2],
+    statuses: [ProviderStatus; 3],
     cfg: ConfigFor,
-    running: Mutex<[Option<Supervisor>; 2]>,
+    running: Mutex<[Option<Supervisor>; 3]>,
     starter: OnceLock<Starter>,
-    restarts: Mutex<[Restart; 2]>,
+    restarts: Mutex<[Restart; 3]>,
     restart_interval: Duration,
     restart_tick: Duration,
     ticker: Mutex<Option<(Arc<Control>, JoinHandle<()>)>>,
     stopper: OnceLock<Stopper>,
-    stops: Mutex<[Stopping; 2]>,
+    stops: Mutex<[Stopping; 3]>,
     stop_interval: Duration,
     /// A `drain` revoke's wait for the session to close ([`REVOKE_DRAIN_GRACE`]; a test's shorter one).
     drain_grace: Duration,
@@ -901,16 +921,21 @@ impl ProviderSet {
             statuses: [
                 ProviderStatus::not_installed(),
                 ProviderStatus::not_installed(),
+                ProviderStatus::not_installed(),
             ],
             cfg,
-            running: Mutex::new([None, None]),
+            running: Mutex::new([None, None, None]),
             starter: OnceLock::new(),
-            restarts: Mutex::new([Restart::default(), Restart::default()]),
+            restarts: Mutex::new([Restart::default(), Restart::default(), Restart::default()]),
             restart_interval: RESTART_INTERVAL,
             restart_tick: RESTART_TICK,
             ticker: Mutex::new(None),
             stopper: OnceLock::new(),
-            stops: Mutex::new([Stopping::default(), Stopping::default()]),
+            stops: Mutex::new([
+                Stopping::default(),
+                Stopping::default(),
+                Stopping::default(),
+            ]),
             stop_interval: STOP_INTERVAL,
             drain_grace: REVOKE_DRAIN_GRACE,
             stop_blocked_logged: Mutex::new(None),
@@ -1119,8 +1144,8 @@ impl ProviderSet {
         }
     }
 
-    /// Every instance's status, in [`HOSTED`] order (CP-023, CP-020): the same views the routes read.
-    pub(crate) fn statuses(&self) -> [ProviderStatus; 2] {
+    /// Every instance's status, in [`HOSTED`] order (CP-023, CP-020, CP-006): the same views the routes read.
+    pub(crate) fn statuses(&self) -> [ProviderStatus; 3] {
         self.statuses.clone()
     }
 
@@ -1536,7 +1561,7 @@ impl ProviderSet {
     /// The same set with a route test's fixed statuses, in [`HOSTED`] order (no supervisor writes them until a run set
     /// names the instance).
     #[cfg(test)]
-    pub(crate) fn with_statuses(mut self, statuses: [ProviderStatus; 2]) -> Self {
+    pub(crate) fn with_statuses(mut self, statuses: [ProviderStatus; 3]) -> Self {
         self.statuses = statuses;
         self
     }
