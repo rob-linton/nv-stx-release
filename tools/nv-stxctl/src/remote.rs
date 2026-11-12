@@ -1257,7 +1257,7 @@ pub(crate) struct Remote {
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
-    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only: how long [`wait_operation`] polls for a terminal state.
+    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only (the console's `console deploy` takes it too): how long [`wait_operation`] polls for a terminal state.
     pub(crate) wait: Option<Duration>,
 }
 
@@ -1276,7 +1276,7 @@ pub(crate) fn is_wait_flag(a: &str) -> bool {
 ///
 /// # Errors
 /// A usage message.
-fn wait_limit(a: &str) -> Result<Duration, String> {
+pub(crate) fn wait_limit(a: &str) -> Result<Duration, String> {
     let Some(n) = a.strip_prefix("--wait=") else {
         return Ok(WAIT_DEFAULT);
     };
