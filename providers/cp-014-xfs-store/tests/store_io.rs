@@ -2182,6 +2182,7 @@ mod data_io_modes {
             read_mode,
             write_dontneed,
             direct_min_bytes: MIN,
+            write_direct: false,
         }
     }
 
@@ -2487,6 +2488,273 @@ mod data_io_modes {
             let s = st.data_io_stats();
             assert_eq!(s.write_dontneed_batches, if on { 2 } else { 0 }, "{s:?}");
             assert_eq!(s.fadvise_errors, 0, "{s:?}");
+        }
+    }
+
+    /// S6.27 c): `data_write_direct`. The oracle is the filesystem's bytes of the same batch written buffered into a
+    /// second pool with the same segment IDs, never the store's own view.
+    mod direct_writes {
+        use super::*;
+        use nv_stx_cp_014_xfs_store::data_io::DataIoStats;
+        use nv_stx_encoded_store::receipt::DurabilityReceipt;
+
+        /// The direct-write threshold of these tests.
+        const DIRECT_MIN: u64 = 65_536;
+
+        fn wio(write_direct: bool) -> DataIo {
+            DataIo {
+                read_mode: ReadMode::Buffered,
+                write_dontneed: false,
+                direct_min_bytes: DIRECT_MIN,
+                write_direct,
+            }
+        }
+
+        /// Segment `seg`'s file from its start to `end`.
+        fn file_to(pool: &Pool, seg: &[u8; 16], end: u64) -> Vec<u8> {
+            let f = std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, seg))).unwrap();
+            f[..end as usize].to_vec()
+        }
+
+        /// The store wrote at least one record `O_DIRECT` and was never refused: a target dir that refuses `O_DIRECT`
+        /// writes is a harness failure, never a pass.
+        fn ran_direct(s: &DataIoStats) {
+            assert!(
+                !s.direct_write_refused && s.direct_writes > 0,
+                "harness: no O_DIRECT write ran on the build's target dir: {s:?}"
+            );
+        }
+
+        /// Writes `batches` into a fresh pool at `align` with `data_write_direct` = `on`; its store, scope, receipts.
+        fn written(
+            pool: &Pool,
+            align: u32,
+            on: bool,
+            refuse_first: bool,
+            batches: &[&[&[u8]]],
+        ) -> (XfsStore, StoreScope, Vec<DurabilityReceipt>) {
+            let st = store_io(pool, align, wio(on));
+            if refuse_first {
+                st.refuse_direct_writes_for_tests();
+            }
+            let sc = scope(&OWNER, rw());
+            let tlvs = [profile_context()];
+            let d = OWNER.security_domain_id;
+            let mut out = Vec::new();
+            let mut id = 0u64;
+            for b in batches {
+                let recs: Vec<_> = b
+                    .iter()
+                    .map(|p| {
+                        id += 1;
+                        record(id, d, p, &tlvs)
+                    })
+                    .collect();
+                out.extend(block_on(st.write_records(&sc, batch(&recs))).unwrap());
+            }
+            (st, sc, out)
+        }
+
+        /// Both pools hold the same bytes: the same receipts, the segment files equal from their start to the last
+        /// span's end (header, every span, padding and trailers), every record reading back and its CRC the joined
+        /// payload's.
+        fn same_on_disk(
+            direct: (&Pool, &XfsStore, &StoreScope, &[DurabilityReceipt]),
+            buffered: (&Pool, &[DurabilityReceipt]),
+            payloads: &[&[u8]],
+        ) {
+            let (dp, dst, dsc, dr) = direct;
+            let (bp, br) = buffered;
+            assert_eq!(dr, br, "the same receipts");
+            let seg = dr[0].locator.segment_id;
+            assert!(
+                dr.iter().all(|r| r.locator.segment_id == seg),
+                "harness: one segment"
+            );
+            let end = dr
+                .iter()
+                .map(|r| r.locator.offset + u64::from(r.locator.span_len))
+                .max()
+                .unwrap();
+            assert_eq!(
+                file_to(dp, &seg, end),
+                file_to(bp, &seg, end),
+                "the segment files, byte for byte"
+            );
+            for (r, p) in dr.iter().zip(payloads) {
+                assert_eq!(span_on_disk(dp, r), span_on_disk(bp, r));
+                assert_eq!(&read_all(dst, dsc, r), p, "read back");
+                assert_eq!(
+                    r.payload_crc32c,
+                    crc32c_table(0, p),
+                    "the joined payload's CRC"
+                );
+            }
+        }
+
+        /// (a), (b): the same batches written with `data_write_direct` on and off put the same bytes on disk. At a
+        /// 4096-byte record alignment (the bed pools' own, bed-pool-init) every record starts on a page and its span
+        /// is a page multiple, so each record over the threshold went `O_DIRECT` (counted), and those below it stayed
+        /// buffered. At a 512-byte alignment a large record placed after a small one starts inside a page: it is
+        /// written buffered at its own offset (counted as unaligned), never moved or re-padded.
+        #[test]
+        fn s627c_direct_and_buffered_writes_put_the_same_bytes_on_disk() {
+            let small = pattern(1, 3000);
+            let big = pattern(2, 300_001);
+            let huge = pattern(3, (3 << 20) + 5);
+            let at_threshold = pattern(4, DIRECT_MIN as usize);
+            let below = pattern(5, DIRECT_MIN as usize - 1);
+            let batches: [&[&[u8]]; 2] = [&[&small, &big, &below], &[&huge, &at_threshold]];
+            let payloads: [&[u8]; 5] = [&small, &big, &below, &huge, &at_threshold];
+
+            let (dp, bp) = (
+                pool_with(AllocationState::Active),
+                pool_with(AllocationState::Active),
+            );
+            let (dst, dsc, dr) = written(&dp, 4096, true, false, &batches);
+            let (bst, _, br) = written(&bp, 4096, false, false, &batches);
+            same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &payloads);
+            for r in &dr {
+                assert_eq!(
+                    r.locator.offset % 4096,
+                    0,
+                    "4096 alignment: every record starts on a page"
+                );
+                assert_eq!(r.locator.span_len % 4096, 0, "and spans whole pages");
+            }
+            let s = dst.data_io_stats();
+            ran_direct(&s);
+            assert_eq!(
+                s.direct_writes, 3,
+                "big, huge and the one at the threshold: {s:?}"
+            );
+            assert_eq!(s.direct_write_unaligned, 0, "{s:?}");
+            assert_eq!(
+                s.direct_write_opens, 1,
+                "one lazy descriptor for the segment: {s:?}"
+            );
+            let off = bst.data_io_stats();
+            assert_eq!(
+                (off.direct_writes, off.direct_write_opens),
+                (0, 0),
+                "the key off writes nothing direct: {off:?}"
+            );
+
+            // 512-byte alignment: the small record's span ends inside a page, so `big` starts unaligned
+            let (dp, bp) = (
+                pool_with(AllocationState::Active),
+                pool_with(AllocationState::Active),
+            );
+            let unaligned: [&[&[u8]]; 1] = [&[&small, &big]];
+            let (dst, dsc, dr) = written(&dp, 512, true, false, &unaligned);
+            let (_, _, br) = written(&bp, 512, false, false, &unaligned);
+            assert_ne!(
+                dr[1].locator.offset % 4096,
+                0,
+                "harness: the large record starts inside a page"
+            );
+            same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &[&small, &big]);
+            let s = dst.data_io_stats();
+            assert_eq!(
+                (
+                    s.direct_writes,
+                    s.direct_write_unaligned,
+                    s.direct_write_opens
+                ),
+                (0, 1, 0),
+                "the unaligned large record went buffered and opened nothing: {s:?}"
+            );
+        }
+
+        /// (c): a direct write the filesystem refuses (injected `EINVAL`) latches the pool to buffered writes with one
+        /// WARN; the record that met the refusal is written buffered over the same span, and so is every later large
+        /// record. The bytes on disk are the buffered pool's.
+        #[test]
+        fn s627c_a_refused_direct_write_latches_the_pool_and_writes_that_record_buffered() {
+            let (a, b, c) = (
+                pattern(6, 200_000),
+                pattern(7, 70_000),
+                pattern(8, (1 << 20) + 3),
+            );
+            let batches: [&[&[u8]]; 2] = [&[&a, &b], &[&c]];
+            let (dp, bp) = (
+                pool_with(AllocationState::Active),
+                pool_with(AllocationState::Active),
+            );
+            let (dst, dsc, dr) = written(&dp, 4096, true, true, &batches);
+            let (_, _, br) = written(&bp, 4096, false, false, &batches);
+            same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &[&a, &b, &c]);
+            let s = dst.data_io_stats();
+            assert!(s.direct_write_refused, "{s:?}");
+            assert_eq!(s.direct_write_refusal_warns, 1, "one WARN: {s:?}");
+            assert_eq!(
+                s.direct_writes, 0,
+                "latched before the first direct write: {s:?}"
+            );
+            assert_eq!(
+                s.direct_write_opens, 1,
+                "the descriptor opened; its write was refused: {s:?}"
+            );
+            assert!(
+                !s.direct_refused,
+                "the read side keeps its own latch: {s:?}"
+            );
+        }
+
+        /// (d), the coherence rule: a large record written `O_DIRECT` and small records written buffered right before
+        /// and after it, in one batch and in the next. The direct span starts and ends on a page, so its neighbours
+        /// start where it ends, on the next page; buffered reads after the direct write return all of them
+        /// byte-exact, and so do direct reads.
+        #[test]
+        fn s627c_buffered_neighbours_of_a_direct_record_read_back_byte_exact() {
+            let (before, big, after, next) = (
+                pattern(9, 1000),
+                pattern(10, 500_000),
+                pattern(11, 100),
+                pattern(12, 5000),
+            );
+            let batches: [&[&[u8]]; 2] = [&[&before, &big, &after], &[&next]];
+            let pool = pool_with(AllocationState::Active);
+            let (st, sc, rs) = written(&pool, 4096, true, false, &batches);
+            ran_direct(&st.data_io_stats());
+            assert_eq!(st.data_io_stats().direct_writes, 1);
+            let (b, d, a) = (&rs[0], &rs[1], &rs[2]);
+            let d_end = d.locator.offset + u64::from(d.locator.span_len);
+            assert_eq!(
+                d.locator.offset % 4096,
+                0,
+                "the direct span starts on a page"
+            );
+            assert_eq!(d_end % 4096, 0, "and ends on one");
+            assert_eq!(
+                b.locator.offset + u64::from(b.locator.span_len),
+                d.locator.offset
+            );
+            assert_eq!(
+                a.locator.offset, d_end,
+                "the next record starts on the next page"
+            );
+            for (r, p) in rs.iter().zip([&before, &big, &after, &next]) {
+                assert_eq!(
+                    &read_all(&st, &sc, r),
+                    p,
+                    "buffered read after the direct write"
+                );
+            }
+            // the bytes from the filesystem itself (a plain buffered read of the file)
+            let file = std::fs::read(
+                pool.file(&segment_path(&OWNER.allocation_id, &d.locator.segment_id)),
+            )
+            .unwrap();
+            for r in &rs {
+                let span = &file[r.locator.offset as usize..][..r.locator.span_len as usize];
+                assert_eq!(span, span_on_disk(&pool, r).as_slice());
+            }
+            // and through a direct reader
+            let rd = store_io(&pool, 4096, io(ReadMode::Direct, false));
+            for (r, p) in rs.iter().zip([&before, &big, &after, &next]) {
+                assert_eq!(&read_all(&rd, &sc, r), p, "direct read");
+            }
         }
     }
 }

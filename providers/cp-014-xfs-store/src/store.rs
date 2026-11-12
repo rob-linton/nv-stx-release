@@ -325,7 +325,8 @@ impl XfsStore {
     }
 
     /// S6.29: the pool's data-file I/O ([`crate::data_io`]): its read mode, the threshold from which a read takes it,
-    /// and whether a synced batch is advised `DONTNEED`. The default is today's buffered I/O.
+    /// whether a synced batch is advised `DONTNEED`, and (S6.27 c)) whether large records are written `O_DIRECT`. The
+    /// default is today's buffered I/O.
     #[must_use]
     pub fn with_data_io(mut self, io: DataIo) -> Self {
         self.io = Arc::new(PoolIo::new(io, self.cfg.pool_id));
@@ -349,6 +350,14 @@ impl XfsStore {
     #[doc(hidden)]
     pub fn refuse_direct_io_for_tests(&self) {
         self.io.inject_refusal();
+    }
+
+    /// Test hook (S6.27 c)): the pool's next `O_DIRECT` record write is refused as a filesystem without direct writes
+    /// refuses it (`EINVAL`), so the write latch and its buffered completion are tested on any filesystem. Production
+    /// never calls it.
+    #[doc(hidden)]
+    pub fn refuse_direct_writes_for_tests(&self) {
+        self.io.inject_write_refusal();
     }
 
     /// Segment recycling on or off ([`crate::recycle`]; off by default for [`XfsStore::new`]).
@@ -448,6 +457,8 @@ impl XfsStore {
             None => Lane::create(self.root.as_fd(), header)?,
         };
         lane.set_write_load(Arc::clone(&self.load));
+        // S6.27 c): the pool's `data_write_direct` (off: the lane writes buffered as before)
+        lane.with_io(Arc::clone(&self.io), Arc::clone(&self.root));
         Ok(lane)
     }
 
@@ -741,7 +752,9 @@ impl XfsStore {
                 Ok(seq) => {
                     crate::lane::durable(&mut lane_out, seq);
                     // S6.29 `data_write_dontneed`: this writer's own span, after its covering sync returned OK and
-                    // before its receipts; advisory, so an error is only counted
+                    // before its receipts; advisory, so an error is only counted. S6.27 c): it is meant for the
+                    // buffered spans; a span written O_DIRECT leaves no page in the cache, so the advice does nothing
+                    // there
                     if self.io.cfg.write_dontneed
                         && let Some(first) = lane_out.first()
                     {

@@ -59,7 +59,9 @@ use rustix::fs::{
 };
 use rustix::io::{Errno, pread, pwritev};
 
-use crate::data_io::{DirectFail, PoolIo, ReadMode, read_direct_exact};
+use crate::data_io::{
+    DirectFail, PoolIo, ReadMode, direct_aligned, read_direct_exact, refusal, write_direct_at,
+};
 use crate::zero_ahead::{WriteLoad, ZeroAhead, ZeroProgress, wants_zeros};
 
 /// The segment header block (§3.7).
@@ -580,6 +582,17 @@ pub struct Lane {
     /// each lane write and its sync ([`Lane::set_write_load`]). A lane outside a store keeps a load nobody enters, so it
     /// is never single-flight: a larger batch there never zeros ahead, small batches do.
     load: Arc<WriteLoad>,
+    /// S6.27 c): the pool's `data_write_direct` ([`Lane::with_io`]); `None` writes every record buffered.
+    io: Option<WriterIo>,
+}
+
+/// S6.27 c): a lane's share of its pool's data I/O ([`crate::data_io`]).
+struct WriterIo {
+    pool: Arc<PoolIo>,
+    /// The verified pool root, for the direct descriptor's open beneath it.
+    root: Arc<OwnedFd>,
+    /// The `O_DIRECT` descriptor, opened before the first batch with a record that writes direct.
+    direct: Option<OwnedFd>,
 }
 
 impl Lane {
@@ -711,7 +724,20 @@ impl Lane {
             pending: Vec::new(),
             zero,
             load: Arc::new(WriteLoad::default()),
+            io: None,
         })
+    }
+
+    /// S6.27 c): this lane takes `pool`'s `data_write_direct`; `root` is the pool root its segment lies beneath. With
+    /// the key off the lane keeps writing every record buffered.
+    pub(crate) fn with_io(&mut self, pool: Arc<PoolIo>, root: Arc<OwnedFd>) {
+        if pool.cfg.write_direct {
+            self.io = Some(WriterIo {
+                pool,
+                root,
+                direct: None,
+            });
+        }
     }
 
     /// Makes the lane read `load` (its store's, shared by every lane of the pool) when it decides whether a batch
@@ -843,6 +869,19 @@ impl Lane {
             return Ok(0);
         }
         self.prepare(batch, reg)?;
+        // S6.27 c): the direct descriptor, opened by the first batch with a record that writes direct; before any I/O
+        // and before zero-ahead's reservation, so an open error leaves the lane usable
+        if let Some(io) = self.io.as_mut()
+            && io.direct.is_none()
+            && self.pending.iter().any(|p| {
+                io.pool.writes_direct(p.receipt.stored_length) && direct_aligned(p.offset, p.span)
+            })
+        {
+            let path = segment_path(&self.header.allocation_id, &self.header.segment_id);
+            io.direct = io
+                .pool
+                .open_direct_write(io.root.as_fd(), &path, self.seg.as_fd())?;
+        }
         // zero-ahead: wait out a zeroer claim on these spans, reserve them, and wake the zeroer when the policy wants
         // zeros for this batch (small, or larger while the store's writes run one at a time); before any I/O, so a
         // refusal leaves the lane usable
@@ -1004,6 +1043,37 @@ impl Lane {
                     Self::write_half_gathered(self.seg.as_fd(), prefix, parts, stored, p.offset)?;
                 }
                 return Err(Errno::IO);
+            }
+            // S6.27 c): a large record whose span is page-aligned goes out O_DIRECT (the same bytes at the same offset);
+            // one that is not stays buffered, never re-laid out
+            if let Some(io) = &self.io
+                && io.pool.writes_direct(p.receipt.stored_length)
+            {
+                if !direct_aligned(p.offset, p.span) {
+                    io.pool.counted_unaligned_write();
+                } else if let Some(fd) = &io.direct {
+                    let wrote = if io.pool.take_injected_write_refusal() {
+                        Err(Errno::INVAL)
+                    } else {
+                        write_direct_at(
+                            fd.as_fd(),
+                            prefix,
+                            parts,
+                            [zeros, &p.trailer],
+                            p.offset,
+                            p.span,
+                        )
+                    };
+                    match wrote {
+                        Ok(()) => {
+                            io.pool.counted_direct_write();
+                            continue;
+                        }
+                        // latched for the pool; this record is written buffered below, over the same span
+                        Err(e) if refusal(e) => io.pool.refuse_write(e, "pwritev"),
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             if let [payload] = parts {
                 write_parts_at(

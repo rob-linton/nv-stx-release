@@ -159,6 +159,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_direct_min_bytes: Option<u64>,
+    /// S6.27 c) (`data_write_direct`): a record whose payload is at least `data_direct_min_bytes` and whose span is
+    /// page-aligned is written `O_DIRECT` (the same bytes on disk; its covering `fdatasync` still before its receipt).
+    /// OFF when absent. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_write_direct: bool,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -310,6 +316,11 @@ pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 
+/// S6.27 c): the key of the `O_DIRECT` writes of large records (off when absent). A boolean has no field rule, so only
+/// the tests name it.
+#[cfg(all(feature = "data-path", test))]
+pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
+
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
 #[cfg(feature = "data-path")]
@@ -317,6 +328,7 @@ fn data_io(
     read_mode: Option<&str>,
     write_dontneed: bool,
     direct_min_bytes: Option<u64>,
+    write_direct: bool,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
@@ -342,6 +354,7 @@ fn data_io(
         read_mode,
         write_dontneed,
         direct_min_bytes,
+        write_direct,
     })
 }
 
@@ -1207,7 +1220,8 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "data-path")]
     pub(crate) put_zero_copy: bool,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
-    /// [`DATA_DIRECT_MIN_BYTES_KEY`]); buffered, no write advice, 1 MiB by default.
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); buffered, no write advice, 1 MiB, no direct
+    /// writes by default.
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
@@ -1767,6 +1781,7 @@ fn parse_inner(
             v.data_read_mode.as_deref(),
             v.data_write_dontneed,
             v.data_direct_min_bytes,
+            v.data_write_direct,
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,

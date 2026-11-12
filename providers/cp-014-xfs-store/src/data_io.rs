@@ -16,15 +16,31 @@
 //! - `data_write_dontneed`: after a batch's covering `fdatasync` returned OK, and before its receipts, the batch's span
 //!   is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
 //!
+//! - `data_write_direct` (S6.27 c)): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
+//!   and ends on a 4096-byte boundary, is written through a second, lazily opened `O_DIRECT` descriptor of the segment
+//!   ([`write_direct_at`]): the span's bytes (prefix, payload, padding, trailer) are copied into the thread's bounce pages
+//!   and written with `pwritev` over whole pages. That copy is one user-space copy in place of the kernel's copy into
+//!   the page cache (and its folio zeroing); it is not zero-copy. The bytes, offsets and padding on disk are the
+//!   buffered path's: a large record whose span is not page-aligned (a `record_alignment` below 4096) is written
+//!   buffered and counted, never re-laid out. Smaller records, the segment header and seal blocks stay buffered. The
+//!   covering `fdatasync` still runs before any receipt (SEAM-04 INV-PF-11): `O_DIRECT` does not flush the device
+//!   cache.
+//!
 //! Direct I/O refusal (MinIO's `checkODirectDiskSupport` idea): an `O_DIRECT` open or read refused with `EINVAL` or
 //! `EOPNOTSUPP`, or a direct I/O alignment above 4096, latches the pool to buffered reads for its life, with one WARN;
-//! the read that met the refusal is served buffered, never an error to the client.
+//! the read that met the refusal is served buffered, never an error to the client. Writes have their own latch: an
+//! `O_DIRECT` open or write refused the same way latches the pool to buffered writes, with one WARN, and the record
+//! that met the refusal is written buffered.
+//!
+//! Page-cache coherence: a direct span covers whole pages ([`direct_aligned`]), and the spans of a segment are disjoint
+//! (the header block ends where the first record starts), so no page holds bytes of both a direct record and a buffered
+//! one.
 //!
 //! Tenancy: the aligned superset can hold a neighbouring record's bytes (another tenant's, with a record alignment
 //! below 4096). Only the requested span ever leaves the bounce buffer; nothing returns or logs the rest.
 
 use std::cell::RefCell;
-use std::io::IoSliceMut;
+use std::io::{IoSlice, IoSliceMut};
 use std::num::NonZeroU64;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -32,7 +48,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
 use rustix::fs::{Advice, AtFlags, Mode, OFlags, StatxFlags, fadvise, fstat, openat2, statx};
-use rustix::io::{Errno, preadv};
+use rustix::io::{Errno, preadv, pwritev};
 
 use crate::lane::{err, hex, open_err, resolve};
 
@@ -83,6 +99,9 @@ pub struct DataIo {
     pub write_dontneed: bool,
     /// Only a read of at least this many bytes uses `dontneed` or `direct`.
     pub direct_min_bytes: u64,
+    /// S6.27 c) (`data_write_direct`): records of at least `direct_min_bytes` written `O_DIRECT` ([`write_direct_at`]);
+    /// off by default.
+    pub write_direct: bool,
 }
 
 impl Default for DataIo {
@@ -91,6 +110,7 @@ impl Default for DataIo {
             read_mode: ReadMode::Buffered,
             write_dontneed: false,
             direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
+            write_direct: false,
         }
     }
 }
@@ -114,6 +134,16 @@ pub struct DataIoStats {
     pub dio_align: u32,
     /// The kernel reported `STATX_DIOALIGN` for the segment.
     pub dio_align_reported: bool,
+    /// S6.27 c): `O_DIRECT` write descriptors opened (one at most per segment writer).
+    pub direct_write_opens: u64,
+    /// S6.27 c): records written `O_DIRECT`.
+    pub direct_writes: u64,
+    /// S6.27 c): records over the threshold written buffered because their span is not page-aligned.
+    pub direct_write_unaligned: u64,
+    /// S6.27 c): the pool is latched to buffered writes.
+    pub direct_write_refused: bool,
+    /// S6.27 c): the write-refusal WARNs logged (one at most per pool).
+    pub direct_write_refusal_warns: u64,
 }
 
 /// One direct I/O page, the bounce buffer's unit: each iovec gets an aligned base and length with no unsafe.
@@ -148,6 +178,14 @@ pub(crate) struct PoolIo {
     dontneed_reads: AtomicU64,
     write_batches: AtomicU64,
     fadvise_errors: AtomicU64,
+    /// S6.27 c): the write side's own latch, set for the pool's life on the first refused direct open or write.
+    write_refused: AtomicBool,
+    /// Test hook ([`crate::store::XfsStore::refuse_direct_writes_for_tests`]): the next direct write is refused.
+    inject_write_refusal: AtomicBool,
+    direct_write_opens: AtomicU64,
+    direct_writes: AtomicU64,
+    direct_write_unaligned: AtomicU64,
+    write_refusal_warns: AtomicU64,
 }
 
 /// A direct read that did not complete: refused by the filesystem (serve it buffered and latch), or failed.
@@ -156,8 +194,16 @@ pub(crate) enum DirectFail {
     Failed(NvStxError),
 }
 
-fn refusal(e: Errno) -> bool {
+pub(crate) fn refusal(e: Errno) -> bool {
     e == Errno::INVAL || e == Errno::OPNOTSUPP
+}
+
+/// S6.27 c): whether the span `[off, off + len)` may be written `O_DIRECT`: it starts and ends on a page (4096; a pool
+/// whose direct I/O alignment is larger never writes direct, [`PoolIo::open_direct_write`]). Such a span covers whole
+/// pages, and a segment's spans are disjoint, so no page it touches holds a byte of any other record or of the header.
+pub(crate) fn direct_aligned(off: u64, len: u64) -> bool {
+    let low = PAGE_U64.saturating_sub(1);
+    len > 0 && off & low == 0 && len & low == 0
 }
 
 impl PoolIo {
@@ -174,7 +220,51 @@ impl PoolIo {
             dontneed_reads: AtomicU64::new(0),
             write_batches: AtomicU64::new(0),
             fadvise_errors: AtomicU64::new(0),
+            write_refused: AtomicBool::new(false),
+            inject_write_refusal: AtomicBool::new(false),
+            direct_write_opens: AtomicU64::new(0),
+            direct_writes: AtomicU64::new(0),
+            direct_write_unaligned: AtomicU64::new(0),
+            write_refusal_warns: AtomicU64::new(0),
         }
+    }
+
+    /// S6.27 c): whether a record of `stored` payload bytes is to be written `O_DIRECT` (the key on, at least the
+    /// threshold, the pool not latched); its span must still be page-aligned ([`direct_aligned`]).
+    pub(crate) fn writes_direct(&self, stored: u64) -> bool {
+        self.cfg.write_direct
+            && stored >= self.cfg.direct_min_bytes
+            && !self.write_refused.load(Ordering::Acquire)
+    }
+
+    /// S6.27 c): latches the pool to buffered writes; the first latch logs the one WARN.
+    pub(crate) fn refuse_write(&self, e: Errno, at: &'static str) {
+        if !self.write_refused.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                pool = %hex(&self.pool_id),
+                errno = e.raw_os_error(),
+                at,
+                "direct write refused by the filesystem; this pool writes buffered"
+            );
+            self.write_refusal_warns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn inject_write_refusal(&self) {
+        self.inject_write_refusal.store(true, Ordering::Release);
+    }
+
+    /// Whether a test armed a refusal of this direct write (consumed).
+    pub(crate) fn take_injected_write_refusal(&self) -> bool {
+        self.inject_write_refusal.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn counted_direct_write(&self) {
+        self.direct_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn counted_unaligned_write(&self) {
+        self.direct_write_unaligned.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The mode a read of `len` bytes takes: below the threshold, or on a latched pool for `direct`, buffered.
@@ -233,6 +323,11 @@ impl PoolIo {
             direct_refused: self.refused.load(Ordering::Acquire),
             dio_align: self.align.load(Ordering::Acquire),
             dio_align_reported: self.align_reported.load(Ordering::Acquire),
+            direct_write_opens: self.direct_write_opens.load(Ordering::Relaxed),
+            direct_writes: self.direct_writes.load(Ordering::Relaxed),
+            direct_write_unaligned: self.direct_write_unaligned.load(Ordering::Relaxed),
+            direct_write_refused: self.write_refused.load(Ordering::Acquire),
+            direct_write_refusal_warns: self.write_refusal_warns.load(Ordering::Relaxed),
         }
     }
 
@@ -315,6 +410,51 @@ impl PoolIo {
             return Ok(None);
         }
         self.direct_opens.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(fd))
+    }
+
+    /// S6.27 c): opens segment `path` beneath `root` write-only `O_DIRECT` for the lane whose descriptor is `main`.
+    /// `Ok(None)` when the filesystem refuses direct I/O (or its alignment is above 4096): the pool is latched to
+    /// buffered writes.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a missing or symlinked path or another file than `main`; `PF_IO`.
+    pub(crate) fn open_direct_write(
+        &self,
+        root: BorrowedFd<'_>,
+        path: &str,
+        main: BorrowedFd<'_>,
+    ) -> Result<Option<OwnedFd>, NvStxError> {
+        // SEAM-04 INV-PF-10: the same resolution beneath the verified pool root as every segment open
+        let fd = match openat2(
+            root,
+            path,
+            OFlags::WRONLY | OFlags::DIRECT | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            resolve(),
+        ) {
+            Ok(fd) => fd,
+            Err(e) if refusal(e) => {
+                self.refuse_write(e, "open");
+                return Ok(None);
+            }
+            Err(e) => return Err(open_err(e)),
+        };
+        let (a, b) = (
+            fstat(main).map_err(|e| err(pf::PF_IO, e))?,
+            fstat(&fd).map_err(|e| err(pf::PF_IO, e))?,
+        );
+        // SEAM-04 INV-PF-09: the direct descriptor writes the very segment the lane created, never another at its path
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) {
+            return Err(
+                FormatError::OwnershipMismatch("segment replaced while it was opened").into(),
+            );
+        }
+        if let Err(e) = self.check_alignment(fd.as_fd()) {
+            self.refuse_write(e, "alignment");
+            return Ok(None);
+        }
+        self.direct_write_opens.fetch_add(1, Ordering::Relaxed);
         Ok(Some(fd))
     }
 }
@@ -429,6 +569,110 @@ fn copy_span(
     Ok(())
 }
 
+/// S6.27 c): writes the span `[prefix, parts.., tail..]` (`span` bytes in all) at `off` through `fd`, an `O_DIRECT`
+/// descriptor: the bytes are copied, in chunks of up to 1 MiB, into the thread's bounce pages (4096-aligned, so every
+/// iovec base and length is aligned with no unsafe) and written with `pwritev`, looping on short page-multiple writes.
+/// The bytes written are exactly the span's, the buffered path's bytes. No allocation once the thread's pages have
+/// grown to a chunk.
+///
+/// # Errors
+/// The `pwritev` errno (`EINVAL`/`EOPNOTSUPP` is the filesystem's refusal: [`refusal`]). `EIO`, never a refusal, for
+/// this function's own checks: a span that is not page-aligned ([`direct_aligned`]) or whose slices do not add up to
+/// `span` (before any write), and a write that returns 0 or a part of a page.
+pub(crate) fn write_direct_at(
+    fd: BorrowedFd<'_>,
+    prefix: &[u8],
+    parts: &[&[u8]],
+    tail: [&[u8]; 2],
+    off: u64,
+    span: u64,
+) -> Result<(), Errno> {
+    let total = core::iter::once(prefix)
+        .chain(parts.iter().copied())
+        .chain(tail)
+        .try_fold(0u64, |n, s| n.checked_add(u64::try_from(s.len()).ok()?));
+    if total != Some(span) || !direct_aligned(off, span) {
+        return Err(Errno::IO);
+    }
+    let chunk = u64::try_from(CHUNK_PAGES.saturating_mul(PAGE)).map_err(|_| Errno::OVERFLOW)?;
+    let mut src = core::iter::once(prefix)
+        .chain(parts.iter().copied())
+        .chain(tail);
+    let mut cur: &[u8] = &[];
+    BOUNCE.with(|bounce| {
+        let mut bounce = bounce.try_borrow_mut().map_err(|_| Errno::BUSY)?;
+        let mut done = 0u64;
+        while done < span {
+            let want = span.saturating_sub(done).min(chunk);
+            let pages = usize::try_from(want.checked_div(PAGE_U64).ok_or(Errno::OVERFLOW)?)
+                .map_err(|_| Errno::OVERFLOW)?;
+            if bounce.len() < pages {
+                bounce.resize(pages, Page([0; PAGE]));
+            }
+            fill_pages(
+                bounce.get_mut(..pages).ok_or(Errno::IO)?,
+                &mut src,
+                &mut cur,
+            )?;
+            let at = off.checked_add(done).ok_or(Errno::OVERFLOW)?;
+            write_pages(fd, bounce.get(..pages).ok_or(Errno::IO)?, at)?;
+            done = done.saturating_add(want);
+        }
+        // every slice went out, and nothing was left over
+        if !cur.is_empty() || src.any(|s| !s.is_empty()) {
+            return Err(Errno::IO);
+        }
+        Ok(())
+    })
+}
+
+/// Fills `pages` from the slices `src` yields (`cur`: the rest of the slice being copied).
+fn fill_pages<'a>(
+    pages: &mut [Page],
+    src: &mut impl Iterator<Item = &'a [u8]>,
+    cur: &mut &'a [u8],
+) -> Result<(), Errno> {
+    for page in pages {
+        let mut at = 0usize;
+        while at < PAGE {
+            if cur.is_empty() {
+                // the span's slices ended inside a page: their lengths disagree with the span
+                *cur = src.next().ok_or(Errno::IO)?;
+                continue;
+            }
+            let n = cur.len().min(PAGE.saturating_sub(at));
+            let end = at.saturating_add(n);
+            page.0
+                .get_mut(at..end)
+                .ok_or(Errno::IO)?
+                .copy_from_slice(cur.get(..n).ok_or(Errno::IO)?);
+            *cur = cur.get(n..).unwrap_or(&[]);
+            at = end;
+        }
+    }
+    Ok(())
+}
+
+/// Writes whole `pages` at `off` with `pwritev`, resuming after a short write of whole pages.
+fn write_pages(fd: BorrowedFd<'_>, pages: &[Page], mut off: u64) -> Result<(), Errno> {
+    let mut from = 0usize;
+    while from < pages.len() {
+        let rest = pages.get(from..).ok_or(Errno::IO)?;
+        let mut it = rest.iter();
+        let iov: [IoSlice<'_>; CHUNK_PAGES] =
+            std::array::from_fn(|_| IoSlice::new(it.next().map(|p| &p.0[..]).unwrap_or_default()));
+        let n = pwritev(fd, iov.get(..rest.len()).ok_or(Errno::IO)?, off)?;
+        if n == 0 || n.checked_rem(PAGE) != Some(0) {
+            return Err(Errno::IO);
+        }
+        from = from.saturating_add(n.checked_div(PAGE).ok_or(Errno::IO)?);
+        off = off
+            .checked_add(u64::try_from(n).map_err(|_| Errno::OVERFLOW)?)
+            .ok_or(Errno::OVERFLOW)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -532,6 +776,7 @@ mod tests {
                 read_mode: ReadMode::Direct,
                 write_dontneed: false,
                 direct_min_bytes: 8192,
+                write_direct: false,
             },
             [0xD1; 16],
         );

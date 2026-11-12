@@ -1226,6 +1226,35 @@ fn s629_the_data_io_keys_default_to_todays_io_and_refuse_anything_else() {
     }
 }
 
+/// S6.27 c): `data_write_direct` is OFF when absent, so a start without it writes every record buffered as today.
+/// ALLOW: `true` and `false` load as given, with the other data I/O keys unchanged. DENY: a wrongly typed value refuses
+/// the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627c_data_write_direct_is_off_by_default() {
+    let d = parse_t(&file(values("wd-default"), ROLE)).expect("the default config starts");
+    assert!(
+        !d.data_io.write_direct,
+        "data_write_direct must default off"
+    );
+    for on in [true, false] {
+        let mut v = values("wd-set");
+        v[DATA_WRITE_DIRECT_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("data_write_direct loads");
+        assert_eq!(c.data_io.write_direct, on);
+        assert_eq!(
+            c.data_io.direct_min_bytes,
+            1 << 20,
+            "the threshold keeps its default"
+        );
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("wd-bad");
+        v[DATA_WRITE_DIRECT_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.
