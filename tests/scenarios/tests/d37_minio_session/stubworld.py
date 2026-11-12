@@ -233,6 +233,9 @@ def netcpu_root(cr):
             f[13], f[14], f[38] = str(ut), str(st), str(cpu)
             write(os.path.join(cr, "proc", str(pid), "task", str(tid), "comm"), tcomm + "\n")
             write(os.path.join(cr, "proc", str(pid), "task", str(tid), "stat"), " ".join(f) + "\n")
+            # schedstat: on-cpu ns, run-queue wait ns, timeslices (static, as the stat ticks)
+            write(os.path.join(cr, "proc", str(pid), "task", str(tid), "schedstat"),
+                  f"{(ut + st) * 10_000_000} {tid % 100 * 1000} {ut + st}\n")
 
 
 # ---------------------------------------------------------------------------------------------------------- build
