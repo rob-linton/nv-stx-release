@@ -54,7 +54,10 @@
 //! `cp019.view.wake` (each suspension from that wake to the next poll: the serving thread's unpark latency) and
 //! `cp019.view.poll` (the time inside the read's polls on the serving thread: decoding and the view's own work;
 //! `calls` the polls). The waker is wrapped in storage, so CP-019 is not instrumented, and a suspension the client
-//! makes for its own reasons (a lock, a retry backoff) counts as `tikv`. A product build compiles none of it.
+//! makes for its own reasons (a lock, a retry backoff) counts as `tikv`. A GET's `cp019.resolve` (its version resolve
+//! and plan, the same `block_on` on the same serving thread) is followed by the same four lines, named
+//! `cp019.resolve.sched`, `.tikv`, `.wake` and `.poll` (S5.13 v2, the XO's order of 12 November 2026: resolve was 21 %
+//! of the c1 → c8 growth). A product build compiles none of it.
 //!
 //! META spans (R4 instrumented cell, lane nv-stx4, XO ruling of 8 November 2026): each C2 META call storage serves for
 //! the lb on a session's concurrent path (`acceptor::MetaInflight`) writes one line in the child form above, `op` its
@@ -174,9 +177,10 @@ fn ids(env: &proto::Envelope) -> (String, String, String) {
 /// paths that release), so 12 leaves room, also for a gated PUT's two hook lines (`put.admit`, `object.pre-publish`).
 #[cfg(not(feature = "bed-config-source"))]
 pub(crate) const CHILD_OPS: usize = 12;
-/// A bed build: 12, plus the four [`ViewSplit`] lines of the Dispatch's view (a gated PUT then records 15).
+/// A bed build: 12, plus the four [`ViewSplit`] lines of the Dispatch's view and the four of a GET's resolve (a gated
+/// PUT then records 15, a GET at most 13).
 #[cfg(feature = "bed-config-source")]
-pub(crate) const CHILD_OPS: usize = 16;
+pub(crate) const CHILD_OPS: usize = 20;
 
 /// One provider call class of a Dispatch, its calls folded (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +351,16 @@ pub(crate) const VIEW_WAKE: &str = "cp019.view.wake";
 #[cfg(feature = "bed-config-source")]
 pub(crate) const VIEW_POLL: &str = "cp019.view.poll";
 
+/// The resolve split's classes (module doc, "View split": the same partition of the GET's `cp019.resolve`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const RESOLVE_SCHED: &str = "cp019.resolve.sched";
+#[cfg(feature = "bed-config-source")]
+pub(crate) const RESOLVE_TIKV: &str = "cp019.resolve.tikv";
+#[cfg(feature = "bed-config-source")]
+pub(crate) const RESOLVE_WAKE: &str = "cp019.resolve.wake";
+#[cfg(feature = "bed-config-source")]
+pub(crate) const RESOLVE_POLL: &str = "cp019.resolve.poll";
+
 /// A product build: no split, the view read is `block_on` alone and nothing more is recorded.
 #[cfg(not(feature = "bed-config-source"))]
 #[derive(Debug)]
@@ -356,6 +370,11 @@ pub(crate) struct ViewSplit;
 impl ViewSplit {
     #[inline]
     pub(crate) fn start(_attached: bool) -> Self {
+        Self
+    }
+
+    #[inline]
+    pub(crate) fn start_resolve(_attached: bool) -> Self {
         Self
     }
 
@@ -377,15 +396,26 @@ impl ViewSplit {
 #[derive(Debug)]
 pub(crate) struct ViewSplit {
     on: bool,
+    names: [&'static str; 4],
     split: Option<split::Split>,
 }
 
 #[cfg(feature = "bed-config-source")]
 impl ViewSplit {
-    /// A split that measures only when `attached` (a bed with no span sink pays nothing for it).
+    /// A split of a view (`cp019.view.*`) that measures only when `attached` (a bed with no span sink pays nothing).
     pub(crate) fn start(attached: bool) -> Self {
         Self {
             on: attached,
+            names: [VIEW_SCHED, VIEW_TIKV, VIEW_WAKE, VIEW_POLL],
+            split: None,
+        }
+    }
+
+    /// The same split of a GET's resolve (`cp019.resolve.*`; S5.13 v2, the XO's order of 12 November 2026).
+    pub(crate) fn start_resolve(attached: bool) -> Self {
+        Self {
+            on: attached,
+            names: [RESOLVE_SCHED, RESOLVE_TIKV, RESOLVE_WAKE, RESOLVE_POLL],
             split: None,
         }
     }
@@ -399,7 +429,7 @@ impl ViewSplit {
         if !self.on {
             return rt.block_on(read);
         }
-        let s = self.split.insert(split::Split::new());
+        let s = self.split.insert(split::Split::new(self.names));
         let mut read = std::pin::pin!(read);
         rt.block_on(split::Timed {
             inner: read.as_mut(),
@@ -425,7 +455,7 @@ mod split {
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Instant;
 
-    use super::{Child, VIEW_POLL, VIEW_SCHED, VIEW_TIKV, VIEW_WAKE, merge, now_unix_ns};
+    use super::{Child, merge, now_unix_ns};
 
     fn ns_since(base: Instant) -> u64 {
         u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -477,6 +507,8 @@ mod split {
 
     #[derive(Debug)]
     pub(super) struct Split {
+        /// The four classes' names: sched, tikv, wake, poll.
+        names: [&'static str; 4],
         start_unix_ns: u64,
         clock: Arc<Clock>,
         /// The runtime's waker and its wrap, rebuilt only when the runtime hands a different one.
@@ -490,8 +522,9 @@ mod split {
     }
 
     impl Split {
-        pub(super) fn new() -> Self {
+        pub(super) fn new(names: [&'static str; 4]) -> Self {
             Self {
+                names,
                 start_unix_ns: now_unix_ns(),
                 clock: Arc::new(Clock {
                     base: Instant::now(),
@@ -541,11 +574,12 @@ mod split {
         }
 
         pub(super) fn record(self, ok: bool) {
+            let [sched, tikv, wake, poll] = self.names;
             for (op, acc) in [
-                (VIEW_SCHED, self.sched),
-                (VIEW_TIKV, self.tikv),
-                (VIEW_WAKE, self.wake),
-                (VIEW_POLL, self.poll),
+                (sched, self.sched),
+                (tikv, self.tikv),
+                (wake, self.wake),
+                (poll, self.poll),
             ] {
                 merge(Child {
                     op,
@@ -1045,6 +1079,67 @@ mod tests {
         Ok(v)
     }
 
+    /// S5.13 v2 resolve split: a GET's `cp019.resolve` is followed by the same four lines under its own names, and a
+    /// Dispatch holding both splits records all eight (the bed cap, CHILD_OPS 20, leaves room).
+    #[test]
+    fn a_resolve_s_block_on_splits_under_its_own_names_beside_the_view_s() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        open();
+        let t = Timer::start();
+        let mut view = ViewSplit::start(true);
+        let v = view.block_on(rt.handle(), replied_after(5));
+        t.end("cp019.view", v.is_ok());
+        view.end(v.is_ok());
+        let t = Timer::start();
+        let mut resolve = ViewSplit::start_resolve(true);
+        let r = resolve.block_on(rt.handle(), replied_after(15));
+        t.end("cp019.resolve", r.is_ok());
+        resolve.end(r.is_ok());
+        let got = close();
+        assert_eq!((v, r), (Ok(7), Ok(7)));
+        let ops: Vec<_> = got.iter().map(|c| c.op).collect();
+        assert_eq!(
+            ops,
+            [
+                "cp019.view",
+                VIEW_SCHED,
+                VIEW_TIKV,
+                VIEW_WAKE,
+                VIEW_POLL,
+                "cp019.resolve",
+                RESOLVE_SCHED,
+                RESOLVE_TIKV,
+                RESOLVE_WAKE,
+                RESOLVE_POLL
+            ]
+        );
+        let (res, sched, tikv, wake, poll) = (&got[5], &got[6], &got[7], &got[8], &got[9]);
+        assert_eq!(sched.calls, 1);
+        assert!(tikv.calls >= 1 && tikv.calls == wake.calls, "{got:?}");
+        assert!(tikv.duration_ns >= 10_000_000, "{got:?}");
+        let parts = sched.duration_ns + tikv.duration_ns + wake.duration_ns + poll.duration_ns;
+        assert!(
+            parts <= res.duration_ns,
+            "{parts} > {}: {got:?}",
+            res.duration_ns
+        );
+
+        // PRESERVE: spans not attached, a resolve records only `cp019.resolve`
+        open();
+        let t = Timer::start();
+        let mut resolve = ViewSplit::start_resolve(false);
+        let r = resolve.block_on(rt.handle(), replied_after(1));
+        t.end("cp019.resolve", r.is_ok());
+        resolve.end(r.is_ok());
+        assert_eq!(
+            close().iter().map(|c| c.op).collect::<Vec<_>>(),
+            ["cp019.resolve"]
+        );
+    }
+
     /// S5.13 view split: with spans attached, `cp019.view` is followed by its sched, tikv, wake and poll lines, which
     /// partition the `block_on` (summing to at most `cp019.view`); the reply's wait is in `tikv`, and every suspension
     /// is one more poll. Unattached, only `cp019.view` is recorded.
@@ -1214,5 +1309,23 @@ mod product_tests {
         assert_eq!(v, Ok(7));
         assert!(close().is_empty());
         assert_eq!(std::mem::size_of::<ViewSplit>(), 0);
+    }
+
+    /// S5.13 v2 DENY: without `bed-config-source`, a resolve records no split line either.
+    #[test]
+    fn a_product_build_records_no_resolve_split() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        open();
+        let mut split = ViewSplit::start_resolve(true);
+        let v = split.block_on(rt.handle(), async {
+            tokio::task::yield_now().await;
+            Ok::<u8, ()>(7)
+        });
+        split.end(v.is_ok());
+        assert_eq!(v, Ok(7));
+        assert!(close().is_empty());
     }
 }

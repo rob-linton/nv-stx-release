@@ -549,6 +549,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         ),
         S3Error,
     > {
+        // S6.29-AIS-L1 option C: a single-shot PutObject is placed by the pool (`exec::place`)
+        if matches!(op, S3OperationId::PutObject) {
+            let ns = *r.authority.scope().namespace.as_bytes();
+            let eh = || MetaHeader {
+                scope: envelope_scope(r.authority.scope(), &r.decided.view),
+                ..r.header.clone()
+            };
+            return Ok((pool.pick_put(ns, eh).await.map_err(exec_err)?, None));
+        }
         if pool.targets() <= 1 {
             return Ok((pool.pick(), None));
         }
