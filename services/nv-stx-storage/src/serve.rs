@@ -771,6 +771,8 @@ pub(crate) async fn product_prestart(
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 if let Some(ack) = &bench {
+                    // S6.28 L1: group publication, off unless the product key turns it on
+                    ack.set_group_publication(cfg.object_meta_group_publication);
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -875,6 +877,11 @@ async fn start_and_serve(
     // is checked where the bed source is loaded (`meta_host::build`)
     #[cfg(feature = "bed-config-source")]
     let bench = crate::exec::bench_ack::object_meta_gate(bench, cfg.object_meta_one_sync);
+    // S6.28 L1: group publication, off unless the key turns it on (the same product key on the bed)
+    #[cfg(feature = "bed-config-source")]
+    if let Some(ack) = &bench {
+        ack.set_group_publication(cfg.object_meta_group_publication);
+    }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;

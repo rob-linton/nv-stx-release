@@ -3190,3 +3190,35 @@ fn jobs_of_another_principal_never_share_a_group() {
     );
     assert_eq!(g.decided(o), None, "left for a group of its own");
 }
+
+/// S6.28 L1 (XO, 12 November 2026): group publication is OFF by default: a one-sync `BenchAck` as the start builds it
+/// sends no job to the grouper (every PUT takes the single path). Turning the key on makes the same job eligible, and
+/// eligible jobs waiting together publish in one group.
+#[test]
+fn group_publication_is_off_by_default_and_the_key_turns_it_on() {
+    let ack = super::bench_ack::object_meta_gate(None, true).expect("one-sync on");
+    let jobs = group_jobs(4);
+    assert!(
+        !super::bench_ack::Grouper::eligible(&ack, &jobs[0]),
+        "off by default"
+    );
+    ack.set_group_publication(true);
+    assert!(super::bench_ack::Grouper::eligible(&ack, &jobs[0]));
+    let rt = rt();
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    for j in &jobs[..3] {
+        g.queue_for_test(j.clone());
+    }
+    assert!(g.publish(&port, rt.handle(), &jobs[3]));
+    assert_eq!(
+        *port.sizes.lock().unwrap(),
+        vec![4],
+        "on: one group of four"
+    );
+    ack.set_group_publication(false);
+    assert!(
+        !super::bench_ack::Grouper::eligible(&ack, &jobs[0]),
+        "off again"
+    );
+}

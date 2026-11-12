@@ -291,6 +291,8 @@ pub(crate) struct BenchAck {
     pool: PublisherPool,
     /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
     groups: Grouper,
+    /// S6.28 L1: whether [`Grouper`] is used at all (`object_meta_group_publication`; off by default).
+    group_publication: std::sync::atomic::AtomicBool,
 }
 
 /// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
@@ -417,9 +419,13 @@ impl Grouper {
         self.lock().queue.len()
     }
 
-    /// Whether `job` may publish in a group: a plain answered PUT (no part, no Complete) whose answer settles (C1).
-    fn eligible(ack: &BenchAck, job: &Job) -> bool {
-        ack.settles().is_some() && job.part.is_none() && job.complete.is_none()
+    /// Whether `job` may publish in a group: group publication is on (`object_meta_group_publication`), and `job` is a
+    /// plain answered PUT (no part, no Complete) whose answer settles (C1).
+    pub(crate) fn eligible(ack: &BenchAck, job: &Job) -> bool {
+        ack.group_publication.load(Ordering::Relaxed)
+            && ack.settles().is_some()
+            && job.part.is_none()
+            && job.complete.is_none()
     }
 
     /// Whether `a` and `b` may share a group transaction: one scope (INV-MD-04), distinct keys and distinct outbox
@@ -635,6 +641,20 @@ impl super::node_window::PendingPlaces for BenchAck {
             }
         }
         (busy, floor)
+    }
+}
+
+impl BenchAck {
+    /// S6.28 L1: turns group publication on or off (`object_meta_group_publication`, read at start); one WARN when on.
+    pub(crate) fn set_group_publication(&self, on: bool) {
+        self.group_publication.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_GROUP_PUBLICATION_KEY,
+                "S6.28 L1: answered one-sync PUTs that wait while a group commits publish several per metadata \
+                 transaction (up to 8); off by default until the card and arm64 A/Bs"
+            );
+        }
     }
 }
 
