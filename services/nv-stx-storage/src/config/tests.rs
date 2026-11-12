@@ -1123,14 +1123,14 @@ fn s627_drive_writers_is_on_by_default() {
     }
 }
 
-/// S6.27 (the PUT copy-cut): `put_zero_copy` is OFF when absent, so a start without it runs today's copying PUT path.
-/// ALLOW: `true` and `false` both load as given. DENY: a wrongly typed value refuses the start (exit 78), never read as
-/// either.
+/// S6.27 (the PUT copy-cut; XO GO of 13 November 2026 after two A/Bs): `put_zero_copy` is ON when absent, so a start
+/// without it takes the copy-cut PUT path. ALLOW: `true` and `false` both load as given (an explicit `false` keeps the
+/// copying path). DENY: a wrongly typed value refuses the start (exit 78), never read as either.
 #[cfg(feature = "data-path")]
 #[test]
-fn s627_put_zero_copy_is_off_by_default() {
+fn s627_put_zero_copy_is_on_by_default() {
     let d = parse_t(&file(values("pzc-default"), ROLE)).expect("the default config starts");
-    assert!(!d.put_zero_copy, "put_zero_copy must default off");
+    assert!(d.put_zero_copy, "put_zero_copy must default on");
     for on in [true, false] {
         let mut v = values("pzc-set");
         v[PUT_ZERO_COPY_KEY] = json!(on);
