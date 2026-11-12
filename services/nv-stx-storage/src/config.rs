@@ -135,6 +135,14 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "drive_writers_default")]
     drive_writers: bool,
+
+    /// S6.27 ([`PUT_ZERO_COPY_KEY`], the PUT copy-cut): a PUT's windows are received as `Bytes` slices of their frames
+    /// and handed to the record write as they are, never copied between the RPC session and the drive writer's
+    /// `pwritev`. Only a `data-path` build accepts it (every other build: unknown key, exit 78). OFF when absent; `false`
+    /// copies every window into its records as before.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "put_zero_copy_default")]
+    put_zero_copy: bool,
     /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
     /// `dontneed` or `direct` (absent: CP-014's default, `direct`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
     /// word refuses the start (exit 78).
@@ -151,6 +159,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_direct_min_bytes: Option<u64>,
+    /// S6.27 c) (`data_write_direct`): a record whose payload is at least `data_direct_min_bytes` and whose span is
+    /// page-aligned is written `O_DIRECT` (the same bytes on disk; its covering `fdatasync` still before its receipt).
+    /// OFF when absent. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_write_direct: bool,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -166,6 +180,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_layout: Option<String>,
+    /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
+    /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
+    /// `ec_layout` (the library is loaded only when the EC profile is selected).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    ec_provider: Option<EcProviderValues>,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -253,6 +273,12 @@ fn drive_writers_default() -> bool {
     true
 }
 
+/// S6.27 (the PUT copy-cut): off unless the values say `true`, until the A/B measures it.
+#[cfg(feature = "data-path")]
+fn put_zero_copy_default() -> bool {
+    false
+}
+
 /// S6.20 E3b-3: 65,536 events (256 × `MAX_OUTBOX_READ`; nv-stx5's default, to be confirmed by a c32 reading).
 #[cfg(feature = "bed-config-source")]
 fn one_sync_audit_reserve_default() -> u64 {
@@ -287,6 +313,10 @@ pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_grou
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 
+/// S6.27: the key of the PUT copy-cut (off by default).
+#[cfg(feature = "data-path")]
+pub(crate) const PUT_ZERO_COPY_KEY: &str = "put_zero_copy";
+
 /// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `direct` when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_READ_MODE_KEY: &str = "data_read_mode";
@@ -300,6 +330,11 @@ pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 
+/// S6.27 c): the key of the `O_DIRECT` writes of large records (off when absent). A boolean has no field rule, so only
+/// the tests name it.
+#[cfg(all(feature = "data-path", test))]
+pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
+
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
 #[cfg(feature = "data-path")]
@@ -307,6 +342,7 @@ fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
     direct_min_bytes: Option<u64>,
+    write_direct: bool,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
@@ -332,12 +368,64 @@ fn data_io(
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
         direct_min_bytes,
+        write_direct,
     })
 }
 
 /// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_publication";
+
+/// `[ec_provider]` (S4.12 slice 2; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the CP-012
+/// library `ec_layout` codes with, loaded in-process through the provider C ABI, and the sha256 its bytes must have.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EcProviderValues {
+    /// The provider library (`libnv_stx_cp_012_ec.so`); absolute, in a store the service account cannot write.
+    library: String,
+    /// The SHA-256 of the library's bytes: 64 lower-case hex digits.
+    sha256: String,
+}
+
+/// The validated `[ec_provider]` table: absent unless `layout_set`, where it is refused (exit 78), so the library is
+/// named, and loaded, only when the EC profile is selected (S4.12 slice 2, XO condition 3).
+#[cfg(feature = "data-path")]
+fn ec_provider(
+    v: Option<&EcProviderValues>,
+    layout_set: bool,
+) -> Result<Option<crate::ec::EcProviderConfig>, StorageConfigError> {
+    const KEY: &str = crate::ec::EC_PROVIDER_KEY;
+    let Some(v) = v else { return Ok(None) };
+    if !layout_set {
+        return Err(field(
+            KEY,
+            "is only read with ec_layout set: the provider is loaded only for the EC profile",
+        ));
+    }
+    let library = PathBuf::from(&v.library);
+    if !library.is_absolute() {
+        return Err(field(KEY, "library must be an absolute path"));
+    }
+    let hex = v.sha256.as_bytes();
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let rule = "sha256 must be 64 lower-case hex digits";
+    if hex.len() != 64 {
+        return Err(field(KEY, rule));
+    }
+    let mut sha256 = [0u8; 32];
+    for (i, out) in sha256.iter_mut().enumerate() {
+        match (nibble(hex[2 * i]), nibble(hex[2 * i + 1])) {
+            (Some(h), Some(l)) => *out = (h << 4) | l,
+            _ => return Err(field(KEY, rule)),
+        }
+    }
+    Ok(Some(crate::ec::EcProviderConfig { library, sha256 }))
+}
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -1192,8 +1280,13 @@ pub(crate) struct StorageConfig {
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
+
+    /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) put_zero_copy: bool,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
-    /// [`DATA_DIRECT_MIN_BYTES_KEY`]); direct, write advice on, 1 MiB by default.
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); direct reads, write advice on, 1 MiB, no
+    /// direct writes by default.
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
@@ -1202,6 +1295,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
+    /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
+    #[cfg(feature = "data-path")]
+    pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1710,6 +1806,9 @@ fn parse_inner(
                 .map_err(|rule| field(crate::ec::EC_LAYOUT_KEY, rule))?,
         ),
     };
+    // S4.12 slice 2: the provider library, only beside `ec_layout` (with the key off it is never named, so never loaded)
+    #[cfg(feature = "data-path")]
+    let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
@@ -1757,16 +1856,22 @@ fn parse_inner(
         object_meta_head_in_group: v.object_meta_head_in_group,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
+
+        #[cfg(feature = "data-path")]
+        put_zero_copy: v.put_zero_copy,
         #[cfg(feature = "data-path")]
         data_io: data_io(
             v.data_read_mode.as_deref(),
             v.data_write_dontneed,
             v.data_direct_min_bytes,
+            v.data_write_direct,
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "data-path")]
         ec_layout,
+        #[cfg(feature = "data-path")]
+        ec_provider,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]

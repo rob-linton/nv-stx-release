@@ -137,6 +137,21 @@ struct MemStore {
     /// S6.20 E3b-2: when set, a batch holding a record that carries an OBJECT_META fails as its fdatasync would
     /// (`PF_FLUSH_FAILED`), before anything of it is recorded (the carrier never became durable).
     fail_marked: std::sync::atomic::AtomicBool,
+    /// S6.27: every `write_records` call (a gathered call's own included: the double joins and writes through it), the
+    /// `write_records_gathered` calls, and each gathered record's parts as (address, length).
+    write_calls: std::sync::atomic::AtomicUsize,
+    gathered_calls: std::sync::atomic::AtomicUsize,
+    gathered_parts: Mutex<Vec<Vec<(usize, usize)>>>,
+}
+
+impl MemStore {
+    /// S6.27: the `write_records` calls made directly, with a joined (flat) payload.
+    fn flat_calls(&self) -> usize {
+        self.write_calls.load(std::sync::atomic::Ordering::SeqCst)
+            - self
+                .gathered_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl EncodedStore for MemStore {
@@ -145,6 +160,8 @@ impl EncodedStore for MemStore {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        self.write_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail_marked.load(std::sync::atomic::Ordering::SeqCst)
             && batch
                 .records
@@ -226,6 +243,42 @@ impl EncodedStore for MemStore {
         _: &'b mut [u8],
     ) -> Result<EncodedRecord<&'b mut [u8]>, NvStxError> {
         Err(NvStxError::builder(err::ERR_UNSUPPORTED).build())
+    }
+
+    // S6.27: records where the parts live, then stores their bytes through `write_records` (joined by the test)
+    async fn write_records_gathered(
+        &self,
+        scope: &StoreScope,
+        batch: nv_stx_encoded_store::store::GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        self.gathered_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.gathered_parts
+            .lock()
+            .unwrap()
+            .extend(batch.records.iter().map(|r| {
+                r.parts
+                    .iter()
+                    .map(|p| (p.as_ptr() as usize, p.len()))
+                    .collect()
+            }));
+        let joined: Vec<Vec<u8>> = batch.records.iter().map(|r| r.parts.concat()).collect();
+        let records: Vec<nv_stx_encoded_store::store::RecordWrite<'_>> = batch
+            .records
+            .iter()
+            .zip(&joined)
+            .map(|(r, p)| r.with_payload(p))
+            .collect();
+        self.write_records(
+            scope,
+            WriteBatch {
+                lane: batch.lane,
+                media: batch.media,
+                records: &records,
+                stream: batch.stream,
+            },
+        )
+        .await
     }
 }
 
@@ -2300,6 +2353,7 @@ mod bed_rerun {
                     pre_publish,
                     put_inspect: None,
                     part_ready: None,
+                    put_zero_copy: false,
                 },
                 script,
                 Seq(0xC1),
@@ -2313,6 +2367,143 @@ mod bed_rerun {
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
                 ev(Event::FinalValidationPermit(permit_abc())),
             ]);
+        }
+
+        /// S6.27: [`serve_with`]'s admitted 3-byte PUT, on the record path, over `store`, with `put_zero_copy` set to
+        /// `zero_copy`.
+        fn serve_zero_copy(
+            script: &mut Script,
+            publisher: &Pub,
+            store: &MemStore,
+            zero_copy: bool,
+        ) -> Result<px::Completed, PutFailure> {
+            let stand_ins = bed_view::fixture();
+            let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+            let claim = lb_put_claim(A);
+            let mut fx = Fx::from(spec());
+            let g = reserve_write(&mut fx, A, 1);
+            let mut env = put_with(A, &claim, v("token-put-stage-a"), GEN, Some(3), g);
+            set_attempt(&mut env, 1);
+            let a = admitted(fx.admit(&env, fx.at(1)));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let meters = PutMeters::default();
+            route_put_with(
+                PutArgs {
+                    session: &fx.s,
+                    admitted: a,
+                    lb: lb_peer(),
+                    lb_admission: lb_service().admission,
+                    reads: &reads,
+                    store,
+                    scope: store_scope(),
+                    reclaim: None,
+                    stripe: None,
+                    ec: None,
+                    publisher,
+                    rt: rt.handle(),
+                    keys: &KeyProviderHandle::Absent,
+                    meters: &meters,
+                    live: None,
+                    limits: RECORD_PATH,
+                    quota_ceilings: &QuotaCeilingCache::default(),
+                    #[cfg(feature = "data-path")]
+                    bench: None,
+                    stamp: crate::stamp::tests::ANY,
+                    early_windows: script.early,
+                    pre_publish: None,
+                    put_inspect: None,
+                    part_ready: None,
+                    put_zero_copy: zero_copy,
+                },
+                script,
+                Seq(0xC1),
+            )
+        }
+
+        /// S6.27: "abc" in two windows, "a" (seq 0) and "bc" (seq 1), then `StreamEnd` and the permit. Returns where
+        /// the two windows' bytes live, (address, length): the memory the lb's frames would have been received into.
+        fn split_abc_put(s: &mut Script) -> Vec<(usize, usize)> {
+            let (a, bc) = (b"a".to_vec(), b"bc".to_vec());
+            let at = vec![(a.as_ptr() as usize, 1), (bc.as_ptr() as usize, 2)];
+            s.inbox.extend([
+                ev(Event::WindowPosted(px::WindowPosted {
+                    seq: 0,
+                    logical_offset: 0,
+                    len: 1,
+                    window: a,
+                    crc32c: crc32c(b"a"),
+                })),
+                ev(Event::WindowPosted(px::WindowPosted {
+                    seq: 1,
+                    logical_offset: 1,
+                    len: 2,
+                    window: bc,
+                    crc32c: crc32c(b"bc"),
+                })),
+                ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                ev(Event::FinalValidationPermit(permit_abc())),
+            ]);
+            at
+        }
+
+        /// S6.27 (the PUT copy-cut, the XO's acceptance), bytes identical and no copy, end to end through the PUT arm
+        /// (`route_put` → ingest thread → `PutExec::window_shared` → `PutSession::write_shared` → the store):
+        /// - the same two-window PUT with `put_zero_copy` off and on commits both times and stores the same record (the
+        ///   same ID, the same bytes "abc", the same staging lease) and the same `Completed`;
+        /// - on, the store is handed the record as the windows' own memory, the two windows' allocations at their
+        ///   lengths, in order, and nothing through the flat (joined) write: a copy anywhere between the session's
+        ///   received window and the store moves an address and fails this;
+        /// - off (DENY, the oracle discriminates): the store is handed one joined buffer through the flat write, and no
+        ///   part at the windows' addresses.
+        #[test]
+        fn s627_put_zero_copy_writes_the_same_bytes_from_the_received_windows_own_memory() {
+            let (off_store, on_store) = (MemStore::default(), MemStore::default());
+            let (off_pub, on_pub) = (Pub::new(Then::Commit), Pub::new(Then::Commit));
+            let mut off = Script::default();
+            let _ = split_abc_put(&mut off);
+            let off_done = serve_zero_copy(&mut off, &off_pub, &off_store, false)
+                .unwrap_or_else(|f| panic!("off: {:?} {:?}", f.status, f.error.code()));
+            let mut on = Script::default();
+            let windows = split_abc_put(&mut on);
+            let on_done = serve_zero_copy(&mut on, &on_pub, &on_store, true)
+                .unwrap_or_else(|f| panic!("on: {:?} {:?}", f.status, f.error.code()));
+            // bytes identical: the same record, byte for byte, and the same answer
+            let (off_w, on_w) = (
+                off_store.written.lock().unwrap().clone(),
+                on_store.written.lock().unwrap().clone(),
+            );
+            assert_eq!(on_w, off_w, "the same records written");
+            assert_eq!(on_w.len(), 1);
+            assert_eq!(on_w[0].1, b"abc".to_vec());
+            assert_eq!(on_done, off_done, "the same Completed");
+            let kinds = |s: &Script| -> Vec<String> {
+                s.sent
+                    .iter()
+                    .map(|e| match &e.event {
+                        Some(Event::WindowReleased(r)) => format!("released {}", r.seq),
+                        Some(Event::WindowGrant(g)) => format!("grant {:?}", g.grants),
+                        Some(Event::Accepted(_)) => "accepted".to_owned(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                kinds(&on),
+                kinds(&off),
+                "the same events sent (Accepted, releases, grants)"
+            );
+            // no copy: the record reached the store as the windows' own memory
+            assert_eq!(
+                *on_store.gathered_parts.lock().unwrap(),
+                vec![windows],
+                "the store got the received windows' memory"
+            );
+            assert_eq!(on_store.flat_calls(), 0, "nothing joined");
+            // DENY: off, one joined buffer through the flat write
+            assert!(off_store.gathered_parts.lock().unwrap().is_empty());
+            assert!(off_store.flat_calls() >= 1);
         }
 
         /// SEAM-21 slice 2 W1 (R3), DENY: a PUT whose growth does not fit its bucket's `logical_total_bytes` ceiling is
@@ -3151,6 +3342,7 @@ mod bed_rerun {
                         pre_publish: None,
                         put_inspect: None,
                         part_ready: None,
+                        put_zero_copy: false,
                     },
                     script,
                     Seq(0xC1),

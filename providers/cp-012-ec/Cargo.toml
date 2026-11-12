@@ -10,9 +10,16 @@ publish.workspace = true
 # The DOCA engine's dependency, only with feature `doca` (SEAM-16 OD-EXT-31 (a)): a build without it, such as every
 # generic-host build, has no nv-stx-nvidia in its graph. The software engine needs no dependency (GF(2^8) in-crate).
 nv-stx-nvidia = { workspace = true, optional = true }
+# `cabi-export` only (S4.12; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the provider C ABI
+# export shim (std only), through which the engine is exported as the family `nv-stx.ec.v1`
+nv-stx-provider-abi = { workspace = true, optional = true }
 
 [features]
 doca = ["dep:nv-stx-nvidia"]
+# The `nv-stx.ec.v1` export (`src/cabi_export.rs`, the crate's one allowlisted unsafe module). Built as its own cdylib,
+# never linked by a core crate: `cargo rustc -p nv-stx-cp-012-ec --release --lib --features cabi-export --crate-type
+# cdylib` writes `libnv_stx_cp_012_ec.so`, which nv-stx-storage loads (pinned by sha256) only when `ec_layout` is set.
+cabi-export = ["dep:nv-stx-provider-abi"]
 
 [lints]
 workspace = true
@@ -22,8 +29,8 @@ seams-owned    = []
 seams-consumed = ["SEAM-04", "SEAM-10", "SEAM-16"]
 layer          = "provider"
 role           = "provider"
-unsafe-policy  = "forbid"
-unsafe-modules = []
+unsafe-policy  = "restricted"
+unsafe-modules = ["cabi_export"]
 targets        = ["card"]
 owner          = "codecs"
 cp             = "CP-012"

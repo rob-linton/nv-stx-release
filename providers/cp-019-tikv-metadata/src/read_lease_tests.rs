@@ -1440,6 +1440,79 @@ fn s46_deny_a_tag_write_is_never_answered_from_a_lease() {
     assert!(a2.lookup(&e2).is_none(), "a revoked tag-row token evicts");
 }
 
+/// S4.12 (the held GET with EC on): a GET of an erasure-coded object reads its stripe's StripeDescriptor `0x25` beside
+/// the version's rows. Before `0x25` was leased, `want` refused every such GET's read log as unleasable, so no EC GET was
+/// ever answered from a lease. ALLOW: the descriptor's lease row is a ReadLease row SEAM-03's registry accepts; a GET
+/// that read it is queued for a populate, and a live entry answers the descriptor with no store read. DENY: a write of
+/// the descriptor (its publication, or its deletion when the object goes) by this process evicts the entry at once; by
+/// another process, the writer revokes this node's holder and waits it out, and the entry is not served after.
+#[test]
+fn s412_a_get_that_reads_a_stripe_descriptor_is_leasable_and_a_write_revokes_it() {
+    use nv_stx_metadata::families::validate_key;
+    let mut sd = nv_stx_metadata::key::KeyBuf::namespace(&[0x11; 16], &[0x22; 16], 0x25).unwrap();
+    sd.id(&[0xEC; 16]).unwrap();
+    let sd = sd.finish().unwrap();
+    let row = lease_key(&sd).expect("a StripeDescriptor is leased");
+    assert_eq!(validate_key(&row).unwrap().1.name, "ReadLease");
+    let reads = vec![
+        (head(), Some(b"head-v1".to_vec())),
+        (stripe0(), Some(b"gen-7".to_vec())),
+        (sd.clone(), Some(b"NVSTXSTR-descriptor".to_vec())),
+    ];
+    // ALLOW: queued, never refused as unleasable; a live entry answers the descriptor from the lease
+    let a = Arc::new(ReadLeases::with_node(A, TTL));
+    a.want(b"ec".to_vec(), reads.clone(), served());
+    assert_eq!(stat(&a, Stat::Want), 1);
+    assert_eq!(
+        stat(&a, Stat::WantUnleasable),
+        0,
+        "a stripe descriptor is leasable"
+    );
+    let e = cached_over(&a, b"d", 8, &reads);
+    let values = a.lookup(&e).expect("a live entry");
+    let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+        values,
+        Arc::clone(&a),
+        e.clone(),
+    ));
+    let got = rt()
+        .block_on(snap.get(sd.clone()))
+        .expect("held, never a gap");
+    assert_eq!(got, Some(b"NVSTXSTR-descriptor".to_vec()));
+    // DENY: this process writes the descriptor
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached_over(&a, b"d", 5, &reads);
+    assert!(a.lookup(&e).is_some(), "served while held");
+    a.evict_written(std::slice::from_ref(&sd));
+    assert!(
+        a.lookup(&e).is_none(),
+        "a written descriptor is never served from the lease"
+    );
+    // DENY: another process writes it
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached_over(&a, b"d", 6, &reads);
+    let rr = revoke_row(
+        &row,
+        Some(&encode_row(&row, &[live(A, 6)]).expect("encodes")),
+        Some(B),
+    );
+    assert!(rr.wait, "B's write read A under its lock: B waits");
+    rt().block_on(settle(
+        Revoke {
+            written: vec![sd.clone()],
+            wait: true,
+            waited: Vec::new(),
+            unknown: false,
+        },
+        None,
+        WAIT,
+    ));
+    assert!(
+        a.lookup(&e).is_none(),
+        "a foreign descriptor write returned"
+    );
+}
+
 /// (b) the PUT's Dispatch view from a read lease (x86 profile, 10 Nov 2026); its exec reads are bed-only (§3.16 (g)).
 #[cfg(feature = "bed-config-source")]
 mod put_view {

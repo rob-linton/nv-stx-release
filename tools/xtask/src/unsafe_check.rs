@@ -583,9 +583,29 @@ mod tests {
             f.has("reaches nv-stx-nvidia, which has first-party unsafe"),
             "{f:?}"
         );
+        // S4.12 slice 2: CP-012 itself now carries an allowlisted unsafe module (its `cabi-export` export of
+        // nv-stx.ec.v1), which the audit counts by the crate's policy. Its off graph flags that, and only that
         let mut f = Findings::default();
         audit_core_only_unsafe(cp012, &off, &ws, &as_core, &mut f);
+        assert!(
+            f.has("reaches nv-stx-cp-012-ec, which has first-party unsafe"),
+            "{f:?}"
+        );
+        assert!(!f.has("reaches nv-stx-nvidia"), "{f:?}");
+        // the optional edge alone, with CP-012's own policy as it was (forbid): its off graph is clean
+        let mut forbid_ws = ws.clone();
+        if let Some(p) = forbid_ws.pkgs.get_mut(cp012) {
+            p.meta = Some(serde_json::json!({"unsafe-policy": "forbid", "unsafe-modules": []}));
+        }
+        let mut f = Findings::default();
+        audit_core_only_unsafe(cp012, &off, &forbid_ws, &as_core, &mut f);
         assert!(!f.has("INV-WS-09"), "{f:?}");
+        let mut f = Findings::default();
+        audit_core_only_unsafe(cp012, &on, &forbid_ws, &as_core, &mut f);
+        assert!(
+            f.has("reaches nv-stx-nvidia, which has first-party unsafe"),
+            "{f:?}"
+        );
 
         // PRESERVE on the real tree, through the real resolver
         let mut seen = Vec::new();

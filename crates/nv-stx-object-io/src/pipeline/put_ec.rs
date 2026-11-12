@@ -23,7 +23,7 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, SecurityDomainId};
 
 use super::super::drive_io::{DriveId, DynDriveIo};
-use super::super::ec::{EcPlain, EcPlan, EcRows, ParityCoder};
+use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, ParityCoder};
 use super::{
     GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob, answered_all,
     bind_store_scope, refuse,
@@ -146,7 +146,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// their pools' own threads, each job's receipts checked on their own (SEAM-04 INV-PF-11). A failed job fails the
     /// PUT; the others' records are orphans for the reclaimer, as an abandoned PUT's are.
     pub(super) async fn write_ec(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
-        let payloads = core::mem::take(&mut self.pending);
+        // S6.27: a copy-cut PUT's records arrive as their windows' parts; the parity computation needs each fragment as
+        // one buffer, so an erasure-coded PUT keeps the copy (a flat record is moved, never copied)
+        let payloads: Vec<Vec<u8>> = core::mem::take(&mut self.pending)
+            .into_iter()
+            .map(super::Payload::into_flat)
+            .collect();
         let rs = usize::try_from(self.record_size).map_err(|_| refuse(err::ERR_INTERNAL))?;
         let Self {
             ec,
@@ -168,28 +173,34 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if s.written.is_some() || !shaped || !receipts.is_empty() {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        let mut parity = vec![vec![0u8; rs]; m];
-        {
-            // the last data fragment zero-padded to rs for the computation only; it is written unpadded
-            let last = payloads.last().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-            let padded = (last.len() < rs).then(|| {
-                let mut v = vec![0u8; rs];
-                if let Some(head) = v.get_mut(..last.len()) {
-                    head.copy_from_slice(last);
-                }
-                v
-            });
-            let data: Vec<&[u8]> = payloads
-                .iter()
-                .enumerate()
-                .map(|(i, p)| match &padded {
-                    Some(v) if i.saturating_add(1) == k => v.as_slice(),
-                    _ => p.as_slice(),
-                })
-                .collect();
-            let mut out: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
-            s.coder.encode_into(s.k, s.m, &data, &mut out)?;
+        // the data records are lent to the coder and come back (S4.12 slice 2: no staging copy, SEAM-16 §3.19.4); the
+        // last data fragment is zero-padded to rs for the computation only (a copy of that one record when it is
+        // short), and is written unpadded
+        let mut payloads = payloads;
+        let last = payloads.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let (last_in, last_kept) = if last.len() < rs {
+            let mut v = vec![0u8; rs];
+            if let Some(head) = v.get_mut(..last.len()) {
+                head.copy_from_slice(&last);
+            }
+            (v.into_boxed_slice(), Some(last))
+        } else {
+            (last.into_boxed_slice(), None)
+        };
+        let mut inputs: Vec<Box<[u8]>> = Vec::with_capacity(k);
+        inputs.extend(payloads.into_iter().map(Vec::into_boxed_slice));
+        inputs.push(last_in);
+        let outputs: Vec<Box<[u8]>> = (0..m).map(|_| vec![0u8; rs].into_boxed_slice()).collect();
+        let back = s.coder.encode(s.k, s.m, CoderBufs { inputs, outputs })?;
+        if back.inputs.len() != k || back.outputs.len() != m {
+            return Err(refuse(err::ERR_INTERNAL));
         }
+        let mut data: Vec<Vec<u8>> = back.inputs.into_iter().map(Vec::from).collect();
+        if let (Some(kept), Some(slot)) = (last_kept, data.last_mut()) {
+            *slot = kept;
+        }
+        let parity: Vec<Vec<u8>> = back.outputs.into_iter().map(Vec::from).collect();
+        let payloads = data;
         let stripe_id = ids.ec_group_id()?;
         let rs64 = self_len(rs)?;
         let mut members = Vec::with_capacity(k.saturating_add(m));
@@ -218,6 +229,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 representation: RAW,
                 logical_length: u64::from(span),
                 payload,
+                parts: Vec::new(),
                 tlvs: vec![profile_context.clone()],
                 staging_lease: *staging_lease,
             });
