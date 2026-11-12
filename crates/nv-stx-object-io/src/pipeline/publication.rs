@@ -171,6 +171,8 @@ pub struct PublishRequest<'a> {
     /// S4.6 slice 2: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read
     /// ([`super::versioning`]); `None` serves only an unversioned bucket, as before.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
+    /// S4.6 Object Lock slice 2 step 2d: how G11 judges the bucket's default retention rule ([`RetentionJudgement`]).
+    pub retention: RetentionJudgement,
     /// S4.6 slice 3 (nv-stx5's ruling): the writer lock this PUT holds, from the token the storage kernel opened after
     /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
     /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
@@ -273,6 +275,27 @@ pub fn admit_job_row(
     let mut next = row.clone();
     next.output_generation = generation.as_bytes().to_vec();
     Ok(next)
+}
+
+/// How a publication's SEAM-05 G11 judges its bucket's default retention rule (S4.6 Object Lock slice 2 step 2d; owner
+/// rulings nv-stx-8c 7 and the reconciled D1 of 10 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionJudgement {
+    /// In every attempt, on the BucketRecord field 64 that attempt read (a configuration write committed before it is
+    /// seen there), with the time sample the caller took once before the transaction (`None`: unqualified, every
+    /// build today). A refusal fails the publication: nothing is written and the candidate is abandoned by its caller.
+    InTransaction(Option<super::versioning::QualifiedTime>),
+    /// A one-sync PUT answered before its publication: judged at its order stamp, on the permit view that admitted it
+    /// one-sync, which held no field 64 (lock-enabled buckets never take one-sync). Never re-judged after the answer: a
+    /// rule added after the stamp does not refuse an acknowledged PUT (nv-stx5's D1 condition: refusing it would lose it).
+    DecidedAtStamp,
+}
+
+impl Default for RetentionJudgement {
+    /// In the transaction, with no qualified time.
+    fn default() -> Self {
+        Self::InTransaction(None)
+    }
 }
 
 /// The writer lock a publication holds (S4.6 slice 3; SEAM-06 §3.9 rows 4-13): the opened token's fence (its counter,
@@ -1616,6 +1639,18 @@ async fn attempt<T: GuardedTxn + Send>(
             .as_ref()
             .map_or(Versioning::Unversioned as i32, |b| b.record.versioning),
     )?;
+    // SEAM-05 INV-IO-32: G11 (S4.6 Object Lock slice 2 step 2d, owner ruling nv-stx-8c 7(ii)), the bucket's default
+    // rule, judged on the field 64 this attempt read, before any write; a refusal rolls the attempt back and the caller
+    // abandons the candidate, never publishing it unprotected. SEAM-06 INV-LK-22 OD-LK-07: no qualified time, no rule
+    if let RetentionJudgement::InTransaction(now) = req.retention {
+        super::versioning::default_retention_gate(
+            req.versioning,
+            bucket
+                .as_ref()
+                .map_or(&[][..], |b| b.record.provider_attachment.as_slice()),
+            now,
+        )?;
+    }
     // WP-D2-05 slice 1 (SEAM-16 §3.18.2, INV-EXT-33): the job fence (and the caller's grant) is checked on the locked
     // job row inside this transaction, before the first write, and the row commits with the version or not at all
     if let (Some(job), Some(k), Some(g)) = (req.job, &job_key, &grant_key) {

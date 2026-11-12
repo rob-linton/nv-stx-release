@@ -91,8 +91,8 @@ fn ct_mgt_operation_record_preserve_accept_vectors_decode_and_encode_byte_for_by
             "{label}: the codec does not reproduce the reference bytes"
         );
     }
-    // 8: S1.7 PR-2 adds kind 2 (plugin_installation)
-    assert_eq!(all.len(), 8, "accept vectors read");
+    // 8: S1.7 PR-2 adds kind 2 (plugin_installation); 9: S2.2 task 7b adds kind 3 (service_upgrade)
+    assert_eq!(all.len(), 9, "accept vectors read");
     for label in [
         "running-rev1",
         "running-rev1-idempotency-key",
@@ -100,6 +100,7 @@ fn ct_mgt_operation_record_preserve_accept_vectors_decode_and_encode_byte_for_by
         "failed-rev2-error",
         "awaiting-reconciliation-rev2",
         "plugin-installation-running",
+        "service-upgrade-queued",
     ] {
         assert!(all.iter().any(|(l, _, _)| l == label), "{label} missing");
     }

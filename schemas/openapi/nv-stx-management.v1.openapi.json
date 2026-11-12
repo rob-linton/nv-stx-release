@@ -1180,7 +1180,10 @@
           "finished_at": { "format": "date-time", "type": "string" },
           "id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "initiated_by": { "type": "string" },
-          "kind": { "enum": ["upload_complete", "plugin_installation"], "type": "string" },
+          "kind": {
+            "enum": ["upload_complete", "plugin_installation", "service_upgrade"],
+            "type": "string"
+          },
           "origin": {
             "enum": ["http_node", "http_cluster", "local_socket", "console_channel", "recovery"],
             "type": "string"
@@ -1256,6 +1259,62 @@
           "type": { "type": "string" }
         },
         "required": ["type", "title", "status", "code"],
+        "type": "object"
+      },
+      "RecoveryBundleImport": {
+        "additionalProperties": false,
+        "description": "The bundle to verify: a digest the §3.14.2 uploads staged (a profile, or any other artifact alone).",
+        "properties": {
+          "staged_artifact_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" }
+        },
+        "required": ["staged_artifact_digest"],
+        "type": "object"
+      },
+      "RecoveryBundleImported": {
+        "additionalProperties": false,
+        "description": "Written after the verdict's audit record is durable. Nothing is installed, activated, staged or removed.",
+        "properties": {
+          "bundle": { "$ref": "#/components/schemas/RecoveryBundleVerdict" },
+          "checked_at": { "format": "date-time", "type": "string" },
+          "importable": {
+            "description": "true exactly when the bundle and every member are staged",
+            "type": "boolean"
+          },
+          "members": {
+            "description": "a profile's pins, in manifest order; empty for any other kind",
+            "items": { "$ref": "#/components/schemas/RecoveryBundleVerdict" },
+            "type": "array"
+          },
+          "node_id": { "type": "string" }
+        },
+        "required": ["node_id", "checked_at", "bundle", "members", "importable"],
+        "type": "object"
+      },
+      "RecoveryBundleVerdict": {
+        "additionalProperties": false,
+        "description": "One artifact of a bundle. kind, name and version are the staged record's, or the pin's when nothing is staged at the digest.",
+        "properties": {
+          "artifact_digest": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+          "kind": { "type": "string" },
+          "name": { "type": "string" },
+          "verdict": {
+            "description": "staged: served, eligible at the node's mode and epoch now, its kept manifest matching its digest and (when signed) a signer the trust policy in force still admits for its kind, unrevoked; otherwise the first check that failed",
+            "enum": [
+              "staged",
+              "not_staged",
+              "dev_only_ineligible",
+              "untrusted",
+              "manifest_unreadable",
+              "pin_mismatch"
+            ],
+            "type": "string"
+          },
+          "version": {
+            "description": "empty when nothing is staged at the digest",
+            "type": "string"
+          }
+        },
+        "required": ["artifact_digest", "kind", "name", "version", "verdict"],
         "type": "object"
       },
       "RecoveryChallenge": {
@@ -1977,6 +2036,71 @@
           }
         },
         "required": ["tenant_id", "namespace_id", "bucket"],
+        "type": "object"
+      },
+      "ServiceUpgradePlanRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and only native-dependency is served (SEAM-19 joint ruling of 12 November 2026)",
+        "properties": {
+          "artifact_kind": {
+            "enum": [
+              "core",
+              "data-service",
+              "kms-service",
+              "management-service",
+              "provider",
+              "plugin",
+              "native-dependency",
+              "third-party-runtime",
+              "profile"
+            ],
+            "type": "string"
+          },
+          "staged_artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" }
+        },
+        "required": ["artifact_kind", "staged_artifact_digest"],
+        "type": "object"
+      },
+      "ServiceUpgradeView": {
+        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state",
+        "properties": {
+          "failure": { "$ref": "#/components/schemas/Problem" },
+          "installed_path": { "type": "string" },
+          "provenance_status": { "type": "string" },
+          "release": {
+            "additionalProperties": false,
+            "properties": {
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+              "name": { "type": "string" },
+              "release_id": { "type": "string" }
+            },
+            "required": ["name", "release_id", "artifact_digest"],
+            "type": "object"
+          },
+          "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
+          "signature_status": { "type": "string" },
+          "state": { "enum": ["planned", "installing", "installed", "failed"], "type": "string" },
+          "upgrade_id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": [
+          "id",
+          "kind",
+          "parents",
+          "authority_scope",
+          "authority_id",
+          "revision",
+          "lifecycle_state",
+          "created_at",
+          "updated_at",
+          "links",
+          "permitted_actions",
+          "upgrade_id",
+          "request",
+          "state",
+          "release",
+          "signature_status",
+          "provenance_status"
+        ],
         "type": "object"
       },
       "SessionView": {
@@ -4362,6 +4486,199 @@
         "x-nv-stx-channel-group": { "code": 2, "name": "packages" },
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/service-upgrades": {
+      "get": {
+        "operationId": "system.service_upgrades.list",
+        "responses": {
+          "200": { "description": "Service upgrades" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The node's role and provider upgrades of staged data-service, kms-service, management-service, native-dependency, third-party-runtime and profile artifacts (SEAM-17 §3.12, §3.14.2; SEAM-19 §3.19). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "D1"
+      },
+      "post": {
+        "operationId": "system.service_upgrades.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ServiceUpgradeView" } }
+            },
+            "description": "Planned (or the replay of the same key and body)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Plan the install of a staged, verified native-dependency artifact (SEAM-17 §3.12; SEAM-19 §3.19, joint ruling of 12 November 2026: InstallRelease only, the result is installed, never activated; S2.2 task 7b). artifact_kind must be native-dependency: core, plugin and provider are 422 MGT_FIELD_INVALID on artifact_kind (they have their own routes), and data-service, kms-service, management-service, third-party-runtime and profile are 501 ERR_UNSUPPORTED. A digest that is not a served staged native-dependency is 422 on staged_artifact_digest; a development artifact outside its epoch is DEP_DEV_ONLY_ARTIFACT. One host-journal batch of the service_upgrade operation (0x0040, queued), its Idempotency-Key record (0x0042) and its dep.upgrade.planned audit record (action 85). Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/service-upgrades/{upgrade_id}": {
+      "get": {
+        "operationId": "system.service_upgrades.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ServiceUpgradeView" } }
+            },
+            "description": "Service upgrade"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A native-dependency service upgrade's state (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): planned, installing (InstallRelease asked for, outcome not yet journalled), installed (with installed_path, /var/lib/nv-stx/releases/native-deps/<name>/<release_id>) or failed (with the helper's code); never activated, a dependent provider binds the release at its own ActivateGeneration. The ETag is the operation's revision. An unknown or malformed ID is the concealed 404",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/service-upgrades/{upgrade_id}/cancel": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.service_upgrades.cancel",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": { "description": "Cancelled" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Cancel a role or provider upgrade before its unsafe boundary (SEAM-17 §3.12, §3.15's rule). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.cancel",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "D1"
+      }
+    },
+    "/v1/system/service-upgrades/{upgrade_id}/start": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.service_upgrades.start",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ServiceUpgradeView" } }
+            },
+            "description": "Started (or the replay of the same key)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Start a planned native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19 steps 1 and 4's InstallRelease; S2.2 task 7b). No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE; a development epoch other than the plan's is DEP_MODE_EPOCH_STALE. One host-journal batch of the operation's running revision, its Idempotency-Key record and its dep.upgrade.started audit record (action 86), then one helper InstallRelease; its outcome is journalled as installed or failed. A restart re-asks an unsettled one (InstallRelease verifies an installed tree and never overwrites it)",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.start",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin"],

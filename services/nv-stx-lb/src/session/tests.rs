@@ -837,6 +837,9 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::META_LIST_VERSIONS)
             // S4.6 slice 3c: bit 22, so a DELETE naming a version goes out only to a storage that offers it too
             .with(Feature::EXEC_DELETE_VERSION)
+            // S4.6 Object Lock slice 2: bit 23, so a lock-enabled create or ops 8/9 go out only to a storage
+            // offering it too
+            .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)

@@ -382,6 +382,12 @@ impl OwnerOnlyEvaluator {
         // changes the bucket's SEAM-21 limits
         "nvstx:GetBucketLimits",
         "nvstx:PutBucketLimits",
+        // S4.6 Object Lock slice 2 step 2c (AWS: the bucket owner's): the bucket's Object Lock configuration, written
+        // and read on the bucket target; the version-lifecycle provider decides the change and storage answers 501
+        // with none installed. Moved here from `OBJECT_LOCK_ACTIONS` (judgement call: no SEAM-14 owner ruling names
+        // these two; the §3.10 rows follow in the docs PR)
+        "s3:PutBucketObjectLockConfiguration",
+        "s3:GetBucketObjectLockConfiguration",
     ];
 
     /// The closed list of object-scoped data actions an owner may take on objects in their own bucket (target
@@ -419,15 +425,13 @@ impl OwnerOnlyEvaluator {
         "s3:GetObjectRetention",
     ];
 
-    /// The Object Lock actions not yet served (S4.6 Object Lock slice 1 moved the legal-hold pair, and slice 2 the
-    /// retention pair, to [`Self::OWNER_OBJECT_ACTIONS`]). They are on neither owner list. Object Lock is the
+    /// The Object Lock actions not yet served: none since S4.6 Object Lock slice 2 (slice 1 moved the legal-hold pair,
+    /// slice 2 the retention pair, to [`Self::OWNER_OBJECT_ACTIONS`], and the bucket configuration pair to
+    /// [`Self::OWNER_BUCKET_ACTIONS`]). An action listed here is on neither owner list: Object Lock is the
     /// versioning/lock provider's (operator answer 13:3x, 3 November 2026), so with no such provider the request
-    /// pipeline answers 501 `ERR_FEATURE_NOT_INSTALLED` before authorization, and this evaluator denies them if asked
+    /// pipeline answers 501 `ERR_FEATURE_NOT_INSTALLED` before authorization, and this evaluator denies it if asked
     /// (§3.11.1 rule 2).
-    pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] = &[
-        "s3:PutBucketObjectLockConfiguration",
-        "s3:GetBucketObjectLockConfiguration",
-    ];
+    pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] = &[];
 
     /// The guard pairs this evaluator consumes for `req`, taken from `snap.guards` (SEAM-14 §3.12):
     /// - the namespace policy stripe the snapshot holds;

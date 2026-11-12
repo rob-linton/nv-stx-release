@@ -497,6 +497,11 @@ impl DerivedSink {
         let req = PublishRequest {
             ctx: &ctx,
             put: &put,
+            // S4.6 OL2 2d, the publication's G11: a derived output is judged in its transaction like a PUT, with no
+            // qualified time, so a bucket default retention rule refuses it (fail closed), never publishing it unprotected
+            retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
+                None,
+            ),
             verdict: &verdict,
             commit_id,
             manifest_id,

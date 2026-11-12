@@ -668,6 +668,10 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
         op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
         op::PUT_BUCKET_VERSIONING => (true, "s3:PutBucketVersioning"),
+        // S4.6 Object Lock slice 2: the bucket's Object Lock configuration, written and read on its bucket. The read is
+        // a kind 13 token too (Admin access): only storage reads field 64, so the lb dispatches it like the write
+        op::PUT_OBJECT_LOCK_CONFIGURATION => (true, "s3:PutBucketObjectLockConfiguration"),
+        op::GET_OBJECT_LOCK_CONFIGURATION => (true, "s3:GetBucketObjectLockConfiguration"),
         // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): a destination grant acts on its bucket, owner only
         op::CREATE_DESTINATION_GRANT => (true, "nvstx:CreateDestinationGrant"),
         op::REVOKE_DESTINATION_GRANT => (true, "nvstx:RevokeDestinationGrant"),

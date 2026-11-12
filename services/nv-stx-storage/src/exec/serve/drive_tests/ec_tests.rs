@@ -237,6 +237,7 @@ async fn put_with(
             versioning: None,
             writer: None,
             quota: None,
+            retention: Default::default(),
             ec: ready.ec(),
         },
     )

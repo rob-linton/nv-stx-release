@@ -358,6 +358,8 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
         op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
         op::PUT_BUCKET_VERSIONING => "s3:PutBucketVersioning",
+        op::PUT_OBJECT_LOCK_CONFIGURATION => "s3:PutBucketObjectLockConfiguration",
+        op::GET_OBJECT_LOCK_CONFIGURATION => "s3:GetBucketObjectLockConfiguration",
         op::CREATE_DESTINATION_GRANT => "nvstx:CreateDestinationGrant",
         op::REVOKE_DESTINATION_GRANT => "nvstx:RevokeDestinationGrant",
         op::GET_BUCKET_LIMITS => "nvstx:GetBucketLimits",
@@ -3232,6 +3234,15 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
         // S4.6 slice 1: the versioning write acts on the bucket too
         (op::PUT_BUCKET_VERSIONING, "s3:PutBucketVersioning"),
+        // S4.6 Object Lock slice 2: the configuration's write and read act on the bucket too
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION,
+            "s3:PutBucketObjectLockConfiguration",
+        ),
+        (
+            op::GET_OBJECT_LOCK_CONFIGURATION,
+            "s3:GetBucketObjectLockConfiguration",
+        ),
         // WP-D2-05 task 2 PR-2: so do the two destination-grant writes, so neither acceptance issues for the other
         (op::CREATE_DESTINATION_GRANT, "nvstx:CreateDestinationGrant"),
         (op::REVOKE_DESTINATION_GRANT, "nvstx:RevokeDestinationGrant"),
@@ -3537,6 +3548,66 @@ fn ct_auz_68_bucket_limits_issue_only_on_their_bucket() {
             );
         }
         // the paired PRESERVE on the same fixture
+        let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
+        assert!(!t.token().is_empty());
+    }
+}
+
+/// S4.6 Object Lock slice 2 step 2c, CT-AUZ-68: the kernel's Object Lock configuration codes are SEAM-07's 40 and 41
+/// (`S3OperationId` through the dev-dependency) and nv-stx-metadata's `BucketAdmin` operations. ALLOW: each issues a
+/// kind 13 token on the bucket target from a context naming its bucket, with its own acceptance. DENY, on the same
+/// fixtures: a context naming no bucket, a request carrying a name, and Write access instead of Admin.
+#[test]
+fn ct_auz_68_object_lock_configuration_issues_only_on_its_bucket() {
+    use nv_stx_metadata::authority::{
+        OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_OBJECT_LOCK_CONFIGURATION,
+    };
+    assert_eq!(
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION.0,
+            op::GET_OBJECT_LOCK_CONFIGURATION.0
+        ),
+        (
+            S3OperationId::PutObjectLockConfiguration.code(),
+            S3OperationId::GetObjectLockConfiguration.code()
+        )
+    );
+    assert_eq!(
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION,
+            op::GET_OBJECT_LOCK_CONFIGURATION
+        ),
+        (
+            OP_PUT_OBJECT_LOCK_CONFIGURATION,
+            OP_GET_OBJECT_LOCK_CONFIGURATION
+        )
+    );
+    assert_eq!(op::PUT_OBJECT_LOCK_CONFIGURATION.0, 40);
+    assert_eq!(op::GET_OBJECT_LOCK_CONFIGURATION.0, 41);
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    for operation in [
+        op::PUT_OBJECT_LOCK_CONFIGURATION,
+        op::GET_OBJECT_LOCK_CONFIGURATION,
+    ] {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)));
+        let acc = accepted_for(&ctx, &guards());
+        let unbucketed = create_ctx(NS, operation, AccessClass::Admin, false);
+        refuse(
+            issue_delete(&unbucketed, &accepted_for(&unbucketed, &ns_guards()), b""),
+            "an Object Lock configuration context naming no bucket",
+        );
+        refuse(
+            issue_delete(&ctx, &acc, b"new-bucket"),
+            "an Object Lock configuration request carrying a name",
+        );
+        let write = create_ctx(NS, operation, AccessClass::Write, true);
+        refuse(
+            issue_delete(&write, &accepted_for(&write, &guards()), b""),
+            "Write access instead of Admin",
+        );
         let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
         assert!(!t.token().is_empty());
     }

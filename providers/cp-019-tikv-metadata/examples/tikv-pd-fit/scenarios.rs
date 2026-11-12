@@ -1275,6 +1275,7 @@ async fn s23_fenced_read_with_locks(
         bucket_policy_generation: 7,
         state: state as i32,
         context: context.clone(),
+        provider_attachment: Vec::new(),
     };
     let bk = BucketRecordKey { bucket }.encode(&s).map_err(code)?;
     put_owned(raw, &owner, bk.clone(), &record(BucketState::Active)).await?;
@@ -6009,6 +6010,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             bucket_policy_generation: 7,
             state: BucketState::Active as i32,
             context: ctx.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     )
     .await?;
@@ -6337,6 +6339,7 @@ async fn s13_exec_reads(auth: &TikvAuthority, raw: &TransactionClient) -> Result
             bucket_policy_generation: 7,
             state: state as i32,
             context: ctx(b)?.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         })
     };
     let stripe0 = |s: &NamespaceScope| {
@@ -7715,6 +7718,7 @@ async fn s34_size_index_search(
             bucket_policy_generation: 7,
             state: BucketState::Active as i32,
             context: ctx.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     )
     .await?;

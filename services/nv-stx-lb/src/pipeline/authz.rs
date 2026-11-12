@@ -73,6 +73,11 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::GetBucketVersioning => Some("s3:GetBucketVersioning"),
         // S4.6 slice 1 (SEAM-14 §3.10, AWS): likewise, the bucket's owner only; the provider then decides the change
         S3OperationId::PutBucketVersioning => Some("s3:PutBucketVersioning"),
+        // S4.6 Object Lock slice 2 (AWS action names): on the bucket target, the bucket's owner only
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); the provider then decides the change on storage. Their rows
+        // in SEAM-14 §3.10 are owed in nv-stx's docs PR
+        S3OperationId::PutObjectLockConfiguration => Some("s3:PutBucketObjectLockConfiguration"),
+        S3OperationId::GetObjectLockConfiguration => Some("s3:GetBucketObjectLockConfiguration"),
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
@@ -173,6 +178,8 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::RevokeDestinationGrant
             | S3OperationId::GetBucketLimits
             | S3OperationId::PutBucketLimits
+            | S3OperationId::PutObjectLockConfiguration
+            | S3OperationId::GetObjectLockConfiguration
     )
 }
 
