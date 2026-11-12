@@ -293,6 +293,13 @@ pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
 /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
 /// write, which the versioning provider admits.
 pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
+/// SEAM-07 §3.9 `PutObjectLockConfiguration` (40; S4.6 Object Lock slice 2): the operation a `BucketAdmin` scope
+/// carries for a write of BucketRecord field 64, which the version-lifecycle provider admits and encodes. Equal to the
+/// kernel's `op::PUT_OBJECT_LOCK_CONFIGURATION`.
+pub const OP_PUT_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(40);
+/// SEAM-07 §3.9 `GetObjectLockConfiguration` (41): the operation a `BucketAdmin` scope carries for the read of field 64
+/// (no write).
+pub const OP_GET_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(41);
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `CreateDestinationGrant` (56; `POST
 /// /{bucket}?x-nv-stx-destination-grants`): the operation a `BucketAdmin` scope carries for a DestinationGrant `0x44`
 /// create. Equal to the kernel's `op::CREATE_DESTINATION_GRANT`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
@@ -429,7 +436,8 @@ impl MetadataScope {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
         // context (create, delete, the two policy writes, the versioning write, the two destination-grant writes and,
-        // slice 1 of SEAM-21, the bucket-limits read and write); any other operation's context never opens one
+        // slice 1 of SEAM-21, the bucket-limits read and write, and S4.6 Object Lock slice 2, the Object Lock
+        // configuration's write and read); any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
@@ -440,6 +448,8 @@ impl MetadataScope {
             OP_REVOKE_DESTINATION_GRANT,
             OP_GET_BUCKET_LIMITS,
             OP_PUT_BUCKET_LIMITS,
+            OP_PUT_OBJECT_LOCK_CONFIGURATION,
+            OP_GET_OBJECT_LOCK_CONFIGURATION,
         ]
         .contains(&op)
         {
@@ -1300,6 +1310,53 @@ impl Record for RecordOwner {
             }
             .encode_in(ns)?,
         ))
+    }
+}
+
+/// StripeDescriptor family tag (§3.4.4 `0x25`).
+#[cfg(feature = "ec-provisional")]
+pub const FAMILY_STRIPE_DESCRIPTOR: u8 = 0x25;
+
+/// StripeDescriptor `0x25` key (§3.4.4): `0x25 ‖ stripe_id`, plain (S4.12 slice 1, cargo feature `ec-provisional`;
+/// OD-PF-14 provisional). The stripe ID is a SEAM-02 `EcGroupId`.
+#[cfg(feature = "ec-provisional")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripeDescriptorKey {
+    pub stripe: nv_stx_types::id::EcGroupId,
+}
+
+#[cfg(feature = "ec-provisional")]
+impl ReadSetKey for StripeDescriptorKey {
+    const FAMILY: u8 = FAMILY_STRIPE_DESCRIPTOR;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.stripe.as_bytes())?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ec-provisional")]
+read_set_key!(StripeDescriptorKey);
+
+#[cfg(feature = "ec-provisional")]
+impl Record for crate::records::record_directory::StripeDescriptorBody {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_STRIPE_DESCRIPTOR;
+    const SCHEMA_ID: u16 = crate::records::record_directory::STRIPE_DESCRIPTOR_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::record_directory::STRIPE_DESCRIPTOR_FORMAT_V1;
+    type Key = StripeDescriptorKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-38: the SEAM-04 descriptor bytes verbatim; MD never re-encodes them (§3.6.3 StripeDescriptor)
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::STRIPE_DESCRIPTOR_FORMAT_V1,
+        )?;
+        Ok(crate::records::record_directory::StripeDescriptorBody::new(
+            body.to_vec(),
+        )?)
     }
 }
 
@@ -4561,6 +4618,12 @@ snapshot_record!(
     RecordDirectoryEntry,
     object_tags::ObjectTags,
 );
+
+// S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
+// stripe's descriptor in the same snapshot as the record's directory entry (SEAM-05 INV-IO-28), to rebuild a lost
+// fragment from the others
+#[cfg(feature = "ec-provisional")]
+snapshot_record!(crate::records::record_directory::StripeDescriptorBody);
 
 /// §3.7b: the key bytes of `k` under `scope`, for a read snapshot. Every implementor of [`ReadSnapshot::get`] builds its
 /// key here, so the store is never asked for a key outside the snapshot's own scope.

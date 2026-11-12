@@ -1312,6 +1312,111 @@
           "readiness": { "type": "object", "description": "The GET /v1/readiness body, re-evaluated after the resume" }
         }
       },
+      "RecoveryBundleImport": {
+        "type": "object",
+        "description": "The bundle to verify: a digest the §3.14.2 uploads staged (a profile, or any other artifact alone).",
+        "additionalProperties": false,
+        "required": ["staged_artifact_digest"],
+        "properties": {
+          "staged_artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "RecoveryBundleVerdict": {
+        "type": "object",
+        "description": "One artifact of a bundle. kind, name and version are the staged record's, or the pin's when nothing is staged at the digest.",
+        "additionalProperties": false,
+        "required": ["artifact_digest", "kind", "name", "version", "verdict"],
+        "properties": {
+          "artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "kind": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "type": "string", "description": "empty when nothing is staged at the digest" },
+          "verdict": {
+            "type": "string",
+            "enum": ["staged", "not_staged", "dev_only_ineligible", "untrusted", "manifest_unreadable", "pin_mismatch"],
+            "description": "staged: served, eligible at the node's mode and epoch now, its kept manifest matching its digest and (when signed) a signer the trust policy in force still admits for its kind, unrevoked; otherwise the first check that failed"
+          }
+        }
+      },
+      "RecoveryBundleImported": {
+        "type": "object",
+        "description": "Written after the verdict's audit record is durable. Nothing is installed, activated, staged or removed.",
+        "additionalProperties": false,
+        "required": ["node_id", "checked_at", "bundle", "members", "importable"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "checked_at": { "type": "string", "format": "date-time" },
+          "bundle": { "$ref": "#/components/schemas/RecoveryBundleVerdict" },
+          "members": {
+            "type": "array",
+            "description": "a profile's pins, in manifest order; empty for any other kind",
+            "items": { "$ref": "#/components/schemas/RecoveryBundleVerdict" }
+          },
+          "importable": { "type": "boolean", "description": "true exactly when the bundle and every member are staged" }
+        }
+      },
+      "RecoveryJournalRebuild": {
+        "type": "object",
+        "description": "apply false reports what a rebuild would keep and cut (Phase A only, nothing written); apply true rebuilds a journal that is read-only after an I/O error in place.",
+        "additionalProperties": false,
+        "required": ["apply"],
+        "properties": {
+          "apply": { "type": "boolean" }
+        }
+      },
+      "RecoveryJournalRebuildReport": {
+        "type": "object",
+        "description": "Written after the rebuild's audit record (kind 0x00070010) is durable when one ran. A restart of nv-stx-agent is the documented first remedy; this route is the in-place alternative. No key bytes, token, nonce or file path.",
+        "additionalProperties": false,
+        "required": ["node_id", "checked_at", "applied", "outcome", "reason", "journal", "dropped", "preserved", "remedy"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "checked_at": { "type": "string", "format": "date-time" },
+          "applied": { "type": "boolean", "description": "this request rebuilt the journal" },
+          "outcome": { "type": "string", "enum": ["not_needed", "rebuildable", "rebuilt", "not_rebuildable"] },
+          "reason": {
+            "type": ["string", "null"],
+            "description": "set exactly when outcome is not_needed or not_rebuildable: journal_writable, damaged, unacknowledged_frames_durable, compaction_pending, audit_floor or unreadable"
+          },
+          "journal": {
+            "type": "object",
+            "description": "after the rebuild when one ran, else now",
+            "additionalProperties": false,
+            "required": ["writable", "read_only_reason", "open_rule", "snapshot_seq", "last_seq", "records"],
+            "properties": {
+              "writable": { "type": "boolean" },
+              "read_only_reason": { "type": ["string", "null"], "description": "null while writable" },
+              "open_rule": { "type": ["string", "null"], "description": "the open rule Phase A picked (0, 1, 1b, 2, 3, 4 or 5); null when the files were not read" },
+              "snapshot_seq": { "type": "string", "description": "a decimal string; 0 without a snapshot" },
+              "last_seq": { "type": "string", "description": "a decimal string: the last acknowledged seq" },
+              "records": { "type": "string", "description": "a decimal string: the acknowledged frames kept" }
+            }
+          },
+          "dropped": {
+            "type": "object",
+            "description": "what the rebuild cuts (dry run) or cut (apply): never an acknowledged frame",
+            "additionalProperties": false,
+            "required": ["truncated_bytes", "unacknowledged_frames", "temporary_files"],
+            "properties": {
+              "truncated_bytes": { "type": "string", "description": "a decimal string: the unacknowledged tail cut back to the last acknowledged frame boundary" },
+              "unacknowledged_frames": { "type": "string", "description": "a decimal string: the whole frames that tail holds" },
+              "temporary_files": { "type": "string", "description": "a decimal string: temporary files of a failed segment roll" }
+            }
+          },
+          "preserved": {
+            "type": "object",
+            "description": "never changed by a rebuild",
+            "additionalProperties": false,
+            "required": ["node_id", "floors_seq", "recovery_policy_generation"],
+            "properties": {
+              "node_id": { "type": "string" },
+              "floors_seq": { "type": ["string", "null"], "description": "the seq of the last 0x8013 frame; null before activation" },
+              "recovery_policy_generation": { "type": ["string", "null"], "description": "null when no policy is set" }
+            }
+          },
+          "remedy": { "type": "string", "description": "A restart of nv-stx-agent is the documented first remedy for a read-only host journal; this route is the in-place alternative." }
+        }
+      },
       "RecoveryEvidence": {
         "type": "object",
         "description": "Each section is {available: true, value} when its source was read, else {available: false, reason}; never empty or missing, and the route answers 200 when some sources fail. No section carries key bytes, a token, a nonce, a seal or a file path.",

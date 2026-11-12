@@ -227,12 +227,16 @@ message PrincipalTarget {
 message BucketTarget {
   uint32 op = 1;                              // BucketOp: 1 CREATE, 2 DELETE, 3 PUT_POLICY, 4 DELETE_POLICY,
                                               // 5 PUT_VERSIONING, 6 CREATE_GRANT, 7 REVOKE_GRANT, 8 GET_LIMITS,
-                                              // 9 PUT_LIMITS; others refused
+                                              // 9 PUT_LIMITS, 10 PUT_LOCK_CONFIG, 11 GET_LOCK_CONFIG; others refused
   bytes name = 2;                             // CREATE: the bucket name, 3..=63 bytes exactly as signed; empty otherwise
   bytes bucket = 3;                           // every op but CREATE: 16-byte BucketId; empty for CREATE
   bytes document = 4;                         // PUT_POLICY: the SEAM-14 §3.13 document, 1..=20,480 bytes;
                                               // PUT_VERSIONING: 1 byte, 2 Enabled or 3 Suspended;
-                                              // PUT_LIMITS: the SEAM-21 JSON change, 1..=4,096 bytes; empty otherwise
+                                              // PUT_LIMITS: the SEAM-21 JSON change, 1..=4,096 bytes;
+                                              // S4.6 Object Lock slice 2 (the Dispatch's op is S3OperationId 40 or
+                                              // 41): PUT_LOCK_CONFIG: 6 bytes, mode u8 (0 no rule, 1 GOVERNANCE,
+                                              // 2 COMPLIANCE), unit u8 (0 no rule, 1 Days, 2 Years), amount u32 BE
+                                              // (0 no rule, else >= 1); empty otherwise
   // WP-D2-05 task 2 PR-2 (pilot; the SEAM-08 §3.10 rows are owed in lane nv-stx's docs PR): the destination-grant
   // writes of SEAM-14 §3.16. The Dispatch's op is S3OperationId 56 (CREATE_GRANT) or 57 (REVOKE_GRANT).
   bytes release_digest = 5;                   // CREATE_GRANT: the extension release's 32-byte digest; empty otherwise
@@ -241,6 +245,11 @@ message BucketTarget {
   // Dispatch's op is S3OperationId 63 (GET_LIMITS) or 64 (PUT_LIMITS).
   uint64 expected_generation = 7;             // PUT_LIMITS: the If-Match generation ("lim-<n>"; 0: no document yet);
                                               // 0 for every other op
+  // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026; append-only): CREATE only,
+  // S3 x-amz-bucket-object-lock-enabled: true. Storage creates the bucket versioning Enabled with the provider's
+  // configuration in the create transaction. Set on any other op it is refused (PROTOCOL_VIOLATION). Sent only on a
+  // session that negotiated feature bit 23 exec.object-lock-config.
+  bool object_lock_enabled = 8;
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot
@@ -476,6 +485,8 @@ message BucketDone {
                                               // commit_id (a read commits nothing); empty for every other op
   uint64 limits_generation = 5;               // GET_LIMITS: the document's generation (0: none); PUT_LIMITS: the new
                                               // generation; 0 for every other op
+  bytes object_lock = 6;                      // S4.6 Object Lock slice 2: GET_LOCK_CONFIG's answer, the 6-byte form
+                                              // of BucketTarget.document; empty for every other op
 }
 
 message PartStaged {

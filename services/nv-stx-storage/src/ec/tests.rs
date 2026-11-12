@@ -1,0 +1,318 @@
+//! S4.12 slice 1: the `ec_layout` rules, the start's refusal without an injected coder, and the test-only parity coder
+//! the storage tests inject (no CP-012 edge: the XO's zero-plugin core). The coder's oracle is CP-012's golden file,
+//! `schemas/records/fixtures/ext/cp-012/gf256-rs-records.v1.txt`, written by the independent
+//! `tools/fixture-ref/cp012_ref.py` and read here from disk.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::sync::Arc;
+
+use nv_stx_errors::{NvStxError, err};
+use nv_stx_object_io::pipeline::ec::ParityCoder;
+
+use super::{EcLayout, at_start, parse_layout};
+
+/// GF(2^8)/0x11D multiplication, carry-less with reduction (test code only; shares nothing with CP-012's tables).
+fn gmul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    while b != 0 {
+        if b & 1 != 0 {
+            p ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1D;
+        }
+        b >>= 1;
+    }
+    p
+}
+
+/// a⁻¹ = a^254 for a ≠ 0.
+fn ginv(a: u8) -> u8 {
+    let (mut r, mut base, mut e) = (1u8, a, 254u32);
+    while e > 0 {
+        if e & 1 == 1 {
+            r = gmul(r, base);
+        }
+        base = gmul(base, base);
+        e >>= 1;
+    }
+    r
+}
+
+/// The test-only coder: software Cauchy over GF(2^8)/0x11D, `c_ij = 1 / ((k + i) ^ j)`, scheme 0x8001 v1. Test code
+/// only, never a product path.
+pub(crate) struct TestCauchy;
+
+fn bad() -> NvStxError {
+    NvStxError::builder(err::ERR_INTERNAL).build()
+}
+
+impl TestCauchy {
+    /// Row `r` of the generator `[I_k; P]`.
+    fn row(k: u8, r: usize) -> Vec<u8> {
+        let k_us = usize::from(k);
+        if r < k_us {
+            (0..k_us).map(|c| u8::from(c == r)).collect()
+        } else {
+            let x = k + u8::try_from(r - k_us).unwrap();
+            (0..k).map(|y| ginv(x ^ y)).collect()
+        }
+    }
+}
+
+impl ParityCoder for TestCauchy {
+    fn scheme(&self) -> (u16, u16) {
+        (0x8001, 1)
+    }
+
+    fn encode_into(
+        &self,
+        k: u8,
+        m: u8,
+        data: &[&[u8]],
+        parity: &mut [&mut [u8]],
+    ) -> Result<(), NvStxError> {
+        let len = data.first().map(|d| d.len()).ok_or_else(bad)?;
+        if data.len() != usize::from(k)
+            || parity.len() != usize::from(m)
+            || data.iter().any(|d| d.len() != len)
+            || parity.iter().any(|p| p.len() != len)
+        {
+            return Err(bad());
+        }
+        for (i, p) in parity.iter_mut().enumerate() {
+            let row = Self::row(k, usize::from(k) + i);
+            for (t, b) in p.iter_mut().enumerate() {
+                *b = row
+                    .iter()
+                    .zip(data)
+                    .fold(0u8, |acc, (c, d)| acc ^ gmul(*c, d[t]));
+            }
+        }
+        Ok(())
+    }
+
+    fn reconstruct_into(
+        &self,
+        k: u8,
+        m: u8,
+        fragments: &[Option<&[u8]>],
+        out: &mut [&mut [u8]],
+    ) -> Result<(), NvStxError> {
+        let k_us = usize::from(k);
+        if fragments.len() != k_us + usize::from(m) || out.len() != k_us {
+            return Err(bad());
+        }
+        let chosen: Vec<(usize, &[u8])> = fragments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.map(|b| (i, b)))
+            .take(k_us)
+            .collect();
+        if chosen.len() < k_us {
+            return Err(bad());
+        }
+        let len = chosen[0].1.len();
+        if chosen.iter().any(|(_, f)| f.len() != len) || out.iter().any(|o| o.len() != len) {
+            return Err(bad());
+        }
+        // Gauss-Jordan over GF(2^8) on [A | I], A the chosen generator rows
+        let mut a: Vec<Vec<u8>> = chosen.iter().map(|(r, _)| Self::row(k, *r)).collect();
+        let mut inv: Vec<Vec<u8>> = (0..k_us)
+            .map(|i| (0..k_us).map(|j| u8::from(i == j)).collect())
+            .collect();
+        for col in 0..k_us {
+            let p = (col..k_us).find(|&r| a[r][col] != 0).ok_or_else(bad)?;
+            a.swap(col, p);
+            inv.swap(col, p);
+            let s = ginv(a[col][col]);
+            for c in 0..k_us {
+                a[col][c] = gmul(a[col][c], s);
+                inv[col][c] = gmul(inv[col][c], s);
+            }
+            for r in 0..k_us {
+                let f = a[r][col];
+                if r != col && f != 0 {
+                    for c in 0..k_us {
+                        a[r][c] ^= gmul(f, a[col][c]);
+                        inv[r][c] ^= gmul(f, inv[col][c]);
+                    }
+                }
+            }
+        }
+        for (j, o) in out.iter_mut().enumerate() {
+            for (t, b) in o.iter_mut().enumerate() {
+                *b = chosen
+                    .iter()
+                    .enumerate()
+                    .fold(0u8, |acc, (i, (_, f))| acc ^ gmul(inv[j][i], f[t]));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The test coder as the storage tests inject it.
+pub(crate) fn test_coder() -> Arc<dyn ParityCoder> {
+    Arc::new(TestCauchy)
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// The independent oracle: every Cauchy case of CP-012's golden file, read from disk. The test coder computes each
+/// case's parity byte for byte, and rebuilds the data from the last k fragments (every data fragment lost that m allows).
+#[test]
+fn the_test_coder_matches_the_cp012_golden_cauchy_cases() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/records/fixtures/ext/cp-012/gf256-rs-records.v1.txt");
+    let text = std::fs::read_to_string(&path).expect("the CP-012 fixture");
+    let mut seen = Vec::new();
+    for block in text.split("\n\n") {
+        let fields: Vec<(&str, &str)> = block
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .filter_map(|l| l.split_once(" = "))
+            .collect();
+        let get = |n: &str| fields.iter().find(|(k, _)| *k == n).map(|f| f.1);
+        let Some(case) = get("case") else { continue };
+        if !(case.starts_with("cauchy-") || case == "one-byte-4+2" || case == "page-4+2") {
+            continue;
+        }
+        let k: u8 = get("k").unwrap().parse().unwrap();
+        let m: u8 = get("m").unwrap().parse().unwrap();
+        let data: Vec<Vec<u8>> = get("data").unwrap().split(',').map(unhex).collect();
+        let want: Vec<Vec<u8>> = get("parity").unwrap().split(',').map(unhex).collect();
+        // the fixture's coefficient line is the test coder's matrix
+        let coefficients: Vec<u8> = get("coefficients")
+            .unwrap()
+            .split(',')
+            .flat_map(unhex)
+            .collect();
+        let rows: Vec<u8> = (0..usize::from(m))
+            .flat_map(|i| TestCauchy::row(k, usize::from(k) + i))
+            .collect();
+        assert_eq!(rows, coefficients, "{case}: coefficients");
+        let len = data[0].len();
+        let mut parity = vec![vec![0u8; len]; usize::from(m)];
+        {
+            let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+            let mut outs: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+            TestCauchy.encode_into(k, m, &refs, &mut outs).unwrap();
+        }
+        assert_eq!(parity, want, "{case}: parity");
+        // lose the first min(m, k) data fragments and rebuild them from the rest
+        let lost = usize::from(m.min(k));
+        let all: Vec<Option<&[u8]>> = data
+            .iter()
+            .chain(&parity)
+            .enumerate()
+            .map(|(i, f)| (i >= lost).then_some(f.as_slice()))
+            .collect();
+        let mut back = vec![vec![0u8; len]; usize::from(k)];
+        {
+            let mut outs: Vec<&mut [u8]> = back.iter_mut().map(Vec::as_mut_slice).collect();
+            TestCauchy.reconstruct_into(k, m, &all, &mut outs).unwrap();
+        }
+        assert_eq!(back, data, "{case}: rebuilt");
+        seen.push(case.to_owned());
+    }
+    assert_eq!(
+        seen,
+        [
+            "cauchy-4+2",
+            "cauchy-2+1",
+            "cauchy-8+3",
+            "cauchy-1+1",
+            "one-byte-4+2",
+            "page-4+2"
+        ]
+    );
+}
+
+/// Config rows of `ec_layout`. DENY: malformed values, k = 0, m = 0, k + m above 16, no `drive_writers`, fewer pool
+/// roots than k + m. ALLOW: 4+2 with drive_writers and 6 roots (and the 16-member edge).
+#[test]
+fn ec_layout_rules() {
+    for raw in [
+        "", "4", "4+", "+2", "4-2", "a+b", "4+2+1", " 4+2", "4+2 ", "0004+2",
+    ] {
+        assert!(parse_layout(raw, true, 16).is_err(), "{raw:?} is malformed");
+    }
+    assert_eq!(parse_layout("0+2", true, 16), Err("k must be at least 1"));
+    assert!(
+        parse_layout("4+0", true, 16)
+            .unwrap_err()
+            .starts_with("m must")
+    );
+    assert_eq!(
+        parse_layout("15+2", true, 16),
+        Err("k + m must be at most 16")
+    );
+    assert!(
+        parse_layout("4+2", false, 6)
+            .unwrap_err()
+            .contains("drive_writers")
+    );
+    assert!(
+        parse_layout("4+2", true, 5)
+            .unwrap_err()
+            .contains("pool roots")
+    );
+    assert_eq!(parse_layout("4+2", true, 6), Ok(EcLayout { k: 4, m: 2 }));
+    assert_eq!(parse_layout("14+2", true, 16), Ok(EcLayout { k: 14, m: 2 }));
+}
+
+/// The injection point. DENY: a layout with no coder injected refuses the start, naming the key; a coder of another
+/// scheme is refused too. ALLOW: no layout needs no coder; a layout with the 0x8001 coder starts. This build injects
+/// none (the zero-plugin core).
+#[test]
+fn a_layout_without_an_injected_coder_refuses_the_start() {
+    let l = EcLayout { k: 4, m: 2 };
+    assert!(super::installed_coder().is_none());
+    let e = at_start(Some(l), None).unwrap_err();
+    assert!(
+        e.contains("ec_layout") && e.contains("no parity coder"),
+        "{e}"
+    );
+    assert!(at_start(None, None).unwrap().is_none());
+    let s = at_start(Some(l), Some(test_coder())).unwrap().unwrap();
+    assert_eq!(s.layout, l);
+    struct Other;
+    impl ParityCoder for Other {
+        fn scheme(&self) -> (u16, u16) {
+            (0x8002, 1)
+        }
+        fn encode_into(
+            &self,
+            _: u8,
+            _: u8,
+            _: &[&[u8]],
+            _: &mut [&mut [u8]],
+        ) -> Result<(), NvStxError> {
+            Err(bad())
+        }
+        fn reconstruct_into(
+            &self,
+            _: u8,
+            _: u8,
+            _: &[Option<&[u8]>],
+            _: &mut [&mut [u8]],
+        ) -> Result<(), NvStxError> {
+            Err(bad())
+        }
+    }
+    assert!(at_start(Some(l), Some(Arc::new(Other))).is_err());
+}

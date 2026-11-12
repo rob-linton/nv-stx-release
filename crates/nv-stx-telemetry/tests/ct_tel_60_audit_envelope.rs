@@ -667,6 +667,18 @@ impl Flat {
                     f.t(&format!("{p}reconcile_requested"), x.reconcile_requested);
                     f.s(&format!("{p}key_id"), &x.key_id);
                 }
+                Some(Details::MgtRecoveryJournalRebuilt(x)) => {
+                    let p = f.m("details.mgt_recovery_journal_rebuilt");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}truncated_bytes"), x.truncated_bytes);
+                    f.u(
+                        &format!("{p}unacknowledged_frames"),
+                        x.unacknowledged_frames,
+                    );
+                    f.s(&format!("{p}key_id"), &x.key_id);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

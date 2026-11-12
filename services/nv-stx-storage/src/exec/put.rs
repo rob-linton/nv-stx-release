@@ -47,7 +47,8 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
+    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, RetentionJudgement,
+    chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
@@ -242,6 +243,23 @@ pub(super) fn version_policy()
     {
         None
     }
+}
+
+/// The one place a publication samples qualified time for its bucket's default retention rule (owner ruling
+/// nv-stx-8c 7(iii), 10 November 2026: the storage time Evaluator, once per publication, before the publication
+/// transaction). It returns `None` (time not qualified) in every build: storage's Evaluator runs in reporting mode with
+/// no source (`serve.rs`, SEAM-06 OD-LK-08), and the bed clock is barred from retention (SEAM-06 §3.15.4 item 8,
+/// OD-LK-25). So a PUT or Complete into a bucket with a default rule is refused `LK_TIME_UNQUALIFIED` (SEAM-06
+/// OD-LK-07 interim), never published unprotected.
+///
+/// When time is qualified, this returns `TrustedTime::now()`'s interval, and the CHECK of 7(iii) applies: the version's
+/// `Last-Modified` (its creation) must not be later than the sample its retain-until is computed from. Either stamp the
+/// creation from this same sample, or compute retain-until from the later of the two (SEAM-06 INV-LK-35: from
+/// `upper`).
+// SEAM-06 INV-LK-31: never the system clock, a TSO or a file time
+pub(crate) fn retention_time_sample()
+-> Option<nv_stx_object_io::pipeline::versioning::QualifiedTime> {
+    None
 }
 
 /// What a marker reconcile read (§7.2 step 5a).
@@ -563,6 +581,11 @@ impl<E: IdEntropy> RecordIds for Minted<'_, E> {
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         Ok(ids::mint::<Storage, RecordKind>(self.0)?)
     }
+
+    fn ec_group_id(&mut self) -> Result<nv_stx_types::id::EcGroupId, NvStxError> {
+        // SEAM-04 INV-PF-34: (S4.12 slice 1, pilot allocation) a stripe's ID is kernel-drawn and random, like a record's
+        Ok(ids::mint::<Storage, nv_stx_types::id::EcGroupKind>(self.0)?)
+    }
 }
 
 fn ms(session: &ExecSession, at: Instant) -> u64 {
@@ -636,6 +659,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Option (A) 1-sync: the ingest holds the one record ([`Self::defer_for_bench`]).
     #[cfg(feature = "data-path")]
     deferring: bool,
+    /// S4.12: the ingest took the PUT's EC plan ([`Self::set_ec`]); a coded PUT is never answered early, so it never
+    /// holds an early place either ([`Self::early_candidate`]).
+    #[cfg(feature = "data-path")]
+    coded: bool,
     /// Option (A) 1-sync: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
     #[cfg(feature = "data-path")]
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
@@ -843,6 +870,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             #[cfg(feature = "data-path")]
             deferring: false,
             #[cfg(feature = "data-path")]
+            coded: false,
+            #[cfg(feature = "data-path")]
             deferred: None,
             #[cfg(feature = "data-path")]
             reserve: None,
@@ -904,6 +933,25 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             Some(ingest) => ingest.set_stripe(&self.ctx, plan),
             None => Ok(false),
         }
+    }
+
+    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe (`PutSession::set_ec`, which applies it only to a
+    /// whole body of exactly `k` records written on the shared lane, never to a held or striped one); called right after
+    /// `accept` and the bench hold, before any window and before [`Self::set_stripe`]. Whether it applies.
+    ///
+    /// # Errors
+    /// The session's refusal of a plan that is not this request's own.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_ec(
+        &mut self,
+        plan: nv_stx_object_io::pipeline::ec::EcPlan<'s>,
+    ) -> Result<bool, NvStxError> {
+        let on = match self.ingest.as_mut() {
+            Some(ingest) => ingest.set_ec(&self.ctx, plan)?,
+            None => false,
+        };
+        self.coded |= on;
+        Ok(on)
     }
 
     pub(crate) fn accepted(&self) -> px::Accepted {
@@ -1848,8 +1896,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 job: None,
                 // a part is not a version (multipart in a versioned bucket stays refused, S4.6 slice 2b)
                 versioning: None,
+                // a part commit publishes no version (G11 runs at Complete); unused by `commit_part`
+                retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
+                ec: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1968,8 +2019,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
             // only)
             versioning: version_policy(),
+            // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in every attempt, on the field 64 it
+            // reads, with the one time sample of this publication (7(iii)), taken here, before the transaction
+            retention: RetentionJudgement::InTransaction(retention_time_sample()),
             // S4.6 slice 3: the holding the opened token named (WriterLockHeld), or none (NoWriterLock)
             writer: self.writer,
+            // S4.12 slice 1: an erasure-coded PUT's descriptor and parity rows commit with its version
+            ec: ready.ec(),
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -2206,6 +2262,10 @@ pub(crate) enum Early {
     /// publication's `Guard::NoWriterLock` refuses (its code), or one that does not read: nothing was prepared or
     /// published, and the PUT takes the two-sync path, whose publication guard answers it before any answer.
     Locked(nv_stx_errors::ErrorCode),
+    /// S4.6 Object Lock slice 2 step 2d (OL2 D1): the permit view (at this PUT's `T`) holds the bucket's field 64, so
+    /// the bucket is lock-enabled: nothing was prepared or published, and the PUT takes the two-sync path, answered only
+    /// after its publication (whose G11 judges the default rule).
+    LockEnabled,
 }
 
 /// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync PUT's permit view, read on its own thread while the PUT's body streamed
@@ -2281,6 +2341,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         });
         self.outcome == Outcome::Pending
             && self.deferring
+            && !self.coded
             && self.part.is_none()
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
@@ -2346,6 +2407,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && raw
             && meta_ok
             && ungated
+            // S4.12: an erasure-coded PUT is never answered early: the early job publishes no stripe rows
+            && ready.ec().is_none()
     }
 
     /// Option (A): asks this PUT to write its OBJECT_META record after its verdict, before its early answer (`Some`:
@@ -2782,6 +2845,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 _,
             )) => {
                 return Early::Normal;
+            }
+            // SEAM-05 INV-IO-01: one-sync is off for lock-enabled buckets (OL2 D1, nv-stx5 + nv-stx-8c, 10 Nov 2026).
+            // Field 64 present in the view at this PUT's T: it is answered only after its own publication, whose G11
+            // may refuse it, so a G11 refusal never loses an acknowledged PUT. Absent at T, the bucket had no rule at the
+            // PUT's order stamp, and its publication is never re-judged (`RetentionJudgement::DecidedAtStamp`)
+            Ok((v, _, _, _)) if !v.bucket_lock().is_empty() => {
+                return Early::LockEnabled;
             }
             Ok((v, ts, _, _)) => (Some(v), ts),
             Err(_) => (None, None),

@@ -31,6 +31,8 @@ pub mod digest;
 // S6.27: the write path's per-drive submission (storage's `drives::DriveSet` implements it)
 pub mod drive_io;
 pub mod durable;
+// S4.12 slice 1: one-stripe erasure coding (the injected ParityCoder, the EC plan, the stripe rows)
+pub mod ec;
 pub mod engine;
 pub mod export;
 pub mod failstop;
