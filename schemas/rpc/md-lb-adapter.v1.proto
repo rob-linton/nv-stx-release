@@ -258,3 +258,33 @@ message Tag {
   bytes key = 1;
   bytes value = 2;
 }
+
+// --- LookupLimits (C2 method 6; SEAM-21 slice 1, bucket limits) ------------------------------------------------------
+// The effective rate and concurrency terms (SEAM-21 §3.4 dimensions 0x0010-0x0013) of one scope inside the verified
+// context's namespace. CP-019 serves a Bucket scope from its BucketConfigDocument 0x0A config_kind 0x0100 (an absent
+// dimension is the SEAM-21 registry default) and refuses the other two kinds until their documents exist. The SEAM-03
+// §3.16 rows for these messages are owed in the daily docs PR.
+
+// SEAM-21 §3.3 scope_kind: 3 Namespace (id empty: the context's), 4 Bucket (BucketId), 6 PrincipalInNamespace
+// (PrincipalId); every other kind is refused.
+message QuotaScope {
+  uint32 kind = 1;
+  bytes id = 2;
+}
+
+message LookupLimitsRequest {
+  LbVerifiedContext ctx = 1;      // required
+  repeated QuotaScope scopes = 2; // exactly one (slice 1), so the answer's generation is that scope's
+}
+
+message LimitTerm {
+  QuotaScope scope = 1;           // required
+  uint32 dimension = 2;           // 0x0010..=0x0013
+  bytes terms = 3;                // SEAM-21 LimitTerms record form: ceiling || guaranteed u64 BE || burst, 10..=26 bytes
+}
+
+// At most four terms (one per dimension of the one scope).
+message LimitsAnswer {
+  repeated LimitTerm terms = 1;
+  uint64 limits_generation = 2;   // the scope's limits document generation; 0 (omitted): no document ("lim-0")
+}

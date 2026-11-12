@@ -528,6 +528,49 @@ impl ReserveCheck {
     }
 }
 
+/// What the namespace's T1 reserve lets a one-sync CompleteMultipartUpload do (B8 for Complete, nv-stx6's finding of 11
+/// November 2026: #1804's one-sync Complete answered with no reserve read). Bed builds only, as the one-sync Complete.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug)]
+pub(crate) enum CompleteGate {
+    /// Below the floors (or no sealer on this start): the Complete may take its place and answer one-sync.
+    OneSync,
+    /// No reading: the Complete takes the two-sync path (never refused, never answered one-sync).
+    TwoSync,
+    /// At `mutation-floor` or worse: refused `TEL_AUDIT_RESERVE_FULL` (`Effect::None`), before any place or carrier.
+    Refused(NvStxError),
+}
+
+/// The reserve step of a one-sync Complete of `bucket` in `ctx`'s namespace, at the point a one-sync PUT takes its own
+/// (`route_put::bench_permit`): before the key's place, so a refusal leaves no place, carrier, marker or version, and
+/// the sealer is kicked so the reserve drains. Unknown counts a fallback and goes two-sync, as a PUT's.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn complete_gate(
+    ack: &Arc<BenchAck>,
+    ctx: &RequestContext,
+    bucket: BucketId,
+) -> CompleteGate {
+    let reserve = ReserveCheck::of(ack);
+    match reserve.as_ref().map(|c| c.verdict(ctx, bucket, 0)) {
+        // SEAM-18 INV-TEL-02: refused before any side effect, never answered ahead of an audit event the reserve
+        // cannot admit
+        Some(Verdict::Floor(_)) => {
+            ack.fell_back();
+            if let Some(c) = &reserve {
+                c.kick(ctx, bucket);
+            }
+            CompleteGate::Refused(
+                NvStxError::builder(nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL).build(),
+            )
+        }
+        Some(Verdict::Unknown) => {
+            ack.fell_back();
+            CompleteGate::TwoSync
+        }
+        Some(Verdict::Below(_)) | None => CompleteGate::OneSync,
+    }
+}
+
 /// Reads every partition's head and `audit-sealer` cursor of `scope`'s namespace in ONE transaction (one snapshot),
 /// then rolls it back. An absent head is `next` 1 (0 events), an absent cursor acked 0.
 ///

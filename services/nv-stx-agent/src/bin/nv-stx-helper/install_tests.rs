@@ -38,6 +38,7 @@ const EXE_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff
 /// The reader's keys, spelled out (the oracle does not read `INTERIM_PROVIDER_ENTRYPOINTS`).
 const CP023: (&str, &str) = ("cp-023", "nv-stx-cp-023-admin");
 const CP020: (&str, &str) = ("cp-020", "nv-stx-cp-020-rack-telemetry");
+const CP006: (&str, &str) = ("cp-006", "nv-stx-cp-006-telemetry-export");
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -377,7 +378,7 @@ fn ct_dep_40_install_release_writes_bin_entrypoint_matching_the_verified_digest(
 
 #[test]
 fn ct_dep_40_install_then_activate_is_admitted_by_the_independent_reader() {
-    for key in [CP023, CP020] {
+    for key in [CP023, CP020, CP006] {
         let b = bed();
         let (d, m) = stage(&b, key);
         executed(&b, &op(1), run(&b, &op(1), &install(&d)));

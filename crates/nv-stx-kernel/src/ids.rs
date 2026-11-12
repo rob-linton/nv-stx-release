@@ -368,6 +368,10 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// CreateDestinationGrant (never taken from the request); its §3.2 cell names no kernel, and the row naming storage is
 /// owed in the same docs PR.
 ///
+/// (SEAM-21 slice 2, pilot allocation) And 0x00B0 `ReservationId`, which nv-stx-storage mints for a PUT's W1 quota
+/// reservation (SEAM-05 W1, SEAM-21 QuotaReservation `0x60`); its §3.2 cell says "Admission", and the row naming the
+/// storage kernel is owed in the same docs PR.
+///
 /// (WP-D2-03 task 1, pilot allocation, XO ruling of 9 November 2026) And 0x0046 `ReceiptId`, which the extension host
 /// inside nv-stx-storage mints for each gate answer (SEAM-16 §3.16.1, "minted by the broker"); its §3.2 cell says
 /// "Extension host", and the row naming storage's host is owed in the same docs PR.
@@ -376,6 +380,7 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::JobKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::DestinationGrantKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::ReservationKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ReceiptKind as IdKind>::KIND_CODE,
 ];
 
@@ -395,6 +400,10 @@ impl IssuedBy<Storage> for nv_stx_types::id::JobKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::DestinationGrantKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::DestinationGrantKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::ReservationKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::ReservationKind {}
 #[cfg(feature = "object")]
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ReceiptKind {}
 #[cfg(feature = "object")]
@@ -672,18 +681,22 @@ mod tests {
         .into();
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
-        // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2 and WP-D2-03 task 1, pilot) and exactly the five pilot kinds
-        // beyond them
+        // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2 and WP-D2-03 task 1, pilot) and exactly the six
+        // pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
             admits::<nv_stx_types::id::JobKind>(),
             admits::<nv_stx_types::id::DestinationGrantKind>(),
+            admits::<nv_stx_types::id::ReservationKind>(),
             admits::<nv_stx_types::id::ReceiptKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
-        assert_eq!(pilot, [0x000F, 0x0018, 0x0045, 0x00D8, 0x0046].into());
+        assert_eq!(
+            pilot,
+            [0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046].into()
+        );
     }
 
     /// (S1.14 task 3, pilot) The storage pilot kinds are outside the kernel-issued set on both sides: not in
@@ -738,6 +751,10 @@ mod tests {
         let g = mint::<Storage, nv_stx_types::id::DestinationGrantKind>(&mut e).unwrap();
         assert_ne!(g.as_bytes(), &[0u8; 16]);
         assert!(g.to_text().starts_with("gt_"), "{}", g.to_text());
+        // SEAM-02 INV-DM-32: a PUT's W1 quota reservation ID (SEAM-21 slice 2, pilot)
+        let q = mint::<Storage, nv_stx_types::id::ReservationKind>(&mut e).unwrap();
+        assert_ne!(q.as_bytes(), &[0u8; 16]);
+        assert!(q.to_text().starts_with("qr_"), "{}", q.to_text());
         let r = mint::<Storage, nv_stx_types::id::ReceiptKind>(&mut e).unwrap();
         assert!(r.to_text().starts_with("rp_"), "{}", r.to_text());
         assert_eq!(
@@ -746,7 +763,7 @@ mod tests {
         );
         assert_eq!(
             STORAGE_PILOT_ISSUED,
-            &[0x000F, 0x0018, 0x0045, 0x00D8, 0x0046]
+            &[0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046]
         );
     }
 

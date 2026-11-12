@@ -65,6 +65,8 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 mod buckets;
 #[path = "lb_adapter_indexes.rs"]
 mod indexes;
+#[path = "lb_adapter_limits.rs"]
+mod limits;
 #[path = "lb_adapter_list.rs"]
 mod listing;
 #[path = "lb_adapter_mpl.rs"]
@@ -1138,9 +1140,10 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `LookupLimits`, `AppendMeterCheckpoint`,
-    ///   `ReadTimeState`); refused before any read.
-    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served).
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `AppendMeterCheckpoint`, `ReadTimeState`); refused
+    ///   before any read.
+    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
+    ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
         &self,
         peer: &ServiceInstanceRef,
@@ -1182,10 +1185,14 @@ where
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
+            method::LOOKUP_LIMITS => self
+                .lookup_limits(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
             // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
             method::PAGE_WINDOW
             | method::SUBSCRIBE_INVALIDATIONS
-            | method::LOOKUP_LIMITS
             | method::APPEND_METER_CHECKPOINT
             | method::READ_TIME_STATE => {
                 Err(ServeMetaError::Failed(error(err::ERR_FEATURE_DISABLED)))

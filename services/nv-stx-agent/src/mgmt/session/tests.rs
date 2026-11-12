@@ -2507,6 +2507,12 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
                 "nv-stx-provider@cp-020",
                 "nv-stx-provider@cp-020.service",
                 "not_installed"
+            ),
+            // S4.22 S2a: nor CP-006
+            (
+                "nv-stx-provider@cp-006",
+                "nv-stx-provider@cp-006.service",
+                "not_installed"
             )
         ]
     );
@@ -2691,6 +2697,114 @@ fn each_provider_entry_follows_its_own_supervisor() {
                 assert_eq!(status, base_status);
             }
         }
+    }
+}
+
+/// S4.22 S2a: CP-006's state, from its own supervisor, is one word in three places: its `/services` entry, its health
+/// component, and the observability view's `provider` member (`GET /v1/system/observability/config`, before and after a
+/// configuration is stored, and the PUT's answer). For every state of CP-006, with CP-023 and CP-020 held `running`:
+/// the CP-006 entry and `provider.state` are that state's word, every other entry is the host's without a CP-006
+/// supervisor, and the health status fails only while CP-006 is `unavailable`. Not attached at all is `not_installed`
+/// everywhere (the host of `system_observability_config_needs_node_admin`).
+#[test]
+fn the_cp006_state_is_one_word_in_services_health_and_the_observability_view() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    use nv_stx_mgmt_api::discovery::SYSTEM_HEALTH_PATH;
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::node::{NodeServices, services_path};
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let others = |v: &[nv_stx_mgmt_api::node::NodeService]| {
+        v.iter()
+            .filter(|s| s.service != "nv-stx-provider@cp-006")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut base: Option<Vec<nv_stx_mgmt_api::node::NodeService>> = None;
+    for (i, s06) in [
+        None,
+        Some(ProviderState::NotInstalled),
+        Some(ProviderState::Unavailable),
+        Some(ProviderState::Running),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 90 + u8::try_from(i).unwrap();
+        let d = tmp("cp006-state");
+        let j = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(n).as_bytes()).unwrap(),
+        ));
+        let dj: Arc<Mutex<dyn Journal>> = j.clone();
+        let store = super::super::observability_store::ObservabilityHost::open(
+            Arc::clone(&dj),
+            1_762_400_000_000,
+        )
+        .unwrap();
+        let mut h = ClaimHost::open(dj, node(n), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store)))
+            .with_provider(ProviderStatus::fixed(ProviderState::Running))
+            .with_cp020_provider(ProviderStatus::fixed(ProviderState::Running));
+        if let Some(s06) = s06 {
+            h = h.with_cp006_provider(ProviderStatus::fixed(s06));
+        }
+        let h = Arc::new(h);
+        let _restricted = claim(&h, "admin");
+        let token = login(&h, "admin");
+        let word = s06.unwrap_or(ProviderState::NotInstalled).as_str();
+        let what = format!("{s06:?}");
+        // /services: the CP-006 entry is the state's word, the rest is the host's without a CP-006 supervisor
+        let own = node(n).to_text();
+        let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{what}: {body}");
+        let services = serde_json::from_str::<NodeServices>(&body)
+            .unwrap()
+            .services;
+        let cp006: Vec<_> = services
+            .iter()
+            .filter(|s| s.service == "nv-stx-provider@cp-006")
+            .map(|s| (s.unit.as_str(), s.state.as_str()))
+            .collect();
+        assert_eq!(cp006, [("nv-stx-provider@cp-006.service", word)], "{what}");
+        match &base {
+            None => base = Some(others(&services)),
+            Some(b) => assert_eq!(&others(&services), b, "{what}"),
+        }
+        // health: a component only once installed; it fails only while unavailable
+        let (status, _, body) = ask(&h, ctl(SYSTEM_HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{what}: {body}");
+        let health = json(&body);
+        let component: Vec<_> = health["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "nv-stx-provider@cp-006")
+            .map(|c| c["status"].as_str().unwrap().to_owned())
+            .collect();
+        let (want_component, want_status): (&[&str], &str) = match word {
+            "not_installed" => (&[], "pass"),
+            "unavailable" => (&["fail"], "fail"),
+            _ => (&["pass"], "pass"),
+        };
+        assert_eq!(component, want_component, "{what}");
+        assert_eq!(health["status"], want_status, "{what}");
+        // the observability view: provider is {cp-006, the same word}, with and without a stored configuration
+        let want_provider = serde_json::json!({"instance": "cp-006", "state": word});
+        let (status, _, body) = config_get(&h, Some(&token));
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        assert_eq!(json(&body)["generation"], "0", "{what}");
+        let doc = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "none")]);
+        let (status, _, body) = config_put(&h, Some(&token), None, "obs-cp006-state-0001", &doc);
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        let (status, _, body) = config_get(&h, Some(&token));
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        assert_eq!(json(&body)["generation"], "1", "{what}");
     }
 }
 
@@ -6592,11 +6706,14 @@ fn system_observability_config_needs_node_admin() {
     let none_stored = |what: &str| {
         assert!(config_records(&disk_frames(&d.0)).is_empty(), "{what}");
     };
-    // ALLOW: no configuration yet is generation "0" and no sinks, never a 404 or a 503
+    // ALLOW: no configuration yet is generation "0" and no sinks, never a 404 or a 503; CP-006 is not hosted here
     let (status, head, body) = config_get(&h, Some(&admin));
     assert_eq!(
         (status, body.as_str()),
-        (200, r#"{"generation":"0","sinks":[]}"#)
+        (
+            200,
+            r#"{"generation":"0","sinks":[],"provider":{"instance":"cp-006","state":"not_installed"}}"#
+        )
     );
     assert!(head.contains("etag: \"0\"\r\n"), "{head}");
 
@@ -6661,7 +6778,7 @@ fn system_observability_config_needs_node_admin() {
     none_stored("cluster listener");
 
     // ALLOW: node.admin applies, then reads it back
-    let want = r#"{"generation":"1","sinks":[{"name":"worm-a","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics","traces"],"audit_ack":"none","audit_copy":null}]}"#;
+    let want = r#"{"generation":"1","sinks":[{"name":"worm-a","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics","traces"],"audit_ack":"none","audit_copy":null}],"provider":{"instance":"cp-006","state":"not_installed"}}"#;
     let (status, head, body) = config_put(&h, Some(&admin), None, key, &doc);
     assert_eq!((status, body.as_str()), (200, want));
     assert!(head.contains("etag: \"1\"\r\n"), "{head}");
