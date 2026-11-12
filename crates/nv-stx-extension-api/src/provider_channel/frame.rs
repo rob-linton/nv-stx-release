@@ -87,15 +87,19 @@ impl FrameType {
         FrameType::ALL.iter().copied().find(|t| *t as u8 == b)
     }
 
-    /// Whether the 0.17 increment carries this frame type. The others are known and refused as a protocol violation
-    /// (staged; §3.19.5).
+    /// Whether the implemented subset carries this frame type: the 0.17 increment, plus `CONFIG_APPLY`, `REQUEST` and
+    /// `RESPONSE` since S4.22 S2b-2 (CP-006's `nv-stx.telemetry-export.v1`, the first family with `host_methods`). The
+    /// others are known and refused as a protocol violation (staged; §3.19.5).
     pub fn live(self) -> bool {
         matches!(
             self,
             FrameType::Hello
                 | FrameType::HelloAck
+                | FrameType::ConfigApply
                 | FrameType::Dispatch
                 | FrameType::DispatchResult
+                | FrameType::Request
+                | FrameType::Response
                 | FrameType::SessionError
                 | FrameType::Shutdown
         )
@@ -275,6 +279,6 @@ mod tests {
             .filter(|t| t.live())
             .map(|t| *t as u8)
             .collect();
-        assert_eq!(live, [0x01, 0x02, 0x10, 0x11, 0x41, 0x42]);
+        assert_eq!(live, [0x01, 0x02, 0x08, 0x10, 0x11, 0x14, 0x15, 0x41, 0x42]);
     }
 }

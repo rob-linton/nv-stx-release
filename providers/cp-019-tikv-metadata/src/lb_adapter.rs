@@ -63,6 +63,8 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_indexes.rs"]
+mod indexes;
 #[path = "lb_adapter_limits.rs"]
 mod limits;
 #[path = "lb_adapter_list.rs"]
@@ -1951,6 +1953,32 @@ async fn read_bucket<P: PolicySnapshot>(
         },
         versioning,
     )))
+}
+
+/// The bucket of ID `id` (an ADMIN `B/` route's), read as [`read_bucket`] reads a name: its record `0x03` under the
+/// namespace's key gives the name, and the catalog read by that name must name this very ID. No record, no catalog
+/// entry (a bucket no longer `Active`) or a name that now names another bucket is `None`, the same concealed answer as
+/// an absent name (SEAM-14 INV-AUZ-18).
+async fn read_bucket_by_id<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    id: BucketId,
+) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+    // SEAM-03 INV-MD-05: an ID of another namespace is simply not under this namespace's key; the same answer as none
+    let Some(record) =
+        read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let name_key = BucketNameKey {
+        name: record.name.clone(),
+    }
+    .encode_in(scope)?;
+    let found = read_bucket(snap, scope, &record.name, name_key).await?;
+    Ok(found
+        .filter(|(b, _, _)| b.context.bucket == id)
+        .map(|(b, p, _versioning)| (b, p)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

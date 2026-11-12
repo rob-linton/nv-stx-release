@@ -86,7 +86,7 @@ use crate::store::sources::{PackageSource, SourceKind, ca_file};
 use crate::store::{AuditRecord, CacheEntry, Enrollment, ROLE_PDK, Rec};
 
 #[cfg(test)]
-mod cache_tests;
+pub(crate) mod cache_tests;
 pub(crate) mod http;
 
 /// The collection (SEAM-23 §11 `S/plugin-packages`).
@@ -502,6 +502,12 @@ fn header(b: &[u8; BLOCK]) -> Option<(&[u8], u64, u8)> {
 /// (at most `nv_stx_package::verify::MAX_MANIFEST_BYTES` and within the staged size), and the digest is
 /// `nv_stx_package::artifact_digest` over that entry's bytes. Full verification is each card's (SEAM-23 INV-CON-20).
 fn manifest_digest(f: &mut std::fs::File, size: u64) -> Result<ArtifactDigest, ErrorCode> {
+    Ok(nv_stx_package::artifact_digest(&manifest_bytes(f, size)?))
+}
+
+/// The `manifest.json` bytes of the container in `f` (`size` bytes): [`manifest_digest`]'s layout rules, else
+/// `DEP_ARTIFACT_LAYOUT_INVALID`.
+fn manifest_bytes(f: &mut std::fs::File, size: u64) -> Result<Vec<u8>, ErrorCode> {
     let layout = dep::DEP_ARTIFACT_LAYOUT_INVALID;
     let mut r = f.take(size);
     let mut block = [0u8; BLOCK];
@@ -525,7 +531,38 @@ fn manifest_digest(f: &mut std::fs::File, size: u64) -> Result<ArtifactDigest, E
     };
     let mut manifest = vec![0u8; len];
     r.read_exact(&mut manifest).map_err(|_| layout)?;
-    Ok(nv_stx_package::artifact_digest(&manifest))
+    Ok(manifest)
+}
+
+/// WP-D1-02 task 8: the `dependencies[]` the manifest of the cached artifact `artifact` declares (SEAM-19 §3.14), read
+/// from the cached container's `manifest.json` ([`manifest_bytes`]). The bytes must still hash to `artifact` (they are
+/// the digest's preimage) and parse as an `ArtifactManifest` passing its schema checks (`nv_stx_package`, as the
+/// upload's precheck parsed them); anything else is `CON_ARTIFACT_UNVERIFIED`: a damaged cache entry never yields a
+/// guessed dependency list. Blocking: reads the container's first entries.
+///
+/// # Errors
+/// `CON_ARTIFACT_UNVERIFIED`.
+pub(crate) fn cached_dependencies(
+    c: &Console,
+    artifact: &str,
+) -> Result<Vec<nv_stx_package::manifest::Dependency>, ErrorCode> {
+    let unverified = con::CON_ARTIFACT_UNVERIFIED;
+    let path = c.packages.cache_file(artifact).ok_or(unverified)?;
+    let mut f = std::fs::File::open(&path).map_err(|_| unverified)?;
+    let size = f.metadata().map_err(|_| unverified)?.len();
+    let bytes = manifest_bytes(&mut f, size).map_err(|_| unverified)?;
+    if nv_stx_package::artifact_digest(&bytes).to_string() != artifact {
+        tracing::warn!(
+            f.artifact = %artifact,
+            "console: the cached container's manifest does not hash to its digest; no dependencies read"
+        );
+        return Err(unverified);
+    }
+    let value = nv_stx_package::json::parse_strict(&bytes, false).map_err(|_| unverified)?;
+    let m: nv_stx_package::manifest::ArtifactManifest =
+        serde_json::from_value(value).map_err(|_| unverified)?;
+    m.validate_schema().map_err(|_| unverified)?;
+    Ok(m.dependencies)
 }
 
 /// The interim audit record of an import that reached the dial step (R9): the actor and `staged:<digest>` or

@@ -156,7 +156,7 @@ pub(crate) fn log(level: Level, message: &str, fields: &[(&str, &str)]) -> Resul
 }
 
 /// The opaque handle of the object a hook is invoked on (S3.2; SEAM-16 §3.14.3), given by the host when the binding
-/// holds `metadata.read`. It means something only during the invocation that received it; an author cannot build one,
+/// holds `metadata.read` or `source.read`. It means something only during the invocation that received it; an author cannot build one,
 /// and a handle kept past its invocation is refused (`EXT_HANDLE_INVALID`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SourceHandle(Vec<u8>);
@@ -200,6 +200,38 @@ pub(crate) fn describe(src: &SourceHandle) -> Result<PermittedMetadata, HostErro
         content_type: m.content_type,
         user_metadata: m.user_metadata,
     })
+}
+
+/// The most bytes one [`read_range`](crate::CommittedEvent::read_range) returns: 1 MiB.
+pub const READ_MAX_LEN: u32 = rt::READ_MAX_LEN;
+
+/// What one `read_range` answers (S3.2): the bytes read, at most the length asked for, and whether they end the object.
+#[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadChunk {
+    /// The bytes read.
+    pub bytes: Vec<u8>,
+    /// Whether these bytes end the object (the next offset is its length).
+    pub eof: bool,
+}
+
+impl fmt::Debug for ReadChunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadChunk")
+            .field("len", &self.bytes.len())
+            .field("eof", &self.eof)
+            .finish()
+    }
+}
+
+/// Up to `len` bytes of the object `src` names from `offset` (the contexts' `read_range`; S3.2).
+pub(crate) fn read_range(
+    src: &SourceHandle,
+    offset: u64,
+    len: u32,
+) -> Result<ReadChunk, HostError> {
+    let (bytes, eof) = rt::read_range(&src.0, offset, len).map_err(HostError::from_rt)?;
+    Ok(ReadChunk { bytes, eof })
 }
 
 /// This binding's version and value of `key` (the contexts' `state_get`).

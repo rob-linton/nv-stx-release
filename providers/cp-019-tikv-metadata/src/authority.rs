@@ -3554,29 +3554,52 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(Some((key, body)))
     }
 
-    async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        // S6.25 (F) D3: the marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
-        if let Some(m) = &marker
-            && let Err(e) = self.gate.marker(m)
-        {
-            return Err(self.abort(e).await);
+    async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        self.commit_many(marker.into_iter().collect()).await
+    }
+
+    // S6.28 L1: every commit, with no marker, one (a publication) or several (a group of publications under this one
+    // scope, INV-MD-04)
+    async fn commit_many(mut self, markers: Vec<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        // S6.25 (F) D3: each marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
+        for m in &markers {
+            if let Err(e) = self.gate.marker(m) {
+                return Err(self.abort(e).await);
+            }
         }
         // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
-        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row
-        let commit_id = marker
-            .as_ref()
+        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row. A
+        // group's undetermined commit is reported under its first member's CommitId; every member is settled by its own
+        let commit_id = markers
+            .first()
             .map(|m| m.key().commit())
             .or_else(|| self.scope.self_marked_commit().copied());
-        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
+        if markers.is_empty() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
             // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
             // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
             let e = unsupported();
             return Err(self.abort(e).await);
         }
-        if let Some(m) = &marker {
-            // SEAM-03 INV-MD-60: the marker is written in the publication's own transaction, expected absent, at the
+        for m in &markers {
+            // SEAM-03 INV-MD-60: each marker is written in its publication's own transaction, expected absent, at the
             // caller's placement (D37 K1: an object publication's marker is in its object's group)
             if let Err(e) = self.queue(m.key(), Some(m.body()), Expect::Absent) {
+                return Err(self.abort(e).await);
+            }
+        }
+        // S6.28 L1: a group's members never share a key. A locking read sees TiKV, not this buffer (`apply`), so a key
+        // two members queued would be checked against the stored value twice and the later write would win unseen:
+        // refused before anything is applied, and the caller publishes each member on its own
+        if markers.len() > 1 {
+            let mut seen = std::collections::HashSet::with_capacity(self.buf.muts.len());
+            let shared = !self.buf.muts.iter().all(|m| seen.insert(m.key.as_slice()));
+            drop(seen);
+            if shared {
+                tracing::warn!(
+                    members = markers.len(),
+                    "cp-019: a group publication's members share a key; refused, each publishes alone"
+                );
+                let e = unsupported();
                 return Err(self.abort(e).await);
             }
         }
@@ -3654,8 +3677,12 @@ impl GuardedTxn for TikvTxn<'_> {
                     (e, &self._active, commit_id.as_ref())
                 {
                     // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
-                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it
+                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it. S6.28 L1:
+                    // so does every other member of a group, each until its own reconcile
                     a.undetermined(*id.as_bytes());
+                    for m in markers.iter().skip(1) {
+                        a.undetermined(*m.key().commit().as_bytes());
+                    }
                 }
                 if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
                     // a definite non-commit (since D37 cut 3 also an unlocked insert refused by TiKV's constraint check

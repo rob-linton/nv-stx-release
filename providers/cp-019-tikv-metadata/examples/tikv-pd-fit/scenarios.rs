@@ -7044,6 +7044,7 @@ async fn s34_ask(
     match broker::decode_answer(&answer).map_err(|e| format!("answer: {e:?}"))? {
         BrokerAnswer::Page(p) => Ok(Ok(p)),
         BrokerAnswer::Refused(c) => Ok(Err(c)),
+        BrokerAnswer::Indexes(_) => Err("answer: an index list answering a search".to_owned()),
     }
 }
 
