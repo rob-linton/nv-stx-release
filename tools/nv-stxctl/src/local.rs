@@ -8,12 +8,20 @@
 //!
 //! - The password is read from the TTY, typed twice with echo off, or from `--password-fd N`; never from an argument
 //!   (SEAM-17 INV-MGT-37). It travels only in the request body.
-//! - One `Idempotency-Key` per invocation: `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
+//! - One `Idempotency-Key` per invocation, from the CLI's one generator ([`idempotency_key`], `remote::idem`): per
+//!   SEAM-17 §3.24.1, `ik_` + 26 lowercase Crockford base32 digits of 16 bytes from the OS CSPRNG (SEAM-20 §3.16).
 //! - The agent decides who may claim from the socket's peer uid; the CLI asserts nothing about itself.
-//! - The response's tokens are not stored or printed: the token store arrives with `login` (S1.5 PR-3). The CLI prints
-//!   the administrator's account ID and the restricted session's ID and expiry.
+//! - The response's tokens are not stored or printed: `nv-stxctl login` (WP-D1-14 task 2) stores a session's token.
+//!   The CLI prints the administrator's account ID and the restricted session's ID and expiry.
 //! - Exit codes (SEAM-20 §3.26): 0 for 201; a problem exits by its kind and effect; no connection is 13; usage and an
 //!   unreadable password are 2.
+//!
+//! `sudo nv-stxctl console unregister <binding_id> [--socket <path>]` (WP-D1-01 S2.1; SEAM-17 §3.24.2 `console`
+//! `unregister`, §3.17.2; SEAM-23 §3.7.3): `DELETE /v1/system/console-bindings/{binding_id}` on `agent.mgmt.local`,
+//! which only node-root (uid 0) may call. It removes the card's management relationship with its console (the binding
+//! goes `removed`, its channel ends) so the card can register again; it erases no data. The ID is the canonical
+//! `cb_…` text only, checked before any connection. 204 (removed, or already removed) is exit 0; a problem exits by its
+//! kind and effect; no connection is 13.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -25,12 +33,15 @@ use std::time::Duration;
 use nv_stx_mgmt_api::auth::{
     ClaimInfoResponse, ClaimRequest, ClaimResponse, LOCAL_CLAIM_INFO_PATH, LOCAL_CLAIM_PATH, Secret,
 };
+use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
+use nv_stx_types::id::ConsoleBindingId;
 
 use crate::remote::{EXIT_USAGE, problem_exit};
 
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]\n       \
-     nv-stxctl node claim-info [--socket <path>]";
+     nv-stxctl node claim-info [--socket <path>]\n       \
+     nv-stxctl console unregister <binding_id> [--socket <path>]";
 /// The production socket (SEAM-19 §3.9).
 pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
 pub(crate) const EXIT_INTERNAL: u8 = 1;
@@ -55,16 +66,28 @@ pub(crate) struct ClaimInfo {
     pub(crate) socket: PathBuf,
 }
 
+/// `console unregister`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unregister {
+    /// The canonical `cb_…` text.
+    pub(crate) binding_id: String,
+    pub(crate) socket: PathBuf,
+}
+
 /// A local command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Local {
     Claim(Claim),
     ClaimInfo(ClaimInfo),
+    Unregister(Unregister),
 }
 
 /// Whether `argv` is a local command this module serves.
 pub(crate) fn is_local(argv: &[&str]) -> bool {
-    matches!(argv, ["node", "claim" | "claim-info", ..])
+    matches!(
+        argv,
+        ["node", "claim" | "claim-info", ..] | ["console", "unregister", ..]
+    )
 }
 
 /// Parses a local command.
@@ -82,6 +105,21 @@ pub(crate) fn parse_local(argv: &[&str]) -> Result<Local, String> {
             };
             Ok(Local::ClaimInfo(ClaimInfo { socket }))
         }
+        ["console", "unregister", id, rest @ ..] => {
+            // the canonical ID only, so it can never reshape the path
+            ConsoleBindingId::parse_text(id)
+                .map_err(|_| format!("{id} is not a console-binding ID (cb_…)"))?;
+            let socket = match rest {
+                [] => PathBuf::from(DEFAULT_SOCKET),
+                ["--socket", path] if !path.is_empty() => PathBuf::from(path),
+                [other, ..] => return Err(format!("unexpected argument {other:?}")),
+            };
+            Ok(Local::Unregister(Unregister {
+                binding_id: (*id).to_owned(),
+                socket,
+            }))
+        }
+        ["console", "unregister"] => Err("console unregister needs a <binding_id>".to_owned()),
         _ => parse_argv(argv).map(Local::Claim),
     }
 }
@@ -91,6 +129,41 @@ pub(crate) fn run_local(l: &Local, out: &mut impl Write, err: &mut impl Write) -
     match l {
         Local::Claim(c) => run(c, out, err),
         Local::ClaimInfo(c) => run_claim_info(c, out, err),
+        Local::Unregister(u) => run_unregister(u, out, err),
+    }
+}
+
+/// The `console unregister` request bytes: no body, no `Idempotency-Key` (the row's rule is `not_applicable`; a
+/// repeat is the same 204).
+pub(crate) fn unregister_request(binding_id: &str) -> Vec<u8> {
+    format!(
+        "DELETE {CONSOLE_BINDINGS_PATH}/{binding_id} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\
+         connection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// Runs `console unregister`.
+pub(crate) fn run_unregister(u: &Unregister, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match exchange(&u.socket, &unregister_request(&u.binding_id)) {
+        Ok((204, _)) => {
+            let _ = writeln!(
+                err,
+                "console binding {} removed: the card can register with a console again",
+                u.binding_id
+            );
+            0
+        }
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", u.socket.display());
+            EXIT_TRANSPORT
+        }
     }
 }
 
@@ -199,27 +272,10 @@ fn password_from_tty() -> Result<String, String> {
     Ok(first)
 }
 
-/// `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
-pub(crate) fn idempotency_key() -> Result<String, String> {
-    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let mut raw = [0u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut raw))
-        .map_err(|e| format!("no random source for the Idempotency-Key: {e}"))?;
-    let n = u128::from_be_bytes(raw);
-    let key: String = (0..26u32)
-        .rev()
-        .map(|i| {
-            let shift = i.saturating_mul(5);
-            let digit = n.checked_shr(shift).unwrap_or(0) & 31;
-            ALPHABET
-                .get(usize::try_from(digit).unwrap_or(0))
-                .copied()
-                .map_or('0', char::from)
-        })
-        .collect();
-    Ok(format!("ik_{key}"))
-}
+/// The key for the local claim, `development` and `reprovision`: per SEAM-17 §3.24.1, the same generator `trust
+/// update` uses, `ik_` + 26 lowercase Crockford base32 digits of 16 bytes from the OS CSPRNG (SEAM-20 §3.16). A
+/// failed source is an `Err`, and the caller sends nothing.
+pub(crate) use crate::remote::idem::generate as idempotency_key;
 
 /// The request bytes.
 pub(crate) fn request(body: &[u8], key: &str) -> Vec<u8> {
@@ -435,17 +491,102 @@ mod tests {
         );
     }
 
+    /// WP-D1-01 S2.1. ALLOW: `console unregister <cb_…>` is a local verb on the default socket (or `--socket`), and its
+    /// request is exactly `DELETE /v1/system/console-bindings/<id>` with no body and no key. DENY (usage, nothing sent):
+    /// no ID, a non-canonical ID or one that would reshape the path, an unknown flag, a repeated or empty `--socket`.
     #[test]
-    fn the_idempotency_key_has_the_seam_20_form() {
-        let k = idempotency_key().unwrap();
-        assert_eq!(k.len(), 29, "{k}");
-        assert!(k.starts_with("ik_"));
-        assert!(
-            k[3..]
-                .bytes()
-                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+    fn console_unregister_parses_to_the_local_delete() {
+        const CB: &str = "cb_00000000000000000000000001";
+        assert!(is_local(&["console", "unregister", CB]));
+        assert!(!is_local(&["console", "devices", "list"]));
+        assert_eq!(
+            parse_local(&["console", "unregister", CB]).unwrap(),
+            Local::Unregister(Unregister {
+                binding_id: CB.to_owned(),
+                socket: PathBuf::from(DEFAULT_SOCKET)
+            })
         );
-        assert_ne!(k, idempotency_key().unwrap(), "one key per invocation");
+        assert_eq!(
+            parse_local(&["console", "unregister", CB, "--socket", "/tmp/s"]).unwrap(),
+            Local::Unregister(Unregister {
+                binding_id: CB.to_owned(),
+                socket: PathBuf::from("/tmp/s")
+            })
+        );
+        for bad in [
+            &["console", "unregister"][..],
+            &["console", "unregister", "cb_x"],
+            &["console", "unregister", "../uploads"],
+            &["console", "unregister", "nd_00000000000000000000000001"],
+            &["console", "unregister", CB, "--force"],
+            &["console", "unregister", CB, "--socket"],
+            &["console", "unregister", CB, "--socket", ""],
+            &[
+                "console",
+                "unregister",
+                CB,
+                "--socket",
+                "/a",
+                "--socket",
+                "/b",
+            ],
+        ] {
+            assert!(parse_local(bad).is_err(), "{bad:?}");
+        }
+        let r = String::from_utf8(unregister_request(CB)).unwrap();
+        assert_eq!(
+            r,
+            format!(
+                "DELETE /v1/system/console-bindings/{CB} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\
+                 connection: close\r\n\r\n"
+            )
+        );
+        assert!(!r.contains("idempotency-key"));
+    }
+
+    /// Per SEAM-17 §3.24.1 and SEAM-20 §3.16, the shape every generated key has: `ik_`, then 26 digits of lowercase
+    /// Crockford base32 (no `i`, `l`, `o`, `u`) whose first is `0`-`7`, 29 bytes in all, accepted by the §3.14
+    /// validator. Written out here rather than read from `idem`, so a change to idem's alphabet fails it.
+    fn has_the_ik_shape(k: &str) -> bool {
+        const LOWER_CROCKFORD: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        k.len() == 29
+            && k.strip_prefix("ik_").is_some_and(|d| {
+                d.len() == 26
+                    && d.bytes().all(|b| LOWER_CROCKFORD.contains(&b))
+                    && d.bytes().next().is_some_and(|b| (b'0'..=b'7').contains(&b))
+            })
+            && nv_stx_mgmt_api::package::idempotency(k) == Ok(k)
+    }
+
+    /// WP-D1-14 (one generator): the key `node claim`, `node claim-info`, `development` and `reprovision` send
+    /// (`local::idempotency_key`) and the key `trust update` sends (`remote::idem::generate`) have the identical
+    /// format, and `local::idempotency_key` is that very function, not a second encoder.
+    #[test]
+    fn every_call_site_key_has_the_one_ik_format() {
+        for _ in 0..64 {
+            let (local, remote) = (
+                idempotency_key().unwrap(),
+                crate::remote::idem::generate().unwrap(),
+            );
+            assert!(has_the_ik_shape(&local), "local: {local}");
+            assert!(has_the_ik_shape(&remote), "remote: {remote}");
+        }
+        // the re-export names the generator's own item, so both paths are one function
+        let (local, remote) = (
+            std::any::type_name_of_val(&idempotency_key),
+            std::any::type_name_of_val(&crate::remote::idem::generate),
+        );
+        assert_eq!(local, remote);
+        assert!(local.ends_with("remote::idem::generate"), "{local}");
+        // DENY: the retired uppercase form fails the shape, so the check is not vacuous
+        assert!(!has_the_ik_shape("ik_0123456789ABCDEFGHJKMNPQRS"));
+        assert!(!has_the_ik_shape(&format!("ik_8{}", "0".repeat(25))));
+    }
+
+    /// One key per invocation: two calls differ (16 fresh CSPRNG bytes each).
+    #[test]
+    fn the_idempotency_key_is_one_per_invocation() {
+        assert_ne!(idempotency_key().unwrap(), idempotency_key().unwrap());
     }
 
     #[test]

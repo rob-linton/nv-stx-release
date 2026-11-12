@@ -275,3 +275,6 @@ impl fmt::Debug for PhcString {
         write!(f, "PhcString({}$…)", head.join("$"))
     }
 }
+
+// SEAM-18 INV-TEL-07: a password verifier (salt and hash) has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for PhcString {}

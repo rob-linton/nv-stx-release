@@ -1,10 +1,16 @@
 //! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
 //! routes, `POST /local/v1/node/claim`, `POST /local/v1/node/claim-info` (no body: renews the claim secret and returns
 //! it once with the `MK` SPKI SHA-256, its J1 `mgt.claim.renewed` record in the renewal's batch) and (S1.8 task 2)
-//! `GET /local/v1/development`, the read-only development-mode view. All are local-only: the TLS listeners have no
+//! `GET /local/v1/development`, the read-only development-mode view, and (WP-D1-01 S2.1) the console unregister
+//! `DELETE /v1/system/console-bindings/{binding_id}` ([`super::console::ConsoleHost::unregister`]; a non-root peer gets
+//! 403 `MGT_LOCAL_ONLY_OPERATION`, not audited, as on the status route). All are local-only: the TLS listeners have no
 //! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
 //! audit_code names the route yet; residual in the PR body). The mode changes only on `agent.admin.local`
-//! ([`super::admin`]).
+//! ([`super::admin`]): any method on `/local/v1/development/enable` or `/disable` here, from any peer (uid 0 or not),
+//! gets the concealed 404 an unknown route gets, then (after the answer) a `dev.mode.refused` record, action 5 or 6 by
+//! path, actor the peer as `agent.admin.local` records it (WP-D1-04 task 6). Its volume is bounded by the refusal fold
+//! keyed by (uid, action): at most one record per key per 60 s window, at most 1,024 keys plus one overflow key. The
+//! kind has no `suppressed` field, so the repeats a window folds are counted in no record.
 //!
 //! - **Socket.** `<runtime_dir>/agent/mgmt.sock` (SEAM-19 §3.9), mode 0660. A live socket at the path is never stolen
 //!   (the start fails); a stale one (nothing accepts) is replaced.
@@ -113,6 +119,9 @@ pub(crate) struct ClaimHost {
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// The system-scope metric source behind `GET /v1/system/metrics` (S4.22 step 2); `None` until attached, and the
+    /// route answers 503, never an empty exposition.
+    pub(crate) metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
@@ -126,6 +135,10 @@ pub(crate) struct ClaimHost {
     /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
     /// a supervisor is attached.
     pub(crate) provider: super::providers::ProviderStatus,
+    /// The state of the agent's management session with the CP-020 provider process, behind its services-list entry
+    /// and health component only (WP-D3-21 slice 3): `not_installed` until a supervisor is attached. It feeds no
+    /// discovery fact.
+    pub(crate) cp020: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -146,9 +159,13 @@ pub(crate) struct ClaimHost {
     /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
     login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    /// The development-route attempts' fold on this socket, keyed by (uid, action) (WP-D1-04 task 6).
+    dev_refusals: Mutex<super::claim_audit::RefusalFold<(u32, u32)>>,
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
     /// `claim-info` then answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing anything.
     mgmt_spki_sha256: Option<[u8; 32]>,
+    /// The account creates' replays (S0.7 WP-M0-07 task 7, `POST /v1/system/accounts`).
+    pub(crate) account_replays: super::accounts::Replays,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -248,10 +265,12 @@ impl ClaimHost {
                 product_login: None,
                 packages: None,
                 footprint: None,
+                metrics: None,
                 ownership: None,
                 topology: None,
                 resource_policy: None,
                 provider: super::providers::ProviderStatus::not_installed(),
+                cp020: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
                 broker: None,
@@ -263,7 +282,9 @@ impl ClaimHost {
                 recovery,
                 login_failed: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
+                dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
+                account_replays: super::accounts::Replays::new().ok_or(HostError::Entropy)?,
             },
             created,
         ))
@@ -313,6 +334,15 @@ impl ClaimHost {
         self
     }
 
+    /// The host with its system-scope metric source (S4.22 step 2).
+    pub(crate) fn with_metrics(
+        mut self,
+        metrics: Option<Arc<dyn super::metrics_read::SystemMetricSource>>,
+    ) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     /// The host with its platform resource-ownership registry (SEAM-26 §3.26; the guard the helper is checked against).
     pub(crate) fn with_ownership(
         mut self,
@@ -344,20 +374,45 @@ impl ClaimHost {
         self
     }
 
+    /// The host reporting the CP-020 management-session supervisor's state (WP-D3-21 slice 3).
+    pub(crate) fn with_cp020_provider(mut self, cp020: super::providers::ProviderStatus) -> Self {
+        self.cp020 = cp020;
+        self
+    }
+
     /// The node-administration rule of the upload and footprint routes: the claim's restricted host-maintenance
     /// session is refused, and only an active account holding `node.admin` passes (SEAM-14 INV-AUZ-13).
     ///
     /// # Errors
     /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
     pub(crate) fn require_node_admin(&self, session: &VerifiedSession) -> Result<(), Refusal> {
+        self.require_any_role(session, &[NODE_ADMIN_ROLE])
+    }
+
+    /// The registry's role gate (S0.7 WP-M0-07 task 7; SEAM-14 INV-AUZ-13): the claim's restricted host-maintenance
+    /// session is refused, and only an active account holding at least one of `roles` passes. An empty `roles` passes
+    /// no one: a row that needs no role never calls this.
+    ///
+    /// # Errors
+    /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
+    pub(crate) fn require_any_role(
+        &self,
+        session: &VerifiedSession,
+        roles: &[&str],
+    ) -> Result<(), Refusal> {
         if session.restriction == Restriction::HostMaintenance {
             return Err(Refusal::problem(auz::AUZ_DENIED));
         }
         match self.store.active_account_of(session.principal_id) {
-            Ok(Some((_, _, roles))) if roles.iter().any(|r| r == NODE_ADMIN_ROLE) => Ok(()),
+            Ok(Some((_, _, held))) if held.iter().any(|r| roles.contains(&r.as_str())) => Ok(()),
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The password policy new verifiers are made under (the claim consume's and an account create's).
+    pub(crate) fn password_policy(&self) -> &PasswordPolicy {
+        &self.policy
     }
 
     /// The host with its CP-019 broker client (S4.2 c, `POST /v1/search`).
@@ -406,6 +461,31 @@ impl ClaimHost {
                 error = ?e,
                 "local-only refusal: the J1 audit record was not written; its count moves to the next record"
             );
+        }
+    }
+
+    /// Folds `peer`'s attempt at development route `action` (5 enable, 6 disable) on this socket and, when it opens the
+    /// (uid, action) window, writes its `dev.mode.refused` record through [`crate::devmode::DevMode::refuse_peer`], the
+    /// record `agent.admin.local` writes for a refused peer (WP-D1-04 task 6). Called after the answer was written, so
+    /// the answer and its timing equal an unknown route's. A host without the state machine writes nothing (logged); a
+    /// record that is not written is logged by `refuse_peer`. Blocking: at most one `fdatasync`.
+    pub(crate) fn development_refused(&self, peer: crate::devmode::Peer, action: u32) {
+        let Some(dev) = self.devmode.as_ref() else {
+            tracing::warn!(
+                f.uid = peer.uid,
+                f.action = action,
+                "agent.mgmt.local: a development route was refused without a development state machine; no record"
+            );
+            return;
+        };
+        let now = self.now_ms();
+        // a poisoned fold still writes: an unbounded record beats a missing one
+        let opens = match self.dev_refusals.lock() {
+            Ok(mut f) => f.note((peer.uid, action), now).is_some(),
+            Err(_) => true,
+        };
+        if opens {
+            dev.refuse_peer(peer, action);
         }
     }
 
@@ -970,6 +1050,11 @@ pub(crate) async fn serve(l: UnixListener, host: Arc<ClaimHost>) {
             continue;
         };
         let uid = cred.uid();
+        let peer = crate::devmode::Peer {
+            uid,
+            gid: cred.gid(),
+            pid: cred.pid().and_then(|p| u32::try_from(p).ok()).unwrap_or(0),
+        };
         let admitted = gate.lock().map(|mut g| g.admit(uid)).unwrap_or(false);
         if !admitted {
             // over the cap: closed at accept, nothing rendered
@@ -983,17 +1068,33 @@ pub(crate) async fn serve(l: UnixListener, host: Arc<ClaimHost>) {
         tokio::spawn(async move {
             let _slot = slot;
             let mut stream = stream;
-            respond(&mut stream, uid, &host).await;
+            respond_peer(&mut stream, peer, &host).await;
         });
     }
 }
 
-/// Answers one request from a peer of `uid` on `s`, then closes it.
+/// [`respond_peer`] for a peer known by its uid alone (gid and pid 0): the tests' door.
+#[cfg(test)]
 pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     uid: u32,
     host: &Arc<ClaimHost>,
 ) {
+    let peer = crate::devmode::Peer {
+        uid,
+        gid: 0,
+        pid: 0,
+    };
+    respond_peer(s, peer, host).await;
+}
+
+/// Answers one request from `peer` (the kernel's `SO_PEERCRED` at accept) on `s`, then closes it.
+pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    peer: crate::devmode::Peer,
+    host: &Arc<ClaimHost>,
+) {
+    let uid = peer.uid;
     // minted before the handler, so a batch's audit record and the answer's problem carry the one request ID; no ID
     // from the CSPRNG: closed, nothing run or rendered
     let Some(rq) = mint_request_id() else {
@@ -1001,33 +1102,45 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     };
     let mut route = None;
-    let outcome =
-        match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid, &mut route)).await {
-            Ok(Ok(input)) => {
-                // every handler reads or writes the journal under its lock: off the async workers
-                let host = Arc::clone(host);
-                match tokio::task::spawn_blocking(move || match input {
-                    Input::Claim(req) => host
-                        .consume(&req.admin, &req.password, &rq)
-                        .map(|r| Done::Claimed(Box::new(r))),
-                    Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
-                    Input::DevelopmentStatus => development_status(&host).map(Done::View),
-                    Input::RecoveryPolicyGet => host.recovery.get().map(Done::Policy),
-                    Input::RecoveryPolicySet { if_match, body } => host
-                        .recovery
-                        .set(&if_match, &body, &rq, host.store.now_unix_ns())
-                        .map(Done::Policy),
-                })
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
-                }
+    let mut development = None;
+    let outcome = match tokio::time::timeout(
+        REQUEST_DEADLINE,
+        read_request(s, uid, &mut route, &mut development),
+    )
+    .await
+    {
+        Ok(Ok(input)) => {
+            // every handler reads or writes the journal under its lock: off the async workers
+            let host = Arc::clone(host);
+            match tokio::task::spawn_blocking(move || match input {
+                Input::Claim(req) => host
+                    .consume(&req.admin, &req.password, &rq)
+                    .map(|r| Done::Claimed(Box::new(r))),
+                Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
+                Input::DevelopmentStatus => development_status(&host).map(Done::View),
+                Input::RecoveryPolicyGet => host.recovery.get().map(Done::Policy),
+                Input::RecoveryPolicySet { if_match, body } => host
+                    .recovery
+                    .set(&if_match, &body, &rq, host.store.now_unix_ns())
+                    .map(Done::Policy),
+                Input::Unregister(id) => host
+                    .console
+                    .as_ref()
+                    // SEAM-17 INV-MGT-34: no console store on this host is an error, never a silent success
+                    .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
+                    .and_then(|c| c.unregister(&id, peer, &rq))
+                    .map(|_| Done::NoContent),
+            })
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
             }
-            Ok(Err(refusal)) => Err(refusal),
-            // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
-            Err(_) => Err(Refusal::Close),
-        };
+        }
+        Ok(Err(refusal)) => Err(refusal),
+        // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
+        Err(_) => Err(Refusal::Close),
+    };
     // a local-only refusal on the claim routes is audited (folded per uid and route, SEAM-18 §3.7), after its answer;
     // the status route's refusal is not (`route` stays `None`: no MGT audit_code names it yet; seam note)
     let local_only = route.filter(|_| {
@@ -1072,6 +1185,7 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                 },
             )
         }
+        Ok(Done::NoContent) => Some(response(204, reason(204), "application/json", &[])),
         Err(Refusal::Close) => None,
         Err(Refusal::Problem {
             code,
@@ -1087,6 +1201,11 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(route) = local_only {
         let host = Arc::clone(host);
         let _ = tokio::task::spawn_blocking(move || host.refused(uid, route)).await;
+    }
+    // WP-D1-04 task 6: a development route attempted here is audited after its unknown-route answer
+    if let Some(action) = development {
+        let host = Arc::clone(host);
+        let _ = tokio::task::spawn_blocking(move || host.development_refused(peer, action)).await;
     }
 }
 
@@ -1122,6 +1241,9 @@ enum Input {
         if_match: Vec<String>,
         body: Vec<u8>,
     },
+    /// `DELETE /v1/system/console-bindings/{binding_id}`: the binding ID as the path names it (checked by the
+    /// handler, so a malformed one is the concealed 404 an unknown one gets).
+    Unregister(String),
 }
 
 /// A handler's answer.
@@ -1132,14 +1254,18 @@ enum Done {
     View(Vec<u8>),
     /// A recovery policy route's answer.
     Policy(crate::recovery::policy::Answer),
+    /// No body (204).
+    NoContent,
 }
 
 /// Reads and checks one request, in SEAM-17 §3.10.5's order. `route` is set once the target names an audited claim
-/// route; the development status route leaves it `None`.
+/// route; the development status route leaves it `None`. `development` is set to the audit_code (5, 6) when the path
+/// names a development route of `agent.admin.local`, which is refused as an unknown route.
 async fn read_request<S: AsyncRead + Unpin>(
     s: &mut S,
     uid: u32,
     route: &mut Option<super::claim_audit::LocalRoute>,
+    development: &mut Option<u32>,
 ) -> Result<Input, Refusal> {
     // 1. the head, for every peer
     // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
@@ -1165,6 +1291,13 @@ async fn read_request<S: AsyncRead + Unpin>(
     let malformed = || Refusal::problem(err::ERR_MALFORMED_MESSAGE);
     let (method, target) = request_line(head).ok_or_else(malformed)?;
     let headers = parse_headers(head).ok_or_else(malformed)?;
+    // WP-D1-04 task 6: the development enable and disable are agent.admin.local's only (SEAM-17 INV-MGT-23); by any
+    // method and from any peer they get the unknown route's concealed answer here, and `respond` audits the attempt
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    if let Some(action) = super::admin::development_action(path) {
+        *development = Some(action);
+        return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
     // the development status route (SEAM-17 §3.10.4: LocalOnly, node-root on this socket; SEAM-12 INV-NET-36)
     if target == DEVELOPMENT_STATUS_PATH {
         // SEAM-17 OD-MGT-13: only uid 0 reads it; a non-root peer is refused before anything else is checked
@@ -1215,6 +1348,25 @@ async fn read_request<S: AsyncRead + Unpin>(
             }
             _ => Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
         };
+    }
+    // WP-D1-01 S2.1: the console unregister (SEAM-17 §3.17.2; registry row system.console_bindings.delete, LocalOnly):
+    // node-root on this socket only; the network listener conceals it and the console channel refuses it
+    if method == "DELETE"
+        && let Some(id) = path.strip_prefix(super::console::CONSOLE_BINDINGS_ITEM_PREFIX)
+    {
+        // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        // no body (the row's body kind is none): no framing header, and nothing after the head
+        if headers.has("transfer-encoding")
+            || headers.has("expect")
+            || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+            || buf.len() != head_end.saturating_add(4)
+        {
+            return Err(malformed());
+        }
+        return Ok(Input::Unregister(id.to_owned()));
     }
     // 2. a non-root peer on a claim route, before its body is read (SEAM-17 §3.10.4, CT-MGT-77)
     let this = match target {
@@ -1293,6 +1445,10 @@ pub(crate) fn valid_idempotency_key(k: &str) -> bool {
 pub(crate) struct Headers(Vec<(String, String)>);
 
 impl Headers {
+    /// Headers built by the card itself, names lowercase (a console channel request, WP-D1-02 E1).
+    pub(crate) fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        Self(pairs)
+    }
     pub(crate) fn has(&self, name: &str) -> bool {
         self.0.iter().any(|(n, _)| n == name)
     }
@@ -1448,7 +1604,7 @@ pub(crate) fn problem_body_reconciled(
                 vec![FieldError {
                     code: entry.name().to_owned(),
                     field_id: f.to_owned(),
-                    pointer: format!("/{f}"),
+                    pointer: field_pointer(f),
                     schema_digest: String::new(),
                     constraint: match f {
                         "password" => "15-256 bytes of UTF-8".to_owned(),
@@ -1476,9 +1632,22 @@ pub(crate) fn problem_body_reconciled(
                         "reason" | "disposable_data_area" => {
                             "1-256 bytes of printable ASCII".to_owned()
                         }
-                        _ => {
-                            "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
+                        // WP-D1-03 T6a: the core-upgrade plan (SEAM-17 §3.15; XO ruling, 9 November 2026)
+                        "expected_config_generation" => {
+                            "required: a canonical decimal string; \"0\" when no config is applied".to_owned()
                         }
+                        "staged_artifact_digest" => {
+                            "the digest of a verified core artifact staged on this node".to_owned()
+                        }
+                        "artifact_kind" => "\"core\"".to_owned(),
+                        "drain" => {
+                            "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
+                                .to_owned()
+                        }
+                        // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate
+                        _ => nv_stx_telemetry::export::sink::field_constraint(f)
+                            .unwrap_or("1-64 bytes of [a-z0-9._-], starting with a letter or digit")
+                            .to_owned(),
                     },
                     correction: String::new(),
                 }]
@@ -1490,6 +1659,19 @@ pub(crate) fn problem_body_reconciled(
         vendor: None,
     };
     Some((status, serde_json::to_vec(&p).ok()?))
+}
+
+/// The RFC 6901 pointer of a refused field: `/<field>`, and for an indexed path such as `sinks[3].endpoint` (WP-D3-22
+/// task 3) `/sinks/3/endpoint`.
+fn field_pointer(f: &str) -> String {
+    if f.contains('[') {
+        format!(
+            "/{}",
+            f.replace('[', "/").replace("].", "/").replace(']', "")
+        )
+    } else {
+        format!("/{f}")
+    }
 }
 
 #[cfg(test)]

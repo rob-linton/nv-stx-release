@@ -638,6 +638,8 @@ SEAM-12 §6 and `net.v1.toml`):
 | `EXT_PACKAGE_UNTRUSTED` | Retired before first use (31 Oct 2026): SEAM-16 §3.6 V5 failures are SEAM-19 `DEP_SIGNATURE_REQUIRED`, `DEP_SIGNER_NOT_TRUSTED`, `DEP_PROVENANCE_INVALID`, `DEP_REVOCATION_STALE`, `DEP_ARTIFACT_REVOKED`, `DEP_ROLLBACK_REFUSED` or `DEP_DEV_ONLY_ARTIFACT` (SEAM-19 §3.15 steps 10-14); the name is never registered or reused | — | — |
 | `EXT_ARTIFACT_INCOMPATIBLE` | Retired before first use (31 Oct 2026): SEAM-16 §3.6 V6 failures are SEAM-19 `DEP_TARGET_MISMATCH` (step 5) and V7 failures `DEP_ABI_INCOMPATIBLE` (step 6); ABI failures at activation stay `EXT_ABI_INCOMPATIBLE`; the name is never registered or reused | — | — |
 | `EXT_HOOK_DENIED` | `gate_rejected` | `no` | (MVP §20 L1511) |
+| `EXT_BINDING_SUSPENDED`, `EXT_BINDING_REVOKED` | `state_conflict` | `after_change` | Gate or delivery for a suspended or revoked binding; SEAM-16 §6.1; `ext.v1.toml` ordinals 9-10, effect `none` (#1655 d39f07bc1) [PROPOSED] |
+| `EXT_CAPABILITY_DENIED` | `permission_denied` | `no` | Host call or provider answer outside the effective capability set; SEAM-16 §6.1; `ext.v1.toml` ordinal 11, effect `none` (#1655 d39f07bc1) [PROPOSED] |
 | `EXT_HOOK_INDETERMINATE`, `EXT_HOOK_ERROR`, `EXT_HOOK_TIMEOUT` | `gate_indeterminate` | `after_change` | Never fail open (MKT §6 L226) |
 | `EXT_JOB_DEAD_LETTER` | `state_conflict` | `after_change` | Dead-letter inspection (MKT §10 L503) |
 | `EXT_SINK_INDETERMINATE` | `outcome_unknown` | `reconcile` | (MKT §10 L499) |
@@ -1076,6 +1078,11 @@ pub struct RetryBudget { /* token bucket: deposit `ratio` per first attempt, spe
 impl RetryBudget { pub fn new(ratio_milli: u32, burst: u32) -> Self; pub fn on_first_attempt(&self); pub fn try_acquire(&self) -> bool; }
 ```
 
+As implemented (#1642, WP-D2-04 task 2) [PROPOSED]: `crates/nv-stx-errors/src/backoff.rs` has `BackoffPolicy {initial,
+multiplier, cap, max_attempts, jitter}`; `max_alternates` and `min_attempt_budget` are not there yet. `delay(attempts,
+draw: u64)` takes one uniform draw from the caller instead of a `rand_core` RNG (the L0 leaf has no dependency). The
+`EXT_JOB` const is the `ext.job` row below; its consumer is nv-stx-storage's `exec::jobs::Jobs::finish`.
+
 Profiles (`schemas/errors/backoff-profiles.v1.toml`; values configurable through SEAM-19 within the bounds). Where
 a neighbour seam owns the retrying component, the row mirrors that seam's values and cites it; changing a value
 changes both documents in one commit. Jitter is `Full` unless the Notes say otherwise:
@@ -1115,6 +1122,7 @@ partial outage cannot multiply load (MVP §18 L1237: admission control instead o
 | S3 `503 SlowDown` | Always | ADM's value (SEAM-21 §3.11, §6.1: `ceil(deficit / rate)` clamped to 1..30 s with ±20 % jitter, never encoding another scope's state); 1 s only when no ADM hint exists (OD-ERR-10) |
 | S3 `409 OperationAborted` (lock conflict) | Always (OD-S3-03) | 1 s default; never derived from another session's private lease data beyond "held" |
 | S3 `503 ServiceUnavailable` | When the hint is known (not ready, maintenance) | Hint |
+| S3 `503 ServiceUnavailable` from nv-stx-lb while a storage session is down (q81) | The code's rule is `WhenHintKnown`, the error carries no hint, no effect and no reconcile reference, and at least one of the lb's storage session places (exec or META) is marked lost | 1 s: the lb's first re-establish interval (`SESSION_RETRY`). It never encodes storage state beyond "a session is down". Cleared per place; held until the last lost place is re-established [PROPOSED] (#1666) |
 | Management `429`/`503` | Always for `overloaded`; when known otherwise | ADM's value for `ADM_*` codes (as for `SlowDown`, 1..30 s with jitter); otherwise the hint; 1 s only when no hint exists |
 
 Header value: integer seconds, `ceil(ms / 1000)`, minimum 1, maximum 3,600.
@@ -1565,12 +1573,27 @@ nv-stx-agent management host, CP-023 routes, the `/dev/v1` PDK namespace and the
 | `request_id` | string | yes | `rq_` text form of `RequestId` (SEAM-02) | [ARCH] (ADMIN §3 L102) |
 | `retry` | object `{class, after_ms?}` | yes | `RetryClass` snake case | [PROPOSED] |
 | `effect` | string | yes | `none` \| `unknown` \| `partial` \| `committed` | [PROPOSED] |
-| `reconcile` | object `{kind, id}` | when `effect = unknown` | Own-scope references only (`operation`, `idempotency`, `upload`, `job`); `commit` is operator-only | [PROPOSED] |
+| `reconcile` | object `{kind, id}` | when `effect = unknown` | Own-scope references only (`operation`, `idempotency`, `upload`, `job`, `request`); `commit` is operator-only | [PROPOSED] |
 | `operation_id` | string | when an async operation is involved | Never grants access to another scope | [ARCH] (MKT §9 L294) |
 | `field_errors` | array ≤ 64 | `validation_failed` | Below | [ARCH] fields (PCFG §4 L93) |
 | `partial` | object | `effect = partial` | `PartialOutcome` summary + cursor | [ARCH] (CPD §3 L111) |
 | `params` | object | optional | Registered params rendered for the audience | [PROPOSED] |
 | `guard`, `origin`, `vendor` | strings | operator audience only | Never for tenant callers | [PROPOSED] |
+
+[PROPOSED] (#1321, lane nv-stx3; SEAM-20 owner ruling, 8 November 2026) **`reconcile.kind` `request`.** The kind
+vocabulary is `operation`, `idempotency`, `upload`, `job`, `commit`, `request`, append-only
+(`ProblemReconcileKind`, `nv_stx_errors::map::problem`; `problem.v1.schema.json`).
+- **What it names:** `id` is the document's own `request_id` (`rq_` text). The reconcile path is the audit trail:
+  the record holding that request ID is present exactly when the batch is durable.
+- **Where it is allowed:** only on a route whose journal batch carries an audit record holding that `request_id`
+  in the same batch. As built: the claim consume, the claim-info renewal and `PUT /v1/system/trust`. Routes whose
+  batch has no such record render no `request` reference. `idempotency` is used only where the batch persisted an
+  idempotency record under the caller's key.
+- **The check:** `Problem::check` refuses a `request` reference whose `id` is not the document's `request_id`, an
+  empty one included (`RequestReconcileNotThisRequest`).
+- **The audit read:** after an unknown outcome the node audit read (`GET /v1/system/audit`) answers 503
+  `ERR_DEPENDENCY_UNAVAILABLE` (retry `backoff`) until the journal settles at restart, never "absent" or a short
+  page.
 
 Field error (one per offending field) [ARCH] identifies stable code, field ID, JSON Pointer, schema digest,
 violated constraint and safe correction information, never echoing credentials, foreign IDs or sensitive
@@ -1986,6 +2009,8 @@ nv-stxctl exit codes (`schemas/errors/cli-exit-codes.v1.toml`) [PROPOSED] (OD-ER
 | A suite the caller did not request (`test --host-only` leaves out the physical suite) is reported as `not_requested` and does not count toward the exit; a host-only result is labelled `unit`, records the host triple, and is generic-host unit evidence (x86_64 or arm64; D35), never card or integration evidence (SEAM-16 INV-EXT-68). A physical suite with no `D/runs` client in the build is `ERR_NOT_AVAILABLE`, so unsupported (22) | [PROPOSED] |
 | A suite that executed no test is `NO DATA`, never `PASS` (SEAM-01 §3.20: `PASS` needs at least one assertion, and every assertion passed) | [PROPOSED] |
 | Planned PDK interfaces missing in the actual build are reported `NOT_AVAILABLE` (`ERR_NOT_AVAILABLE`) | [ARCH] (DIST §3 L94) |
+| `nv-stx-kms backup verify` (the service binary's local verb, SEAM-22 §3.21, SEAM-17 §3.21.3) exits 0 verified, 1 refused, 64 usage (any other flag, share flags included), 78 input unreadable | [PROPOSED] (#1619) |
+| `nv-stx-kms backup export` (the service binary's local verb, SEAM-22 §3.21, SEAM-17 §3.21.3) exits 0 exported, 1 refused (`verdict=REFUSED reason=<kind>`), 64 usage (any other flag, or a share-looking argument), 78 an unreadable state directory, manifest or share descriptor, or an `--out` that exists or cannot be written, 70 a local failure (no locked memory, the clock) | [PROPOSED] (#1641) |
 
 ### 3.27 Error telemetry
 
@@ -1997,7 +2022,7 @@ from this seam [PROPOSED].
 | Structured log fields on every error | The `nvstx.log.v1` object `err`: `err.code` (registered code name), `err.kind` (`ErrorKind` public code, the architecture's "error category"), `err.retry` (`RetryClass` name), `err.effect`, `err.guard` and `err.origin` (Operator-audience values: kept in the stored record, removed when a record is rendered to a tenant or namespace audience); `attempt.retry` and `attempt.route` (u32 counts, when retried or re-routed); `idem_fp` (8-byte idempotency-key fingerprint as 16 lowercase hex, never the key) | [ARCH] error category in logs (MVP §16 L1089); names [PROPOSED] (SEAM-18 §3.4) |
 | Audit | Every administrative mutation records idempotency/operation ID and outcome, including rejected privilege escalation | [ARCH] (ADMIN §3 L106) |
 | Traces | Retries, reconciliations and background work are linked through restart, distinguishing uncommitted work, ambiguous responses and confirmed publication | [ARCH] (PDE §5 L121) |
-| Metrics | Subsystem `err` (SEAM-18 §3.11), rows of `schemas/telemetry/metrics.v1.yaml` with `owner_seam = SEAM-20`: `nvstx_err_errors_total{service,kind}`, `nvstx_err_retries_total{service,retry_class,profile}`, `nvstx_err_retry_budget_exhausted_total{service,profile}`, `nvstx_err_idempotent_replays_total{surface}`, `nvstx_err_reconciles_total{surface,result}`, `nvstx_err_deadline_exceeded_total{service,hop}`. `kind` is the closed 44-value `ErrorKind` registry (the row justifies more than 32 values, as `op` does); `retry_class` is the 7 `RetryClass` names (the registry-wide key `class` means `TrafficClass` and is not reused); `code` is never a label, per-code detail goes to logs; no namespace, key or object labels in shared metrics | [ARCH] bounded cardinality (MVP §16 L1195); no object names in shared feeds (MKT §12 L622); names [PROPOSED] |
+| Metrics | Subsystem `err` (SEAM-18 §3.11), rows of `schemas/telemetry/metrics.v1.toml` with `owner_seam = SEAM-20`: `nvstx_err_errors_total{service,kind}`, `nvstx_err_retries_total{service,retry_class,profile}`, `nvstx_err_retry_budget_exhausted_total{service,profile}`, `nvstx_err_idempotent_replays_total{surface}`, `nvstx_err_reconciles_total{surface,result}`, `nvstx_err_deadline_exceeded_total{service,hop}`. `kind` is the closed 44-value `ErrorKind` registry (the row justifies more than 32 values, as `op` does); `retry_class` is the 7 `RetryClass` names (the registry-wide key `class` means `TrafficClass` and is not reused); `code` is never a label, per-code detail goes to logs; no namespace, key or object labels in shared metrics | [ARCH] bounded cardinality (MVP §16 L1195); no object names in shared feeds (MKT §12 L622); names [PROPOSED] |
 | Transfer accounting | Completed retried transfer attempts count payload traffic again | [ARCH] (MVP §16 L1131) |
 | Redaction | Secrets, keys, raw RDMA/lock capabilities never logged | [ARCH] (MVP §16 L1089) |
 
@@ -2458,4 +2483,5 @@ and the generated tables; a new `ErrorKind` needs every mapping table here in th
 | 0.29 | 6 November 2026 | §3.6 MD table: classifies SEAM-03 0.32's three bucket-admin codes (ordinals 22-24 of `schemas/errors/md.v1.toml`; lane nv-stx3; the number is the XO's; [PROPOSED]): `MD_BUCKET_EXISTS` and `MD_BUCKET_OWNED` `already_exists`, `MD_BUCKET_NOT_EMPTY` `state_conflict`, all retry `no`, effect `none`. The S3 kind default of `already_exists` is `BucketAlreadyOwnedByYou` and of `state_conflict` 400 `InvalidRequest`; so `MD_BUCKET_EXISTS` carries the per-code `s3 = "BucketAlreadyExists"` and `MD_BUCKET_NOT_EMPTY` `s3 = "BucketNotEmpty"` (SEAM-07 §3.23 catalogue codes, 409, each listing the code's kind); `MD_BUCKET_OWNED` renders its kind default. `generated/md.rs` regenerated by `cargo xtask codegen`; the MD golden fixture and the registry count (24) follow. No kind, existing code, ordinal, mapping, exit number, INV, CT or OD changed |
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 9 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
 | 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1175 and #1196: §3.25 (channel ErrorStatus reconcile kinds, ERR_DEADLINE_EXCEEDED as the GOAWAY reason on a renewal timeout). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | §3.6 classifies SEAM-16's newly registered `EXT_BINDING_SUSPENDED`/`EXT_BINDING_REVOKED` (`state_conflict`, `after_change`) and `EXT_CAPABILITY_DENIED` (`permission_denied`, `no`), `ext.v1.toml` ordinals 9-11 (#1655 d39f07bc1), as the owner proposed. The ordinals 12/13 rows wait for #1592. Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

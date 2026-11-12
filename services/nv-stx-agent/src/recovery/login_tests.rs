@@ -263,7 +263,7 @@ fn normalized(head: &str, body: &str) -> (String, String) {
 }
 
 /// ALLOW: a valid signature gives an `nvx1v_` token whose session reads `GET /v1/recovery` (200, the seven §3.19 rows:
-/// status and evidence possible, the five others `ERR_FEATURE_PLANNED`), with its `mgt.session.created` record (action 39, the
+/// status and evidence possible, the five others `ERR_FEATURE_PLANNED`), with its `mgt.session.created` record (action 55, the
 /// recovery origin bit) and no secret in the journal. DENY: a replayed nonce, a nonce older than 60 s, a nonce for key A used with key B,
 /// a nonce of uid 1000 used by uid 1001, an unknown key_id, a signature over another node's audience and one flipped
 /// bit each get the one identical 401 `AUZ_LOGIN_FAILED` (identical but for the request ID), with the internal code
@@ -311,7 +311,7 @@ fn recovery_login_issues_a_session_and_every_refusal_is_one_answer() {
         .filter(|e| e.kind_code == nv_stx_telemetry::audit::kinds::MGT_SESSION_CREATED)
         .collect();
     assert_eq!(created.len(), 1);
-    assert_eq!(created[0].action, 39);
+    assert_eq!(created[0].action, 55);
     assert_eq!(created[0].origin_flags, 1 << 1);
     // DENY, each from its own uid so no case is throttled by another
     let aud = format!(
@@ -394,7 +394,7 @@ fn recovery_login_issues_a_session_and_every_refusal_is_one_answer() {
         .into_iter()
         .filter(|e| e.kind_code == nv_stx_telemetry::audit::kinds::MGT_SESSION_LOGIN_FAILED)
         .inspect(|e| {
-            assert_eq!(e.action, 39);
+            assert_eq!(e.action, 55);
             assert_eq!(e.origin_flags, 1 << 1);
         })
         .filter_map(|e| match e.outcome.and_then(|o| o.outcome) {

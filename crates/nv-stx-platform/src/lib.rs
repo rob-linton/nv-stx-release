@@ -5,6 +5,9 @@
 //! `OwnershipGuard` of the generic core (WP-D0-04 task 8).
 #![forbid(unsafe_code)]
 
+// SEAM-26 INV-NVP-08: the coexistence report v1 (§3.10, WP-M0-04 task 7), parts never netted, and its fit verdict.
+pub mod baseline;
+pub mod descriptor;
 pub mod matrix;
 pub mod ownership;
 

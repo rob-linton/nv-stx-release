@@ -836,8 +836,8 @@ internal stage that must exercise the operation on the card / public contract st
 | 3 | DeleteBucket | `DELETE /{b}` | C | DEV-0 / M1 | `409 BucketNotEmpty` while versions, markers or uploads exist [PROPOSED] |
 | 4 | HeadBucket | `HEAD /{b}` | M | DEV-0 / M1 | Returns `x-amz-bucket-region` = `signing_region` [PROPOSED] |
 | 5 | GetBucketLocation | `GET /{b}?location` | M | DEV-1 / M1 | [PROPOSED] |
-| 6 | GetBucketVersioning | `GET /{b}?versioning` | M | DEV-1 / M1 | [ARCH] versioning ops (MVP §7 L509) |
-| 7 | PutBucketVersioning | `PUT /{b}?versioning` | C | DEV-1 / M1 | `Suspended` rejected on a lock-enabled bucket [ARCH] (MVP §7 L548) with `409 InvalidBucketState` [PROPOSED code]; MFA delete unsupported [PROPOSED] |
+| 6 | GetBucketVersioning | `GET /{b}?versioning` | M | DEV-1 / M1 | [ARCH] versioning ops (MVP §7 L509). [ARCH] (#1043, #1586) S3-visible versioning is a SEAM-16 `nv-stx.version-lifecycle.v1` provider (MVP §7 L509; operator directive of 3 November 2026, "object versioning and lifecycle are plugins"): with none installed every bucket is unversioned and this answers the empty `VersioningConfiguration` (no `Status`), decided as `s3:GetBucketVersioning` on the bucket target |
+| 7 | PutBucketVersioning | `PUT /{b}?versioning` | C | DEV-1 / M1 | `Suspended` rejected on a lock-enabled bucket [ARCH] (MVP §7 L548) with `409 InvalidBucketState` [PROPOSED code]; MFA delete unsupported [PROPOSED]. [PROPOSED] (#1586) Served as a unary SEAM-08 `Bucket` target (`BucketTarget.op` 5, `op` = this ID, a one-byte state, 2 `Enabled` or 3 `Suspended`), decided as `s3:PutBucketVersioning` on the bucket target; storage's node provider admits the change against the `BucketRecord` read for update and SEAM-03 stores it in `BucketRecord.versioning`. With no provider installed it is `ERR_FEATURE_NOT_INSTALLED` (`501 NotImplemented`), with one that is unavailable `ERR_PROVIDER_UNAVAILABLE` (`503`), both before anything is read; no build installs one until the SEAM-05 publication coupling exists. The body is one `VersioningConfiguration` of at most 1 KiB (`Status` required; `MfaDelete` `Enabled` and the `x-amz-mfa` header are `501`, never ignored); success is `200` with no body |
 | 8 | PutBucketPolicy | `PUT /{b}?policy` | M | DEV-0 / M1 | Stores the SEAM-14 §3.13 policy document as bucket metadata; the core never evaluates it, only a selected CP-018 authorization plugin does (operator D38, XO ruling D38.1; SEAM-14 §3.11.1); body checksum as DeleteObjects (`x-amz-checksum-*`, CRC64NVME included) [PROPOSED] (WP-D0-17 PR-2) |
 | 9 | GetBucketPolicy | `GET /{b}?policy` | M | DEV-0 / M1 | Returns the stored document byte for byte [PROPOSED] (WP-D0-17 PR-2) |
 | 10 | ListObjectsV2 | `GET /{b}?list-type=2` | M | DEV-0 / M1 | §3.13 [ARCH] (MVP §7 L520) |
@@ -872,6 +872,8 @@ internal stage that must exercise the operation on the card / public contract st
 | 53 | PutBucketNotificationConfiguration | `PUT /{b}?notification` | M | DEV-3 / M1-M2 | Handler-bound, CP-001; only matrix-listed fields [ARCH] (CPD §3 L99) |
 | 54 | GetBucketNotificationConfiguration | `GET /{b}?notification` | M | DEV-3 / M1-M2 | |
 | 55 | CreateTenantPrincipal | `POST /?x-nv-stx-principals` (service root) | C | DEV-0 pilot (S1.14 task 3) | An nv-stx S3-surface extension (XO ruling of 7 November 2026): SigV4, namespace owner only (OD-AUZ-30); append-only inside INV-S3-43's `0x0001`-`0x7FFF` range, not `0x8001`. Storage mints the principal and its credential; the new secret appears only in the owner-authorised 2xx body (INV-S3-39) [PROPOSED] (lane nv-stx5, #1020) |
+| 56 | CreateDestinationGrant | `POST /{b}?x-nv-stx-destination-grants=<release digest>` | C | DEV-2 pilot (WP-D2-05 task 2) | An nv-stx S3-surface extension, SigV4, the bucket owner only (SEAM-14 §3.16; a bucket policy never grants it): the bucket's owner grants one extension release, named by its digest (exactly 64 lowercase hex digits, else 400 `InvalidArgument`, `DM_NON_CANONICAL_TEXT`), the right to write derived output into the bucket. Storage mints the `gt_` grant ID; the answer is 200 with `<CreateDestinationGrantResult><GrantId>gt_…</GrantId></CreateDestinationGrantResult>` [PROPOSED] (#1682) |
+| 57 | RevokeDestinationGrant | `DELETE /{b}?x-nv-stx-destination-grant=<gt_…>` | C | DEV-2 pilot (WP-D2-05 task 2) | Its revoke, likewise the bucket owner's alone; the value is a canonical `DestinationGrantId` (else 400 `InvalidArgument`, `DM_INVALID_ID`). 204; a grant that is absent or of another bucket is concealed as `NoSuchKey`; a grant already revoked answers 204 with nothing written [PROPOSED] (#1682) |
 
 Not in the MVP manifest; answered with an explicit error, never a silent no-op [ARCH] (MVP §20 L1420;
 MVP §7 L518) [PROPOSED codes]:
@@ -1288,7 +1290,7 @@ Request headers recognised in v1 [PROPOSED unless tagged]. Header handling outsi
 success [ARCH] explicit unsupported result (MVP §20 L1420); any other unrecognised header is ignored for
 semantics, still covered by SigV4 if signed, and counted in the bounded metric
 `nvstx_s3_ignored_headers_total{op}` (SEAM-18 `op` label; no header-name label), registered as a row of
-SEAM-18's `schemas/telemetry/metrics.v1.yaml` with `owner_seam = SEAM-07` (SEAM-18 §3.11, INV-TEL-47).
+SEAM-18's `schemas/telemetry/metrics.v1.toml` with `owner_seam = SEAM-07` (SEAM-18 §3.11, INV-TEL-47).
 
 | Header | Operations | Semantics |
 |---|---|---|
@@ -1391,6 +1393,7 @@ served; it is validated and not stored (SEAM-03 OD-MD-33 (a)), and a header `x-a
 | Rule | Tag |
 |---|---|
 | Bucket versioning states `Unversioned` (never enabled), `Enabled`, `Suspended` | [PROPOSED] (AWS states) |
+| The S3-visible versioning behaviour of this section (the bucket versioning state and API, retained noncurrent versions, non-`null` public version IDs, delete markers) is a SEAM-16 `nv-stx.version-lifecycle.v1` provider, never core; core keeps the internal generation (MVP §6 L494). Core still serves ListObjectVersions, listing each key's current head as its one `null`, latest version (§3.8 row 12); a provider adds the noncurrent versions and delete markers. With no provider installed a bucket is unversioned: an overwrite supersedes, GetBucketVersioning reports unversioned and PutBucketVersioning is `501` (§3.8 rows 6-7) | [ARCH] (MVP §6 L494, §7 L509; operator directive of 3 November 2026) |
 | Every publication, including overwrites in unversioned/suspended buckets, gets a fresh internal generation; the public `versionId` (may be `null`) is an alias resolved with the exact key, not an internal identity | [ARCH] (MVP §6 L494) |
 | Public version IDs are resolved to internal generations before internal capabilities are created | [ARCH] (MVP §9 L613) |
 | Internal generations are never exposed as historical S3 versions where the API does not permit it | [ARCH] (MVP §6 L494) |
@@ -2317,7 +2320,7 @@ reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1
 | SEAM-15 key-provider (KEY) | Not on the raw path; future SSE | TLS group pins for the manifest |
 | SEAM-16 plugin-extension (EXT) | Hooks after verification; lists the `ProtocolAdapter` extension point `nv-stx.protocol.s3.v1` (trait owned here, §3.9); CP-021 package | `put.admit`, `head.admit`, `list.admit`, `get.admit`, `mutation.admit` positions |
 | SEAM-17 management-api (MGT) | Publishes `N/s3-capabilities`, `N/endpoints`, `/s3-credentials`, `N/writer-locks` | `s3-capabilities` body schema, manifest publication; management `OperationCode` range `0x8000`-`0xFFFF` (reserved by §3.8) |
-| SEAM-18 telemetry-audit (TEL) | Request IDs, audit of S3 access, LB metrics | `x-amz-request-id` = canonical `rq_` text of the `RequestId`, whose bytes are the root trace ID (SEAM-18 §3.13); redaction rules; S3 metric rows in `metrics.v1.yaml` with `owner_seam = SEAM-07` and the `op` label (e.g. `nvstx_s3_ignored_headers_total`) |
+| SEAM-18 telemetry-audit (TEL) | Request IDs, audit of S3 access, LB metrics | `x-amz-request-id` = canonical `rq_` text of the `RequestId`, whose bytes are the root trace ID (SEAM-18 §3.13); redaction rules; S3 metric rows in `metrics.v1.toml` with `owner_seam = SEAM-07` and the `op` label (e.g. `nvstx_s3_ignored_headers_total`) |
 | SEAM-19 deployment-runtime (DEP) | Configuration of budgets, listeners, packaging of CP-021 | Config keys for §3.3 |
 | SEAM-20 errors-retries (ERR) | Taxonomy and retry classes | §3.23 "SEAM-20 kind" column (from SEAM-20 §3.20), S3-domain fragment `schemas/errors/s3.v1.toml` (domain `0x07`), `Deadline` / `budget_ms` (OD-ERR-07 decided (a)) |
 | SEAM-21 admission-quotas (ADM) | Post-auth admission, quotas, `SlowDown`; quota reservation at W1 in nv-stx-storage (SEAM-21 §3.7), never at nv-stx-lb; owns the pre-authentication budget model, this seam owns the S3 listener's values (§3.3; SEAM-21 §1, §3.16) | `QuotaExceeded`, `TooManyBuckets`, `Retry-After`; `ADM_PREAUTH_BUDGET` → `503 SlowDown` (§3.23; S3-domain ordinal 31 retired) |
@@ -2383,7 +2386,7 @@ A change to this seam updates, in the same change set (see router skill `nv-stx-
    (mirrored by `CredentialRestrictionView`) and the operation-to-rights table, SEAM-01 for `nv-stx-s3` crate
    edges, SEAM-02 for the `OperationCode` range, `RequestId` text form and `PublicVersionId` format,
    SEAM-02/SEAM-03 for continuation-token requirements (OD-S3-30), SEAM-18 for S3 metric rows in
-   `metrics.v1.yaml` (`owner_seam = SEAM-07`), SEAM-21 for pre-authentication budget values and
+   `metrics.v1.toml` (`owner_seam = SEAM-07`), SEAM-21 for pre-authentication budget values and
    `ADM_PREAUTH_BUDGET`.
 5. Conformance tests `CT-S3-*` and `tests/scenarios/s3/`; rerun real consumers (CP-007/CP-008 and the S3
    conformance suite are standing regression consumers [ARCH] (MVP §18 L1270)).
@@ -2588,4 +2591,5 @@ A change to this seam updates, in the same change set (see router skill `nv-stx-
 | 1.0 | 7 November 2026 | §3.22 "nv-stx detail" row: CP-021 emits the `x-nv-stx-error-code` header, never the `<NvStxDetail>` element, for the codes in its exposed list (today `IO_PUBLISH_CONFLICT`), pending OD-S3-02's manifest, and every listed code passes `check_exposable` (INV-S3-14), as #1025 built it (lane nv-stx7); clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | §3.8 row 12 ListObjectVersions is served over the C2 ListObjects head scan while every bucket is Unversioned (each head is its key's one version, VersionId `null`, IsLatest true; `version-id-marker` only with a `key-marker`; an empty truncated page is continued at most 10 calls / 2 s, then 503 `S3_LIST_SCAN_BUDGET_EXHAUSTED`, OD-S3-27), as #1043 built it (WP-D3-02 task 7); [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 8 November 2026 | 1.0 clarifications (pilot, rows from #1100, #1102, #1050, #1063, #1066, #1115; owner nv-stx8): §3.3 requests per connection 10,000; §3.14 DeleteObjects per-entry budget; §3.8/§3.15 GetObjectTagging and UploadPartCopy served (S4.6 pilot); §3.23 ordinal 42 `S3_COPY_SOURCE_RANGE_INVALID`; §3.21 the CRC-32C permit digest for unsigned PutObject under SEAM-08 bit 18; clarified in place at 1.0 |
+| 1.0 | 9 November 2026 | 1.0 clarifications (pilot, rows from #1586; owner nv-stx8): §3.8 rows 6-7 and a §3.12 row: S3-visible versioning is the SEAM-16 `nv-stx.version-lifecycle.v1` provider (operator directive of 3 November 2026; MVP §6 L494, §7 L509 amended); PutBucketVersioning is a SEAM-08 `Bucket` target (op 5) the node's provider decides, 501 with none installed and 503 with one unavailable; clarified in place at 1.0 |
 <!-- nv-stx:seam-changelog end -->

@@ -46,7 +46,7 @@
   { "code": "0x001B", "prefix": "nc", "name": "EnrollmentClaimId", "state": "active", "semantics": "MGT / ID" },
   { "code": "0x001C", "prefix": "ug", "name": "UpgradeId", "state": "retired", "semantics": "MGT" },
   { "code": "0x001D", "prefix": "ds", "name": "DevSessionId", "state": "active", "semantics": "MGT / DEP" },
-  { "code": "0x001E", "prefix": "db", "name": "DebugGrantId", "state": "active", "semantics": "MGT" },
+  { "code": "0x001E", "prefix": "db", "name": "DebugGrantId", "state": "retired", "semantics": "MGT" },
   { "code": "0x0020", "prefix": "sl", "name": "StagingLeaseId", "state": "active", "semantics": "MD / IO" },
   { "code": "0x0021", "prefix": "mv", "name": "MvccLeaseId", "state": "active", "semantics": "MD" },
   { "code": "0x0022", "prefix": "oe", "name": "OutboxEventId", "state": "active", "semantics": "MD" },

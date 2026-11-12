@@ -47,6 +47,9 @@ const RECOVERY_PREFIX: &str = "/v1/recovery";
 const RECOVERY_PRE_AUTH: [&str; 2] = ["/v1/recovery/challenges", "/v1/recovery/sessions"];
 /// The classes the network document leaves out: served on a local socket only.
 pub(crate) const OFF_NETWORK: [&str; 2] = ["local_only", "recovery"];
+/// The node roles a row may require (WP-M0-07 task 7; SEAM-14 node roles the host enforces today): `node.admin`, and
+/// the two a node administrator grants to node-local accounts (`system.accounts.create`).
+const NODE_ROLES: [&str; 3] = ["node.admin", "node.operator", "node.read-only"];
 /// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
 const CHANNEL_GROUPS: [(&str, &str); 8] = [
     ("observe", "Observe"),
@@ -82,6 +85,7 @@ struct Row {
     authorities: Vec<String>,
     class: Class,
     action: Action,
+    roles: Vec<String>,
     body: Body,
     idempotency: String,
     revision: String,
@@ -235,6 +239,18 @@ fn template_params(t: &str) -> Result<Vec<String>, String> {
 }
 
 /// Every rule violation, each prefixed `SEAM-17 §3.2:`; empty when the registry and frame are valid.
+/// Whether the console channel may carry `row` (SEAM-23 §3.12 check 6, INV-CON-14): node authority only (no cluster
+/// authority), not a `local_only` or `recovery` class, and not under `/local/` or `/v1/recovery`.
+fn channel_carriable(row: &Row) -> bool {
+    let path = row.path_template.as_str();
+    row.authorities.iter().all(|a| a == "node")
+        && !row.authorities.is_empty()
+        && !["local_only", "recovery"].contains(&row.class.kind.as_str())
+        && !path.starts_with("/local/")
+        && path != "/v1/recovery"
+        && !path.starts_with("/v1/recovery/")
+}
+
 fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
     let mut e = vec![];
     let mut err = |s: String| e.push(format!("SEAM-17 §3.2: {SOURCE}: {s}"));
@@ -345,6 +361,15 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         if row.action.fixed != format!("mgmt:{op}") {
             err(format!("action {} is not mgmt:{op}", row.action.fixed));
         }
+        // WP-M0-07 task 7: the role column names only roles the host knows, each once
+        for (i, r) in row.roles.iter().enumerate() {
+            if !NODE_ROLES.contains(&r.as_str()) {
+                err(format!("role {r:?} is not a node role ({NODE_ROLES:?})"));
+            }
+            if row.roles[..i].contains(r) {
+                err(format!("role {r:?} is listed twice"));
+            }
+        }
         match (
             row.body.kind.as_str(),
             row.body.max_bytes,
@@ -390,6 +415,15 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
             g => err(format!(
                 "channel_group {g:?} must be a §3.25 group exactly when channel_delegable"
             )),
+        }
+        // SEAM-23 INV-CON-14: the console channel carries node-authority routes only, never a local-only, recovery or
+        // cluster route
+        if row.channel_delegable && !channel_carriable(row) {
+            err(
+                "channel_delegable needs node authority only, outside local_only/recovery classes and the /local/ \
+                 and /v1/recovery paths"
+                    .into(),
+            );
         }
         if row
             .page_bounds
@@ -479,6 +513,7 @@ fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
         "        action: {p}ActionSelector::Fixed({p}ActionName({:?})),",
         row.action.fixed
     )?;
+    writeln!(b, "        roles: &{:?},", row.roles)?;
     match (row.body.kind.as_str(), row.body.max_bytes) {
         ("json", Some(n)) => writeln!(b, "        body: {p}BodyKind::Json {{ max_bytes: {n} }},")?,
         ("chunk", Some(n)) => {
@@ -572,6 +607,7 @@ fn openapi_operation(row: &Row) -> Value {
         op.insert("x-nv-stx-stage".into(), json!(s));
     }
     op.insert("x-nv-stx-action".into(), json!(row.action.fixed));
+    op.insert("x-nv-stx-roles".into(), json!(row.roles));
     op.insert("x-nv-stx-feature".into(), json!(row.feature));
     op.insert("x-nv-stx-idempotency".into(), json!(row.idempotency));
     if let Some(k) = &row.async_kind {
@@ -592,6 +628,11 @@ fn openapi_operation(row: &Row) -> Value {
         );
     }
     op.insert("x-nv-stx-dev-only".into(), json!(row.dev_only));
+    // S0.7 WP-M0-07 task 7 (the API's limit schema): the request-body bound the host enforces (413 above it), on every
+    // row that takes a body; a bodiless row has none
+    if let Some(n) = row.body.max_bytes {
+        op.insert("x-nv-stx-max-body-bytes".into(), json!(n));
+    }
     let security = if row.class.kind == "local_only" {
         json!([{ "localRoot": [] }])
     } else if row.class.kind == "recovery" {
@@ -858,7 +899,7 @@ mod tests {
     fn row(op: &str, method: &str, path: &str) -> String {
         format!(
             r#"{{"operation":"{op}","method":"{method}","path_template":"{path}","authorities":["node"],
-            "class":{{"kind":"builtin"}},"action":{{"fixed":"mgmt:{op}"}},"body":{{"kind":"none"}},
+            "class":{{"kind":"builtin"}},"action":{{"fixed":"mgmt:{op}"}},"roles":["node.admin"],"body":{{"kind":"none"}},
             "idempotency":"not_applicable","revision":"none","async_kind":null,"feature":"API-B03",
             "channel_delegable":false,"channel_group":null,"page_bounds":null,"dev_only":false,"audit_code":null,
             "response_schema":"MeView","openapi":{{"summary":"s","success":{{"status":200,"description":"d"}},
@@ -907,6 +948,10 @@ mod tests {
         let op = &doc["paths"]["/v1/things/{item_id}"]["get"];
         assert_eq!(op["operationId"], "things.get");
         assert_eq!(op["x-nv-stx-action"], "mgmt:things.get");
+        assert_eq!(op["x-nv-stx-roles"], json!(["node.admin"]));
+        assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
+        // a bodiless row publishes no body bound
+        assert!(op.get("x-nv-stx-max-body-bytes").is_none(), "{op}");
         assert_eq!(op["security"], json!([{ "session": [] }]));
         assert_eq!(op["responses"]["404"]["description"], "gone");
         assert_eq!(
@@ -1046,6 +1091,66 @@ mod tests {
         assert!(e.contains("action mgmt:me.put is not mgmt:me.get"), "{e}");
     }
 
+    /// WP-M0-07 task 7. DENY: a role the host does not know, and a role listed twice. PRESERVE: no role at all.
+    #[test]
+    fn unknown_and_repeated_roles_are_refused() {
+        let me = row("me.get", "GET", "/v1/me");
+        let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.superuser\"]")]);
+        assert!(
+            e.contains("role \"node.superuser\" is not a node role"),
+            "{e}"
+        );
+        let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.admin\",\"node.admin\"]")]);
+        assert!(e.contains("role \"node.admin\" is listed twice"), "{e}");
+        // a role no route may require: node.kms-officer is granted only on a KMS card (SEAM-14 §3.19)
+        let e = errs(&[me.replace("[\"node.admin\"]", "[\"node.kms-officer\"]")]);
+        assert!(
+            e.contains("role \"node.kms-officer\" is not a node role"),
+            "{e}"
+        );
+        let mut rows = good();
+        rows[0] = rows[0].replace(
+            "[\"node.admin\"]",
+            "[\"node.admin\",\"node.operator\",\"node.read-only\"]",
+        );
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(
+            out[0]
+                .1
+                .contains("roles: &[\"node.admin\", \"node.operator\", \"node.read-only\"],"),
+            "{}",
+            out[0].1
+        );
+        let mut rows = good();
+        rows[0] = rows[0].replace("[\"node.admin\"]", "[]");
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        assert!(out[0].1.contains("roles: &[],"), "{}", out[0].1);
+        assert!(out[0].1.contains("roles: &[\"node.admin\"],"));
+    }
+
+    /// S0.7 WP-M0-07 task 7: a JSON or chunk row publishes its request-body bound as `x-nv-stx-max-body-bytes`, the
+    /// registry's `max_bytes` exactly; a bodiless row publishes none (checked in the generation test).
+    #[test]
+    fn a_body_row_publishes_its_body_bound() {
+        let json_row = row("things.create", "POST", "/v1/things")
+            .replace(
+                r#""body":{"kind":"none"}"#,
+                r#""body":{"kind":"json","max_bytes":4096}"#,
+            )
+            .replace(
+                r#""response_schema":"MeView""#,
+                r#""request_schema":"MeView","response_schema":"MeView""#,
+            );
+        let mut rows = good();
+        rows.push(json_row);
+        let out = generate_from(&reg(&rows), FRAME).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        assert_eq!(
+            doc["paths"]["/v1/things"]["post"]["x-nv-stx-max-body-bytes"],
+            json!(4096)
+        );
+    }
+
     /// DENY: templates whose parameter is not {snake_case}, has no schema, repeats, or whose literal is malformed.
     #[test]
     fn bad_templates_are_refused() {
@@ -1066,6 +1171,67 @@ mod tests {
             e.contains("parameter {thing_id} has no path_params schema"),
             "{e}"
         );
+    }
+
+    /// SEAM-23 INV-CON-14: a node-authority builtin row may be channel-delegable; a cluster, local-only or recovery
+    /// row, or a row under `/local/` or `/v1/recovery`, may not.
+    #[test]
+    fn only_a_node_authority_row_off_local_and_recovery_may_be_channel_delegable() {
+        let delegable = |r: String| {
+            r.replacen(
+                r#""channel_delegable":false,"channel_group":null"#,
+                r#""channel_delegable":true,"channel_group":"observe""#,
+                1,
+            )
+        };
+        let as_class = |r: String, k: &str| {
+            r.replacen(
+                r#""class":{"kind":"builtin"}"#,
+                &format!(r#""class":{{"kind":"{k}"}}"#),
+                1,
+            )
+        };
+        let refusal = "channel_delegable needs node authority only";
+        // ALLOW: a node-authority builtin row
+        let ok = delegable(row("me.get", "GET", "/v1/me"));
+        assert!(ok.contains(r#""channel_delegable":true"#), "{ok}");
+        let mut rows = good();
+        rows[0] = ok;
+        assert_eq!(errs(&rows), "", "a node builtin row may be delegable");
+        // DENY: each carriage the channel never has
+        let deny = [
+            (
+                "cluster authority",
+                delegable(row("me.get", "GET", "/v1/me")).replacen(
+                    r#""authorities":["node"]"#,
+                    r#""authorities":["node","cluster"]"#,
+                    1,
+                ),
+            ),
+            (
+                "local_only class",
+                as_class(delegable(row("me.get", "GET", "/v1/me")), "local_only"),
+            ),
+            (
+                "/local/ path",
+                delegable(row("local.node.claim", "POST", "/local/v1/node/claim")),
+            ),
+            (
+                "/v1/recovery path",
+                delegable(row("recovery.get", "GET", "/v1/recovery")),
+            ),
+            (
+                "/v1/recovery/ subpath",
+                delegable(row("recovery.evidence.get", "GET", "/v1/recovery/evidence")),
+            ),
+        ];
+        for (what, r) in deny {
+            assert!(r.contains(r#""channel_delegable":true"#), "{what}: {r}");
+            let mut rows = good();
+            rows.push(r);
+            let e = errs(&rows);
+            assert!(e.contains(refusal), "{what}: {e}");
+        }
     }
 
     /// A `local_only` row is served only on `agent.mgmt.local`: the network document has no path for it, while a

@@ -284,8 +284,13 @@ def scope_ok(s, path):
     need(shape, path)
 
 
-def live_ok(l, path):
-    need(id16(l.get("node_id", b"")) and 1 <= len(l.get("service", "").encode()) <= 32, path)
+def live_ok(l, c1, path):
+    # exactly one producer identity, by the stream: a C1 event's is the console, every other stream's a node
+    if c1:
+        producer = id16(l.get("console_id", b"")) and not l.get("node_id", b"")
+    else:
+        producer = id16(l.get("node_id", b"")) and not l.get("console_id", b"")
+    need(producer and 1 <= len(l.get("service", "").encode()) <= 32, path)
 
 
 def utf8len(s):
@@ -320,17 +325,18 @@ def validate(ev):
     if not ck.get("state"):
         raise Reject("Missing(clock.state)")
     need(ck["state"] in ENUMS["ClockState"].values(), "clock.state")
+    c1 = st["stream_kind"] == 7
     src = ev.get("source")
     if src is None:
         raise Reject("Missing(source)")
     if "live" in src:
-        live_ok(src["live"], "source")
+        live_ok(src["live"], c1, "source")
     elif "reconciled" in src:
         r = src["reconciled"]
         need(r.get("original_source", 0) in (1, 2, 3), "source.original_source")
         if r.get("importer") is None:
             raise Reject("Missing(source.importer)")
-        live_ok(r["importer"], "source.importer")
+        live_ok(r["importer"], c1, "source.importer")
     else:
         raise Reject("Invalid(source)")
     ac = ev.get("actor")
@@ -355,6 +361,10 @@ def validate(ev):
         pass
     else:
         raise Reject("Invalid(actor)")
+    # §3.6: a registered kind is admitted only on a path of its stream classes (an unknown kind is kept, §5)
+    row = kind_rows().get(ev["kind_code"])
+    if row is not None:
+        need(admits(row, st["stream_kind"]), "stream.stream_kind")
     tg = ev.get("target")
     if tg is None:
         raise Reject("Missing(target)")
@@ -442,6 +452,16 @@ def kind_rows():
     return {k["code"]: k for k in registry().get("kind", [])}
 
 
+# The §3.7 paths a stream class admits: T1 1, T2 2, S1 3, J1 4, K1 5, V1 6, C1 7 (per-scope: any).
+CLASS_PATHS = {"namespace": {1, 3}, "infrastructure": {2, 3}, "administrative": {2}, "node": {4},
+               "kms": {5}, "verifier": {6}, "console": {7}, "per-scope": {1, 2, 3, 4, 5, 6, 7}}
+
+
+def admits(row, stream_kind):
+    classes = row["stream"] if isinstance(row["stream"], list) else [row["stream"]]
+    return any(stream_kind in CLASS_PATHS[c] for c in classes)
+
+
 def in_envelope(row):
     s = row["details_schema"]
     return s.startswith("audit-event.v1.proto#") and not s.endswith(" (owed)")
@@ -455,7 +475,7 @@ def details_members():
 def common_ok(c):
     if c is None:
         raise Reject("Missing(details.common)")
-    need(c.get("origin", 0) in range(1, 6), "details.common.origin")
+    need(c.get("origin", 0) in range(1, 7), "details.common.origin")
     need(1 <= utf8len(c.get("operation_name", "")) <= 64, "details.common.operation_name")
 
 
@@ -487,6 +507,12 @@ def validate_member(name, m):
         h = m.get("policy_sha256", "")
         need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+    elif name in ("mgt_account_created", "mgt_account_disabled"):
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(m.get("role_set", 0) in (1, 2, 3), "details.role_set")
+    elif name == "tel_audit_refusal_ceiling_reached":
+        need(m.get("ceiling", 0) >= 1, "details.ceiling")
     elif name == "mgt_recovery_policy_set":
         # WP-D1-18 D118a-R5: generation +1 (from 0 = none); 1..8 packed 32-byte SHA-256 key IDs, never key bytes
         common_ok(m.get("common"))
@@ -502,6 +528,20 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "io_replay_record_quarantined":
+        need(id16(m.get("segment_id", b"")), "details.segment_id")
+        need(m.get("reason_code", 0) != 0, "details.reason_code")
+        c, gen = m.get("commit_id", b""), m.get("internal_generation", b"")
+        need((c == b"") == (gen == b"") and (c == b"" or (id16(c) and id16(gen))), "details.commit_id")
+    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
+        need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
+        need(len(m.get("artifact", b"")) == 32, "details.artifact")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        code = m.get("code", "")
+        if name == "ext_installation_failed":
+            need(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) is not None, "details.code")
+        else:
+            need(code == "", "details.code")
     elif name == "con_binding_requested":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
         need(id16(m.get("claim_id", b"")), "details.claim_id")
@@ -530,9 +570,28 @@ def validate_member(name, m):
             need(1 <= len(a.encode()) <= 64 and all(0x21 <= c <= 0x7e for c in a.encode()), "details." + f)
     elif name == "con_binding_removed":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
-        need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
-        need(m.get("cause", 0) in range(1, 9), "details.cause")
+        # SEAM-23 §3.7.3: the claim-failure form (initiator 0) or the local-unregister form (initiator 1), never mixed
+        if m.get("initiator", 0) == 0:
+            need(id16(m.get("claim_id", b"")), "details.claim_id")
+            need(m.get("cause", 0) in range(1, 9), "details.cause")
+            need(m.get("from_state", 0) == 0, "details.from_state")
+            need(m.get("credential_generation", 0) == 0, "details.credential_generation")
+            need(not m.get("unchanged", False), "details.unchanged")
+        else:
+            need(m.get("initiator", 0) == 1, "details.initiator")
+            need(m.get("claim_id", b"") == b"", "details.claim_id")
+            need(m.get("cause", 0) == 0, "details.cause")
+            need(m.get("from_state", 0) in (1, 3, 4), "details.from_state")
+            need(m.get("unchanged", False) == (m.get("from_state", 0) == 4), "details.unchanged")
+    elif name == "con_dev_session_invalidated":
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        need(m.get("pinned_epoch", 0) >= 1, "details.pinned_epoch")
+        need(m.get("observed_epoch", 0) >= 1, "details.observed_epoch")
+        need(m.get("observed_mode", 0) <= 4, "details.observed_mode")
+    elif name == "con_desired_state_updated":
+        need(m.get("to_revision", 0) >= 1 and m.get("to_revision", 0) > m.get("from_revision", 0),
+             "details.to_revision")
     elif name == "con_delegation_updated":
         def grp(g):
             return len(g) <= 8 and all(1 <= c <= 8 for c in g) and all(a < b for a, b in zip(g, g[1:]))
@@ -543,6 +602,18 @@ def validate_member(name, m):
         appr = m.get("approval_groups", b"")
         need(len(appr) >= 1 and grp(appr), "details.approval_groups")
         need(grp(m.get("effective_groups", b"")), "details.effective_groups")
+    elif name == "con_device_group_changed":
+        need(m.get("change", 0) in (1, 2, 3), "details.change")
+    elif name == "con_source_changed":
+        need(id16(m.get("source_id", b"")), "details.source_id")
+        need(m.get("change", 0) in (1, 2, 3), "details.change")
+    elif name == "con_admin_role_changed":
+        need(id16(m.get("actor", b"")), "details.actor")
+        need(id16(m.get("target", b"")), "details.target")
+        f, t = m.get("from_role"), m.get("to_role")
+        need(f is None or 1 <= f <= 255, "details.from_role")
+        need((t is None or t in (1, 2)) and (f is not None or t is not None) and (t is None or t != f),
+             "details.to_role")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -634,6 +705,8 @@ GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
 # 0.15
 K_PUBLISHED = 0x00020001
+K_QUARANTINED = 0x00020002  # io.replay.record_quarantined (option (A) start replay, SEAM-05)
+SEGMENT = bytes.fromhex("7367000000000000000000000000000c")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
 COMMIT = bytes.fromhex("636d000000000000000000000000000a")
 GENERATION = bytes.fromhex("6765000000000000000000000000000b")
@@ -647,16 +720,33 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 # audit_code, XO ruling (a))
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
+K_CEILING = 0x000C0002  # #1259: tel.audit.refusal_ceiling_reached (nv-stx3's ruling)
+K_CREDENTIAL_ROTATED = 0x0007000B  # C1c: mgt.credential.rotated (nv-stx7's ruling, nv-stx3's code)
+K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
+SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
 K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
 # S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
 K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
 K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: agent.admin.local
 K_RECOVERY_POLICY_SET, LOCAL_RECOVERY_POLICY_UPDATE = 0x0007000C, 38  # WP-D1-18 slice 1a: agent.mgmt.local
+# S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
+# 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
+K_ACCOUNT_CREATED, K_ACCOUNT_DISABLED = 0x0007000D, 0x0007000E
+SYSTEM_ACCOUNTS_CREATE, SYSTEM_ACCOUNTS_DISABLE = 39, 40
+# role_set bit 0 = node.operator, bit 1 = node.read-only (SEAM-18 §3.5: no repeated field)
+ROLE_OPERATOR, ROLE_READ_ONLY = 1, 2
+ACCOUNT = bytes.fromhex("70720000000000000000000000000017")
 SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
 UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
+# POST /v1/system/plugin-installations (SEAM-18 owner ruling; SEAM-16's ExtInstallationChange): the J1 records of the
+# Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
+K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
+PLUGIN_INSTALLATIONS_CREATE = 25
+INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
+ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
@@ -676,6 +766,37 @@ CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
 # transport handshake (provisional: SEAM-22 has no action-code table yet)
 K_KMS_DOWNGRADE_REJECTED = 0x00040001
 KMS_HANDSHAKE = 1
+# C1a (nv-stx3's rulings of 8 November 2026): SEAM-17 audit code 18 system.console_bindings.update_delegation, and the
+# console's own C1 records: the console (LiveSource.console_id) as the producer, system stream scope, no details
+CONSOLE_BINDINGS_UPDATE_DELEGATION = 18
+K_CON_REVOKED, K_CON_ADMIN_REMOVED = 0x000B0005, 0x000B0006
+K_DESIRED_STATE_UPDATED = 0x000B000B  # WP-D1-01 T5: con.desired_state.updated (nv-stx3's ruling)
+DESIRED_STATE_UPDATE = 21  # SEAM-17 system.registered_devices.desired_state.update
+K_DEV_SESSION_STARTED, K_DEV_SESSION_INVALIDATED = 0x000B000C, 0x000B000D  # WP-D1-01 T6b (nv-stx3's rulings)
+DEV_SESSIONS_START, DEV_SESSIONS_INVALIDATE = 23, 24  # SEAM-17 dev.sessions.start / dev.sessions.invalidate
+K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
+BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
+GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
+# WP-D3-29 task 5 (nv-stx3's ruling D329g-R7; the code #1416 reserved): con.device_group.changed, action 29, the group
+# as the target and the change as a closed code (1 created, 2 renamed, 3 deleted)
+K_DEVICE_GROUP_CHANGED, DEVICE_GROUPS_CHANGE = 0x000B0012, 29
+DEVICE_GROUP = bytes.fromhex("67700000000000000000000000000015")
+# WP-D3-29 task 2 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026): con.source.changed, action 34, the source as the
+# target and in the details with the change as a closed code (1 created, 2 updated, 3 deleted); never the URL, the hosts
+# or the credential reference
+K_SOURCE_CHANGED, PACKAGE_SOURCES_CHANGE = 0x000B0013, 34
+PACKAGE_SOURCE = bytes.fromhex("706f0000000000000000000000000016")
+# WP-D1-01 T3 (the code nv-stx3's SEAM-23 ruling named): con.admin.role_changed, SEAM-17 audit code 25, the
+# administrator as the target and the role codes before (0 on a create) and after
+K_ADMIN_ROLE_CHANGED, ADMINISTRATORS_ROLE_CHANGE = 0x000B000E, 25
+ROLE_TARGET = bytes.fromhex("70720000000000000000000000000016")
+SYSTEM_SCOPE = {"kind": 1}
+CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
+C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
+GRANT = bytes.fromhex("65670000000000000000000000000012")
+CONSOLE_SESSION = bytes.fromhex("63720000000000000000000000000013")
+CON_CREDENTIAL = bytes.fromhex("63720000000000000000000000000014")  # C1c: the console administrator's password credential
+DEV_SESSION = bytes.fromhex("64730000000000000000000000000015")  # T6b: a PDK development session (ds)
 
 
 def eid(n):
@@ -743,6 +864,27 @@ def goldens():
               details={"io_object_published": {"commit_id": COMMIT, "internal_generation": GENERATION,
                                                "public_version_id": "null", "version_seq": 1}})
     g["kind-io-object-published"] = ev
+    # io.replay.record_quarantined: the storage replay is the actor (a system actor, never the PUT's principal); the
+    # target is the bucket when the record's OBJECT_META decodes, else the namespace (a scan-level quarantine)
+    ev = base(61, K_QUARANTINED)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "storage"}},
+              target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=PUT_OBJECT, trace_id=REQ,
+              details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 12288, "len": 73728,
+                                                        "reason_code": 0x04000001, "commit_id": COMMIT,
+                                                        "internal_generation": GENERATION}})
+    g["kind-io-replay-record-quarantined"] = ev
+    ev = base(62, K_QUARANTINED)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"system": {"service": "storage"}},
+              target={"scope": dict(ns_stream)},
+              action=PUT_OBJECT, trace_id=REQ,
+              details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 4096, "len": 0,
+                                                        "reason_code": 0x04000001}})
+    g["kind-io-replay-record-quarantined-scan"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -807,6 +949,25 @@ def goldens():
                   outcome=outcome, request_id=b"", claim_class=3,
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "package_upload", "resource_id": UPLOAD})
         g[name] = ev
+    # a plugin installation's activation states, by the agent in the batch of its 0x8032 InstallationRecord; the
+    # node.admin principal as the actor, the installation as the target, RuntimeObserved, ExtInstallationChange
+    for n, kind, name, member, outcome, code in (
+            (62, K_INST_ACTIVATING, "kind-ext-installation-activating", "ext_installation_activating",
+             {"succeeded": {}}, ""),
+            (63, K_INST_ACTIVATED, "kind-ext-installation-activated", "ext_installation_activated",
+             {"succeeded": {}}, ""),
+            (64, K_INST_FAILED, "kind-ext-installation-failed", "ext_installation_failed",
+             {"failed": {"error_code": "DEP_HELPER_REFUSED"}}, "DEP_HELPER_REFUSED")):
+        ev = base(n, kind)
+        change = {"instance": "cp-023", "artifact": ARTIFACT, "generation": 2}
+        if code:
+            change["code"] = code
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+                  action=PLUGIN_INSTALLATIONS_CREATE, outcome=outcome, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation",
+                          "resource_id": INSTALLATION},
+                  details={member: change})
+        g[name] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -817,6 +978,11 @@ def goldens():
                   actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
         g[name] = ev
+    # C1b: a node session's expiry, by the agent itself (actor system, action 19 auth.sessions.expire)
+    ev = base(55, K_SESSION_EXPIRED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=SESSION_EXPIRE, request_id=b"",
+              claim_class=3, target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
+    g["kind-mgt-session-expired"] = ev
     # development mode: the transitions by node-root (its SO_PEERCRED uid, gid and pid), the node as the target
     # (`node_mode`), RuntimeObserved, no details member. enable is stamped development at the new epoch, signature
     # policy bypassed; disable is stamped production (enforced from that record on)
@@ -905,6 +1071,23 @@ def goldens():
     ev["details"] = {"con_binding_removed": {
         "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "cause": 1}}
     g["kind-con-binding-removed"] = ev
+    # SEAM-23 §3.7.3: node-root unregisters the active binding (DELETE on agent.mgmt.local, action 14), in the batch
+    # of the removed 0x8021: no claim, initiator local, the generations kept ...
+    ev = base(62, K_CON_REMOVED)
+    ev.update(source=agent, action=BINDINGS_DELETE, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_removed": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_state": 1, "credential_generation": 3,
+        "initiator": 1}}
+    g["kind-con-binding-unregistered"] = ev
+    # ... and a second DELETE of the removed binding changes nothing (SEAM-13 §3.3 item 8's AuditOnly event)
+    ev = base(63, K_CON_REMOVED)
+    ev.update(source=agent, action=BINDINGS_DELETE, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_removed": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_state": 4, "credential_generation": 3,
+        "unchanged": True, "initiator": 1}}
+    g["kind-con-binding-unregister-unchanged"] = ev
     # S1.6 S6-R25: a node.admin session replaces trust policy generation 5 with 6 (PUT /v1/system/trust, in the 0x8011
     # batch): the node's trust policy as the target, no resource ID; details with the SHA-256 of the exact policy
     # bytes as lowercase hex, never key bytes
@@ -935,10 +1118,29 @@ def goldens():
         "common": common("local.recovery.policy.update", origin=3), "from_generation": 1, "to_generation": 2,
         "key_ids": bytes([0xA1] * 32) + bytes([0xB2] * 32)}}
     g["kind-mgt-recovery-policy-set"] = ev
+    # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
+    # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
+    # details, never its login, password or verifier
+    ev = base(48, K_ACCOUNT_CREATED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_ACCOUNTS_CREATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_account"})
+    ev["details"] = {"mgt_account_created": {
+        "common": common("system.accounts.create", origin=1), "principal_id": ACCOUNT,
+        "role_set": ROLE_OPERATOR | ROLE_READ_ONLY}}
+    g["kind-mgt-account-created"] = ev
+    ev = base(49, K_ACCOUNT_DISABLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_ACCOUNTS_DISABLE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_account"})
+    ev["details"] = {"mgt_account_disabled": {
+        "common": common("system.accounts.disable", origin=1), "principal_id": ACCOUNT, "role_set": ROLE_READ_ONLY}}
+    g["kind-mgt-account-disabled"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
-    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_CREATE, request_id=b"",
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_UPDATE_DELEGATION,
+              request_id=b"",
               claim_class=3,
               target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
     ev["details"] = {"con_delegation_updated": {
@@ -956,6 +1158,112 @@ def goldens():
               action=KMS_HANDSHAKE, outcome={"denied": {"reason": "ID_PROFILE_DOWNGRADE"}}, request_id=b"",
               claim_class=3)
     g["kind-kms-downgrade-rejected"] = ev
+    # C1a: the console realm's sessions on the console's C1 (the same kinds as the node's, their stream set): a login by
+    # the console administrator (its session as the target) ...
+    admin = {"principal": {"principal_id": PRINCIPAL, "realm": "console", "session_id": CONSOLE_SESSION}}
+    session_target = {"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_session", "resource_id": CONSOLE_SESSION}
+    ev = base(47, K_SESSION_CREATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=admin, action=8, request_id=b"",
+              claim_class=3, target=session_target)
+    g["console-mgt-session-created"] = ev
+    # C1b: ... its logout (action 9) and its expiry (by the console itself: actor system, action 19 auth.sessions.expire)
+    ev = base(53, K_SESSION_REVOKED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=9, request_id=b"",
+              claim_class=3, target=dict(session_target))
+    g["console-mgt-session-revoked"] = ev
+    ev = base(54, K_SESSION_EXPIRED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=SESSION_EXPIRE, request_id=b"", claim_class=3, target=dict(session_target))
+    g["console-mgt-session-expired"] = ev
+    # C1c: the administrator's own password change (action 20 me.login_credentials.change), its credential the target
+    ev = base(57, K_CREDENTIAL_ROTATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=20, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_credential", "resource_id": CON_CREDENTIAL})
+    g["kind-mgt-credential-rotated"] = ev
+    # #1259: the console's refused sign-in ceiling tripped, once (actor system, action 8 the capped operation)
+    ev = base(56, K_CEILING)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=8, request_id=b"", claim_class=3, target={"scope": dict(SYSTEM_SCOPE)},
+              details={"tel_audit_refusal_ceiling_reached": {"ceiling": 10000}})
+    g["kind-tel-audit-refusal-ceiling-reached"] = ev
+    # ... and a refused one, folded per source and realm, its origin the console's own console.api
+    ev = base(48, K_LOGIN_FAILED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}}, action=8,
+              request_id=b"", claim_class=3, outcome={"denied": {"reason": "AUZ_LOGIN_FAILED"}},
+              target={"scope": dict(SYSTEM_SCOPE)},
+              details={"mgt_session_login_failed": {"common": common("auth.sessions.create", origin=6),
+                                                    "source_key": SOURCE_V4, "suppressed": 2}})
+    g["console-mgt-session-login-failed"] = ev
+    # the console's administrator actions on a card (the binding as the target, its node as the scope) ...
+    for n, kind, name, action in ((47, K_CON_REVOKED, "kind-con-binding-revoked", BINDINGS_REVOKE),
+                                  (48, K_CON_ADMIN_REMOVED, "kind-con-binding-admin-removed", BINDINGS_DELETE)):
+        ev = base(n, kind)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=action,
+                  request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING})
+        g[name] = ev
+    # ... its desired state replaced (action 21): revision 1 by revision 2
+    ev = base(58, K_DESIRED_STATE_UPDATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DESIRED_STATE_UPDATE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING},
+              details={"con_desired_state_updated": {"from_revision": 1, "to_revision": 2}})
+    g["kind-con-desired-state-updated"] = ev
+    # T6b: a development session started by the administrator (action 23) and invalidated by the console itself when a
+    # HELLO showed its card at another epoch (action 24); the dev session is the target
+    dev_session = {"scope": dict(SYSTEM_SCOPE), "resource_kind": "development_session", "resource_id": DEV_SESSION}
+    ev = base(59, K_DEV_SESSION_STARTED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DEV_SESSIONS_START,
+              request_id=b"", claim_class=3, target=dict(dev_session))
+    g["kind-con-dev-session-started"] = ev
+    ev = base(60, K_DEV_SESSION_INVALIDATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=DEV_SESSIONS_INVALIDATE, request_id=b"", claim_class=3, target=dict(dev_session),
+              details={"con_dev_session_invalidated": {"node_id": NODE, "pinned_epoch": 2,
+                                                       "observed_epoch": 3, "observed_mode": 2}})
+    g["kind-con-dev-session-invalidated"] = ev
+    # ... and on its enrollment grants: created and revoked by the administrator, consumed or refused at a card's
+    # redeem (anonymous: the card is not authenticated to the console there; never the presented user_code)
+    for n, kind, name, action, actor, outcome in (
+            (49, K_GRANT_CREATED, "kind-con-enrollment-grant-created", GRANTS_CREATE, admin, {"succeeded": {}}),
+            (50, K_GRANT_REVOKED, "kind-con-enrollment-grant-revoked", GRANTS_REVOKE, admin, {"succeeded": {}}),
+            (51, K_GRANT_CONSUMED, "kind-con-enrollment-grant-consumed", GRANTS_REDEEM, {"anonymous": {}},
+             {"succeeded": {}}),
+            (52, K_GRANT_MISMATCH, "kind-con-enrollment-grant-mismatch", GRANTS_REDEEM, {"anonymous": {}},
+             {"denied": {"reason": "CON_ENROLLMENT_GRANT_MISMATCH"}})):
+        ev = base(n, kind)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(actor), action=action,
+                  request_id=b"", claim_class=3, outcome=outcome,
+                  target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "enrollment_grant", "resource_id": GRANT})
+        g[name] = ev
+    # ... and on its device groups (action 29): a rename, the group as the target, never its name
+    ev = base(59, K_DEVICE_GROUP_CHANGED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DEVICE_GROUPS_CHANGE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_device_group",
+                      "resource_id": DEVICE_GROUP},
+              details={"con_device_group_changed": {"change": 2}})
+    g["kind-con-device-group-changed"] = ev
+    # ... and on its package sources (action 34): an update, the source as the target and in the details
+    ev = base(61, K_SOURCE_CHANGED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=PACKAGE_SOURCES_CHANGE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "package_source", "resource_id": PACKAGE_SOURCE},
+              details={"con_source_changed": {"source_id": PACKAGE_SOURCE, "change": 2}})
+    g["kind-con-source-changed"] = ev
+    # ... and on its administrators (action 25): a demotion and a create (no from_role), the administrator as the
+    # target, never its login; the actor carries no session (nv-stx3's shape: no session or credential bytes)
+    for n, name, roles in ((61, "kind-con-admin-role-changed", {"from_role": 1, "to_role": 2}),
+                           (62, "kind-con-admin-role-changed-create", {"to_role": 2})):
+        ev = base(n, K_ADMIN_ROLE_CHANGED)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE),
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "console"}},
+                  action=ADMINISTRATORS_ROLE_CHANGE, request_id=REQ, claim_class=3,
+                  target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_administrator",
+                          "resource_id": ROLE_TARGET},
+                  details={"con_admin_role_changed": {"actor": PRINCIPAL, "target": ROLE_TARGET, **roles}})
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1065,10 +1373,75 @@ def refusals(g):
 
     mutate("refuse-schema-version-2", "kind-claim-renewed", "SchemaVersion",
            lambda e: e.update(schema_version=2))
+    # S0.7 WP-M0-07 task 7: an account event naming a role no node.admin can grant
+    mutate("refuse-account-role-set-4", "kind-mgt-account-created", "Invalid(details.role_set)",
+           lambda e: e["details"]["mgt_account_created"].update(role_set=4))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))
     mutate("refuse-missing-kind", "kind-claim-renewed", "Missing(kind_code)", lambda e: e.update(kind_code=0))
+    # C1a: a registered kind only on a path of its stream classes; a C1 event's producer is the console, every other
+    # stream's a node (exactly one of node_id and console_id)
+    mutate("refuse-kind-on-stream-outside-its-set", "kind-mgt-session-created", "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=5))
+    mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
+           lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
+                              source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-dev-session-invalidated-mode-5", "kind-con-dev-session-invalidated",
+           "Invalid(details.observed_mode)",
+           lambda e: e["details"]["con_dev_session_invalidated"].update(observed_mode=5))
+    mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
+           lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
+    # SEAM-23 §3.7.3: the two con.binding.removed forms never mix
+    mutate("refuse-unregister-naming-a-claim", "kind-con-binding-unregistered", "Invalid(details.claim_id)",
+           lambda e: e["details"]["con_binding_removed"].update(claim_id=CON_CLAIM))
+    mutate("refuse-unregister-removal-marked-unchanged", "kind-con-binding-unregistered", "Invalid(details.unchanged)",
+           lambda e: e["details"]["con_binding_removed"].update(unchanged=True))
+    mutate("refuse-claim-failure-with-a-from-state", "kind-con-binding-removed", "Invalid(details.from_state)",
+           lambda e: e["details"]["con_binding_removed"].update(from_state=1))
+    act, fail = "kind-ext-installation-activating", "kind-ext-installation-failed"
+    mutate("refuse-installation-instance-empty", act, "Invalid(details.instance)",
+           lambda e: e["details"]["ext_installation_activating"].update(instance=""))
+    mutate("refuse-installation-instance-uppercase", act, "Invalid(details.instance)",
+           lambda e: e["details"]["ext_installation_activating"].update(instance="CP-023"))
+    mutate("refuse-installation-artifact-31", act, "Invalid(details.artifact)",
+           lambda e: e["details"]["ext_installation_activating"].update(artifact=ARTIFACT[:31]))
+    mutate("refuse-installation-generation-zero", act, "Invalid(details.generation)",
+           lambda e: e["details"]["ext_installation_activating"].update(generation=0))
+    mutate("refuse-installation-code-on-activating", act, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_activating"].update(code="DEP_HELPER_REFUSED"))
+    mutate("refuse-installation-failed-no-code", fail, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_failed"].pop("code"))
+    mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_failed"].update(code="dep_helper_refused"))
+    mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
+           lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
+    mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
+           lambda e: e["source"]["live"].update(node_id=NODE, console_id=b""))
+    mutate("refuse-c1-source-both-ids", "console-mgt-session-created", "Invalid(source)",
+           lambda e: e["source"]["live"].update(node_id=NODE))
+    mutate("refuse-j1-source-console-id", "kind-mgt-session-created", "Invalid(source)",
+           lambda e: e["source"]["live"].update(console_id=CON_CONSOLE))
+    for n, change in (("zero", 0), ("four", 4)):
+        mutate(f"refuse-device-group-change-{n}", "kind-con-device-group-changed", "Invalid(details.change)",
+               lambda e, change=change: e["details"]["con_device_group_changed"].update(change=change))
+    for n, change in (("zero", 0), ("four", 4)):
+        mutate(f"refuse-source-change-{n}", "kind-con-source-changed", "Invalid(details.change)",
+               lambda e, change=change: e["details"]["con_source_changed"].update(change=change))
+    for n, sid in (("absent", b""), ("zero", bytes(16)), ("short", PACKAGE_SOURCE[:15])):
+        mutate(f"refuse-source-id-{n}", "kind-con-source-changed", "Invalid(details.source_id)",
+               lambda e, sid=sid: e["details"]["con_source_changed"].update(source_id=sid))
+    for n, roles in (("to-zero", {"to_role": 0}), ("to-three", {"to_role": 3}), ("unchanged", {"to_role": 1})):
+        mutate(f"refuse-admin-role-{n}", "kind-con-admin-role-changed", "Invalid(details.to_role)",
+               lambda e, roles=roles: e["details"]["con_admin_role_changed"].update(**roles))
+    mutate("refuse-admin-role-none", "kind-con-admin-role-changed-create", "Invalid(details.to_role)",
+           lambda e: e["details"]["con_admin_role_changed"].pop("to_role"))
+    for n, roles in (("zero", 0), ("256", 256)):
+        mutate(f"refuse-admin-role-from-{n}", "kind-con-admin-role-changed", "Invalid(details.from_role)",
+               lambda e, r=roles: e["details"]["con_admin_role_changed"].update(from_role=r))
+    for f in ("actor", "target"):
+        mutate(f"refuse-admin-role-{f}-short", "kind-con-admin-role-changed", f"Invalid(details.{f})",
+               lambda e, f=f: e["details"]["con_admin_role_changed"].update({f: b"\x01" * 15}))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
@@ -1190,6 +1563,13 @@ def refusals(g):
            lambda e: e["details"]["io_object_published"].update(public_version_id="v" * 28))
     mutate("refuse-published-no-details", "kind-io-object-published", "Missing(details)",
            lambda e: e.pop("details"))
+    q = "kind-io-replay-record-quarantined"
+    mutate("refuse-quarantined-segment-short", q, "Invalid(details.segment_id)",
+           lambda e: e["details"]["io_replay_record_quarantined"].update(segment_id=bytes([1] * 15)))
+    mutate("refuse-quarantined-reason-zero", q, "Invalid(details.reason_code)",
+           lambda e: e["details"]["io_replay_record_quarantined"].update(reason_code=0))
+    mutate("refuse-quarantined-commit-without-generation", q, "Invalid(details.commit_id)",
+           lambda e: e["details"]["io_replay_record_quarantined"].update(internal_generation=b""))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64
@@ -1238,6 +1618,9 @@ def lint():
             errs.append(f"{n}: bad name")
         elif parts[0] not in domains[c >> 16]:
             errs.append(f"{n}: name domain not in range {c >> 16:#06x}")
+        classes = k["stream"] if isinstance(k["stream"], list) else [k["stream"]]
+        if not classes or len(set(classes)) != len(classes) or not set(classes) <= set(CLASS_PATHS):
+            errs.append(f"{n}: stream must be one §3.6 class or a non-empty set of them without repeats")
         if "action_zero" in k and (k["action_zero"] != "pre-parse-denial" or not n.endswith(".denied")):
             errs.append(f"{n}: action_zero only as pre-parse-denial on a .denied kind")
         if in_envelope(k):
@@ -1259,14 +1642,16 @@ MAX_REF = 128  # §3.5 (0.15): an AuditRef is at most 128 bytes, the bound of SE
 LARGEST_REF = 99  # §3.5 (0.15): the largest real form, a namespace S1 stream (no partition) and a spool position with
 # boot u32::MAX and seq u64::MAX; `largest_forms()` recomputes it over every stream kind
 T1, T2, S1, J1, K1, V1, C1 = 1, 2, 3, 4, 5, 6, 7
-# §3.5 (0.15): the position member and, for external, the store each stream kind fixes
-KIND_POSITION = {T1: ("outbox", None), T2: ("head", None), S1: ("spool", None), J1: ("journal", None),
-                 K1: ("external", 1), V1: ("external", 2), C1: ("external", 3)}
+# §3.5 (0.15): the position members and, for external, the store each stream kind fixes. T1 has two (S6.20 E3b-1):
+# outbox, and carried (the carrier commit's id, before an outbox commit order is assigned)
+KIND_POSITION = {T1: (("outbox", None), ("carried", None)), T2: (("head", None),), S1: (("spool", None),),
+                 J1: (("journal", None),), K1: (("external", 1),), V1: (("external", 2),), C1: (("external", 3),)}
+POSITIONS = ("outbox", "head", "spool", "journal", "external", "carried")
 
 
 def validate_ref(r):
     """The §3.5 `AuditRef` rules in field order: the stream (scope, kind, the kind's partition), event_id, the one
-    position's member rules, the kind's position, and a T1 partition equal to the outbox partition."""
+    position's member rules, the kind's position, and a T1 outbox partition equal to the stream partition."""
     st = r.get("stream")
     if st is None:
         raise Reject("Missing(stream)")
@@ -1277,9 +1662,9 @@ def validate_ref(r):
     need(len(part) == (2 if sk in (T1, T2) else 0), "stream.partition")
     need(id16(r.get("event_id", b"")), "event_id")
     ref_position_ok(r)
-    member, store = KIND_POSITION[sk]
-    need(member in r and (store is None or r[member].get("store", 0) == store), "position")
-    if sk == T1:
+    need(any(member in r and (store is None or r[member].get("store", 0) == store)
+             for member, store in KIND_POSITION[sk]), "position")
+    if "outbox" in r:
         need(part == r["outbox"].get("partition", 0).to_bytes(2, "big"), "stream.partition")
 
 
@@ -1298,6 +1683,9 @@ def ref_position_ok(r):
     elif "external" in r:
         store = r["external"].get("store", 0)
         need(store != 0 and store in ENUMS["ExternalStore"].values(), "position.store")
+    elif "carried" in r:
+        # a SEAM-02 CommitId: 16 bytes, never all zero
+        need(id16(r["carried"].get("commit_id", b"")), "position.carried")
     else:
         raise Reject("Missing(position)")
 
@@ -1338,22 +1726,27 @@ def ref_goldens():
                                   "external": {"store": 2, "index": 3}},
         "ref-external-console": {"stream": ref_stream(scope={"kind": 1}, kind=C1), "event_id": eid(8),
                                  "external": {"store": 3, "index": 4}},
+        # S6.20 E3b-1: a T1 event carried by its commit's carrier record (partition_of(bucket, key), no commit order)
+        "ref-carried": {"stream": ref_stream(kind=T1, partition=b"\x01\x2c"), "event_id": eid(9),
+                        "carried": {"commit_id": COMMIT}},
     }
 
 
 def largest_forms():
-    """{stream kind: (encoded AuditRef length, encoded AuditStreamRef body length)} of each kind's largest form: a
-    namespace scope, the kind's partition and position, every integer at its maximum."""
+    """{(stream kind, position member): (encoded AuditRef length, encoded AuditStreamRef body length)} of each kind's
+    largest form per position it admits: a namespace scope, the kind's partition and position, every integer at its
+    maximum (a carried commit_id is always 16 bytes)."""
     big = {"outbox": {"partition": 0xFFFF, "commit_order": (1 << 64) - 1}, "head": {"seq": (1 << 64) - 1},
            "spool": {"node_id": NODE, "boot": 0xFFFFFFFF, "seq": (1 << 64) - 1},
-           "journal": {"node_id": NODE, "seq": (1 << 64) - 1}}
+           "journal": {"node_id": NODE, "seq": (1 << 64) - 1}, "carried": {"commit_id": b"\xff" * 16}}
     out = {}
-    for sk, (member, store) in KIND_POSITION.items():
-        st = ref_stream(kind=sk, partition=b"\xff\xff" if sk in (T1, T2) else b"")
-        pos = big.get(member) or {"store": store, "index": (1 << 64) - 1}
-        r = {"stream": st, "event_id": eid(1), member: pos}
-        validate_ref(r)
-        out[sk] = (len(encode("AuditRef", r)), len(encode("AuditStreamRef", st)))
+    for sk, members in KIND_POSITION.items():
+        for member, store in members:
+            st = ref_stream(kind=sk, partition=b"\xff\xff" if sk in (T1, T2) else b"")
+            pos = big.get(member) or {"store": store, "index": (1 << 64) - 1}
+            r = {"stream": st, "event_id": eid(1), member: pos}
+            validate_ref(r)
+            out[(sk, member)] = (len(encode("AuditRef", r)), len(encode("AuditStreamRef", st)))
     return out
 
 
@@ -1377,7 +1770,9 @@ def ref_refusals(g):
     small, largest = "ref-spool-small", "ref-spool-largest"
     out.append(("refuse-ref-129-bytes", largest, "RefTooLarge", ref_padded(MAX_REF + 1)))
     # Q3: canonical bytes only. 128 bytes padded with an unknown field (was the golden `ref-at-bound`), a small unknown
-    # field, a default written out, fields out of number order
+    # field (field 8 as a varint; kept byte for byte since E3b-1 made 8 `carried`, still Malformed as a second, wrongly
+    # typed position; `refuse-ref-unknown-field-9` is the true unknown field), a default written out, fields out of
+    # number order
     out.append(("refuse-ref-at-bound-unknown-field", largest, "Malformed", ref_padded(MAX_REF)))
     bad("refuse-ref-unknown-field", small, "Malformed", lambda v: v.update(__raw__=bytes([0x40, 0x01])))
     bad("refuse-ref-explicit-default", "ref-external", "Malformed",
@@ -1420,7 +1815,7 @@ def ref_refusals(g):
     # MED-2: each stream kind fixes its position (and, for external, the store)
     def swap(member, value):
         def f(v):
-            for m in ("outbox", "head", "spool", "journal", "external"):
+            for m in POSITIONS:
                 v.pop(m, None)
             v[member] = value
         return f
@@ -1442,6 +1837,40 @@ def ref_refusals(g):
     bad("refuse-ref-t2-external-position", "ref-head", "Invalid(position)", swap("external", {"store": 1}))
     bad("refuse-ref-s1-external-position", small, "Invalid(position)", swap("external", {"store": 1}))
     bad("refuse-ref-j1-external-position", "ref-journal", "Invalid(position)", swap("external", {"store": 1}))
+    # S6.20 E3b-1: a carried position is T1 only, names a 16-byte non-zero CommitId, is the one position, and keeps
+    # T1's 2-byte partition; each refusal paired with `ref-carried`
+    carried = "ref-carried"
+    bad("refuse-ref-carried-commit-id-zero", carried, "Invalid(position.carried)",
+        lambda v: v["carried"].update(commit_id=bytes(16)))
+    bad("refuse-ref-carried-commit-id-15", carried, "Invalid(position.carried)",
+        lambda v: v["carried"].update(commit_id=COMMIT[:15]))
+
+    def kind(sk, partition, scope=None):
+        def f(v):
+            v["stream"].update(stream_kind=sk, partition=partition)
+            if scope is not None:
+                v["stream"]["scope"] = scope
+        return f
+    bad("refuse-ref-t2-carried-position", carried, "Invalid(position)", kind(T2, b"\x01\x2c", NODE_SCOPE))
+    bad("refuse-ref-s1-carried-position", carried, "Invalid(position)", kind(S1, b""))
+    bad("refuse-ref-j1-carried-position", carried, "Invalid(position)", kind(J1, b"", NODE_SCOPE))
+    bad("refuse-ref-k1-carried-position", carried, "Invalid(position)", kind(K1, b"", {"kind": 1}))
+    bad("refuse-ref-carried-and-outbox", carried, "Malformed",
+        lambda v: v.update(outbox={"partition": 0x012C, "commit_order": 1}))
+    bad("refuse-ref-t1-carried-partition-empty", carried, "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b""))
+    bad("refuse-ref-t1-carried-partition-3-bytes", carried, "Invalid(stream.partition)",
+        lambda v: v["stream"].update(partition=b"\x00\x01\x2c"))
+    # a true unknown field: since E3b-1 field 8 is `carried`, so `refuse-ref-unknown-field` (0x40 0x01, field 8 as a
+    # varint) is a second, wrongly typed position; field 9 is undefined (Q3: an unknown field is not canonical)
+    bad("refuse-ref-unknown-field-9", carried, "Malformed", lambda v: v.update(__raw__=bytes([0x48, 0x01])))
+    # Q3 for the carried member (SEAM-08 co-owner): only its canonical bytes decode. commit_id written twice inside
+    # CarriedPosition, and the carried member (its 20 bytes, last) moved before event_id
+    bad("refuse-ref-carried-repeated-commit-id", carried, "Malformed",
+        lambda v: v["carried"].update(__raw__=bytes([0x0A, 0x10]) + COMMIT))
+    cb = encode("AuditRef", g[carried])
+    cst = 2 + cb[1]
+    out.append(("refuse-ref-carried-out-of-order", carried, "Malformed", cb[:cst] + cb[-20:] + cb[cst:-20]))
     bad("refuse-ref-event-id-zero", small, "Invalid(event_id)", lambda v: v.update(event_id=bytes(16)))
     bad("refuse-ref-event-id-absent", small, "Invalid(event_id)", lambda v: v.pop("event_id"))
     bad("refuse-ref-event-id-15", small, "Invalid(event_id)", lambda v: v.update(event_id=eid(2)[:15]))
@@ -1511,7 +1940,7 @@ def check_ref(text):
         errs.append(f"no {MAX_REF}-byte unknown-field Malformed refusal")
     if not any(len(b) == MAX_REF + 1 and exp[0] == "reject=RefTooLarge" for b, exp in cases.values()):
         errs.append(f"no {MAX_REF + 1}-byte RefTooLarge refusal")
-    for member in ("outbox", "head", "spool", "journal", "external"):
+    for member in POSITIONS:
         if not any(f"{member}={{}}" in exp for _b, exp in goldens.values()):
             errs.append(f"no AuditRef golden with a {member} position")
     kinds = {int(l.split("=", 1)[1]) for _b, exp in goldens.values() for l in exp if l.startswith("stream.stream_kind=")}

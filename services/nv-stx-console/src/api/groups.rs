@@ -13,29 +13,30 @@
 //!   may name only live groups ([`all_exist`], R5).
 //! - Writes are `console:devices.admin`, list and get `console:devices.read` (the action gate), and need an
 //!   unrestricted session not under `must_change` ([`super::grants::admit`]).
-//! - Each write is one store batch with its interim `con.device_group.changed` audit record (R7).
+//! - Each write is one store batch with its `con.device_group.changed` C1 audit record (R7).
 
 use std::sync::Arc;
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_telemetry::audit::proto::{ConDeviceGroupChanged, audit_details::Details};
 use nv_stx_types::id::DeviceGroupId;
 use serde::{Deserialize, Serialize};
 
 use super::enroll::{Items, json, now_ms, parse, store_answer};
 use super::grants::admit;
-use super::{Answer, Console, entropy};
+use super::{Answer, Console, audit, entropy};
 use crate::store::groups::DeviceGroup;
-use crate::store::{AuditRecord, Enrollment, Rec, TxnError};
+use crate::store::{Enrollment, Rec, TxnError};
 
 /// The collection.
 pub(crate) const DEVICE_GROUPS_PATH: &str = "/v1/system/device-groups";
-/// The audit kind of every group write. Interim: written through the console store's `0xC00C` audit family until the
-/// console's SEAM-18 C1 path exists; reserved as kind 0x000B0012 for that move, with no `audit-kinds.v1.yaml` row yet.
-pub(crate) const AUDIT_DEVICE_GROUP_CHANGED: &str = "con.device_group.changed";
+/// The audit kind of every group write: `con.device_group.changed` (0x000B0012, the code #1416 reserved), a C1 record
+/// in the group's store batch.
+pub(crate) use nv_stx_telemetry::audit::kinds::CON_DEVICE_GROUP_CHANGED as AUDIT_DEVICE_GROUP_CHANGED;
 /// Its shared audit action code.
-pub(crate) const AUDIT_DEVICE_GROUP_CHANGED_ACTION: u16 = 29;
+pub(crate) const AUDIT_DEVICE_GROUP_CHANGED_ACTION: u32 = 29;
 /// The most live groups a console holds (R3).
 pub(crate) const MAX_DEVICE_GROUPS: usize = 256;
 
@@ -117,20 +118,49 @@ fn view(g: &DeviceGroup, e: &Enrollment) -> GroupView {
     }
 }
 
-/// The interim audit record of a write: the actor, and `<outcome>:<gp>` (`created`, `renamed` or `deleted`). The record
-/// family has no group field, so the group is named in the outcome, as `con.admin.role_changed` names its `from->to`.
-fn audit(actor: &str, gp: &str, outcome: &str, at_unix_ms: u64) -> Rec {
-    Rec::Audit(AuditRecord {
-        kind: AUDIT_DEVICE_GROUP_CHANGED.to_owned(),
-        at_unix_ms,
-        principal: Some(actor.to_owned()),
-        grant: None,
-        device_authorization: None,
-        node_id: None,
-        outcome: format!("{outcome}:{gp}"),
-        target_principal: None,
-        action: Some(AUDIT_DEVICE_GROUP_CHANGED_ACTION),
-    })
+/// The C1 record of a write (C1a): the administrator `who` as the actor, group `gp` as the target (system scope,
+/// `console_device_group`), action 29 and details `ConDeviceGroupChanged` with `change`; IDs and a code only, never the name.
+fn audit(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now: u64,
+    who: audit::Who,
+    gp: &str,
+    change: Change,
+) -> Result<Rec, ErrorCode> {
+    let gp = DeviceGroupId::parse_text(gp).map_err(|_| err::ERR_INTERNAL)?;
+    audit::record(
+        e,
+        console_id,
+        now,
+        &audit::Draft {
+            kind: AUDIT_DEVICE_GROUP_CHANGED,
+            action: AUDIT_DEVICE_GROUP_CHANGED_ACTION,
+            who,
+            what: audit::What::DeviceGroup(*gp.as_bytes()),
+            refused: None,
+            details: Some(Details::ConDeviceGroupChanged(ConDeviceGroupChanged {
+                change: change as u32,
+            })),
+        },
+    )
+}
+
+/// A write's change: the closed code `ConDeviceGroupChanged.change` carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum Change {
+    Created = 1,
+    Renamed = 2,
+    Deleted = 3,
+}
+
+/// The audit actor of `session`: the administrator in that session.
+fn who(session: &VerifiedSession) -> audit::Who {
+    audit::Who::Admin {
+        principal: *session.principal_id.as_bytes(),
+        session: Some(*session.session_id.as_bytes()),
+    }
 }
 
 type Done = Result<Result<DeviceGroup, TxnError<ErrorCode>>, tokio::task::JoinError>;
@@ -177,12 +207,8 @@ pub(crate) async fn create(
     let Ok(gp) = DeviceGroupId::generate(&mut entropy()) else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
-    let (c, actor, now) = (
-        Arc::clone(console),
-        session.principal_id.to_text(),
-        now_ms(),
-    );
-    let done = tokio::task::spawn_blocking(move || {
+    let (c, actor, now) = (Arc::clone(console), who(session), now_ms());
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.live_device_groups().count() >= MAX_DEVICE_GROUPS {
                 return Err(err::ERR_LIMIT_EXCEEDED);
@@ -198,10 +224,15 @@ pub(crate) async fn create(
                 deleted: false,
             };
             // SEAM-17 INV-MGT-07: the group and its audit record are one durable batch before the answer
-            Ok((
-                vec![Rec::Group(g.clone()), audit(&actor, &g.id, "created", now)],
-                g,
-            ))
+            let a = audit(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                actor,
+                &g.id,
+                Change::Created,
+            )?;
+            Ok((vec![Rec::Group(g.clone()), a], g))
         })
     })
     .await;
@@ -251,8 +282,8 @@ pub(crate) async fn rename(
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
     let (c, gp, if_match) = (Arc::clone(console), gp.to_owned(), if_match.to_owned());
-    let (actor, now) = (session.principal_id.to_text(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let (actor, now) = (who(session), now_ms());
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(g) = e.device_group(&gp) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -271,13 +302,15 @@ pub(crate) async fn rename(
                 revision: g.revision.saturating_add(1),
                 ..g.clone()
             };
-            Ok((
-                vec![
-                    Rec::Group(next.clone()),
-                    audit(&actor, &next.id, "renamed", now),
-                ],
-                next,
-            ))
+            let a = audit(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                actor,
+                &next.id,
+                Change::Renamed,
+            )?;
+            Ok((vec![Rec::Group(next.clone()), a], next))
         })
     })
     .await;
@@ -303,8 +336,8 @@ pub(crate) async fn delete(
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
     let (c, gp, if_match) = (Arc::clone(console), gp.to_owned(), if_match.to_owned());
-    let (actor, now) = (session.principal_id.to_text(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let (actor, now) = (who(session), now_ms());
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(g) = e.device_group(&gp) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -321,13 +354,15 @@ pub(crate) async fn delete(
                 deleted: true,
                 ..g.clone()
             };
-            Ok((
-                vec![
-                    Rec::Group(next.clone()),
-                    audit(&actor, &next.id, "deleted", now),
-                ],
-                next,
-            ))
+            let a = audit(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                actor,
+                &next.id,
+                Change::Deleted,
+            )?;
+            Ok((vec![Rec::Group(next.clone()), a], next))
         })
     })
     .await;

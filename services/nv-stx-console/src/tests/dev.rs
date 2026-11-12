@@ -29,6 +29,7 @@
 //!   404; a session without `core_bootstraps` is `CON_ACTION_NOT_DELEGATED`; none writes a record. ALLOW: a signed
 //!   and a development core are recorded (seq 1, 2), read, listed and replayed, and no registered device or
 //!   authorization changed.
+//! - Runs (`D/runs`, WP-D1-09): see `the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_nothing`.
 
 use std::net::SocketAddr;
 
@@ -72,6 +73,9 @@ pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         revision: 0,
         revoked_credential_floor: 0,
         pending_delegation: None,
+        desired: None,
+        desired_receipt: None,
+        desired_state_revision_seen: None,
     }
 }
 
@@ -827,7 +831,8 @@ fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
 
 /// WP-D1-04, the owner rule of every `D/…` route (XO, 8 November 2026), end to end through the real router.
 /// - ALLOW: the session's creator writes on every `D/` write route (os-action, build, artifact, bundle, core
-///   bootstrap, build cancel) and reads every `D/` read route (the session, each collection and each item).
+///   bootstrap, build cancel, run submit, run cancel) and reads every `D/` read route (the session, each collection
+///   and each item).
 /// - DENY: once the same session belongs to another principal (its record rewritten as that principal's create would
 ///   have written it; no second administrator exists on this branch), every one of those routes, reads and writes,
 ///   is the concealed 404 with nothing written, and the session list shows only the caller's own sessions.
@@ -868,7 +873,7 @@ fn every_d_route_answers_only_the_sessions_creator() {
         let new_session = serde_json::json!({
             "cards": [card],
             "workspace": "ws-lab-1",
-            "permitted_operations": ["builds", "artifacts", "bundles", "core_bootstraps"],
+            "permitted_operations": ["builds", "artifacts", "bundles", "core_bootstraps", "runs"],
             "external_test_endpoints": [],
         });
         let (st, body) = ask(post("/dev/v1/sessions", Some(&admin), &new_session))
@@ -918,6 +923,12 @@ fn every_d_route_answers_only_the_sessions_creator() {
                 201,
             ),
             (format!("{base}/builds/1/cancel"), serde_json::json!({}), 200),
+            (
+                format!("{base}/runs"),
+                serde_json::json!({"scenario": "s3/put-get", "seed": "7", "heartbeat": {"source": "driver"}}),
+                201,
+            ),
+            (format!("{base}/runs/1/cancel"), serde_json::json!({}), 200),
         ];
         let reads = [
             base.clone(),
@@ -930,6 +941,8 @@ fn every_d_route_answers_only_the_sessions_creator() {
             format!("{base}/bundles/1"),
             format!("{base}/core-bootstraps"),
             format!("{base}/core-bootstraps/1"),
+            format!("{base}/runs"),
+            format!("{base}/runs/1"),
         ];
 
         // ALLOW: the creator, on every write route and then every read route
@@ -1001,4 +1014,484 @@ fn session_of_names_the_session_segment_only() {
     assert_eq!(session_of("/dev/v1/sessions/"), Some(""));
     assert_eq!(session_of("/dev/v1/sessionsX/ds_a"), None);
     assert_eq!(session_of("/v1/system/registered-devices/nd_a"), None);
+}
+
+#[test]
+fn run_paths_parse_only_the_four_d_runs_forms() {
+    use crate::api::dev::{RunPath, run_path};
+    let p = "/dev/v1/sessions";
+    assert_eq!(
+        run_path(&format!("{p}/ds_a/runs")),
+        Some(RunPath::Collection("ds_a"))
+    );
+    assert_eq!(
+        run_path(&format!("{p}/ds_a/runs/7")),
+        Some(RunPath::Item("ds_a", 7))
+    );
+    assert_eq!(
+        run_path(&format!("{p}/ds_a/runs/7/cancel")),
+        Some(RunPath::Cancel("ds_a", 7))
+    );
+    for bad in [
+        "/dev/v1/sessions/ds_a/runs/",
+        "/dev/v1/sessions/ds_a/runs/07",
+        "/dev/v1/sessions/ds_a/runs/0",
+        "/dev/v1/sessions/ds_a/runs/+1",
+        "/dev/v1/sessions/ds_a/runs/1/cancel/x",
+        "/dev/v1/sessions/ds_a/runs/1/outcome",
+        "/dev/v1/sessions/ds_a/runsx",
+        "/dev/v1/sessions//runs",
+        "/dev/v1/sessions/a/b/runs",
+        "/dev/v1/sessions/ds_a/runs/99999999999",
+        "/dev/v1/sessions/ds_a/builds",
+    ] {
+        assert_eq!(run_path(bad), None, "{bad}");
+    }
+}
+
+/// The `dev_run` family is `0xC017` (coordinated with nv-stx3: `0xC00D`-`0xC015` are held on open branches and
+/// `0xC016` is left for nv-stx3's import cache): a run record encodes under that type and decodes back unchanged, and
+/// the neighbouring free codes decode to nothing.
+#[test]
+fn a_run_record_is_family_0xc017_and_round_trips() {
+    use crate::store::{DevRun, HeartbeatSource, RunHeartbeat, RunOutcome, RunState};
+    let r = DevRun {
+        session: "ds_".to_owned() + &"a".repeat(26),
+        seq: 3,
+        scenario: "s3/put-get".to_owned(),
+        seed: u64::MAX,
+        cards: vec![NodeId::from_bytes([0x71; 16]).unwrap().to_text()],
+        heartbeat: RunHeartbeat {
+            source: HeartbeatSource::Session,
+            timeout_s: 1800,
+        },
+        run_cap_s: 600,
+        state: RunState::Finished,
+        outcome: Some(RunOutcome::HarnessFailure),
+        requested_by: "pr_".to_owned() + &"b".repeat(26),
+        submitted_unix_ms: 1,
+        finished_unix_ms: Some(2),
+    };
+    let (ty, version, payload) = Rec::Run(r.clone()).encode().unwrap();
+    assert_eq!(ty, 0xC017);
+    assert_eq!(version, 1);
+    assert_eq!(Rec::decode(0xC017, version, &payload), Some(Rec::Run(r)));
+    assert_eq!(Rec::decode(0xC016, version, &payload), None);
+    assert_eq!(Rec::decode(0xC018, version, &payload), None);
+    let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(v["outcome"], "HarnessFailure");
+}
+
+#[test]
+fn a_scenario_is_one_code_and_one_name_of_the_allowed_bytes() {
+    use crate::api::dev::valid_scenario;
+    let longest = format!("s3/{}", "a".repeat(125));
+    assert_eq!(longest.len(), 128);
+    for good in [
+        "s3/put-get",
+        "cp-021/multipart_copy.v2",
+        "a/b",
+        "0/9",
+        longest.as_str(),
+    ] {
+        assert!(valid_scenario(good), "{good}");
+    }
+    let too_long = format!("s3/{}", "a".repeat(126));
+    for bad in [
+        "",
+        "s3",
+        "s3/a/b",
+        "/s3/a",
+        "-s3/a",
+        ".s3/a",
+        "s3/",
+        "/a",
+        "s3/-a",
+        "s3/.",
+        "s3/..",
+        "../a",
+        "S3/put",
+        "s3/put get",
+        "s3/put*",
+        "s3/put\u{e9}",
+        too_long.as_str(),
+    ] {
+        assert!(!valid_scenario(bad), "{bad}");
+    }
+}
+
+/// WP-D1-09, SEAM-17 §3.18.5 `D/runs` submit/list/detail/cancel, end to end through the real router. Nothing runs:
+/// the console only records.
+/// - DENY: no credential or a node token is 401; another principal's session is the concealed 404 on all four routes;
+///   a session without `runs` is `CON_ACTION_NOT_DELEGATED`; a card the session did not pin is `CON_TARGET_MISMATCH`;
+///   a heartbeat timeout or run cap outside 1-1800 s, a bad scenario, a missing seed or heartbeat, an unknown member
+///   and bad cards are malformed; a seed in any form but the decimal string (a JSON number, `null`, a sign, a leading
+///   zero, above `u64::MAX`) is 422 `MGT_FIELD_INVALID` on `seed` (nv-stx3's SEAM-17 ruling). None writes anything
+///   (the journal's length is unchanged).
+/// - ALLOW: the creator submits (201, `requested`, defaults 15 s and 600 s, all the session's cards, no outcome), at
+///   both ends of the bounds, the seed's decimal string coming back unchanged from create and detail; shows and lists; cancels (200 `cancelled`) and a repeat answers the same record with
+///   nothing written; a finished run is `ERR_OPERATION_NOT_CANCELLABLE`; a session stop ends its pending runs in the
+///   same batch and leaves the finished and cancelled ones; all of it survives a store reopen.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_nothing() {
+    use crate::store::{DevRun, DevSession, HeartbeatSource, RunHeartbeat, RunOutcome, RunState};
+    let d = scratch("dev-runs");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card_a = NodeId::from_bytes([0x61; 16]).unwrap().to_text();
+    let card_b = NodeId::from_bytes([0x62; 16]).unwrap().to_text();
+    let unpinned = NodeId::from_bytes([0x63; 16]).unwrap().to_text();
+    // another administrator's live session with a requested run (no second administrator exists on this branch, so
+    // its records are seeded as that administrator's requests would have written them)
+    let theirs = "ds_".to_owned() + &"e".repeat(26);
+    let their_run = DevRun {
+        session: theirs.clone(),
+        seq: 1,
+        scenario: "s3/put-get".to_owned(),
+        seed: 1,
+        cards: vec![card_a.clone()],
+        heartbeat: RunHeartbeat {
+            source: HeartbeatSource::Driver,
+            timeout_s: 15,
+        },
+        run_cap_s: 600,
+        state: RunState::Requested,
+        outcome: None,
+        requested_by: "pr_".to_owned() + &"f".repeat(26),
+        submitted_unix_ms: 1,
+        finished_unix_ms: None,
+    };
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> = s.transact(|_| {
+            Ok((
+                vec![
+                    Rec::Device(device(&card_a, &["dev"])),
+                    Rec::Device(device(&card_b, &["dev"])),
+                    Rec::Device(device(&unpinned, &["dev"])),
+                    Rec::Session(DevSession {
+                        id: theirs.clone(),
+                        cards: vec![card_a.clone()],
+                        development_epochs: Vec::new(),
+                        workspace: "ws-other".to_owned(),
+                        permitted_operations: vec!["runs".to_owned()],
+                        external_test_endpoints: Vec::new(),
+                        state: DevSessionState::Created,
+                        created_by: "pr_".to_owned() + &"f".repeat(26),
+                        created_unix_ms: 1,
+                        expires_unix_ms: u64::MAX,
+                    }),
+                    Rec::Run(their_run.clone()),
+                ],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mine = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let node = node_token();
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let new_session = |ops: &[&str]| {
+            serde_json::json!({
+                "cards": [card_a, card_b],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ops,
+                "external_test_endpoints": [],
+            })
+        };
+        let (st, body) = ask(post("/dev/v1/sessions", Some(&admin), &new_session(&["runs"])))
+            .await
+            .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let mine = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &new_session(&["builds"]),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let no_runs = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let runs = |ds: &str| format!("/dev/v1/sessions/{ds}/runs");
+        let run = serde_json::json!({
+            "scenario": "s3/put-get",
+            "seed": "42",
+            "heartbeat": {"source": "driver"},
+        });
+        let empty = serde_json::json!({});
+
+        let before = journal();
+        // DENY: no credential or a node token
+        for a in [None, Some(node.as_str())] {
+            let (st, body) = ask(post(&runs(&mine), a, &run)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+            let (st, body) = ask(get(&runs(&mine), a)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        // DENY: another principal's session, on all four routes
+        let theirs_base = runs(&theirs);
+        for (req, what) in [
+            (post(&theirs_base, Some(&admin), &run), "submit"),
+            (get(&theirs_base, Some(&admin)), "list"),
+            (get(&format!("{theirs_base}/1"), Some(&admin)), "detail"),
+            (post(&format!("{theirs_base}/1/cancel"), Some(&admin), &empty), "cancel"),
+        ] {
+            let (st, body) = ask(req).await.unwrap();
+            assert_eq!(
+                (st, val(&body)["code"].clone()),
+                (404, serde_json::json!("not_found")),
+                "{what}: {body}"
+            );
+        }
+        // DENY: a session without the `runs` operation
+        let (st, body) = ask(post(&runs(&no_runs), Some(&admin), &run)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_ACTION_NOT_DELEGATED"), "{body}");
+        // DENY: a card the session did not pin, alone or beside a pinned one
+        for cards in [vec![unpinned.clone()], vec![card_a.clone(), unpinned.clone()]] {
+            let mut r = run.clone();
+            r["cards"] = serde_json::json!(cards);
+            let (st, body) = ask(post(&runs(&mine), Some(&admin), &r)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (403, "CON_TARGET_MISMATCH"), "{body}");
+        }
+        // DENY: the bounds and the request's shape, all malformed
+        let seventeen: Vec<String> = (1..=17u8)
+            .map(|i| NodeId::from_bytes([i; 16]).unwrap().to_text())
+            .collect();
+        let mut bad = Vec::new();
+        for t in [0, 1801] {
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver", "timeout_s": t}}));
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "run_cap_s": t}));
+        }
+        for s in ["", "s3", "s3/a/b", "/s3/a", "-s3/a", ".s3/a", "s3/..", "S3/put", "s3/put get"] {
+            bad.push(serde_json::json!({"scenario": s, "seed": "1", "heartbeat": {"source": "driver"}}));
+        }
+        bad.push(serde_json::json!({"scenario": format!("s3/{}", "a".repeat(126)), "seed": "1", "heartbeat": {"source": "driver"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "heartbeat": {"source": "driver"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1"}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "ssh"}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"timeout_s": 15}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver", "x": 1}}));
+        bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "outcome": "Pass"}));
+        for cards in [
+            serde_json::json!([]),
+            serde_json::json!([card_a, card_a]),
+            serde_json::json!(["not-a-node"]),
+            serde_json::json!(seventeen),
+        ] {
+            bad.push(serde_json::json!({"scenario": "s3/put-get", "seed": "1", "heartbeat": {"source": "driver"}, "cards": cards}));
+        }
+        for b in &bad {
+            let (st, body) = ask(post(&runs(&mine), Some(&admin), b)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{b}: {body}");
+        }
+        // DENY: a seed in any form but its decimal string is the field problem seed (nv-stx3's SEAM-17 ruling): a JSON
+        // number (in range or not), null, a sign, a leading zero, a fraction or exponent, a space, above u64::MAX
+        for seed in [
+            serde_json::json!(42),
+            serde_json::json!(0),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("01"),
+            serde_json::json!("00"),
+            serde_json::json!("-1"),
+            serde_json::json!("+1"),
+            serde_json::json!("1.5"),
+            serde_json::json!("1e3"),
+            serde_json::json!(" 1"),
+            serde_json::json!("18446744073709551616"),
+            serde_json::json!("99999999999999999999"),
+            serde_json::json!("100000000000000000000"),
+        ] {
+            let b = serde_json::json!({"scenario": "s3/put-get", "seed": seed, "heartbeat": {"source": "driver"}});
+            let (st, body) = ask(post(&runs(&mine), Some(&admin), &b)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (422, "MGT_FIELD_INVALID"), "{b}: {body}");
+            assert_eq!(super::trust::field(&body), "seed", "{b}: {body}");
+            assert_eq!(val(&body)["field_errors"][0]["pointer"], "/seed", "{body}");
+        }
+        assert_eq!(journal(), before, "a refused D/runs request writes nothing");
+        assert_eq!(
+            held.store()
+                .read(|e| e.runs.clone())
+                .unwrap(),
+            vec![their_run.clone()],
+            "another's run is untouched and no run was written"
+        );
+        let (st, body) = ask(get(&runs(&mine), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([])), "{body}");
+
+        // ALLOW: submit with the defaults; shown and listed
+        let (st, body) = ask(post(&runs(&mine), Some(&admin), &run)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let first = val(&body);
+        assert_eq!(first["seq"], 1);
+        assert_eq!(first["state"], "requested");
+        assert_eq!(first["scenario"], "s3/put-get");
+        assert_eq!(first["seed"], "42");
+        assert_eq!(first["cards"], serde_json::json!([card_a, card_b]));
+        assert_eq!(first["heartbeat"], serde_json::json!({"source": "driver", "timeout_s": 15}));
+        assert_eq!(first["run_cap_s"], 600);
+        assert!(first.get("outcome").is_none(), "{first}");
+        assert!(first["submitted_at"].is_string(), "{first}");
+        let (st, body) = ask(get(&format!("{}/1", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, first.clone()));
+        let (st, body) = ask(get(&runs(&mine), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([first])));
+        // ALLOW: both ends of the bounds, and a card subset
+        let longest = format!("s3/{}", "a".repeat(125));
+        let (st, body) = ask(post(
+            &runs(&mine),
+            Some(&admin),
+            &serde_json::json!({
+                "scenario": longest,
+                "seed": "18446744073709551615",
+                "cards": [card_b],
+                "heartbeat": {"source": "session", "timeout_s": 1800},
+                "run_cap_s": 1800,
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let second = val(&body);
+        assert_eq!(second["seq"], 2);
+        assert_eq!(second["seed"], "18446744073709551615");
+        assert_eq!(second["cards"], serde_json::json!([card_b]));
+        assert_eq!(second["heartbeat"], serde_json::json!({"source": "session", "timeout_s": 1800}));
+        assert_eq!(second["run_cap_s"], 1800);
+        // the seed's decimal string round-trips through the store: detail answers the create's record
+        let (st, body) = ask(get(&format!("{}/2", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, second.clone()));
+        let (st, body) = ask(post(
+            &runs(&mine),
+            Some(&admin),
+            &serde_json::json!({
+                "scenario": "cp-021/multipart.copy_v2",
+                "seed": "0",
+                "heartbeat": {"source": "driver", "timeout_s": 1},
+                "run_cap_s": 1,
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        assert_eq!(val(&body)["seq"], 3);
+        assert_eq!(val(&body)["seed"], "0");
+        let (_, detail) = ask(get(&format!("{}/3", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!(val(&detail)["seed"], "0");
+        let (st, _) = ask(get(&format!("{}/99", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!(st, 404);
+
+        // ALLOW: cancel, then a repeat answers the same record and writes nothing
+        let cancel = format!("{}/1/cancel", runs(&mine));
+        let (st, body) = ask(post(&cancel, Some(&admin), &empty)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let cancelled = val(&body);
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(cancelled["finished_at"].is_string(), "{cancelled}");
+        assert!(cancelled.get("outcome").is_none(), "{cancelled}");
+        let before = journal();
+        let (st, body) = ask(post(&cancel, Some(&admin), &empty)).await.unwrap();
+        assert_eq!((st, val(&body)), (200, cancelled.clone()));
+        assert_eq!(journal(), before, "a repeated cancel writes nothing");
+
+        // DENY: a finished run is not cancellable (seeded: no route sets an outcome)
+        let finished: Result<(), TxnError<()>> = held.store().transact(|_| {
+            Ok((
+                vec![Rec::Run(DevRun {
+                    session: mine.clone(),
+                    seq: 4,
+                    state: RunState::Finished,
+                    outcome: Some(RunOutcome::Pass),
+                    finished_unix_ms: Some(2),
+                    ..their_run.clone()
+                })],
+                (),
+            ))
+        });
+        assert!(finished.is_ok());
+        let before = journal();
+        let (st, body) = ask(post(&format!("{}/4/cancel", runs(&mine)), Some(&admin), &empty))
+            .await
+            .unwrap();
+        assert_eq!((st, code(&body).as_str()), (409, "ERR_OPERATION_NOT_CANCELLABLE"), "{body}");
+        assert_eq!(journal(), before);
+        let (_, body) = ask(get(&format!("{}/4", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!((val(&body)["state"].clone(), val(&body)["outcome"].clone()), (serde_json::json!("finished"), serde_json::json!("Pass")));
+
+        // ALLOW: the stop ends the pending runs (2, 3) and leaves the cancelled (1) and finished (4) ones
+        let (st, body) = ask(post(&format!("/dev/v1/sessions/{mine}/stop"), Some(&admin), &empty))
+            .await
+            .unwrap();
+        assert_eq!((st, val(&body)["state"].clone()), (200, serde_json::json!("stopped")), "{body}");
+        let (_, body) = ask(get(&runs(&mine), Some(&admin))).await.unwrap();
+        let states: Vec<_> = val(&body)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["seq"].clone(), r["state"].clone()))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                (serde_json::json!(1), serde_json::json!("cancelled")),
+                (serde_json::json!(2), serde_json::json!("cancelled")),
+                (serde_json::json!(3), serde_json::json!("cancelled")),
+                (serde_json::json!(4), serde_json::json!("finished")),
+            ]
+        );
+        let (_, body) = ask(get(&format!("{}/1", runs(&mine)), Some(&admin))).await.unwrap();
+        assert_eq!(val(&body), cancelled, "the earlier cancel is not rewritten");
+        // a stopped session takes no new run
+        let (st, body) = ask(post(&runs(&mine), Some(&admin), &run)).await.unwrap();
+        assert_eq!((st, val(&body)["code"].clone()), (404, serde_json::json!("not_found")), "{body}");
+        server.abort();
+        mine
+    });
+    // all of it survives a reopen; another's run is untouched
+    let s = ConsoleStore::open(&d).unwrap();
+    s.read(|e| {
+        let of = |ds: &str| {
+            e.runs
+                .iter()
+                .filter(|r| r.session == ds)
+                .map(|r| (r.seq, r.state, r.outcome))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(&mine),
+            vec![
+                (1, RunState::Cancelled, None),
+                (2, RunState::Cancelled, None),
+                (3, RunState::Cancelled, None),
+                (4, RunState::Finished, Some(RunOutcome::Pass)),
+            ]
+        );
+        assert_eq!(of(&theirs), vec![(1, RunState::Requested, None)]);
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }

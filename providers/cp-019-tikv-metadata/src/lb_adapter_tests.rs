@@ -13,6 +13,7 @@ use super::*;
 use crate::record_value::credential_rows;
 use crate::test_doubles::MemPolicyStore;
 use aws_lc_rs::rand::SystemRandom;
+use core::num::NonZeroU16;
 use nv_stx_auth::s3cred::seal::{RingSecretOpener, seal_secret};
 use nv_stx_auth::s3cred::{
     Clock, CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, date_start_ms,
@@ -20,8 +21,15 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_metadata::lb_adapter::LookupCredential;
 use nv_stx_types::CredentialRef;
+use nv_stx_types::Selection;
+use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, NamespaceId, NodeId, PrincipalId, TenantId};
+use nv_stx_types::generation::{NamespaceEpoch, ProfileVersion, ProviderProfileGeneration};
+use nv_stx_types::id::{
+    CredentialId, NamespaceId, NamespaceProfileId, NodeId, PrincipalId, TenantId,
+};
+use nv_stx_types::principal::PrincipalKind;
+use nv_stx_types::profile::{NamespaceSecurityProfile, TrustClass};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -952,6 +960,84 @@ fn stand_in(profile: u8) -> NamespaceAuthorityStandIn {
         read_audit: ReadAudit::NotRequired,
         storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
     }
+}
+
+/// A baseline `NamespaceSecurityProfile` (SEAM-02 §3.9) with profile `[profile; 16]` at version 2.
+fn profile(profile: u8) -> NamespaceSecurityProfile {
+    use nv_stx_types::profile::{
+        AlgorithmCapabilities, EncryptionDefault, KeyProfileSelection, NamespaceDefaults,
+        ProfileRef, ProviderAdmissions, SchemaVersion, TransportCapabilities,
+    };
+    NamespaceSecurityProfile {
+        schema: SchemaVersion::V1_0,
+        profile_id: NamespaceProfileId::from_bytes([profile; 16]).unwrap(),
+        profile_version: ProfileVersion::new(2).unwrap(),
+        base_profile: ProfileRef {
+            id: "trusted-infrastructure".parse().unwrap(),
+            version: 1,
+        },
+        owner: scope(0x11, 0x22),
+        trust_class: TrustClass::TrustedInfrastructure,
+        policy_generation: PolicyGeneration::new(1).unwrap(),
+        admitted_hardware: Default::default(),
+        algorithms: AlgorithmCapabilities::default(),
+        transport: TransportCapabilities {
+            allowed: Default::default(),
+            plaintext_rdma_permitted: false,
+        },
+        providers: ProviderAdmissions::default(),
+        defaults: NamespaceDefaults {
+            encryption: EncryptionDefault::None,
+            compression: Selection::None,
+            dedup: Selection::None,
+        },
+        key_profiles: KeyProfileSelection::None,
+        required: Default::default(),
+        extensions: Default::default(),
+    }
+}
+
+fn from_profile(p: &NamespaceSecurityProfile) -> Result<NamespaceAuthorityStandIn, DomainError> {
+    NamespaceAuthorityStandIn::from_profile(
+        p,
+        NamespaceEpoch::new(3).unwrap(),
+        NonZeroU16::new(1).unwrap(),
+        Selection::None,
+        ReadAudit::NotRequired,
+        ProviderProfileGeneration::new(5).unwrap(),
+    )
+}
+
+/// SEAM-02 CT-DM-11 integration (INV-DM-11), the namespace authority the adapter answers. ALLOW: a baseline profile
+/// yields the stand-in whose view carries the profile's own triple and passes the answer check. DENY: a confidential
+/// profile, by class or by base profile, and an unknown base profile refuse; none becomes a baseline view.
+#[test]
+fn the_authority_view_takes_its_profile_from_an_admitted_profile() {
+    let p = profile(0x0e);
+    let s = from_profile(&p).unwrap();
+    assert_eq!(s, stand_in(0x0e));
+    let view = s.view(PolicyGeneration::new(4).unwrap());
+    assert_eq!(view.check_shape(), Ok(()));
+    assert_eq!((view.profile_id, view.profile_version, view.trust_class), {
+        let r = p.reference();
+        (r.profile_id, r.profile_version, r.trust_class)
+    });
+    // DENY
+    let mut by_class = p.clone();
+    by_class.trust_class = TrustClass::ConfidentialNamespace;
+    let mut by_base = p.clone();
+    by_base.base_profile.id = "confidential-namespace".parse().unwrap();
+    let mut unknown = p.clone();
+    unknown.base_profile.id = "made-up".parse().unwrap();
+    assert_eq!(
+        from_profile(&by_class),
+        Err(DomainError::ProfileNotImplemented)
+    );
+    assert_eq!(
+        from_profile(&by_base),
+        Err(DomainError::ProfileNotImplemented)
+    );
+    assert_eq!(from_profile(&unknown), Err(DomainError::UnknownProfile));
 }
 
 /// The fixture's store plus namespace A's NsPolicy stripe 0 at `generation` (SEAM-03 0.25: every `ReadPolicyState`
@@ -3157,6 +3243,69 @@ mod policy_state {
         );
     }
 
+    /// S1.23 P6 slice 2 (lane nv-stx8's OD-MD-36 conditions 1 and 5), through the real `ReadPolicyState`: a product
+    /// build without a catalog (`ProductStandIns::None`) refuses `MD_VALUE_MALFORMED` before any read, exactly as
+    /// `NoStandIns`; with a catalog it answers the catalog's `namespace_authority` view. (The catalog's signature,
+    /// pin, domain and floor are `catalog_tests.rs`'s; here it is parsed in-crate.)
+    #[test]
+    fn p6_product_stand_ins_refuse_without_a_catalog_and_answer_with_one() {
+        use crate::catalog::{Catalog, ProductStandIns};
+        let _g = callsite_lock();
+        let r = req(0x45, 7, vec![PolicyGuardKey::NsPolicy { stripe: 0 }], None);
+        let bytes = nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&r).unwrap();
+        let m = seeded();
+        let adapter = |guards: ProductStandIns| {
+            LbAdapter::new(AdapterPorts {
+                endpoints: Endpoints,
+                assignments: Both,
+                store: &m,
+                guards,
+                opener: (),
+                clock: (),
+                ring: (),
+                holders: (),
+                cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+            })
+        };
+        let e = run(adapter(ProductStandIns::None).read_policy_state(&lb(), &bytes)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        assert_eq!(m.snapshots.load(Ordering::SeqCst), 0, "no read");
+        let s = scope(0x11, 0x22);
+        let doc = serde_json::json!({
+            "schema": crate::catalog::SCHEMA,
+            "trust_domain": "prod",
+            "cluster": nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap().to_text(),
+            "namespaces": [{
+                "tenant": s.tenant.to_text(),
+                "namespace": s.namespace.to_text(),
+                "tenant_mirror": 2,
+                "default_bucket_profile": "none",
+                "namespace_authority": {
+                    "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                    "profile_version": 2,
+                    "trust_class": "trusted-infrastructure",
+                    "namespace_epoch": 3,
+                    "storage_format_version": 1,
+                    "authz_selection": "0001",
+                    "read_audit": "not-required",
+                    "storage_provider_profile_generation": 5,
+                },
+            }],
+        });
+        let (cat, _) =
+            Catalog::parse_unsigned(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
+        let with = adapter(ProductStandIns::Catalog(std::sync::Arc::new(cat)));
+        let ans = nv_stx_metadata::lb_adapter::wire::decode_policy_state_answer(
+            &run(with.read_policy_state(&lb(), &bytes)).unwrap(),
+            &r,
+        )
+        .unwrap();
+        assert_eq!(
+            ans.namespace_authority,
+            stand_in(0x60).view(PolicyGeneration::new(4).unwrap())
+        );
+    }
+
     /// C1 both halves: the product path (`NoStandIns`: no test-doubles, no bed source) answers a registered `MD_*`
     /// refusal before any read and never stand-in values; the sealed fixture path answers the view.
     #[test]
@@ -3308,6 +3457,175 @@ mod policy_state {
                 "a bucket with no record"
             );
             assert!(!check(NS_B, vec![ns0(4), photos(7)]), "A's guards under B");
+        }
+
+        /// S6.22 slice A2 (nv-stx's conditions): a PUT's head order, read in the facts' own snapshot. ALLOW: no head
+        /// row is `Absent`, a summary with `tso_ordered` is `Tso`. DENY (fail-closed, never `Tso`): `tso_ordered`
+        /// false, a head with no summary, a row owned by another namespace (the §3.5 owner check) and a row that does
+        /// not decode are each `PreTso`. PRESERVE: the facts equal `read_exec_facts`'s in every case.
+        #[test]
+        fn a2_a_puts_head_order_is_tso_only_for_a_tso_ordered_summary() {
+            use crate::lb_adapter::exec_reads::{HeadOrder, read_put_facts_at};
+            use nv_stx_metadata::authority::ObjectHeadKey;
+            use nv_stx_metadata::records::publication::{EntryKind, HeadSummary, ObjectHead};
+            use nv_stx_types::name::ObjectKey;
+            let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+            let head_key = ObjectHeadKey {
+                bucket: bucket(PHOTOS),
+                key: key.clone(),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            let head = |tso_ordered: bool| ObjectHead {
+                current: vec![0x71; 16],
+                current_kind: EntryKind::Object as i32,
+                last_version_seq: 1,
+                summary: Some(HeadSummary {
+                    logical_length: 3,
+                    etag: b"\"e\"".to_vec(),
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                    tso_ordered,
+                }),
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                payload_inline: true,
+                ..Default::default()
+            };
+            // a head with no current version carries no summary (R-rules: none of kind, summary, manifest, inline)
+            let bare = ObjectHead {
+                last_version_seq: 1,
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                ..Default::default()
+            };
+            let order = |m: &Mem| {
+                let (got, _, order, _) = run(read_put_facts_at(
+                    &m,
+                    &&Stand { tenant: true },
+                    &ns(NS_A),
+                    bucket(PHOTOS),
+                    &key,
+                ))
+                .unwrap();
+                let want = facts(m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap();
+                assert_eq!(got, want, "the facts are read_exec_facts' (PRESERVE)");
+                order
+            };
+            let mut m = seeded();
+            assert_eq!(order(&m), HeadOrder::Absent, "no head row");
+            m.put(ns(NS_A), head_key.clone(), &head(true));
+            assert_eq!(order(&m), HeadOrder::Tso);
+            m.put(ns(NS_A), head_key.clone(), &head(false));
+            assert_eq!(order(&m), HeadOrder::PreTso, "a head stamped before A2");
+            m.put(ns(NS_A), head_key.clone(), &bare);
+            assert_eq!(order(&m), HeadOrder::PreTso, "a head with no summary");
+            // B's own correctly stamped head (the encoder builds it only at B's key), planted at A's key
+            let b_key = ObjectHeadKey {
+                bucket: bucket(PHOTOS),
+                key: key.clone(),
+            }
+            .encode_in(&ns(NS_B))
+            .unwrap();
+            m.put(ns(NS_B), b_key.clone(), &head(true));
+            let b_value = m.map[&b_key].clone();
+            m.map.insert(head_key.clone(), b_value);
+            assert_eq!(
+                order(&m),
+                HeadOrder::PreTso,
+                "a row owned by B under A's key"
+            );
+            m.map.insert(head_key.clone(), vec![0xFF; 9]);
+            assert_eq!(order(&m), HeadOrder::PreTso, "a row that does not decode");
+        }
+
+        /// S6.25 slice 1 item 1 (SEAM-06 §3.9 rows 9-13, INV-LK-47): a PUT's writer-lock row, read in the facts' own
+        /// snapshot. PRESERVE: no row and a `released` row are `Free`, the facts equal `read_exec_facts`'s, and the
+        /// lock row costs no round trip of its own (the store's trip count equals a facts-only read's, an oracle
+        /// independent of the code under test). DENY (fail-closed, never `Free`): `active`, `orphaned`,
+        /// `recovery-blocked` and an unknown state each refuse with `publish_refusal`'s code; a row owned by another
+        /// namespace (the §3.5 owner check) and a row that does not decode refuse too.
+        #[test]
+        fn s625_a_puts_writer_lock_row_is_free_only_when_absent_or_released() {
+            use crate::lb_adapter::exec_reads::{KeyLock, read_exec_facts_at, read_put_facts_at};
+            use nv_stx_errors::lk;
+            use nv_stx_metadata::authority::WriterLockKey;
+            use nv_stx_metadata::records::writer_lock::WriterLock;
+            use nv_stx_types::name::ObjectKey;
+            let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+            let lock_key = |s| {
+                WriterLockKey {
+                    bucket: bucket(PHOTOS),
+                    key: key.clone(),
+                }
+                .encode_in(&ns(s))
+                .unwrap()
+            };
+            let record = |state: u32| WriterLock {
+                format_version: 1,
+                kind: 1,
+                state,
+                owner_principal: vec![8; 16],
+                owner_session: vec![9; 16],
+                fencing_counter: 1,
+                acquired_epoch: 1,
+                lock_policy_generation: 1,
+                token_key_generation: 1,
+                heartbeat_interval_ms: 10_000,
+                orphan_after_ms: 60_000,
+                ..Default::default()
+            };
+            let lock = |m: &Mem| {
+                let before = m.trips.load(Ordering::SeqCst);
+                let (got, _, _, lock) = run(read_put_facts_at(
+                    &m,
+                    &&Stand { tenant: true },
+                    &ns(NS_A),
+                    bucket(PHOTOS),
+                    &key,
+                ))
+                .unwrap();
+                let put_trips = m.trips.load(Ordering::SeqCst) - before;
+                let before = m.trips.load(Ordering::SeqCst);
+                run(read_exec_facts_at(
+                    &m,
+                    &&Stand { tenant: true },
+                    &ns(NS_A),
+                    Some(bucket(PHOTOS)),
+                ))
+                .unwrap();
+                let facts_trips = m.trips.load(Ordering::SeqCst) - before;
+                assert_eq!(put_trips, facts_trips, "the lock row costs no round trip");
+                let want = facts(m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap();
+                assert_eq!(got, want, "the facts are read_exec_facts' (PRESERVE)");
+                lock
+            };
+            let mut m = seeded();
+            assert_eq!(lock(&m), KeyLock::Free, "no lock row");
+            m.put(ns(NS_A), lock_key(NS_A), &record(4));
+            assert_eq!(lock(&m), KeyLock::Free, "a released lock");
+            for (state, code) in [
+                (1, lk::LK_LOCK_HELD),
+                (2, lk::LK_LOCK_ORPHANED),
+                (3, lk::LK_LOCK_RECOVERY_BLOCKED),
+                (9, lk::LK_UNSUPPORTED_RECORD),
+            ] {
+                m.put(ns(NS_A), lock_key(NS_A), &record(state));
+                assert_eq!(lock(&m), KeyLock::Refuses(code), "state {state}");
+            }
+            // B's own released lock (the encoder builds it only at B's key), planted at A's key
+            m.put(ns(NS_B), lock_key(NS_B), &record(4));
+            let b_value = m.map[&lock_key(NS_B)].clone();
+            m.map.insert(lock_key(NS_A), b_value);
+            assert!(
+                matches!(lock(&m), KeyLock::Refuses(_)),
+                "a row owned by B under A's key"
+            );
+            m.map.insert(lock_key(NS_A), vec![0xFF; 9]);
+            assert!(
+                matches!(lock(&m), KeyLock::Refuses(_)),
+                "a row that does not decode"
+            );
         }
 
         /// The PUT guard fold (XO GO, 7 November 2026): the view's round also fetches the carried guards' records, so

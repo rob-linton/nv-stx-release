@@ -272,11 +272,12 @@ mod bed {
     }
 
     /// A loopback port free at the time of the call (harness: the kernel picks it, the bed then names it).
+    /// The agent's listener port, claimed and held until this test binary exits (`nv_stx_testkit::ports`): a `:0`
+    /// probe's port could be handed to a parallel `:0` bind or connect before the agent binds it.
     fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
+        nv_stx_testkit::ports::claim_port()
             .unwrap_or_else(|e| panic!("harness: no free loopback port (NO DATA): {e}"))
+            .keep()
     }
 
     impl Drop for Bed {

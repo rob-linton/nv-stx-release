@@ -21,7 +21,7 @@ use nv_stx_telemetry::audit::proto::{
     ConDelegationUpdated, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
     audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
-use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
+use nv_stx_telemetry::audit::{AuditCodecError, DecodedAuditEvent, SCHEMA_VERSION, decode, encode};
 use nv_stx_types::id::AuditEventId;
 
 use crate::journal::store::AUDIT_RECORD;
@@ -30,6 +30,9 @@ use crate::mgmt::listener::OsEntropy;
 
 /// `action` of the event: SEAM-17's MGT audit_code 10, `system.console_bindings.create`.
 pub(crate) const ACTION_CONSOLE_BINDINGS_CREATE: u32 = 10;
+/// `action` of `con.delegation.updated`: SEAM-17's MGT audit_code 18, `system.console_bindings.update_delegation`
+/// (nv-stx3's ruling of 8 November 2026, C1a; was 10 in C3).
+pub(crate) const ACTION_UPDATE_DELEGATION: u32 = 18;
 /// The target's `resource_kind`.
 const RESOURCE_KIND: &str = "console_binding";
 /// The actor's realm: the agent's local accounts.
@@ -92,6 +95,7 @@ pub(crate) fn event(
                 node_id: node.to_vec(),
                 service: SOURCE_SERVICE.into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {
@@ -225,6 +229,7 @@ fn system_event(
                 node_id: node.to_vec(),
                 service: SOURCE_SERVICE.into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {
@@ -302,11 +307,16 @@ pub(crate) fn removed_event(
             claim_id: r.claim_id.to_vec(),
             binding_generation: r.binding_generation,
             cause: r.cause,
+            // the claim-failure form: the unregister fields stay at their defaults (initiator 0)
+            from_state: 0,
+            credential_generation: 0,
+            unchanged: false,
+            initiator: 0,
         }),
     )
 }
 
-/// The `con.delegation.updated` event of `d`, unencoded (the system agent as the actor, action 10, the binding as the
+/// The `con.delegation.updated` event of `d`, unencoded (the system agent as the actor, action 18, the binding as the
 /// target, like the poller's records).
 pub(crate) fn delegation_updated_event(
     event_id: [u8; 16],
@@ -314,7 +324,7 @@ pub(crate) fn delegation_updated_event(
     occurred_unix_ns: i64,
     d: &DelegationUpdated,
 ) -> AuditEvent {
-    system_event(
+    let mut ev = system_event(
         event_id,
         node,
         occurred_unix_ns,
@@ -328,7 +338,9 @@ pub(crate) fn delegation_updated_event(
             approval_groups: d.approval.clone(),
             effective_groups: d.effective.clone(),
         }),
-    )
+    );
+    ev.action = ACTION_UPDATE_DELEGATION;
+    ev
 }
 
 /// The journal record of `d`, under a fresh event ID.
@@ -367,6 +379,96 @@ pub(crate) fn removed_record(
     to_record(|id| removed_event(id, node, occurred_unix_ns, r))
 }
 
+/// `action` of the card's local unregister: SEAM-17's MGT audit_code 14, `system.console_bindings.delete` (the
+/// registry row's `audit_code`; the console's registered-device delete carries the same code on its C1 stream).
+pub(crate) const ACTION_CONSOLE_BINDINGS_DELETE: u32 = 14;
+
+/// What `con.binding.removed` records of one local unregister (SEAM-23 §3.7.3, §3.25: generations and the initiator
+/// side; the details' unregister form, which names no claim).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Unregister {
+    pub(crate) binding_id: [u8; 16],
+    /// Key 6, kept.
+    pub(crate) binding_generation: u64,
+    /// Key 14 before the request: 1 active, 3 revoked, or 4 removed for a no-op.
+    pub(crate) from_state: u32,
+    /// Key 7, kept (0 when the binding was never established).
+    pub(crate) credential_generation: u64,
+}
+
+/// The `con.binding.removed` event of a local unregister (WP-D1-01 S2.1, SEAM-23 §3.7.3 and §3.25: the removal's kind is
+/// `removed`): action 14, the node-root `peer` as the actor and `request_id` as field 12, so an unknown outcome
+/// reconciles by the request; the details' unregister form (initiator 1 local, no claim, `unchanged` exactly for a
+/// binding already removed, SEAM-13 §3.3 item 8's no-op).
+pub(crate) fn unregistered_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: &Unregister,
+    peer: crate::devmode::Peer,
+    request_id: [u8; 16],
+) -> AuditEvent {
+    let mut ev = system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        CON_BINDING_REMOVED,
+        r.binding_id,
+        Details::ConBindingRemoved(ConBindingRemoved {
+            binding_id: r.binding_id.to_vec(),
+            claim_id: Vec::new(),
+            binding_generation: r.binding_generation,
+            cause: 0,
+            from_state: r.from_state,
+            credential_generation: r.credential_generation,
+            unchanged: r.from_state == 4,
+            initiator: 1,
+        }),
+    );
+    ev.action = ACTION_CONSOLE_BINDINGS_DELETE;
+    // SEAM-17 OD-MGT-13: only uid 0 on agent.mgmt.local reaches the route, so the actor is node-root
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::NodeRoot(proto::NodeRootActor {
+            uid: 0,
+            gid: peer.gid,
+            pid: peer.pid,
+            ..Default::default()
+        })),
+    });
+    ev.request_id = request_id.to_vec();
+    ev
+}
+
+/// The journal record of a local unregister of `r` by `peer` for request `request_id`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn unregistered_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: &Unregister,
+    peer: crate::devmode::Peer,
+    request_id: [u8; 16],
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| unregistered_event(id, node, occurred_unix_ns, r, peer, request_id))
+}
+
+/// The decoded event of a local unregister of `r` by `peer` for request `request_id`, under a fresh event ID, for the
+/// J1 audit-only door (SEAM-13 §3.3 item 8's no-op: an unregister of a binding already removed writes no state batch).
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn unregistered_decoded(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: &Unregister,
+    peer: crate::devmode::Peer,
+    request_id: [u8; 16],
+) -> Result<DecodedAuditEvent, CoreAuditError> {
+    let (_, _, bytes) = unregistered_record(node, occurred_unix_ns, r, peer, request_id)?;
+    decode(&bytes).map_err(CoreAuditError::Codec)
+}
+
 /// Draws an event ID, builds the event and encodes it as a journal record.
 fn to_record(
     build: impl FnOnce([u8; 16]) -> AuditEvent,
@@ -388,7 +490,6 @@ mod tests {
         clippy::indexing_slicing
     )] // test module
     use super::*;
-    use nv_stx_telemetry::audit::decode;
 
     /// The reference's bytes of `case` (tools/fixture-ref/telemetry/audit_ref.py, an independent encoder).
     fn vector(case: &str) -> Vec<u8> {

@@ -13,7 +13,10 @@ x-nv-stx-seam-version = "1.0"
 #   prefixes. Names are unique.
 # - Rows are append-only: a code or name is never renumbered or reused. A withdrawn kind moves to `[[reserved]]`
 #   (`{ code, name, note }`) and its code and name are never registered again. None is withdrawn yet.
-# - `stream`: namespace | infrastructure | administrative | node | kms | verifier | console | per-scope (§3.6, §3.7).
+# - `stream`: namespace | infrastructure | administrative | node | kms | verifier | console | per-scope (§3.6, §3.7),
+#   or a non-empty array of them without repeats (C1a, nv-stx3's ruling of 8 November 2026): the classes a kind may be
+#   admitted on. Each class admits its §3.7 paths: namespace T1 or S1, infrastructure T2 or S1, administrative T2,
+#   node J1, kms K1, verifier V1, console C1, per-scope any; the envelope codec refuses any other.
 #   `requirement`: A1 | A2 | policy (§3.7; `policy` = per the namespace audit policy).
 #   `details_schema`: `none`, or `<file under schemas/telemetry/>#<Message>`, with ` (owed)` when the owner has not
 #   published the message yet. Optional `action_zero = "pre-parse-denial"`, only on a `.denied` kind: field 10
@@ -122,6 +125,20 @@ details_schema = "audit-event.v1.proto#TelAuditReserveTierChanged"
 owner_seam     = "SEAM-18"
 arch_source    = "MVP §16 L1195 (explicit reserve-full behaviour); SEAM-18 §3.9"
 
+# The console's refused sign-in ceiling (#1259, the XO's ruling and nv-stx3's as SEAM-18 owner, 8 November 2026, code
+# first): written once, durably, the first time the store's refused sign-in records reach the ceiling; from then
+# on only the one overflow record per kind per window is written (the audit never goes blind, its growth is bounded).
+# Actor system (the writer), target the system scope, `action` 8 `auth.sessions.create`, outcome succeeded; details
+# the ceiling in force (>= 1).
+[[kind]]
+code           = 0x000C0002
+name           = "tel.audit.refusal_ceiling_reached"
+stream         = "per-scope"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelAuditRefusalCeilingReached"
+owner_seam     = "SEAM-18"
+arch_source    = "MVP §16 L1195 (explicit reserve-full behaviour); SEAM-18 §3.7 (refusal folding)"
+
 # S3 access (XO, 4 November 2026, for nv-stx-lb). A2 is the begin-durable class of a read whose namespace policy
 # requires read audit; an audited mutation's record is A1 (§3.7). The details content is SEAM-14's (with SEAM-07).
 # `action` is the nv_stx_s3::op::S3OperationId code (u16, 0x0001-0x7FFF, append-only; INV-S3-43).
@@ -157,6 +174,19 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#IoObjectPublished"
 owner_seam     = "SEAM-05"
 arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11, INV-IO-48"
+
+# The start crash replay of option (A) quarantined an acknowledged record it cannot publish (a refusal of the record's
+# own bytes on consecutive start attempts, or a record reached by resync): its bytes are kept, never published, and its
+# segment stays off the replay floor, so every start writes this event again. No object key: the bucket is
+# target.resource_id when the record's OBJECT_META decodes, else the target is the namespace.
+[[kind]]
+code           = 0x00020002
+name           = "io.replay.record_quarantined"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#IoReplayRecordQuarantined"
+owner_seam     = "SEAM-05"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-04 §3.19 step 3 (reported, never silently dropped)"
 
 [[kind]]
 code           = 0x000F0001
@@ -237,16 +267,55 @@ details_schema = "none"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.14.2 (upload sessions)"
 
+# Plugin installations (SEAM-18 owner ruling; SEAM-16 owner ruling on the details name): the J1 records of an
+# installation's activation states, written by nv-stx-agent in the same host-journal batch as the 0x8032
+# InstallationRecord of that state (Activating, Active, Failed) of POST /v1/system/plugin-installations, so the state
+# and its audit commit together or not at all. `action` 25 = `system.plugin_installations.create` (SEAM-17's MGT
+# audit_code); the actor is the node.admin principal; the target is the installation (resource_kind
+# "plugin_installation", resource_id the 16-byte InstallationId); claim class RuntimeObserved. One details shape,
+# ExtInstallationChange: the hosted instance, the artifact digest, the generation, and for `failed` the SEAM-20 code.
+# `activating`: the InstallationRecord entered Activating (SEAM-19 §3.17 step 1).
+[[kind]]
+code           = 0x00080004
+name           = "ext.installation.activating"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
+
+# `activated`: the installation reached Active (its generation is the node's current one).
+[[kind]]
+code           = 0x00080005
+name           = "ext.installation.activated"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
+
+# `failed`: the activation stopped in Failed; `details.code` names the registered SEAM-20 code that failed it.
+[[kind]]
+code           = 0x00080006
+name           = "ext.installation.failed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ExtInstallationChange"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.17 (installation activation steps 1-4); MKT §8 L269 (package lifecycle audited)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the
 # route's SEAM-17 MGT audit_code (8 `auth.sessions.create`, 9 `auth.sessions.delete_current`); the actor is the
 # session's principal, the target the session; claim class RuntimeObserved. The claim's restricted session is also a
 # `mgt.session.created`, with `action` 2 `local.node.claim`, written after the consume batch and before the 201.
+# C1a (nv-stx3's ruling of 8 November 2026): the same events of the console realm's own sessions are these kinds on the
+# console's C1 (`console.api` login and logout; actor the console principal, target the console session).
 [[kind]]
 code           = 0x00070004
 name           = "mgt.session.created"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "auz-audit-details.v1.proto#MgtSessionCreated (owed)"
 owner_seam     = "SEAM-14"
@@ -255,7 +324,7 @@ arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106 (every
 [[kind]]
 code           = 0x00070005
 name           = "mgt.session.revoked"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "auz-audit-details.v1.proto#MgtSessionRevoked (owed)"
 owner_seam     = "SEAM-14"
@@ -308,12 +377,16 @@ arch_source    = "ADMIN §9.5 L332 (local-only enable and disable); ADMIN §3 L1
 # answer path so a refused login's answer and timing never wait on the journal, and a guesser buys at most one
 # `fdatasync` per source per window. The actor is `anonymous` (nothing verified), the target the node, `action` 8
 # `auth.sessions.create`, the outcome `denied` with the code; never the login name, the secret, or whether the account
-# exists. The details member (`MgtLoginRefused`, held in audit-event.v1.proto until SEAM-14 publishes
-# auz-audit-details.v1.proto) carries the source and the window's folded count.
+# exists. On the console (C1a) they are C1 records, folded per source and realm. A refused verification on an
+# authenticated route (the console's own password change, `POST /v1/me/login-credentials`, its current password; C1c
+# follow-up, nv-stx7's ruling of 8 November 2026) is the same kind with the principal and its session as the actor,
+# `action` 20 `me.login_credentials.change` and that operation in the details, folded apart from sign-ins. The details member
+# (`MgtLoginRefused`, held in audit-event.v1.proto until SEAM-14 publishes auz-audit-details.v1.proto) carries the
+# source and the window's folded count.
 [[kind]]
 code           = 0x00070006
 name           = "mgt.session.login_failed"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtLoginRefused"
 owner_seam     = "SEAM-14"
@@ -322,7 +395,7 @@ arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.21 (login
 [[kind]]
 code           = 0x00070007
 name           = "mgt.session.login_throttled"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtLoginRefused"
 owner_seam     = "SEAM-14"
@@ -354,6 +427,33 @@ details_schema = "audit-event.v1.proto#MgtTrustReprovisioned"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.12 trust row (DIST §4 L121; ADMIN §4 L140: 0x8011 changed in one journal batch with its audit record)"
 
+# C1b (nv-stx3's ruling Q4 of 8 November 2026, code first, the seam rows in the docs PR): a session whose idle or
+# absolute deadline passed (or of another boot), exactly once, written in the batch that marks it expired, by the sweep
+# or by the first refused use; a session whose access token alone lapsed is still live. Actor system (the writing
+# service), target the session, `action` 19 `auth.sessions.expire` (SEAM-17), outcome succeeded, no details.
+[[kind]]
+code           = 0x0007000A
+name           = "mgt.session.expired"
+stream         = ["node", "console"]
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.7 (idle and absolute session lifetimes), §3.21"
+
+# C1c (nv-stx7's ruling as SEAM-14 owner, the code nv-stx3's, 8 November 2026; registered code first, SEAM-14 §3.21
+# already names it): a user's own password change (`POST /v1/me/login-credentials`), the forced `must_change` one
+# included, written in the batch of the new verifier and the generation advance, before the answer. Actor the principal
+# with its session, target the credential, `action` 20 `me.login_credentials.change` (SEAM-17). An administrator's reset
+# of another's password is `mgt.credential.reset`, never this. No details: never the password, its hash or PHC string.
+[[kind]]
+code           = 0x0007000B
+name           = "mgt.credential.rotated"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106; SEAM-14 §3.21"
+
 # WP-D1-18 slice 1a (ruling D118a-R5): node-root set the node's recovery public keys over agent.mgmt.local
 # (`POST /local/v1/recovery/policy`, MGT audit_code 38), in the batch of its 0x8012 record. `from_generation` is the
 # replaced policy's generation (0: none), `key_ids` the new keys' SHA-256 digests. Never key bytes. 0x0007000A and
@@ -366,6 +466,31 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtRecoveryPolicySet"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 (the RecoveryPolicy record, SEAM-19 0x8012, provisioned locally by node-root)"
+
+# `POST /v1/system/accounts` (`system.accounts.create`, MGT audit_code 39; S0.7 WP-M0-07 task 7): a node.admin created a
+# node-local account holding node.operator and/or node.read-only, written in the one batch of its 0x8060 record. Actor
+# the node.admin principal; target the node; details the new principal and its role set, never the login, the password or
+# its verifier. 0x0007000A/B are held by nv-stx4's open #1290 and 0x0007000C by PR/recovery-policy, so these are D and E.
+[[kind]]
+code           = 0x0007000D
+name           = "mgt.account.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtAccountChanged"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
+
+# `POST /v1/system/accounts/{principal_id}/disable` (`system.accounts.disable`, MGT audit_code 40): a node.admin
+# disabled a node-local account (its next 0x8060 generation, state disabled), in the one batch of that record; its
+# sessions stop at their next use. Details as mgt.account.created: the principal and the roles it held.
+[[kind]]
+code           = 0x0007000E
+name           = "mgt.account.disabled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtAccountChanged"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
 
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
@@ -420,7 +545,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 
 # WP-D1-01 C3 (nv-stx3's ruling R-C3-8, 8 November 2026): the card applied a console's con.delegation.update, journalling
 # the 0x8021 keys 11 and 13 and this record in one batch (SEAM-23 §3.13). Actor the system agent; `action` 10 (the
-# binding's route family, as the poller's records). An exact replay (R-C3-7) journals nothing. Never key material.
+# binding's route family, as the poller's records; SEAM-17 audit code 18 `system.console_bindings.update_delegation` from
+# C1a, nv-stx3's ruling of 8 November 2026). An exact replay (R-C3-7) journals nothing. Never key material.
 [[kind]]
 code           = 0x000B0004
 name           = "con.delegation.updated"
@@ -445,3 +571,148 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#KmsDowngradeRejected (owed)"
 owner_seam     = "SEAM-22"
 arch_source    = "MVP §10 L714 (an admitted negotiated group and cipher before application data); SEAM-22 §3.16 L1168 (post-handshake check: close without application data, AuditOnly(kms.downgrade.rejected)), §3.23 L1501 (kms.* kinds); SEAM-15 §3.12.2 L756-L761 (the server-side kind)"
+
+# WP-D1-01 C1a (nv-stx3's rulings of 8 November 2026, SEAM-18/SEAM-23 owner; code first, the rows in the docs PR): the
+# console's own C1 records, written in the console store's 0xC00C v2 batch with the change they record, before the
+# answer. Stream console (C1), producer the ConsoleId (LiveSource.console_id), stream scope system; no details (the IDs
+# are the envelope's target, a refusal's code its outcome). Folds the interim string-kind records of #1229 and T5c.
+# `binding.revoked`: an administrator revoked a registered card's credential (`POST /v1/system/registered-devices/{id}/credentials/revoke`, action 13 `system.console_bindings.revoke`).
+[[kind]]
+code           = 0x000B0005
+name           = "con.binding.revoked"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.6.2 (revocation)"
+
+# `binding.admin_removed`: an administrator removed a registered card (`DELETE /v1/system/registered-devices/{id}`, action 14 `system.console_bindings.delete`); not `con.binding.removed`, the card's own end of a pending binding.
+[[kind]]
+code           = 0x000B0006
+name           = "con.binding.admin_removed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.7.3 (remove)"
+
+# `enrollment.grant_created`: an administrator created an unattended enrollment grant (action 15 `console.enrollment_grants.create`).
+[[kind]]
+code           = 0x000B0007
+name           = "con.enrollment.grant_created"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# `enrollment.grant_revoked`: an administrator revoked an enrollment grant (action 16 `console.enrollment_grants.revoke`).
+[[kind]]
+code           = 0x000B0008
+name           = "con.enrollment.grant_revoked"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# `enrollment.grant_consumed`: a card's redeem consumed an enrollment grant (action 17 `console.enrollment_grants.redeem`; actor anonymous: the card is not authenticated to the console at redeem).
+[[kind]]
+code           = 0x000B0009
+name           = "con.enrollment.grant_consumed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# `enrollment.grant_mismatch`: a card's redeem presented a grant that does not apply (action 17; outcome denied with the CON code; never the presented user_code).
+[[kind]]
+code           = 0x000B000A
+name           = "con.enrollment.grant_mismatch"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# WP-D1-01 T5 (nv-stx3's ruling, 8 November 2026, code first): an administrator replaced a registered card's desired
+# state (`PUT /v1/system/registered-devices/{id}/desired-state`, action 21 `system.registered_devices.desired_state.update`),
+# written in the console store's batch with the new revision, before the answer. Target the device (as revoke); details
+# the revision replaced (0, absent, on the first PUT) and the new one.
+[[kind]]
+code           = 0x000B000B
+name           = "con.desired_state.updated"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConDesiredStateUpdated"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106; ADMIN §1.3 L64 (desired state revision-checked); SEAM-23 §3.15.2"
+
+# WP-D1-01 T6b (nv-stx3's rulings, 8 November 2026, code first): a PDK development session started
+# (`POST /dev/v1/sessions/{ds}/start`, action 23 `dev.sessions.start`): each card's development epoch pinned from its live
+# HELLO, written in the console store's batch with the pins, before the answer. Target the dev session.
+[[kind]]
+code           = 0x000B000C
+name           = "con.dev_session.started"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106; ADMIN §9.5 L336 (sessions bind the mode epoch); SEAM-23 §3.20.1 (session admission)"
+
+# ... and invalidated by the console (actor system, action 24 `dev.sessions.invalidate`): an accepted HELLO showed a
+# card at another development epoch than the session pinned, or out of development mode (SEAM-23 §3.20.1 epoch
+# fencing), written in one batch with the session before the console acts on that HELLO further. Details: the card,
+# the pinned epoch, the observed epoch and mode.
+[[kind]]
+code           = 0x000B000D
+name           = "con.dev_session.invalidated"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConDevSessionInvalidated"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §9.5 L336 (disabling advances the epoch and fences stale work); SEAM-23 §3.20.1 (epoch fencing)"
+
+# WP-D3-29 task 5 (nv-stx3's rulings D329g-R7, 8 November 2026; the code #1416 reserved; code first): an administrator
+# created, renamed or deleted a device group (`/v1/system/device-groups`, action 29), written in the console store's
+# batch with the group, before the answer. Target the group (system scope, `console_device_group`, its `gp`); details the
+# change as a closed code (1 created, 2 renamed, 3 deleted), never the group's name.
+[[kind]]
+code           = 0x000B0012
+name           = "con.device_group.changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConDeviceGroupChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.24 (device_group), §11 (S/device-groups)"
+
+# WP-D3-29 task 2 slice 1 (nv-stx3's ruling as SEAM-18 owner, 9 November 2026; code first, the seam row in the docs PR):
+# an administrator created, updated or deleted a package source (`/v1/system/package-sources`, action 34), written in
+# the console store's batch with the source, before the answer. Replaces the interim legacy 0xC00C string-kind record.
+# Target the source (system scope, `package_source`, its `po`); details the source ID and the change as a closed code
+# (1 created, 2 updated, 3 deleted), never the URL, the allowed hosts or the credential reference. Code 0x000B0013, the
+# next free console code: the card receipt PR that held it (#1621) is closed; 0x0016 is reserved for con.package.imported.
+[[kind]]
+code           = 0x000B0013
+name           = "con.source.changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConSourceChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.16.1 (PackageSource), §11 (S/package-sources)"
+
+# WP-D1-01 T3 (nv-stx3's SEAM-23 ruling of 8 November 2026 named 0x000B000E for this kind once the C1 path carries it;
+# code first): an administrator created a console administrator with a role, or changed one's role
+# (`POST /v1/system/console-administrators`, `PATCH …/{principal_id}`, SEAM-17 audit code 25), written in the console
+# store's batch with the 0xC002 administrator record, before the answer. Folds the interim v1 string-kind record.
+# Target the administrator (system scope, `console_administrator`, its `PrincipalId`); details the role codes before
+# (0 on a create) and after, never the login, the password or its verifier.
+[[kind]]
+code           = 0x000B000E
+name           = "con.admin.role_changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConAdminRoleChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §11 (console role presets)"

@@ -274,6 +274,19 @@ const KERNEL: &str = "nv-stx-kernel";
 const TYPES: &str = "nv-stx-types";
 /// The kernel's one minting module: the only kernel product file that may reach `TypedId::generate` (SEAM-01 0.53).
 const KERNEL_IDS: &str = "src/ids.rs";
+/// P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), conditions 1 and 2): the storage-only kernel feature under which the
+/// storage marker admits the first tenant's pair, TenantId 0x0001 and NamespaceId 0x0002.
+const BOOTSTRAP_MINT: &str = "bootstrap-mint";
+/// The one package that may enable [`BOOTSTRAP_MINT`].
+const BOOTSTRAP_MINT_GRANTEE: &str = "nv-stx-storage";
+/// The kernel's first-tenant funnel, the one file that draws the pair.
+const BOOTSTRAP_FUNNEL: &str = "src/bootstrap.rs";
+/// The funnel's functions: the pair's draw and (9b-2) the system-scope bootstrap grant.
+const BOOTSTRAP_FUNNEL_FNS: [&str; 2] = ["draw_first_tenant_ids", "mint_cluster_bootstrap_grant"];
+/// The kinds only [`BOOTSTRAP_FUNNEL`] draws.
+const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
+/// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.
+const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[("nv-stx-storage", "src/first_tenant.rs")];
 
 /// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
 /// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
@@ -540,6 +553,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 for e in net_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
                 }
+                for e in catalog_door_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {path}: {e}"));
+                }
                 let rel = Path::new(&path)
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
@@ -586,6 +602,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 for e in net_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                for e in catalog_door_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 extra_dev.insert(rel.clone(), dev);
@@ -665,6 +684,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     for e in net_only_constructor_violations(&p.name, ttext) {
+                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
+                    }
+                    for e in catalog_door_violations(&p.name, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
@@ -1687,12 +1709,16 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
 const LOCAL_LAUNCH: &str = "local-launch";
 /// The one package that may enable it (`dev --invoke`).
 const LOCAL_LAUNCH_HOLDER: &str = "nv-stx-plugin";
+/// WP-D1-07 task 2 t2b: the one service that may forward it, and only from a bed feature (`dev-worker`).
+const LOCAL_LAUNCH_BED_HOLDER: &str = "nv-stx-storage";
 
 /// SEAM-16 §3.21 "Local development launch" (SEAM-01 §3.6, 1.0): `SpawnPlan::local_dev` runs a worker with no
 /// namespace, mount, uid map or cgroup, so it is compiled only into nv-stx-plugin. No package but nv-stx-plugin
 /// enables `nv-stx-extension/local-launch`, on a normal or build edge or through a feature forward (`<dep>/…` or
 /// `<dep>?/…`, any dependency key), and no other feature of `nv-stx-extension` chains to it (the services enable
-/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph.
+/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph. One exception (WP-D1-07
+/// task 2 t2b): nv-stx-storage may forward it from a feature whose closure includes `bed-config-source` (its
+/// `dev-worker`, the supervised worker on the bed), never on a dependency edge and never from `default` or `generic`.
 fn check_local_launch_confined(ws: &Workspace) -> Findings {
     let mut f = Findings::default();
     let forwards = |v: &str| {
@@ -1723,10 +1749,29 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
         }
         for (feat, vals) in &p.features {
             if vals.iter().any(|v| forwards(v)) {
+                let bed_only = p.name == LOCAL_LAUNCH_BED_HOLDER
+                    && feat != "default"
+                    && feat != "generic"
+                    && feature_closure(p, feat).contains(DEV_GATE_BED_FEATURE);
+                if !bed_only {
+                    f.err(format!(
+                        "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
+                         {LOCAL_LAUNCH_HOLDER} may, and {LOCAL_LAUNCH_BED_HOLDER} from a {DEV_GATE_BED_FEATURE} \
+                         feature",
+                        p.name
+                    ));
+                }
+            }
+        }
+    }
+    // the bed holder's release sets never reach the forward through another feature
+    if let Some(p) = ws.pkgs.get(LOCAL_LAUNCH_BED_HOLDER) {
+        for root in ["default", "generic"] {
+            if p.features.contains_key(root) && feature_closure(p, root).iter().any(|v| forwards(v))
+            {
                 f.err(format!(
-                    "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
-                     {LOCAL_LAUNCH_HOLDER} may",
-                    p.name
+                    "SEAM-16 §3.21: {LOCAL_LAUNCH_BED_HOLDER}'s `{root}` feature set enables \
+                     nv-stx-extension/{LOCAL_LAUNCH}; the local-development launch stays out of every release graph"
                 ));
             }
         }
@@ -1865,6 +1910,39 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     "INV-WS-09: {} enables kernel feature {feat} (allowed: {allowed:?})",
                     p.name
                 ));
+            }
+            // SEAM-01 INV-WS-09: S6.25 (F), a kernel minting feature (`*-mint`: `recovery-mint`, `outbox-scan-mint`)
+            // compiles a sealed constructor's only product caller, so it is enabled only by a package whose
+            // [kernel-features] row lists it. A package with no row (a library) is refused too: Cargo would unify the
+            // feature into every artifact that links it (the rule above checks listed packages only)
+            if dep == "nv-stx-kernel"
+                && feat.ends_with("-mint")
+                && !layers.kernel_features.contains_key(&p.name)
+            {
+                f.err(format!(
+                    "INV-WS-09: {} enables kernel minting feature {feat}, which only a [kernel-features] row may grant",
+                    p.name
+                ));
+            }
+            // P9 9b-2 (nv-stx's Q3 ruling, condition 1): `bootstrap-mint` is storage's alone, whether or not the
+            // enabler has a [kernel-features] row (a library crate has none, so the rule above never reads it)
+            if dep == KERNEL && feat == BOOTSTRAP_MINT && p.name != BOOTSTRAP_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{BOOTSTRAP_MINT}, granted to {BOOTSTRAP_MINT_GRANTEE} alone \
+                     (P9 9b-2)",
+                    p.name
+                ));
+            }
+        }
+        // nor may another kernel feature imply it
+        if p.name == KERNEL {
+            for (name, list) in &p.features {
+                if name != BOOTSTRAP_MINT && list.iter().any(|x| x == BOOTSTRAP_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {BOOTSTRAP_MINT}, granted to \
+                         {BOOTSTRAP_MINT_GRANTEE} alone (P9 9b-2)"
+                    ));
+                }
             }
         }
     }
@@ -4173,7 +4251,8 @@ pub fn kernel_funnel_violations(
 /// the `ids::mint` sites and the token-pasted paths (MED-1) for every other package, a `BIN_PACKAGES` file read as
 /// its own package.
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
-    match pkg {
+    let mut v = bootstrap_pair_violations(pkg, rel, text, test, layers);
+    v.extend(match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
         TYPES => Vec::new(),
         _ => {
@@ -4184,7 +4263,132 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
             v.extend(shadow_declaration_violations(who, text, layers));
             v
         }
+    });
+    v
+}
+
+/// P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), condition 2): the first tenant's pair is drawn in one place. Refused
+/// outside the kernel's [`BOOTSTRAP_FUNNEL`]: an `ids::mint` turbofish naming a [`BOOTSTRAP_KINDS`] kind (any target,
+/// tests included); and, in product code, a call of a [`BOOTSTRAP_FUNNEL_FNS`] function from a file not in
+/// [`BOOTSTRAP_CALLERS`]. (9b-2, #1769 review M1) In the kernel, where the funnel scan reads no kind row, also any
+/// turbofish naming a [`BOOTSTRAP_KINDS`] kind (any callee), and an `ids::mint` whose kind is not a concrete registry
+/// kind marker (`_`, a type parameter, a macro metavariable), which could infer or carry the pair.
+fn bootstrap_pair_violations(
+    pkg: &str,
+    rel: &str,
+    text: &str,
+    test: bool,
+    layers: &Layers,
+) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == KERNEL && rel == BOOTSTRAP_FUNNEL {
+        return v;
     }
+    let code = scan_code(text);
+    if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
+        for m in re.find_iter(&code) {
+            let named = turbofish_at(&code, m.end()).is_some_and(|args| {
+                args.iter()
+                    .any(|a| last_segment(a).is_some_and(|k| BOOTSTRAP_KINDS.contains(&k)))
+            });
+            if named {
+                v.push(format!(
+                    "{pkg} {rel} draws a {} kind outside {KERNEL} {BOOTSTRAP_FUNNEL} (P9 9b-2, INV-DM-32)",
+                    BOOTSTRAP_KINDS.join(" or ")
+                ));
+            }
+        }
+    }
+    if pkg == KERNEL || pkg == BOOTSTRAP_MINT_GRANTEE {
+        v.extend(pair_kind_violations(pkg, rel, &code, layers));
+    }
+    if test || is_dev_target(rel) || BOOTSTRAP_CALLERS.contains(&(pkg, rel)) {
+        return v;
+    }
+    let spans = cfg_test_spans(&code);
+    for f in BOOTSTRAP_FUNNEL_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside its listed callers (P9 9b-2)"
+                    ));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// (9b-2, #1769 review M1) In the kernel outside the funnel and in nv-stx-storage, whose marker admits the pair under
+/// `bootstrap-mint`, over scanned `code`: a turbofish naming the pair on any callee (a generic helper such as
+/// `mint_bytes::<TenantKind>()` included). Then, in the kernel, an `ids::mint` without a concrete registry kind
+/// marker; in storage, an `ids::mint::<Storage, _>` (an inferred kind) and a function generic over an `IssuedBy`
+/// kind that returns a `TypedId` (its kind could be inferred as the pair at a call without a turbofish).
+fn pair_kind_violations(pkg: &str, rel: &str, code: &str, layers: &Layers) -> Vec<String> {
+    let mut v = Vec::new();
+    let names_pair = |args: &[String]| {
+        args.iter().any(|a| {
+            Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").is_ok_and(|w| {
+                w.find_iter(a)
+                    .any(|m| BOOTSTRAP_KINDS.contains(&m.as_str()))
+            })
+        })
+    };
+    if let Ok(re) = Regex::new(r"::\s*<") {
+        for m in re.find_iter(code) {
+            if turbofish_at(code, m.start()).is_some_and(|a| names_pair(&a)) {
+                v.push(format!(
+                    "{pkg} {rel} names a {} turbofish outside {KERNEL} {BOOTSTRAP_FUNNEL} (P9 9b-2, #1769 M1)",
+                    BOOTSTRAP_KINDS.join(" or ")
+                ));
+            }
+        }
+    }
+    if pkg != KERNEL {
+        if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
+            for m in re.find_iter(code) {
+                let inferred = turbofish_at(code, m.end()).is_some_and(|a| match a.as_slice() {
+                    [_, k] => last_segment(k) == Some("_"),
+                    _ => false,
+                });
+                if inferred {
+                    v.push(format!(
+                        "{pkg} {rel} calls ids::mint with an inferred kind (`_` can be inferred as the first \
+                         tenant's pair; P9 9b-2, #1769 M1)"
+                    ));
+                }
+            }
+        }
+        if let Ok(re) = Regex::new(r"\bfn\s+\w+\s*<[^{]*\bIssuedBy\b[^{]*->[^{]*\bTypedId\b") {
+            for _ in re.find_iter(code) {
+                v.push(format!(
+                    "{pkg} {rel} has a function generic over an IssuedBy kind that returns a TypedId (its kind can \
+                     be inferred as the first tenant's pair; return the bytes, P9 9b-2, #1769 M1)"
+                ));
+            }
+        }
+        return v;
+    }
+    if let Ok(re) = Regex::new(r"\bids\s*::\s*mint\b") {
+        for m in re.find_iter(code) {
+            let concrete = turbofish_at(code, m.end()).is_some_and(|a| match a.as_slice() {
+                [_, k] => {
+                    !k.contains('$')
+                        && last_segment(k)
+                            .is_some_and(|n| n != "_" && layers.kinds.marker(n).is_some())
+                }
+                _ => false,
+            });
+            if !concrete {
+                v.push(format!(
+                    "{pkg} {rel} calls ids::mint without a concrete kind marker outside {BOOTSTRAP_FUNNEL} (an \
+                     inferred or generic kind can draw the first tenant's pair; P9 9b-2, #1769 M1)"
+                ));
+            }
+        }
+    }
+    v
 }
 
 /// SEAM-01 INV-WS-40 (0.53, nv-stx7 L1 on #614): the funnel file `src/ids.rs` is not read by the funnel's own scans,
@@ -4901,6 +5105,10 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     ("CapabilityBinding", "new"),
     // B3: the unresolved-Current read binding, the kernel issuer's alone
     ("CapabilityBinding", "new_unresolved_read"),
+    // S6.25 (F) D1 (SEAM-14 ruling of 9 November 2026): the read-only outbox grant and its per-page pass, built only by
+    // the kernel's `mint_outbox_scan_grant` and `revalidate_outbox_scan` (kernel feature `outbox-scan-mint`)
+    ("OutboxScanGrant", "mint"),
+    ("OutboxScanPass", "new"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -5002,6 +5210,57 @@ pub fn net_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
         v.insert(format!(
             "{pkg} names NetSeal, the seal of PeerCred::from_socket_peer; only {NET_ONLY_HOLDERS:?} may (SEAM-12 INV-NET-39)"
         ));
+    }
+    v.into_iter().collect()
+}
+
+/// The metadata catalog's two doors that build a `Catalog` from bytes no signature was checked on (SEAM-03 OD-MD-36
+/// C1, S1.23 P11): `from_verified` (the product door, after `trust::verify_catalog`) and `parse_unsigned` (the bed's).
+pub const CATALOG_DOOR_CONSTRUCTORS: &[(&str, &str)] =
+    &[("Catalog", "from_verified"), ("Catalog", "parse_unsigned")];
+
+/// The packages [`CATALOG_DOOR_CONSTRUCTORS`] exempts: the parser's crate, CP-019 (storage's signed door and the bed
+/// source) and nv-stx-lb (its signed door).
+pub const CATALOG_DOOR_HOLDERS: &[&str] = &[
+    "nv-stx-metadata",
+    "nv-stx-cp-019-tikv-metadata",
+    "nv-stx-lb",
+];
+
+/// SEAM-03 OD-MD-36 C1 (S1.23 P11, nv-stx6's condition): no package outside [`CATALOG_DOOR_HOLDERS`] reaches
+/// [`CATALOG_DOOR_CONSTRUCTORS`], by the routes [`net_only_constructor_violations`] refuses (a path with or without a
+/// call, a qualified path, an `impl … for` the type, a rename of the type, the function on a macro metavariable), so a
+/// product catalog is built only behind the one signature verifier. Every other package loads one through CP-019's
+/// `SignedCatalog`.
+pub fn catalog_door_violations(pkg: &str, src: &str) -> Vec<String> {
+    if CATALOG_DOOR_HOLDERS.contains(&pkg) {
+        return Vec::new();
+    }
+    let code = scan_code(src);
+    let mut v = BTreeSet::new();
+    for (ty, ctor) in CATALOG_DOOR_CONSTRUCTORS {
+        for (_, form) in sealed_ctor_sites(&code, ty, ctor) {
+            let what = if form == "an impl for the type" {
+                format!(
+                    "{pkg} implements a trait for {ty}, whose Self:: reaches its catalog doors (SEAM-03 OD-MD-36)"
+                )
+            } else {
+                format!(
+                    "{pkg} calls {ty}::{ctor} ({form}; only {CATALOG_DOOR_HOLDERS:?} may, SEAM-03 OD-MD-36)"
+                )
+            };
+            v.insert(what);
+        }
+        if renames(&code, ty) {
+            v.insert(format!(
+                "{pkg} renames {ty}; its catalog doors are checked by name (SEAM-03 OD-MD-36)"
+            ));
+        }
+        if !metavar_ctor_sites(&code, ctor).is_empty() {
+            v.insert(format!(
+                "{pkg} calls ::{ctor} on a macro metavariable; a catalog door could hide behind it (SEAM-03 OD-MD-36)"
+            ));
+        }
     }
     v.into_iter().collect()
 }
@@ -5685,6 +5944,9 @@ pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
     ),
     ("provider-attest-tpm", &["nv-stx-verifier"]),
     ("bmc-redfish", &["nv-stx-types"]),
+    // The `api.kind` wire value of `ApiKind::BmcRest` (SEAM-26 section 3.11): a BMC management API, not an attestation
+    // name (XO ruling (A) on #1570, 10 November 2026)
+    ("redfish", &["nv-stx-platform"]),
 ];
 /// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
 const ATTEST_PREFIX: &str = "nv-stx-attest-";
@@ -6632,6 +6894,53 @@ mod tests {
                 "{fwd}: {f:?}"
             );
         }
+        // WP-D1-07 t2b. PRESERVE: storage forwards it from a bed feature (its closure reaches bed-config-source)
+        let bed_storage = |feat: &str, vals: &[&str]| {
+            let mut p = test_pkg("nv-stx-storage", meta(None), &["nv-stx-extension/full"]);
+            p.features
+                .insert("bed-config-source".into(), vec!["bed-file-identity".into()]);
+            p.features
+                .insert("dev-gate".into(), vec!["bed-config-source".into()]);
+            p.features
+                .insert(feat.into(), vals.iter().map(|v| (*v).into()).collect());
+            p
+        };
+        let ok = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        assert!(check_local_launch_confined(&ws(vec![ok])).ok());
+        // DENY: the same forward from a storage feature that is not bed only, from `default` or `generic` even when
+        // they name the bed feature, a release set that reaches the bed feature, and the same shape in lb
+        for (feat, vals) in [
+            ("dev-worker", vec!["nv-stx-extension/local-launch"]),
+            ("default", vec!["dev-gate", "nv-stx-extension/local-launch"]),
+            (
+                "generic",
+                vec!["bed-config-source", "nv-stx-extension?/local-launch"],
+            ),
+        ] {
+            let f = check_local_launch_confined(&ws(vec![bed_storage(feat, &vals)]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: nv-stx-storage feature `{feat}` enables"
+                )),
+                "{feat}: {f:?}"
+            );
+        }
+        let mut reach = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        reach
+            .features
+            .insert("default".into(), vec!["dev-worker".into()]);
+        let f = check_local_launch_confined(&ws(vec![reach]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-storage's `default` feature set enables"),
+            "{f:?}"
+        );
+        let mut lb = bed_storage("dev-worker", &["dev-gate", "nv-stx-extension/local-launch"]);
+        lb.name = "nv-stx-lb".into();
+        let f = check_local_launch_confined(&ws(vec![lb]));
+        assert!(
+            f.has("SEAM-16 §3.21: nv-stx-lb feature `dev-worker` enables"),
+            "{f:?}"
+        );
         // DENY: nv-stx-extension's own `full` chaining to it
         let mut ext = service_from_manifest(
             "nv-stx-extension",
@@ -6983,6 +7292,239 @@ mod tests {
             let bad = ws(vec![kernel(), p]);
             assert!(check_feature_grants(&bad, &l).has("INV-WS-09"), "{kind:?}");
         }
+    }
+
+    /// S6.25 (F) (SEAM-14 ruling of 9 November 2026, D1/ruling 2): the kernel minting features `outbox-scan-mint` and
+    /// `recovery-mint` are granted to nv-stx-storage alone. PRESERVE: storage's data-path feature enabling both, and
+    /// the real tree's `bed-config-source` reaching `outbox-scan-mint`. DENY: lb (listed, without them), the agent
+    /// (listed, empty) and an unlisted library (object-io), each by a normal edge and by a `[features]` entry.
+    #[test]
+    fn s625f_kernel_minting_features_are_storage_only() {
+        let l = layers();
+        assert!(
+            l.kernel_features
+                .get("nv-stx-storage")
+                .is_some_and(|v| v.iter().any(|f| f == "outbox-scan-mint")),
+            "the storage row grants outbox-scan-mint"
+        );
+        let kernel = || {
+            let mut p = test_pkg("nv-stx-kernel", json!({}), &["nv-stx-types"]);
+            for feat in [
+                "object",
+                "keys",
+                "buffers",
+                "recovery-mint",
+                "outbox-scan-mint",
+            ] {
+                p.features.insert(feat.into(), vec![]);
+            }
+            p
+        };
+        let via_feature = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &["nv-stx-kernel"]);
+            p.features
+                .insert("data-path".into(), vec![format!("nv-stx-kernel/{feat}")]);
+            p
+        };
+        for feat in ["outbox-scan-mint", "recovery-mint"] {
+            let ok = ws(vec![kernel(), via_feature("nv-stx-storage", feat)]);
+            let f = check_feature_grants(&ok, &l);
+            assert!(f.ok(), "storage {feat}: {f:?}");
+            for pkg in ["nv-stx-lb", "nv-stx-agent", "nv-stx-object-io"] {
+                let edge = format!("nv-stx-kernel/{feat}");
+                let bad = ws(vec![kernel(), test_pkg(pkg, json!({}), &[edge.as_str()])]);
+                assert!(
+                    check_feature_grants(&bad, &l).has("INV-WS-09"),
+                    "{pkg} normal edge {feat}"
+                );
+                let bad = ws(vec![kernel(), via_feature(pkg, feat)]);
+                assert!(
+                    check_feature_grants(&bad, &l).has("INV-WS-09"),
+                    "{pkg} [features] entry {feat}"
+                );
+            }
+        }
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(
+            feature_closure(storage, "bed-config-source")
+                .contains("nv-stx-kernel/outbox-scan-mint"),
+            "storage's data path enables the grant mint"
+        );
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
+    /// P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), conditions 1 and 2): `nv-stx-kernel/bootstrap-mint` is storage's
+    /// alone, and the first tenant's pair is drawn only in the kernel's funnel, which only its listed callers call.
+    #[test]
+    fn p9_bootstrap_mint_is_storage_only_and_drawn_in_one_place() {
+        let l = layers();
+        assert!(
+            l.kernel_features
+                .get(BOOTSTRAP_MINT_GRANTEE)
+                .is_some_and(|v| v.iter().any(|x| x == BOOTSTRAP_MINT))
+        );
+        let kernel = |implied_by: Option<&str>| {
+            let mut p = test_pkg(KERNEL, json!({}), &["nv-stx-types"]);
+            for feat in ["object", "keys", "buffers", "recovery-mint"] {
+                p.features.insert(feat.into(), vec![]);
+            }
+            p.features
+                .insert(BOOTSTRAP_MINT.into(), vec!["object".into()]);
+            if let Some(name) = implied_by {
+                p.features.insert(name.into(), vec![BOOTSTRAP_MINT.into()]);
+            }
+            p
+        };
+        // ALLOW: storage enables it
+        let ok = ws(vec![
+            kernel(None),
+            test_pkg(
+                BOOTSTRAP_MINT_GRANTEE,
+                json!({}),
+                &["nv-stx-kernel/object,bootstrap-mint"],
+            ),
+        ]);
+        let f = check_feature_grants(&ok, &l);
+        assert!(f.ok(), "{f:?}");
+        // DENY: a library with no [kernel-features] row, a package whose row lacks it, a kernel feature implying it
+        for (name, w) in [
+            (
+                "cp-019",
+                ws(vec![
+                    kernel(None),
+                    test_pkg(
+                        "nv-stx-cp-019-tikv-metadata",
+                        json!({}),
+                        &["nv-stx-kernel/bootstrap-mint"],
+                    ),
+                ]),
+            ),
+            (
+                "lb",
+                ws(vec![
+                    kernel(None),
+                    test_pkg(
+                        "nv-stx-lb",
+                        json!({}),
+                        &["nv-stx-kernel/keys,bootstrap-mint"],
+                    ),
+                ]),
+            ),
+            ("kernel feature", ws(vec![kernel(Some("object-plus"))])),
+        ] {
+            assert!(check_feature_grants(&w, &l).has("INV-WS-40"), "{name}");
+        }
+        // draw sites: only the funnel; any other file, tests included, is refused for either kind
+        let draw =
+            "fn f(e: &mut E) { let _ = nv_stx_kernel::ids::mint::<Storage, TenantKind>(e); }";
+        assert!(bootstrap_pair_violations(KERNEL, BOOTSTRAP_FUNNEL, draw, false, &l).is_empty());
+        let ns = draw.replace("TenantKind", "nv_stx_types::id::NamespaceKind");
+        for (pkg, rel, src, test) in [
+            (BOOTSTRAP_MINT_GRANTEE, "src/exec/serve.rs", draw, false),
+            (BOOTSTRAP_MINT_GRANTEE, "tests/t.rs", draw, true),
+            (KERNEL, "src/authority.rs", draw, false),
+            (BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", ns.as_str(), false),
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(pkg, rel, src, test, &l).len(),
+                // the kernel and storage also refuse the pair's turbofish itself (#1769 M1)
+                if pkg == KERNEL || pkg == BOOTSTRAP_MINT_GRANTEE {
+                    2
+                } else {
+                    1
+                },
+                "{pkg} {rel}"
+            );
+        }
+        // PRESERVE: another kind, and the names in a comment or a string
+        let commit = draw.replace("TenantKind", "CommitKind");
+        assert!(
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", &commit, false, &l)
+                .is_empty()
+        );
+        let quiet = "// ids::mint::<Storage, TenantKind> and draw_first_tenant_ids\nconst S: &str = \"draw_first_tenant_ids\";";
+        assert!(
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", quiet, false, &l)
+                .is_empty()
+        );
+        // funnel calls: refused in product code outside BOOTSTRAP_CALLERS; a test target or a cfg(test) item is not
+        let call = "fn g() { let _ = nv_stx_kernel::bootstrap::draw_first_tenant_ids(&mut e); }";
+        assert_eq!(
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/exec/serve.rs", call, false, &l)
+                .len(),
+            1
+        );
+        assert!(
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "tests/t.rs", call, true, &l)
+                .is_empty()
+        );
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/lib.rs", &in_test, false, &l)
+                .is_empty()
+        );
+        // 9b-2: storage's listed driver calls both funnel functions; any other storage file is refused for each
+        let both = "fn g() { let _ = draw_first_tenant_ids(&mut e); let _ = mint_cluster_bootstrap_grant(a, b, c, d, f); }";
+        assert!(
+            bootstrap_pair_violations(
+                BOOTSTRAP_MINT_GRANTEE,
+                "src/first_tenant.rs",
+                both,
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, "src/serve.rs", both, false, &l)
+                .len(),
+            2
+        );
+        // #1769 M1: in the kernel outside the funnel, an inferred or generic kind, or the pair's turbofish on any
+        // callee, is refused; a concrete other kind is not
+        for src in [
+            "fn f(e: &mut E) { let _ = ids::mint::<Storage, _>(e); }",
+            "fn f<K>(e: &mut E) { let _ = ids::mint::<Storage, K>(e); }",
+            "fn f(b: [u8; 16]) { let _ = TypedId::<nv_stx_types::id::NamespaceKind>::from_bytes(b); }",
+        ] {
+            assert_eq!(
+                bootstrap_pair_violations(KERNEL, "src/authority.rs", src, false, &l).len(),
+                1,
+                "{src}"
+            );
+        }
+        let other = "fn f(e: &mut E) { let _ = ids::mint::<Storage, CommitKind>(e); }";
+        assert!(bootstrap_pair_violations(KERNEL, "src/authority.rs", other, false, &l).is_empty());
+        // #1769 M1 in storage (pilot review HIGH-1 on 9b-2): the pair through a generic helper's turbofish, an inferred
+        // kind, and a generic helper returning a TypedId are refused, in product and test code alike
+        for src in [
+            "fn f() { let _ = mint_bytes::<TenantKind>(); }",
+            "fn f() { let _ = fresh::<nv_stx_types::id::NamespaceKind>(); }",
+            "fn f(e: &mut E) { let _: TenantId = ids::mint::<Storage, _>(e).unwrap(); }",
+            "fn mint_id<K: ids::IssuedBy<Storage>>() -> Result<TypedId<K>, E> { ids::mint::<Storage, K>(&mut O) }",
+        ] {
+            for (rel, test) in [("src/exec/serve.rs", false), ("tests/t.rs", true)] {
+                assert_eq!(
+                    bootstrap_pair_violations(BOOTSTRAP_MINT_GRANTEE, rel, src, test, &l).len(),
+                    1,
+                    "{rel} {src}"
+                );
+            }
+        }
+        // PRESERVE: storage's byte helpers, generic over the kind, and their concrete calls
+        let helper = "fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], E> { ids::mint::<Storage, K>(&mut O).map(|i| *i.as_bytes()) }\nfn g() { let _ = mint_bytes::<CommitKind>(); }";
+        assert!(
+            bootstrap_pair_violations(
+                BOOTSTRAP_MINT_GRANTEE,
+                "src/exec/jobs.rs",
+                helper,
+                false,
+                &l
+            )
+            .is_empty()
+        );
     }
 
     /// CT-WS-23 (SEAM-01 0.39): the call-site table and `[mint.dev-only]` name the same sealed features, so a new seal
@@ -7664,6 +8206,8 @@ mod tests {
             "ConsoleBindingId",
             // the operation ID (S1.6 task 3, nv-stx ruling (a) of 8 November 2026, code first)
             "OperationId",
+            // the installation ID (S1.7 PR-2, nv-stx ruling of 10 November 2026, code first)
+            "InstallationId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -7671,15 +8215,8 @@ mod tests {
             }
         }
         // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
-        // vacuously). DebugGrantId is agent-issued in SEAM-02 §3.2 too, but deferred until a slice needs it, so it
-        // stays refused until its own grant.
-        for k in [
-            "TenantId",
-            "BucketId",
-            "AdmissionId",
-            "RequestId",
-            "DebugGrantId",
-        ] {
+        // vacuously).
+        for k in ["TenantId", "BucketId", "AdmissionId", "RequestId"] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
                 assert!(
@@ -7687,6 +8224,14 @@ mod tests {
                     "{k}: {v:?}"
                 );
             }
+        }
+        // DENY: DebugGrantId 0x001E is retired (operator ruling q78), so it is refused as a retired kind
+        for src in forms("DebugGrantId") {
+            let v = mint_call_violations("nv-stx-agent", &src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("a retired DM registry kind")),
+                "DebugGrantId: {v:?}"
+            );
         }
         // DENY: the helper binary and the CLI have no mint-ids grant
         for pkg in ["nv-stx-helper", "nv-stxctl"] {
@@ -7697,8 +8242,88 @@ mod tests {
             l.mint_kinds().get("nv-stx-agent").cloned(),
             Some(
                 [
-                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3",
-                    "0x00D0"
+                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E",
+                    "0x00A3", "0x00D0"
+                ]
+                .map(String::from)
+                .to_vec()
+            )
+        );
+    }
+
+    /// S1.7 PR-2 (nv-stx ruling of 10 November 2026, condition 4): `InstallationId` 0x0042 is the agent's alone.
+    /// DENY: no other `[mint.kinds]` row grants it, and its generate path is refused in the console and the
+    /// verifier. ALLOW: the agent's row holds it and the agent's generate call passes.
+    #[test]
+    fn ct_ws_23_only_the_agent_mints_installation_ids() {
+        let l = layers();
+        let grants = |kinds: &[String]| {
+            kinds.iter().any(|k| match k.split_once('-') {
+                Some((lo, hi)) => {
+                    let n = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+                    (n(lo)..=n(hi)).contains(&0x0042)
+                }
+                None => k == "0x0042",
+            })
+        };
+        let rows = l.mint_kinds();
+        assert!(rows.len() >= 3, "{rows:?}");
+        for (pkg, kinds) in &rows {
+            assert_eq!(grants(kinds), pkg == "nv-stx-agent", "{pkg}: {kinds:?}");
+        }
+        for src in [
+            "fn install() { let id = InstallationId::generate(&mut e); }",
+            "fn install() { let id = TypedId::<InstallationKind>::generate(&mut e); }",
+        ] {
+            for pkg in ["nv-stx-console", "nv-stx-verifier"] {
+                let v = mint_call_violations(pkg, src, &l);
+                assert!(
+                    v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                    "{pkg}: {v:?}"
+                );
+            }
+            assert!(mint_call_violations("nv-stx-agent", src, &l).is_empty());
+        }
+    }
+
+    /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,
+    /// condition 4): nv-stx-console mints `AuditEventId` 0x00A3 for its own C1 records, and its grant is exactly this
+    /// list, so a later widening fails here. WP-D1-14 #1382 (in #1652) widens it by `PackageUploadId` 0x004E (`pu_`),
+    /// the console's upload sessions (SEAM-23 §3.16.3, the SEAM-17 §3.14.2 contract the node serves).
+    #[test]
+    fn ct_ws_23_console_mints_its_c1_audit_event_ids() {
+        let l = layers();
+        for src in [
+            "fn audit() { let id = AuditEventId::generate(&mut e); }",
+            "fn audit() { let id = TypedId::<AuditEventKind>::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(v.is_empty(), "{v:?}");
+        }
+        for src in [
+            "fn audit() { let id = NodeId::generate(&mut e); }",
+            "fn audit() { let id = TenantId::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            l.mint_kinds().get("nv-stx-console").cloned(),
+            Some(
+                [
+                    "0x000F",
+                    "0x0016",
+                    "0x0017",
+                    "0x0018",
+                    "0x001D",
+                    "0x004E",
+                    "0x00A3",
+                    "0x00C0-0x00CF",
+                    "0x00D0",
+                    "0x00E8"
                 ]
                 .map(String::from)
                 .to_vec()
@@ -7763,6 +8388,50 @@ mod tests {
         ] {
             assert!(
                 net_only_constructor_violations("nv-stx-auth", src).is_empty(),
+                "{src}"
+            );
+        }
+    }
+
+    /// SEAM-03 OD-MD-36 C1 (S1.23 P11): the catalog's unsigned doors are refused outside nv-stx-metadata, CP-019 and
+    /// nv-stx-lb. DENY: each route in nv-stx-storage, nv-stx-agent and a plugin. PRESERVE: the holders, storage's
+    /// signed door (`SignedCatalog::load_signed`), the accessors, and the names in a comment or a string.
+    #[test]
+    fn catalog_unsigned_doors_refused_outside_their_holders() {
+        let deny = [
+            "let c = Catalog::from_verified(9, &doc, 1, \"prod\", &cluster)?;",
+            "let c = nv_stx_metadata::catalog::Catalog::from_verified(9, &doc, 1, td, &cl);",
+            "let (c, _) = Catalog::parse_unsigned(&bytes, |_| Ok(()))?;",
+            "let f = Catalog::from_verified;",
+            "use nv_stx_metadata::catalog::Catalog as C;\nlet c = C::from_verified(9, &d, 1, td, &cl);",
+            "type C = nv_stx_metadata::catalog::Catalog;",
+            "macro_rules! forge { ($t:ident) => { $t::parse_unsigned(&b, |_| Ok(())) } }",
+        ];
+        for src in deny {
+            for pkg in [
+                "nv-stx-storage",
+                "nv-stx-agent",
+                "nv-stx-cp-001-notifications",
+            ] {
+                let v = catalog_door_violations(pkg, src);
+                assert!(
+                    v.iter().any(|m| m.contains("OD-MD-36")),
+                    "{pkg}: {src}: {v:?}"
+                );
+            }
+            for pkg in CATALOG_DOOR_HOLDERS {
+                assert!(catalog_door_violations(pkg, src).is_empty(), "{pkg}: {src}");
+            }
+        }
+        for src in [
+            "use nv_stx_cp_019_tikv_metadata::catalog::{Catalog, SignedCatalog};\nlet c = Catalog::load_signed(&p, &b, f)?;",
+            "fn rows(c: &Catalog) -> usize { c.pools().len() + c.front_endpoints().len() }",
+            "let g = catalog.generation();",
+            "// Catalog::from_verified is the lb's and CP-019's\nlet s = \"Catalog::parse_unsigned\";",
+            "let v = serde_json::from_slice::<V>(&b)?; let n: u64 = s.parse()?;",
+        ] {
+            assert!(
+                catalog_door_violations("nv-stx-storage", src).is_empty(),
                 "{src}"
             );
         }
@@ -8403,13 +9072,16 @@ mod tests {
         ];
         assert_eq!(retired.len(), 32);
         for (n, c) in retired {
-            assert_eq!(l.kinds.alias(n), Some((*c, true)), "{n}");
+            // DebugGrantId 0x001E was retired by operator ruling q78 (it keeps its code and emits no type)
+            let active = *n != "DebugGrantId";
+            assert_eq!(l.kinds.alias(n), Some((*c, active)), "{n}");
             let m = format!("{}Kind", n.strip_suffix("Id").unwrap());
-            assert_eq!(l.kinds.marker(&m), Some((*c, true)), "{m}");
+            assert_eq!(l.kinds.marker(&m), Some((*c, active)), "{m}");
         }
         // the registry knows the kind the excerpt lacked, and a retired kind resolves as retired
         assert_eq!(l.kinds.alias("ScopedCapabilityId"), Some((0x00D6, true)));
         assert_eq!(l.kinds.alias("UpgradeId"), Some((0x001C, false)));
+        assert_eq!(l.kinds.alias("DebugGrantId"), Some((0x001E, false)));
         let text = include_str!("../../../schemas/workspace/layers.toml");
         assert!(!l.mint.contains_key("kind-codes"));
         assert!(
@@ -8972,6 +9644,8 @@ mod tests {
             ("src/authority.rs:", "its marker is Storage"),
             ("src/any.rs:", "outside src/ids.rs"),
             ("src/wrap.rs:", "its marker is Storage"),
+            // P9 9b-2 (#1769 M1): a generic kind outside the bootstrap funnel could carry the first tenant's pair
+            ("src/wrap.rs:", "without a concrete kind marker"),
         ];
         assert_eq!(got.len(), want.len(), "{got:#?}");
         for (at, what) in want {
@@ -11354,6 +12028,15 @@ mod tests {
                 "pub fn rec(r: &str) -> bool { matches!(r, \"rshim\" | \"bmc-redfish\") }\n",
             )],
         );
+        // the SEAM-26 §3.11 api.kind wire value, in its one listed package (a serde rename; the identifier is clean)
+        let platform = src_pkg(
+            "nv-stx-platform",
+            "p-platform",
+            &[(
+                "src/descriptor.rs",
+                "pub enum ApiKind {\n    Rest,\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+            )],
+        );
         let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
         let outside = [
             src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
@@ -11374,7 +12057,7 @@ mod tests {
             ),
         ];
         let mut pkgs = vec![
-            member, identity, kms_core, kms_proto, verifier, topology, format, types,
+            member, identity, kms_core, kms_proto, verifier, topology, format, types, platform,
         ];
         pkgs.extend(outside);
         let scan = scan62(pkgs);
@@ -11387,6 +12070,7 @@ mod tests {
             "nv-stx-kms-proto",
             "nv-stx-verifier",
             "nv-stx-topology",
+            "nv-stx-platform",
         ] {
             assert!(scan.scope.contains(p), "{p}");
         }
@@ -11532,7 +12216,7 @@ mod tests {
         // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
         assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
         assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
-        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 5);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 6);
         assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
     }
 
@@ -11575,6 +12259,16 @@ mod tests {
                 )],
             )
         };
+        let platform = || {
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform",
+                &[(
+                    "src/descriptor.rs",
+                    "pub enum ApiKind {\n    #[serde(rename = \"redfish\")]\n    BmcRest,\n}\n",
+                )],
+            )
+        };
         let run = |pkgs: Vec<Pkg>| {
             let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
             let f = check_attestation_boundary(&ws(pkgs), &l);
@@ -11588,6 +12282,7 @@ mod tests {
             identity("s-identity", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         assert!(f.ok(), "{f:?}");
@@ -11596,6 +12291,7 @@ mod tests {
             identity("s-identity2", "nv-stx-identity"),
             kms(),
             types(),
+            platform(),
             verifier(in_test),
         ]);
         assert!(
@@ -11607,6 +12303,7 @@ mod tests {
             identity("s-agent", "nv-stx-agent"),
             kms(),
             types(),
+            platform(),
             verifier(product),
         ]);
         for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
@@ -11629,6 +12326,7 @@ mod tests {
                     "pub const REC: &[&str] = &[\"bmc-redfish\"];\n",
                 )],
             ),
+            platform(),
             verifier(product),
         ]);
         assert!(
@@ -11636,6 +12334,55 @@ mod tests {
             "{f:?}"
         );
         assert!(f.has("INV-WS-62: (d) nv-stx-net: src/lib.rs"), "{f:?}");
+        // DENY (XO ruling (A) on #1570): "redfish" is allowed in nv-stx-platform only. With nv-stx-platform's own site
+        // present (the entry satisfied), the same literal in another core package is still refused, and so is the
+        // `Redfish` identifier, in nv-stx-platform itself too (the allowance covers the literal, never an identifier)
+        let f = run(vec![
+            identity("s-identity4", "nv-stx-identity"),
+            kms(),
+            types(),
+            platform(),
+            src_pkg(
+                "nv-stx-agent",
+                "s-agent-redfish",
+                &[("src/lib.rs", "pub const KIND: &str = \"redfish\";\n")],
+            ),
+            src_pkg(
+                "nv-stx-net",
+                "s-net-redfish",
+                &[("src/lib.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-net: src/lib.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        assert!(
+            !f.has("allowed literal \"redfish\" matches no product site"),
+            "{f:?}"
+        );
+        let f = run(vec![
+            identity("s-identity5", "nv-stx-identity"),
+            kms(),
+            types(),
+            src_pkg(
+                "nv-stx-platform",
+                "s-platform-ident",
+                &[("src/descriptor.rs", "pub enum ApiKind {\n    Redfish,\n}\n")],
+            ),
+            verifier(product),
+        ]);
+        assert!(
+            f.has("INV-WS-62: (c) nv-stx-platform: src/descriptor.rs:2: identifier `Redfish`"),
+            "{f:?}"
+        );
+        // and with the literal only outside nv-stx-platform, the entry is stale
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"redfish\" matches no product site of [\"nv-stx-platform\"]"),
+            "{f:?}"
+        );
     }
 
     /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
@@ -11983,7 +12730,7 @@ mod tests {
             .iter()
             .map(|a| a.literal.clone())
             .collect();
-        assert_eq!(listed.len(), 5, "the committed allowlist");
+        assert_eq!(listed.len(), 6, "the committed allowlist");
         assert_eq!(scan.literals_matched, listed);
         for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
             assert!(
