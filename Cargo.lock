@@ -2253,6 +2253,7 @@ dependencies = [
  "nv-stx-types",
  "rustix",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

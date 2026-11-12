@@ -42,6 +42,7 @@ use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{NodeId, RecordId, StagingLeaseId};
 use nv_stx_types::repr;
 
+use crate::data_io::{DataIo, DataIoStats, PoolIo, ReadMode};
 use crate::lane::{
     Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader, allocation_dir,
     open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
@@ -146,7 +147,8 @@ struct StreamSegment {
 
 /// CP-014's node-local `EncodedStore` (§3.21a) over one verified pool root.
 pub struct XfsStore {
-    root: OwnedFd,
+    /// Shared with the segment readers of the `direct` read mode, which open their `O_DIRECT` descriptor beneath it.
+    root: Arc<OwnedFd>,
     cfg: XfsStoreConfig,
     ids: Arc<dyn SegmentIdSource>,
     reg: Arc<dyn ReprRegistry + Send + Sync>,
@@ -167,6 +169,8 @@ pub struct XfsStore {
     /// ([`crate::zero_ahead::wants_zeros`]: a batch over `SMALL_BATCH_BYTES` zeros ahead only while writes run one at
     /// a time, so a bandwidth-bound device never writes each byte twice).
     load: Arc<WriteLoad>,
+    /// S6.29: the pool's data-file I/O ([`XfsStore::with_data_io`]; buffered, no write advice, by default).
+    io: Arc<PoolIo>,
     /// Option (A), S6.20 E5: `(allocation, segment)` of every lane this store closed (rolled over, dropped after a
     /// failure, or a released stream's), in close order, until [`XfsStore::take_retired`]. Nothing appends to them
     /// again, so once every PUT answered before their close has settled they can join the replay floor.
@@ -269,8 +273,9 @@ impl XfsStore {
         reg: Arc<dyn ReprRegistry + Send + Sync>,
     ) -> Self {
         let next_generation = AtomicU64::new(cfg.first_segment_generation);
+        let io = Arc::new(PoolIo::new(DataIo::default(), cfg.pool_id));
         Self {
-            root,
+            root: Arc::new(root),
             cfg,
             ids,
             reg,
@@ -281,6 +286,7 @@ impl XfsStore {
             recycle_segments: false,
             next_slot: Mutex::new(HashMap::new()),
             load: Arc::new(WriteLoad::default()),
+            io,
             #[cfg(feature = "object-meta")]
             retired: Mutex::new(Vec::new()),
             #[cfg(feature = "object-meta")]
@@ -296,6 +302,33 @@ impl XfsStore {
     pub fn with_small_record_lanes(mut self, n: u8) -> Self {
         self.small_record_lanes = n.clamp(1, MAX_SMALL_RECORD_LANES);
         self
+    }
+
+    /// S6.29: the pool's data-file I/O ([`crate::data_io`]): its read mode, the threshold from which a read takes it,
+    /// and whether a synced batch is advised `DONTNEED`. The default is today's buffered I/O.
+    #[must_use]
+    pub fn with_data_io(mut self, io: DataIo) -> Self {
+        self.io = Arc::new(PoolIo::new(io, self.cfg.pool_id));
+        self
+    }
+
+    /// The pool's data-file I/O ([`XfsStore::with_data_io`]).
+    #[must_use]
+    pub fn data_io(&self) -> DataIo {
+        self.io.cfg
+    }
+
+    /// What the pool's data I/O did (tests and evidence).
+    #[must_use]
+    pub fn data_io_stats(&self) -> DataIoStats {
+        self.io.stats()
+    }
+
+    /// Test hook (S6.29): the pool's next `O_DIRECT` open is refused as a filesystem without direct I/O refuses it
+    /// (`EINVAL`), so the latch and its buffered fallback are tested on any filesystem. Production never calls it.
+    #[doc(hidden)]
+    pub fn refuse_direct_io_for_tests(&self) {
+        self.io.inject_refusal();
     }
 
     /// Segment recycling on or off ([`crate::recycle`]; off by default for [`XfsStore::new`]).
@@ -626,7 +659,17 @@ impl XfsStore {
             };
             match sync.wait_durable(end) {
                 // SEAM-04 INV-PF-11: the receipts exist only once an fdatasync covering every record has returned
-                Ok(seq) => crate::lane::durable(&mut lane_out, seq),
+                Ok(seq) => {
+                    crate::lane::durable(&mut lane_out, seq);
+                    // S6.29 `data_write_dontneed`: this writer's own span, after its covering sync returned OK and
+                    // before its receipts; advisory, so an error is only counted
+                    if self.io.cfg.write_dontneed
+                        && let Some(first) = lane_out.first()
+                    {
+                        self.io
+                            .advise_written(sync.advise_dontneed(first.locator.offset, end));
+                    }
+                }
                 Err(e) => {
                     // SEAM-04 INV-PF-12: the failed sync poisoned the lane; drop it (unless a writer already replaced
                     // it) so the next call opens a fresh segment
@@ -774,7 +817,13 @@ impl XfsStore {
             return Err(mismatch());
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
-        SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)
+        let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
+        // S6.29: a buffered pool keeps the plain reader (no second descriptor, ever)
+        Ok(if self.io.cfg.read_mode == ReadMode::Buffered {
+            reader
+        } else {
+            reader.with_io(Arc::clone(&self.io), Arc::clone(&self.root))
+        })
     }
 
     /// `EncodedStore::read_record_for_seal`, synchronously: a range read is [`XfsStore::read_blocking`]; a whole read

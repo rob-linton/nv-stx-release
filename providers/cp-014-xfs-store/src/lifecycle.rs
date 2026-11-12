@@ -45,6 +45,7 @@ use rustix::fs::{
     minor, openat2, statx,
 };
 
+use crate::data_io::DataIo;
 use crate::discovery::{HostRoots, MountEntry, read_mountinfo};
 use crate::pool_identity::{IdentityMismatch, ObservedPool, refuse, verify_pool_identity};
 use crate::probe::{POOL_ROOT, read_descriptor_at, udev_fs_uuid};
@@ -132,6 +133,8 @@ pub struct XfsLifecycle {
     /// D36 lane fan-out: [`XfsStore::with_small_record_lanes`] for every store this lifecycle opens (1: none);
     /// `None` takes the opened pool's media-class default ([`crate::store::default_small_record_lanes`]).
     small_record_lanes: Option<u8>,
+    /// S6.29: [`XfsStore::with_data_io`] for every store this lifecycle opens (default: buffered, no write advice).
+    data_io: DataIo,
 }
 
 impl XfsLifecycle {
@@ -141,7 +144,15 @@ impl XfsLifecycle {
             facts: Box::new(RealMountFacts),
             plain_dir: false,
             small_record_lanes: None,
+            data_io: DataIo::default(),
         }
+    }
+
+    /// S6.29: every store this lifecycle opens reads and writes its data files with `io` ([`crate::data_io`]).
+    #[must_use]
+    pub fn with_data_io(mut self, io: DataIo) -> Self {
+        self.data_io = io;
+        self
     }
 
     /// D36 lane fan-out: every store this lifecycle opens spreads small-record batches over `n` lanes per key
@@ -185,6 +196,7 @@ impl XfsLifecycle {
             facts,
             plain_dir: false,
             small_record_lanes: Some(1),
+            data_io: DataIo::default(),
         }
     }
 
@@ -293,7 +305,8 @@ impl XfsLifecycle {
                 .unwrap_or_else(|| crate::store::default_small_record_lanes(d.media_class)),
         )
         // segment recycling (XO format approval, 10 Nov 2026): every pool this lifecycle opens reuses dead segments
-        .with_segment_recycling(true);
+        .with_segment_recycling(true)
+        .with_data_io(self.data_io);
         Ok(OpenPool { store, _lock: lock })
     }
 }

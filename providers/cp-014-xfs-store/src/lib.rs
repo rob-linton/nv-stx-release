@@ -11,6 +11,8 @@
     clippy::arithmetic_side_effects
 )]
 
+// S6.29: the data-file read modes (buffered, dontneed, direct) and write DONTNEED, per pool.
+pub mod data_io;
 pub mod discovery;
 // D36 WP-D0-15 task 6: torn-tail and fdatasync fault points, `failpoints` builds only (development_only).
 #[cfg(feature = "failpoints")]
