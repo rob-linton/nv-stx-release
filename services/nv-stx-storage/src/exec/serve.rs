@@ -2691,15 +2691,24 @@ impl<S: ExecSource> SessionExec<S> {
         bucket: Option<BucketId>,
     ) -> Option<super::bed_authority::ExecView> {
         let peer = &self.session.peer;
+        self.view_read(self.host.reads.view(peer, self.lb_admission, scope, bucket))
+            .ok()
+    }
+
+    /// One view read on the host runtime, timed as `cp019.view` (in a bed build with spans attached, its split follows:
+    /// `spans` module doc, "View split").
+    fn view_read<T, E>(
+        &self,
+        read: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
         let t = super::spans::Timer::start();
+        let mut split = super::spans::ViewSplit::start(self.host.spans.attached());
         let waiting = super::warm::awaiting();
-        let v = self
-            .host
-            .rt
-            .block_on(self.host.reads.view(peer, self.lb_admission, scope, bucket));
+        let v = split.block_on(&self.host.rt, read);
         drop(waiting);
         t.end("cp019.view", v.is_ok());
-        v.ok()
+        split.end(v.is_ok());
+        v
     }
 
     /// [`SessionExec::view`] for a GET: the view and the snapshot it read at, which the GET's resolve reads at too.
@@ -2716,9 +2725,7 @@ impl<S: ExecSource> SessionExec<S> {
         Option<crate::meta_serve::HeldView>,
     ) {
         let peer = &self.session.peer;
-        let t = super::spans::Timer::start();
-        let waiting = super::warm::awaiting();
-        let v = self.host.rt.block_on(self.host.reads.view_held(
+        let v = self.view_read(self.host.reads.view_held(
             peer,
             self.lb_admission,
             scope,
@@ -2726,8 +2733,6 @@ impl<S: ExecSource> SessionExec<S> {
             object,
             guards,
         ));
-        drop(waiting);
-        t.end("cp019.view", v.is_ok());
         match v {
             Ok((view, held)) => (Some(view), held),
             Err(_) => (None, None),
