@@ -769,6 +769,11 @@ pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 /// S6.27: the key path of the bed's drive write variant, `record` or `batch` (bed builds only).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
+/// S5.13 spans v2 follow-up (XO, 12 Nov 2026): `[metadata] bed_span_spool_mib`, the size in MiB (1-32) at which the
+/// storage span file rotates; absent is [`crate::exec::spans::SPAN_FILE_CAP`] (2 MiB). A measurement setting for card
+/// runs whose span join needs more kept seconds. Bed only: every other build refuses it as an unknown key (exit 78).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BED_SPAN_SPOOL_KEY: &str = "metadata.bed_span_spool_mib";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -809,6 +814,11 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_stripe: Option<String>,
+    /// S5.13 spans v2 follow-up: [`BED_SPAN_SPOOL_KEY`], the span file's rotation size in MiB. Accepted only in a
+    /// `bed-config-source` build; every other build refuses it as an unknown key (exit 78).
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bed_span_spool_mib: Option<u64>,
     /// D36 lane fan-out: CP-014 lanes per key for small-record batches ([`SMALL_RECORD_LANES_KEY`]), every build;
     /// absent, each pool takes CP-014's default for its media class (`default_small_record_lanes`: NVMe/SSD
     /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
@@ -1237,6 +1247,9 @@ pub(crate) struct StorageConfig {
     /// S6.27: `[metadata] bed_stripe` ([`BED_STRIPE_KEY`]); `Batch` when absent, as every product build.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_stripe: nv_stx_object_io::pipeline::put::StripeMode,
+    /// S5.13 spans v2 follow-up: `[metadata] bed_span_spool_mib` ([`BED_SPAN_SPOOL_KEY`]) in bytes; 2 MiB when absent.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bed_span_file_cap: u64,
     /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
     /// default.
     pub(crate) small_record_lanes: Option<u8>,
@@ -1644,6 +1657,13 @@ fn parse_inner(
         Some("record") => nv_stx_object_io::pipeline::put::StripeMode::Record,
         Some(_) => return Err(field(BED_STRIPE_KEY, "must be record or batch")),
     };
+    // S5.13 spans v2 follow-up: the span file's rotation size; out of range is refused, never clamped
+    #[cfg(feature = "bed-config-source")]
+    let bed_span_file_cap = match v.metadata.bed_span_spool_mib {
+        None => crate::exec::spans::SPAN_FILE_CAP,
+        Some(m @ 1..=32) => m << 20,
+        Some(_) => return Err(field(BED_SPAN_SPOOL_KEY, "must be 1 to 32 (MiB)")),
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -1831,6 +1851,8 @@ fn parse_inner(
         bed_plain_pools: v.metadata.bed_plain_pools,
         #[cfg(feature = "bed-config-source")]
         bed_stripe,
+        #[cfg(feature = "bed-config-source")]
+        bed_span_file_cap,
         small_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
