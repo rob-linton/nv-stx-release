@@ -921,9 +921,9 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
     );
 }
 
-/// E4b (multi-node bed): ALLOW: absent `storage_targets` is the one registry socket; two absolute sockets are both
-/// dialled, in order. DENY: an empty list, five sockets, a relative path, a `..` and a repeated socket.
-#[cfg(feature = "bed-file-identity")]
+/// E4b, S5.6 (every build): ALLOW: absent `storage_targets` is the one registry socket; two absolute sockets are both
+/// dialled, in order (a product build: one set of session inputs per socket, each with the `nvstx-storage` peer rule).
+/// DENY: an empty list, five sockets, a relative path, a `..` and a repeated socket.
 #[test]
 fn e4b_storage_targets_name_each_nodes_socket() {
     let c = parse_mapped(&file(values("targets-none"), ROLE)).expect("absent");
@@ -941,6 +941,27 @@ fn e4b_storage_targets_name_each_nodes_socket() {
             PathBuf::from("/run/b/storage/rpc.sock")
         ]
     );
+    // S5.6: the product start's session inputs, one per target, in order, each dialling its socket as `nvstx-storage`
+    #[cfg(not(feature = "bed-file-identity"))]
+    {
+        let inputs = crate::session::Inputs::product_targets(&c, &[], 4_243);
+        let shown: Vec<String> = inputs.iter().map(|i| format!("{i:?}")).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        for (s, sock) in shown
+            .iter()
+            .zip(["/run/a/storage/rpc.sock", "/run/b/storage/rpc.sock"])
+        {
+            assert!(
+                s.contains(sock) && s.contains("Account { uid: 4243 }"),
+                "{s}"
+            );
+        }
+        let one = parse_mapped(&file(values("targets-none-product"), ROLE)).expect("absent");
+        assert_eq!(
+            crate::session::Inputs::product_targets(&one, &[], 4_243).len(),
+            1
+        );
+    }
     let five: Vec<String> = (0..5).map(|i| format!("/run/{i}/rpc.sock")).collect();
     for (tag, bad) in [
         ("empty", json!([])),

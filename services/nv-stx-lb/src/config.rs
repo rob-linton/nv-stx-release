@@ -71,9 +71,8 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     exec_sessions: Option<u32>,
-    /// E4b (bed only): the storage nodes' 0x0021 sockets, absolute, one per node (a multi-node bed); absent means the
+    /// E4b, S5.6 (every build since S5.6): the storage nodes' 0x0021 sockets, absolute, one per node; absent means the
     /// one registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
-    #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     storage_targets: Option<Vec<PathBuf>>,
     /// WP-D0-17 task 1 (bed only, with CP-018 linked): which namespace authorization selection this lb's linked CP-018
@@ -219,7 +218,6 @@ struct Authz {
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
 
 /// E4b: the most storage targets (nodes) one lb dials.
-#[cfg(feature = "bed-file-identity")]
 pub(crate) const MAX_STORAGE_TARGETS: usize = 4;
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys, as the HELLO carries them.
@@ -545,8 +543,7 @@ pub(crate) struct LbConfig {
     /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
     /// is always [`MAX_EXEC_SESSIONS`]).
     pub(crate) exec_sessions: u32,
-    /// E4b (bed only): the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
-    #[cfg(feature = "bed-file-identity")]
+    /// E4b, S5.6: the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
     pub(crate) storage_targets: Vec<PathBuf>,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
@@ -574,7 +571,6 @@ impl LbConfig {
     }
 
     /// E4b: every storage target's 0x0021 socket: `storage_targets`, or the one registry socket.
-    #[cfg(feature = "bed-file-identity")]
     pub(crate) fn storage_rpc_sockets(&self) -> Vec<PathBuf> {
         if self.storage_targets.is_empty() {
             vec![self.storage_rpc_socket()]
@@ -871,7 +867,6 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
         Some(_) => return Err(field("exec_sessions", "must be 1-32")),
     };
-    #[cfg(feature = "bed-file-identity")]
     let storage_targets = match v.storage_targets {
         None => Vec::new(),
         Some(t) => {
@@ -965,7 +960,6 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         catalog,
         topology,
         exec_sessions,
-        #[cfg(feature = "bed-file-identity")]
         storage_targets,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
         cp018_provider,
