@@ -219,3 +219,66 @@ fn members_that_may_not_share_a_transaction_are_refused_before_it() {
     ));
     assert_eq!(md.0.lock().unwrap().begins, 0);
 }
+
+/// DENY (tenancy, INV-MD-04): a member acting as another principal never shares the group's transaction: the group is
+/// refused before any transaction begins, nothing is written, and each PUT then publishes alone under its own scope.
+/// ALLOW: the same members acting as one principal commit together.
+#[test]
+fn members_of_another_principal_never_share_a_transaction() {
+    let ctx = context();
+    let other = context_as(0x66);
+    let md = Mem::default();
+    let cs = cases(2);
+    let mixed = vec![req(&cs[0], &ctx, 0), req(&cs[1], &other, 1)];
+    match group(&md, &ctx, &mixed) {
+        GroupOutcome::Failed(e) => assert_eq!(e.code(), err::ERR_INTERNAL),
+        o => panic!("another principal's member is refused: {o:?}"),
+    }
+    let s = md.0.lock().unwrap();
+    assert_eq!(s.begins, 0, "refused before any transaction");
+    assert!(s.markers.is_empty());
+    drop(s);
+    // nor does a scope of another principal take a group of this one's members
+    let scope = MetadataScope::from_verified(&other, ScopePurpose::ObjectIo).unwrap();
+    let mine = vec![req(&cs[0], &ctx, 0), req(&cs[1], &ctx, 1)];
+    assert!(matches!(
+        block_on(publish_group_paced(
+            &md,
+            &scope,
+            &mine,
+            &TestPacer::new(),
+            Metering::Disabled
+        )),
+        GroupOutcome::Failed(_)
+    ));
+    assert_eq!(md.0.lock().unwrap().begins, 0);
+    // ALLOW: one principal's members commit in one transaction
+    assert!(matches!(group(&md, &ctx, &mine), GroupOutcome::Committed(o) if o.len() == 2));
+}
+
+/// `MetadataScope::same_authority`: equal for one context whatever the deadline; not equal across principals or
+/// policy generations.
+#[test]
+fn same_authority_compares_everything_but_the_deadline() {
+    let ctx = context();
+    let a = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let later = MetadataScope::for_maintenance(
+        &ctx,
+        nv_stx_errors::Deadline::after(Instant::now(), Duration::from_secs(90)),
+    );
+    let soon = MetadataScope::for_maintenance(
+        &ctx,
+        nv_stx_errors::Deadline::after(Instant::now(), Duration::from_secs(1)),
+    );
+    assert!(a.same_authority(&a));
+    assert!(later.same_authority(&soon), "the deadline is not authority");
+    assert!(!a.same_authority(&later), "another purpose");
+    let other = MetadataScope::from_verified(&context_as(0x66), ScopePurpose::ObjectIo).unwrap();
+    assert!(!a.same_authority(&other), "another principal");
+    let policy = MetadataScope::from_verified(
+        &context_at(bucket_ctx(), TrustClass::TrustedInfrastructure, 5),
+        ScopePurpose::ObjectIo,
+    )
+    .unwrap();
+    assert!(!a.same_authority(&policy), "another policy generation");
+}

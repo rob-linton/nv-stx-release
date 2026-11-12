@@ -3162,3 +3162,31 @@ fn jobs_of_one_key_never_share_a_group() {
     assert_eq!(g.decided(later), None);
     assert_eq!(g.queued(), 1);
 }
+
+/// DENY (tenancy, INV-MD-04): a job acting as another principal never shares a group with this one's jobs:
+/// `compatible` refuses it and a lead leaves it queued for a group of its own. ALLOW: the same principal's jobs group
+/// (`queued_publications_share_one_group_transaction`).
+#[test]
+fn jobs_of_another_principal_never_share_a_group() {
+    let jobs = group_jobs(2);
+    let mut m = meta(BUCKET, b"other-principal", 7, 400);
+    let mut p = principal();
+    p.principal = nv_stx_types::id::PrincipalId::from_bytes([0x66; 16]).unwrap();
+    m.0.principal = p.to_cbe_vec();
+    let other = std::sync::Arc::new(job_of(m));
+    assert_ne!(other.ctx.principal(), jobs[0].ctx.principal());
+    assert!(!super::bench_ack::Grouper::compatible(&jobs[0], &other));
+    assert!(!super::bench_ack::Grouper::compatible(&other, &jobs[0]));
+    let rt = rt();
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    g.queue_for_test(jobs[0].clone());
+    let o = g.queue_for_test(other);
+    assert!(g.publish(&port, rt.handle(), &jobs[1]));
+    assert_eq!(
+        *port.sizes.lock().unwrap(),
+        vec![2],
+        "only this principal's two jobs"
+    );
+    assert_eq!(g.decided(o), None, "left for a group of its own");
+}

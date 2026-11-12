@@ -684,6 +684,28 @@ fn context_object(
     policy: u64,
     object: Option<nv_stx_types::context::ObjectTarget>,
 ) -> Arc<RequestContext> {
+    context_principal(b, trust_class, policy, object, 6)
+}
+
+/// S6.28 L1: [`context`] acting as principal `[principal; 16]` (another caller in the same namespace).
+pub(crate) fn context_as(principal: u8) -> Arc<RequestContext> {
+    context_principal(
+        bucket_ctx(),
+        TrustClass::TrustedInfrastructure,
+        4,
+        None,
+        principal,
+    )
+}
+
+/// [`context_object`] acting as principal `[principal; 16]`.
+fn context_principal(
+    b: BucketContext,
+    trust_class: TrustClass,
+    policy: u64,
+    object: Option<nv_stx_types::context::ObjectTarget>,
+    principal: u8,
+) -> Arc<RequestContext> {
     let auth = AuthenticatedNamespaceAuthority::for_test(
         ns(2),
         Some(EndpointBinding {
@@ -691,7 +713,7 @@ fn context_object(
             generation: EndpointGeneration::new(1).unwrap(),
         }),
         PrincipalContext {
-            principal: PrincipalId::from_bytes([6; 16]).unwrap(),
+            principal: PrincipalId::from_bytes([principal; 16]).unwrap(),
             kind: PrincipalKind::LocalUser,
             home: PrincipalHome::Tenant(TenantId::from_bytes([1; 16]).unwrap()),
             credential: CredentialRef {

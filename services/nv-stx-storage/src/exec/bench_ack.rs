@@ -331,7 +331,8 @@ impl Drop for Alive {
 }
 
 /// S6.28 L1 (group publication): answered PUTs at the front of their key's queue publish together, several in ONE
-/// metadata transaction (`publication::publish_group_in`: one TSO, one commit for the group). Leader and followers,
+/// metadata transaction (`publication::publish_group_in`: one transaction and one commit for the group; each member still takes its own
+/// lock request inside it). Leader and followers,
 /// with no thread of its own and no wait added: each publication thread queues its job; while no group is in flight,
 /// one of them leads, takes the queued jobs that may share a transaction ([`Grouper::take`]) and publishes them, then
 /// hands the lead on. So jobs group only while an earlier group is committing: at low concurrency every group is one
@@ -353,6 +354,20 @@ struct GroupState {
     /// Each decided job: `true` when its group committed it.
     done: HashMap<u64, bool>,
     leading: bool,
+}
+
+/// Removes a publication thread's own job from the queue (and any decision for it) when its call ends.
+struct Own<'a> {
+    grouper: &'a Grouper,
+    id: u64,
+}
+
+impl Drop for Own<'_> {
+    fn drop(&mut self) {
+        let mut s = self.grouper.lock();
+        s.queue.retain(|(i, _)| *i != self.id);
+        s.done.remove(&self.id);
+    }
 }
 
 /// Ends a lead, panicking or not: every member still undecided is given back (`false`), and the lead is handed on.
@@ -444,10 +459,18 @@ impl Grouper {
         rt: &tokio::runtime::Handle,
         job: &Arc<Job>,
     ) -> bool {
+        let id = {
+            let mut s = self.lock();
+            let id = s.next;
+            s.next = s.next.wrapping_add(1);
+            s.queue.push_back((id, Arc::clone(job)));
+            id
+        };
+        // review M3: however this call ends (a panic while leading included), its job leaves the queue with it: no
+        // later lead publishes a job whose thread, read barrier and record hold are gone. Declared before the lock
+        // below, so it drops after it
+        let _own = Own { grouper: self, id };
         let mut s = self.lock();
-        let id = s.next;
-        s.next = s.next.wrapping_add(1);
-        s.queue.push_back((id, Arc::clone(job)));
         loop {
             if let Some(r) = s.done.remove(&id) {
                 return r;
