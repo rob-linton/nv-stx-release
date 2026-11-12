@@ -1,0 +1,102 @@
+// x-nv-stx-seam: SEAM-17
+// x-nv-stx-seam-version: 1.0
+//
+// Configuration callback messages (SEAM-17 §3.16.7), carried over the SEAM-16 worker RPC (`nvwk/1`): the broker puts a
+// `ConfigCallbackRequest` in `INVOKE` (`HookInput.config_callback`, field 6) under a callback code of SEAM-16's
+// 0x0100-0x01FF range, and the worker answers with a `ConfigCallbackResponse` in `INVOKE_RESULT`
+// (`HookResult.config_callback`, field 6). WP-D2-02 task 3 implements both kinds: `OPTIONS` (callback code 0x0101,
+// `config.options`) and `VALIDATE` (callback code 0x0100, `config.validate`). Callback `warnings` arrive with a later
+// slice, under a new field number.
+//
+// The broker derives every scope and generation field; nothing here comes from plugin context (SEAM-17 §3.16.7). A
+// callback is side-effect free: it gets no host handle (SEAM-16 INV-EXT-47). The Rust mirrors are hand-written in
+// nv-stx-plugin-sdk-rt::proto and nv-stx-extension::rpc::proto, held to this file by the golden fixtures in
+// schemas/rpc/fixtures/ext-worker/messages.v1/.
+//
+// Bounds the broker sends within and checks on the answer (SEAM-17 §3.16.7 budgets; the per-item bounds are the
+// interim values of WP-D2-02 task 3): page_size 1..200; search at most 128 characters; field_id 1..128 bytes;
+// dependencies at most 16 KiB in all; at most page_size options, each value 1..256 bytes and label 1..256 bytes
+// without control characters, reason at most 256 bytes, values distinct; next_cursor at most 512 printable ASCII
+// bytes; the whole answer at most 256 KiB.
+//
+// VALIDATE bounds (interim values of WP-D2-02 task 3): 1..64 candidate_values, each field_id 1..128 bytes without
+// control characters and distinct, each value_json non-empty, all of them at most 32 KiB; dependencies as above and
+// never naming a candidate field. The answer states a verdict explicitly: VERDICT_VALID with no field_errors, or
+// VERDICT_INVALID with 1..64 field_errors, each field_id 1..128 bytes and message 1..256 bytes without control
+// characters, code 1..64 bytes of [A-Za-z0-9_.-], (field_id, code) distinct; it carries no options, next_cursor or
+// options_revision. No verdict, an unknown verdict, VERDICT_VALID with field_errors or any answer out of these bounds is
+// refused: the broker never reads a missing or malformed verdict as valid. An OPTIONS answer carries no verdict and no
+// field_errors.
+
+syntax = "proto3";
+
+package nvstx.mgmt.v1;
+
+enum CallbackKind {
+  CALLBACK_KIND_UNSPECIFIED = 0;  // refused by the worker
+  VALIDATE = 1;                   // config.validate
+  OPTIONS = 2;                    // config.options
+}
+
+// The prospective scope the broker derived from the caller's authorized parent chain (absent levels empty).
+message DerivedScope {
+  uint32 authority = 1;     // SEAM-02 AuthorityScope ordinal; 0 = not stated (local development)
+  bytes tenant_id = 2;      // 16 bytes or empty
+  bytes namespace_id = 3;   // 16 bytes or empty
+  bytes bucket_id = 4;      // 16 bytes or empty
+}
+
+// One declared dependency field of the draft and its value as JSON text.
+message Dependency {
+  string field_id = 1;
+  string value_json = 2;
+}
+
+message ConfigCallbackRequest {
+  CallbackKind kind = 1;
+  bytes release_digest = 2;          // 32 bytes
+  bytes schema_digest = 3;           // 32 bytes, or empty in local development
+  DerivedScope scope = 4;
+  uint64 policy_generation = 5;
+  uint64 development_epoch = 6;      // SEAM-02 DevelopmentEpoch; 0 = not stated
+  string field_id = 7;               // OPTIONS: the field being resolved
+  repeated Dependency dependencies = 8;
+  string candidate_json = 9;         // VALIDATE: the full candidate, secrets replaced by reference IDs (not sent yet)
+  string search = 10;                // empty = no search
+  string cursor = 11;                // empty = first page
+  uint32 page_size = 12;             // 1..200
+  // VALIDATE: the candidate's field values, each as JSON text (WP-D2-02 task 3); the worker needs no JSON parser to
+  // find a field's value
+  repeated Dependency candidate_values = 13;
+}
+
+// Whether a VALIDATE answer accepts the candidate. Unspecified is never read as valid.
+enum Verdict {
+  VERDICT_UNSPECIFIED = 0;  // no verdict: refused
+  VERDICT_VALID = 1;        // the candidate passes; no field_errors
+  VERDICT_INVALID = 2;      // the candidate fails; 1..64 field_errors
+}
+
+// One field-scoped finding of a VALIDATE answer; the management route reports it in the problem's field_errors[]
+// (kind validation_failed, MGT_FIELD_INVALID).
+message FieldError {
+  string field_id = 1;
+  string code = 2;
+  string message = 3;
+}
+
+// One choice: its stable wire value, a label, and whether the caller may choose it now (with why not).
+message OptionItem {
+  string value = 1;
+  string label = 2;
+  bool available = 3;
+  string reason = 4;
+}
+
+message ConfigCallbackResponse {
+  repeated FieldError field_errors = 1;  // VALIDATE: the findings, in order
+  Verdict verdict = 2;               // VALIDATE: always stated
+  repeated OptionItem options = 3;
+  string next_cursor = 4;            // empty = last page
+  uint64 options_revision = 5;       // 0 = not stated
+}

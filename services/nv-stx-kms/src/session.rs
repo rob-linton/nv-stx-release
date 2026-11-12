@@ -45,6 +45,7 @@ use nv_stx_kms_core::policy::{
     LeaseProposal, LeaseRecord, Recipient, SessionFacts, StateView, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
+use nv_stx_kms_core::state::store::NamespaceRoots;
 use nv_stx_kms_core::state::{EntryContext, Store, ViewContext};
 use nv_stx_kms_proto::frame::{
     self, DEFAULT_MAX_BODY, FrameError, FrameHeader, HEADER_LEN, encode_frame,
@@ -116,6 +117,9 @@ pub(crate) struct Authority {
     pub(crate) separation: Separation,
     /// The last entry index applied, from the store's AuSK-authenticated `applied` stamp at open.
     pub(crate) applied: Mutex<u64>,
+    /// Every `local-software` namespace's NRK, opened at unseal (kms-core keeps them in locked slots); lent only to
+    /// a rotation's CP-022 KEK generation ([`crate::admin`]).
+    pub(crate) roots: NamespaceRoots,
 }
 
 impl core::fmt::Debug for Authority {
@@ -126,6 +130,7 @@ impl core::fmt::Debug for Authority {
             .field("term", &self.term)
             .field("member", &self.member)
             .field("separation", &self.separation)
+            .field("roots", &self.roots)
             .finish_non_exhaustive()
     }
 }
@@ -143,6 +148,7 @@ impl Authority {
             authority_id: opened.store.authority(),
             store: RwLock::new(opened.store),
             separation,
+            roots: opened.roots,
         }
     }
 

@@ -431,6 +431,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            outbox_events: 1,
             versioned: false,
             unversioned: self.unversioned.get(),
         };
@@ -2627,6 +2628,8 @@ mod bed_rerun {
                 /// E3: each publication's T1 `io.object.published` inputs, `(event_id, request_id)` (the event's
                 /// `trace_id` is its request ID, `published_audit::event`).
                 events: Mutex<Vec<(AuditEventId, RequestId)>>,
+                /// S6.20 E3b-3: each publication's kernel-minted context (a test builds a restart's live view from it).
+                ctxs: Mutex<Vec<RequestContext>>,
                 /// S6.21: whether each background publication carried its body inline (B4).
                 inlined: Mutex<Vec<bool>>,
             }
@@ -2670,6 +2673,7 @@ mod bed_rerun {
                         .lock()
                         .unwrap()
                         .push((req.audit_event_id, req.ctx.request_id()));
+                    self.ctxs.lock().unwrap().push(req.ctx.clone());
                     Ok(PublishOutcome {
                         generation: req.put.generation,
                         version_seq: 1,
@@ -2677,6 +2681,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
@@ -3481,7 +3486,6 @@ mod bed_rerun {
             }
 
             /// E3a: the carriers `store` holds, decoded, with their receipts (what the CP-014 scan lists).
-            #[cfg(feature = "dev-failpoints")]
             fn carriers_of(
                 store: &MemStore,
             ) -> Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)> {
@@ -3501,7 +3505,6 @@ mod bed_rerun {
             }
 
             /// E3a: the start's replay of `metas` into `md` (fresh IDs per run, as a start mints them).
-            #[cfg(feature = "dev-failpoints")]
             fn replay_into(
                 md: &Outbox,
                 live: &crate::exec::bench_replay::RecoveryLive,
@@ -4913,7 +4916,6 @@ mod bed_rerun {
                 }
 
                 /// (version rows, markers, E11 rows) the store holds
-                #[cfg(feature = "dev-failpoints")]
                 fn counts(&self) -> (usize, usize, usize) {
                     (
                         self.mem
@@ -4947,7 +4949,13 @@ mod bed_rerun {
                         .unwrap()
                         .push((req.ctx.clone(), req.put.clone()));
                     let out = crate::exec::route_put::MdPublisher(
-                        &self.mem, None, None, None, None, None,
+                        &self.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
                     )
                     .publish(req)
                     .await?;
@@ -4988,7 +4996,6 @@ mod bed_rerun {
                 }
             }
 
-            #[cfg(feature = "dev-failpoints")]
             impl crate::exec::bench_replay::ReplayPort for Outbox {
                 /// The stored head of (`bucket`, `key`) and its current version's commit time, as the product's
                 /// `resolve` reads them.
@@ -6222,7 +6229,9 @@ mod bed_rerun {
                             commit_id: tid(0x65),
                             handoff_event_id: tid(0x66),
                             now_ns: 0,
+                            removed_event_id: None,
                             withdraw: &[],
+                            withdraw_ids: &[],
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
@@ -6248,6 +6257,407 @@ mod bed_rerun {
                 ));
                 assert_eq!(ack.answered_publications_superseded(), 0);
                 assert_eq!(ack.counts(), (1, 0));
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// S6.20 E3b-3 (SEAM-03 co-owner, no undercount): a committed DELETE's outbox event (its gc.handoff)
+            /// moves its namespace's T1 reserve reading up by at least one at once, before any sealer pass runs (no
+            /// sealer thread exists here). The exec DELETE arm's commit and post-commit steps
+            /// (`serve::delete_commit`, extracted from the arm, which is concrete over TiKV) run over the real
+            /// in-memory store; the store's own gc.handoff row is the independent count. Falsification: without the
+            /// `sealer.committed` call in `delete_commit` the reading does not move.
+            #[test]
+            fn e3b3_a_committed_delete_counts_in_the_reserve_before_any_seal() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::bench_ack::publish_job;
+                use crate::exec::serve::delete_commit;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    ScopePurpose, TxnOptions, commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::{
+                    BucketState as RecordState, Versioning,
+                };
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::delete::DeleteRequest;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_c, a) = answered_and_held(&ack, &gate, &rt);
+                let mrt = timed_runtime();
+                let b: BucketId = tid(BUCKET);
+                // harness: the bucket's record (unversioned, Active), as CreateBucket writes it; a key DELETE refuses
+                // without it (as in `e3b_a_delete_before_the_publication_keeps_its_audit`)
+                {
+                    let sc = MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = mrt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let mut record =
+                        crate::exec::tests::bed_view::bucket_record(RecordState::Active);
+                    record.versioning = Versioning::Unversioned as i32;
+                    t.put(&BucketRecordKey { bucket: b }, &record).unwrap();
+                    let seed: CommitId = tid(0x67);
+                    mrt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: seed.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                // P: the key's current version, the one the DELETE removes
+                let p = a.writer_job(0x63, a.committed_at_ns - 1);
+                publish_job(&*md, mrt.handle(), &p).expect("P commits");
+                let handoffs = || {
+                    let class = nv_stx_metadata::records::outbox::event_type(
+                        nv_stx_metadata::outbox::EventClass::GcHandoff,
+                    );
+                    md.mem
+                        .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
+                        .into_iter()
+                        .filter(|e| e.r#type == class)
+                        .count()
+                };
+                let handoffs_before = handoffs();
+                // the reserve: known, with no sealer thread (nothing seals between the two readings)
+                let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+                sealer.reserve().preload(0);
+                sealer.reserve().note(&a.ctx, b);
+                let ns = ns_key(&a.ctx);
+                let before = sealer.reserve().unsealed(ns).expect("harness: known");
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let reclaim = Reclaimer::new(Duration::from_secs(60), crate::stamp::tests::ANY);
+                let (deleted, _root, _marker) = delete_commit(
+                    &md.mem,
+                    mrt.handle(),
+                    None,
+                    &reclaim,
+                    &sealer,
+                    [0x5A; 16],
+                    &DeleteRequest {
+                        ctx: &a.ctx,
+                        bucket: b,
+                        key: &key,
+                        generation: p.put.generation,
+                        commit_id: tid(0x65),
+                        handoff_event_id: tid(0x66),
+                        now_ns: 0,
+                        // no built-in index: no object.version-deleted event (main's S4.2 (h) field)
+                        removed_event_id: None,
+                        versioning: None,
+                        marker_generation: None,
+                        withdraw: &[],
+                        withdraw_ids: &[],
+                    },
+                )
+                .expect("the DELETE commits");
+                assert_eq!(deleted, p.put.generation);
+                // the independent oracle: the store holds the DELETE's committed outbox event
+                assert_eq!(
+                    handoffs(),
+                    handoffs_before + 1,
+                    "harness: the DELETE committed its gc.handoff"
+                );
+                let after = sealer.reserve().unsealed(ns).expect("still known");
+                assert!(
+                    after > before,
+                    "a committed DELETE's outbox event did not move the reserve reading before any seal \
+                     (before {before}, after {after})"
+                );
+                // harness: A's held publication lands before the test ends
+                gate.release();
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// S6.20 E3b-3 (review MED-3, no undercount): a committed AbortMultipartUpload's outbox event (its
+            /// gc.handoff) moves its namespace's T1 reserve reading up by at least one at once, before any sealer pass
+            /// runs (no sealer thread exists here), as a DELETE's. The exec Abort arm's commit and post-commit steps
+            /// (`serve::abort_commit`, extracted from the arm, which is concrete over TiKV) run over the real in-memory
+            /// store; the store's own gc.handoff row is the independent count. Falsification: without the
+            /// `sealer.committed` call in `abort_commit` the reading does not move.
+            #[test]
+            fn e3b3_a_committed_abort_counts_in_the_reserve_before_any_seal() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::serve::abort_commit;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    ScopePurpose, TxnOptions, commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::{
+                    BucketState as RecordState, Versioning,
+                };
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::multipart::{UploadRequest, create_upload};
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_c, a) = answered_and_held(&ack, &gate, &rt);
+                let mrt = timed_runtime();
+                let b: BucketId = tid(BUCKET);
+                // harness: the bucket's record (unversioned, Active), as CreateBucket writes it; CreateMultipartUpload
+                // refuses without it (as in the DELETE test above)
+                {
+                    let sc = MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = mrt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let mut record =
+                        crate::exec::tests::bed_view::bucket_record(RecordState::Active);
+                    record.versioning = Versioning::Unversioned as i32;
+                    t.put(&BucketRecordKey { bucket: b }, &record).unwrap();
+                    let seed: CommitId = tid(0x67);
+                    mrt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: seed.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let upload = |commit: u8| UploadRequest {
+                    ctx: &a.ctx,
+                    bucket: b,
+                    key: &key,
+                    upload_id: tid(0x70),
+                    generation: InternalGenerationId::from_bytes(raw(0x71)).unwrap(),
+                    commit_id: tid(commit),
+                    now_ns: 1,
+                    placement_generation: 1,
+                    checksum_alg: 0,
+                    handoff_event_id: tid(0x74),
+                };
+                mrt.block_on(create_upload(&md.mem, &upload(0x72)))
+                    .expect("harness: the upload is Initiated");
+                let handoffs = || {
+                    let class = nv_stx_metadata::records::outbox::event_type(
+                        nv_stx_metadata::outbox::EventClass::GcHandoff,
+                    );
+                    md.mem
+                        .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
+                        .into_iter()
+                        .filter(|e| e.r#type == class)
+                        .count()
+                };
+                let handoffs_before = handoffs();
+                // the reserve: known, with no sealer thread (nothing seals between the two readings)
+                let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+                sealer.reserve().preload(0);
+                sealer.reserve().note(&a.ctx, b);
+                let ns = ns_key(&a.ctx);
+                let before = sealer.reserve().unsealed(ns).expect("harness: known");
+                let reclaim = Reclaimer::new(Duration::from_secs(60), crate::stamp::tests::ANY);
+                abort_commit(
+                    &md.mem,
+                    mrt.handle(),
+                    &reclaim,
+                    &sealer,
+                    [0x5A; 16],
+                    &upload(0x73),
+                )
+                .expect("the Abort commits");
+                // the independent oracle: the store holds the Abort's committed outbox event
+                assert_eq!(
+                    handoffs(),
+                    handoffs_before + 1,
+                    "harness: the Abort committed its gc.handoff"
+                );
+                let after = sealer.reserve().unsealed(ns).expect("still known");
+                assert!(
+                    after > before,
+                    "a committed Abort's outbox event did not move the reserve reading before any seal \
+                     (before {before}, after {after})"
+                );
+                // harness: A's held publication lands before the test ends
+                gate.release();
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// S6.20 E3b-3 (SEAM-20 INV-ERR-13, no guessed count): a DELETE whose outcome is undetermined and whose
+            /// reconcile then fails may have committed its gc.handoff at an unknown outbox position, so its
+            /// namespace's T1 reserve reading turns Unknown at once, before any sealer pass runs (no sealer thread
+            /// exists here). `serve::delete_commit` runs over the in-memory store: the W6 `BeforeCommit` failpoint
+            /// leaves the outcome Unknown, and a Committed marker under the DELETE's `CommitId` that names another
+            /// generation makes the reconcile refuse with `IO_INTEGRITY_FAILURE` (SEAM-05 INV-IO-44; not retried).
+            /// Falsification: without the `sealer.committed_somewhere` call in `delete_commit` the reading stays known.
+            #[test]
+            fn e3b3_a_delete_whose_reconcile_fails_turns_the_reserve_unknown_before_any_seal() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::audit_sealer::run_tests::{Mem, ctx};
+                use crate::exec::failpoint::W6;
+                use crate::exec::serve::delete_commit;
+                use nv_stx_metadata::authority::{
+                    GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, PublicationMarkerKey,
+                    ScopePurpose, TxnOptions, commit_placed,
+                };
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::delete::DeleteRequest;
+                let mrt = timed_runtime();
+                let mem = Mem::default();
+                let c = ctx();
+                let b: BucketId = tid(BUCKET);
+                let commit: CommitId = tid(0x65);
+                let generation = InternalGenerationId::from_bytes(raw(0x63)).unwrap();
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                // harness: the DELETE's CommitId already names another candidate (generation 0x64). The double keeps
+                // a commit's own marker apart from its rows, so the marker is put as the row the reconcile reads; the
+                // transaction carries a standalone seed marker, as the double's commit requires one.
+                {
+                    let sc = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = mrt
+                        .block_on(mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    t.put(
+                        &PublicationMarkerKey::Object {
+                            bucket: b,
+                            key: key.clone(),
+                            commit,
+                        },
+                        &PublicationMarker {
+                            commit_id: commit.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: KEY.to_vec(),
+                            generation: raw(0x64).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    )
+                    .unwrap();
+                    let seed: CommitId = tid(0x67);
+                    mrt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: seed.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                // the reserve: known, with no sealer thread (nothing seals or reloads between the two readings)
+                let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+                sealer.reserve().preload(0);
+                sealer.reserve().note(&c, b);
+                let ns = ns_key(&c);
+                assert!(
+                    sealer.reserve().unsealed(ns).is_some(),
+                    "harness: the reading is known"
+                );
+                let reclaim = Reclaimer::new(Duration::from_secs(60), crate::stamp::tests::ANY);
+                let e = delete_commit(
+                    &mem,
+                    mrt.handle(),
+                    Some(W6::BeforeCommit),
+                    &reclaim,
+                    &sealer,
+                    [0x5A; 16],
+                    &DeleteRequest {
+                        ctx: &c,
+                        bucket: b,
+                        key: &key,
+                        generation,
+                        commit_id: commit,
+                        handoff_event_id: tid(0x66),
+                        now_ns: 0,
+                        // no built-in index: no object.version-deleted event (main's S4.2 (h) field)
+                        removed_event_id: None,
+                        versioning: None,
+                        marker_generation: None,
+                        withdraw: &[],
+                        withdraw_ids: &[],
+                    },
+                )
+                .expect_err("the DELETE's reconcile fails");
+                // the independent oracle: the error is the reconcile's own refusal, not the failpoint's
+                assert_eq!(
+                    e.code(),
+                    io::IO_INTEGRITY_FAILURE,
+                    "harness: the reconcile failed"
+                );
+                assert_eq!(
+                    sealer.reserve().unsealed(ns),
+                    None,
+                    "a DELETE whose reconcile failed left the reserve reading known before any seal"
+                );
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// S6.20 E3b-3 (SEAM-20 INV-ERR-13, no guessed count): a CompleteMultipartUpload whose commit failed with
+            /// an error naming a reconcile may have committed its outbox events, so its namespace's T1 reserve reading
+            /// turns Unknown at once, before any sealer pass runs (no sealer thread exists here). The exec Complete
+            /// arm's error step (`serve::complete_failed`, extracted from the arm, which is concrete over TiKV) runs
+            /// on the W6 failpoint's ambiguous error, the one a lost commit answer gives. PRESERVE: a definite failure
+            /// (no reconcile) committed nothing and leaves the reading known. Falsification: without the
+            /// `sealer.publish_failed` call in `complete_failed` the reading stays known.
+            #[test]
+            fn e3b3_an_ambiguous_complete_turns_the_reserve_unknown_before_any_seal() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::audit_sealer::run_tests::ctx;
+                use crate::exec::failpoint::{W6, ambiguous};
+                use crate::exec::serve::complete_failed;
+                let c = ctx();
+                let b: BucketId = tid(BUCKET);
+                let known = || {
+                    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+                    sealer.reserve().preload(0);
+                    sealer.reserve().note(&c, b);
+                    assert!(
+                        sealer.reserve().unsealed(ns_key(&c)).is_some(),
+                        "harness: the reading is known"
+                    );
+                    sealer
+                };
+                // PRESERVE: a definite refusal committed nothing; the reading stays known
+                let sealer = known();
+                complete_failed(
+                    &sealer,
+                    &c,
+                    b,
+                    &NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build(),
+                );
+                assert_eq!(
+                    sealer.reserve().unsealed(ns_key(&c)),
+                    Some(0),
+                    "a definite Complete failure moved the reserve reading"
+                );
+                // the ambiguous commit: Unknown at once
+                let sealer = known();
+                let e = ambiguous(W6::BeforeCommit, tid(0x65));
+                assert!(
+                    e.reconcile().is_some(),
+                    "harness: the error names a reconcile"
+                );
+                complete_failed(&sealer, &c, b, &e);
+                assert_eq!(
+                    sealer.reserve().unsealed(ns_key(&c)),
+                    None,
+                    "a Complete whose commit is ambiguous left the reserve reading known before any seal"
+                );
             }
 
             /// S6.20 E3b-2, DENY (false-safe, owner ruling B4): with OBJECT_META off (the bench ceiling: no carrier
@@ -6368,6 +6778,7 @@ mod bed_rerun {
                         commit_ts: 7,
                         superseded: None,
                         audit: None,
+                        outbox_events: 1,
                         versioned: false,
                         unversioned: false,
                     })
@@ -6556,6 +6967,638 @@ mod bed_rerun {
                 for t in &full {
                     ack.finish(t);
                 }
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// S6.20 E3b-3: a one-sync start whose host set `sealer`, its T1 reserve budget 10 and, when `preload` is set,
+            /// every namespace known at once with that many unsealed events (the sealer paused: nothing drains it).
+            fn reserved(
+                preload: Option<u64>,
+            ) -> (Arc<BenchAck>, Arc<crate::exec::audit_sealer::AuditSealer>) {
+                let sealer = Arc::new(crate::exec::audit_sealer::AuditSealer::new(
+                    [1; 16],
+                    None,
+                    None,
+                    crate::stamp::tests::ANY,
+                ));
+                sealer.reserve().set_budget(10);
+                if let Some(n) = preload {
+                    sealer.reserve().preload(n);
+                }
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_sealer(Arc::clone(&sealer));
+                (ack, sealer)
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 tests 1 and 2, the fail-closed pair (SEAM-18 INV-TEL-02; budget 10, sealer paused). DENY: at the
+            /// floor (9 unsealed: mutation-floor) a one-sync-eligible PUT is refused with `TEL_AUDIT_RESERVE_FULL`
+            /// (`Effect::None`), with no carrier mark, no publication on either port (no marker, no version, no E11
+            /// row), no place left, and the fallback count rises. ALLOW: one event below the floor (8: warn) the same
+            /// PUT is answered one-sync with its carried ref, and its publication runs in the background.
+            #[test]
+            fn e3b3_a_one_sync_put_at_the_floor_is_refused_and_one_below_is_acked() {
+                for (unsealed, refused) in [(9u64, true), (8, false)] {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, _sealer) = reserved(Some(unsealed));
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let before = ack.fallbacks();
+                    let r = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    );
+                    if refused {
+                        let f = r.expect_err("DENY: refused at the floor, never answered");
+                        assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                        assert_eq!(f.error.effect(), Effect::None);
+                        assert_eq!(ack.fallbacks(), before + 1, "fell_back counts it");
+                        assert_eq!(ack.pending(tid(BUCKET)), 0, "no early place");
+                        held.release();
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        assert!(store.metas.lock().unwrap().is_empty(), "no carrier mark");
+                        assert!(held.seen().is_empty(), "no background publication");
+                        assert_eq!(sync.count(), 0, "no publication: no version, no E11 row");
+                    } else {
+                        let c = r.expect("ALLOW: one below the floor is acked one-sync");
+                        let audit = c.audit.clone().unwrap();
+                        assert!(audit.required, "the one-sync answer carries its ref");
+                        assert_eq!(ack.fallbacks(), before);
+                        assert_eq!(store.metas.lock().unwrap().len(), 1, "its carrier");
+                        assert_eq!(sync.count(), 0, "answered before its publication");
+                        held.release();
+                        assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        assert_eq!(held.seen().len(), 1);
+                    }
+                }
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 test 3 (Unknown = two-sync): with no reading loaded the same PUT is neither refused nor answered
+            /// one-sync: it takes the normal path, is published before its answer and succeeds, with no carrier mark
+            /// and nothing in the background.
+            #[test]
+            fn e3b3_an_unknown_reserve_takes_two_sync_and_succeeds() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let (ack, _sealer) = reserved(None);
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let before = ack.fallbacks();
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .expect("Unknown never refuses");
+                assert!(committed_put(&c).etag == pv("etag-abc"));
+                assert_eq!(sync.count(), 1, "two-sync: published before its answer");
+                assert!(held.seen().is_empty(), "nothing answered one-sync");
+                assert!(store.metas.lock().unwrap().is_empty(), "no carrier mark");
+                assert_eq!(ack.fallbacks(), before + 1);
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 test 4 (relief): after a refusal at the floor the sealer, kicked by the refusal, drains the
+            /// namespace's backlog on its next pass, and the next PUT is acked one-sync. The backlog is 9 audit events
+            /// in partition 0 of the in-memory metadata double; nothing but the kick queues the namespace.
+            #[test]
+            fn e3b3_after_a_refusal_the_kicked_sealer_drains_and_the_next_put_is_acked() {
+                use crate::exec::audit_sealer::run_tests::Mem;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let (ack, sealer) = reserved(Some(9));
+                let mem = Mem::default();
+                for order in 1..=9 {
+                    mem.publish(0, order);
+                }
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let f = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .expect_err("at the floor");
+                assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                // bounded: three sealer ticks, never an open wait
+                let mut drained = 0;
+                for _ in 0..3 {
+                    drained += rt.block_on(sealer.run_once(&mem)).events;
+                    if drained >= 9 {
+                        break;
+                    }
+                }
+                assert_eq!(drained, 9, "the kicked sealer drained the backlog");
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                )
+                .expect("relieved: acked");
+                assert!(c.audit.clone().unwrap().required, "one-sync");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(held.seen().len(), 1);
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// S6.20 E3b-3: a restarted node's live view of `ctx`'s namespace and bucket (its own admission), as the
+            /// E3a crash tests build it.
+            fn live_of(ctx: &RequestContext) -> crate::exec::bench_replay::RecoveryLive {
+                use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+                use nv_stx_types::context::AdmissionRef;
+                use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+                let issuer = ServiceInstanceRef {
+                    node: ctx.issuer().node,
+                    role: ServiceRole::Storage,
+                };
+                let bucket = ctx.bucket().cloned().unwrap();
+                let local = LocalService {
+                    issuer,
+                    admission: AdmissionRef {
+                        service: issuer,
+                        ..*ctx.admission()
+                    },
+                };
+                crate::exec::bench_replay::RecoveryLive {
+                    local,
+                    // the restarted node is admitted now, given explicitly (as the E3a crash tests do)
+                    admission: Some(local.admission),
+                    scope: *ctx.scope(),
+                    namespace: Some(LiveNamespace {
+                        profile: *ctx.profile(),
+                        policy_generation: ctx.policy_generation(),
+                        storage_format: ctx.storage_format(),
+                        namespace_epoch: ctx.fencing().namespace_epoch,
+                    }),
+                    buckets: std::collections::HashMap::from([(bucket.bucket, bucket)]),
+                }
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 test 5 (re-check, false-safe fix): the reserve is below the floor at the check before the place (8)
+            /// and crosses it (9) between the permit (its view read) and the re-check, which runs IMMEDIATELY BEFORE the
+            /// carrier's flush. DENY: the PUT is refused `TEL_AUDIT_RESERVE_FULL` (`Effect::None`), and that claim is
+            /// true: no record and no OBJECT_META carrier was written for it, no marker, version or E11 row exists, its
+            /// place is released, and a restart's replay (the E3a harness: `carriers_of` + `replay_into` over the real
+            /// publication port) publishes nothing. Oracle (positive control): the same fixture's PUT with nothing
+            /// crossing is acked one-sync, and that replay publishes its carrier (one version, marker and E11 row), so
+            /// the empty DENY replay is not a harness that cannot publish.
+            #[test]
+            fn e3b3_a_floor_crossed_before_the_answer_refuses_and_abandons_the_carrier() {
+                let rt = runtime();
+                // the oracle: 8 unsealed, nothing crosses; acked one-sync, its carrier on disk, its context recorded
+                let (oracle_store, live) = {
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let (ack, _sealer) = reserved(Some(8));
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .expect("harness: the oracle PUT is acked");
+                    assert!(c.audit.clone().unwrap().required, "harness: one-sync");
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let ctx = held
+                        .ctxs
+                        .lock()
+                        .unwrap()
+                        .pop()
+                        .expect("harness: its background publication ran");
+                    (store, live_of(&ctx))
+                };
+                let oracle_md = Outbox::default();
+                let oracle = replay_into(&oracle_md, &live, carriers_of(&oracle_store)).unwrap();
+                assert_eq!(
+                    (oracle.published, oracle_md.counts()),
+                    (1, (1, 1, 1)),
+                    "harness: the replay publishes a carrier of this fixture"
+                );
+
+                // the DENY: 8 at the check before the place, 9 at the re-check
+                let held = Arc::new(Held::default());
+                let (ack, sealer) = reserved(Some(8));
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let grow = Arc::clone(&sealer);
+                crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || grow.reserve().grow_all(1)));
+                });
+                let f = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .expect_err("DENY: the re-check refuses, never an ack");
+                assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                assert_eq!(f.error.effect(), Effect::None);
+                assert_eq!(ack.pending(tid(BUCKET)), 0, "the place is released");
+                held.release();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert!(held.seen().is_empty(), "no background publication");
+                assert_eq!(
+                    sync.count(),
+                    0,
+                    "no publication: no marker, version or E11 row"
+                );
+                assert!(
+                    store.metas.lock().unwrap().is_empty()
+                        && store.meta_receipts.lock().unwrap().is_empty(),
+                    "a refused PUT left a durable carrier (the re-check ran after the flush)"
+                );
+                assert!(
+                    store.written.lock().unwrap().is_empty(),
+                    "a refused PUT left a durable record"
+                );
+                // the restart: the replay over every carrier the store holds publishes nothing for it
+                let md = Outbox::default();
+                let replayed = replay_into(&md, &live, carriers_of(&store)).unwrap();
+                assert_eq!(
+                    (replayed.published, md.counts()),
+                    (0, (0, 0, 0)),
+                    "the replay published it: told nothing happened, and it happened"
+                );
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 (review MED-1): the reserve is Below at the check before the place (0 unsealed) and turns Unknown
+            /// between the permit view and the re-check (`ambiguous`, through the after-permit-view hook). The
+            /// re-check sets `publish_first`, so the PUT's publication runs before its answer. The publication port
+            /// opens only 500 ms after the PUT starts, so an answer sent ahead of its publication (one-sync) returns
+            /// while the publication is still held: then nothing is published at the answer and the early place is
+            /// still taken. Falsification: without the `publish_before_answer` branch in `route_put::bench_permit`,
+            /// both are seen.
+            #[test]
+            fn e3b3_unknown_at_the_recheck_publishes_before_the_answer() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let (ack, sealer) = reserved(Some(0));
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let turn = Arc::clone(&sealer);
+                crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || turn.reserve().ambiguous_all()));
+                });
+                let opener = Arc::clone(&held);
+                let opens = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    opener.release();
+                });
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .expect("Unknown never refuses");
+                // read at the answer, before any wait
+                let published_at_answer = held.seen();
+                let places_at_answer = ack.pending(tid(BUCKET));
+                opens.join().unwrap();
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(
+                    store.metas.lock().unwrap().len(),
+                    1,
+                    "harness: the re-check passed the flush (its carrier is durable)"
+                );
+                assert_eq!(
+                    published_at_answer.len(),
+                    1,
+                    "the publication did not run before the answer (answered one-sync)"
+                );
+                assert_eq!(
+                    published_at_answer[0].0.as_bytes().as_slice(),
+                    committed_put(&c).commit_id.as_slice(),
+                    "the answered commit is the published one"
+                );
+                assert_eq!(
+                    places_at_answer, 0,
+                    "the place is released before the answer"
+                );
+                assert_eq!(
+                    sync.count(),
+                    0,
+                    "the early arm's port, never the normal path's"
+                );
+                assert_eq!(held.seen().len(), 1, "published once");
+            }
+
+            /// A background port whose publication answers another commit than the one asked: the early arm turns that
+            /// into `IO_INTEGRITY_FAILURE` (`Effect::None`, retry `after_change`, not transient) at once, on either
+            /// arm. Records the commit it was asked to publish.
+            #[derive(Default)]
+            struct Foreign {
+                asked: Mutex<Vec<CommitId>>,
+            }
+
+            impl Publish for Foreign {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    self.asked.lock().unwrap().push(req.commit_id);
+                    Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: 1,
+                        commit_id: tid(0x99),
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                        outbox_events: 1,
+                        versioned: false,
+                        unversioned: false,
+                    })
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    Ok(Reconciled::Withdrawn)
+                }
+
+                async fn marker(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    Ok(nv_stx_object_io::pipeline::reconcile::MarkerState::Absent)
+                }
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 (review MED-2, false-safe after durability): the same Unknown-at-the-re-check PUT whose
+            /// publication then fails with a non-transient `Effect::None` error (`Foreign`). Its carrier and commit
+            /// mark are durable, so the next start's replay may publish it: the answer is never a definite failure,
+            /// but `Effect::Unknown` with `ReconcileRef::Commit` of the PUT's own commit (`IO_COMMIT_AMBIGUOUS`: the
+            /// registry allows no `unknown` effect on `IO_INTEGRITY_FAILURE`). Falsification: without the remap
+            /// (`route_put::unknown_after_flush`) the answer is `IO_INTEGRITY_FAILURE` with `Effect::None`.
+            #[test]
+            fn e3b3_a_failed_publication_after_the_flush_is_answered_unknown_by_its_commit() {
+                let rt = runtime();
+                let foreign = Arc::new(Foreign::default());
+                let (ack, sealer) = reserved(Some(0));
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let turn = Arc::clone(&sealer);
+                crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || turn.reserve().ambiguous_all()));
+                });
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&foreign) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let f = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store)
+                    .expect_err("harness: the publication failed");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let asked = foreign.asked.lock().unwrap().clone();
+                assert_eq!(asked.len(), 1, "harness: published once, before the answer");
+                assert_eq!(
+                    store.metas.lock().unwrap().len(),
+                    1,
+                    "harness: the carrier (with its commit mark) is durable"
+                );
+                assert_eq!(
+                    f.error.effect(),
+                    Effect::Unknown,
+                    "a durable carrier answered {} with effect {:?}: told nothing happened, and the replay makes \
+                     it happen",
+                    f.error.code(),
+                    f.error.effect()
+                );
+                let commit = u128::from_be_bytes(*asked[0].as_bytes());
+                assert!(
+                    matches!(f.error.reconcile(), Some(ReconcileRef::Commit { commit_id }) if *commit_id == commit),
+                    "the answer is reconciled by the PUT's own commit: {:?}",
+                    f.error.reconcile()
+                );
+                assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                assert_eq!(sync.count(), 0);
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 (false-safe after durability, the thread-gone arm): a one-sync PUT (reserve below the floor) whose
+            /// background publication thread is gone when its job is handed over (`bench_ack::PUBLISHER_THREAD_GONE`:
+            /// the thread ends with nothing published), so the request publishes it inline after the carrier's flush,
+            /// and that publication fails non-transiently with `Effect::None` (`Foreign`: `IO_INTEGRITY_FAILURE`). The
+            /// carrier and commit mark are durable and the next start's replay may publish it: the answer is
+            /// `Effect::Unknown` with `ReconcileRef::Commit` of the PUT's own commit (`IO_COMMIT_AMBIGUOUS`).
+            /// Falsification: without the remap (`route_put::unknown_after_flush`) on that arm the answer is
+            /// `IO_INTEGRITY_FAILURE` with `Effect::None`.
+            #[test]
+            fn e3b3_a_failed_inline_publication_after_the_thread_is_gone_is_answered_unknown_by_its_commit()
+             {
+                let rt = runtime();
+                let foreign = Arc::new(Foreign::default());
+                let (ack, _sealer) = reserved(Some(0));
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                crate::exec::bench_ack::PUBLISHER_THREAD_GONE.with(|g| g.set(true));
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&foreign) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let f = serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store)
+                    .expect_err("harness: the inline publication failed");
+                assert!(
+                    !crate::exec::bench_ack::PUBLISHER_THREAD_GONE.with(core::cell::Cell::get),
+                    "harness: the hand-over found the thread gone"
+                );
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let asked = foreign.asked.lock().unwrap().clone();
+                assert_eq!(
+                    asked.len(),
+                    1,
+                    "harness: published once, inline (the gone thread published nothing)"
+                );
+                assert_eq!(
+                    store.metas.lock().unwrap().len(),
+                    1,
+                    "harness: the carrier (with its commit mark) is durable"
+                );
+                assert_eq!(
+                    f.error.effect(),
+                    Effect::Unknown,
+                    "a durable carrier answered {} with effect {:?}: told nothing happened, and the replay makes \
+                     it happen",
+                    f.error.code(),
+                    f.error.effect()
+                );
+                let commit = u128::from_be_bytes(*asked[0].as_bytes());
+                assert!(
+                    matches!(f.error.reconcile(), Some(ReconcileRef::Commit { commit_id }) if *commit_id == commit),
+                    "the answer is reconciled by the PUT's own commit: {:?}",
+                    f.error.reconcile()
+                );
+                assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                assert_eq!(
+                    sync.count(),
+                    0,
+                    "the early arm's port, never the normal path's"
+                );
+            }
+
+            /// E3b-3: a background port whose first two publications CP-019 refuses with `MD_OUTBOX_BACKPRESSURE`
+            /// (SEAM-03's byte headroom, OD-BIL-08, not the T1 tier) and whose third commits. It counts reconciles (a
+            /// withdrawal) and read-only marker reads.
+            #[derive(Default)]
+            struct Backpressured {
+                publishes: std::sync::atomic::AtomicUsize,
+                reconciles: std::sync::atomic::AtomicUsize,
+                markers: std::sync::atomic::AtomicUsize,
+                committed: Mutex<Vec<CommitId>>,
+            }
+
+            impl Publish for Backpressured {
+                async fn publish(
+                    &self,
+                    req: &PublishRequest<'_>,
+                ) -> Result<PublishOutcome, NvStxError> {
+                    if self.publishes.fetch_add(1, AtomicOrdering::SeqCst) < 2 {
+                        return Err(
+                            NvStxError::builder(nv_stx_errors::md::MD_OUTBOX_BACKPRESSURE).build(),
+                        );
+                    }
+                    self.committed.lock().unwrap().push(req.commit_id);
+                    Ok(PublishOutcome {
+                        generation: req.put.generation,
+                        version_seq: 1,
+                        commit_id: req.commit_id,
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                        outbox_events: 1,
+                        versioned: false,
+                        unversioned: false,
+                    })
+                }
+
+                async fn reconcile(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    _: CommitId,
+                ) -> Result<Reconciled, NvStxError> {
+                    self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(Reconciled::Withdrawn)
+                }
+
+                async fn marker(
+                    &self,
+                    _: &RequestContext,
+                    _: &PutRequest,
+                    commit_id: CommitId,
+                ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>
+                {
+                    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+                    self.markers.fetch_add(1, AtomicOrdering::SeqCst);
+                    Ok(if self.committed.lock().unwrap().contains(&commit_id) {
+                        MarkerState::Committed
+                    } else {
+                        MarkerState::Absent
+                    })
+                }
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// E3b-3 test 6 (two budgets): a background publication CP-019 refuses with `MD_OUTBOX_BACKPRESSURE` after a
+            /// one-sync answer stays Absent (Pending: its marker is only read, never reconciled), is published again
+            /// under the same commit and lands; it is never withdrawn and never counted lost. The code is `transient`,
+            /// the class the start's replay waits out rather than quarantining.
+            #[test]
+            fn e3b3_outbox_backpressure_after_a_one_sync_answer_stays_pending_and_is_never_withdrawn()
+             {
+                let backpressure =
+                    NvStxError::builder(nv_stx_errors::md::MD_OUTBOX_BACKPRESSURE).build();
+                assert!(crate::exec::bench_ack::transient(&backpressure));
+                let rt = runtime();
+                let (ack, _sealer) = reserved(Some(0));
+                let port = Arc::new(Backpressured::default());
+                let b = BenchPut {
+                    ack: Arc::clone(&ack),
+                    publisher: Arc::clone(&port) as Arc<dyn BgPublish>,
+                    live: None,
+                    rt: rt.handle().clone(),
+                    #[cfg(feature = "dev-failpoints")]
+                    failpoints: Arc::default(),
+                };
+                let sync = Pub::new(Then::Commit);
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench(&mut s, &sync, Some(b), &rt, RECORD_PATH).expect("answered");
+                let answered = committed_put(&c).commit_id.clone();
+                assert!(c.audit.clone().unwrap().required, "one-sync");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                assert_eq!(port.publishes.load(AtomicOrdering::SeqCst), 3);
+                assert_eq!(
+                    port.markers.load(AtomicOrdering::SeqCst),
+                    2,
+                    "Absent: Pending"
+                );
+                assert_eq!(
+                    port.reconciles.load(AtomicOrdering::SeqCst),
+                    0,
+                    "never withdrawn"
+                );
+                let committed = port.committed.lock().unwrap().clone();
+                assert_eq!(committed.len(), 1);
+                assert_eq!(committed[0].as_bytes().as_slice(), answered.as_slice());
+                assert_eq!(ack.counts(), (1, 0), "published, never lost");
+                assert_eq!(sync.count(), 0);
             }
 
             /// Option (A) 1-sync, a PUT refused after its mark became durable (`push_deferred_receipt` refuses the
@@ -8090,9 +9133,17 @@ mod bed_rerun {
                     commit_id: CommitId,
                 ) -> Result<Reconciled, NvStxError> {
                     self.reconciles.fetch_add(1, AtomicOrdering::SeqCst);
-                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
-                        .reconcile(ctx, put, commit_id)
-                        .await
+                    crate::exec::route_put::MdPublisher(
+                        &self.md.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
+                    )
+                    .reconcile(ctx, put, commit_id)
+                    .await
                 }
 
                 async fn marker(
@@ -8109,9 +9160,17 @@ mod bed_rerun {
                         )
                         .build());
                     }
-                    crate::exec::route_put::MdPublisher(&self.md.mem, None, None, None, None, None)
-                        .marker(ctx, put, commit_id)
-                        .await
+                    crate::exec::route_put::MdPublisher(
+                        &self.md.mem,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        nv_stx_kernel::resources::metering::Metering::Disabled,
+                    )
+                    .marker(ctx, put, commit_id)
+                    .await
                 }
             }
 
@@ -10117,6 +11176,107 @@ mod part_ready_gate {
         let publisher = Pub::new(Then::Commit);
         completed(run(&fx, &mut put, &permit_abc(), &publisher));
         assert!(gate.1.lock().unwrap().is_empty());
+    }
+
+    /// One one-sync UploadPart (part 2 of an `Initiated` UPLOAD, "abc", its one record held as `route_put` holds it
+    /// when one-sync is on) with `gate` bound or not, taken the way `route_put` takes it: `permit_early` when
+    /// `early_eligible`, else the synchronous permit. Returns whether it went early, the answer, the part commits on
+    /// the synchronous port and the PUT's state.
+    fn one_sync_part(gate: Option<Arc<PartGate>>) -> (bool, PutAnswer, usize, PutState) {
+        use crate::exec::bed_authority::ExecReads;
+        use crate::exec::put::Early;
+        use crate::exec::tests::bed_view;
+        use nv_stx_metadata::records::multipart::UploadState;
+        use nv_stx_metadata::records::policy_state::BucketState;
+        let stand_ins = bed_view::fixture();
+        let mut md = bed_view::store(BucketState::Active);
+        bed_view::with_upload(&mut md, UploadState::Initiated, 0);
+        let reads = ExecReads::new(md, &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open_part(&mut fx, &store);
+        assert!(
+            put.defer_for_bench(),
+            "harness: the part's one record is held"
+        );
+        put.set_part_ready(gate.map(|gate| PrePublishGate {
+            gate,
+            package: [0x5A; 32],
+            optional: false,
+            receipts: None,
+        }));
+        send(&fx, &mut put, b"abc");
+        let pb = PartPub::new(Ok(2));
+        if put.early_eligible() {
+            match bed_view::block(put.permit_early(
+                &fx.s,
+                &reads,
+                lb_service().admission,
+                &part_permit(2),
+                audit_ok(),
+                fx.at(3),
+            )) {
+                Early::Acked(c, _job) => {
+                    let commits = pb.parts.borrow().len();
+                    (true, PutAnswer::Completed(c), commits, put.state())
+                }
+                other => panic!("an eligible part was not answered early: {other:?}"),
+            }
+        } else {
+            let a = run_part(&fx, &mut put, &part_permit(2), &pb);
+            let commits = pb.parts.borrow().len();
+            (false, a, commits, put.state())
+        }
+    }
+
+    /// #1804 review finding (SEAM-16 INV-EXT-17, INV-EXT-18): the part-ready gate runs only on the synchronous path,
+    /// so a one-sync part with the gate bound must never be answered `PartStaged` early. DENY: with a gate that
+    /// refuses, the part is not eligible, the gate is asked once and the part is refused under `EXT_HOOK_DENIED` with
+    /// no part commit. ALLOW: with a gate that continues, the part still takes the synchronous path and commits once
+    /// after the gate; with no gate bound, the one-sync early path answers `PartStaged` as before.
+    #[test]
+    fn a_one_sync_part_with_a_part_ready_gate_is_never_answered_early() {
+        let deny = Arc::new(PartGate(
+            Ok(GateOutcome::Deny {
+                reason: BoundedReason::new("part too small"),
+                code: None,
+            }),
+            Mutex::new(Vec::new()),
+            true,
+        ));
+        let (early, a, commits, state) = one_sync_part(Some(deny.clone()));
+        assert!(
+            !early,
+            "DENY: a part-ready-gated part is never answered early"
+        );
+        refused(
+            a,
+            PutCheck::PartReady,
+            RpcStatus::Failed,
+            ext::EXT_HOOK_DENIED,
+        );
+        assert_eq!((commits, state), (0, PutState::Abandoned));
+        assert_eq!(deny.1.lock().unwrap().len(), 1, "the gate was asked once");
+
+        let allow = Arc::new(PartGate(
+            Ok(GateOutcome::Continue),
+            Mutex::new(Vec::new()),
+            true,
+        ));
+        let (early, a, commits, state) = one_sync_part(Some(allow.clone()));
+        assert!(!early, "a gated part takes the synchronous path");
+        completed(a);
+        assert_eq!((commits, state), (1, PutState::Committed));
+        assert_eq!(allow.1.lock().unwrap().len(), 1, "the gate was asked once");
+
+        let (early, a, _, state) = one_sync_part(None);
+        assert!(early, "ALLOW: an ungated one-sync part is answered early");
+        let c = completed(a);
+        assert!(matches!(
+            c.outcome.as_ref().and_then(|o| o.kind.as_ref()),
+            Some(px::outcome::Kind::PartStaged(_))
+        ));
+        assert_eq!(state, PutState::Committed);
     }
 }
 
