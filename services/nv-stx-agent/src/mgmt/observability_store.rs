@@ -23,7 +23,7 @@ use nv_stx_config::observability_record::{self as rec, ObservabilityRecord, Reco
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::observability::{
-    AuditCopy, ObservabilityConfigView, SinkConfigView, UPDATE_OPERATION,
+    AuditCopy, ObservabilityConfigView, ProviderView, SinkConfigView, UPDATE_OPERATION,
 };
 use nv_stx_telemetry::export::sink::{Plane, SinkSet};
 use nv_stx_types::id::{PrincipalId, RequestId};
@@ -110,32 +110,38 @@ fn fold_frames<'a>(
     Ok(last)
 }
 
-/// The view of `stored` (generation `"0"` and no sinks when `None`). Never an endpoint (class S3, SEAM-18 §3.2).
-pub(crate) fn view_of(stored: Option<&Stored>) -> ObservabilityConfigView {
-    let Some(s) = stored else {
-        return ObservabilityConfigView {
-            generation: "0".to_owned(),
-            sinks: Vec::new(),
-        };
-    };
+/// The view of `stored` (generation `"0"` and no sinks when `None`), with `provider` (S4.22 S2a: the CP-006 process's
+/// state, read by the route from its supervisor). Never an endpoint (class S3, SEAM-18 §3.2).
+pub(crate) fn view_of(stored: Option<&Stored>, provider: ProviderView) -> ObservabilityConfigView {
+    let (generation, sinks) = stored_view(stored);
     ObservabilityConfigView {
-        generation: s.generation.to_string(),
-        sinks: s
-            .set
-            .views()
-            .map(|v| SinkConfigView {
-                name: v.name().to_owned(),
-                kind: v.kind().as_str().to_owned(),
-                planes: v.planes().iter().map(|p| p.as_str().to_owned()).collect(),
-                audit_ack: v.audit_ack().as_str().to_owned(),
-                // SEAM-18 INV-TEL-06: acceptance is not qualification evidence (ruling S8)
-                audit_copy: v
-                    .planes()
-                    .contains(Plane::Audit)
-                    .then_some(AuditCopy::Unavailable),
-            })
-            .collect(),
+        generation,
+        sinks,
+        provider,
     }
+}
+
+/// The stored part of the view: the generation text and the sinks (`"0"` and none when `None`).
+fn stored_view(stored: Option<&Stored>) -> (String, Vec<SinkConfigView>) {
+    let Some(s) = stored else {
+        return ("0".to_owned(), Vec::new());
+    };
+    let sinks = s
+        .set
+        .views()
+        .map(|v| SinkConfigView {
+            name: v.name().to_owned(),
+            kind: v.kind().as_str().to_owned(),
+            planes: v.planes().iter().map(|p| p.as_str().to_owned()).collect(),
+            audit_ack: v.audit_ack().as_str().to_owned(),
+            // SEAM-18 INV-TEL-06: acceptance is not qualification evidence (ruling S8)
+            audit_copy: v
+                .planes()
+                .contains(Plane::Audit)
+                .then_some(AuditCopy::Unavailable),
+        })
+        .collect();
+    (s.generation.to_string(), sinks)
 }
 
 /// One accepted PUT: its key, the body's SHA-256 and its `200` answer (body and entity tag).
@@ -206,17 +212,19 @@ impl ObservabilityHost {
         }
     }
 
-    /// The stored configuration's view and entity tag.
-    pub(crate) fn view(&self) -> (ObservabilityConfigView, String) {
+    /// The stored configuration's view, with `provider`, and its entity tag (the stored generation only: the provider's
+    /// state is not part of the revision).
+    pub(crate) fn view(&self, provider: ProviderView) -> (ObservabilityConfigView, String) {
         let st = self.state();
         let g = st.current.as_ref().map_or(0, |c| c.generation);
-        (view_of(st.current.as_ref()), format!("\"{g}\""))
+        (view_of(st.current.as_ref(), provider), format!("\"{g}\""))
     }
 
     /// `PUT /v1/system/observability/config` after the route's head checks: `principal`'s replace of the configuration
     /// with `body` under `key` and `if_match` (the header's one value, if sent), in this order: a replay of the key; the
     /// revision (428 missing once a configuration exists, 412 stale); the document; then one batch of the next
-    /// generation's `0x80B0` record and its audit record. Every refusal journals nothing.
+    /// generation's `0x80B0` record and its audit record. Every refusal journals nothing. The answer's view carries
+    /// `provider` as the route read it; a replay answers the first answer's bytes, `provider` included.
     pub(crate) fn update(
         &self,
         principal: PrincipalId,
@@ -224,6 +232,7 @@ impl ObservabilityHost {
         if_match: Option<&str>,
         body: &[u8],
         request: &RequestId,
+        provider: ProviderView,
     ) -> Answer {
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
         let digest = sha256(body);
@@ -315,7 +324,7 @@ impl ObservabilityHost {
             set,
         });
         let tag = format!("\"{to}\"");
-        let Ok(b) = serde_json::to_vec(&view_of(st.current.as_ref())) else {
+        let Ok(b) = serde_json::to_vec(&view_of(st.current.as_ref(), provider)) else {
             // in force and journalled; only the view failed to render
             return refuse(err::ERR_INTERNAL);
         };
@@ -493,7 +502,7 @@ impl FoldOwner for ObservabilityConfigFold {
     fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
         let fold = |frames: &[&Frame]| {
             fold_frames(frames.iter().copied())
-                .map(|s| s.map(|s| (s.generation, view_of(Some(&s)))))
+                .map(|s| s.map(|s| (s.generation, stored_view(Some(&s)))))
                 .map_err(FoldError::Refused)
         };
         if fold(full)? != fold(folded)? {
@@ -611,7 +620,7 @@ mod tests {
         let (a, b) = (frame(3, 1, EMPTY), frame(7, 2, OTEL));
         let s = fold_frames([&a, &b].into_iter()).unwrap().unwrap();
         assert_eq!(s.generation, 2);
-        assert_eq!(view_of(Some(&s)).sinks[0].name, "otel");
+        assert_eq!(stored_view(Some(&s)).1[0].name, "otel");
         let again = frame(9, 2, EMPTY);
         assert!(fold_frames([&a, &b, &again].into_iter()).is_err());
         let lower = frame(9, 1, EMPTY);
