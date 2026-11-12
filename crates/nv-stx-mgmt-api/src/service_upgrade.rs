@@ -1,0 +1,273 @@
+//! Role and provider upgrades, `/v1/system/service-upgrades` (SEAM-17 §3.12; mechanics SEAM-19 §3.19), as served for
+//! `native-dependency` only (S2.2 task 7b; the SEAM-19 joint ruling of the owner nv-stx and the co-owner nv-stx3,
+//! accepted by the XO on 12 November 2026).
+//!
+//! Of SEAM-19 §3.19's per-node steps, (1) staged + verified and the `InstallRelease` half of (4) run. Capacity and
+//! quorum (2), `Drain` (3), `InstallUnit`/`ActivateGeneration` (the rest of 4), the restart (5), the readiness gate (6)
+//! and `Resume` (7) do not apply to a native-dependency. (8) reports the installed release. The result is `installed`,
+//! never `activated`: a dependent provider binds the release later, at its own `ActivateGeneration`.
+//!
+//! Pure: the plan request, the view and the view's cross-field rules ([`ServiceUpgradeView::check`]).
+
+use crate::Problem;
+use crate::meta::ResourceMeta;
+use nv_stx_types::id::OperationId;
+use nv_stx_types::{ArtifactDigest, ArtifactKind};
+use serde::{Deserialize, Serialize};
+
+/// The collection: `POST` plans, `/{upgrade_id}` reads, `/{upgrade_id}/start` starts.
+pub const SERVICE_UPGRADES_PATH: &str = "/v1/system/service-upgrades";
+
+/// `meta.kind` of every service-upgrade resource.
+pub const SERVICE_UPGRADE_KIND: &str = "service_upgrade";
+
+/// Where `InstallRelease` puts a native-dependency release on the card: `<root>/<name>/<release_id>` (SEAM-19 §3.9;
+/// the helper's `releases/native-deps/`).
+pub const NATIVE_DEPS_ROOT: &str = "/var/lib/nv-stx/releases/native-deps";
+
+/// `POST /v1/system/service-upgrades`. Both members are required; an unknown member is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceUpgradePlanRequest {
+    /// Must be `native-dependency`, and must be the staged artifact's kind.
+    pub artifact_kind: ArtifactKind,
+    /// A staged, verified artifact on this node (SEAM-02 §3.7b).
+    pub staged_artifact_digest: ArtifactDigest,
+}
+
+/// A service upgrade's state. `installed` is the end of a native-dependency upgrade: there is no `activated`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceUpgradeState {
+    /// Planned: nothing has been asked of the helper.
+    Planned,
+    /// Started: `InstallRelease` was asked for, and its outcome is not journalled yet (or unknown and reconciled at
+    /// the agent's next start).
+    Installing,
+    /// The helper installed the release (or found it installed and verified).
+    Installed,
+    /// The helper refused it; `failure` names the code.
+    Failed,
+}
+
+impl ServiceUpgradeState {
+    /// The wire value (also `meta.lifecycle_state`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Installing => "installing",
+            Self::Installed => "installed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The release a native-dependency upgrade installs, from its verified manifest (the staged record).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRelease {
+    pub name: String,
+    pub release_id: String,
+    pub artifact_digest: ArtifactDigest,
+}
+
+/// `<NATIVE_DEPS_ROOT>/<name>/<release_id>`: where an installed native-dependency release lives.
+pub fn installed_path(name: &str, release_id: &str) -> String {
+    format!("{NATIVE_DEPS_ROOT}/{name}/{release_id}")
+}
+
+/// `GET /v1/system/service-upgrades/{upgrade_id}` (and the plan's and start's answers). `ResourceMeta` is flattened in
+/// (SEAM-17 §3.4), so no member here shares a name with one of its members. The rules a server must never break are
+/// [`Self::check`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceUpgradeView {
+    #[serde(flatten)]
+    pub meta: ResourceMeta,
+    /// The upgrade's operation ID; `meta.id` is its text form.
+    pub upgrade_id: OperationId,
+    pub request: ServiceUpgradePlanRequest,
+    /// Its wire value is also `meta.lifecycle_state`.
+    pub state: ServiceUpgradeState,
+    pub release: ServiceRelease,
+    /// Present exactly in `installed`: [`installed_path`] of the release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_path: Option<String>,
+    /// Present exactly in `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Problem>,
+    /// Development artifacts are labelled (PDE §3 L62).
+    pub signature_status: String,
+    pub provenance_status: String,
+}
+
+/// A cross-field rule a `ServiceUpgradeView` breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceViewInconsistent {
+    /// `meta.kind` is not `service_upgrade`.
+    Kind,
+    /// `meta.id` is not `upgrade_id`'s text form.
+    Id,
+    /// `meta.lifecycle_state` is not `state`'s wire value.
+    LifecycleState,
+    /// `request.artifact_kind` is not `native-dependency` (the only kind served).
+    ArtifactKind,
+    /// `release.artifact_digest` is not the request's staged digest.
+    Digest,
+    /// `installed_path` outside `installed`, or not the release's path.
+    InstalledPath,
+    /// `failed` without `failure`, or `failure` in any other state.
+    FailurePresence,
+}
+
+impl ServiceUpgradeView {
+    /// The rules the field types cannot express.
+    pub fn check(&self) -> Result<(), ServiceViewInconsistent> {
+        if self.meta.kind.as_str() != SERVICE_UPGRADE_KIND {
+            return Err(ServiceViewInconsistent::Kind);
+        }
+        if self.meta.id != self.upgrade_id.to_string() {
+            return Err(ServiceViewInconsistent::Id);
+        }
+        if self.meta.lifecycle_state != self.state.as_str() {
+            return Err(ServiceViewInconsistent::LifecycleState);
+        }
+        if self.request.artifact_kind != ArtifactKind::NativeDependency {
+            return Err(ServiceViewInconsistent::ArtifactKind);
+        }
+        if self.release.artifact_digest != self.request.staged_artifact_digest {
+            return Err(ServiceViewInconsistent::Digest);
+        }
+        let want = (self.state == ServiceUpgradeState::Installed)
+            .then(|| installed_path(&self.release.name, &self.release.release_id));
+        if self.installed_path != want {
+            return Err(ServiceViewInconsistent::InstalledPath);
+        }
+        if (self.state == ServiceUpgradeState::Failed) != self.failure.is_some() {
+            return Err(ServiceViewInconsistent::FailurePresence);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "op_00000000000000000000000001";
+    const DIGEST: &str = "sha256:abababababababababababababababababababababababababababababababab";
+
+    fn view(state: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut v = json!({
+            "id": ID,
+            "kind": "service_upgrade",
+            "parents": [{"kind": "node", "id": "nd_00000000000000000000000001"}],
+            "authority_scope": "node",
+            "authority_id": "nd_00000000000000000000000001",
+            "revision": "1",
+            "lifecycle_state": state,
+            "created_at": "2026-11-12T00:00:00.000Z",
+            "updated_at": "2026-11-12T00:00:00.000Z",
+            "links": [{"rel": "self", "href": format!("{SERVICE_UPGRADES_PATH}/{ID}")}],
+            "permitted_actions": [],
+            "upgrade_id": ID,
+            "request": {"artifact_kind": "native-dependency", "staged_artifact_digest": DIGEST},
+            "state": state,
+            "release": {"name": "libfixture", "release_id": "r1", "artifact_digest": DIGEST},
+            "signature_status": "verified",
+            "provenance_status": "verified",
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    fn parse(v: &serde_json::Value) -> ServiceUpgradeView {
+        serde_json::from_value(v.clone()).unwrap()
+    }
+
+    /// ALLOW: planned, installing and installed (with its path) pass, and the wire form round-trips. DENY: an installed
+    /// view without its path or with another, a path before installed, a failed view without `failure`, another kind or
+    /// a digest that is not the request's are each refused; `activated` is not a state at all.
+    #[test]
+    fn the_view_rules() {
+        for s in ["planned", "installing"] {
+            assert_eq!(parse(&view(s, json!({}))).check(), Ok(()), "{s}");
+        }
+        let installed = view(
+            "installed",
+            json!({"installed_path": "/var/lib/nv-stx/releases/native-deps/libfixture/r1"}),
+        );
+        let v = parse(&installed);
+        assert_eq!(v.check(), Ok(()));
+        assert_eq!(serde_json::to_value(&v).unwrap(), installed);
+        assert_eq!(
+            parse(&view("installed", json!({}))).check(),
+            Err(ServiceViewInconsistent::InstalledPath)
+        );
+        assert_eq!(
+            parse(&view(
+                "installed",
+                json!({"installed_path": "/var/lib/nv-stx/releases/native-deps/libfixture/r2"})
+            ))
+            .check(),
+            Err(ServiceViewInconsistent::InstalledPath)
+        );
+        assert_eq!(
+            parse(&view(
+                "planned",
+                json!({"installed_path": "/var/lib/nv-stx/releases/native-deps/libfixture/r1"})
+            ))
+            .check(),
+            Err(ServiceViewInconsistent::InstalledPath)
+        );
+        assert_eq!(
+            parse(&view("failed", json!({}))).check(),
+            Err(ServiceViewInconsistent::FailurePresence)
+        );
+        assert_eq!(
+            parse(&view(
+                "planned",
+                json!({"request": {"artifact_kind": "core", "staged_artifact_digest": DIGEST}})
+            ))
+            .check(),
+            Err(ServiceViewInconsistent::ArtifactKind)
+        );
+        let other = DIGEST.replace("ab", "cd");
+        assert_eq!(
+            parse(&view(
+                "planned",
+                json!({"release": {"name": "libfixture", "release_id": "r1", "artifact_digest": other}})
+            ))
+            .check(),
+            Err(ServiceViewInconsistent::Digest)
+        );
+        assert_eq!(
+            parse(&view("planned", json!({"kind": "core_upgrade"}))).check(),
+            Err(ServiceViewInconsistent::Kind)
+        );
+        assert!(
+            serde_json::from_value::<ServiceUpgradeView>(view("activated", json!({}))).is_err()
+        );
+    }
+
+    /// The plan request is strict: both members, no other.
+    #[test]
+    fn the_plan_request_is_strict() {
+        let ok = json!({"artifact_kind": "native-dependency", "staged_artifact_digest": DIGEST});
+        assert!(serde_json::from_value::<ServiceUpgradePlanRequest>(ok).is_ok());
+        for bad in [
+            json!({"artifact_kind": "native-dependency"}),
+            json!({"staged_artifact_digest": DIGEST}),
+            json!({"artifact_kind": "native-dependency", "staged_artifact_digest": DIGEST, "drain": {}}),
+            json!({"artifact_kind": "debug-tool", "staged_artifact_digest": DIGEST}),
+        ] {
+            assert!(
+                serde_json::from_value::<ServiceUpgradePlanRequest>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

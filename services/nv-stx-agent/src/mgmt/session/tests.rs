@@ -970,9 +970,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
     // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
     // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
-    assert_eq!(ops.len(), 59, "the routes this host serves: {ops:?}");
-    // 6 Reserved = GET /v1/system/upgrades and WP-D1-02 S2.2 task 7's five /v1/system/service-upgrades rows (1 + 5)
-    assert_eq!(reserved.len(), 6, "the Reserved rows: {reserved:?}");
+    // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
+    assert_eq!(ops.len(), 62, "the routes this host serves: {ops:?}");
+    // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
+    // five; task 7b serves three)
+    assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
@@ -1044,6 +1046,43 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 body.len()
             );
             ask(&h, req.as_bytes())
+        } else if path.starts_with("/v1/system/service-upgrades/{upgrade_id}") {
+            // S2.2 task 7b: a planned native-dependency service upgrade (its 0x0040 operation) in the journal, so the
+            // view answers 200 (an unknown ID is the concealed 404) and the start reaches its own checks (here: no
+            // Idempotency-Key, 400)
+            use nv_stx_mgmt_api::operation as mop;
+            let id: nv_stx_types::id::OperationId =
+                "op_01h00000000000000000000036".parse().unwrap();
+            let r = mop::OperationRecord {
+                operation_id: id,
+                kind: mop::OperationKind::ServiceUpgrade,
+                state: mop::OperationState::Queued,
+                target: format!(
+                    "/v1/system/plugin-packages/staged/sha256:{}",
+                    "09".repeat(32)
+                ),
+                initiated_by: PrincipalId::from_bytes([0x36; 16]).unwrap(),
+                origin: mop::Origin::HttpNode,
+                idempotency_key: None,
+                development_epoch: nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap(),
+                accepted_unix_ms: 1_762_400_000_000,
+                finished_unix_ms: None,
+                error_detail_code: None,
+                rev: 1,
+            };
+            if method == "GET" {
+                journal
+                    .lock()
+                    .unwrap()
+                    .append_batch(&[(
+                        mop::RECORD_TYPE,
+                        mop::PAYLOAD_VERSION,
+                        mop::encode_operation_record(&r).unwrap(),
+                    )])
+                    .unwrap();
+            }
+            let target = path.replace("{upgrade_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{upgrade_id}") {
             // WP-D1-03 T6a: a planned core upgrade in the journal, so the view answers 200 (an unknown ID is the
             // concealed 404) and the start reaches its own checks (here: no Idempotency-Key, 400)
@@ -3780,10 +3819,11 @@ fn a_reserved_row_answers_planned_only_to_a_session() {
     );
 }
 
-/// WP-D1-02 S2.2 task 7 (XO cut (a)): `/v1/system/service-upgrades` (SEAM-17 §3.12) is five Reserved rows, so each
-/// answers planned and serves nothing (INV-MGT-34). DENY: without a session each is the 401, before the planned answer.
-/// ALLOW: with the administrator's session each is 501 `ERR_FEATURE_PLANNED` (`unsupported_feature`), never the
-/// concealed 404 or a silent success.
+/// WP-D1-02 S2.2 task 7 (XO cut (a)) reserved five `/v1/system/service-upgrades` rows (SEAM-17 §3.12); task 7b serves
+/// the native-dependency plan, view and start, and the list and `/cancel` stay Reserved, so each answers planned and
+/// serves nothing (INV-MGT-34). DENY: without a session each is the 401, before the planned answer. ALLOW: with the
+/// administrator's session each is 501 `ERR_FEATURE_PLANNED` (`unsupported_feature`), never the concealed 404 or a
+/// silent success.
 #[test]
 fn the_service_upgrade_rows_answer_planned_only_to_a_session() {
     let d = tmp("service-upgrades");
@@ -3793,9 +3833,6 @@ fn the_service_upgrade_rows_answer_planned_only_to_a_session() {
     let id = "op_00000000000000000000000000";
     let rows = [
         ("GET", "/v1/system/service-upgrades".to_owned()),
-        ("POST", "/v1/system/service-upgrades".to_owned()),
-        ("GET", format!("/v1/system/service-upgrades/{id}")),
-        ("POST", format!("/v1/system/service-upgrades/{id}/start")),
         ("POST", format!("/v1/system/service-upgrades/{id}/cancel")),
     ];
     for (method, path) in &rows {

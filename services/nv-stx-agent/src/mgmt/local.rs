@@ -1739,10 +1739,15 @@ pub(crate) fn problem_body_reconciled(
                         "expected_config_generation" => {
                             "required: a canonical decimal string; \"0\" when no config is applied".to_owned()
                         }
+                        // S2.2 task 7b: the service-upgrade plan names the same two members, for a native-dependency
                         "staged_artifact_digest" => {
-                            "the digest of a verified core artifact staged on this node".to_owned()
+                            "the digest of a verified artifact of the request's artifact_kind staged on this node"
+                                .to_owned()
                         }
-                        "artifact_kind" => "\"core\"".to_owned(),
+                        "artifact_kind" => {
+                            "\"core\" on /v1/system/upgrades, \"native-dependency\" on /v1/system/service-upgrades"
+                                .to_owned()
+                        }
                         // the plugin-installation create: the release must be a provider (SEAM-17 §3.14.2)
                         "release.artifact_digest" => {
                             "the digest of a verified provider artifact staged on this node".to_owned()
