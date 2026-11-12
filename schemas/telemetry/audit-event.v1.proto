@@ -297,6 +297,7 @@ message AuditDetails {
     MgtAccountChanged mgt_account_created = 458765;                   // 0x0007000D, SEAM-17
     MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     MgtRecoveryResumed mgt_recovery_resumed = 458767;                 // 0x0007000F, SEAM-17
+    MgtRecoveryJournalRebuilt mgt_recovery_journal_rebuilt = 458768;  // 0x00070010, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -400,6 +401,16 @@ message MgtRecoveryResumed {
   MgtCommon common = 1;                         // required
   bool reconcile_requested = 2;                 // the provider ticker was asked to recompute the run set
   string key_id = 3;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
+                                                // recovery public key
+}
+
+// mgt.recovery.journal_rebuilt (WP-D1-18 S2.18): a recovery session rebuilt a read-only host journal in place; never key
+// bytes, a token, a nonce or a file path.
+message MgtRecoveryJournalRebuilt {
+  MgtCommon common = 1;                         // required
+  uint64 truncated_bytes = 2;                   // the unacknowledged tail cut back to the last acknowledged frame
+  uint64 unacknowledged_frames = 3;             // the whole frames that tail held (none was ever acknowledged)
+  string key_id = 4;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
                                                 // recovery public key
 }
 
