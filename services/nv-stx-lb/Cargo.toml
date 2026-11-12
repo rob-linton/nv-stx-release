@@ -88,6 +88,9 @@ nv-stx-cuobject-rdma    = { workspace = true, optional = true }
 zeroize = { workspace = true }
 # Pilot goal 1: the PUT body's MD5 for SEAM-08 `FinalValidationPermit.content_md5` (OD-S3-20); [library], pure Rust
 md-5 = { workspace = true }
+# S6.27 b1: the MD5 block function on 16/8/4 lanes with run-time AVX-512/AVX2 dispatch; its unsafe lives in that
+# crate, so this one stays forbid(unsafe_code)
+nv-stx-md5x = { workspace = true }
 # WP-D0-16 P5-3a: the `nv-stx.lb-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
 # provider crate (the operator's standing order of 3 November 2026)
 serde = { workspace = true }

@@ -2661,6 +2661,7 @@ dependencies = [
  "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
+ "nv-stx-md5x",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-net",
@@ -2695,6 +2696,13 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-types",
  "zeroize",
+]
+
+[[package]]
+name = "nv-stx-md5x"
+version = "0.1.0"
+dependencies = [
+ "md-5",
 ]
 
 [[package]]
