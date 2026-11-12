@@ -708,6 +708,7 @@ impl<T: Transport> BrokerSession<T> {
     /// `DATA` frames, for an inspector) and its `INVOKE_RESULT`, mapped by `map` (which gets the read result, the body
     /// it was read from and the package's declared error codes). A hook's handler may make host calls meanwhile,
     /// served against the hook's allowlist; a configuration callback may make none (SEAM-16 INV-EXT-47).
+    #[allow(clippy::too_many_arguments)]
     fn exchange<O>(
         &mut self,
         invoked: Invoked,
