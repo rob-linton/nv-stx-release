@@ -71,7 +71,7 @@ mod pools;
 #[allow(dead_code, reason = "wired by D9-4")]
 mod exec;
 mod serve;
-// SEAM-06 §3.15.4 TrustedTime T2b-3: the time sampler (bed metadata source builds) and the STATUS `time=` cell
+// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
 #[cfg(feature = "bed-config-source")]
 mod time_sampler;
 mod time_status;
