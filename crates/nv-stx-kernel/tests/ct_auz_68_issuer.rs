@@ -1828,6 +1828,29 @@ fn ct_auz_68_a_retention_token_carries_the_bypass_only_when_issued_with_it() {
     );
 }
 
+/// S4.6 Object Lock slice 2, M1 (XO, 11 November 2026). DENY: a PutObjectRetention context without the second SEAM-14
+/// decision cannot get the bypass bit at the kernel, even when the lb's check is skipped: `issue` refuses
+/// `RETENTION | RETENTION_BYPASS` at `Current` and at `Id(t)`, with nothing minted.
+#[test]
+fn ct_auz_68_the_bypass_bit_is_refused_without_the_second_decision() {
+    let g = guards();
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    for selector in [PublicVersionSelector::Current, version_selector()] {
+        let ctx = Spec {
+            selector,
+            ..Spec::new(op::PUT_OBJECT_RETENTION, AccessClass::Write)
+        }
+        .unresolved();
+        refused(
+            &IssueRequest {
+                read_generation: Some(generation()),
+                ..request(&ctx, &g, CapKind::ObjectMetadata, bypass, range(0, 0), None)
+            },
+            "RETENTION | RETENTION_BYPASS without the second decision",
+        );
+    }
+}
+
 /// OD-AUZ-33 DENY: a LIST context (`ListObjectsV2`, access `List`, no object) asking for `MetadataRead` with `LIST`,
 /// and `LIST` asked on a resolved HEAD context, are refused. PRESERVE on the same fixture: a single-object `ObjectRead`
 /// (GET) and a `MetadataRead` with `HEAD` issue.
