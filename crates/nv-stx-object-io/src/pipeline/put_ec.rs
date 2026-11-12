@@ -146,7 +146,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// their pools' own threads, each job's receipts checked on their own (SEAM-04 INV-PF-11). A failed job fails the
     /// PUT; the others' records are orphans for the reclaimer, as an abandoned PUT's are.
     pub(super) async fn write_ec(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
-        let payloads = core::mem::take(&mut self.pending);
+        // S6.27: a copy-cut PUT's records arrive as their windows' parts; the parity computation needs each fragment as
+        // one buffer, so an erasure-coded PUT keeps the copy (a flat record is moved, never copied)
+        let payloads: Vec<Vec<u8>> = core::mem::take(&mut self.pending)
+            .into_iter()
+            .map(super::Payload::into_flat)
+            .collect();
         let rs = usize::try_from(self.record_size).map_err(|_| refuse(err::ERR_INTERNAL))?;
         let Self {
             ec,
@@ -218,6 +223,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 representation: RAW,
                 logical_length: u64::from(span),
                 payload,
+                parts: Vec::new(),
                 tlvs: vec![profile_context.clone()],
                 staging_lease: *staging_lease,
             });

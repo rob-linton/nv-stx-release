@@ -131,6 +131,11 @@ pub(in crate::exec) async fn read_back(
 /// A PUT of `body` at `key`, published into a fresh [`Mem`]: erasure coded under `ec_layout = "4+2"` (the storage
 /// plan with home `h = 0`, so member `i` is on pool `i`), or plain (the key off).
 async fn put(bed: &Bed, key: &[u8], body: &[u8], ec: bool) -> (Mem, PutRequest) {
+    put_fed(bed, key, body, ec, false).await
+}
+
+/// [`put`], with the body fed as shared windows (`write_shared`, the S6.27 copy-cut) when `shared`.
+async fn put_fed(bed: &Bed, key: &[u8], body: &[u8], ec: bool, shared: bool) -> (Mem, PutRequest) {
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
     assert_eq!(scopes.len(), 6, "every pool takes the namespace's writes");
@@ -160,7 +165,13 @@ async fn put(bed: &Bed, key: &[u8], body: &[u8], ec: bool) -> (Mem, PutRequest) 
     assert_eq!(s.erasure_coded(), ec);
     let mut rids = EcIds(Ids(if ec { 0xE0 } else { 0xF0 }, 0));
     for w in body.chunks(1 << 20) {
-        s.write(w, &mut rids).await.unwrap();
+        if shared {
+            s.write_shared(prost::bytes::Bytes::copy_from_slice(w), &mut rids)
+                .await
+                .unwrap();
+        } else {
+            s.write(w, &mut rids).await.unwrap();
+        }
     }
     let ready = s.finish().unwrap();
     let on = |rs: &[DurabilityReceipt]| -> Vec<DriveId> {
@@ -480,4 +491,21 @@ async fn s412_the_key_off_writes_plain_on_the_same_pools() {
     let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0])).await;
     assert!(got.is_empty());
     assert!(matches!(e, Some(GetError::NotLocal)), "{e:?}");
+}
+
+/// S6.27 with S4.12: an erasure-coded PUT fed shared windows (the copy-cut's `write_shared`; its data fragments are
+/// joined for the parity computation) stores the same stripe as a copied PUT. ALLOW: it reads back exact, whole and
+/// with any two pools lost. DENY: a third loss releases no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s627_an_erasure_coded_put_fed_shared_windows_reads_back_with_two_pools_lost() {
+    let bed = bed("ec-shared");
+    let body = body();
+    let (md, req) = put_fed(&bed, b"ec-shared", &body, true, true).await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [&[0][..], &[3], &[5], &[0, 1], &[3, 5]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 4])).await;
+    refused("[0, 1, 4]", &got, e);
 }

@@ -587,8 +587,9 @@ impl Payload {
         }
     }
 
-    /// The bytes as one buffer (a copy for parts): only for a record held for the caller, which a shared session never
-    /// holds ([`PutSession::write_shared`]).
+    /// The bytes as one buffer (a copy for parts): for a record held for the caller, which a shared session never
+    /// holds ([`PutSession::write_shared`]), and for an erasure-coded stripe's data fragments (S4.12 slice 1), whose
+    /// parity is computed over whole buffers.
     fn into_flat(self) -> Vec<u8> {
         match self {
             Self::Flat(v) => v,

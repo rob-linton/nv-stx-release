@@ -2400,6 +2400,7 @@ mod bed_rerun {
                     scope: store_scope(),
                     reclaim: None,
                     stripe: None,
+                    ec: None,
                     publisher,
                     rt: rt.handle(),
                     keys: &KeyProviderHandle::Absent,
