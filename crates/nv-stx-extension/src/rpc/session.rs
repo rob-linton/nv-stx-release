@@ -2191,3 +2191,289 @@ mod metric_tests {
         assert_eq!(rate.pending(), (0, 3));
     }
 }
+
+/// S3.4 job context (0x0009 `heartbeat`, 0x0008 `checkpoint`) at the broker's handle boundary, against a recording
+/// [`JobLease`]. ALLOW: the invocation's own Job handle reaches the port. DENY, the port never asked: a forged handle, a
+/// Source handle presented as the Job handle, a Job handle of another session, a handle once the invocation ended, a
+/// call in an invocation that delivers no job; and the bounds. A port that answers `EXT_LEASE_FENCED` (the
+/// coordinator's record moved on) gives the worker that status.
+#[cfg(test)]
+mod job_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+    use std::sync::Mutex;
+
+    const TAG: u64 = 7;
+
+    #[derive(Default)]
+    struct Recording {
+        calls: Mutex<Vec<String>>,
+        fenced: bool,
+    }
+
+    impl JobLease for Recording {
+        fn heartbeat(&self) -> Result<(), ExtError> {
+            self.calls.lock().unwrap().push("heartbeat".to_owned());
+            if self.fenced {
+                Err(ExtError::LeaseFenced)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn checkpoint(&self, progress: &[u8]) -> Result<(), ExtError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("checkpoint {}", String::from_utf8_lossy(progress)));
+            if self.fenced {
+                Err(ExtError::LeaseFenced)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// A table with one Source and one Job handle issued to invocation 1, and that invocation's view.
+    fn issued() -> (HandleTable, InFlight, Handle, Handle) {
+        let mut table = HandleTable::new(HANDLE_SLOTS);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        let source = table.issue(HandleKind::Source, 1, later, now).unwrap();
+        let job = table.issue(HandleKind::Job, 1, later, now).unwrap();
+        let inv = InFlight {
+            hook: HookId::from_name("object.committed").unwrap(),
+            invocation_id: vec![1],
+            binding_set_generation: 1,
+            allow: Allowlist::default(),
+            invocation: 1,
+            source: None,
+            job: Some(job),
+        };
+        (table, inv, source, job)
+    }
+
+    fn heartbeat_args(handle: &[u8]) -> Vec<u8> {
+        proto::HeartbeatArgs {
+            job_handle: handle.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn checkpoint_args(handle: &[u8], progress: &[u8]) -> Vec<u8> {
+        proto::CheckpointArgs {
+            job_handle: handle.to_vec(),
+            progress: progress.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn job(
+        method: u16,
+        args: &[u8],
+        table: &HandleTable,
+        inv: &InFlight,
+        lease: Option<&dyn JobLease>,
+    ) -> Result<Vec<u8>, ExtError> {
+        host_job(method, args, inv, table, TAG, lease, Instant::now())
+    }
+
+    #[test]
+    fn the_invocations_job_handle_reaches_the_lease() {
+        let (table, inv, _, h) = issued();
+        let lease = Recording::default();
+        let r = handles::handle_ref(h, TAG);
+        assert_eq!(
+            job(
+                METHOD_HEARTBEAT,
+                &heartbeat_args(&r),
+                &table,
+                &inv,
+                Some(&lease)
+            ),
+            Ok(Vec::new())
+        );
+        let half = checkpoint_args(&r, b"half");
+        assert_eq!(
+            job(METHOD_CHECKPOINT, &half, &table, &inv, Some(&lease)),
+            Ok(Vec::new())
+        );
+        let at_cap = checkpoint_args(&r, &[b'p'; job::MAX_CHECKPOINT]);
+        assert_eq!(
+            job(METHOD_CHECKPOINT, &at_cap, &table, &inv, Some(&lease)),
+            Ok(Vec::new())
+        );
+        let calls = lease.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[..2],
+            ["heartbeat".to_owned(), "checkpoint half".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_fenced_lease_answers_ext_lease_fenced() {
+        let (table, inv, _, h) = issued();
+        let lease = Recording {
+            fenced: true,
+            ..Recording::default()
+        };
+        let r = handles::handle_ref(h, TAG);
+        assert_eq!(
+            job(
+                METHOD_HEARTBEAT,
+                &heartbeat_args(&r),
+                &table,
+                &inv,
+                Some(&lease)
+            ),
+            Err(ExtError::LeaseFenced)
+        );
+        assert_eq!(
+            job(
+                METHOD_CHECKPOINT,
+                &checkpoint_args(&r, b"x"),
+                &table,
+                &inv,
+                Some(&lease)
+            ),
+            Err(ExtError::LeaseFenced)
+        );
+        assert_eq!(ExtError::LeaseFenced.code_name(), "EXT_LEASE_FENCED");
+    }
+
+    #[test]
+    fn no_handle_but_the_invocations_own_job_handle_reaches_the_lease() {
+        let (mut table, inv, source, h) = issued();
+        let lease = Recording::default();
+        let own = handles::handle_ref(h, TAG);
+        // a Source handle, by its own kind byte and as a Job kind byte over the Source slot
+        let src = handles::handle_ref(source, TAG);
+        let mut src_as_job = src;
+        src_as_job[0] = own[0];
+        // another session's Job handle; forged slot, generation and length; empty
+        let other_session = handles::handle_ref(h, TAG + 1);
+        let mut other_slot = own;
+        other_slot[4] ^= 0x01;
+        let mut other_generation = own;
+        other_generation[8] ^= 0x01;
+        for bad in [
+            &src[..],
+            &src_as_job[..],
+            &other_session[..],
+            &other_slot[..],
+            &other_generation[..],
+            &own[..16],
+            &[][..],
+        ] {
+            assert_eq!(
+                job(
+                    METHOD_HEARTBEAT,
+                    &heartbeat_args(bad),
+                    &table,
+                    &inv,
+                    Some(&lease)
+                ),
+                Err(ExtError::HandleInvalid),
+                "{bad:?}"
+            );
+            assert_eq!(
+                job(
+                    METHOD_CHECKPOINT,
+                    &checkpoint_args(bad, b"x"),
+                    &table,
+                    &inv,
+                    Some(&lease)
+                ),
+                Err(ExtError::HandleInvalid),
+                "{bad:?}"
+            );
+        }
+        // an invocation that delivers no job: its view holds no Job handle and the call has no lease
+        let no_job = InFlight {
+            job: None,
+            ..issued().1
+        };
+        assert_eq!(
+            job(
+                METHOD_HEARTBEAT,
+                &heartbeat_args(&own),
+                &table,
+                &no_job,
+                None
+            ),
+            Err(ExtError::HandleInvalid)
+        );
+        // once the invocation ended, its Job handle resolves nothing
+        table.end_invocation(1);
+        assert_eq!(
+            job(
+                METHOD_HEARTBEAT,
+                &heartbeat_args(&own),
+                &table,
+                &inv,
+                Some(&lease)
+            ),
+            Err(ExtError::HandleInvalid)
+        );
+        assert!(
+            lease.calls.lock().unwrap().is_empty(),
+            "the lease was never asked"
+        );
+    }
+
+    #[test]
+    fn job_calls_over_a_bound_are_refused_before_the_lease() {
+        let (table, inv, _, h) = issued();
+        let lease = Recording::default();
+        let r = handles::handle_ref(h, TAG);
+        let over = checkpoint_args(&r, &vec![b'p'; job::MAX_CHECKPOINT + 1]);
+        assert_eq!(
+            job(METHOD_CHECKPOINT, &over, &table, &inv, Some(&lease)),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let long = vec![0u8; HEARTBEAT_MAX_ARGS + 1];
+        assert_eq!(
+            job(METHOD_HEARTBEAT, &long, &table, &inv, Some(&lease)),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let critical = proto::HeartbeatArgs {
+            job_handle: r.to_vec(),
+            extensions: [(
+                "x".to_owned(),
+                proto::Extension {
+                    critical: true,
+                    value: Vec::new(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            job(METHOD_HEARTBEAT, &critical, &table, &inv, Some(&lease)),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        assert!(lease.calls.lock().unwrap().is_empty());
+    }
+
+    /// The job-context methods are in an invocation's allowlist only when it delivers a job (SEAM-16 §3.12.4
+    /// `Needs::JobContext`): a `put.admit` gate's, or a non-job `object.committed` delivery's, is denied them.
+    #[test]
+    fn the_job_methods_are_allowed_only_to_a_job_delivery() {
+        let caps = CapabilitySet::from_names([]);
+        let policy = HostPolicy::PerHook(caps);
+        for hook in ["put.admit", "object.committed"] {
+            let a = policy.for_hook(HookId::from_name(hook).unwrap(), false);
+            assert!(
+                !a.allows(METHOD_HEARTBEAT) && !a.allows(METHOD_CHECKPOINT),
+                "{hook}"
+            );
+        }
+        let a = policy.for_hook(HookId::from_name("object.committed").unwrap(), true);
+        assert!(a.allows(METHOD_HEARTBEAT) && a.allows(METHOD_CHECKPOINT));
+    }
+}

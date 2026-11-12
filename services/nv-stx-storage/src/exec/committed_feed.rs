@@ -82,9 +82,11 @@ use nv_stx_types::scope::NamespaceScope;
 use super::binding_gate::{Plan, committed_plan_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
-use super::jobs::{Finish, JobInput, Jobs};
+use super::jobs::{Finish, JobInput, Jobs, Lease};
 use super::outbox_scan::{self, GrantLive, Minted, ProbeStop};
 use super::spans::{self, ExecSpans};
+use nv_stx_extension::broker::job::JobLease;
+use nv_stx_extension_api::errors::ExtError;
 use nv_stx_metadata::records::job::JobState;
 
 /// How often the feed thread looks for queued partitions.
@@ -238,6 +240,82 @@ pub(crate) trait Deliver: Send + Sync {
     fn package(&self) -> Option<[u8; 32]> {
         None
     }
+
+    /// (S3.4) Whether the port delivers an event as a job, so that its worker can heartbeat and checkpoint through the
+    /// event's lease ([`Self::deliver_job`]). The feed then calls the port on a thread of its own and serves the lease
+    /// from the job coordinator meanwhile.
+    fn takes_job(&self) -> bool {
+        false
+    }
+
+    /// (S3.4) As [`Self::deliver_output`], for an event delivered as a job under `lease`: the worker's heartbeats and
+    /// checkpoints reach the coordinator through it. Called only when [`Self::takes_job`]; it runs on a thread that is
+    /// not the runtime's, and `lease` blocks it until the coordinator answers.
+    fn deliver_job(
+        &self,
+        ev: &CommittedEvent,
+        lease: &dyn JobLease,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        let _ = lease;
+        self.deliver_output(ev)
+    }
+}
+
+/// (S3.4) One step a job's worker asks of its lease, from the delivery thread to the feed's coordinator.
+enum LeaseStep {
+    Heartbeat,
+    Checkpoint(Vec<u8>),
+}
+
+/// (S3.4) A step and where its answer goes.
+type LeaseCall = (LeaseStep, std::sync::mpsc::Sender<Result<(), ExtError>>);
+
+/// (S3.4) The [`JobLease`] a delivery thread hands the port: each step goes to the feed's task, which runs it through the
+/// job coordinator under the event's lease and answers from the coordinator's record (module docs of `jobs`: holder,
+/// fence and an unexpired lease on every step). A feed task that is gone answers `EXT_DEPENDENCY_UNAVAILABLE`.
+struct ChannelLease {
+    tx: tokio::sync::mpsc::Sender<LeaseCall>,
+}
+
+impl ChannelLease {
+    fn ask(&self, step: LeaseStep) -> Result<(), ExtError> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.tx
+            .blocking_send((step, reply))
+            .map_err(|_| ExtError::DependencyUnavailable)?;
+        answer.recv().map_err(|_| ExtError::DependencyUnavailable)?
+    }
+}
+
+impl JobLease for ChannelLease {
+    fn heartbeat(&self) -> Result<(), ExtError> {
+        self.ask(LeaseStep::Heartbeat)
+    }
+
+    fn checkpoint(&self, progress: &[u8]) -> Result<(), ExtError> {
+        self.ask(LeaseStep::Checkpoint(progress.to_vec()))
+    }
+}
+
+/// (S3.4) The coordinator's refusal of a worker's step, as the worker sees it: a lease the coordinator no longer holds
+/// (`MD_LEASE_FENCED`, the interim code) is `EXT_LEASE_FENCED`; any other failure is the coordinator's own
+/// (`EXT_DEPENDENCY_UNAVAILABLE`), never a pass.
+fn lease_refusal(e: &NvStxError) -> ExtError {
+    if e.code() == nv_stx_errors::md::MD_LEASE_FENCED {
+        ExtError::LeaseFenced
+    } else {
+        ExtError::DependencyUnavailable
+    }
+}
+
+/// (S3.4) What a job delivery's lease steps run under: the coordinator, the page's metadata, scope and bucket, and the
+/// event's lease.
+struct JobStep<'a, M> {
+    jobs: &'a Jobs,
+    md: &'a M,
+    scope: &'a MetadataScope,
+    bucket: BucketId,
+    lease: &'a Lease,
 }
 
 /// The outcome of a delivery the observer acknowledged.
@@ -331,7 +409,7 @@ enum Settled {
 
 /// The `object.committed` consumer: the namespaces and partitions queued for delivery and the delivery port.
 pub(crate) struct CommittedFeed {
-    deliver: Box<dyn Deliver>,
+    deliver: Arc<dyn Deliver>,
     spaces: Mutex<HashMap<NsKey, Space>>,
     /// The storage span spool, shared with the exec host: one `ext.hook` root line per delivery (WP-D1-07 task 6).
     spans: Arc<ExecSpans>,
@@ -369,7 +447,7 @@ impl CommittedFeed {
         stamp: crate::stamp::StampClock,
     ) -> Self {
         Self {
-            deliver,
+            deliver: Arc::from(deliver),
             spaces: Mutex::new(HashMap::new()),
             spans,
             only: None,
@@ -622,12 +700,16 @@ impl CommittedFeed {
     /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
     /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
     /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
-    fn deliver_one(&self, ev: &CommittedEvent) -> (Delivery, &'static str, Option<DerivedOutput>) {
+    async fn deliver_one<M: MetadataAuthority>(
+        &self,
+        ev: &CommittedEvent,
+        job: JobStep<'_, M>,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
         let Some(package) = self.deliver.package() else {
-            return self.deliver.deliver_output(ev);
+            return self.call_port(ev, job).await;
         };
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
-        let (delivery, outcome, output) = self.deliver.deliver_output(ev);
+        let (delivery, outcome, output) = self.call_port(ev, job).await;
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if let Some(span) = spans::span_id() {
             self.spans.record(&spans::hook_line(
@@ -645,6 +727,57 @@ impl CommittedFeed {
             ));
         }
         (delivery, outcome, output)
+    }
+
+    /// (S3.4) Calls the port for `ev`. A port that takes jobs runs on a thread of its own with a [`ChannelLease`], while
+    /// this task runs each heartbeat and checkpoint its worker asks for through the coordinator under `job`'s lease, so a
+    /// worker learns of a cancel or a takeover from the coordinator's record. The coordinator checks that record again
+    /// when the feed ends the job, whatever the worker asked or saw (owner constraint of 12 November 2026). Any other port
+    /// is called in place.
+    async fn call_port<M: MetadataAuthority>(
+        &self,
+        ev: &CommittedEvent,
+        job: JobStep<'_, M>,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        if !self.deliver.takes_job() {
+            return self.deliver.deliver_output(ev);
+        }
+        let (tx, mut steps) = tokio::sync::mpsc::channel::<LeaseCall>(1);
+        let (done_tx, mut done) = tokio::sync::oneshot::channel();
+        let (port, event) = (Arc::clone(&self.deliver), ev.clone());
+        let spawned = std::thread::Builder::new()
+            .name("ext-committed-job".into())
+            .spawn(move || {
+                let lease = ChannelLease { tx };
+                let _ = done_tx.send(port.deliver_job(&event, &lease));
+            });
+        if spawned.is_err() {
+            tracing::warn!(
+                "object.committed feed: the job delivery thread did not start; delivered again"
+            );
+            return (Delivery::Retry, "ERR_INTERNAL", None);
+        }
+        loop {
+            tokio::select! {
+                r = &mut done => {
+                    return r.unwrap_or((Delivery::Retry, "ERR_INTERNAL", None));
+                }
+                Some((step, reply)) = steps.recv() => {
+                    let r = match step {
+                        LeaseStep::Heartbeat => {
+                            job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await
+                        }
+                        LeaseStep::Checkpoint(p) => {
+                            job.jobs.checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await
+                        }
+                    };
+                    if let Err(e) = &r {
+                        tracing::warn!(code = %e.code(), "object.committed feed: a job worker's lease step was refused");
+                    }
+                    let _ = reply.send(r.map_err(|e| lease_refusal(&e)));
+                }
+            }
+        }
     }
 
     /// (WP-D2-05 slice 1) Publishes the observer's `output` for `ev` under the job's `lease` (SEAM-16 §3.15,
@@ -812,7 +945,14 @@ impl CommittedFeed {
         if jobs.heartbeat(md, scope, bucket, &lease).await.is_err() {
             return Settled::Retry;
         }
-        let (delivery, outcome, output) = self.deliver_one(ev);
+        let step = JobStep {
+            jobs,
+            md,
+            scope,
+            bucket,
+            lease: &lease,
+        };
+        let (delivery, outcome, output) = self.deliver_one(ev, step).await;
         // WP-D2-05 slice 1: an output is published under this lease before the job ends; an answer that was not a
         // delivery never publishes
         let (delivery, outcome) = match (delivery, output) {

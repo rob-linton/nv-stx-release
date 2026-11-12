@@ -205,9 +205,10 @@ pub mod __private {
 pub mod prelude {
     pub use crate::decision::{Code, Decision, Reason};
     pub use crate::{
-        BindingKey, CandidateContext, Choice, CommittedEvent, Finding, HookEntry, HostError, Level,
-        MetadataContext, OptionsPage, OptionsQuery, PartContext, PermittedMetadata, PrePublish,
-        ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict, WindowContext,
+        BindingKey, CandidateContext, Choice, CommittedEvent, Finding, HookEntry, HostError,
+        JobHandle, Level, MetadataContext, OptionsPage, OptionsQuery, PartContext,
+        PermittedMetadata, PrePublish, ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict,
+        WindowContext,
     };
     pub use crate::{Config, callback, config, hook};
 }
