@@ -17,14 +17,18 @@ use core::num::NonZeroU16;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use core::num::NonZeroU64;
 use nv_stx_errors::{err, md};
+
 use nv_stx_metadata::broker::{
-    BrokerAnswer, BrokerOp, BrokerRequest, CountResult, FacetResult, FacetValue, SearchHit,
-    SearchKeyPrefix, SearchPage, SizeRange, Watermark, decode_answer, decode_answer_for,
+    BrokerAnswer, BrokerOp, BrokerRequest, CountResult, FacetResult, FacetValue,
+    INDEX_FIELD_CONTENT_TYPE, IndexList, IndexStatus, ListIndexes, SearchHit, SearchKeyPrefix,
+    SearchPage, SizeRange, Watermark, decode_answer, decode_answer_for, decode_answer_for_op,
     decode_request, encode_answer, encode_request,
 };
+use nv_stx_metadata::records::index::IndexState;
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::BucketName;
 
 struct Case {
@@ -99,7 +103,9 @@ fn sized(min: Option<u64>, max: Option<u64>) -> SizeRange {
 /// The first-page request (prefix a/, page 1000) with `size`.
 fn with_size(size: SizeRange) -> BrokerRequest {
     let mut r = request(None, b"a/", 1000, None);
-    let BrokerOp::Search(s) = &mut r.op;
+    let BrokerOp::Search(s) = &mut r.op else {
+        panic!("request() builds a search")
+    };
     s.size_range = Some(size);
     r
 }
@@ -111,20 +117,30 @@ fn expected_request(name: &str) -> BrokerRequest {
         "request-empty-prefix" => request(None, b"", 1, None),
         "request-content-type" => {
             let mut r = request(None, b"a/", 10, None);
-            let BrokerOp::Search(s) = &mut r.op;
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
             s.content_type = Some("text/plain".into());
             r
         }
+        "request-list-indexes" => BrokerRequest {
+            op: list_op(),
+            ..request(None, b"", 1, None)
+        },
         "request-count-facets" => {
             let mut r = request(None, b"a/", 1000, None);
-            let BrokerOp::Search(s) = &mut r.op;
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
             s.want_count = true;
             s.facets = vec!["content_type".to_owned()];
             r
         }
         "request-content-type-count-facets" => {
             let mut r = request(None, b"a/", 10, None);
-            let BrokerOp::Search(s) = &mut r.op;
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
             s.content_type = Some("text/plain".into());
             s.want_count = true;
             s.facets = vec!["content_type".to_owned()];
@@ -132,7 +148,9 @@ fn expected_request(name: &str) -> BrokerRequest {
         }
         "request-size-range" => {
             let mut r = request(None, b"a/", 10, None);
-            let BrokerOp::Search(s) = &mut r.op;
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
             s.want_count = true;
             s.facets = vec!["content_type".to_owned()];
             s.size_range = Some(sized(Some(1 << 20), Some(64 << 20)));
@@ -143,11 +161,29 @@ fn expected_request(name: &str) -> BrokerRequest {
         "request-size-one-value" => with_size(sized(Some(7), Some(7))),
         "request-size-with-content-type" => {
             let mut r = with_size(sized(Some(1), Some(2)));
-            let BrokerOp::Search(s) = &mut r.op;
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
             s.content_type = Some("text/plain".into());
             r
         }
         other => panic!("no expected value for {other}"),
+    }
+}
+
+fn list_op() -> BrokerOp {
+    BrokerOp::ListIndexes(ListIndexes {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+    })
+}
+
+fn content_type(state: IndexState, generation: u64, watermark: Option<Watermark>) -> IndexStatus {
+    IndexStatus {
+        field: INDEX_FIELD_CONTENT_TYPE.to_owned(),
+        state,
+        definition_generation: NonZeroU64::new(generation).unwrap(),
+        required: false,
+        watermark,
     }
 }
 
@@ -229,6 +265,20 @@ fn expected_answer(name: &str) -> BrokerAnswer {
         "answer-empty-page" => BrokerAnswer::Page(SearchPage::default()),
         "answer-refused" => BrokerAnswer::Refused(err::ERR_CONCEALED_NOT_FOUND),
         "answer-refused-token" => BrokerAnswer::Refused(md::MD_TOKEN_INVALID),
+        "answer-indexes-building" => BrokerAnswer::Indexes(IndexList {
+            indexes: vec![content_type(IndexState::Building, 1, None)],
+        }),
+        "answer-indexes-ready" => BrokerAnswer::Indexes(IndexList {
+            indexes: vec![content_type(
+                IndexState::Ready,
+                2,
+                Some(Watermark {
+                    snapshot_ts: 9,
+                    frontier: vec![3, 0],
+                }),
+            )],
+        }),
+        "answer-indexes-empty" => BrokerAnswer::Indexes(IndexList::default()),
         other => panic!("no expected value for {other}"),
     }
 }
@@ -250,13 +300,30 @@ fn md_broker_wire_golden() {
             count("answer-to:", true),
             count("answer-to:", false),
         ),
-        (11, 18, 11, 18, 3, 6),
+        (12, 21, 14, 31, 3, 6),
         "the fixture's case counts"
     );
+    // the pairing: a page answers only a search, an index list only a list of indexes; a refusal either
+    let bytes_of = |name: &str| &all.iter().find(|c| c.name == name).unwrap().bytes;
+    let search_op = request(None, b"a/", 1000, None).op;
+    assert!(decode_answer_for_op(bytes_of("answer-page"), &search_op).is_ok());
+    assert!(decode_answer_for_op(bytes_of("answer-page"), &list_op()).is_err());
+    assert!(decode_answer_for_op(bytes_of("answer-indexes-ready"), &list_op()).is_ok());
+    assert!(decode_answer_for_op(bytes_of("answer-indexes-ready"), &search_op).is_err());
+    for op in [&search_op, &list_op()] {
+        assert!(decode_answer_for_op(bytes_of("answer-refused"), op).is_ok());
+    }
+    // the search-only form refuses an index list too
+    let BrokerOp::Search(s) = &search_op else {
+        panic!("request() builds a search")
+    };
+    assert!(decode_answer_for(bytes_of("answer-indexes-ready"), s).is_err());
     for c in &all {
         if let Some(to) = c.op.strip_prefix("answer-to:") {
             let r = expected_request(to);
-            let BrokerOp::Search(s) = &r.op;
+            let BrokerOp::Search(s) = &r.op else {
+                panic!("an answer-to case answers a search")
+            };
             // the bytes alone decode; only the request they answer refuses a reject case
             let alone = decode_answer(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));
             match decode_answer_for(&c.bytes, s) {

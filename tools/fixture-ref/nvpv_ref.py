@@ -96,6 +96,25 @@ def dispatch_result():
     return f_varint(2, len(body)) + f_bytes(3, body)
 
 
+def config_apply():
+    # S4.22 S2b-2: family 0, generation 3, body "sinks"
+    return f_varint(2, 3) + f_bytes(3, b"sinks")
+
+
+def request():
+    # a REQUEST carries the Dispatch header: family 0, method 1, request 1, deadline 5000 ms, correlation 00..01
+    body = b"status"
+    return (
+        f_varint(2, 1)
+        + f_varint(3, 1)
+        + f_varint(4, 5000)
+        + f_bytes(5, bytes(15) + b"\x01")
+        + f_bytes(6, bytes(32))
+        + f_varint(7, len(body))
+        + f_bytes(8, body)
+    )
+
+
 def header(frame_type, flags, stream, body_len, magic=b"NVPV", version=1, reserved=0):
     return magic + bytes([version, frame_type]) + struct.pack(">HQII", flags, stream, body_len, reserved)
 
@@ -106,7 +125,11 @@ def fixtures():
         "messages.v1/hello-ack.hex": hello_ack(),
         "messages.v1/dispatch.hex": dispatch(),
         "messages.v1/dispatch-result.hex": dispatch_result(),
+        "messages.v1/config-apply.hex": config_apply(),
+        "messages.v1/request.hex": request(),
         "frame-header.v1/dispatch-stream-1.hex": header(0x10, 0, 1, len(dispatch())),
+        "frame-header.v1/config-apply-stream-0.hex": header(0x08, 0, 0, len(config_apply())),
+        "frame-header.v1/request-stream-2.hex": header(0x14, 0, 2, len(request())),
         "frame-header.v1/bad-magic-nvwk.hex": header(0x10, 0, 1, 16, magic=b"NVWK"),
         "frame-header.v1/hello-over-64k.hex": header(0x01, 0, 0, 64 * 1024 + 1),
         "frame-header.v1/undefined-flag.hex": header(0x10, 0x0004, 1, 16),

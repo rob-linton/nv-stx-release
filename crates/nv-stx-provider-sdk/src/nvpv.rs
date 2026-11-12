@@ -5,10 +5,14 @@
 //! host's account (`SO_PEERCRED`, SEAM-12 0x0062; only in the initial pid namespace, SEAM-16 0.23 INV-EXT-85), sends
 //! `HELLO`, reads `HELLO_ACK`, then answers each `DISPATCH` through the handler until `SHUTDOWN` or the host closes the
 //! stream. The 0.17 increment carries one request at a time with bodies of at most the negotiated `max_body`.
+//!
+//! [`serve_session`] (S4.22 S2b-2) serves a family with configuration and host methods: it also takes `CONFIG_APPLY`
+//! ([`Session::config_apply`]) and carries the provider's unary `REQUEST`s to its host ([`Requester`], OD-EXT-29 (a)).
 
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use nv_stx_extension_api::provider_channel::frame::{self, FrameType};
 use nv_stx_extension_api::provider_channel::proto::{
@@ -136,6 +140,12 @@ pub fn serve(
     })
 }
 
+/// What `HELLO_ACK` settled: the accepted family indices and `max_body`.
+struct Negotiated {
+    accepted: Vec<u32>,
+    max_body: u32,
+}
+
 /// [`serve`] with the pid-namespace probe injected (the real one reads the inode of `/proc/self/ns/pid`).
 fn serve_with_ns(
     stream: &mut UnixStream,
@@ -144,6 +154,94 @@ fn serve_with_ns(
     mut handler: impl FnMut(u16, u16, &[u8]) -> HandlerResult,
     ns_probe: impl FnOnce() -> io::Result<u64>,
 ) -> Result<ServeEnd, ServeError> {
+    let Negotiated { accepted, max_body } = match open_session(stream, hello, host_uid, ns_probe)? {
+        Ok(n) => n,
+        Err(end) => return Ok(end),
+    };
+    loop {
+        let (hdr, body) = match read_frame(stream, max_body) {
+            Ok(x) => x,
+            Err(ReadError::Eof) => return Ok(ServeEnd::HostClosed),
+            Err(ReadError::Io(e)) => return Err(ServeError::Io(e)),
+            Err(ReadError::Frame(f)) => return Err(protocol(stream, &format!("bad frame: {f:?}"))),
+        };
+        match hdr.frame_type {
+            FrameType::Shutdown => return Ok(ServeEnd::Shutdown),
+            FrameType::SessionError => {
+                let e = SessionError::decode(body.as_slice()).unwrap_or_default();
+                return Ok(ServeEnd::HostError(bounded(&e.status)));
+            }
+            // host-opened streams are odd; BODY_FOLLOWS and the other flags are not in the 0.17 increment
+            FrameType::Dispatch if hdr.stream_id % 2 == 1 && hdr.flags == 0 => {}
+            other => {
+                return Err(protocol(
+                    stream,
+                    &format!("{other:?} is not served in nvpv/1 0.17"),
+                ));
+            }
+        }
+        let result = match answer_dispatch(&body, &accepted, max_body, &mut handler) {
+            Ok(r) => r,
+            Err(why) => return Err(protocol(stream, why)),
+        };
+        write_frame(stream, FrameType::DispatchResult, 0, hdr.stream_id, &result)
+            .map_err(ServeError::Io)?;
+    }
+}
+
+/// Decodes one `DISPATCH` body, runs `handler` and encodes the `DISPATCH_RESULT`. An answer that cannot fit
+/// `max_body` is `ERR_LIMIT_EXCEEDED`, never truncated.
+///
+/// # Errors
+/// The protocol violation's detail.
+fn answer_dispatch(
+    body: &[u8],
+    accepted: &[u32],
+    max_body: u32,
+    handler: &mut impl FnMut(u16, u16, &[u8]) -> HandlerResult,
+) -> Result<Vec<u8>, &'static str> {
+    let d = Dispatch::decode(body).map_err(|_| "DISPATCH body does not decode")?;
+    if d.body_total != d.body.len() as u64 || proto::has_critical(&d.extensions) {
+        return Err("DISPATCH body_total or extensions invalid");
+    }
+    let (Ok(family), Ok(method)) = (u16::try_from(d.family), u16::try_from(d.method)) else {
+        return Err("family or method out of the u16 range");
+    };
+    if !accepted.contains(&d.family) {
+        return Err("DISPATCH for a family the host did not accept");
+    }
+    let (status, out) = match handler(family, method, &d.body) {
+        Ok(b) => (String::new(), b),
+        Err(code) => (code.to_owned(), Vec::new()),
+    };
+    let mut result = DispatchResult {
+        status,
+        body_total: out.len() as u64,
+        body: out,
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    if result.len() > max_body as usize {
+        // an answer that cannot fit is reported, never truncated
+        result = DispatchResult {
+            status: "ERR_LIMIT_EXCEEDED".into(),
+            body_total: 0,
+            body: Vec::new(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+    }
+    Ok(result)
+}
+
+/// The host check, `HELLO` and `HELLO_ACK` of a session. `Ok(Err(end))` when the host closed or refused before the
+/// session was negotiated.
+fn open_session(
+    stream: &mut UnixStream,
+    hello: &ProviderHello,
+    host_uid: Option<u32>,
+    ns_probe: impl FnOnce() -> io::Result<u64>,
+) -> Result<Result<Negotiated, ServeEnd>, ServeError> {
     if let Some(uid) = host_uid {
         // SEAM-16 INV-EXT-85: SO_PEERCRED reports pid 0 for a peer outside this pid namespace, which rustix reads
         // into a NonZeroI32 unchecked (a hypothesis from source and the kernel's documentation); outside the initial
@@ -192,13 +290,13 @@ fn serve_with_ns(
     // HELLO_ACK
     let (hdr, body) = match read_frame(stream, frame::HELLO_MAX) {
         Ok(x) => x,
-        Err(ReadError::Eof) => return Ok(ServeEnd::HostClosed),
+        Err(ReadError::Eof) => return Ok(Err(ServeEnd::HostClosed)),
         Err(ReadError::Io(e)) => return Err(ServeError::Io(e)),
         Err(ReadError::Frame(f)) => return Err(protocol(stream, &format!("bad frame: {f:?}"))),
     };
     if hdr.frame_type == FrameType::SessionError {
         let e = SessionError::decode(body.as_slice()).unwrap_or_default();
-        return Ok(ServeEnd::HostError(bounded(&e.status)));
+        return Ok(Err(ServeEnd::HostError(bounded(&e.status))));
     }
     if hdr.frame_type != FrameType::HelloAck || hdr.stream_id != 0 || hdr.flags != 0 {
         return Err(protocol(stream, "expected HELLO_ACK"));
@@ -215,14 +313,241 @@ fn serve_with_ns(
     {
         return Err(protocol(stream, "HELLO_ACK out of range"));
     }
-    let accepted: Vec<u32> = ack.accepted_families;
-    let max_body = ack.max_body;
+    Ok(Ok(Negotiated {
+        accepted: ack.accepted_families,
+        max_body: ack.max_body,
+    }))
+}
+
+/// A provider whose family has configuration and host methods (S4.22 S2b-2): what [`serve_session`] calls.
+pub trait Session {
+    /// Answers one `DISPATCH`, as [`serve`]'s handler does.
+    fn dispatch(&mut self, family: u16, method: u16, body: &[u8]) -> HandlerResult;
+    /// Takes one `CONFIG_APPLY`: the family's configuration `body`, pinned to `generation` (at least 1). No answer
+    /// frame is sent; the provider reports what it applied in its family's own bodies, and refuses a body or an older
+    /// generation by keeping what it had.
+    fn config_apply(&mut self, family: u16, generation: u64, body: &[u8]);
+}
+
+/// A host method's answer (`RESPONSE`): `status` `""` is success, otherwise a registered SEAM-20 code name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    /// `""`, or the code name.
+    pub status: String,
+    /// The family body.
+    pub body: Vec<u8>,
+}
+
+/// Why a [`Requester::request`] got no [`Reply`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestError {
+    /// No session is being served.
+    NoSession,
+    /// The family index was not accepted on the session.
+    UnknownFamily,
+    /// The request does not fit `max_body`; nothing was sent.
+    TooLarge,
+    /// No `RESPONSE` within the deadline; a late one is ignored.
+    Timeout,
+    /// The session ended before the `RESPONSE`.
+    SessionEnded,
+    /// The write failed.
+    Io(io::ErrorKind),
+}
+
+/// The live session's write half, shared by the serve loop and the requesting threads, so frames never interleave.
+struct Link {
+    stream: UnixStream,
+    max_body: u32,
+    accepted: Vec<u32>,
+    next_stream: u64,
+    next_request: u64,
+}
+
+#[derive(Default)]
+struct Shared {
+    link: std::sync::Mutex<Option<Link>>,
+    pending: std::sync::Mutex<std::collections::BTreeMap<u64, std::sync::mpsc::Sender<Reply>>>,
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The provider's handle for its host methods (`REQUEST`, SEAM-16 §3.19.5; OD-EXT-29 (a)): cloneable, usable from
+/// any thread while [`serve_session`] serves a session, and [`RequestError::NoSession`] otherwise.
+#[derive(Clone, Default)]
+pub struct Requester {
+    shared: std::sync::Arc<Shared>,
+}
+
+impl std::fmt::Debug for Requester {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Requester").finish_non_exhaustive()
+    }
+}
+
+impl Requester {
+    /// A handle with no session yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Calls host method `method` of the negotiated family `family` with `body` and waits up to `within` for its
+    /// `RESPONSE`. One unary request per call; calls from several threads run concurrently on their own streams.
+    ///
+    /// # Errors
+    /// [`RequestError`].
+    pub fn request(
+        &self,
+        family: u16,
+        method: u16,
+        body: &[u8],
+        within: Duration,
+    ) -> Result<Reply, RequestError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stream_id = {
+            let mut link = lock(&self.shared.link);
+            let l = link.as_mut().ok_or(RequestError::NoSession)?;
+            if !l.accepted.contains(&u32::from(family)) {
+                return Err(RequestError::UnknownFamily);
+            }
+            let request_id = l.next_request;
+            let header = Dispatch {
+                family: u32::from(family),
+                method: u32::from(method),
+                request_id,
+                deadline_ms: u32::try_from(within.as_millis()).unwrap_or(u32::MAX).max(1),
+                // a provider-opened request's correlation is its request number, never all zero (SEAM-16 §3.19.5)
+                correlation: u128::from(request_id).to_be_bytes().to_vec(),
+                trace: vec![0; 32],
+                body_total: body.len() as u64,
+                body: body.to_vec(),
+                extensions: Default::default(),
+            }
+            .encode_to_vec();
+            if header.len() > l.max_body as usize {
+                return Err(RequestError::TooLarge);
+            }
+            // provider-opened streams are even and never 0
+            let stream_id = l.next_stream;
+            l.next_stream = l.next_stream.saturating_add(2);
+            l.next_request = l.next_request.saturating_add(1);
+            lock(&self.shared.pending).insert(stream_id, tx);
+            if let Err(e) = write_frame(&mut l.stream, FrameType::Request, 0, stream_id, &header) {
+                lock(&self.shared.pending).remove(&stream_id);
+                return Err(RequestError::Io(e.kind()));
+            }
+            stream_id
+        };
+        match rx.recv_timeout(within) {
+            Ok(r) => Ok(r),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.shared.pending).remove(&stream_id);
+                Err(RequestError::Timeout)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(RequestError::SessionEnded),
+        }
+    }
+
+    fn attach(&self, stream: UnixStream, n: &Negotiated) {
+        *lock(&self.shared.link) = Some(Link {
+            stream,
+            max_body: n.max_body,
+            accepted: n.accepted.clone(),
+            next_stream: 2,
+            next_request: 1,
+        });
+    }
+
+    /// Ends the session's half: every waiting request gets [`RequestError::SessionEnded`].
+    fn detach(&self) {
+        *lock(&self.shared.link) = None;
+        lock(&self.shared.pending).clear();
+    }
+
+    fn write(&self, ty: FrameType, stream_id: u64, body: &[u8]) -> io::Result<()> {
+        let mut link = lock(&self.shared.link);
+        let l = link
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
+        write_frame(&mut l.stream, ty, 0, stream_id, body)
+    }
+
+    /// Hands a `RESPONSE` to its waiting request. `false` when the stream was never opened by this session.
+    fn deliver(&self, stream_id: u64, reply: Reply) -> bool {
+        if let Some(tx) = lock(&self.shared.pending).remove(&stream_id) {
+            // the requester may have given up a moment ago; the reply is then dropped
+            let _ = tx.send(reply);
+            return true;
+        }
+        // a late answer to a request that timed out is ignored; one for a stream never opened is a violation
+        lock(&self.shared.link)
+            .as_ref()
+            .is_some_and(|l| stream_id < l.next_stream)
+    }
+
+    fn protocol(&self, why: &str) -> ServeError {
+        let body = SessionError {
+            status: "protocol_violation".into(),
+            detail: why.chars().take(256).collect(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        let _ = self.write(FrameType::SessionError, 0, &body);
+        ServeError::Protocol(why.to_owned())
+    }
+}
+
+/// Serves one host session on `stream` for a provider with configuration and host methods (S4.22 S2b-2), with the
+/// host check and handshake of [`serve`]. It answers `DISPATCH` through `session.dispatch`, hands each `CONFIG_APPLY`
+/// to `session.config_apply`, and routes each `RESPONSE` to the [`Requester::request`] waiting on its stream;
+/// `requester` serves this session until it ends. Any other frame is a protocol violation.
+pub fn serve_session(
+    stream: &mut UnixStream,
+    hello: &ProviderHello,
+    host_uid: Option<u32>,
+    session: &mut impl Session,
+    requester: &Requester,
+) -> Result<ServeEnd, ServeError> {
+    serve_session_with_ns(stream, hello, host_uid, session, requester, || {
+        std::fs::metadata("/proc/self/ns/pid").map(|m| m.ino())
+    })
+}
+
+fn serve_session_with_ns(
+    stream: &mut UnixStream,
+    hello: &ProviderHello,
+    host_uid: Option<u32>,
+    session: &mut impl Session,
+    requester: &Requester,
+    ns_probe: impl FnOnce() -> io::Result<u64>,
+) -> Result<ServeEnd, ServeError> {
+    let n = match open_session(stream, hello, host_uid, ns_probe)? {
+        Ok(n) => n,
+        Err(end) => return Ok(end),
+    };
+    requester.attach(stream.try_clone().map_err(ServeError::Io)?, &n);
+    let r = session_loop(stream, &n, session, requester);
+    requester.detach();
+    r
+}
+
+fn session_loop(
+    stream: &mut UnixStream,
+    n: &Negotiated,
+    session: &mut impl Session,
+    requester: &Requester,
+) -> Result<ServeEnd, ServeError> {
     loop {
-        let (hdr, body) = match read_frame(stream, max_body) {
+        let (hdr, body) = match read_frame(stream, n.max_body) {
             Ok(x) => x,
             Err(ReadError::Eof) => return Ok(ServeEnd::HostClosed),
             Err(ReadError::Io(e)) => return Err(ServeError::Io(e)),
-            Err(ReadError::Frame(f)) => return Err(protocol(stream, &format!("bad frame: {f:?}"))),
+            Err(ReadError::Frame(f)) => {
+                return Err(requester.protocol(&format!("bad frame: {f:?}")));
+            }
         };
         match hdr.frame_type {
             FrameType::Shutdown => return Ok(ServeEnd::Shutdown),
@@ -230,55 +555,55 @@ fn serve_with_ns(
                 let e = SessionError::decode(body.as_slice()).unwrap_or_default();
                 return Ok(ServeEnd::HostError(bounded(&e.status)));
             }
-            // host-opened streams are odd; BODY_FOLLOWS and the other flags are not in the 0.17 increment
-            FrameType::Dispatch if hdr.stream_id % 2 == 1 && hdr.flags == 0 => {}
+            FrameType::Dispatch if hdr.stream_id % 2 == 1 && hdr.flags == 0 => {
+                let mut dispatch = |f: u16, m: u16, b: &[u8]| session.dispatch(f, m, b);
+                let result = answer_dispatch(&body, &n.accepted, n.max_body, &mut dispatch)
+                    .map_err(|why| requester.protocol(why))?;
+                requester
+                    .write(FrameType::DispatchResult, hdr.stream_id, &result)
+                    .map_err(ServeError::Io)?;
+            }
+            FrameType::ConfigApply if hdr.stream_id == 0 && hdr.flags == 0 => {
+                let c = proto::ConfigApply::decode(body.as_slice())
+                    .map_err(|_| requester.protocol("CONFIG_APPLY body does not decode"))?;
+                let family = u16::try_from(c.family)
+                    .ok()
+                    .filter(|_| n.accepted.contains(&c.family));
+                // configuration arrives only pinned to a generation, for a negotiated family (SEAM-16 §3.19.5)
+                let (Some(family), false, false) = (
+                    family,
+                    c.generation == 0,
+                    proto::has_critical(&c.extensions),
+                ) else {
+                    return Err(
+                        requester.protocol("CONFIG_APPLY family, generation or extensions invalid")
+                    );
+                };
+                session.config_apply(family, c.generation, &c.body);
+            }
+            FrameType::Response
+                if hdr.stream_id != 0 && hdr.stream_id % 2 == 0 && hdr.flags == 0 =>
+            {
+                let r = DispatchResult::decode(body.as_slice())
+                    .ok()
+                    .filter(|r| {
+                        r.body_total == r.body.len() as u64 && !proto::has_critical(&r.extensions)
+                    })
+                    .ok_or_else(|| requester.protocol("RESPONSE body invalid"))?;
+                let reply = Reply {
+                    status: bounded(&r.status),
+                    body: r.body,
+                };
+                if !requester.deliver(hdr.stream_id, reply) {
+                    return Err(
+                        requester.protocol("RESPONSE on a stream this provider never opened")
+                    );
+                }
+            }
             other => {
-                return Err(protocol(
-                    stream,
-                    &format!("{other:?} is not served in nvpv/1 0.17"),
-                ));
+                return Err(requester.protocol(&format!("{other:?} is not served on this session")));
             }
         }
-        let d = Dispatch::decode(body.as_slice())
-            .map_err(|e| protocol(stream, &format!("DISPATCH body: {e}")))?;
-        if d.body_total != d.body.len() as u64 || proto::has_critical(&d.extensions) {
-            return Err(protocol(
-                stream,
-                "DISPATCH body_total or extensions invalid",
-            ));
-        }
-        let (Ok(family), Ok(method)) = (u16::try_from(d.family), u16::try_from(d.method)) else {
-            return Err(protocol(stream, "family or method out of the u16 range"));
-        };
-        if !accepted.contains(&d.family) {
-            return Err(protocol(
-                stream,
-                "DISPATCH for a family the host did not accept",
-            ));
-        }
-        let (status, out) = match handler(family, method, &d.body) {
-            Ok(b) => (String::new(), b),
-            Err(code) => (code.to_owned(), Vec::new()),
-        };
-        let mut result = DispatchResult {
-            status,
-            body_total: out.len() as u64,
-            body: out,
-            extensions: Default::default(),
-        }
-        .encode_to_vec();
-        if result.len() > max_body as usize {
-            // an answer that cannot fit is reported, never truncated
-            result = DispatchResult {
-                status: "ERR_LIMIT_EXCEEDED".into(),
-                body_total: 0,
-                body: Vec::new(),
-                extensions: Default::default(),
-            }
-            .encode_to_vec();
-        }
-        write_frame(stream, FrameType::DispatchResult, 0, hdr.stream_id, &result)
-            .map_err(ServeError::Io)?;
     }
 }
 
@@ -290,7 +615,7 @@ mod tests {
     use std::time::Duration;
 
     use nv_stx_extension_api::provider_channel::host::{
-        FamilyRef, HostSession, ProviderExpectation, Timeouts,
+        FamilyRef, HostSession, Incoming, ProviderExpectation, Timeouts,
     };
 
     use super::*;
@@ -396,6 +721,136 @@ mod tests {
         drop(a);
         assert!(matches!(r, Ok(ServeEnd::Shutdown)), "{r:?}");
         assert!(h.join().unwrap());
+    }
+
+    /// What a [`Recorder`] was configured with: `(family, generation, body)` per `CONFIG_APPLY`.
+    type Applied = std::sync::Arc<std::sync::Mutex<Vec<(u16, u64, Vec<u8>)>>>;
+
+    /// A session that records what it is given and answers dispatches with `ERR_FEATURE_PLANNED`.
+    #[derive(Default)]
+    struct Recorder {
+        applied: Applied,
+    }
+
+    impl Session for Recorder {
+        fn dispatch(&mut self, _f: u16, _m: u16, _b: &[u8]) -> HandlerResult {
+            Err("ERR_FEATURE_PLANNED")
+        }
+        fn config_apply(&mut self, family: u16, generation: u64, body: &[u8]) {
+            self.applied
+                .lock()
+                .unwrap()
+                .push((family, generation, body.to_vec()));
+        }
+    }
+
+    /// S4.22 S2b-2 (SEAM-16 §3.19.5, OD-EXT-29 (a)): `CONFIG_APPLY` reaches the session with its generation; a
+    /// provider `REQUEST` for a declared host method reaches the host and its `RESPONSE` the requester; a method the
+    /// host does not declare is answered `ERR_UNSUPPORTED` and never reaches the host's handler (DENY), and the
+    /// session goes on. A host `CONFIG_APPLY` of generation 0 is refused before anything is sent.
+    #[test]
+    fn serve_session_carries_config_apply_and_host_methods() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let requester = Requester::new();
+        assert_eq!(
+            requester.request(0, 1, b"x", Duration::from_millis(10)),
+            Err(RequestError::NoSession)
+        );
+        let host = thread::spawn(move || {
+            let expect = ProviderExpectation {
+                admitted_digest: DIGEST,
+                families: vec![FamilyRef {
+                    id: FAMILY.into(),
+                    major: 1,
+                }],
+                peer_uid: None,
+            };
+            let mut s = HostSession::handshake(b, &expect, Timeouts::default()).unwrap();
+            let fam = s.family_index(FAMILY, 1).unwrap();
+            assert!(s.config_apply(fam, 0, b"zero").is_err());
+            s.config_apply(fam, 7, b"sinks").unwrap();
+            let mut served = Vec::new();
+            // two requests: method 1 (declared) and method 9 (not declared)
+            while served.len() < 2 {
+                match s
+                    .next_request(Duration::from_secs(5), Duration::from_secs(5), &[(fam, 1)])
+                    .unwrap()
+                {
+                    Incoming::Idle => {}
+                    Incoming::Request(r) => {
+                        assert_eq!((r.family, r.method), (fam, 1));
+                        let echo = [b"re:".as_slice(), &r.body].concat();
+                        served.push(r.method);
+                        s.respond(r, Ok(echo)).unwrap();
+                    }
+                    Incoming::Unsupported { method, .. } => served.push(method),
+                }
+            }
+            let _ = s.shutdown(Duration::from_secs(5));
+            served
+        });
+        let rec = Recorder::default();
+        let applied = std::sync::Arc::clone(&rec.applied);
+        let r2 = requester.clone();
+        let caller = thread::spawn(move || {
+            // wait for the session to be up
+            let mut tries = 0;
+            let ok = loop {
+                match r2.request(0, 1, b"status", Duration::from_secs(5)) {
+                    Err(RequestError::NoSession) if tries < 500 => {
+                        tries += 1;
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    other => break other,
+                }
+            };
+            let refused = r2.request(0, 9, b"other", Duration::from_secs(5));
+            (ok, refused)
+        });
+        let mut rec = rec;
+        let end = serve_session(&mut a, &hello(), None, &mut rec, &requester);
+        assert!(matches!(end, Ok(ServeEnd::Shutdown)), "{end:?}");
+        let (ok, refused) = caller.join().unwrap();
+        assert_eq!(
+            ok,
+            Ok(Reply {
+                status: String::new(),
+                body: b"re:status".to_vec()
+            })
+        );
+        assert_eq!(refused.unwrap().status, "ERR_UNSUPPORTED");
+        assert_eq!(host.join().unwrap(), vec![1, 9]);
+        assert_eq!(*applied.lock().unwrap(), vec![(0, 7, b"sinks".to_vec())]);
+        // the session ended: the requester has none
+        assert_eq!(
+            requester.request(0, 1, b"x", Duration::from_millis(10)),
+            Err(RequestError::NoSession)
+        );
+    }
+
+    /// DENY: plain [`serve`] (no configuration, no host methods) still refuses `CONFIG_APPLY` as a protocol violation.
+    #[test]
+    fn plain_serve_refuses_config_apply() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let host = thread::spawn(move || {
+            let expect = ProviderExpectation {
+                admitted_digest: DIGEST,
+                families: vec![FamilyRef {
+                    id: FAMILY.into(),
+                    major: 1,
+                }],
+                peer_uid: None,
+            };
+            let mut s = HostSession::handshake(b, &expect, Timeouts::default()).unwrap();
+            s.config_apply(0, 1, b"x").unwrap();
+            // the provider answers SESSION_ERROR and closes
+            s.next_request(Duration::from_secs(5), Duration::from_secs(5), &[])
+                .is_err()
+        });
+        let r = serve(&mut a, &hello(), None, echo);
+        assert!(matches!(r, Err(ServeError::Protocol(_))), "{r:?}");
+        drop(a);
+        assert!(host.join().unwrap());
     }
 
     /// PRESERVE (real probe): `serve` itself, in the namespace this test runs in. In the initial namespace the

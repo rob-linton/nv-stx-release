@@ -7,26 +7,32 @@
 //! serves the one listener its socket unit passes, [`FD_NAME`] `nvpv` (`nv-stx-provider@cp-006.socket`,
 //! `providers/cp-006/nvpv.sock`, SEAM-12 0x0062). Its host is nv-stx-agent (owner ruling Q11, nv-stx6's C1): the agent
 //! connects to that socket, and the agent's account ([`ENV_HOST_UID`]) is the only peer served there. CP-006 has no
-//! management-handler socket (Q11), and it never connects to a data service (nv-stx6's C2): this crate dials nothing.
+//! management-handler socket (Q11), and it never connects to a data service (nv-stx6's C2): its only dials are the
+//! OTLP exports of [`crate::export`], each under its sink's E-10 egress grant.
 //!
-//! The family `nv-stx.telemetry-export.v1` (ruling Q1; CP-020 keeps `nv-stx.telemetry.v1`) names three methods, all
-//! later slices: [`METHOD_METRICS_SNAPSHOT`] (1, S2b), [`METHOD_AUDIT_BATCHES`] (2, S4) and [`METHOD_AUDIT_ACK`] (3, S4;
-//! nv-stx6's C3). Until then every `DISPATCH` is answered [`NO_METHOD_STATUS`], whatever its method or body.
+//! The family `nv-stx.telemetry-export.v1` (ruling Q1; CP-020 keeps `nv-stx.telemetry.v1`) names three host methods:
+//! [`METHOD_METRICS_SNAPSHOT`] (1, called by the export thread since S2b-2), [`METHOD_AUDIT_BATCHES`] (2, S4) and
+//! [`METHOD_AUDIT_ACK`] (3, S4; nv-stx6's C3). The host dispatches no method to CP-006, so every `DISPATCH` is answered
+//! [`NO_METHOD_STATUS`], whatever its method or body. The session takes `CONFIG_APPLY` (S2b-2) into the exporter.
 
 use std::fmt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nv_stx_provider_sdk::nvpv::{self, HandlerResult, ProviderHello, ServeEnd};
+use nv_stx_provider_sdk::nvpv::{self, HandlerResult, ProviderHello, Requester, ServeEnd, Session};
+
+use crate::export::{ApplyOutcome, Exporter};
 
 /// The one family CP-006 offers: `(id, major, minor)` (SEAM-18 owner ruling Q1; SEAM-16 §3.19 family registry, the
 /// row nv-stx6 holds for the docs PR, Q11).
 pub const FAMILY: (&str, u32, u32) = ("nv-stx.telemetry-export.v1", 1, 0);
 
-/// `metrics_snapshot` (ruling Q1): the node's system-scope series for the exporter. S2b; answered
-/// [`NO_METHOD_STATUS`] until then.
-pub const METHOD_METRICS_SNAPSHOT: u16 = 1;
+/// `metrics_snapshot` (ruling Q1): the host method the export thread calls with `REQUEST` for the node's system-scope
+/// series (S2b-2; `nv_stx_telemetry::export::channel::METHOD_METRICS_SNAPSHOT`). A `DISPATCH` of it is
+/// [`NO_METHOD_STATUS`].
+pub const METHOD_METRICS_SNAPSHOT: u16 = nv_stx_telemetry::export::channel::METHOD_METRICS_SNAPSHOT;
 
 /// `audit_batches` (ruling Q1; nv-stx6's C4): unary, an `AuditPosition` cursor and a maximum count in, the exact
 /// stored batch bytes out. S4; answered [`NO_METHOD_STATUS`] until then.
@@ -159,8 +165,9 @@ fn parse_decimal(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// The S2a handler: no method of `nv-stx.telemetry-export.v1` is built yet, so every `DISPATCH` answers
-/// [`NO_METHOD_STATUS`] (never `ERR_UNSUPPORTED` or `ERR_FEATURE_DISABLED`), and nothing is read from its body.
+/// The `DISPATCH` handler: the family's methods are host methods the provider calls (`REQUEST`, S2b-2:
+/// `metrics_snapshot`) or later slices (S4), so every `DISPATCH` answers [`NO_METHOD_STATUS`] (never `ERR_UNSUPPORTED`
+/// or `ERR_FEATURE_DISABLED`), and nothing is read from its body.
 ///
 /// # Errors
 /// Always [`NO_METHOD_STATUS`].
@@ -168,12 +175,79 @@ pub fn handle(_family: u16, _method: u16, _body: &[u8]) -> HandlerResult {
     Err(NO_METHOD_STATUS)
 }
 
-/// Serves `nvpv/1` sessions on `listener`, one connection at a time, until `stop` is set. Each accepted stream gets
-/// [`nvpv::serve`] with this configuration's `HELLO`, the agent's uid and [`handle`]; when a session ends the loop
-/// waits for the next connection. A refused session (another account, a protocol error) is logged and the loop goes
-/// on. `stop` is checked before and after every accept, so a caller sets it and then connects once to wake the loop.
-/// Returns the number of sessions it ran.
+/// What one provider process shares between its sessions and its export thread (S4.22 S2b-2): the exporter state the
+/// agent's `CONFIG_APPLY` sets, and the requester the export thread calls `metrics_snapshot` through.
+#[derive(Clone, Debug, Default)]
+pub struct Runtime {
+    /// The exporter state.
+    pub exporter: Arc<Mutex<Exporter>>,
+    /// The host-method handle of the session being served.
+    pub requester: Requester,
+}
+
+/// One session's view of the [`Runtime`]: dispatches answer [`handle`]; `CONFIG_APPLY` goes to the exporter.
+struct ExportSession<'a> {
+    rt: &'a Runtime,
+}
+
+impl Session for ExportSession<'_> {
+    fn dispatch(&mut self, family: u16, method: u16, body: &[u8]) -> HandlerResult {
+        handle(family, method, body)
+    }
+
+    fn config_apply(&mut self, family: u16, generation: u64, body: &[u8]) {
+        if family != crate::export::FAMILY_INDEX {
+            tracing::warn!(
+                provider = "cp-006",
+                family,
+                "CONFIG_APPLY for another family: ignored"
+            );
+            return;
+        }
+        let outcome = self
+            .rt
+            .exporter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(generation, body);
+        match outcome {
+            ApplyOutcome::Applied { sinks } => {
+                tracing::info!(
+                    provider = "cp-006",
+                    generation,
+                    sinks,
+                    "export configuration applied"
+                );
+            }
+            ApplyOutcome::Unchanged => {}
+            other => tracing::warn!(
+                provider = "cp-006",
+                generation,
+                outcome = ?other,
+                "export configuration refused; the previous one stays"
+            ),
+        }
+    }
+}
+
+/// Serves `nvpv/1` sessions on `listener`, one connection at a time, until `stop` is set, with a fresh [`Runtime`]
+/// that no export thread reads (see [`serve_listener_with`]). Returns the number of sessions it ran.
 pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &AtomicBool) -> u64 {
+    serve_listener_with(listener, cfg, stop, &Runtime::default())
+}
+
+/// Serves `nvpv/1` sessions on `listener`, one connection at a time, until `stop` is set. Each accepted stream gets
+/// [`nvpv::serve_session`] with this configuration's `HELLO`, the agent's uid, [`handle`] for dispatches, `rt`'s
+/// exporter for `CONFIG_APPLY` and `rt`'s requester for the host methods; when a session ends the loop waits for the
+/// next connection. A refused session (another account, a protocol error) is logged and the loop goes on. `stop` is
+/// checked before and after every accept, so a caller sets it and then connects once to wake the loop. Returns the
+/// number of sessions it ran.
+pub fn serve_listener_with(
+    listener: &UnixListener,
+    cfg: &ProviderConfig,
+    stop: &AtomicBool,
+    rt: &Runtime,
+) -> u64 {
     let mut sessions = 0u64;
     while !stop.load(Ordering::SeqCst) {
         let mut stream = match listener.accept() {
@@ -189,18 +263,30 @@ pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &Atom
             break;
         }
         sessions = sessions.saturating_add(1);
-        serve_one(&mut stream, cfg);
+        serve_one_with(&mut stream, cfg, rt);
     }
     sessions
 }
 
-/// Serves one `nvpv/1` session on an accepted `stream` (the body of [`serve_listener`]'s loop): this
-/// configuration's `HELLO`, the agent's uid and [`handle`]. The end, or the refusal, is logged.
+/// Serves one `nvpv/1` session on an accepted `stream` with a fresh [`Runtime`] (see [`serve_one_with`]).
 pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
+    serve_one_with(stream, cfg, &Runtime::default());
+}
+
+/// Serves one `nvpv/1` session on an accepted `stream` (the body of [`serve_listener_with`]'s loop): this
+/// configuration's `HELLO`, the agent's uid, [`handle`], and `rt`. The end, or the refusal, is logged.
+pub fn serve_one_with(stream: &mut UnixStream, cfg: &ProviderConfig, rt: &Runtime) {
+    let mut session = ExportSession { rt };
     // SEAM-16 INV-EXT-85: serve reads SO_PEERCRED only in the initial pid namespace and refuses another account before
     // sending anything
     // SEAM-16 INV-EXT-80: on CP-006's nvpv.sock only its host, nv-stx-agent (ruling Q11), is served
-    match nvpv::serve(stream, &cfg.hello(), Some(cfg.host_uid), handle) {
+    match nvpv::serve_session(
+        stream,
+        &cfg.hello(),
+        Some(cfg.host_uid),
+        &mut session,
+        &rt.requester,
+    ) {
         Ok(end) => {
             let end = match end {
                 ServeEnd::Shutdown => "shutdown",

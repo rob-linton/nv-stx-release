@@ -20,6 +20,10 @@ use rustls::{ServerConfig, ServerConnection};
 
 use super::*;
 
+// S4.7: `s3 identity-mappings`, a child of this module so it reuses the TLS server and the credentials file
+#[path = "identity_tests.rs"]
+mod identity_tests;
+
 /// AWS's documented example credential (the SigV4 test suite's), never a real one.
 const AKID: &str = "AKIDEXAMPLE";
 const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
