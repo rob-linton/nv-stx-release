@@ -154,6 +154,10 @@ pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod destination_grant;
+// S4.7 (WP-D3-07 task 2): the namespace identity-mapping operations after admission (SEAM-08 tag 12, CP-019's
+// identity_admin)
+#[cfg(feature = "data-path")]
+pub(crate) mod identity_mapping;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
 #[cfg(feature = "data-path")]
 pub(crate) mod spans;

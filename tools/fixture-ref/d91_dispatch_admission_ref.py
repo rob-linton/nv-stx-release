@@ -148,10 +148,11 @@ BUCKET_NAME = b"new-bucket"
 
 
 OP_CREATE_PRINCIPAL = 55                                         # S1.14 task 3 (pilot): CreateTenantPrincipal
+OP_PUT_IDENTITY_MAPPING, OP_LIST_IDENTITY_MAPPINGS = 63, 66      # S4.7 (pilot): two of the identity-mapping operations
 
 
 def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY, bucket=None,
-                 create_principal=False):
+                 create_principal=False, identity=False):
     # Bucket ops PR2b: a kind 13 BucketAdmin token; its body binds BucketAdminBinding v1 (SEAM-14 block 0x1403):
     # NamespaceScope, target Create { name } (tag 1, bytes16) or, with `bucket` (PR2c), Delete { bucket } (tag 2,
     # BucketId), operation, worker, policy
@@ -162,7 +163,9 @@ def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINC
     header += instance_ref(0x28, 3) + DEVICE                     # holder: instance, device context digest
     header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
     binding = u16(0x1403) + u16(1) + TENANT + ns
-    if create_principal:
+    if identity:
+        binding += u8(4)                                         # S4.7: target IdentityAdmin (no payload)
+    elif create_principal:
         binding += u8(3)                                         # S1.14 task 3: target CreatePrincipal (no payload)
     elif bucket is None:
         binding += u8(1) + u16(len(name)) + name
@@ -231,6 +234,10 @@ def render():
         "token-principal-create-b=" + bucket_token(ns=NS_B, op=OP_CREATE_PRINCIPAL, create_principal=True).hex(),
         "token-principal-create-a-principal-other="
         + bucket_token(op=OP_CREATE_PRINCIPAL, create_principal=True, principal=PRINCIPAL_OTHER).hex(),
+        # S4.7 (pilot): A's (and B's) PutIdentityMapping token and A's ListIdentityMappings token, target IdentityAdmin
+        "token-identity-put-a=" + bucket_token(op=OP_PUT_IDENTITY_MAPPING, identity=True).hex(),
+        "token-identity-put-b=" + bucket_token(ns=NS_B, op=OP_PUT_IDENTITY_MAPPING, identity=True).hex(),
+        "token-identity-list-a=" + bucket_token(op=OP_LIST_IDENTITY_MAPPINGS, identity=True).hex(),
         # B3 (SEAM-02 §3.13): A's ObjectRead GET of the current version, unresolved (all-zero generation), range
         # [0, 2^64 - 1); and an ObjectDelete token carrying the same zero generation (S6.23 D2-3: the blind DELETE's
         # withdraw-only token; every other non-ObjectRead decoder refuses it)
