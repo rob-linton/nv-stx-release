@@ -871,28 +871,103 @@ fn ct_auz_04_a_refused_match_costs_what_a_wrong_password_costs() {
     );
 }
 
+/// The SEAM-14 INV-AUZ-41 noise bound on unknown-login / known-wrong-password time.
+const TIMING_BOUND: std::ops::RangeInclusive<f64> = 0.5..=2.0;
+
+/// Pairs measured by [`timing_ratio`].
+const TIMING_PAIRS: usize = 21;
+
+/// The median, over [`TIMING_PAIRS`] interleaved pairs, of `unknown`'s time over `known`'s. Each pair runs the two
+/// back to back, in alternating order, so load on a shared builder lands on both halves of a pair alike (5 unknown
+/// samples followed by 5 known ones once read 2.04 under load); the median of the per-pair ratios ignores the pairs a
+/// burst still skews.
+fn timing_ratio(mut unknown: impl FnMut(), mut known: impl FnMut()) -> f64 {
+    fn time(f: &mut dyn FnMut()) -> f64 {
+        let s = Instant::now();
+        f();
+        s.elapsed().as_secs_f64()
+    }
+    // one warm-up of each, unmeasured
+    unknown();
+    known();
+    let mut ratios: Vec<f64> = (0..TIMING_PAIRS)
+        .map(|i| {
+            let (u, k) = if i % 2 == 0 {
+                let u = time(&mut unknown);
+                (u, time(&mut known))
+            } else {
+                let k = time(&mut known);
+                (time(&mut unknown), k)
+            };
+            u / k
+        })
+        .collect();
+    ratios.sort_by(f64::total_cmp);
+    ratios[TIMING_PAIRS / 2]
+}
+
 #[test]
 fn ct_auz_04_unknown_login_timing_matches_a_known_wrong_password() {
     let (auth, realm, _) = fixture();
     let wrong = SecretBytes::submitted(b"not the password at all");
-    let median = |who: &str| {
-        let n = LoginName::new(who).unwrap();
-        let mut t: Vec<f64> = (0..5)
-            .map(|_| {
-                let s = Instant::now();
-                let _ = auth.verify(realm, &n, &wrong);
-                s.elapsed().as_secs_f64()
-            })
-            .collect();
-        t.sort_by(f64::total_cmp);
-        t[2]
-    };
-    let (unknown, known) = (median("nobody-here"), median("alice"));
-    let ratio = unknown / known;
+    let (nobody, alice) = (
+        LoginName::new("nobody-here").unwrap(),
+        LoginName::new("alice").unwrap(),
+    );
+    let ratio = timing_ratio(
+        || {
+            let _ = auth.verify(realm, &nobody, &wrong);
+        },
+        || {
+            let _ = auth.verify(realm, &alice, &wrong);
+        },
+    );
     // SEAM-14 INV-AUZ-41: within the noise bound; the counted single computation above is the exact proof
     assert!(
-        (0.5..=2.0).contains(&ratio),
-        "unknown {unknown:.4}s vs known {known:.4}s"
+        TIMING_BOUND.contains(&ratio),
+        "median unknown/known ratio {ratio:.3} over {TIMING_PAIRS} interleaved pairs"
+    );
+}
+
+/// The timing oracle is not blind (DENY both ways): an unknown-login path that answers without the hash (the leak
+/// INV-AUZ-41 forbids), and one that takes the hash plus a delay of two more, each fall outside the bound, measured
+/// exactly as the real comparison is.
+#[test]
+fn ct_auz_04_the_timing_check_refuses_an_unknown_login_path_that_differs() {
+    let (auth, realm, _) = fixture();
+    let wrong = SecretBytes::submitted(b"not the password at all");
+    let (nobody, alice) = (
+        LoginName::new("nobody-here").unwrap(),
+        LoginName::new("alice").unwrap(),
+    );
+    // DENY: no hash on the unknown path (a lookup miss answered at once)
+    let fast = timing_ratio(
+        || {
+            let _ = LoginName::new("nobody-here");
+        },
+        || {
+            let _ = auth.verify(realm, &alice, &wrong);
+        },
+    );
+    assert!(
+        !TIMING_BOUND.contains(&fast),
+        "an unknown path without the hash passed: ratio {fast:.3}"
+    );
+    // DENY: the real unknown path plus a deliberate delay of twice its own measured time, so the added delay grows
+    // with the builder's load exactly as the hash does and the ratio stays near 3 at any load (review M1)
+    let slow = timing_ratio(
+        || {
+            let s = Instant::now();
+            let _ = auth.verify(realm, &nobody, &wrong);
+            std::thread::sleep(s.elapsed() * 2);
+        },
+        || {
+            let _ = auth.verify(realm, &alice, &wrong);
+        },
+    );
+    assert!(
+        !TIMING_BOUND.contains(&slow),
+        "an unknown path with an added delay passed: ratio {slow:.3}"
     );
 }
 

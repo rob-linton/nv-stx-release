@@ -1004,6 +1004,68 @@ fn a_segment_whose_every_record_is_dead_is_reclaimed_and_its_bytes_return() {
     assert_eq!(read_all(&st, &sc, &r3[0]), b);
 }
 
+/// The reclaim scan's "not clean" is per pass, never a permanent mark (XO question of 11 Nov 2026, from run 15c's
+/// "a scanned segment is not clean; it is never reclaimed" warnings on main). A segment scanned while a group-commit
+/// write is still landing (record 2's bytes not yet on disk, record 3's already written past them) is reported not
+/// clean on that pass and lists only the records before the gap; once the write lands, the next scan reports it clean
+/// with every record, and the dead set naming them all unlinks it (no persistent state: `scan_blocking` re-reads
+/// every segment on every call, and the reclaimer rescans on every tick).
+#[test]
+fn a_segment_scanned_mid_write_is_clean_on_a_later_scan_and_is_then_reclaimed() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let rc = scope(&OWNER, StoreOps::RECLAIM);
+    let rd = scope(&OWNER, StoreOps::READ);
+    let tlvs = [profile_context()];
+    let (a, b, c) = (pattern(51, 5_000), pattern(52, 9_000), pattern(53, 7_000));
+    let w = [
+        record(1, OWNER.security_domain_id, &a, &tlvs),
+        record(2, OWNER.security_domain_id, &b, &tlvs),
+        record(3, OWNER.security_domain_id, &c, &tlvs),
+    ];
+    let receipts = block_on(st.write_records(&sc, batch(&w))).unwrap();
+    assert_eq!(segments(&pool), 1);
+    let seg = SegmentRef::of(&receipts[0]);
+    let (r2, r3) = (&receipts[1], &receipts[2]);
+    assert_eq!(r2.locator.segment_id, r3.locator.segment_id);
+    assert!(r2.locator.offset < r3.locator.offset);
+
+    // record 2 still in flight: its span is zeros on disk while record 3 lies beyond it
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r2.locator.segment_id));
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let span = usize::try_from(r3.locator.offset - r2.locator.offset).unwrap();
+    let mut landed = vec![0u8; span];
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.read_exact(&mut landed).unwrap();
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.write_all(&vec![0u8; span]).unwrap();
+    let mid = block_on(st.scan_segments(&rd)).unwrap();
+    assert_eq!(mid.len(), 1);
+    assert!(
+        !mid[0].clean,
+        "a write still landing leaves this pass not clean"
+    );
+    let ids: Vec<RecordId> = mid[0].records.iter().map(|r| r.record_id).collect();
+    assert_eq!(ids, vec![rid(1)]);
+
+    // the write lands: the next pass is clean with every record, and the segment is reclaimed
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.write_all(&landed).unwrap();
+    drop(f);
+    let later = block_on(st.scan_segments(&rd)).unwrap();
+    assert_eq!(later.len(), 1);
+    assert!(later[0].clean, "the same segment is clean on the next scan");
+    let ids: Vec<RecordId> = later[0].records.iter().map(|r| r.record_id).collect();
+    assert_eq!(ids, vec![rid(1), rid(2), rid(3)]);
+    block_on(st.reclaim_dead_segment(&rc, seg, &[rid(1), rid(2), rid(3)])).unwrap();
+    assert_eq!(segments(&pool), 0);
+}
+
 /// WP-D0-13 task 6, the lane race: a record appended to the segment after the caller's scan (the lane was still
 /// writing it) is seen by the store's re-read, after it ended the lane, so the segment is kept and that record still
 /// reads back; the ended lane takes no further record, and the next write goes to a fresh segment and succeeds.

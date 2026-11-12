@@ -301,6 +301,52 @@ mod tests {
         }
     }
 
+    /// SEAM-17 §3.2 "MGT operation codes": a registry row's `audit_code` names one operation, so no two rows share
+    /// one. The single sharing §3.2 records is row 4, `package.upload`: the upload route and its session routes
+    /// (chunks, `complete`, `DELETE` of a session). A code is never 0, never 1 (`unrouted`, no compiled row) and never
+    /// 7 (retired). (Main had 25 on both the console's `administrators.role_change` and the plugin-installation row;
+    /// the row moved to 73, SEAM-17 owner ruling, 10 November 2026.)
+    #[test]
+    fn every_audit_code_names_one_operation() {
+        const UPLOAD_FAMILY: u16 = 4;
+        const LOGIN_FAMILY: u16 = 8;
+        let mut by_code: std::collections::BTreeMap<u16, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for r in ROUTES {
+            if let Some(code) = r.audit_code {
+                assert!(!matches!(code, 0 | 1 | 7), "reserved audit_code: {r:?}");
+                by_code.entry(code).or_default().push(r.operation.0);
+            }
+        }
+        assert!(by_code.len() > 1, "the registry assigns audit codes");
+        for (code, ops) in &by_code {
+            if *code == UPLOAD_FAMILY {
+                assert!(
+                    ops.iter()
+                        .all(|o| o.starts_with("system.plugin_packages.uploads.")),
+                    "code 4 is package.upload's alone: {ops:?}"
+                );
+            } else if *code == LOGIN_FAMILY {
+                // per the SEAM-17 owner ruling (nv-stx3): 8 covers the two routes that create a session
+                let mut sorted = ops.clone();
+                sorted.sort_unstable();
+                assert_eq!(
+                    sorted,
+                    ["auth.challenges.complete", "auth.sessions.create"],
+                    "code 8 is the login family's alone"
+                );
+            } else {
+                assert_eq!(ops.len(), 1, "audit_code {code} is shared: {ops:?}");
+            }
+        }
+        // the plugin-installation row holds 73, its code since 25 was found taken
+        let install = ROUTES
+            .iter()
+            .find(|r| r.operation.0 == "system.plugin_installations.create")
+            .expect("the plugin-installation row");
+        assert_eq!(install.audit_code, Some(73));
+    }
+
     #[test]
     fn resolve_finds_known_rows_and_nothing_else() {
         let (r, ps) = resolve("GET", "/v1/system/console-bindings/cb_x").unwrap();

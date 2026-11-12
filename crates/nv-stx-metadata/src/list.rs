@@ -429,17 +429,69 @@ pub fn index_search_fingerprint_input(prefix: &[u8], content_type: &str) -> Vec<
     v
 }
 
-/// The IndexEntry `0x50` range of one value of the built-in `content_type` index of one bucket under one namespace
-/// (S4.2 (d)): `H` = family header + bucket + `field_id` 1 + the typed utf8 value. Entries follow as `esc(key) ‖
-/// generation`, so one value's entries are one range in key order and a key prefix narrows it (INV-MD-07: every bound
-/// extends `H`, built from the admitted scope and bucket only).
+/// The canonical query a kind-6 cursor of a size-range search is bound to (S4.2 (h)): `"search.v1"`, the filter code
+/// `0x03` (`KeyPrefix` and `size` range), the u16-length-prefixed prefix, then the inclusive bounds as big-endian u64
+/// (an absent `min` is 0, an absent `max` is `u64::MAX`). A cursor of another search never opens a size search.
+#[must_use]
+pub fn size_search_fingerprint_input(prefix: &[u8], min: u64, max: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(prefix.len().saturating_add(28));
+    v.extend_from_slice(b"search.v1");
+    v.push(0x03);
+    // at most 1,024 bytes (the broker request's shape check)
+    let n = u16::try_from(prefix.len()).unwrap_or(u16::MAX);
+    v.extend_from_slice(&n.to_be_bytes());
+    v.extend_from_slice(prefix);
+    v.extend_from_slice(&min.to_be_bytes());
+    v.extend_from_slice(&max.to_be_bytes());
+    v
+}
+
+/// What one [`IndexScan`] covers past its header `H`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IndexSpan {
+    /// One value: `H` holds it, and a key prefix narrows the range.
+    Exact,
+    /// The u64 values `min..=max`: `H` ends at the field, every entry carries its typed u64 (`0x03` + 8 bytes).
+    /// `start` = `H ‖ typed(min)`, `last` = `H ‖ typed(max)`, both from the codec.
+    U64Range {
+        min: u64,
+        max: u64,
+        start: Vec<u8>,
+        last: Vec<u8>,
+    },
+}
+
+/// The IndexEntry `0x50` range of one built-in index of one bucket under one namespace. For the `content_type` index
+/// (S4.2 (d)) it is one value: `H` = family header + bucket + `field_id` 1 + the typed utf8 value, and entries follow as
+/// `esc(key) ‖ generation`, so one value's entries are one range in key order and a key prefix narrows it. For the
+/// `size` index (S4.2 (h)) it is a range of values: `H` = family header + bucket + `field_id` 2, and entries follow as
+/// `0x03 ‖ be64(size) ‖ esc(key) ‖ generation`, so `min..=max` is one range in (size, key) order; a key prefix does not
+/// narrow it, and the caller keeps only the entries whose key starts with it. INV-MD-07: every bound extends `H`, built
+/// from the admitted scope and bucket only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexScan {
     family: Vec<u8>,
     h: Vec<u8>,
+    span: IndexSpan,
 }
 
 impl IndexScan {
+    fn header(
+        ns: &NamespaceScope,
+        bucket: &BucketId,
+        field_id: u32,
+    ) -> Result<(Vec<u8>, KeyBuf), MdError> {
+        // SEAM-03 INV-MD-06: the one typed key builder; the header is the scope's, never a request field
+        let mut k = KeyBuf::namespace(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            crate::authority::FAMILY_INDEX_ENTRY,
+        )?;
+        let family = k.as_bytes().to_vec();
+        k.id(bucket.as_bytes())?.u32(field_id);
+        Ok((family, k))
+    }
+
     /// The entries of `content_type` in `bucket`'s built-in content-type index under `ns`.
     ///
     /// # Errors
@@ -449,34 +501,67 @@ impl IndexScan {
         bucket: &BucketId,
         content_type: &str,
     ) -> Result<Self, MdError> {
-        // SEAM-03 INV-MD-06: the one typed key builder; the header is the scope's, never a request field
-        let mut k = KeyBuf::namespace(
-            ns.tenant.as_bytes(),
-            ns.namespace.as_bytes(),
-            crate::authority::FAMILY_INDEX_ENTRY,
-        )?;
-        let family = k.as_bytes().to_vec();
-        k.id(bucket.as_bytes())?
-            .u32(crate::records::index::FIELD_CONTENT_TYPE)
-            .typed(key::TypedValue::Str(content_type))?;
+        let (family, mut k) = Self::header(ns, bucket, crate::records::index::FIELD_CONTENT_TYPE)?;
+        k.typed(key::TypedValue::Str(content_type))?;
         Ok(Self {
             family,
             h: k.as_bytes().to_vec(),
+            span: IndexSpan::Exact,
         })
     }
 
-    /// The entries whose object key starts with `prefix` (every entry of the value for an empty prefix).
+    /// The entries of sizes `min..=max` (inclusive) in `bucket`'s built-in size index under `ns` (S4.2 (h)).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero ID; `ERR_INTERNAL` for `min > max` (the request's shape check refuses it first).
+    pub fn size_range(
+        ns: &NamespaceScope,
+        bucket: &BucketId,
+        min: u64,
+        max: u64,
+    ) -> Result<Self, MdError> {
+        if min > max {
+            return Err(MdError::builder(err::ERR_INTERNAL).build());
+        }
+        let (family, k) = Self::header(ns, bucket, crate::records::index::FIELD_SIZE)?;
+        let at = |v: u64| -> Result<Vec<u8>, MdError> {
+            let mut b = k.clone();
+            b.typed(key::TypedValue::U64(v))?;
+            Ok(b.as_bytes().to_vec())
+        };
+        Ok(Self {
+            family,
+            h: k.as_bytes().to_vec(),
+            span: IndexSpan::U64Range {
+                min,
+                max,
+                start: at(min)?,
+                last: at(max)?,
+            },
+        })
+    }
+
+    /// The entries to scan: for one value, those whose object key starts with `prefix` (every entry of the value for an
+    /// empty prefix); for a size range, every entry of the range (the prefix is the caller's per-entry filter).
     ///
     /// # Errors
     /// `MD_KEY_MALFORMED` from the codec.
     pub fn range(&self, prefix: &[u8]) -> Result<KeyRange, MdError> {
-        Ok(key::prefix_range(&self.h, prefix)?)
+        match &self.span {
+            IndexSpan::Exact => Ok(key::prefix_range(&self.h, prefix)?),
+            IndexSpan::U64Range { start, last, .. } => Ok(KeyRange {
+                start: start.clone(),
+                // every entry of size `max` sorts below strinc(H ‖ 0x03 ‖ be64(max))
+                end: key::strinc(last)?,
+            }),
+        }
     }
 
     /// The object key and generation of the scanned entry key `raw`.
     ///
     /// # Errors
-    /// `MD_VALUE_MALFORMED` for a key outside `H` or not an entry key (a scan never returns one: a store fault).
+    /// `MD_VALUE_MALFORMED` for a key outside `H`, a size outside the range, or not an entry key (a scan never returns
+    /// one: a store fault).
     pub fn entry_of(
         &self,
         raw: &[u8],
@@ -484,6 +569,15 @@ impl IndexScan {
         // SEAM-03 INV-MD-07: a scanned key outside the requested bucket and value is a fault, never a hit
         let rest = raw.strip_prefix(self.h.as_slice()).ok_or_else(malformed)?;
         let mut r = key::tail_reader(rest);
+        if let IndexSpan::U64Range { min, max, .. } = &self.span {
+            if r.byte().map_err(|_| malformed())? != 0x03 {
+                return Err(malformed());
+            }
+            let v = r.u64().map_err(|_| malformed())?;
+            if v < *min || v > *max {
+                return Err(malformed());
+            }
+        }
         let k = r.esc().map_err(|_| malformed())?;
         let g = r.id().map_err(|_| malformed())?;
         r.finish().map_err(|_| malformed())?;

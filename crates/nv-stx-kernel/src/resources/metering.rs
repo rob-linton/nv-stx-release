@@ -6,10 +6,21 @@
 //! (`metering_enabled = false`, the default until CP-023 is installed: SEAM-25 §3.22.4, the DEV-0 row) nothing is
 //! captured and the caller reads nothing for it.
 //!
-//! Not here yet: writing the evidence as a `metering.evidence` outbox event in the same transaction (no outbox write
-//! exists on `GuardedTxn`), and `effective_ms`/`time_quality` (trusted time, SEAM-06).
+//! The kernel captures values only and links no billing crate (SEAM-25 owner ruling STOP-2, nv-stx3, 9 November 2026:
+//! an unconditional kernel → `nv-stx-billing` edge would put billing in the kms and agent graphs, INV-BIL-18):
+//! `nv-stx-object-io` encodes the captured delta as a SEAM-25 `MeteringEvidence` and emits it in the publication
+//! transaction's own outbox write.
+//!
+//! Time (SEAM-25 owner ruling STOP-1, nv-stx3, 9 November 2026): storage holds no SEAM-06 `TrustedTime`, so
+//! `effective_ms` is the publication's `committed_at_ns / 1_000_000` and `time_quality` is
+//! [`TIME_QUALITY_UNQUALIFIED`]; intake keeps such intervals `Closing` and finalization refuses them (SEAM-25 §6).
 
 use nv_stx_types::id::{BucketId, CommitId, PrincipalId};
+
+/// SEAM-06 `TimeQuality::Unqualified` (wire code 2): no qualified time was available.
+pub const TIME_QUALITY_UNQUALIFIED: u32 = 2;
+/// Nanoseconds per millisecond.
+const NS_PER_MS: i64 = 1_000_000;
 
 /// `metering_enabled` (SEAM-25 §3.22.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,9 +36,10 @@ pub enum Metering {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum LifecycleTransition {
-    /// A version published by PUT where no version of the key existed.
+    /// A version published by PUT that replaces none: the key had no head, or a versioning-enabled bucket keeps the old
+    /// version as noncurrent (SEAM-25 §3.8: `+L`, versions `+1`).
     VersionPublished = 1,
-    /// A null-version overwrite in an unversioned bucket.
+    /// A null-version overwrite in an unversioned bucket (`+L_new − L_old`, versions `0`).
     NullVersionOverwrite = 2,
 }
 
@@ -45,7 +57,7 @@ pub struct LevelDelta {
     pub delta: i64,
 }
 
-/// SEAM-25 §3.8 `LifecycleDelta`, without the trusted time fields.
+/// SEAM-25 §3.8 `LifecycleDelta`, as the kernel captures it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LifecycleDelta {
     /// The bucket.
@@ -58,6 +70,10 @@ pub struct LifecycleDelta {
     pub transition: LifecycleTransition,
     /// At most two entries; a zero change is left out.
     pub deltas: Vec<LevelDelta>,
+    /// When the transition took effect: the publication's `committed_at_ns / 1_000_000` (owner ruling STOP-1).
+    pub effective_ms: i64,
+    /// The SEAM-06 `TimeQuality` code of `effective_ms`: [`TIME_QUALITY_UNQUALIFIED`] (storage has no `TrustedTime`).
+    pub time_quality: u32,
     /// The publication's commit identity (audit cross-reference only).
     pub commit_ref: CommitId,
 }
@@ -73,16 +89,19 @@ pub struct PutFacts<'a> {
     pub actor: PrincipalId,
     /// The new version's logical length.
     pub logical_length: u64,
-    /// The logical length of the null version it replaces: `None` when the key had no head, `Some(0)` for a delete
-    /// marker.
+    /// The logical length of the null version it replaces: `None` when it replaces nothing (the key had no head, or a
+    /// versioning-enabled bucket keeps the old version as noncurrent), `Some(0)` for a delete marker.
     pub replaced_length: Option<u64>,
     /// The commit identity.
     pub commit_id: CommitId,
+    /// The publication's `committed_at_ns` (the value its version and audit record carry).
+    pub committed_at_ns: i64,
 }
 
 /// The capture point of one PUT publication: `None` when metering is disabled, else the version's lifecycle evidence.
 /// `None` also for a length beyond `i64` (no S3 object comes near it), so the delta is never wrapped.
 pub fn capture_put(metering: Metering, f: &PutFacts<'_>) -> Option<LifecycleDelta> {
+    // SEAM-25 INV-BIL-05: only values the publication transaction already holds are copied; no lookup, no pricing
     if metering == Metering::Disabled {
         return None;
     }
@@ -120,6 +139,8 @@ pub fn capture_put(metering: Metering, f: &PutFacts<'_>) -> Option<LifecycleDelt
         actor_principal: f.actor,
         transition,
         deltas,
+        effective_ms: f.committed_at_ns / NS_PER_MS,
+        time_quality: TIME_QUALITY_UNQUALIFIED,
         commit_ref: f.commit_id,
     })
 }
@@ -136,12 +157,21 @@ mod tests {
             logical_length: 5000,
             replaced_length,
             commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+            committed_at_ns: 1_790_812_800_123_456_789,
         }
     }
 
     #[test]
     fn disabled_captures_nothing() {
         assert_eq!(capture_put(Metering::default(), &facts(None)), None);
+    }
+
+    /// Owner ruling STOP-1: `effective_ms` is the commit time in whole milliseconds, and the time is Unqualified.
+    #[test]
+    fn the_capture_carries_the_commit_time_as_unqualified_milliseconds() {
+        let d = capture_put(Metering::Enabled, &facts(None)).unwrap();
+        assert_eq!(d.effective_ms, 1_790_812_800_123);
+        assert_eq!(d.time_quality, 2);
     }
 
     #[test]
