@@ -1765,6 +1765,7 @@ fn parse_inner(
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
+        #[cfg(feature = "data-path")]
         ec_layout,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
