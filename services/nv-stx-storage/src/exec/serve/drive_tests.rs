@@ -50,6 +50,10 @@ use crate::exec::audit_sealer::run_tests::{Mem, bucket, ctx};
 
 const CAP: [u8; 16] = [0x5C; 16];
 
+// S4.12 slice 1: a 4+2 erasure-coded object over six real CP-014 pools, on this module's test pools
+#[cfg(test)]
+pub(in crate::exec) mod ec_tests;
+
 /// Record IDs `[tag, n, ...]`, distinct per session.
 struct Ids(u8, u8);
 
@@ -474,6 +478,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             versioning: None,
             writer: None,
             quota: None,
+            ec: None,
         },
     )
     .await

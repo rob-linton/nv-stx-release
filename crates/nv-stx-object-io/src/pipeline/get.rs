@@ -237,6 +237,10 @@ pub enum Integrity {
     WindowMismatch,
     /// The whole-object SHA-256 differs from the version's `payload_sha256`; the last chunk was withheld.
     PayloadDigest,
+    /// S4.12 slice 1: an erasure-coded record could not be served from its stripe: fewer than `k` usable members, a
+    /// rebuilt fragment that fails its recorded CRC32C, or a stripe of another tenant or namespace. No byte of the failed
+    /// window is released.
+    Stripe,
 }
 
 /// A GET's typed failure. [`GetError::into_error`] maps it to a registered code at the boundary (SEAM-20 INV-ERR-02).
@@ -528,6 +532,38 @@ struct Window {
     /// (operator q44 R-E, read-into-slot) The relay slot this window is read into: the GET's slot-backed pool and the
     /// slot the lb granted for it. `None`: a lease from the read path's own pool.
     slot: Option<(HostPool, u32)>,
+    /// S4.12 slice 1: the erasure-coded stripe this window's record belongs to and its member index, when the engine
+    /// holds a parity coder; `None` reads as before.
+    ec: EcRef,
+    /// S4.12 slice 1: the record's pool is not open on this node, so the window is rebuilt from its stripe without a
+    /// read of its own (always `false` without a stripe).
+    degraded: bool,
+}
+
+/// S4.12 slice 1: a planned read's stripe and member index (cargo feature `ec-provisional`).
+#[cfg(feature = "ec-provisional")]
+type EcRef = Option<(Arc<ec::EcStripe>, usize)>;
+/// Without `ec-provisional` no read has a stripe.
+#[cfg(not(feature = "ec-provisional"))]
+type EcRef = Option<core::convert::Infallible>;
+
+/// S4.12 slice 1: the degraded read of an erasure-coded record (`ec-provisional`).
+#[cfg(feature = "ec-provisional")]
+#[path = "get_ec.rs"]
+mod ec;
+
+/// A window's read and verification, or (S4.12 slice 1) its record rebuilt from its stripe when that read fails or its
+/// pool is gone.
+async fn fetch_checked<S: EncodedStore>(
+    store: &S,
+    pool: &HostPool,
+    win: Window,
+) -> Result<Served, GetError> {
+    #[cfg(feature = "ec-provisional")]
+    if win.ec.is_some() {
+        return ec::fetch_or_rebuild(store, pool, win).await;
+    }
+    fetch(store, pool, win).await.and_then(verify_now)
 }
 
 /// A record read into a lease, not yet verified.
@@ -603,9 +639,9 @@ async fn fetch_verified<S: EncodedStore>(
 ) -> Result<Served, GetError> {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| h.block_on(fetch(store, pool, win)).and_then(verify_now))
+            tokio::task::block_in_place(|| h.block_on(fetch_checked(store, pool, win)))
         }
-        _ => fetch(store, pool, win).await.and_then(verify_now),
+        _ => fetch_checked(store, pool, win).await,
     }
 }
 
@@ -658,8 +694,7 @@ impl<S: EncodedStore> StoreInPlace<S> {
             // `Policy::Service`): `ERR_PANIC_CONTAINED`, never the caller's thread unwinding; its lease is dropped with
             // the unwound frame
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                h.block_on(fetch(&*self.store, &self.pool, win))
-                    .and_then(verify_now)
+                h.block_on(fetch_checked(&*self.store, &self.pool, win))
             }))
             .unwrap_or_else(|_| {
                 tracing::warn!(
@@ -1009,6 +1044,9 @@ pub struct GetEngine<M> {
     pool: HostPool,
     /// The read stage's work, for a one-window GET read on its own thread ([`ReadInPlace`]).
     in_place: Arc<dyn ReadInPlace>,
+    /// S4.12 slice 1: the parity coder the host injected ([`GetEngine::set_parity_coder`]); without one an
+    /// erasure-coded record is read as a plain one (healthy reads need no coder) and a lost one fails as before.
+    coder: std::sync::OnceLock<Arc<dyn super::ec::ParityCoder>>,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -1077,6 +1115,8 @@ struct PlannedRead {
     len: u64,
     /// A piece of a whole record read in pieces (S6.9): the record's shared check, and this piece's index.
     whole: Option<(Arc<WholePieces>, usize)>,
+    /// S4.12 slice 1: the record's stripe and member index (see [`Window::ec`]).
+    ec: EcRef,
 }
 
 /// S6.9: the whole-record check of a record read in read-window pieces. Each piece is verified against its own table
@@ -1189,7 +1229,14 @@ impl<M: SnapshotSource> GetEngine<M> {
             path,
             pool: inline_pool,
             in_place,
+            coder: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.12 slice 1: injects the parity coder a degraded GET of an erasure-coded record rebuilds it with. Set once;
+    /// whether this call set it.
+    pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
+        self.coder.set(coder).is_ok()
     }
 
     /// The read path's stage meters (SEAM-18 §3.12.1).
@@ -1310,21 +1357,43 @@ impl<M: SnapshotSource> GetEngine<M> {
         } = scopes;
         let scopes: Vec<Arc<StoreScope>> = scopes.into_iter().map(Arc::new).collect();
         let mut chosen: Vec<Arc<StoreScope>> = Vec::with_capacity(plan.reads.len());
+        let mut degraded: Vec<bool> = Vec::with_capacity(plan.reads.len());
         for r in &plan.reads {
             let loc = &r.req.locator;
             match scopes
                 .iter()
                 .find(|s| *s.allocation.as_bytes() == loc.allocation_id)
             {
-                Some(s) => chosen.push(Arc::clone(s)),
+                Some(s) => {
+                    chosen.push(Arc::clone(s));
+                    degraded.push(false);
+                }
                 None if local_pools.contains(&loc.pool_id) => {
                     return Err(GetError::Scope(
                         NvStxError::builder(err::ERR_NOT_AVAILABLE).build(),
                     ));
                 }
+                // S4.12 slice 1: an erasure-coded record whose pool is not open here is rebuilt from its stripe (its
+                // window reads nothing under this placeholder scope); `ec::bind_stripes` refuses the GET below, before
+                // any byte, when the stripe cannot rebuild it
+                #[cfg(feature = "ec-provisional")]
+                None if r.ec.is_some() => {
+                    chosen.push(Arc::clone(scopes.first().ok_or(GetError::Internal)?));
+                    degraded.push(true);
+                }
                 None => return Err(GetError::NotLocal),
             }
         }
+        // S4.12 slice 1: every stripe's members under this GET's own scopes, and the beyond-m refusal before any byte
+        #[cfg(feature = "ec-provisional")]
+        ec::bind_stripes(
+            &ctx,
+            &scopes,
+            &local_pools,
+            &plan.reads,
+            &degraded,
+            &plan.meta.generation,
+        )?;
         let mut session = GetSession {
             meta: plan.meta,
             head: plan.head,
@@ -1381,7 +1450,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             .reads
             .into_iter()
             .zip(chosen)
-            .map(|(p, store_scope)| Window {
+            .zip(degraded)
+            .map(|((p, store_scope), degraded)| Window {
                 ctx: Arc::clone(&ctx),
                 store_scope,
                 exec,
@@ -1393,6 +1463,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                 live: Arc::clone(&session.live),
                 whole: p.whole,
                 slot: None,
+                ec: p.ec,
+                degraded,
             })
             .collect();
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
@@ -1805,14 +1877,30 @@ impl<M: SnapshotSource> GetEngine<M> {
         if entries.len() != touched.len() {
             return Err(GetError::Internal);
         }
+        #[cfg(feature = "ec-provisional")]
+        let mut stripes = ec::StripeCache::default();
         for ((leaf, a, b, record), entry) in touched.into_iter().zip(entries) {
             let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
             let entry = entry
                 .ok_or(GetError::Integrity(Integrity::DirectoryMissing))
                 .map_err(at_leaf)?
                 .record;
+            #[cfg(feature = "ec-provisional")]
+            let first = reads.len();
             self.plan_record(leaf, record, &entry, a, b, reads)
                 .map_err(at_leaf)?;
+            // S4.12 slice 1: with a parity coder, the record's reads carry its stripe (read in this same snapshot)
+            #[cfg(feature = "ec-provisional")]
+            if let (Some(coder), Some(sref)) = (self.coder.get(), entry.stripe.as_ref())
+                && let Some((stripe, index)) = stripes
+                    .stripe_of(snap, req, coder, sref, &entry)
+                    .await
+                    .map_err(at_leaf)?
+            {
+                for r in reads.iter_mut().skip(first) {
+                    r.ec = Some((Arc::clone(&stripe), index));
+                }
+            }
         }
         Ok(())
     }
@@ -1871,6 +1959,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     start,
                     len,
                     whole: None,
+                    ec: None,
                 });
                 return Ok(());
             }
@@ -1892,6 +1981,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     start: s,
                     len: n,
                     whole: Some((Arc::clone(&pieces), i)),
+                    ec: None,
                 });
                 s = s.checked_add(n).ok_or(GetError::Internal)?;
             }
@@ -1919,6 +2009,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 start: piece.start,
                 len: piece.len,
                 whole: None,
+                ec: None,
             });
             s = next;
         }

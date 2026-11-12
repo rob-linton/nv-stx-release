@@ -1303,6 +1303,53 @@ impl Record for RecordOwner {
     }
 }
 
+/// StripeDescriptor family tag (§3.4.4 `0x25`).
+#[cfg(feature = "ec-provisional")]
+pub const FAMILY_STRIPE_DESCRIPTOR: u8 = 0x25;
+
+/// StripeDescriptor `0x25` key (§3.4.4): `0x25 ‖ stripe_id`, plain (S4.12 slice 1, cargo feature `ec-provisional`;
+/// OD-PF-14 provisional). The stripe ID is a SEAM-02 `EcGroupId`.
+#[cfg(feature = "ec-provisional")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripeDescriptorKey {
+    pub stripe: nv_stx_types::id::EcGroupId,
+}
+
+#[cfg(feature = "ec-provisional")]
+impl ReadSetKey for StripeDescriptorKey {
+    const FAMILY: u8 = FAMILY_STRIPE_DESCRIPTOR;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.stripe.as_bytes())?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ec-provisional")]
+read_set_key!(StripeDescriptorKey);
+
+#[cfg(feature = "ec-provisional")]
+impl Record for crate::records::record_directory::StripeDescriptorBody {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_STRIPE_DESCRIPTOR;
+    const SCHEMA_ID: u16 = crate::records::record_directory::STRIPE_DESCRIPTOR_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::record_directory::STRIPE_DESCRIPTOR_FORMAT_V1;
+    type Key = StripeDescriptorKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-38: the SEAM-04 descriptor bytes verbatim; MD never re-encodes them (§3.6.3 StripeDescriptor)
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::record_directory::STRIPE_DESCRIPTOR_FORMAT_V1,
+        )?;
+        Ok(crate::records::record_directory::StripeDescriptorBody::new(
+            body.to_vec(),
+        )?)
+    }
+}
+
 /// A body's 16-byte `record_id` field as a [`RecordId`].
 fn record_id_of(b: &[u8]) -> Result<RecordId, MdError> {
     let b: [u8; 16] = b
@@ -4561,6 +4608,12 @@ snapshot_record!(
     RecordDirectoryEntry,
     object_tags::ObjectTags,
 );
+
+// S4.12 slice 1 (cargo feature `ec-provisional`; OD-PF-14 provisional): a GET of an erasure-coded record reads its
+// stripe's descriptor in the same snapshot as the record's directory entry (SEAM-05 INV-IO-28), to rebuild a lost
+// fragment from the others
+#[cfg(feature = "ec-provisional")]
+snapshot_record!(crate::records::record_directory::StripeDescriptorBody);
 
 /// §3.7b: the key bytes of `k` under `scope`, for a read snapshot. Every implementor of [`ReadSnapshot::get`] builds its
 /// key here, so the store is never asked for a key outside the snapshot's own scope.

@@ -1864,3 +1864,43 @@ fn group_publication_key_is_off_when_absent_and_on_only_when_true() {
             .object_meta_group_publication
     );
 }
+
+/// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
+/// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
+/// pool roots than k + m.
+#[cfg(feature = "data-path")]
+#[test]
+fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
+    let d = parse_t(&file(values("ec-default"), ROLE)).expect("the default config starts");
+    assert!(d.ec_layout.is_none(), "ec_layout must default off");
+    let six = json!((0..6).map(|i| format!("/srv/p{i}")).collect::<Vec<_>>());
+    let mut v = values("ec-on");
+    v["pools"] = six.clone();
+    v[DRIVE_WRITERS_KEY] = json!(true);
+    v[crate::ec::EC_LAYOUT_KEY] = json!("4+2");
+    let c = parse_t(&file(v, ROLE)).expect("ec_layout 4+2 loads");
+    assert_eq!(c.ec_layout, Some(crate::ec::EcLayout { k: 4, m: 2 }));
+    for (i, (layout, writers, pools, rule)) in [
+        ("4-2", true, six.clone(), "\"k+m\""),
+        ("0+2", true, six.clone(), "k must be at least 1"),
+        ("4+0", true, six.clone(), "m must be at least 1"),
+        ("15+2", true, six.clone(), "at most 16"),
+        ("4+2", false, six.clone(), "drive_writers = true"),
+        ("4+2", true, json!(["/srv/p0", "/srv/p1"]), "pool roots"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("ec-deny-{i}"));
+        v["pools"] = pools;
+        v[DRIVE_WRITERS_KEY] = json!(writers);
+        v[crate::ec::EC_LAYOUT_KEY] = json!(layout);
+        match refused(v) {
+            StorageConfigError::Field { key, rule: r } => {
+                assert_eq!(key, crate::ec::EC_LAYOUT_KEY, "case {i}");
+                assert!(r.contains(rule), "case {i}: {r}");
+            }
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+}

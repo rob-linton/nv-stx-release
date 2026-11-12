@@ -563,6 +563,11 @@ impl<E: IdEntropy> RecordIds for Minted<'_, E> {
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         Ok(ids::mint::<Storage, RecordKind>(self.0)?)
     }
+
+    fn ec_group_id(&mut self) -> Result<nv_stx_types::id::EcGroupId, NvStxError> {
+        // SEAM-04 INV-PF-34: (S4.12 slice 1, pilot allocation) a stripe's ID is kernel-drawn and random, like a record's
+        Ok(ids::mint::<Storage, nv_stx_types::id::EcGroupKind>(self.0)?)
+    }
 }
 
 fn ms(session: &ExecSession, at: Instant) -> u64 {
@@ -636,6 +641,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Option (A) 1-sync: the ingest holds the one record ([`Self::defer_for_bench`]).
     #[cfg(feature = "data-path")]
     deferring: bool,
+    /// S4.12: the ingest took the PUT's EC plan ([`Self::set_ec`]); a coded PUT is never answered early, so it never
+    /// holds an early place either ([`Self::early_candidate`]).
+    #[cfg(feature = "data-path")]
+    coded: bool,
     /// Option (A) 1-sync: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
     #[cfg(feature = "data-path")]
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
@@ -843,6 +852,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             #[cfg(feature = "data-path")]
             deferring: false,
             #[cfg(feature = "data-path")]
+            coded: false,
+            #[cfg(feature = "data-path")]
             deferred: None,
             #[cfg(feature = "data-path")]
             reserve: None,
@@ -904,6 +915,25 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             Some(ingest) => ingest.set_stripe(&self.ctx, plan),
             None => Ok(false),
         }
+    }
+
+    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe (`PutSession::set_ec`, which applies it only to a
+    /// whole body of exactly `k` records written on the shared lane, never to a held or striped one); called right after
+    /// `accept` and the bench hold, before any window and before [`Self::set_stripe`]. Whether it applies.
+    ///
+    /// # Errors
+    /// The session's refusal of a plan that is not this request's own.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_ec(
+        &mut self,
+        plan: nv_stx_object_io::pipeline::ec::EcPlan<'s>,
+    ) -> Result<bool, NvStxError> {
+        let on = match self.ingest.as_mut() {
+            Some(ingest) => ingest.set_ec(&self.ctx, plan)?,
+            None => false,
+        };
+        self.coded |= on;
+        Ok(on)
     }
 
     pub(crate) fn accepted(&self) -> px::Accepted {
@@ -1850,6 +1880,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 versioning: None,
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
+                ec: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1970,6 +2001,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             versioning: version_policy(),
             // S4.6 slice 3: the holding the opened token named (WriterLockHeld), or none (NoWriterLock)
             writer: self.writer,
+            // S4.12 slice 1: an erasure-coded PUT's descriptor and parity rows commit with its version
+            ec: ready.ec(),
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -2281,6 +2314,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         });
         self.outcome == Outcome::Pending
             && self.deferring
+            && !self.coded
             && self.part.is_none()
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
@@ -2346,6 +2380,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && raw
             && meta_ok
             && ungated
+            // S4.12: an erasure-coded PUT is never answered early: the early job publishes no stripe rows
+            && ready.ec().is_none()
     }
 
     /// Option (A): asks this PUT to write its OBJECT_META record after its verdict, before its early answer (`Some`:

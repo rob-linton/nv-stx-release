@@ -930,6 +930,7 @@ impl Case {
             job: None,
             versioning: None,
             writer: None,
+            ec: None,
         }
     }
 }
