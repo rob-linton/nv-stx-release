@@ -2862,19 +2862,22 @@ impl<S: ExecSource> SessionExec<S> {
         let t = super::spans::Timer::start();
         let whole = self.host.whole_digest(&scope.namespace);
         let ctx = Arc::clone(&a.ctx);
+        // S5.13 v2: in a bed build with spans attached, the resolve's `block_on` is split like the view's
+        let mut split = super::spans::ViewSplit::start_resolve(self.host.spans.attached());
         let got = match held {
-            Some(h) => {
-                rt.block_on(
-                    data.engine
-                        .get_held(ctx, &req, store_scope, a.execution, whole, h),
-                )
-            }
-            None => rt.block_on(
+            Some(h) => split.block_on(
+                &rt,
+                data.engine
+                    .get_held(ctx, &req, store_scope, a.execution, whole, h),
+            ),
+            None => split.block_on(
+                &rt,
                 data.engine
                     .get_with(ctx, &req, store_scope, a.execution, whole),
             ),
         };
         t.end("cp019.resolve", got.is_ok());
+        split.end(got.is_ok());
         let mut get = match got {
             Ok(g) => g,
             // E4 (a): the version's records are another node's: SEAM-08 SOURCE_MOVED before Accepted, so the lb drops
