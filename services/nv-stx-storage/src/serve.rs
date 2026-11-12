@@ -893,6 +893,8 @@ async fn start_and_serve(
         time = %time.status_text(),
         "storage: trusted-time evaluator (reporting mode; gates nothing yet)"
     );
+    // TrustedTime T2b-3: the STATUS `time=` part; the bed build's sampler (`time_sampler`) replaces it as it qualifies
+    let time_status = Arc::new(crate::time_status::TimeStatus::new(time.status_text()));
     // S1.23 P9/P3b: a product identity (`[identity.store]`) is checked at the synchronised kernel clock (SEAM-06
     // OD-LK-25 widened to storage's start-up identity checks), its rings installed, its bootstrap statement and catalog
     // verified and its META identity half checked; then the lb account is read and the product META host built, all
@@ -941,6 +943,22 @@ async fn start_and_serve(
                 StartError::Internal(format!("META host: {s}"))
             }
         })?;
+    // TrustedTime T2b-3: the time sampler beside the MVCC threads, certifying frontiers as this node's verified identity
+    #[cfg(feature = "bed-config-source")]
+    if let Some(b) = &bed {
+        match nv_stx_types::id::NodeId::from_bytes(b.own_node) {
+            Ok(n) => crate::time_sampler::spawn(
+                b.meta.clone(),
+                tokio::runtime::Handle::current(),
+                n,
+                node.development_epoch_active(),
+                Arc::clone(&time_status),
+            ),
+            Err(_) => tracing::error!(
+                "storage: no node identity for the time sampler; time stays unqualified"
+            ),
+        }
+    }
     // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
     // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
     #[cfg(feature = "bed-config-source")]
@@ -1320,7 +1338,7 @@ async fn start_and_serve(
         "bed nvrpc/1 acceptor (no method served before D9-1)"
     };
     // the node mode storage runs under is visible in STATUS (pilot shortcut 7b.3 (1))
-    let base = format!("{base}; {}; {}", node.status_text(), time.status_text());
+    let base = format!("{base}; {}", node.status_text());
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
     // D9 E2b: the open pass starts only now, after READY=1, on the read runtime; the step-8 loop never waits for it
     #[cfg(feature = "bed-config-source")]
@@ -1389,15 +1407,34 @@ async fn start_and_serve(
         );
     }
     // step 8
+    // the STATUS line is sent on each readiness change, and again on the next beat after the time part changes
+    let last_ready = std::sync::Mutex::new(None::<DataReady>);
+    let send_status = |now: &DataReady| {
+        let line = engines::status_text(&format!("{base}; {}", time_status.text()), now);
+        let _ = notifier.status(&line);
+    };
     let _hosted = serve_until_stop(
         &mut signals,
         &mut open,
         cfg.pools.len(),
         &mut |now| {
-            let _ = notifier.status(&engines::status_text(&base, now));
+            let _ = time_status.take_changed();
+            send_status(now);
+            *last_ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now.clone());
         },
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
+            if time_status.take_changed() {
+                let last = last_ready
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(now) = last {
+                    send_status(&now);
+                }
+            }
         },
     )
     .await;

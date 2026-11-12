@@ -54,6 +54,11 @@ pub enum Op {
     PutObjectLegalHold,
     /// (S4.6 Object Lock slice 1) `GET /{bucket}/{key}?legal-hold[&versionId=]`: that version's legal hold (45).
     GetObjectLegalHold,
+    /// (S4.6 Object Lock slice 2) `PUT /{bucket}/{key}?retention[&versionId=]`: set or change the named or current
+    /// version's retention from the `Retention` document in the body (`S3OperationId::PutObjectRetention`, 42).
+    PutObjectRetention,
+    /// (S4.6 Object Lock slice 2) `GET /{bucket}/{key}?retention[&versionId=]`: that version's retention (43).
+    GetObjectRetention,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
@@ -224,13 +229,23 @@ fn has(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
 
 /// S4.6 Object Lock slice 1: `legal-hold` once with no value (or an empty one), and nothing else but one `versionId`.
 fn legal_hold(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
-    let flags = ps.iter().filter(|(n, _)| *n == b"legal-hold").count();
+    lock_flag(ps, b"legal-hold")
+}
+
+/// S4.6 Object Lock slice 2: `retention`, as [`legal_hold`].
+fn retention(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    lock_flag(ps, b"retention")
+}
+
+/// `flag` once with no value (or an empty one), and nothing else but one `versionId`.
+fn lock_flag(ps: &[(&[u8], Option<&[u8]>)], flag: &[u8]) -> bool {
+    let flags = ps.iter().filter(|(n, _)| *n == flag).count();
     let versions = ps.iter().filter(|(n, _)| *n == b"versionId").count();
     flags == 1
         && versions <= 1
-        && ps.iter().all(|(n, v)| {
-            (*n == b"legal-hold" && v.is_none_or(<[u8]>::is_empty)) || *n == b"versionId"
-        })
+        && ps
+            .iter()
+            .all(|(n, v)| (*n == flag && v.is_none_or(<[u8]>::is_empty)) || *n == b"versionId")
 }
 
 /// Exactly one parameter, `name`, with no value or an empty one.
@@ -348,6 +363,8 @@ pub fn classify<'a>(
             // S4.6 Object Lock slice 1: `legal-hold` (no value), optionally with `versionId` (its text is checked by
             // `adapter::version_selector`); with a copy source it is no operation
             b"PUT" if legal_hold(&ps) && !copy_source => Op::PutObjectLegalHold,
+            // S4.6 Object Lock slice 2: `retention` likewise
+            b"PUT" if retention(&ps) && !copy_source => Op::PutObjectRetention,
             b"PUT" if names_within(&ps, &[b"partNumber", b"uploadId"]) => {
                 match (has(&ps, b"partNumber"), has(&ps, b"uploadId"), copy_source) {
                     (false, false, false) => Op::PutObject,
@@ -364,6 +381,7 @@ pub fn classify<'a>(
             // not served, never answered for the current version instead
             b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
             b"GET" if legal_hold(&ps) => Op::GetObjectLegalHold,
+            b"GET" if retention(&ps) => Op::GetObjectRetention,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
@@ -503,6 +521,28 @@ mod tests {
                 Some("versionId=1abc&legal-hold"),
                 false,
                 Op::GetObjectLegalHold,
+            ),
+            // S4.6 Object Lock slice 2: `retention`, alone or with one `versionId`
+            (
+                "PUT",
+                "/b/k",
+                Some("retention"),
+                false,
+                Op::PutObjectRetention,
+            ),
+            (
+                "PUT",
+                "/b/k",
+                Some("retention&versionId=null"),
+                false,
+                Op::PutObjectRetention,
+            ),
+            (
+                "GET",
+                "/b/k",
+                Some("retention="),
+                false,
+                Op::GetObjectRetention,
             ),
             (
                 "DELETE",
@@ -1069,6 +1109,11 @@ mod tests {
                 Some("legal-hold&versionId=a&versionId=b"),
                 false,
             ), // nor two versions
+            ("PUT", "/b/k", Some("retention=x"), false), // PutObjectRetention takes no value
+            ("PUT", "/b/k", Some("retention"), true), // nor a copy source
+            ("GET", "/b", Some("retention"), false), // nor a bucket
+            ("PUT", "/b/k", Some("retention&legal-hold"), false), // nor both lock settings
+            ("DELETE", "/b/k", Some("retention"), false), // nor a DELETE
             ("DELETE", "/b/k", Some("tagging&versionId=1abc"), false), // a version's DeleteObjectTagging
             ("DELETE", "/b/k", Some("tagging=x"), false), // DeleteObjectTagging takes no value
             ("GET", "/b/k", Some("versionId=null&acl"), false), // a version and anything else

@@ -168,6 +168,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .collect(),
             // a tag write sets no hold (S4.6 Object Lock slice 1)
             legal_hold: 0,
+            // nor any retention (S4.6 Object Lock slice 2)
+            ..Default::default()
         };
         exec.metadata(&eh, parts, target).await.map_err(exec_err)?;
         let version = plan.public_version.map(|v| v.to_string());

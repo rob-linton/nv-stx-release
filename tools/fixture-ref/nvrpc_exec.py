@@ -551,7 +551,7 @@ def cases():
          completed(6, principal_done(principal=bytes(16))), "BadId"),
         ("completed-principal-as-put", "completed-put", completed(6, principal_done()), "BodyMismatch"),
         # S4.7 (pilot): Put/Get/Delete/ListIdentityMappings, TargetIdentity field 12, the Dispatch op the 2-byte
-        # S3OperationId 63-66, answered by Outcome field 9 IdentityMappingDone
+        # S3OperationId 65-68, answered by Outcome field 10 IdentityMappingDone
         ("dispatch-identity-put", "envelope",
          envelope(18, dispatch(tgt=identity_target(), op=IDM_OP[1], ctx=P_CTX, cap=P_CAP)), "ok"),
         ("dispatch-identity-get", "envelope",
@@ -571,15 +571,15 @@ def cases():
                                ctx=P_CTX, cap=P_CAP)), "BadCode"),
         ("dispatch-identity-op-0", "envelope",
          envelope(18, dispatch(tgt=identity_target(0), op=IDM_OP[1], ctx=P_CTX, cap=P_CAP)), "BadCode"),
-        ("completed-identity-put", "completed-identity", completed(9, identity_done([identity_entry()])), "ok"),
+        ("completed-identity-put", "completed-identity", completed(10, identity_done([identity_entry()])), "ok"),
         ("completed-identity-list", "completed-identity",
-         completed(9, identity_done([identity_entry(), identity_entry(kind=2)], truncated=True, commit=b"")), "ok"),
+         completed(10, identity_done([identity_entry(), identity_entry(kind=2)], truncated=True, commit=b"")), "ok"),
         ("completed-identity-generation-0", "completed-identity",
-         completed(9, identity_done([identity_entry(generation=0)])), "Zero"),
+         completed(10, identity_done([identity_entry(generation=0)])), "Zero"),
         ("completed-identity-sid-revision-2", "completed-identity",
-         completed(9, identity_done([identity_entry(sid=bytes([2]) + SID_544[1:])])), "Inconsistent"),
+         completed(10, identity_done([identity_entry(sid=bytes([2]) + SID_544[1:])])), "Inconsistent"),
         ("completed-identity-as-principal", "completed-principal",
-         completed(9, identity_done([identity_entry()])), "BodyMismatch"),
+         completed(10, identity_done([identity_entry()])), "BodyMismatch"),
     ]
     c += meta_cases()
     return c

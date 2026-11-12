@@ -178,7 +178,8 @@ message WriterLockTarget {
 // DeleteTarget; answered Committed{internal_generation: the tagged version, commit_id, empty etag, empty version id}.
 message MetadataTarget {
   uint32 op = 1;                              // MetadataOp: 1 PUT_TAGGING, 2 DELETE_TAGGING, 3 PUT_LEGAL_HOLD, 4
-                                              // GET_LEGAL_HOLD (S4.6 Object Lock slice 1); 0 and others refused
+                                              // GET_LEGAL_HOLD (S4.6 Object Lock slice 1), 5 PUT_RETENTION, 6
+                                              // GET_RETENTION (slice 2); 0 and others refused
   bytes bucket = 2;                           // 16-byte BucketId
   bytes key = 3;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
   bytes generation = 4;                       // 16-byte InternalGenerationId the token binds (resolved current)
@@ -189,12 +190,28 @@ message MetadataTarget {
                                               // SEAM-14 owner's OK, 10 November 2026); GET_LEGAL_HOLD an ObjectRead
                                               // token, answered LegalHoldDone. No feature bit: an older storage refuses
                                               // ops 3-4 (BadCode), so every version mix fails closed
+  uint32 retention_mode = 7;                  // S4.6 Object Lock slice 2: PUT_RETENTION (op 5): 0 none (clears), 1
+                                              // GOVERNANCE, 2 COMPLIANCE; every other op: 0. Op 5 carries a kind 14
+                                              // token of RETENTION (and may name a version); op 6 GET_RETENTION an
+                                              // ObjectRead token, answered RetentionDone. Older storage refuses 5-6
+  int64 retain_until_ms = 8;                  // PUT_RETENTION: the RetainUntilDate in Unix ms, non-zero exactly when
+                                              // retention_mode is; every other op: 0
+  bool bypass_governance = 9;                 // PUT_RETENTION only: the request carried x-amz-bypass-governance-
+                                              // retention: true and the lb authorized s3:BypassGovernanceRetention; the
+                                              // token must then carry RETENTION_BYPASS (storage never takes it alone)
 }
 
 // S4.6 Object Lock slice 1: the legal hold of the version a GET_LEGAL_HOLD read.
 message LegalHoldDone {
   bytes internal_generation = 1;              // 16-byte InternalGenerationId of the version read (the one dispatched)
   uint32 status = 2;                          // 1 OFF, 2 ON
+}
+
+// S4.6 Object Lock slice 2: the retention of the version a GET_RETENTION read.
+message RetentionDone {
+  bytes internal_generation = 1;              // 16-byte InternalGenerationId of the version read (the one dispatched)
+  uint32 mode = 2;                            // 0 none, 1 GOVERNANCE, 2 COMPLIANCE
+  int64 retain_until_ms = 3;                  // non-zero exactly when mode is
 }
 
 // S1.14 task 3 (pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR). Carries a SEAM-14 kind 13
@@ -423,7 +440,8 @@ message Outcome {
     PrincipalDone principal = 6;              // S1.14 task 3 (pilot): a CreateTenantPrincipal that committed
     WriterLockDone writer_lock = 7;           // S4.6 writer locks (pilot): a lock operation that committed
     LegalHoldDone legal_hold = 8;             // S4.6 Object Lock slice 1: a GetObjectLegalHold's answer
-    IdentityMappingDone identity_mapping = 9; // S4.7 (pilot): an identity-mapping operation's answer
+    RetentionDone retention = 9;              // S4.6 Object Lock slice 2: a GetObjectRetention's answer
+    IdentityMappingDone identity_mapping = 10; // S4.7 (pilot): an identity-mapping operation's answer
   }
 }
 

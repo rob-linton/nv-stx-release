@@ -113,7 +113,13 @@ impl CapKind {
             Self::ObjectDelete => CapOps::DELETE.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
             // TAG or LEGAL_HOLD, never both (check_ops; the SEAM-14 owner's condition 1 for legal hold)
-            Self::ObjectMetadata => CapOps::TAG.0 | CapOps::LEGAL_HOLD.0,
+            // (S4.6 Object Lock slice 2) or RETENTION, alone or with RETENTION_BYPASS
+            Self::ObjectMetadata => {
+                CapOps::TAG.0
+                    | CapOps::LEGAL_HOLD.0
+                    | CapOps::RETENTION.0
+                    | CapOps::RETENTION_BYPASS.0
+            }
             Self::WriterLock => CapOps::LOCK.0,
         })
     }
@@ -149,7 +155,14 @@ impl CapOps {
     /// Bit 11 (S4.6 Object Lock slice 1; the SEAM-14 owner's OK of 10 November 2026): set or clear one version's legal
     /// hold (kind 14 only, alone: PutObjectLegalHold). It authorizes no read and no tag write.
     pub const LEGAL_HOLD: Self = Self(1 << 11);
-    const KNOWN: u32 = 0xFFF;
+    /// Bit 12 (S4.6 Object Lock slice 2, route A): set or change one version's retention (kind 14 only:
+    /// PutObjectRetention). It authorizes no read, no tag and no hold write, and no GOVERNANCE weakening.
+    pub const RETENTION: Self = Self(1 << 12);
+    /// Bit 13 (S4.6 Object Lock slice 2): the lb authorized `s3:BypassGovernanceRetention` AND the request carried
+    /// `x-amz-bypass-governance-retention: true`; only beside [`CapOps::RETENTION`], so storage never takes the bypass
+    /// from the target alone (SEAM-06 §3.14.2).
+    pub const RETENTION_BYPASS: Self = Self(1 << 13);
+    const KNOWN: u32 = 0x3FFF;
 
     /// The union of two sets.
     pub const fn with(self, other: Self) -> Self {
@@ -445,7 +458,14 @@ fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
         return Err(invalid());
     }
     // SEAM-14 INV-AUZ-68: a kind 14 token is a tag write or a legal-hold write, never both (owner's condition 1)
-    if kind == CapKind::ObjectMetadata && ops != CapOps::TAG && ops != CapOps::LEGAL_HOLD {
+    // (S4.6 Object Lock slice 2) or a retention write, RETENTION alone or RETENTION | RETENTION_BYPASS: the bypass bit
+    // never rides alone or beside a tag or hold write
+    if kind == CapKind::ObjectMetadata
+        && ops != CapOps::TAG
+        && ops != CapOps::LEGAL_HOLD
+        && ops != CapOps::RETENTION
+        && ops != CapOps::RETENTION.with(CapOps::RETENTION_BYPASS)
+    {
         return Err(invalid());
     }
     Ok(())
@@ -2267,9 +2287,49 @@ mod object_metadata_kind {
         ] {
             assert!(check_ops(kind, CapOps::TAG).is_err(), "{kind:?}");
         }
-        // DENY: LOCK (bit 10) is kind 15's alone, and the bit above LEGAL_HOLD (11) is unknown
+        // DENY: LOCK (bit 10) is kind 15's alone, and the bit above RETENTION_BYPASS (13) is unknown
         assert!(check_ops(CapKind::ObjectMetadata, CapOps::LOCK).is_err());
-        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 12)).is_err());
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps(1 << 14)).is_err());
+    }
+
+    /// S4.6 Object Lock slice 2: ALLOW a kind 14 token of exactly `RETENTION` or `RETENTION | RETENTION_BYPASS`;
+    /// DENY the bypass bit alone or beside a tag or hold write, retention beside any other op, and both bits on every
+    /// other kind.
+    #[test]
+    fn kind_14_carries_retention_and_the_bypass_only_beside_it() {
+        assert!(check_ops(CapKind::ObjectMetadata, CapOps::RETENTION).is_ok());
+        assert!(
+            check_ops(
+                CapKind::ObjectMetadata,
+                CapOps::RETENTION.with(CapOps::RETENTION_BYPASS)
+            )
+            .is_ok()
+        );
+        for ops in [
+            CapOps::RETENTION_BYPASS,
+            CapOps::TAG.with(CapOps::RETENTION_BYPASS),
+            CapOps::LEGAL_HOLD.with(CapOps::RETENTION_BYPASS),
+            CapOps::LEGAL_HOLD.with(CapOps::RETENTION),
+            CapOps::TAG.with(CapOps::RETENTION),
+            CapOps::RETENTION.with(CapOps::READ),
+        ] {
+            assert!(check_ops(CapKind::ObjectMetadata, ops).is_err(), "{ops:?}");
+        }
+        for kind in [
+            CapKind::ObjectRead,
+            CapKind::ObjectStage,
+            CapKind::ObjectPublish,
+            CapKind::MetadataRead,
+            CapKind::ObjectDelete,
+            CapKind::BucketAdmin,
+            CapKind::WriterLock,
+        ] {
+            assert!(check_ops(kind, CapOps::RETENTION).is_err(), "{kind:?}");
+            assert!(
+                check_ops(kind, CapOps::RETENTION.with(CapOps::RETENTION_BYPASS)).is_err(),
+                "{kind:?}"
+            );
+        }
     }
 
     /// S4.6 Object Lock slice 1 (the SEAM-14 owner's condition 1): ALLOW a kind 14 token of exactly `LEGAL_HOLD`;

@@ -26,7 +26,7 @@ use nv_stx_auth::error::AuthError;
 use nv_stx_errors::Deadline;
 use nv_stx_kernel::authority::capability::{
     BucketIssueRequest, HolderFacts, ISSUE_TABLE, IssueRequest, IssuedCapability, TargetForm,
-    WriterLockIssue, issue, issue_bucket_admin, issue_writer_lock, op,
+    WriterLockIssue, issue, issue_bucket_admin, issue_governance_bypass, issue_writer_lock, op,
 };
 use nv_stx_kernel::authority::{
     AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts,
@@ -349,6 +349,8 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::DELETE_OBJECT_TAGGING => "s3:DeleteObjectTagging",
         op::PUT_OBJECT_LEGAL_HOLD => "s3:PutObjectLegalHold",
         op::GET_OBJECT_LEGAL_HOLD => "s3:GetObjectLegalHold",
+        op::PUT_OBJECT_RETENTION => "s3:PutObjectRetention",
+        op::GET_OBJECT_RETENTION => "s3:GetObjectRetention",
         op::ABORT_MULTIPART_UPLOAD => "s3:AbortMultipartUpload",
         op::CREATE_BUCKET => "s3:CreateBucket",
         op::CREATE_PRINCIPAL => "nvstx:CreateTenantPrincipal",
@@ -415,6 +417,19 @@ fn request<'a>(
         ttl_ms: None,
         io: None,
     }
+}
+
+/// The kernel's acceptance of the second decision a GOVERNANCE bypass needs (S4.6 Object Lock slice 2): the action
+/// `s3:BypassGovernanceRetention` (written out here, never the kernel's constant), on `ctx`'s principal, namespace and
+/// target, over `guards`.
+fn bypass_decision(ctx: &RequestContext, guards: &PolicyGuardSet) -> AcceptedDecision {
+    AcceptedDecision::for_test(
+        guards.clone(),
+        ctx.principal().principal,
+        *ctx.scope(),
+        target_digest(ctx.scope(), &target_of(ctx)),
+        "s3:BypassGovernanceRetention".parse().unwrap(),
+    )
 }
 
 fn issued(r: &IssueRequest<'_>) -> IssuedCapability {
@@ -517,6 +532,14 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
         op::GET_OBJECT_LEGAL_HOLD.0,
         S3OperationId::GetObjectLegalHold.code()
     );
+    assert_eq!(
+        op::PUT_OBJECT_RETENTION.0,
+        S3OperationId::PutObjectRetention.code()
+    );
+    assert_eq!(
+        op::GET_OBJECT_RETENTION.0,
+        S3OperationId::GetObjectRetention.code()
+    );
     // pilot multipart: the codes storage binds the claim's operation to (the lb's issue rows land with L)
     assert_eq!(
         op::CREATE_MULTIPART_UPLOAD.0,
@@ -588,6 +611,17 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
         (
             CapKind::ObjectRead,
             S3OperationId::GetObjectLegalHold,
+            CapOps::READ,
+        ),
+        // S4.6 Object Lock slice 2: exactly RETENTION for the write (K2 widens to RETENTION_BYPASS), READ for the read
+        (
+            CapKind::ObjectMetadata,
+            S3OperationId::PutObjectRetention,
+            CapOps::RETENTION,
+        ),
+        (
+            CapKind::ObjectRead,
+            S3OperationId::GetObjectRetention,
             CapOps::READ,
         ),
     ];
@@ -1731,6 +1765,218 @@ fn ct_auz_68_a_legal_hold_token_names_a_version_by_k1() {
         &with(&tag, &g, CapOps::LEGAL_HOLD, generation()),
         "LEGAL_HOLD for PutObjectTagging",
     );
+}
+
+/// S4.6 Object Lock slice 2 (route A). ALLOW: a PutObjectRetention context at `Current` and at `Id(t)` issues an
+/// `ObjectMetadata` token of `RETENTION`, and (with the accepted second decision) of `RETENTION | RETENTION_BYPASS`,
+/// bound to that version; the bypass token
+/// verifies at the holder for a bypass request, the plain one only for a plain request. DENY: the bypass bit alone,
+/// `LEGAL_HOLD | RETENTION`, `RETENTION` on the legal-hold operation and on PutObjectTagging, and a plain `RETENTION`
+/// token presented for a bypass.
+#[test]
+fn ct_auz_68_a_retention_token_carries_the_bypass_only_when_issued_with_it() {
+    let g = guards();
+    fn with<'a>(
+        ctx: &'a RequestContext,
+        g: &'a PolicyGuardSet,
+        ops: CapOps,
+        read: InternalGenerationId,
+    ) -> IssueRequest<'a> {
+        IssueRequest {
+            read_generation: Some(read),
+            ..request(ctx, g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        }
+    }
+    let spec = |selector, operation| Spec {
+        selector,
+        ..Spec::new(operation, AccessClass::Write)
+    };
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    for selector in [PublicVersionSelector::Current, version_selector()] {
+        let ctx = spec(selector, op::PUT_OBJECT_RETENTION).unresolved();
+        let at = |token: &[u8], ops: CapOps| {
+            at_holder(
+                token,
+                &session_key(),
+                3,
+                &object(NS),
+                generation(),
+                range(0, 0),
+                op::PUT_OBJECT_RETENTION,
+                ops,
+            )
+        };
+        let plain = issued(&with(&ctx, &g, CapOps::RETENTION, generation()));
+        let v = at(plain.token(), CapOps::RETENTION).unwrap();
+        assert_eq!(v.body().ops, CapOps::RETENTION, "{selector:?}");
+        assert!(
+            at(plain.token(), bypass).is_err(),
+            "a plain retention token presented for a bypass"
+        );
+        let b = issue_governance_bypass(
+            &with(&ctx, &g, bypass, generation()),
+            &bypass_decision(&ctx, &g),
+            tid(99),
+            &session_key(),
+        )
+        .unwrap();
+        let v = at(b.token(), bypass).unwrap();
+        assert_eq!(v.body().ops, bypass, "{selector:?}");
+        assert_eq!(v.body().binding.generation, generation().into());
+    }
+    let ctx = spec(PublicVersionSelector::Current, op::PUT_OBJECT_RETENTION).unresolved();
+    refused(
+        &with(&ctx, &g, CapOps::RETENTION_BYPASS, generation()),
+        "the bypass bit alone",
+    );
+    refused(
+        &with(
+            &ctx,
+            &g,
+            CapOps::LEGAL_HOLD.with(CapOps::RETENTION),
+            generation(),
+        ),
+        "LEGAL_HOLD | RETENTION",
+    );
+    let hold = spec(PublicVersionSelector::Current, op::PUT_OBJECT_LEGAL_HOLD).unresolved();
+    refused(
+        &with(&hold, &g, CapOps::RETENTION, generation()),
+        "RETENTION on the legal-hold operation",
+    );
+    refused(
+        &with(&hold, &g, bypass, generation()),
+        "a bypass token on the legal-hold operation",
+    );
+    let tag = spec(PublicVersionSelector::Current, op::PUT_OBJECT_TAGGING).unresolved();
+    refused(
+        &with(&tag, &g, CapOps::RETENTION, generation()),
+        "RETENTION for PutObjectTagging",
+    );
+}
+
+/// S4.6 Object Lock slice 2, M1 (XO, 11 November 2026). DENY: a PutObjectRetention context without the second SEAM-14
+/// decision cannot get the bypass bit at the kernel, even when the lb's check is skipped: `issue` refuses
+/// `RETENTION | RETENTION_BYPASS` at `Current` and at `Id(t)`, with nothing minted.
+#[test]
+fn ct_auz_68_the_bypass_bit_is_refused_without_the_second_decision() {
+    let g = guards();
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    for selector in [PublicVersionSelector::Current, version_selector()] {
+        let ctx = Spec {
+            selector,
+            ..Spec::new(op::PUT_OBJECT_RETENTION, AccessClass::Write)
+        }
+        .unresolved();
+        refused(
+            &IssueRequest {
+                read_generation: Some(generation()),
+                ..request(&ctx, &g, CapKind::ObjectMetadata, bypass, range(0, 0), None)
+            },
+            "RETENTION | RETENTION_BYPASS without the second decision",
+        );
+    }
+}
+
+/// S4.6 Object Lock slice 2, M1. DENY: `issue_governance_bypass` refuses a second decision that is not the bypass's
+/// for this request: the primary decision itself (another action), one over another guard set, one for another key,
+/// one for another principal; and a bypass decision beside plain `RETENTION`, or on the legal-hold operation. ALLOW
+/// (same fixture): the matching decision issues `RETENTION | RETENTION_BYPASS`, which verifies at the holder.
+#[test]
+fn ct_auz_68_the_bypass_bit_needs_the_bypass_decision_of_this_request() {
+    let g = guards();
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    let ctx = Spec {
+        selector: PublicVersionSelector::Current,
+        ..Spec::new(op::PUT_OBJECT_RETENTION, AccessClass::Write)
+    }
+    .unresolved();
+    fn with<'a>(ctx: &'a RequestContext, g: &'a PolicyGuardSet, ops: CapOps) -> IssueRequest<'a> {
+        IssueRequest {
+            read_generation: Some(generation()),
+            ..request(ctx, g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        }
+    }
+    let deny = |r: &IssueRequest<'_>, d: &AcceptedDecision, why: &str| {
+        assert_eq!(
+            issue_governance_bypass(r, d, tid(99), &session_key()).unwrap_err(),
+            AuthError::CapabilityInvalid,
+            "{why}"
+        );
+    };
+    let right = bypass_decision(&ctx, &g);
+    deny(
+        &with(&ctx, &g, bypass),
+        &accepted_for(&ctx, &g),
+        "the primary decision (s3:PutObjectRetention) as the bypass",
+    );
+    let other_guards = PolicyGuardSet::new(vec![(
+        PolicyGuardKey::NsPolicy { stripe: 7 },
+        NonZeroU64::new(6).unwrap(),
+    )])
+    .unwrap();
+    deny(
+        &with(&ctx, &g, bypass),
+        &bypass_decision(&ctx, &other_guards),
+        "a bypass decision over another guard set",
+    );
+    let bucket = ctx.bucket().map(|b| b.bucket).unwrap();
+    let other_key = AcceptedDecision::for_test(
+        g.clone(),
+        ctx.principal().principal,
+        *ctx.scope(),
+        target_digest(
+            ctx.scope(),
+            &AuthzTarget::Object(bucket, ObjectKey::from_wire_bytes(b"other/key").unwrap()),
+        ),
+        "s3:BypassGovernanceRetention".parse().unwrap(),
+    );
+    deny(
+        &with(&ctx, &g, bypass),
+        &other_key,
+        "a bypass decision for another key",
+    );
+    let other_principal = AcceptedDecision::for_test(
+        g.clone(),
+        tid(88),
+        *ctx.scope(),
+        target_digest(ctx.scope(), &target_of(&ctx)),
+        "s3:BypassGovernanceRetention".parse().unwrap(),
+    );
+    deny(
+        &with(&ctx, &g, bypass),
+        &other_principal,
+        "a bypass decision for another principal",
+    );
+    deny(
+        &with(&ctx, &g, CapOps::RETENTION),
+        &right,
+        "a bypass decision beside plain RETENTION",
+    );
+    let hold = Spec {
+        selector: PublicVersionSelector::Current,
+        ..Spec::new(op::PUT_OBJECT_LEGAL_HOLD, AccessClass::Write)
+    }
+    .unresolved();
+    deny(
+        &with(&hold, &g, bypass),
+        &bypass_decision(&hold, &g),
+        "a bypass decision on the legal-hold operation",
+    );
+    // ALLOW: the matching second decision
+    let b =
+        issue_governance_bypass(&with(&ctx, &g, bypass), &right, tid(99), &session_key()).unwrap();
+    let v = at_holder(
+        b.token(),
+        &session_key(),
+        3,
+        &object(NS),
+        generation(),
+        range(0, 0),
+        op::PUT_OBJECT_RETENTION,
+        bypass,
+    )
+    .unwrap();
+    assert_eq!(v.body().ops, bypass);
 }
 
 /// OD-AUZ-33 DENY: a LIST context (`ListObjectsV2`, access `List`, no object) asking for `MetadataRead` with `LIST`,

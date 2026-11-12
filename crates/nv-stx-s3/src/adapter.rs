@@ -548,6 +548,16 @@ pub enum SuccessOutcome<'a> {
         /// The hold is `ON`.
         on: bool,
     },
+    /// `PutObjectRetention` (S4.6 Object Lock slice 2): `200` with no body, once the version's retention is committed.
+    PutObjectRetention,
+    /// `GetObjectRetention` (S4.6 Object Lock slice 2): `200` with the version's `Retention` document. A version with
+    /// no retention is the handler's refusal, never this outcome.
+    GetObjectRetention {
+        /// COMPLIANCE (else GOVERNANCE).
+        compliance: bool,
+        /// The RetainUntilDate, Unix milliseconds (at or after the epoch).
+        retain_until_ms: i64,
+    },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
         /// The bucket name as the request named it.

@@ -1195,6 +1195,13 @@ pub(crate) fn admit(
         Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_GET_LEGAL_HOLD => {
             Some(authority::op::GET_OBJECT_LEGAL_HOLD)
         }
+        // S4.6 Object Lock slice 2: PutObjectRetention 42, GetObjectRetention 43
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_PUT_RETENTION => {
+            Some(authority::op::PUT_OBJECT_RETENTION)
+        }
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_GET_RETENTION => {
+            Some(authority::op::GET_OBJECT_RETENTION)
+        }
         Some(px::target_identity::Kind::Metadata(_)) => return Err(structure()),
         _ => None,
     };
@@ -1249,15 +1256,27 @@ pub(crate) fn admit(
     // Write grant
     // S4.6 Object Lock slice 1: a legal-hold write carries an ObjectMetadata token of exactly LEGAL_HOLD (Write grant),
     // its read an ObjectRead token of READ (Read grant; the SEAM-14 owner's condition 3)
-    let meta_op = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
-        Some(px::target_identity::Kind::Metadata(t)) => t.op,
-        _ => 0,
+    // S4.6 Object Lock slice 2: a retention write carries an ObjectMetadata token holding RETENTION, and RETENTION_BYPASS
+    // too when the target asks for the GOVERNANCE bypass (verify checks containment, so a plain token never admits a
+    // bypass request); its read an ObjectRead token of READ
+    let (meta_op, bypass) = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Metadata(t)) => (t.op, t.bypass_governance),
+        _ => (0, false),
     };
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
     } else if metadata && meta_op == px::METADATA_OP_PUT_LEGAL_HOLD {
         (CapOps::LEGAL_HOLD, CreditClass::Write)
-    } else if metadata && meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+    } else if metadata && meta_op == px::METADATA_OP_PUT_RETENTION && bypass {
+        (
+            CapOps::RETENTION.with(CapOps::RETENTION_BYPASS),
+            CreditClass::Write,
+        )
+    } else if metadata && meta_op == px::METADATA_OP_PUT_RETENTION {
+        (CapOps::RETENTION, CreditClass::Write)
+    } else if metadata
+        && (meta_op == px::METADATA_OP_GET_LEGAL_HOLD || meta_op == px::METADATA_OP_GET_RETENTION)
+    {
         (CapOps::READ, CreditClass::Read)
     } else if metadata {
         (CapOps::TAG, CreditClass::Write)
@@ -1298,11 +1317,12 @@ pub(crate) fn admit(
     }
     // S4.6: only an ObjectMetadata token writes a tag set (TAG is that kind's only op; the kind is named all the same)
     // S4.6 Object Lock slice 1: a legal-hold read only with an ObjectRead token, never a LEGAL_HOLD (or TAG) one
-    let metadata_kind = if meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
-        CapKind::ObjectRead
-    } else {
-        CapKind::ObjectMetadata
-    };
+    let metadata_kind =
+        if meta_op == px::METADATA_OP_GET_LEGAL_HOLD || meta_op == px::METADATA_OP_GET_RETENTION {
+            CapKind::ObjectRead
+        } else {
+            CapKind::ObjectMetadata
+        };
     if metadata && cap.header().kind != metadata_kind {
         return Err(capability_invalid(AdmitCheck::Capability));
     }

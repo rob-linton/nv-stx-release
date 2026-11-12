@@ -171,6 +171,10 @@ pub struct CommittedInput {
     /// User metadata.
     #[prost(btree_map = "string, string", tag = "5")]
     pub user_metadata: BTreeMap<String, String>,
+    /// S3.2 `describe`: this object's Source handle (a 17-byte `HandleRef`, see [`DescribeArgs`]), or empty when the
+    /// invocation may not call `describe`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub source_handle: Vec<u8>,
 }
 
 /// What an `object.pre-publish` gate sees of the exact candidate; no body handle.
@@ -191,6 +195,10 @@ pub struct CandidateInput {
     /// User metadata.
     #[prost(btree_map = "string, string", tag = "5")]
     pub user_metadata: BTreeMap<String, String>,
+    /// S3.2 `describe`: this candidate's Source handle (a 17-byte `HandleRef`, see [`DescribeArgs`]), or empty when the
+    /// invocation may not call `describe`.
+    #[prost(bytes = "vec", tag = "6")]
+    pub source_handle: Vec<u8>,
 }
 
 /// The prospective scope the broker derived (`config-callback.proto` `DerivedScope`, SEAM-17 §3.16.7).
@@ -622,7 +630,8 @@ pub struct HostCall {
     /// SEAM-16 §3.12.4 method ID (u16 range).
     #[prost(uint32, tag = "2")]
     pub method: u32,
-    /// The method's argument message, encoded ([`LogRecord`] for 0x000B `log`, [`StateGetArgs`] for 0x0006,
+    /// The method's argument message, encoded ([`DescribeArgs`] for 0x0002, [`LogRecord`] for 0x000B `log`,
+    /// [`StateGetArgs`] for 0x0006,
     /// [`StateCasArgs`] for 0x0007, [`EmitMetricArgs`] for 0x000A).
     #[prost(bytes = "vec", tag = "3")]
     pub args: Vec<u8>,
@@ -641,6 +650,42 @@ pub struct HostResult {
     /// ([`StateGetValue`] for 0x0006, [`StateCasValue`] for 0x0007).
     #[prost(bytes = "vec", tag = "2")]
     pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x0002 `describe` (S3.2, WP-D2-02; SEAM-16 §3.12.4, capability `metadata.read`). A
+/// `HandleRef` is 17 opaque bytes: kind (1 = source) | slot (u32 BE) | generation (u32 BE) | session tag (u64 BE); it
+/// means something only in the session and invocation it was issued for.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DescribeArgs {
+    /// A `HandleRef` the broker issued in this invocation.
+    #[prost(bytes = "vec", tag = "1")]
+    pub source_handle: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The value of host method 0x0002 `describe`: the object the handle was issued for, at most 8 KiB encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PermittedMetadata {
+    /// Bucket name.
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    /// Object key.
+    #[prost(string, tag = "2")]
+    pub key: String,
+    /// Length in bytes.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    /// Content type.
+    #[prost(string, tag = "4")]
+    pub content_type: String,
+    /// User metadata.
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub user_metadata: BTreeMap<String, String>,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

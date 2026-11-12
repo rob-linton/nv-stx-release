@@ -571,6 +571,34 @@ pub(crate) struct ExecHost<S: ExecSource> {
     stamp: crate::stamp::StampClock,
     /// D36 (c): the HELLO's `max_early_windows` each session of this host holds ([`Knobs::early_cap`]).
     early_cap: u32,
+    /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
+    /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
+    /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
+    #[cfg(test)]
+    pub(crate) test_now: Option<nv_stx_locks::time::QualifiedNow>,
+}
+
+impl<S: ExecSource> ExecHost<S> {
+    /// S4.6 Object Lock slice 2: the time a retention change is decided against: unqualified in every product build
+    /// (OD-LK-25, never the system clock); a test may inject a qualified one through `test_now`.
+    fn retention_now(
+        &self,
+    ) -> Result<nv_stx_locks::time::QualifiedNow, nv_stx_locks::time::TimeUnavailable> {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return Ok(now);
+        }
+        product_retention_now()
+    }
+}
+
+/// S4.6 Object Lock slice 2: a product build's retention time: SEAM-06 trusted time is not wired into storage yet
+/// (OD-LK-25), so always `Unqualified`, never the system clock.
+pub(crate) fn product_retention_now()
+-> Result<nv_stx_locks::time::QualifiedNow, nv_stx_locks::time::TimeUnavailable> {
+    Err(nv_stx_locks::time::TimeUnavailable {
+        state: nv_stx_locks::time::TimeState::Unqualified,
+    })
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -757,6 +785,8 @@ impl<S: ExecSource> ExecHost<S> {
             lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
             early_cap: knobs.early_cap,
+            #[cfg(test)]
+            test_now: None,
         }
     }
 
@@ -4282,6 +4312,127 @@ impl<S: ExecSource> SessionExec<S> {
             }
         }
     }
+
+    /// S4.6 Object Lock slice 2 (route A): the unary PutObjectRetention (a kind 14 token holding `RETENTION`, and
+    /// `RETENTION_BYPASS` exactly when the target asks for the bypass, which admission checked) or GetObjectRetention
+    /// (an `ObjectRead` token). object-io's `put_retention` decides the change with SEAM-06 §3.14.2's
+    /// `evaluate_retention_change` inside the guarded transaction and rewrites only field 64 of the bound version under a
+    /// fresh `CommitId`, answered `Committed`; `get_retention` reads it, answered `RetentionDone`. The bypass counts only
+    /// from the verified token (the lb authorized `s3:BypassGovernanceRetention` and saw the header); the time is
+    /// [`ExecHost::retention_now`], unqualified in every product build, so a change that needs it answers
+    /// `LK_TIME_UNQUALIFIED` (503).
+    fn retention(
+        &mut self,
+        a: &Admitted,
+        t: &px::MetadataTarget,
+        generation: InternalGenerationId,
+    ) -> proto::ResponseEnvelope {
+        use nv_stx_locks::retention::RetentionAuthz;
+        use nv_stx_locks::time::UnixMillis;
+        use nv_stx_object_io::pipeline::retention::{
+            RetentionRequest, get_retention, put_retention,
+        };
+        use nv_stx_object_io::pipeline::versioning::{Retention, RetentionMode};
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = RetentionRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            generation,
+            commit_id,
+            versioning: super::versioning::object_policy(),
+        };
+        let audit = || {
+            Some(px::AuditEvidence {
+                required: false,
+                persisted: Vec::new(),
+            })
+        };
+        let md = self.host.meta.authority();
+        let answer = if t.op == px::METADATA_OP_GET_RETENTION {
+            self.host.rt.block_on(get_retention(md, &req)).map(|r| {
+                let (mode, retain_until_ms) = match r {
+                    None => (px::RETENTION_MODE_NONE, 0),
+                    Some(r) => (
+                        match r.mode {
+                            RetentionMode::Governance => px::RETENTION_MODE_GOVERNANCE,
+                            RetentionMode::Compliance => px::RETENTION_MODE_COMPLIANCE,
+                        },
+                        r.retain_until.as_millis(),
+                    ),
+                };
+                px::outcome::Kind::Retention(px::RetentionDone {
+                    internal_generation: generation.as_bytes().to_vec(),
+                    mode,
+                    retain_until_ms,
+                })
+            })
+        } else {
+            // validate_target admitted only none (with no date) or a mode with a non-zero date
+            let new = match t.retention_mode {
+                px::RETENTION_MODE_GOVERNANCE => Some(RetentionMode::Governance),
+                px::RETENTION_MODE_COMPLIANCE => Some(RetentionMode::Compliance),
+                _ => None,
+            }
+            .map(|mode| Retention {
+                mode,
+                retain_until: UnixMillis::from_millis(t.retain_until_ms),
+            });
+            // per SEAM-06 §3.14.2, admission verified a token holding RETENTION (the lb's s3:PutObjectRetention), and
+            // RETENTION_BYPASS whenever bypass_governance is set (s3:BypassGovernanceRetention plus the header)
+            let authz = RetentionAuthz {
+                may_put_retention: true,
+                may_bypass_governance: t.bypass_governance,
+                bypass_header: t.bypass_governance,
+            };
+            let now = self.host.retention_now();
+            self.host
+                .rt
+                .block_on(put_retention(
+                    md,
+                    &req,
+                    new,
+                    &authz,
+                    now.as_ref().map_err(|e| *e),
+                ))
+                .map(|done| {
+                    tracing::info!(
+                        mode = t.retention_mode,
+                        bypass = t.bypass_governance,
+                        "exec: retention write committed"
+                    );
+                    px::outcome::Kind::Committed(px::CommittedOutcome {
+                        internal_generation: done.generation.as_bytes().to_vec(),
+                        public_version_id: Vec::new(),
+                        etag: Vec::new(),
+                        commit_id: commit_id.as_bytes().to_vec(),
+                        delete_marker: false,
+                    })
+                })
+        };
+        match answer {
+            Ok(kind) => ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                outcome: Some(px::Outcome { kind: Some(kind) }),
+                audit: audit(),
+            })),
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: retention refused");
+                failure(status, &e)
+            }
+        }
+    }
 }
 
 impl<S: ExecSource> SessionExec<S> {
@@ -5473,6 +5624,16 @@ impl<S: ExecSource> SessionExec<S> {
             ) =>
             {
                 self.legal_hold(&admitted, t, generation)
+            }
+            (
+                Some(px::target_identity::Kind::Metadata(t)),
+                AdmittedTarget::Metadata { generation },
+            ) if matches!(
+                t.op,
+                px::METADATA_OP_PUT_RETENTION | px::METADATA_OP_GET_RETENTION
+            ) =>
+            {
+                self.retention(&admitted, t, generation)
             }
             (
                 Some(px::target_identity::Kind::Metadata(t)),

@@ -82,6 +82,7 @@ mod multipart;
 pub(crate) mod put_admit;
 mod relay;
 pub(crate) mod render;
+mod retention;
 pub(crate) mod stage;
 mod tag_write;
 pub(crate) mod warn_gate;
@@ -154,6 +155,8 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectLegalHold and GetObjectLegalHold likewise (S4.6 Object Lock slice 1): their oracles are CP-021's
 /// `put_object_legal_hold_args` and `get_object_legal_hold_args`; the named or current version is resolved, then one
 /// `Metadata` dispatch (`legal_hold`), never normalized.
+/// PutObjectRetention and GetObjectRetention likewise (S4.6 Object Lock slice 2): CP-021's `put_object_retention_args`
+/// and `get_object_retention_args`, then one `Metadata` dispatch (`retention`).
 /// GetBucketLimits and PutBucketLimits likewise (SEAM-21 slice 1, pilot): their oracles are CP-021's
 /// `get_bucket_limits_args` and `put_bucket_limits_args` (a PUT names exactly one `If-Match`), authorized on the bucket
 /// target for its owner alone, and dispatched as `Bucket` targets: storage renders the view, or checks the change
@@ -162,7 +165,7 @@ pub(crate) use endpoint::EndpointDirectory;
 /// The four identity-mapping operations likewise (S4.7, XO ruling (d)): their oracle is CP-021's
 /// `identity::identity_mapping_args`; each is authorized on the namespace target for its owner alone and dispatched as an
 /// `IdentityMapping` target (`identity_mapping`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 45] = [
+pub(crate) const SERVED: [S3OperationId; 47] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -202,6 +205,8 @@ pub(crate) const SERVED: [S3OperationId; 45] = [
     S3OperationId::GetObjectLegalHold,
     S3OperationId::WriterLockReconcile,
     S3OperationId::WriterLockBreak,
+    S3OperationId::PutObjectRetention,
+    S3OperationId::GetObjectRetention,
     S3OperationId::GetBucketLimits,
     S3OperationId::PutBucketLimits,
     S3OperationId::PutIdentityMapping,
@@ -775,6 +780,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             S3OperationId::GetObjectLegalHold => {
                 nv_stx_cp_021_s3::adapter::get_object_legal_hold_args(&p).map(|_| ())
             }
+            // S4.6 Object Lock slice 2: likewise
+            S3OperationId::PutObjectRetention => {
+                nv_stx_cp_021_s3::adapter::put_object_retention_args(&p).map(|_| ())
+            }
+            S3OperationId::GetObjectRetention => {
+                nv_stx_cp_021_s3::adapter::get_object_retention_args(&p).map(|_| ())
+            }
             S3OperationId::DeleteObjectTagging => {
                 nv_stx_cp_021_s3::adapter::delete_object_tagging_args(&p)
             }
@@ -983,6 +995,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 grant: verified.grant,
                 restriction: verified.restriction.as_ref(),
                 version_selected: false,
+                bypass_requested: false,
             };
             let decided = match authz::read_namespace_policy_state(&self.meta, &header, ev).await {
                 Ok(answer) => authz::decide_namespace(&parts, &answer),
@@ -1187,6 +1200,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             // S4.6 slice 3a: the same test the error target uses (`ErrorTarget::for_request`), so a version read is
             // decided, and refused, as one
             version_selected: p.version_selected(),
+            // S4.6 Object Lock slice 2 (the SEAM-14 owner's condition 1): the bypass header, read once, by CP-021, and
+            // only for a PutObjectRetention; the lb never reads the raw header again
+            bypass_requested: p.op() == S3OperationId::PutObjectRetention
+                && nv_stx_cp_021_s3::retention::bypass_governance(&p),
         };
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
         // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
@@ -1607,6 +1624,19 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Box::pin(self.legal_hold(&exec, r, body))
                         .await
                         .map(relay::Relayed::Response)
+                } else if matches!(
+                    p.op(),
+                    S3OperationId::PutObjectRetention | S3OperationId::GetObjectRetention
+                ) {
+                    // S4.6 Object Lock slice 2: resolved, then one unary Metadata dispatch, never relayed
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    Box::pin(self.retention(&exec, r, body))
+                        .await
+                        .map(relay::Relayed::Response)
                 } else if writer_lock::is_lock_op(p.op()) {
                     // S4.6 writer locks: one unary WriterLock dispatch, never relayed
                     let Some(pool) = self.exec.as_ref() else {
@@ -1649,6 +1679,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     S3OperationId::PutObjectTagging | S3OperationId::DeleteObjectTagging => false,
                     // S4.6 Object Lock slice 1: likewise never decided from the cache
                     S3OperationId::PutObjectLegalHold | S3OperationId::GetObjectLegalHold => false,
+                    // S4.6 Object Lock slice 2: likewise
+                    S3OperationId::PutObjectRetention | S3OperationId::GetObjectRetention => false,
                     // S4.6 writer locks: likewise never decided from the cache (`authz::policy_cacheable`)
                     S3OperationId::WriterLockAcquire
                     | S3OperationId::WriterLockHeartbeat
