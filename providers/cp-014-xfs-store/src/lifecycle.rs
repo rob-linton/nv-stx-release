@@ -388,6 +388,15 @@ impl EncodedStore for OpenPool {
         self.store.write_records(scope, batch).await
     }
 
+    // S6.27: forwarded, so the open pool writes a payload in parts from its parts (the default would join them)
+    async fn write_records_gathered(
+        &self,
+        scope: &StoreScope,
+        batch: nv_stx_encoded_store::store::GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.store.write_records_gathered(scope, batch).await
+    }
+
     async fn read_record<'b>(
         &self,
         scope: &StoreScope,
