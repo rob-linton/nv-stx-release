@@ -51,6 +51,9 @@ mod legal_hold_tests;
 mod retention_tests;
 #[path = "tag_write_tests.rs"]
 mod tag_write_tests;
+// S4.7: the namespace identity mappings, a child of this module so it reuses these helpers
+#[path = "identity_mapping_tests.rs"]
+mod identity_mapping_tests;
 
 // S1.23 P11: the front end over a directory from the signed metadata catalog (nv-stx8's F1-F3), reusing these helpers
 #[path = "catalog_tests.rs"]
@@ -7057,9 +7060,38 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("x-nv-stx-lock-reason", "owner host lost"),
     ];
     const LIMITS: Headers = &[("content-length", "64"), ("if-match", "\"lim-0\"")];
-    let cases: [Case; 43] = [
+    let cases: [Case; 47] = [
         (O::GetBucketLimits, "GET", "/own", "x-nv-stx-limits", &[]),
         (O::PutBucketLimits, "PUT", "/own", "x-nv-stx-limits", LIMITS),
+        // S4.7: the identity mappings (service path; a subject's `:` percent-encoded as an SDK sends it)
+        (
+            O::PutIdentityMapping,
+            "PUT",
+            "/",
+            "x-nv-stx-identity-mapping=principal%3Apr_0123456789abcdefghjkmnpqrs&x-nv-stx-sid=S-1-5-32-544",
+            CL,
+        ),
+        (
+            O::GetIdentityMapping,
+            "GET",
+            "/",
+            "x-nv-stx-identity-mapping=group%3Agr_0123456789abcdefghjkmnpqrs",
+            &[],
+        ),
+        (
+            O::DeleteIdentityMapping,
+            "DELETE",
+            "/",
+            "x-nv-stx-identity-mapping=principal%3Apr_0123456789abcdefghjkmnpqrs",
+            &[],
+        ),
+        (
+            O::ListIdentityMappings,
+            "GET",
+            "/",
+            "x-nv-stx-identity-mappings&max-keys=10",
+            &[],
+        ),
         (
             O::WriterLockReconcile,
             "POST",
@@ -7211,6 +7243,15 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::CreateTenantPrincipal {
                 // S1.14 task 3: dispatched as a Principal target, never normalized: CP-021's CreateTenantPrincipal checks
                 nv_stx_cp_021_s3::bucket::create_principal_args(p)
+            } else if matches!(
+                p.op(),
+                O::PutIdentityMapping
+                    | O::GetIdentityMapping
+                    | O::DeleteIdentityMapping
+                    | O::ListIdentityMappings
+            ) {
+                // S4.7: dispatched as an IdentityMapping target, never normalized: CP-021's identity-mapping checks
+                nv_stx_cp_021_s3::identity::identity_mapping_args(p).map(|_| ())
             } else if p.op() == O::CreateBucket {
                 // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
                 nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())

@@ -736,7 +736,9 @@ fn operation_of(request: &str) -> &'static str {
     let line = request.lines().next().unwrap();
     let mut it = line.split(' ');
     let (method, target) = (it.next().unwrap(), it.next().unwrap());
-    nv_stx_mgmt_api::route::resolve(method, target)
+    // the router matches the path without its query, as the agent does
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    nv_stx_mgmt_api::route::resolve(method, path)
         .unwrap_or_else(|| panic!("{line}: no registry row"))
         .0
         .operation
@@ -919,6 +921,7 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
+        ("index list", get(index_list_command())),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -4242,6 +4245,198 @@ fn the_me_show_verb() {
     let extra = me(r#"["node.admin"]"#, false).replacen('{', r#"{"x":1,"#, 1);
     for bad in [extra.as_str(), r#"{"node_id":"nd_x"}"#, "not json"] {
         assert_eq!(me_table(bad.as_bytes()), None, "{bad}");
+    }
+}
+
+fn tenant_text() -> String {
+    TenantId::from_bytes([0x11; 16]).unwrap().to_text()
+}
+
+fn namespace_text() -> String {
+    NamespaceId::from_bytes([0x22; 16]).unwrap().to_text()
+}
+
+fn bucket_id_text() -> String {
+    BucketId::from_bytes([0x42; 16]).unwrap().to_text()
+}
+
+fn index_list_command() -> Command {
+    Command::IndexList {
+        tenant: tenant_text(),
+        namespace: namespace_text(),
+        bucket_id: bucket_id_text(),
+    }
+}
+
+/// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, and the answer renders as
+/// FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows (`-` for no watermark). DENY: a missing option, a value
+/// that is no ID of its kind (it would reach the target), a bucket name for `--bucket-id`, `--bucket` (search's) and
+/// `--prefix` on this verb, and `--bucket-id` on `search` are usage errors; the concealed 404 exits non-zero with the
+/// problem.
+#[test]
+fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let base = [
+        "index",
+        "list",
+        "--tenant",
+        tn,
+        "--namespace",
+        ns,
+        "--bucket-id",
+        bk,
+    ];
+    assert_eq!(parse(&base), Ok(index_list_command()));
+    assert!(USAGE.contains(
+        "index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>"
+    ));
+    let other_tenant = format!("{tn}&namespace_id={ns}");
+    let other_bucket = format!("{bk}/../{bk}");
+    let index_list = |t: &'static str, v: &str| -> Vec<String> {
+        let mut words: Vec<String> = base.iter().map(|w| (*w).to_owned()).collect();
+        let at = words.iter().position(|w| w == t).unwrap() + 1;
+        v.clone_into(&mut words[at]);
+        words
+    };
+    let swapped = [
+        index_list("--tenant", "tn_x"),
+        index_list("--tenant", &other_tenant),
+        index_list("--namespace", bk),
+        index_list("--bucket-id", "photos"),
+        index_list("--bucket-id", ns),
+        index_list("--bucket-id", &other_bucket),
+    ];
+    for bad in &swapped {
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+    for bad in [
+        &base[..6],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+        ],
+        &[&base[..], &["--bucket", "photos"]].concat(),
+        &[&base[..], &["--prefix", "a/"]].concat(),
+        &[&base[..], &["--page-size", "5"]].concat(),
+        &[
+            "search",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+            "--bucket-id",
+            bk,
+        ],
+        &["trust", "show", "--bucket-id", bk],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let body = r#"{"indexes":[{"field":"content_type","state":"ready","definition_generation":"2","required":false,"watermark":{"snapshot_ts":"77","frontier":["5","0"]}},{"field":"size","state":"building","definition_generation":"1","required":false,"watermark":null}]}"#;
+    let table = "FIELD         STATE     GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n\
+                 content_type  ready     2           false     77            5,0\n\
+                 size          building  1           false     -             -\n";
+    assert_eq!(index_table(body.as_bytes()).unwrap(), table);
+    assert!(index_table(b"{}").is_none());
+    // the round trip: one GET of the documented target, the table on stdout
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, body.to_owned())],
+        "index-list",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!(
+            "GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1"
+        )]
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), table);
+    // DENY: the broker's concealed refusal is a 404 problem, never an empty table
+    let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
+    let (code, out, _) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(404, problem.to_owned())],
+        "index-list-404",
+    );
+    assert_ne!(code, 0);
+    assert!(!String::from_utf8(out).unwrap().contains("FIELD"));
+}
+
+/// `index list`'s other answers. ALLOW: an empty list (no definition: the index is disabled for the namespace) is the
+/// header alone and exit 0; `failed` and `dropping` render by name; `--output json` parses on this verb and prints the
+/// body unchanged, with no table. DENY: the concealed 404 prints its problem document as is, never a table, and exits
+/// 5 (`not_found`), whatever `--output` says.
+#[test]
+fn the_index_list_verb_renders_an_empty_list_every_state_json_and_its_problem() {
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let mut argv = vec!["--endpoint", "https://h:1", "--ca-file", "/c"];
+    argv.extend(["--output", "json", "index", "list", "--tenant", &tn]);
+    argv.extend(["--namespace", &ns, "--bucket-id", &bk]);
+    let r = parse_argv(&argv).unwrap();
+    assert_eq!((r.command, r.output), (index_list_command(), Output::Json));
+    let header = "FIELD  STATE  GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n";
+    let empty = r#"{"indexes":[]}"#;
+    assert_eq!(index_table(empty.as_bytes()).unwrap(), header);
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, empty.to_owned())],
+        "index-list-empty",
+    );
+    let target =
+        format!("GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1");
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(String::from_utf8(out).unwrap(), header);
+    let states = r#"{"indexes":[{"field":"content_type","state":"failed","definition_generation":"3","required":true,"watermark":null},{"field":"size","state":"dropping","definition_generation":"18446744073709551615","required":false,"watermark":{"snapshot_ts":"9","frontier":["1"]}}]}"#;
+    assert_eq!(
+        index_table(states.as_bytes()).unwrap(),
+        "FIELD         STATE     GENERATION            REQUIRED  WATERMARK-TS  FRONTIER\n\
+         content_type  failed    3                     true      -             -\n\
+         size          dropping  18446744073709551615  false     9             1\n"
+    );
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Json,
+        vec![(200, states.to_owned())],
+        "index-list-json",
+    );
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(out, states.as_bytes(), "json is the body unchanged");
+    // DENY: the problem document, as search's, whatever --output says (a concealed not_found carries no detail_code:
+    // schemas/errors/fixtures/err/problem/invalid-concealed-detail-code.json)
+    let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+    for (output, tag) in [
+        (Output::Table, "index-list-404-t"),
+        (Output::Json, "index-list-404-j"),
+    ] {
+        let (code, out, lines, err) = run_seq_err(
+            index_list_command(),
+            output,
+            vec![(404, problem.to_owned())],
+            tag,
+        );
+        assert_eq!(lines, vec![target.clone()]);
+        // not_found with effect none exits 5 (the CLI exit table, nv_stx_errors::map::cli)
+        assert_eq!(code, 5, "{tag}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(problem), "{out}");
+        assert!(!out.contains("FIELD"), "{out}");
+        assert!(err.contains("HTTP 404"), "{err}");
     }
 }
 

@@ -6683,6 +6683,87 @@ mod bed_rerun {
             }
 
             #[cfg(feature = "bed-config-source")]
+            /// S6.20 E3b-3 residual (nv-stx2's L3 on #1972, no undercount): a blind DELETE's withdrawal of two given-up
+            /// PUTs (S6.23 D2-3) commits one `io.object.withdrawn` record each, and the namespace's T1 reserve reading
+            /// moves up by at least that many at once, before any sealer pass runs (no sealer thread exists here), as a
+            /// key DELETE's does. The exec arm's commit and post-commit step (`serve::withdraw_commit`) run over the
+            /// real in-memory store; the store's own outbox rows are the independent count. Falsification: without the
+            /// `sealer.committed` calls in `withdraw_commit` (main at a2ce28cac) the reading does not move.
+            #[test]
+            fn e3b3_a_blind_delete_withdrawal_counts_its_records_in_the_reserve() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::serve::withdraw_commit;
+                use nv_stx_object_io::pipeline::delete::{WithdrawRequest, WithdrawalIds};
+                use nv_stx_types::id::InternalGenerationId;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_c, a) = answered_and_held(&ack, &gate, &rt);
+                let mrt = timed_runtime();
+                let b: BucketId = tid(BUCKET);
+                let events = || {
+                    md.mem
+                        .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
+                        .len()
+                };
+                let events_before = events();
+                // the reserve: known, with no sealer thread (nothing seals between the two readings)
+                let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+                sealer.reserve().preload(0);
+                sealer.reserve().note(&a.ctx, b);
+                let ns = ns_key(&a.ctx);
+                let before = sealer.reserve().unsealed(ns).expect("harness: known");
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                // two given-up PUTs of the key, never published (no marker yet)
+                let withdraw: [(CommitId, InternalGenerationId); 2] =
+                    [(tid(0x71), tid(0x72)), (tid(0x73), tid(0x74))];
+                let ids = [
+                    WithdrawalIds {
+                        audit_event_id: tid(0x75),
+                        outbox_event_id: tid(0x76),
+                    },
+                    WithdrawalIds {
+                        audit_event_id: tid(0x77),
+                        outbox_event_id: tid(0x78),
+                    },
+                ];
+                let done = withdraw_commit(
+                    &md.mem,
+                    mrt.handle(),
+                    &sealer,
+                    &WithdrawRequest {
+                        ctx: &a.ctx,
+                        bucket: b,
+                        key: &key,
+                        withdraw: &withdraw,
+                        withdraw_ids: &ids,
+                        // the audit record's time (an all-zero time is refused)
+                        now_ns: 1_762_000_000_000_000_000,
+                    },
+                )
+                .expect("the withdrawal commits");
+                assert_eq!(done.withdrawn, vec![withdraw[0].0, withdraw[1].0]);
+                // the independent oracle: the store holds the withdrawal's committed outbox events
+                let written = u64::try_from(events() - events_before).unwrap();
+                assert_eq!(
+                    written, 2,
+                    "harness: one io.object.withdrawn record per given-up PUT"
+                );
+                let after = sealer.reserve().unsealed(ns).expect("still known");
+                assert!(
+                    after >= before + written,
+                    "a blind DELETE's {written} withdrawal records moved the reserve reading by only {} before any \
+                     seal (before {before}, after {after})",
+                    after - before
+                );
+                // harness: A's held publication lands before the test ends
+                gate.release();
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+            }
+
+            #[cfg(feature = "bed-config-source")]
             /// S6.20 E3b-3 (nv-stx6's finding, no undercount): with the built-in index, a committed DELETE writes two
             /// outbox events in its object's partition (its gc.handoff and the S4.2 (h) `object.version-deleted`), and
             /// the namespace's T1 reserve reading moves up by at least that many at once, before any sealer pass runs

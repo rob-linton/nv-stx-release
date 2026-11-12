@@ -4,9 +4,11 @@
 // nvpv/1, the provider channel (SEAM-16 §3.19.5): the control messages and the dispatch header. The frame is the
 // nvwk/1 24-byte header with magic "NVPV" (4E 56 50 56), sent over the provider's systemd socket unit
 // (SOCK_STREAM, /run/nv-stx/providers/<instance>/nvpv.sock). This file holds the 0.17 increment:
-//   HELLO 0x01, HELLO_ACK 0x02, DISPATCH 0x10, DISPATCH_RESULT 0x11, SESSION_ERROR 0x41, SHUTDOWN 0x42.
-// The other §3.19.5 frame types (CONFIG_APPLY, DISPATCH_ITEM, DATA, REQUEST, RESPONSE, CANCEL, CREDIT, HEALTH,
-// HEALTH_RESULT, DRAIN) are known, and refused as protocol_violation until their messages are added here.
+//   HELLO 0x01, HELLO_ACK 0x02, DISPATCH 0x10, DISPATCH_RESULT 0x11, SESSION_ERROR 0x41, SHUTDOWN 0x42;
+// and, since S4.22 S2b-2 (CP-006's family nv-stx.telemetry-export.v1), CONFIG_APPLY 0x08 (ConfigApply), REQUEST 0x14
+// (the Dispatch header on a provider-opened, even stream) and RESPONSE 0x15 (the DispatchResult shape).
+// The other §3.19.5 frame types (DISPATCH_ITEM, DATA, CANCEL, CREDIT, HEALTH, HEALTH_RESULT, DRAIN) are known, and
+// refused as protocol_violation until their messages are added here.
 // Field numbers are append-only; every message reserves the critical-flagged `extensions` map (INV-EXT-75).
 syntax = "proto3";
 
@@ -76,6 +78,20 @@ message SessionError {
   string detail = 2;                      // at most 256 bytes; never a secret
   map<string, Extension> extensions = 15;
 }
+
+// 0x08 CONFIG_APPLY, host -> provider, on stream 0: validated typed configuration pinned to a generation (§3.22).
+// No answer frame: the provider reports the generation it applied in its family's own bodies. A generation that is
+// not above the last one applied on this session is refused by the provider and changes nothing.
+message ConfigApply {
+  uint32 family = 1;                      // u16 range; an index into the negotiated families
+  uint64 generation = 2;                  // the configuration generation, at least 1
+  bytes body = 3;                         // the family's configuration body, at most max_body with this header
+  map<string, Extension> extensions = 15;
+}
+
+// 0x14 REQUEST, provider -> host, opens a provider stream (even stream IDs): the Dispatch header above, for a method
+// in the family's host_methods[] only (OD-EXT-29 (a)); any other method is answered ERR_UNSUPPORTED.
+// 0x15 RESPONSE, host -> provider, terminal on that stream: the DispatchResult shape above.
 
 // 0x42 SHUTDOWN, host -> provider: finish, then exit.
 message Shutdown {

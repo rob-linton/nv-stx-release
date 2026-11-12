@@ -11,7 +11,7 @@ mod sid;
 pub use descriptor::{
     Ace, Acl, Component, DescriptorError, MAX_DESCRIPTOR_LEN, SecurityDescriptor,
 };
-pub use sid::{MAX_SUB_AUTHORITIES, Sid};
+pub use sid::{MAX_SUB_AUTHORITIES, Sid, SidTextError};
 
 /// ACE types (§3.14 support matrix): only these three are accepted, and each only in its own list.
 pub mod ace_type {

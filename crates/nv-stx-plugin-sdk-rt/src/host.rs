@@ -22,12 +22,44 @@ use std::sync::Arc;
 use prost::Message;
 
 use crate::config::BindingSettings;
-use crate::frame::FrameType;
+use crate::frame::{END_STREAM, FrameType};
 use crate::proto;
 use crate::session::{Channel, HasExtensions, SessionFault, decode};
 
 /// Host method 0x000B `log` (SEAM-16 §3.12.4; capability `log.emit`).
 pub const METHOD_LOG: u16 = 0x000B;
+/// Host method 0x0001 `read_range` (S3.2): up to `len` bytes of the object `source_handle` was issued for, from
+/// `offset`, with whether they end it. `source.read` is sequential: `offset` must be the bytes this invocation has
+/// already read (else `EXT_CAPABILITY_DENIED`). An empty handle, or `len` over [`READ_MAX_LEN`], is refused before
+/// sending; the broker refuses any handle it did not issue for this invocation (`EXT_HANDLE_INVALID`).
+pub fn read_range(
+    source_handle: &[u8],
+    offset: u64,
+    len: u32,
+) -> Result<(Vec<u8>, bool), HostError> {
+    if source_handle.is_empty() {
+        return Err(HostError::Refused(
+            "this invocation was given no source handle",
+        ));
+    }
+    if len > READ_MAX_LEN {
+        return Err(HostError::Refused("a read_range is at most 1 MiB"));
+    }
+    let args = proto::ReadRangeArgs {
+        source_handle: source_handle.to_vec(),
+        offset,
+        len,
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    LINK.with(|l| match l.borrow_mut().as_mut() {
+        Some(link) => link
+            .call_data(METHOD_READ_RANGE, &args)
+            .map(|(v, bytes)| (bytes, v.eof)),
+        None => Err(HostError::NoInvocation),
+    })
+}
+
 /// Host method 0x0006 `state_get` (SEAM-16 §3.12.4; capability `state.private`).
 pub const METHOD_STATE_GET: u16 = 0x0006;
 /// Host method 0x0007 `state_compare_exchange` (SEAM-16 §3.12.4; capability `state.private`).
@@ -59,6 +91,10 @@ pub const LOG_CALLS_PER_INVOCATION: u32 = 32;
 pub const METHOD_EMIT_METRIC: u16 = 0x000A;
 /// Host method 0x0002 `describe` (SEAM-16 §3.12.4; capability `metadata.read`; S3.2).
 pub const METHOD_DESCRIBE: u16 = 0x0002;
+/// Host method 0x0001 `read_range` (SEAM-16 §3.12.4; capability `source.read`; S3.2).
+pub const METHOD_READ_RANGE: u16 = 0x0001;
+/// The most bytes one `read_range` call returns (1 MiB); a longer request is refused before sending.
+pub const READ_MAX_LEN: u32 = 1 << 20;
 /// `EmitMetricArgs.kind` of a counter: the value is a delta ≥ 0.
 pub const METRIC_KIND_COUNTER: u32 = 1;
 /// `EmitMetricArgs.kind` of a gauge: the value is any i64.
@@ -132,12 +168,72 @@ impl Link {
         }
     }
 
-    fn ended(&mut self, e: End) -> Result<Vec<u8>, HostError> {
+    fn ended<T>(&mut self, e: End) -> Result<T, HostError> {
         self.end = Some(e);
         Err(HostError::SessionEnded)
     }
 
     fn call(&mut self, method: u16, args: &[u8]) -> Result<Vec<u8>, HostError> {
+        self.exchange(method, args).map(|(_, value)| value)
+    }
+
+    /// `read_range` (S3.2): the call, then the `DATA` frames on its stream up to `END_STREAM`, whose lengths must sum to
+    /// the value's `len` (more, or fewer, is a violation that ends the session).
+    fn call_data(
+        &mut self,
+        method: u16,
+        args: &[u8],
+    ) -> Result<(proto::ReadRangeValue, Vec<u8>), HostError> {
+        let (stream, value) = self.exchange(method, args)?;
+        let v = match decode::<proto::ReadRangeValue>(&*self.ch, &value) {
+            Ok(v) => v,
+            Err(f) => return self.ended(End::Fault(f)),
+        };
+        let want = v.len as usize;
+        let mut bytes = Vec::with_capacity(want);
+        loop {
+            let (h, body) = match self.ch.recv() {
+                Ok(Some(m)) => m,
+                Ok(None) => return self.ended(End::PeerClosed),
+                Err(f) => return self.ended(End::Fault(f)),
+            };
+            match h.frame_type {
+                FrameType::Data if h.stream_id == stream => {
+                    if bytes.len() + body.len() > want {
+                        let f = self
+                            .ch
+                            .violation("DATA beyond the read_range value's length");
+                        return self.ended(End::Fault(f));
+                    }
+                    bytes.extend_from_slice(&body);
+                    if h.flags & END_STREAM != 0 {
+                        break;
+                    }
+                }
+                FrameType::Ping => {
+                    let sent = decode::<proto::Ping>(&*self.ch, &body)
+                        .and_then(|p| self.ch.send(FrameType::Pong, 0, &p.encode_to_vec()));
+                    if let Err(f) = sent {
+                        return self.ended(End::Fault(f));
+                    }
+                }
+                _ => {
+                    let f = self.ch.violation("expected DATA after an OK read_range");
+                    return self.ended(End::Fault(f));
+                }
+            }
+        }
+        if bytes.len() != want {
+            let f = self
+                .ch
+                .violation("read_range DATA shorter than its value's length");
+            return self.ended(End::Fault(f));
+        }
+        Ok((v, bytes))
+    }
+
+    /// Sends one `HOST_CALL` and returns its stream and its OK value (or the error).
+    fn exchange(&mut self, method: u16, args: &[u8]) -> Result<(u64, Vec<u8>), HostError> {
         if self.end.is_some() {
             return Err(HostError::SessionEnded);
         }
@@ -169,7 +265,7 @@ impl Link {
             match h.frame_type {
                 FrameType::HostResult if h.stream_id == stream => {
                     return match decode::<proto::HostResult>(&*self.ch, &body) {
-                        Ok(r) if r.status.is_empty() => Ok(r.value),
+                        Ok(r) if r.status.is_empty() => Ok((stream, r.value)),
                         Ok(r) => Err(HostError::Status(r.status)),
                         Err(f) => self.ended(End::Fault(f)),
                     };

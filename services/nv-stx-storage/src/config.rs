@@ -129,6 +129,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     drive_writers: bool,
+    /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
+    /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
+    /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
+    /// key, exit 78. Without one-sync it does nothing.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    object_meta_group_publication: bool,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -237,6 +244,10 @@ pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 /// S6.27: the key of the per-drive writer path and striping (off by default until measured).
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
+
+/// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_publication";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -1087,6 +1098,9 @@ pub(crate) struct StorageConfig {
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
+    /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_group_publication: bool,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1631,6 +1645,8 @@ fn parse_inner(
         object_meta_one_sync: v.object_meta_one_sync,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
+        #[cfg(feature = "data-path")]
+        object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
