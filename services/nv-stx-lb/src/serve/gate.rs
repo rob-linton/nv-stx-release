@@ -59,7 +59,8 @@ impl Limits {
         let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Limits {
             connections: 8_192,
-            per_source: 256,
+            // S6.29 LAB BUILD ONLY (never merged): the per-source cap raised to the aggregate, XO GO 12 Nov 2026
+            per_source: 8_192,
             handshakes: cores.saturating_mul(2),
             handshake_queue: 1_024,
             handshake: Duration::from_secs(10),
