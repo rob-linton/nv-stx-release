@@ -26,6 +26,56 @@ fn reference(data: &[u8]) -> [u8; 16] {
     Md5::digest(data).into()
 }
 
+/// S6.27: an lb pinned to 16 CPUs (the bench's `taskset -c 16-23,48-55`) sizes its MD5 pool past one worker. The count
+/// comes from this thread's affinity, read the way `Md5Pool::get` reads it on the first PUT (`available_parallelism`);
+/// main's `cpus / 16` gave such an lb one worker, which capped every PUT at about 1 GiB/s.
+#[test]
+fn a_pinned_sixteen_cpu_lb_gets_more_than_one_md5_worker() {
+    use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+    std::thread::spawn(|| {
+        let all = sched_getaffinity(None).expect("harness: this thread's affinity");
+        let mut pinned = CpuSet::new();
+        let mut n = 0;
+        for cpu in 0..CpuSet::MAX_CPU {
+            if n == 16 {
+                break;
+            }
+            if all.is_set(cpu) {
+                pinned.set(cpu);
+                n += 1;
+            }
+        }
+        assert!(n >= 4, "harness: this host offers {n} CPUs");
+        sched_setaffinity(None, &pinned).expect("harness: pin this thread");
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        assert_eq!(cpus, n, "the count is the pinned affinity, not the host's");
+        let workers = pool_workers(None, cpus);
+        assert!(workers > 1, "{cpus} CPUs got {workers} worker(s)");
+        if n == 16 {
+            assert_eq!(workers, 8, "16 pinned CPUs give 8 workers");
+        }
+    })
+    .join()
+    .expect("the pinned thread");
+    // the sizes the bench and the T1-100 hosts see, and the bounds
+    assert_eq!(workers_for(16), 8);
+    assert_eq!(workers_for(8), 4);
+    assert_eq!(workers_for(1), 1);
+    assert_eq!(workers_for(0), 1);
+    assert_eq!(workers_for(72), MAX_WORKERS);
+    assert_eq!(workers_for(96), MAX_WORKERS);
+}
+
+/// S6.27: the `md5_workers` key overrides the formula, either way, and stays within 1..=MAX_WORKERS.
+#[test]
+fn the_md5_workers_key_overrides_the_cpu_formula() {
+    assert_eq!(pool_workers(None, 16), 8);
+    assert_eq!(pool_workers(Some(2), 16), 2);
+    assert_eq!(pool_workers(Some(12), 8), 12);
+    assert_eq!(pool_workers(Some(0), 16), 1);
+    assert_eq!(pool_workers(Some(99), 16), MAX_WORKERS);
+}
+
 #[test]
 fn rfc_1321_vectors() {
     let cases: [(&[u8], &str); 7] = [
@@ -86,13 +136,22 @@ fn split_window(s: &mut Md5State, w: &[u8]) -> (usize, usize) {
     (start, start + aligned)
 }
 
-/// Lane mixes: 1..=LANES messages of random lengths, cut into random windows, hashed in batches of random subsets
-/// (so lanes start, run out and restart at different blocks), each digest equal to the md-5 crate's.
+/// Lane mixes at every level this CPU runs (S6.27 b1), the forced baseline included: 1..=LANES + 3 messages of random
+/// lengths (more than one batch at every level), cut into random windows, hashed in batches of random subsets (so
+/// lanes start, run out and restart at different blocks), each digest equal to the md-5 crate's.
 #[test]
 fn batches_equal_md5_crate_for_random_lane_mixes() {
+    let levels = Level::supported();
+    assert!(levels.contains(&Level::BASELINE));
+    for level in levels {
+        lane_mixes(level);
+    }
+}
+
+fn lane_mixes(level: Level) {
     let mut r = Rng(0x2545_f491_4f6c_dd1d);
-    for round in 0..300 {
-        let n = r.below(LANES) + 1;
+    for round in 0..200 {
+        let n = r.below(LANES + 3) + 1;
         let msgs: Vec<Vec<u8>> = (0..n)
             .map(|_| {
                 let len = r.below(20_000);
@@ -122,7 +181,7 @@ fn batches_equal_md5_crate_for_random_lane_mixes() {
                     }
                 }
                 let slices: Vec<&[u8]> = runs.iter().map(|(_, w, a, b)| &w[*a..*b]).collect();
-                hash_runs(&mut refs, &slices);
+                hash_runs_at(level, &mut refs, &slices);
             }
             for (l, w, _, b) in &runs {
                 states[*l].keep_tail(&w[*b..]);
@@ -132,10 +191,27 @@ fn batches_equal_md5_crate_for_random_lane_mixes() {
             assert_eq!(
                 states[l].clone().finalize(),
                 reference(&msgs[l]),
-                "round {round} lane {l}"
+                "{} round {round} lane {l}",
+                level.name()
             );
         }
     }
+}
+
+/// S6.27 b1: the fill counts are per batch size, and taking them empties them.
+#[test]
+fn fill_counts_batches_by_their_size_and_take_resets_them() {
+    let f = Fill {
+        batches: std::array::from_fn(|_| AtomicU64::new(0)),
+        logged_ms: AtomicU64::new(0),
+        start: Instant::now(),
+    };
+    for k in [1, 4, 4, 16, MAX_LANES + 1] {
+        // MAX_LANES + 1 cannot happen; it is dropped, never a panic
+        f.record(Level::BASELINE, k);
+    }
+    assert_eq!(f.take(), (4, 25, "1:1 4:2 16:1".to_owned()));
+    assert_eq!(f.take(), (0, 0, String::new()));
 }
 
 /// `compress::<LANES>` lane `l` equals `compress::<1>` on lane `l`'s block alone, for random chaining values.

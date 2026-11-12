@@ -260,7 +260,7 @@ by SEAM-19; per-member values):
 | Budget | Default | Unit | Exceeded behaviour |
 |---|---|---|---|
 | Unauthenticated connections, aggregate | 8,192 | connections | Refuse accept (TCP RST); counted |
-| Unauthenticated connections per source | 256 | connections | Refuse accept |
+| Unauthenticated connections per source | 4,096 | connections | Refuse accept; the default, configurable 1-8,192 by `net.listeners.lb_s3.max_connections_per_source` |
 | TLS handshakes in progress, aggregate | 2 x CPU cores reserved for TLS | handshakes | Queue up to 1,024 then refuse |
 | New handshakes per source | 100/s, burst 200 | handshakes | Refuse |
 | TLS handshake deadline | 10 | s | Close |

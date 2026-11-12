@@ -25,6 +25,8 @@ mod admission;
 mod log;
 // S6.29 (XO ruling): the soft open-file limit raised to the hard limit at start
 mod nofile;
+// XO, 12 November 2026: the S3 responses the lb answered, by status class, as one summary log line, every build
+mod status_count;
 // WP-D0-11 PR-3: the bed's log spool (where the bed's log lines go once attached) and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
 mod bed_log;
@@ -141,6 +143,9 @@ fn main() -> std::process::ExitCode {
     #[cfg(feature = "bed-file-identity")]
     log::install(&bed_log::LOG);
     let code = run(std::env::args_os().skip(1));
+    // the exit's count line, on every exit path `run` returns from after READY (an orderly stop among them); a start
+    // refused before READY answered nothing and writes none
+    status_count::log_final();
     // the spool writers linger between batches; their statics are never dropped, so the last lines (the exit's own
     // reason among them) are flushed here, bounded
     #[cfg(feature = "bed-file-identity")]
@@ -227,16 +232,30 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         lb_s3_port = ?cfg.lb_s3.port,
         storage_rpc = %cfg.storage_rpc_socket().display(),
         storage_payload = %cfg.storage_payload_socket().display(),
+        md5_workers = ?cfg.md5_workers,
         "configuration valid"
     );
     // S6.29: the soft open-file limit to the hard limit, before any socket (a failure is a warning, never a refused
     // start). After the usage and configuration checks, so a refused start logs only its refusal
     nofile::raise_to_hard();
+    // S6.27: the PUT-ETag MD5 pool's size, before any PUT can start the pool
+    #[cfg(feature = "provider-cp-021")]
+    pipeline::configure_md5_workers(cfg.md5_workers);
     // Quiet placement (SEAM-19 §3.10, default off): the lb's load is its relays in flight to storage
     if let Some(p) = &cfg.placement {
         nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
     }
-    start_client(&cfg, start)
+    start_client(&cfg, &listener_start(&cfg, start))
+}
+
+/// The start the lb serves with: the configured per-source cap of `lb.s3`
+/// (`net.listeners.lb_s3.max_connections_per_source`) replaces the default in the limits `serve::run` builds its gate
+/// from.
+fn listener_start(cfg: &config::LbConfig, start: &Start) -> Start {
+    Start {
+        serve: start.serve.with_per_source(cfg.lb_s3_per_source),
+        ..*start
+    }
 }
 
 fn config_refused(e: &config::LbConfigError) -> u8 {
@@ -581,7 +600,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         // SEAM-19 INV-DEP-30: READY=1 only after (a) the admission files, (b) the Ready session and (c) lb.s3; a READY
         // that cannot be sent is never assumed sent
         match notifier.ready() {
-            Ok(sent) => tracing::info!(?sent, "READY=1"),
+            Ok(sent) => {
+                tracing::info!(?sent, "READY=1");
+                // serving: the response status counts are written every SUMMARY_EVERY from here on
+                status_count::spawn_summary();
+            }
             Err(e) => {
                 tracing::error!(error = %e, "READY=1 cannot be sent");
                 return EXIT_SOFTWARE;

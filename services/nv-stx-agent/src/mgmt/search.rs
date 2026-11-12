@@ -172,7 +172,10 @@ pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -
     let Ok(bytes) = broker::encode_request(&request) else {
         return malformed();
     };
-    let BrokerOp::Search(asked) = request.op;
+    // request_of builds only a search
+    let BrokerOp::Search(asked) = request.op else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
     let unavailable = || Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     // SEAM-17 INV-MGT-34: no broker is 503, never an empty page
     let Some(client) = host.broker.clone() else {
@@ -182,7 +185,8 @@ pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -
     let Ok(Ok(answer)) = called else {
         return unavailable();
     };
-    // SEAM-03 OD-MD-09: the answer must fit what was asked (a count exactly when asked, the requested facets in order)
+    // SEAM-03 OD-MD-09: the answer must fit what was asked (a page, never an index list; a count exactly when asked,
+    // the requested facets in order)
     match broker::decode_answer_for(&answer, &asked) {
         Ok(BrokerAnswer::Page(p)) => {
             let hits: Option<Vec<SearchHitView>> = p
@@ -240,7 +244,8 @@ pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -
         }
         // SEAM-20 INV-ERR-06: the broker's code as it is; its concealed 404 stays the concealed 404
         Ok(BrokerAnswer::Refused(code)) => Answer::Refused(Refusal::problem(code)),
-        Err(_) => {
+        // an index list never answers a search (decode_answer_for refuses it)
+        Ok(BrokerAnswer::Indexes(_)) | Err(_) => {
             tracing::warn!(
                 listener = "storage.broker.local",
                 "the broker's answer did not decode"

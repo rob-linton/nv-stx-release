@@ -703,12 +703,26 @@ fn directory_entry(
     n: u8,
     compression: u16,
 ) -> RecordDirectoryEntry {
+    directory_entry_on(record, bytes, allocation(n), POOL, compression)
+}
+
+/// The pool every record of [`put`] lies on.
+const POOL: [u8; 16] = [30; 16];
+
+/// [`directory_entry`] of a record in `allocation` on `pool` (S6.27: a striped object's records lie on several).
+fn directory_entry_on(
+    record: [u8; 16],
+    bytes: &[u8],
+    allocation: [u8; 16],
+    pool: [u8; 16],
+    compression: u16,
+) -> RecordDirectoryEntry {
     let locator = encode_locator(&RecordLocatorV1 {
         span_len: 65_536,
         offset: FIRST_RECORD_OFFSET,
         segment_generation: 1,
-        pool_id: [30; 16],
-        allocation_id: allocation(n),
+        pool_id: pool,
+        allocation_id: allocation,
         segment_id: [31; 16],
         prefix_crc: 0,
     })
@@ -736,7 +750,7 @@ fn directory_entry(
         stored_length: bytes.len() as u64,
         placements: vec![Placement {
             node_id: [8; 16].to_vec(),
-            pool_id: [30; 16].to_vec(),
+            pool_id: pool.to_vec(),
             locator: locator.to_vec(),
             placement_generation: 1,
             allocation_generation: 1,
@@ -4224,4 +4238,144 @@ async fn e4_a_get_on_another_allocation_is_not_local_before_any_read() {
         d.bytes, bytes,
         "PRESERVE: the records' own allocation reads them"
     );
+}
+
+// ---- S6.27: an object striped over two pools, read under the kernel's per-pool scopes (SEAM-04 owner's Q1) ---------
+
+/// The second pool of a striped object, and its namespace's allocation there.
+const POOL_2: [u8; 16] = [0x3B; 16];
+const ALLOCATION_2: [u8; 16] = [0x6B; 16];
+
+/// Moves every odd record of `wr` to [`ALLOCATION_2`] on [`POOL_2`] (its stored copy and its directory entry), as a
+/// stripe over two pools leaves them.
+fn stripe_odd_records(w: &World, ctx: &RequestContext, wr: &Written) {
+    let scope = md_scope(ctx);
+    for r in wr.records.iter().skip(1).step_by(2) {
+        let bytes = {
+            let mut recs = w.store.recs.lock().unwrap();
+            let rec = recs.get_mut(r).unwrap();
+            rec.allocation = ALLOCATION_2;
+            rec.payload.clone()
+        };
+        w.meta.put(
+            &scope,
+            &wr.dir(*r),
+            &directory_entry_on(*r, &bytes, ALLOCATION_2, POOL_2, COMPRESSION_NONE),
+        );
+    }
+}
+
+/// `ctx`'s READ scope on the second pool: the same tenant, namespace and capability, its allocation there.
+fn second_pool_scope(ctx: &RequestContext) -> StoreScope {
+    StoreScope {
+        allocation: AllocationId::from_bytes(ALLOCATION_2).unwrap(),
+        ..store_scope(ctx)
+    }
+}
+
+/// ALLOW (S6.27; SEAM-04 owner's Q1, Option A): a five-record object whose odd records lie on a second pool reads back
+/// whole and by a range across three records, each record under its own pool's kernel scope (the store double checks
+/// every read's scope against the record's allocation, as CP-014 does). PRESERVE the control: the home scope alone
+/// reads none of it: the second pool's records are refused before any read, with the concealed answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s6_27_a_two_pool_object_reads_whole_and_by_range() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(45_000, 27);
+    let wr = put(&w, &ctx, BUCKET, b"striped", &bytes, &Opts::default());
+    assert_eq!(wr.records.len(), 5, "harness: five records");
+    stripe_odd_records(&w, &ctx, &wr);
+    let both = || {
+        ReadScopes::new(
+            vec![store_scope(&ctx), second_pool_scope(&ctx)],
+            vec![POOL, POOL_2],
+        )
+        .unwrap()
+    };
+    let mut s = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), both(), exec())
+        .await
+        .unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes, "whole");
+    let ranged = get_req(
+        BUCKET,
+        b"striped",
+        VersionSelector::Current,
+        range(9_000, 21_000),
+    );
+    let mut s = w
+        .engine
+        .get(Arc::clone(&ctx), &ranged, both(), exec())
+        .await
+        .unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes[9_000..21_000], "by range");
+    let reads = w.store.reads().len();
+    let home_only = ReadScopes::new(vec![store_scope(&ctx)], vec![POOL, POOL_2]).unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), home_only, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == err::ERR_NOT_AVAILABLE),
+        "{e:?}"
+    );
+    assert_eq!(w.store.reads().len(), reads, "no read");
+}
+
+/// DENY (S6.27; SEAM-04 owner's Q1): a scope set holding another namespace's allocation on the second pool, or a
+/// second-pool scope with the WRITE bit, is refused at admission; a record on a pool this node does not host is
+/// another node's (`NotLocal`, E4). Each before any read or lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s6_27_deny_read_scopes_that_are_not_the_requests_own() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let other = context(NS_B, BUCKET);
+    let bytes = data(45_000, 28);
+    let wr = put(&w, &ctx, BUCKET, b"striped", &bytes, &Opts::default());
+    stripe_odd_records(&w, &ctx, &wr);
+    // another namespace's allocation on that pool
+    let foreign = ReadScopes::new(
+        vec![store_scope(&ctx), second_pool_scope(&other)],
+        vec![POOL, POOL_2],
+    )
+    .unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), foreign, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
+        "{e:?}"
+    );
+    // a WRITE bit
+    let mut rw = second_pool_scope(&ctx);
+    rw.ops = StoreOps::READ.union(StoreOps::WRITE);
+    rw.writer_epoch = Some(1);
+    let write = ReadScopes::new(vec![store_scope(&ctx), rw], vec![POOL, POOL_2]).unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), write, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == pf::PF_OWNERSHIP_MISMATCH),
+        "{e:?}"
+    );
+    // an unknown pool: the second pool is not this node's
+    let unknown = ReadScopes::new(vec![store_scope(&ctx)], vec![POOL]).unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), unknown, exec())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, GetError::NotLocal), "{e:?}");
+    assert!(w.store.reads().is_empty(), "no read");
+    assert_eq!(w.pool.stats().grants, 0, "no lease");
 }

@@ -18,12 +18,19 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::held::HELD_BELOW;
 
+/// The default per-source connection cap of `lb.s3` (calibrated 12 November 2026; SEAM-07 §3.3 had 256, [PROPOSED]
+/// "calibrated in M0"). One MLPerf DLIO client drives 256 sockets per simulated accelerator (64 in flight × 4 read
+/// threads), and 256 refused the 257th connection of one client host (the S6.29 run: 300 TLS connects, 256 accepted,
+/// 44 reset). 4,096 lets one host drive 16 accelerators and stays under the 8,192 aggregate cap.
+pub(crate) const DEFAULT_PER_SOURCE: usize = 4_096;
+
 /// The bounds of one `lb.s3` listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// Unauthenticated connections, aggregate (SEAM-07 §3.3: 8,192).
     pub(crate) connections: usize,
-    /// Unauthenticated connections per source (SEAM-07 §3.3: 256).
+    /// Unauthenticated connections per source: [`DEFAULT_PER_SOURCE`], or the configured
+    /// `net.listeners.lb_s3.max_connections_per_source` (never above `connections`).
     pub(crate) per_source: usize,
     /// TLS handshakes in flight (SEAM-07 §3.3: 2 × CPU cores reserved for TLS).
     pub(crate) handshakes: usize,
@@ -59,7 +66,7 @@ impl Limits {
         let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Limits {
             connections: 8_192,
-            per_source: 256,
+            per_source: DEFAULT_PER_SOURCE,
             handshakes: cores.saturating_mul(2),
             handshake_queue: 1_024,
             handshake: Duration::from_secs(10),
@@ -70,6 +77,17 @@ impl Limits {
             held_below: HELD_BELOW,
             idle: Duration::from_secs(60),
             requests_per_connection: 10_000,
+        }
+    }
+}
+
+impl Limits {
+    /// These limits with the configured per-source cap, if any (`net.listeners.lb_s3.max_connections_per_source`; the
+    /// configuration refuses 0 and anything above the aggregate cap).
+    pub(crate) fn with_per_source(self, per_source: Option<usize>) -> Limits {
+        Limits {
+            per_source: per_source.map_or(self.per_source, |n| n.min(self.connections)),
+            ..self
         }
     }
 }
