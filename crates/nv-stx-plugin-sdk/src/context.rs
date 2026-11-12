@@ -7,7 +7,7 @@ use nv_stx_plugin_sdk_rt::config::{self as rt_config, BindingSettings};
 use nv_stx_plugin_sdk_rt::host::{self as rt_host, CORRELATION_LEN};
 use nv_stx_plugin_sdk_rt::proto;
 
-use crate::host::{self, BindingKey, HostError, Level};
+use crate::host::{self, BindingKey, HostError, Level, PermittedMetadata, SourceHandle};
 
 /// The binding's settings every context offers (WP-D2-02 slice 4; SEAM-16 §3.13, §3.16, INV-EXT-45). The runtime
 /// fills them from the session's `HELLO_ACK`; a context built with `::new` (a unit-test fixture) has `{}` and the
@@ -40,6 +40,16 @@ macro_rules! host_methods {
         /// outside a running handler (`no_invocation`).
         pub fn state_get(&self, key: &BindingKey) -> Result<Option<(u64, Vec<u8>)>, HostError> {
             host::state_get(key)
+        }
+
+        /// The metadata of the object `src` names (method 0x0002, capability `metadata.read`; S3.2): its bucket, key,
+        /// length, content type and user metadata. `src` is this invocation's own handle (`source()` of an
+        /// `object.pre-publish` or `object.committed` context); the host answers for no other object. `Err` when the
+        /// binding does not grant `metadata.read` (`EXT_CAPABILITY_DENIED`), for a handle of another invocation
+        /// (`EXT_HANDLE_INVALID`), past 64 calls in this invocation (`EXT_WORKER_RESOURCE_EXCEEDED`), or outside a
+        /// running handler (`no_invocation`).
+        pub fn describe(&self, src: &SourceHandle) -> Result<PermittedMetadata, HostError> {
+            host::describe(src)
         }
 
         /// Stores `value` (at most 61,440 bytes, 60 KiB) under `key` if the key's current version is `expected`, where `None` means
@@ -188,6 +198,7 @@ pub struct CandidateContext {
     content_type: String,
     config: Arc<BindingSettings>,
     correlation: Option<[u8; CORRELATION_LEN]>,
+    source: Option<SourceHandle>,
 }
 
 impl CandidateContext {
@@ -207,6 +218,7 @@ impl CandidateContext {
             content_type: content_type.to_owned(),
             config: Arc::default(),
             correlation: None,
+            source: None,
         }
     }
 
@@ -214,6 +226,7 @@ impl CandidateContext {
         CandidateContext {
             config: rt_config::current(),
             correlation: rt_host::correlation(),
+            source: SourceHandle::from_wire(&input.source_handle),
             ..CandidateContext::new(
                 &input.bucket,
                 &input.key,
@@ -252,6 +265,12 @@ impl CandidateContext {
     /// The content type.
     pub fn content_type(&self) -> &str {
         &self.content_type
+    }
+
+    /// The handle of this object for [`Self::describe`] (S3.2), given by the host when the binding holds
+    /// `metadata.read`; `None` otherwise, and on a context built with `::new`.
+    pub fn source(&self) -> Option<&SourceHandle> {
+        self.source.as_ref()
     }
 
     host_methods!();
@@ -436,6 +455,7 @@ pub struct CommittedEvent {
     content_type: String,
     config: Arc<BindingSettings>,
     correlation: Option<[u8; CORRELATION_LEN]>,
+    source: Option<SourceHandle>,
 }
 
 impl CommittedEvent {
@@ -455,6 +475,7 @@ impl CommittedEvent {
             content_type: content_type.to_owned(),
             config: Arc::default(),
             correlation: None,
+            source: None,
         }
     }
 
@@ -462,6 +483,7 @@ impl CommittedEvent {
         CommittedEvent {
             config: rt_config::current(),
             correlation: rt_host::correlation(),
+            source: SourceHandle::from_wire(&input.source_handle),
             ..CommittedEvent::new(
                 &input.bucket,
                 &input.key,
@@ -500,6 +522,12 @@ impl CommittedEvent {
     /// The content type.
     pub fn content_type(&self) -> &str {
         &self.content_type
+    }
+
+    /// The handle of this object for [`Self::describe`] (S3.2), given by the host when the binding holds
+    /// `metadata.read`; `None` otherwise, and on a context built with `::new`.
+    pub fn source(&self) -> Option<&SourceHandle> {
+        self.source.as_ref()
     }
 
     host_methods!();
