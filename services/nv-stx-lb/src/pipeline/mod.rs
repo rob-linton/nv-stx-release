@@ -70,6 +70,7 @@ pub(crate) mod direct;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
 pub(crate) mod holder_hint;
+mod identity_mapping;
 mod legal_hold;
 mod list;
 mod list_buckets;
@@ -153,7 +154,10 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutObjectLegalHold and GetObjectLegalHold likewise (S4.6 Object Lock slice 1): their oracles are CP-021's
 /// `put_object_legal_hold_args` and `get_object_legal_hold_args`; the named or current version is resolved, then one
 /// `Metadata` dispatch (`legal_hold`), never normalized.
-pub(crate) const SERVED: [S3OperationId; 39] = [
+/// The four identity-mapping operations likewise (S4.7, XO ruling (d)): their oracle is CP-021's
+/// `identity::identity_mapping_args`; each is authorized on the namespace target for its owner alone and dispatched as an
+/// `IdentityMapping` target (`identity_mapping`), never normalized.
+pub(crate) const SERVED: [S3OperationId; 43] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -193,6 +197,10 @@ pub(crate) const SERVED: [S3OperationId; 39] = [
     S3OperationId::GetObjectLegalHold,
     S3OperationId::WriterLockReconcile,
     S3OperationId::WriterLockBreak,
+    S3OperationId::PutIdentityMapping,
+    S3OperationId::GetIdentityMapping,
+    S3OperationId::DeleteIdentityMapping,
+    S3OperationId::ListIdentityMappings,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -786,6 +794,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // S4.7: an identity-mapping operation has CreateTenantPrincipal's head and its arguments (the subject, the SID,
+        // the page), each malformed one 400 before any lookup
+        let identity_args = if identity_mapping::is_identity_op(p.op()) {
+            match nv_stx_cp_021_s3::identity::identity_mapping_args(&p) {
+                Ok(a) => Some(a),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // per SEAM-07 §3.8 row 3, DeleteBucket has a valid name, no body and no refused header, before any lookup
         if p.op() == S3OperationId::DeleteBucket
             && let Err(e) = nv_stx_cp_021_s3::bucket::delete_bucket_args(&p)
@@ -929,6 +947,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             S3OperationId::ListBuckets
                 | S3OperationId::CreateBucket
                 | S3OperationId::CreateTenantPrincipal
+                | S3OperationId::PutIdentityMapping
+                | S3OperationId::GetIdentityMapping
+                | S3OperationId::DeleteIdentityMapping
+                | S3OperationId::ListIdentityMappings
         ) {
             let parts = authz::DecideParts {
                 endpoint: &ep.binding,
@@ -948,6 +970,39 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Ok(d) => d,
                 Err(code) => return fail(S3Error::code(code), Stage::Authz),
             };
+            if let Some(args) = identity_args.as_ref() {
+                // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+                // (decided and accepted before any dispatch, so a refusal mints, reads and writes nothing)
+                let accepted = match decided.accept_identity_mapping(p.op()) {
+                    Ok(a) => a,
+                    Err(code) => return fail(S3Error::code(code), Stage::Authz),
+                };
+                let Some(pool) = self.exec.as_ref() else {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                };
+                let exec = pool.pick();
+                let c = identity_mapping::IdentityMapping {
+                    p: &p,
+                    ev,
+                    args,
+                    decided: &decided,
+                    accepted: &accepted,
+                    header: &header,
+                };
+                return match self.identity_mapping(&exec, c).await {
+                    Ok(response) => Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                        streamed: None,
+                    },
+                    Err(e) => fail(e, Stage::Relay),
+                };
+            }
             if p.op() == S3OperationId::CreateTenantPrincipal {
                 // SEAM-14 OD-AUZ-30: only the namespace owner may create a principal, decided and accepted before any
                 // dispatch, so a refusal mints and writes nothing

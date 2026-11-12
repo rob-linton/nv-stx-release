@@ -77,6 +77,13 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // S1.14 task 3 (pilot, SEAM-14 OD-AUZ-30): an nv-stx action, on the namespace target, for its owner alone
         // (`OwnerOnlyEvaluator::OWNER_NAMESPACE_ACTIONS`); its SEAM-14 §3.10 row is owed in nv-stx's docs PR
         S3OperationId::CreateTenantPrincipal => Some("nvstx:CreateTenantPrincipal"),
+        // S4.7 (XO ruling (d)): the namespace's identity mappings (the SEAM-14 §3.14 SID realm), nv-stx actions on the
+        // namespace target (`OwnerOnlyEvaluator::OWNER_NAMESPACE_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's
+        // docs PR
+        S3OperationId::PutIdentityMapping => Some("nvstx:PutIdentityMapping"),
+        S3OperationId::GetIdentityMapping => Some("nvstx:GetIdentityMapping"),
+        S3OperationId::DeleteIdentityMapping => Some("nvstx:DeleteIdentityMapping"),
+        S3OperationId::ListIdentityMappings => Some("nvstx:ListIdentityMappings"),
         // SEAM-14 INV-AUZ-62: on the bucket target, allowed only for the bucket's owner (§3.11.1 closed list)
         S3OperationId::DeleteBucket => Some("s3:DeleteBucket"),
         // pilot multipart (AWS): the upload, its parts and its completion are s3:PutObject; an abort its own action
@@ -1326,7 +1333,13 @@ pub(crate) fn decide_namespace(
         .filter(|a| {
             matches!(
                 *a,
-                "s3:ListBuckets" | "s3:CreateBucket" | "nvstx:CreateTenantPrincipal"
+                "s3:ListBuckets"
+                    | "s3:CreateBucket"
+                    | "nvstx:CreateTenantPrincipal"
+                    | "nvstx:PutIdentityMapping"
+                    | "nvstx:GetIdentityMapping"
+                    | "nvstx:DeleteIdentityMapping"
+                    | "nvstx:ListIdentityMappings"
             )
         })
         .ok_or_else(|| internal("action"))?;
@@ -1423,6 +1436,30 @@ impl NamespaceDecided {
     /// As [`Self::accept_create`].
     pub(crate) fn accept_create_principal(&self) -> Result<AcceptedDecision, ErrorCode> {
         self.accept_namespace_action("nvstx:CreateTenantPrincipal")
+    }
+
+    /// (S4.7) An identity-mapping operation's decision: its `nvstx:*IdentityMapping(s)` action on the `Namespace`
+    /// target, decided and accepted exactly as [`Self::accept_create`], so only the namespace owner is allowed.
+    ///
+    /// # Errors
+    /// As [`Self::accept_create`]; `ERR_INTERNAL` for an operation that is not an identity-mapping one.
+    pub(crate) fn accept_identity_mapping(
+        &self,
+        op: S3OperationId,
+    ) -> Result<AcceptedDecision, ErrorCode> {
+        let expected = match op {
+            S3OperationId::PutIdentityMapping
+            | S3OperationId::GetIdentityMapping
+            | S3OperationId::DeleteIdentityMapping
+            | S3OperationId::ListIdentityMappings => action_of(op),
+            _ => None,
+        };
+        let Some(expected) = expected else {
+            tracing::error!("an identity-mapping acceptance for another operation");
+            return Err(err::ERR_INTERNAL);
+        };
+        // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+        self.accept_namespace_action(expected)
     }
 
     fn accept_namespace_action(&self, expected: &str) -> Result<AcceptedDecision, ErrorCode> {
