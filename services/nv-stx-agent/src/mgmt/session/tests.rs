@@ -6605,6 +6605,96 @@ fn obs_host_on(j: &Arc<Mutex<Store>>, n: u8) -> Arc<ClaimHost> {
     )
 }
 
+/// S4.22 S2b-2 through `session::respond`, with the CP-006 supervisor's report slot wired as the service main wires it:
+/// - ALLOW: with a report for the stored generation, `GET` shows the sink's `export` (decimal counts, RFC 3339
+///   `last_success`), under the same entity tag as without one.
+/// - DENY: a report of another generation, or a sink the report does not name, shows no `export`.
+/// - PRESERVE: an export outcome never changes a mutation's answer: with a failing report already in the slot the `PUT`
+///   is 200 with no `export` member, and its replay answers the same bytes after the report changes.
+#[test]
+fn system_observability_config_shows_the_export_report_on_get_only() {
+    let d = tmp("obs-cfg-export");
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(74).as_bytes()).unwrap(),
+    ));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let store = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&dj),
+        1_762_400_000_000,
+    )
+    .unwrap();
+    let report = super::super::observability_store::ExportStatus::default();
+    let h = Arc::new(
+        ClaimHost::open(dj, node(74), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store)))
+            .with_cp006_export(report.clone()),
+    );
+    let _restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let status_of = |name: &str, exported: u64, failed: u64, last_ms: u64| {
+        nv_stx_telemetry::export::channel::SinkStatus {
+            name: name.to_owned(),
+            exported_batches: exported,
+            last_success_unix_ms: last_ms,
+            failed_batches: failed,
+        }
+    };
+    // a failing export is already reported before the PUT
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![status_of("otel", 0, 9, 0)],
+    });
+    let doc = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        sink_json("logs", "otlp", SINK_URL, &["logs"], "none"),
+    ]);
+    let key = "obs-config-export-0001";
+    let (status, head, put) = config_put(&h, Some(&admin), None, key, &doc);
+    assert_eq!(status, 200, "{put}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(
+        !put.contains("\"export\""),
+        "PRESERVE: the PUT answer: {put}"
+    );
+
+    // ALLOW: GET shows the report for generation 1, only on the sink it names
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![status_of("otel", 12, 1, 1_762_400_000_123)],
+    });
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    let v = json(&body);
+    assert_eq!(
+        v["sinks"][0]["export"],
+        serde_json::json!({
+            "exported_batches": "12",
+            "failed_batches": "1",
+            "last_success": "2025-11-06T03:33:20.123Z"
+        })
+    );
+    assert!(v["sinks"][1].get("export").is_none(), "{body}");
+    no_sink_echo(&body);
+
+    // PRESERVE: the replay answers the first answer's bytes, whatever the report says now
+    let (status, head, replay) = config_put(&h, Some(&admin), None, key, &doc);
+    assert_eq!((status, &replay), (200, &put));
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+
+    // DENY: a report of another generation is not shown, and GET still answers
+    report.set(super::super::observability_store::ExportReport {
+        generation: 7,
+        sinks: vec![status_of("otel", 1, 0, 1)],
+    });
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(!body.contains("\"export\""), "{body}");
+}
+
 /// `PUT /v1/system/observability/config` as `nv-stxctl system observability apply` sends it
 /// (`UploadClient::observability_apply_head`, the CLI's builder): If-Match only when `generation` is given.
 fn config_put(

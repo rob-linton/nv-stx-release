@@ -1754,7 +1754,17 @@
                 "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
                 "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
                 "audit_ack": { "type": "string", "enum": ["durable", "none"] },
-                "audit_copy": { "enum": ["unavailable", null] }
+                "audit_copy": { "enum": ["unavailable", null] },
+                "export": {
+                  "type": "object",
+                  "description": "S4.22 S2b-2, GET only: what the export provider last reported for this sink at the stored generation (absent while it reported nothing for it). Display data: it never changes the configuration, its revision or PUT's answer",
+                  "required": ["exported_batches", "failed_batches", "last_success"],
+                  "properties": {
+                    "exported_batches": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "failed_batches": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "last_success": { "type": ["string", "null"], "format": "date-time" }
+                  }
+                }
               }
             }
           }

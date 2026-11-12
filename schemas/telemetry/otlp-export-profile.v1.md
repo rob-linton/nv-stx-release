@@ -34,16 +34,21 @@ derive (no protoc, no prost-build, no build script) and carry only the fields th
 | Compression | None: no `Content-Encoding` header, the body is sent as encoded |
 | TLS | TLS 1.3 only, server certificate verified against the trust anchors and server identity of the sink's egress grant (SEAM-12); never the OS trust store (SEAM-01 INV-WS-53). No client certificate in DEV-3: a sink that names `credential_ref` is refused at validate and apply (ruling Q5) |
 | Destination | Exactly the grant's scheme, host and port (SEAM-12; ruling Q13); no redirect is followed |
-| Request target | The endpoint's path with `v1/metrics` appended after one `/` (the OTLP/HTTP base-endpoint rule); an endpoint with no path gives `/v1/metrics`. Interim default, see §6 |
+| Request target | The endpoint's path with `v1/metrics` appended after one `/` (the OTLP/HTTP base-endpoint rule); an endpoint with no path gives `/v1/metrics` (owner ruling, 10 November 2026) |
 
 ## 3 Responses
 
 | Response | Exporter action |
 |---|---|
-| `200` | Success. The body is an `ExportMetricsServiceResponse`; `partial_success.rejected_data_points` points are counted as dropped (plane `metrics`). An empty body or an absent `partial_success` means none were rejected. A body that does not decode, or a negative count, is counted as a rejected batch and never retried |
-| `429`, `503` | Retried within the §3.29 reconnect backoff: exponential with jitter, 1 s to 5 min. A `Retry-After` value is honoured within the same bounds. The batch stays in the sink's bounded spool meanwhile (§3.29 "Spool": oldest-first drop with a counted gap) |
-| Connection, TLS or timeout failure | Retried as `429`/`503` |
-| Any other status | Rejected: the batch is dropped and counted; not retried |
+| `200` | Success. The body is an `ExportMetricsServiceResponse`; `partial_success.rejected_data_points` points are counted as dropped (plane `metrics`). An empty body or an absent `partial_success` means none were rejected. A non-empty body is decoded only when the response's `Content-Type`, without parameters and compared case-insensitively, is `application/x-protobuf`; any other type, a body that does not decode, or a negative count is counted as a rejected batch and never retried |
+| `429`, `502`, `503`, `504` | Retried (the OTLP/HTTP retryable statuses): exponential backoff from 1 s, doubling to at most 5 min, each delay drawn uniformly from its upper half (jitter). A `Retry-After` given in seconds is honoured, clamped to 1 s to 5 min; an HTTP date is ignored |
+| Connection, TLS or timeout failure | Retried as `429` |
+| `3xx` | Refused, never followed (SEAM-12: the egress grant's redirect policy is deny); counted as a rejected batch |
+| Any other status, a non-200 `2xx` included | Rejected: the batch is dropped and counted; not retried (owner ruling, 10 November 2026) |
+
+A batch waits at most 60 s in total across its retries: a delay that would take it past that ends the batch, counted
+as failed. The DEV-3 exporter keeps no spool: a failed batch is dropped and counted, and because every series is
+cumulative the next batch carries the totals again. The bounded spool of §3.29 "Spool" is a later slice.
 
 The counters behind "counted" are the S4.22 Q2 export rows owned by SEAM-18 (sink, plane and outcome labels); they are
 registered with the exporter (S2b-2), not by this file.
@@ -77,6 +82,10 @@ strings, the producer epoch and the observation time, all from the caller. The e
 - `name` is the registry name unchanged (counters keep `_total`); `description` is the registry row's help text;
   `unit` is UCUM: seconds `s`, bytes `By`, ratio `1`, a count or unitless metric none (so a collector adds no suffix).
 - Every point carries `time_unix_nano` = the observation time. The producer epoch must not be after it.
+- The exporter reads one wall clock once per batch, and that reading gives both times. The producer epoch is the
+  observation time of the first batch of a producer instance. It is re-anchored to the current observation time when
+  the producer instance changes (a restart of the producing service) or when the observation time is before the epoch
+  (the wall clock stepped back). A collector sees a reset; a batch is never refused for a clock step.
 - A value of an exact integer kind is `as_int` (`sfixed64`); one above 2^63 - 1 is `as_double`. A float is `as_double`.
 - A histogram point carries `count` = the sum of the bucket counts, `sum`, `bucket_counts` = the registry set's
   per-bucket counts as given (OTLP counts are per bucket, not cumulative, one more than the bounds), and
@@ -102,9 +111,11 @@ This file is version 1 of the profile. A change to §2 or §3 that a collector c
 profile version (`otlp-export-profile.v2.md`) chosen per sink; v1 stays as written. Re-vendoring a newer upstream tag
 changes no rule here unless the encoding changes.
 
-## 6 Interim defaults and open items
+## 6 Open items
 
-- **Request target.** The ruling names `POST /v1/metrics`; the sink document's endpoint may carry a path. The interim
-  default is the OTLP/HTTP base-endpoint rule in §2. Owner ruling owed before S2b-2.
-- **`service.instance.id`.** Caller-supplied text until the agent mints `ProducerId` (ruling Q4).
-- **Non-200 2xx.** Treated as "any other status" (rejected) until a collector run shows otherwise.
+- **`service.instance.id`.** Caller-supplied text until the agent mints `ProducerId` (ruling Q4); the agent supplies
+  its node ID's text.
+
+The request target (§2) and the treatment of a non-200 `2xx`, an undecodable `200` and a negative count (§3) are
+settled by the owner rulings of 10 November 2026. `502` and `504` joined the retried statuses, and the `Content-Type`
+check and the epoch re-anchor were written, before any exporter used this profile (S2b-1 review, applied in S2b-2).

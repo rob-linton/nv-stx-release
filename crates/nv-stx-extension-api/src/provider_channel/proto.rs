@@ -128,6 +128,24 @@ pub struct DispatchResult {
     pub extensions: BTreeMap<String, Extension>,
 }
 
+/// `0x08 CONFIG_APPLY`, host → provider, on stream 0 (S4.22 S2b-2): validated typed configuration pinned to a
+/// generation (SEAM-16 §3.19.5, §3.22). There is no answer frame.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConfigApply {
+    /// Index into the negotiated families (u16 range).
+    #[prost(uint32, tag = "1")]
+    pub family: u32,
+    /// The configuration generation, at least 1.
+    #[prost(uint64, tag = "2")]
+    pub generation: u64,
+    /// The family's configuration body.
+    #[prost(bytes = "vec", tag = "3")]
+    pub body: Vec<u8>,
+    /// Extensions (INV-EXT-75).
+    #[prost(btree_map = "string, message", tag = "15")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
 /// `0x41 SESSION_ERROR`, either direction.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionError {

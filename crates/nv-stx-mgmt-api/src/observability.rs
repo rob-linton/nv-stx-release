@@ -20,6 +20,10 @@
 //! instance [`PROVIDER_INSTANCE`], in the state its services-list entry `nv-stx-provider@cp-006` reports
 //! (`crate::node::CP006_PROVIDER_SERVICE`): `not_installed`, `unavailable` or `running`.
 //!
+//! S4.22 S2b-2 adds the optional sink member `export` ([`SinkExportView`]) to `GET`'s answer: the provider's last
+//! report for that sink at the stored generation (`exported_batches`, `failed_batches`, `last_success`). `PUT`'s
+//! answer never carries it, so an export outcome never changes a mutation's answer (SEAM-18 INV-TEL-36).
+//!
 //! S4.22 S6 lists the built-in alerts: `GET /v1/system/observability/alerts` (`system.observability.alerts.list`)
 //! answers [`AlertsView`]. `AuditReserveLow` is evaluated from the host journal's audit-share tier; `AuditExportLag`
 //! and `TelemetryCoverageIncomplete` are `not_evaluated`, never `ok`. No rule configuration and no delivery (ruling Q7).
@@ -92,6 +96,22 @@ pub struct SinkConfigView {
     pub audit_ack: String,
     /// [`AuditCopy::Unavailable`] for a sink carrying audit; `null` for any other.
     pub audit_copy: Option<AuditCopy>,
+    /// What the export provider last reported for this sink at the stored generation (S4.22 S2b-2): absent while it
+    /// reported nothing for it (no `otlp` metrics sink, no provider session, or the generation not applied yet). A
+    /// report is display data only: it never changes the configuration or its revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<SinkExportView>,
+}
+
+/// One export sink's status, as the export provider reported it (S4.22 S2b-2; SEAM-18 §3.29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkExportView {
+    /// Batches the collector accepted since the generation was applied, as a decimal string.
+    pub exported_batches: String,
+    /// Batches given up (rejected, refused by the egress grant, or failing after the retries), as a decimal string.
+    pub failed_batches: String,
+    /// When the last batch was accepted (the provider's clock; display only); `null` while none was.
+    pub last_success: Option<crate::meta::Rfc3339Millis>,
 }
 
 /// The export provider process's instance name (S4.22 S2a; SEAM-19 `nv-stx-provider@<instance>`).
@@ -342,6 +362,7 @@ mod tests {
                     planes: vec!["audit".to_owned()],
                     audit_ack: "durable".to_owned(),
                     audit_copy: Some(AuditCopy::Unavailable),
+                    export: None,
                 },
                 SinkConfigView {
                     name: "otel".to_owned(),
@@ -349,6 +370,7 @@ mod tests {
                     planes: vec!["metrics".to_owned()],
                     audit_ack: "none".to_owned(),
                     audit_copy: None,
+                    export: None,
                 },
             ],
             provider: provider("running"),
@@ -357,6 +379,22 @@ mod tests {
         assert_eq!(
             text,
             r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}],"provider":{"instance":"cp-006","state":"running"}}"#
+        );
+        // S4.22 S2b-2: an export sink with a report carries `export`; counts are decimal strings, a time RFC 3339
+        let mut reported = v.clone();
+        reported.sinks.get_mut(1).unwrap().export = Some(SinkExportView {
+            exported_batches: "3".to_owned(),
+            failed_batches: "0".to_owned(),
+            last_success: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_800_000),
+        });
+        let with = serde_json::to_string(&reported).unwrap();
+        assert!(
+            with.contains(r#""audit_copy":null,"export":{"exported_batches":"3","failed_batches":"0","last_success":"2025-11-08T12:26:40.000Z"}}"#),
+            "{with}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ObservabilityConfigView>(&with).unwrap(),
+            reported
         );
         // the instance is the services list's: `nv-stx-provider@<instance>`
         assert_eq!(
