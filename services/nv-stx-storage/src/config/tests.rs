@@ -1328,6 +1328,42 @@ fn the_bench_build_takes_the_bench_ceiling_key() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
+/// S6.28 step 0 (XO GO of 12 November 2026), DENY: a product build (`default`, `generic`: no `bed-config-source`)
+/// refuses `bench_skip_outbox_emit` as an unknown key (exit 78), true or false, so no product config can turn the
+/// outbox off. PRESERVE: the same values without the key load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn the_no_outbox_bench_key_is_an_unknown_key_in_a_product_build() {
+    for on in [true, false] {
+        let mut v = values("no-outbox");
+        v[BENCH_SKIP_OUTBOX_EMIT_KEY] = json!(on);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    }
+    assert!(parse_t(&file(values("no-outbox-ok"), ROLE)).is_ok());
+}
+
+/// S6.28 step 0: a bed build takes `bench_skip_outbox_emit`; absent is off. DENY: a value that is not a boolean is
+/// refused.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_bed_build_takes_the_no_outbox_bench_key_off_by_default() {
+    let mut v = values("no-outbox");
+    v[BENCH_SKIP_OUTBOX_EMIT_KEY] = json!(true);
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_skip_outbox_emit
+    );
+    assert!(
+        !parse_t(&file(values("no-outbox-absent"), ROLE))
+            .expect("valid")
+            .bench_skip_outbox_emit
+    );
+    let mut v = values("no-outbox-bad");
+    v[BENCH_SKIP_OUTBOX_EMIT_KEY] = json!("yes");
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
 /// Option (A) left the bench flag (XO, 9 November 2026): the removed bench keys (`bench_object_meta`, its 2-sync form,
 /// and `bench_object_meta_one_sync`) are unknown keys in every build (exit 78), true or false; and a build without the
 /// data path refuses `object_meta_one_sync` the same way. PRESERVE pair: the same values without them load.

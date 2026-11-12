@@ -100,6 +100,23 @@ const BACKOFF_CAP_US: u64 = 8_000;
 /// The static origin of this module's errors and its security event (operator audience only).
 const ORIGIN: &str = "nv-stx-object-io/pipeline.publication";
 
+/// BED ONLY, NOT A PRODUCT PATH (S6.28 step 0, XO GO of 12 November 2026): when set, a publication neither locks its
+/// outbox partition head nor emits any outbox event (no T1 audit event, no `gc.handoff`, no `object.committed`, no
+/// metering evidence), and reports its audit position as `commit_order` 0. It measures the upper bound of taking the
+/// head out of the publication transaction; the bed's storage sets it from `bench_skip_outbox_emit`. Compiled only with
+/// the `bench-no-outbox` feature, which only nv-stx-storage's `bed-config-source` names.
+#[cfg(feature = "bench-no-outbox")]
+pub static BENCH_SKIP_OUTBOX: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`BENCH_SKIP_OUTBOX`] is set; always `false` in a build without `bench-no-outbox`.
+fn skip_outbox() -> bool {
+    #[cfg(feature = "bench-no-outbox")]
+    return BENCH_SKIP_OUTBOX.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "bench-no-outbox"))]
+    false
+}
+
 /// What one PUT publishes. The IDs are kernel-minted by the caller (object-io mints nothing, SEAM-02 INV-DM-32); the
 /// receipts are the records' durability receipts in object order (each follows its `fdatasync`, SEAM-04 INV-PF-11).
 /// The key, the generation and the precondition come only from `put`, the payload length and digest only from
@@ -1530,8 +1547,11 @@ async fn attempt<T: GuardedTxn + Send>(
             ahead.push(r);
         }
     }
-    // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
-    ahead.push(&outbox_head);
+    // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order (the bed's no-outbox bound locks none)
+    let skip = skip_outbox();
+    if !skip {
+        ahead.push(&outbox_head);
+    }
     // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
     // so its key joins the lock request (D37 cut 4). D37 cut 5a: the fenced BucketRecord read goes with the lock request,
     // concurrently (one round trip, not two); a refused fence or bucket fails this attempt after the locks were taken,
@@ -1735,14 +1755,22 @@ async fn attempt<T: GuardedTxn + Send>(
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
     }
-    let emitted = u32::try_from(events.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-    let mut at = txn.emit_all(events).await?;
-    at.truncate(1);
-    let audit = at.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     // the answer names no version only for a bucket record read as Unversioned (an absent record is not one)
     let unversioned = bucket
         .as_ref()
         .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
+    // BED ONLY ([`BENCH_SKIP_OUTBOX`]): no event and no head; the drafts above are still built (same CPU work)
+    if skip {
+        let audit = OutboxPosition {
+            partition: partition_of_audit(req),
+            commit_order: 0,
+        };
+        return Ok((set, evidence, superseded, audit, 0, unversioned));
+    }
+    let emitted = u32::try_from(events.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let mut at = txn.emit_all(events).await?;
+    at.truncate(1);
+    let audit = at.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     Ok((set, evidence, superseded, audit, emitted, unversioned))
 }
 

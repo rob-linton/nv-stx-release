@@ -51,6 +51,10 @@ nv-stx-billing = { workspace = true }
 # Option (A) (small-put-parity.md; XO 8 and 9 November 2026): `PutSession::finish_keeping_lane` and `CommitLane`,
 # which write a PUT's OBJECT_META record (its commit mark) after the verdict. Enabled by nv-stx-storage's data path.
 object-meta = ["nv-stx-format/object-meta"]
+# BED ONLY (S6.28 step 0, XO GO of 12 November 2026): `publication::BENCH_SKIP_OUTBOX`, an upper-bound measurement of a
+# publication with no outbox partition head and no outbox event. Named only by nv-stx-storage's `bed-config-source`;
+# in neither `default` nor `generic`, so a product build has no such switch.
+bench-no-outbox = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

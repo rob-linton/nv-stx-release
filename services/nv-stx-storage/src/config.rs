@@ -122,6 +122,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// BED ONLY, NOT A PRODUCT PATH ([`BENCH_SKIP_OUTBOX_EMIT_KEY`]; S6.28 step 0, XO GO of 12 November 2026): every
+    /// publication of this process locks no outbox partition head and emits no outbox event, an upper-bound
+    /// measurement. Only a `bed-config-source` build accepts it; every other build (`default`, `generic`) refuses it
+    /// as an unknown key (exit 78). OFF when absent.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bench_skip_outbox_emit: bool,
     /// S6.27 ([`DRIVE_WRITERS_KEY`]; XO, 12 November 2026): PUT records written on the per-drive writer threads and
     /// striped over the node's pools. Only a `data-path` build accepts it (every other build: unknown key, exit 78).
     /// ON when absent (since the measured win at N=4 with no loss at N=1); `false` writes every PUT inline as before and
@@ -247,6 +254,10 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// the unpublished ones before serving.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
+
+/// The bed-only key of S6.28 step 0's no-outbox bound (`nv_stx_object_io::pipeline::publication::BENCH_SKIP_OUTBOX`).
+#[cfg(any(test, feature = "bed-config-source"))]
+pub(crate) const BENCH_SKIP_OUTBOX_EMIT_KEY: &str = "bench_skip_outbox_emit";
 
 /// S6.27: the key of the per-drive writer path and striping (on by default).
 #[cfg(feature = "data-path")]
@@ -1102,6 +1113,9 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// BED ONLY: S6.28 step 0's no-outbox bound ([`BENCH_SKIP_OUTBOX_EMIT_KEY`]); off by default.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bench_skip_outbox_emit: bool,
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
@@ -1650,6 +1664,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "bed-config-source")]
+        bench_skip_outbox_emit: v.bench_skip_outbox_emit,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
         #[cfg(feature = "data-path")]

@@ -877,6 +877,16 @@ async fn start_and_serve(
     // is checked where the bed source is loaded (`meta_host::build`)
     #[cfg(feature = "bed-config-source")]
     let bench = crate::exec::bench_ack::object_meta_gate(bench, cfg.object_meta_one_sync);
+    // BED ONLY, NOT A PRODUCT PATH (S6.28 step 0): publications lock no outbox head and emit no outbox event; one WARN
+    #[cfg(feature = "bed-config-source")]
+    if cfg.bench_skip_outbox_emit {
+        nv_stx_object_io::pipeline::publication::BENCH_SKIP_OUTBOX
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!(
+            key = crate::config::BENCH_SKIP_OUTBOX_EMIT_KEY,
+            "storage: BED ONLY: publications emit no outbox event and lock no outbox head (S6.28 step 0 upper bound)"
+        );
+    }
     // S6.28 L1: group publication, off unless the key turns it on (the same product key on the bed)
     #[cfg(feature = "bed-config-source")]
     if let Some(ack) = &bench {
