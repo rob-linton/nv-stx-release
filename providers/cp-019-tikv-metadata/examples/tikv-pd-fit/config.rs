@@ -45,13 +45,15 @@ fn cn_list(cns: &[String]) -> String {
     format!("cert-allowed-cn = [{}]", items.join(", "))
 }
 
-/// S6.28 step 1 [PROPOSED]: the least `server.grpc-concurrency` a store on `cores` CPUs should run, `cores / 2` within
-/// 2..=8. Measured (nv-stx8, arm64 PUT c32 after region splits, main c075f06da): 2 gRPC threads ran at 1.87 of 2 cores
-/// and queued every view read (cp019.view 7.18 ms); 8 cut it to 1.91 ms and gave +18.5 % obj/s. On the card TiKV
-/// shares its 8 cores with nv-stx-storage and nv-stx-lb, so the card's value (4 here) awaits its own cell.
+/// S6.28 step 1 [PROPOSED]: the least `server.grpc-concurrency` a store on `cores` CPUs should run: one gRPC thread
+/// per 8 cores, within 5..=16 (TiKV's stock 5 at the low end). It is the one rule the T1 bed renders too
+/// (`local_meta.grpc_concurrency`, nv-stx8), so a bed config never trips this warning. Measured (nv-stx8, arm64 64 vCPU,
+/// PUT c32 after region splits, main c075f06da): 2 gRPC threads ran at 1.87 of 2 cores and queued every view read
+/// (cp019.view 7.18 ms); 8 (this rule at 64) cut it to 1.91 ms and gave +18.5 % obj/s. The 8-core card gets 5, which
+/// awaits its own card cell.
 #[must_use]
 pub(crate) fn grpc_floor(cores: usize) -> u32 {
-    u32::try_from(cores / 2).unwrap_or(u32::MAX).clamp(2, 8)
+    u32::try_from(cores / 8).unwrap_or(u32::MAX).clamp(5, 16)
 }
 
 /// The CPUs this process may run on (`nr_cpus=8` on the card); 2 when the host does not say.
@@ -461,11 +463,22 @@ mod tests {
         );
     }
 
-    /// S6.28 step 1: the gRPC floor follows the cores (half, within 2..=8), and the rendered default meets it on every
-    /// host size (8 on the 16-core host nv-stx8 measured, 4 on the 8-core card).
+    /// S6.28 step 1: the gRPC floor is the T1 bed's rule (one thread per 8 cores, within 5..=16). The pairs are the
+    /// bed's values (nv-stx8 a932b5bc7: 5 on the 8-core card, 8 on the 64 vCPU host measured, 9 and 12 on T1-100's 72
+    /// and 96 vCPU hosts); the sweep 4..=192 shows the bed's rendered line never trips this check's gRPC warning.
     #[test]
     fn the_rendered_grpc_threads_follow_the_cores() {
-        for (cores, floor) in [(1, 2), (4, 2), (8, 4), (16, 8), (64, 8)] {
+        for (cores, floor) in [
+            (1, 5),
+            (4, 5),
+            (8, 5),
+            (16, 5),
+            (64, 8),
+            (72, 9),
+            (96, 12),
+            (192, 16),
+            (512, 16),
+        ] {
             assert_eq!(grpc_floor(cores), floor, "{cores} cores");
             let c = FitConfig::starting_on("/r", cores);
             assert!(
@@ -479,6 +492,17 @@ mod tests {
                     .all(|w| !w.contains("grpc"))
             );
         }
+        for cpus in 4..=192_usize {
+            // local_meta.grpc_concurrency: max(5, min(16, cpus // 8))
+            let bed = (cpus / 8).clamp(5, 16);
+            let line = format!("[server]\ngrpc-concurrency = {bed}\n");
+            assert!(
+                tuning_warnings(&line, cpus, 1)
+                    .iter()
+                    .all(|w| !w.contains("grpc")),
+                "the bed's {bed} on {cpus} CPUs warns"
+            );
+        }
     }
 
     /// S6.28 step 1: the warnings. gRPC threads below the floor, or not set, are named; load-based split left on is named
@@ -486,7 +510,7 @@ mod tests {
     #[test]
     fn tuning_warnings_name_slow_grpc_and_load_split_on_one_store() {
         let two = "[server]\ngrpc-concurrency = 2\n";
-        let w = tuning_warnings(two, 16, 1);
+        let w = tuning_warnings(two, 64, 1);
         assert!(
             w.iter()
                 .any(|w| w.contains("grpc-concurrency = 2 is below 8")),
