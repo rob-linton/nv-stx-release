@@ -7,7 +7,7 @@ use nv_stx_auth::windows::{
     Ace, Acl, SecurityDescriptor, Sid, ace_type, control, rights, well_known,
 };
 
-use super::{MappedSid, SidRow, SidTokenRefused, sid_token};
+use super::{GroupFault, MappedSid, SidRow, SidTokenRefused, sid_token};
 use crate::access::{AccessOutcome, access_check};
 
 const NOW: u64 = 1_794_510_900_000;
@@ -86,14 +86,67 @@ fn a_group_grants_only_while_its_sid_row_is_active() {
         read_with(&sd, &principal, &[row(&group, SidRow::Active)]),
         AccessOutcome::Allowed
     );
-    // DENY: the group's SID row Retired or naming another subject: the group SID is left out, the ACE meets no SID
-    for state in [SidRow::Retired, SidRow::OtherSubject, SidRow::Absent] {
-        let token = sid_token(Some(&principal), &[row(&group, state)], NOW).unwrap();
-        assert!(token.groups.is_empty(), "{state:?}");
+    // DENY: the group's SID row Retired: the group SID is left out, the ACE meets no SID
+    let token = sid_token(Some(&principal), &[row(&group, SidRow::Retired)], NOW).unwrap();
+    assert!(token.groups.is_empty());
+    assert_eq!(
+        access_check(&sd, &token, READ).unwrap(),
+        AccessOutcome::Denied { ungranted: READ }
+    );
+    // DENY: the group's SID row absent or naming another subject is an integrity fault: no token at all
+    for state in [SidRow::OtherSubject, SidRow::Absent] {
         assert_eq!(
-            access_check(&sd, &token, READ).unwrap(),
-            AccessOutcome::Denied { ungranted: READ },
+            sid_token(Some(&principal), &[row(&group, state)], NOW),
+            Err(SidTokenRefused::GroupFault(GroupFault::SidRow(state))),
             "{state:?}"
+        );
+    }
+}
+
+/// `[Deny READ to G, Allow READ to Everyone]`, owned by RID 500.
+fn denies_read_to_then_allows_everyone(g: Sid) -> SecurityDescriptor {
+    let dacl = Acl::new(vec![
+        Ace::new(ace_type::ACCESS_DENIED, 0, READ, g),
+        Ace::new(ace_type::ACCESS_ALLOWED, 0, READ, well_known::EVERYONE),
+    ]);
+    SecurityDescriptor::encode(
+        control::SELF_RELATIVE | control::DACL_PRESENT,
+        Some(&acct(500)),
+        None,
+        None,
+        Some(&dacl),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_faulty_group_row_never_lets_a_deny_ace_naming_the_group_fail_open() {
+    // XO ruling 13 Nov (review M1 of #2122, HIGH): with [Deny READ G, Allow READ Everyone], dropping a faulty G would
+    // grant READ to G's member. The token is refused instead, so the Windows layer grants nothing.
+    let user = bytes(&acct(1001));
+    let group = bytes(&acct(2001));
+    let sd = denies_read_to_then_allows_everyone(acct(2001));
+    let principal = row(&user, SidRow::Active);
+    // ALLOW: a caller outside G reads through the Everyone ACE
+    assert_eq!(read_with(&sd, &principal, &[]), AccessOutcome::Allowed);
+    // DENY: G's member with G's row Active meets the deny ACE first
+    assert_eq!(
+        read_with(&sd, &principal, &[row(&group, SidRow::Active)]),
+        AccessOutcome::Denied { ungranted: READ }
+    );
+    // DENY (fail closed): G's row absent, naming another subject, or holding a malformed SID builds no token, never
+    // the Everyone allow
+    let mut malformed = group.clone();
+    malformed.push(0);
+    for (sid, state) in [
+        (&group, SidRow::Absent),
+        (&group, SidRow::OtherSubject),
+        (&malformed, SidRow::Active),
+    ] {
+        let r = sid_token(Some(&principal), &[row(sid, state)], NOW);
+        assert!(
+            matches!(r, Err(SidTokenRefused::GroupFault(_))),
+            "{state:?}: {r:?}"
         );
     }
 }
@@ -123,22 +176,47 @@ fn a_mapping_to_a_well_known_or_malformed_sid_confers_nothing() {
     let good = bytes(&acct(2001));
     let token = sid_token(Some(&principal), &[row(&good, SidRow::Active)], NOW).unwrap();
     assert_eq!(token.groups, vec![acct(2001)]);
-    // DENY: none of the others enters, as a group or as the user
+    // DENY: none of the others enters: as a group it refuses the token (an integrity fault), as the user too
     for b in bad {
-        let token = sid_token(Some(&principal), &[row(b, SidRow::Active)], NOW).unwrap();
-        assert!(token.groups.is_empty(), "{b:02x?}");
+        assert_eq!(
+            sid_token(Some(&principal), &[row(b, SidRow::Active)], NOW),
+            Err(SidTokenRefused::GroupFault(GroupFault::NotAccountSid)),
+            "{b:02x?}"
+        );
         assert_eq!(
             sid_token(Some(&row(b, SidRow::Active)), &[], NOW),
             Err(SidTokenRefused::NotAccountSid),
             "{b:02x?}"
         );
     }
-    // a builtin-admins mapping cannot widen access: the descriptor naming it still denies this caller
-    let sd = allows_read_to(Sid::new([0, 0, 0, 0, 0, 5], &[32, 544]).unwrap());
+}
+
+#[test]
+fn an_out_of_window_group_is_left_out_and_the_token_still_builds() {
+    let user = bytes(&acct(1001));
+    let group = bytes(&acct(2001));
+    let sd = allows_read_to(acct(2001));
+    let g = |from, until| MappedSid {
+        sid: &group,
+        sid_row: SidRow::Active,
+        valid_from_ms: from,
+        valid_until_ms: until,
+    };
+    let principal = row(&user, SidRow::Active);
+    // ALLOW: inside the window
     assert_eq!(
-        read_with(&sd, &principal, &[row(&builtin_admins, SidRow::Active)]),
-        AccessOutcome::Denied { ungranted: READ }
+        read_with(&sd, &principal, &[g(0, NOW + 1)]),
+        AccessOutcome::Allowed
     );
+    // DENY: ended, or not yet valid: a lifecycle reason, so the group is dropped (not a fault) and the ACE meets no SID
+    for m in [g(0, NOW), g(NOW + 1, 0)] {
+        let token = sid_token(Some(&principal), &[m], NOW).unwrap();
+        assert!(token.groups.is_empty());
+        assert_eq!(
+            access_check(&sd, &token, READ).unwrap(),
+            AccessOutcome::Denied { ungranted: READ }
+        );
+    }
 }
 
 #[test]

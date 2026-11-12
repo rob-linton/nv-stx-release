@@ -13,9 +13,17 @@
 //!
 //! The principal's row must confer: there is no token, and so no Windows-layer grant, without it ([PROPOSED]: the seam
 //! leaves the unmapped caller to the resolver; failing closed keeps the Windows layer from granting a principal that
-//! has no SID, and the product layer still decides alone where no descriptor applies, INV-AUZ-23). A group row that
-//! does not confer is left out of the token. Nothing crosses a namespace: the rows come from one namespace's scope
-//! (INV-AUZ-26).
+//! has no SID, and the product layer still decides alone where no descriptor applies, INV-AUZ-23).
+//!
+//! A group row confers nothing for one of two kinds of reason, and they are handled apart (XO ruling, 13 Nov: review
+//! M1 of #2122 is a HIGH, fail closed):
+//! - a lifecycle reason: the SID row is `Retired`, or trusted time is outside the mapping's validity. The group is left
+//!   out of the token;
+//! - an integrity fault: no SID row, a SID row naming another subject, or a SID that is not an account SID. The whole
+//!   token is refused ([`SidTokenRefused::GroupFault`]). Leaving that group out would silently stop a deny ACE naming
+//!   it from applying: `[Deny READ to G, Allow READ to Everyone]` would grant READ to a member of G.
+//!
+//! Nothing crosses a namespace: the rows come from one namespace's scope (INV-AUZ-26).
 use nv_stx_auth::windows::Sid;
 
 use crate::access::SidToken;
@@ -57,6 +65,19 @@ pub enum SidTokenRefused {
     SidNotActive(SidRow),
     /// Trusted time is outside the mapping's validity.
     OutsideValidity,
+    /// One of the principal's group rows has an integrity fault (no SID row, a SID row naming another subject, or a
+    /// SID that is not an account SID): the token is refused rather than built without that group, so a deny ACE
+    /// naming the group can never fail open. Holds that row's own reason.
+    GroupFault(GroupFault),
+}
+
+/// Why a group row is an integrity fault ([`SidTokenRefused::GroupFault`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupFault {
+    /// The row's SID is not an account SID in its exact binary form.
+    NotAccountSid,
+    /// The SID lookup row is absent or names another subject.
+    SidRow(SidRow),
 }
 
 /// Whether `sid` is `S-1-5-21-a-b-c-r`: identifier authority 5 (NT), five sub-authorities, the first 21. Every
@@ -85,13 +106,14 @@ fn confers(m: &MappedSid<'_>, now_ms: u64) -> Result<Sid, SidTokenRefused> {
 
 /// Build the caller's token from its own mapping and its groups' mappings, at trusted time `now_ms`.
 ///
-/// The groups are the principal's valid group memberships in this namespace, as the caller resolved them; a group
-/// whose row confers no SID is left out, and the token holds each group SID once and never the user's own SID.
+/// The groups are the principal's valid group memberships in this namespace, as the caller resolved them. A group
+/// whose SID row is `Retired`, or whose mapping is outside its validity, is left out; the token holds each group SID
+/// once and never the user's own SID.
 ///
 /// # Errors
 ///
-/// [`SidTokenRefused`] when the principal's own row confers no SID: the caller then has no token, and the Windows
-/// layer grants nothing.
+/// [`SidTokenRefused`] when the principal's own row confers no SID, or [`SidTokenRefused::GroupFault`] when a group
+/// row has an integrity fault: the caller then has no token, and the Windows layer grants nothing.
 pub fn sid_token(
     principal: Option<&MappedSid<'_>>,
     groups: &[MappedSid<'_>],
@@ -100,11 +122,24 @@ pub fn sid_token(
     let user = confers(principal.ok_or(SidTokenRefused::Unmapped)?, now_ms)?;
     let mut out: Vec<Sid> = Vec::with_capacity(groups.len());
     for g in groups {
-        if let Ok(sid) = confers(g, now_ms)
-            && sid != user
-            && !out.contains(&sid)
-        {
-            out.push(sid);
+        match confers(g, now_ms) {
+            Ok(sid) => {
+                if sid != user && !out.contains(&sid) {
+                    out.push(sid);
+                }
+            }
+            // a lifecycle reason: the group confers nothing and is left out
+            Err(
+                SidTokenRefused::SidNotActive(SidRow::Retired) | SidTokenRefused::OutsideValidity,
+            ) => {}
+            // SEAM-14 INV-AUZ-24: an integrity fault refuses the token, so a deny ACE naming the group never fails open
+            Err(SidTokenRefused::NotAccountSid) => {
+                return Err(SidTokenRefused::GroupFault(GroupFault::NotAccountSid));
+            }
+            Err(SidTokenRefused::SidNotActive(row)) => {
+                return Err(SidTokenRefused::GroupFault(GroupFault::SidRow(row)));
+            }
+            Err(e @ (SidTokenRefused::Unmapped | SidTokenRefused::GroupFault(_))) => return Err(e),
         }
     }
     Ok(SidToken { user, groups: out })
