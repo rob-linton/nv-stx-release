@@ -89,17 +89,17 @@ const SESSION_ATTEMPT_BUDGET: std::time::Duration = std::time::Duration::from_se
 /// served again, with no restart, as soon as the session forms.
 #[cfg(feature = "provider-cp-021")]
 const SESSION_DEGRADED_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
-/// The storage sessions that carry META only, beside an exec pool of more than one session. Storage answers META on a
-/// session's own thread, so on a session shared with exec work a lookup waited behind that work (b1, c32 1 MiB PUT:
-/// `ReadPolicyState` 26 ms p50 / 109 ms p90 at the lb against a 5.7 ms serve, authorization 92 / 180 ms; with these,
-/// 6.3 / 8.6 ms and 13 / 16 ms). Four keep the 32-session pool and these under storage's 40 sessions, with room left
-/// for a re-established one.
+/// The storage sessions that carry META only, beside an exec pool of more than one session (`config::META_SESSIONS`).
 #[cfg(feature = "provider-cp-021")]
-const META_SESSIONS: u32 = 4;
-// SEAM-08 INV-RPC-16: storage holds at most 40 sessions (nv-stx-storage `acceptor::MAX_SESSIONS`); the full pool and
-// these leave one free for a re-established session whose lost one has not yet released its slot
+use config::META_SESSIONS;
+// SEAM-08 INV-RPC-16: storage holds at most 40 sessions (nv-stx-storage `acceptor::MAX_SESSIONS`); one lb's full pool
+// (`lbs_per_storage` 1) and these leave one free for a re-established session whose lost one has not yet released its
+// slot
 #[cfg(feature = "provider-cp-021")]
-const _: () = assert!(config::MAX_EXEC_SESSIONS + META_SESSIONS < 40);
+const _: () = assert!(
+    matches!(config::exec_sessions_for(1), Some(n) if n == config::MAX_EXEC_SESSIONS)
+        && config::MAX_EXEC_SESSIONS + META_SESSIONS < config::STORAGE_MAX_SESSIONS
+);
 
 /// How many META-only sessions the lb holds beside `exec` exec sessions: none beside a single session, which then
 /// carries META too.
@@ -233,6 +233,8 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         storage_rpc = %cfg.storage_rpc_socket().display(),
         storage_payload = %cfg.storage_payload_socket().display(),
         md5_workers = ?cfg.md5_workers,
+        lbs_per_storage = cfg.lbs_per_storage,
+        exec_sessions = cfg.exec_sessions,
         "configuration valid"
     );
     // S6.29: the soft open-file limit to the hard limit, before any socket (a failure is a warning, never a refused
@@ -506,7 +508,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let ready = match established {
                 Ok(r) => r,
                 Err(e) => {
-                    e.log("start");
+                    let e = inputs.first_refused(cfg.lbs_per_storage, e);
+                    e.log();
                     return e.exit_code();
                 }
             };
@@ -519,34 +522,25 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 permit_key_generation = ?ready.permit_key_generation(),
                 "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
             );
-            // E4b: `exec_sessions` sessions on every target (target 0's first is `ready`)
+            // E4b: `exec_sessions` sessions on every target (target 0's first is `ready`), then the META-only ones
             #[cfg(feature = "provider-cp-021")]
-            for (t, ins) in targets.iter().enumerate() {
-                let n = if t == 0 { 1 } else { 0 };
-                for _ in n..cfg.exec_sessions {
-                    match session::establish(&id, ins, &start.session).await {
-                        Ok(r) => more.push((t, r)),
-                        Err(e) => {
-                            e.log("start (exec pool)");
-                            return e.exit_code();
-                        }
-                    }
+            match session::establish_pool(
+                &id,
+                &targets,
+                &start.session,
+                cfg.exec_sessions,
+                meta_sessions(cfg.exec_sessions),
+                cfg.lbs_per_storage,
+            )
+            .await
+            {
+                Ok((m, o)) => {
+                    more.extend(m);
+                    meta_only.extend(o);
                 }
-            }
-            #[cfg(feature = "provider-cp-021")]
-            // E4b: the META-only sessions spread over every target in turn (any node serves META once E4c lets a
-            // pool-less node do so), so one node down leaves META on the others
-            for m in 0..meta_sessions(cfg.exec_sessions) as usize {
-                let t = m % targets.len().max(1);
-                let ins = targets.get(t).unwrap_or(inputs);
-                match session::establish_as(&id, ins, &start.session, session::SessionKind::Meta)
-                    .await
-                {
-                    Ok(r) => meta_only.push((t, r)),
-                    Err(e) => {
-                        e.log("start (META sessions)");
-                        return e.exit_code();
-                    }
+                Err(e) => {
+                    e.log();
+                    return e.exit_code();
                 }
             }
             if serve::address_present(listener.addr).is_ok() {

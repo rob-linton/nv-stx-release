@@ -135,6 +135,14 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "drive_writers_default")]
     drive_writers: bool,
+
+    /// S6.27 ([`PUT_ZERO_COPY_KEY`], the PUT copy-cut): a PUT's windows are received as `Bytes` slices of their frames
+    /// and handed to the record write as they are, never copied between the RPC session and the drive writer's
+    /// `pwritev`. Only a `data-path` build accepts it (every other build: unknown key, exit 78). OFF when absent; `false`
+    /// copies every window into its records as before.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "put_zero_copy_default")]
+    put_zero_copy: bool,
     /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
     /// `dontneed` or `direct` (absent: CP-014's default, `direct`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
     /// word refuses the start (exit 78).
@@ -151,6 +159,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_direct_min_bytes: Option<u64>,
+    /// S6.27 c) (`data_write_direct`): a record whose payload is at least `data_direct_min_bytes` and whose span is
+    /// page-aligned is written `O_DIRECT` (the same bytes on disk; its covering `fdatasync` still before its receipt).
+    /// OFF when absent. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_write_direct: bool,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -259,6 +273,12 @@ fn drive_writers_default() -> bool {
     true
 }
 
+/// S6.27 (the PUT copy-cut): off unless the values say `true`, until the A/B measures it.
+#[cfg(feature = "data-path")]
+fn put_zero_copy_default() -> bool {
+    false
+}
+
 /// S6.20 E3b-3: 65,536 events (256 × `MAX_OUTBOX_READ`; nv-stx5's default, to be confirmed by a c32 reading).
 #[cfg(feature = "bed-config-source")]
 fn one_sync_audit_reserve_default() -> u64 {
@@ -293,6 +313,10 @@ pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_grou
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 
+/// S6.27: the key of the PUT copy-cut (off by default).
+#[cfg(feature = "data-path")]
+pub(crate) const PUT_ZERO_COPY_KEY: &str = "put_zero_copy";
+
 /// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `direct` when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_READ_MODE_KEY: &str = "data_read_mode";
@@ -306,6 +330,11 @@ pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 
+/// S6.27 c): the key of the `O_DIRECT` writes of large records (off when absent). A boolean has no field rule, so only
+/// the tests name it.
+#[cfg(all(feature = "data-path", test))]
+pub(crate) const DATA_WRITE_DIRECT_KEY: &str = "data_write_direct";
+
 /// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
 /// clamped or defaulted silently.
 #[cfg(feature = "data-path")]
@@ -313,6 +342,7 @@ fn data_io(
     read_mode: Option<&str>,
     write_dontneed: Option<bool>,
     direct_min_bytes: Option<u64>,
+    write_direct: bool,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
         DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
@@ -338,6 +368,7 @@ fn data_io(
         read_mode,
         write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
         direct_min_bytes,
+        write_direct,
     })
 }
 
@@ -1249,8 +1280,13 @@ pub(crate) struct StorageConfig {
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
+
+    /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) put_zero_copy: bool,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
-    /// [`DATA_DIRECT_MIN_BYTES_KEY`]); direct, write advice on, 1 MiB by default.
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`], and S6.27 c)'s `data_write_direct`); direct reads, write advice on, 1 MiB, no
+    /// direct writes by default.
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
@@ -1820,11 +1856,15 @@ fn parse_inner(
         object_meta_head_in_group: v.object_meta_head_in_group,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
+
+        #[cfg(feature = "data-path")]
+        put_zero_copy: v.put_zero_copy,
         #[cfg(feature = "data-path")]
         data_io: data_io(
             v.data_read_mode.as_deref(),
             v.data_write_dontneed,
             v.data_direct_min_bytes,
+            v.data_write_direct,
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,

@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, PfError, ReadRequest, StoreOps, StoreScope, WriteBatch,
+    EncodedRecord, EncodedStore, GatherBatch, PfError, ReadRequest, StoreOps, StoreScope,
+    WriteBatch,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, err, pf};
 use nv_stx_format::desc::MediaClass;
@@ -65,6 +66,8 @@ struct Fake {
     writes: AtomicUsize,
     reads: AtomicUsize,
     payload_ptrs: Mutex<Vec<usize>>,
+    /// S6.27: each gathered record's parts as (address, length), in order.
+    gathered_parts: Mutex<Vec<Vec<(usize, usize)>>>,
 }
 
 /// The test's handle and the set's pool share one [`Fake`].
@@ -106,6 +109,25 @@ impl EncodedStore for Pool {
         if let Some(code) = *f.fail.lock().unwrap() {
             return Err(refusal(code));
         }
+        Ok(Vec::new())
+    }
+
+    // S6.27: records the parts it is handed (their memory, not their bytes); never joins them
+    async fn write_records_gathered(
+        &self,
+        _: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.0
+            .gathered_parts
+            .lock()
+            .unwrap()
+            .extend(batch.records.iter().map(|r| {
+                r.parts
+                    .iter()
+                    .map(|p| (p.as_ptr() as usize, p.len()))
+                    .collect()
+            }));
         Ok(Vec::new())
     }
 
@@ -167,6 +189,7 @@ fn job(records: usize) -> WriteJob {
                 representation: RAW,
                 logical_length: 4096,
                 payload: vec![0x5A; 4096],
+                parts: Vec::new(),
                 tlvs: Vec::new(),
                 staging_lease: StagingLeaseId::from_bytes([4; 16]).unwrap(),
             })
@@ -282,6 +305,51 @@ async fn s627_a_job_hands_its_buffers_back_uncopied() {
         given,
         "the store wrote from them"
     );
+}
+
+/// S6.27 (the PUT copy-cut, item b): a job whose records hold their bytes as parts (the received windows' `Bytes`)
+/// reaches the pool's store as those same parts: every part the store is handed is the very memory of the job's part,
+/// at the same length, in order, and nothing goes through the flat `write_records` (which would need them joined).
+/// A copy anywhere between the job and the store moves an address and fails this.
+#[tokio::test]
+async fn s627_a_job_of_parts_reaches_the_store_as_the_same_memory() {
+    let a = fake(A);
+    let s = set(&[&a]);
+    let mut j = job(2);
+    let windows: Vec<prost::bytes::Bytes> = (0..3u8)
+        .map(|i| prost::bytes::Bytes::from(vec![i; 61_440]))
+        .collect();
+    for (k, r) in j.records.iter_mut().enumerate() {
+        r.payload = Vec::new();
+        // record 0: the first window and half the second; record 1: the rest (a window split at a record cut)
+        r.parts = if k == 0 {
+            vec![windows[0].clone(), windows[1].slice(..30_000)]
+        } else {
+            vec![windows[1].slice(30_000..), windows[2].clone()]
+        };
+        r.logical_length = r.parts.iter().map(|p| p.len() as u64).sum();
+    }
+    let given: Vec<Vec<(usize, usize)>> = j
+        .records
+        .iter()
+        .map(|r| {
+            r.parts
+                .iter()
+                .map(|p| (p.as_ptr() as usize, p.len()))
+                .collect()
+        })
+        .collect();
+    let done = s.write(A, j).await;
+    assert!(done.receipts.is_ok());
+    assert_eq!(
+        *a.gathered_parts.lock().unwrap(),
+        given,
+        "the store got the job's own parts"
+    );
+    assert_eq!(a.writes.load(Ordering::SeqCst), 0, "no flat (joined) write");
+    // the parts were the windows' memory to begin with
+    assert_eq!(given[0][0].0, windows[0].as_ptr() as usize);
+    assert_eq!(given[1][0].0, windows[1].as_ptr() as usize + 30_000);
 }
 
 /// DENY (S6.27 R2): a device-class failure on one drive stops the node's writes on every drive before any I/O and
