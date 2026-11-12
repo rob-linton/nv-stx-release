@@ -402,17 +402,21 @@ impl OwnerOnlyEvaluator {
         "s3:PutObjectLegalHold",
         "s3:GetObjectLegalHold",
         "nvstx:WriterLockReconcile",
+        // S4.6 Object Lock slice 2 (the SEAM-14 owner's OK of 10 November 2026, Q1): the owner sets, extends and reads
+        // a version's retention; the provider decides the state (none installed: 501), and storage's SEAM-06 §3.14.2
+        // rule decides the change. The GOVERNANCE bypass, `s3:BypassGovernanceRetention`, stays off both owner lists
+        "s3:PutObjectRetention",
+        "s3:GetObjectRetention",
     ];
 
-    /// The Object Lock actions not yet served (S4.6 Object Lock slice 1 moved the legal-hold pair to
-    /// [`Self::OWNER_OBJECT_ACTIONS`]). They are on neither owner list. Object Lock is the versioning/lock provider's
-    /// (operator answer 13:3x, 3 November 2026), so with no such provider the request pipeline answers 501
-    /// `ERR_FEATURE_NOT_INSTALLED` before authorization, and this evaluator denies them if asked (§3.11.1 rule 2).
+    /// The Object Lock actions not yet served (S4.6 Object Lock slice 1 moved the legal-hold pair, and slice 2 the
+    /// retention pair, to [`Self::OWNER_OBJECT_ACTIONS`]). They are on neither owner list. Object Lock is the
+    /// versioning/lock provider's (operator answer 13:3x, 3 November 2026), so with no such provider the request
+    /// pipeline answers 501 `ERR_FEATURE_NOT_INSTALLED` before authorization, and this evaluator denies them if asked
+    /// (§3.11.1 rule 2).
     pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] = &[
         "s3:PutBucketObjectLockConfiguration",
         "s3:GetBucketObjectLockConfiguration",
-        "s3:PutObjectRetention",
-        "s3:GetObjectRetention",
     ];
 
     /// The guard pairs this evaluator consumes for `req`, taken from `snap.guards` (SEAM-14 §3.12):
@@ -1001,6 +1005,48 @@ mod ct_auz_64 {
                 matches!(effect(&r, &snap(Some(NS_OWNER))), DecisionEffect::Deny(_)),
                 "the namespace owner breaks no lock"
             );
+        }
+    }
+
+    /// S4.6 Object Lock slice 2 (the SEAM-14 owner's Q1 OK, 10 November 2026). ALLOW: the bucket owner, for
+    /// `s3:PutObjectRetention` and `s3:GetObjectRetention` on its object. DENY: a member who does not own the bucket and
+    /// the namespace owner (`NotOwner`), a request scoped to another namespace (the snapshot does not pair), and
+    /// `s3:BypassGovernanceRetention` for the owner itself (on neither owner list; only a provider grants it).
+    #[test]
+    fn retention_is_the_bucket_owners_and_the_bypass_never_is() {
+        let s = snap(Some(OWNER));
+        for a in ["s3:PutObjectRetention", "s3:GetObjectRetention"] {
+            assert_eq!(
+                effect(&req(OWNER, a, obj()), &s),
+                DecisionEffect::Allow,
+                "{a}"
+            );
+            for who in [OTHER, NS_OWNER] {
+                assert_eq!(
+                    effect(&req(who, a, obj()), &s),
+                    DecisionEffect::Deny(DenyReason::NotOwner),
+                    "{a} by a non-owner"
+                );
+            }
+            let mut foreign = req(OWNER, a, obj());
+            foreign.scope = scope(NS + 1);
+            assert!(
+                OwnerOnlyEvaluator
+                    .evaluate(&foreign, &s)
+                    .map_or(true, |d| d.effect != DecisionEffect::Allow),
+                "{a} from another namespace"
+            );
+            assert!(!OwnerOnlyEvaluator::OBJECT_LOCK_ACTIONS.contains(&a), "{a}");
+        }
+        assert_eq!(
+            effect(&req(OWNER, "s3:BypassGovernanceRetention", obj()), &s),
+            DecisionEffect::Deny(DenyReason::ActionNotPermitted)
+        );
+        for list in [
+            OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS,
+            OwnerOnlyEvaluator::OWNER_OBJECT_ACTIONS,
+        ] {
+            assert!(!list.contains(&"s3:BypassGovernanceRetention"));
         }
     }
 

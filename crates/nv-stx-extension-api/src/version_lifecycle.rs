@@ -76,6 +76,24 @@ pub enum LegalHold {
     On,
 }
 
+/// A retention mode (S3 `ObjectLockRetention` `Mode`; SEAM-06 §3.14.1). COMPLIANCE is the stronger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RetentionMode {
+    /// `GOVERNANCE`: weakened only with the bypass permission and header.
+    Governance,
+    /// `COMPLIANCE`: never weakened while active.
+    Compliance,
+}
+
+/// A version's retention (S3 `ObjectLockRetention`; S4.6 Object Lock retention).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockRetention {
+    /// The mode.
+    pub mode: RetentionMode,
+    /// `RetainUntilDate`, Unix milliseconds (absolute).
+    pub retain_until_ms: i64,
+}
+
 /// Who owns the lock state a provider writes on versions: the SEAM-02 `ProviderAttachment` header core wraps the
 /// provider's bytes in (ObjectVersion field 64, SEAM-03 R5). Core routes the bytes by it alone and never reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,8 +188,51 @@ pub trait VersionLifecycleProvider: Send + Sync {
         Err(not_installed())
     }
 
+    // ---- S4.6 Object Lock retention (PutObjectRetention) ----
+    //
+    // The provider keeps a version's retention in the same lock state. Core decides every change by SEAM-06 §3.14.2
+    // (nv-stx-locks `retention::evaluate_retention_change`, against qualified time); the provider admits the bucket
+    // and stores what core decided.
+
+    /// Admits setting a retention in a bucket of `state`, or refuses it with the registered error the client sees
+    /// (for example `LK_OBJECT_LOCK_NOT_ENABLED`).
+    ///
+    /// # Errors
+    /// The provider's refusal.
+    fn admit_retention(&self, state: VersioningState) -> Result<(), NvStxError> {
+        let _ = state;
+        Err(not_installed())
+    }
+
+    /// The retention `lock` records (`None`: none).
+    ///
+    /// # Errors
+    /// Bytes this provider cannot read.
+    fn retention(&self, lock: Option<&[u8]>) -> Result<Option<LockRetention>, NvStxError> {
+        match lock {
+            None => Ok(None),
+            Some(_) => Err(not_installed()),
+        }
+    }
+
+    /// The lock state after setting the retention to `retention` (`None` removes it), keeping the legal hold:
+    /// `None` when no lock state is left.
+    ///
+    /// # Errors
+    /// Bytes this provider cannot read.
+    fn set_retention(
+        &self,
+        lock: Option<&[u8]>,
+        retention: Option<LockRetention>,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        let _ = (lock, retention);
+        Err(not_installed())
+    }
+
     /// SEAM-05 `destructive_gate` for removing one version whose lock state is `lock`: `Ok` only if nothing protects
-    /// it (SEAM-06 §3.14: a legal hold ON is `LK_LEGAL_HOLD_ACTIVE`, whatever any bypass says).
+    /// it (SEAM-06 §3.14: a legal hold ON is `LK_LEGAL_HOLD_ACTIVE`, whatever any bypass says). It is given no time,
+    /// so a provider that keeps retention refuses every version carrying one (expiry needs qualified time, which a
+    /// later slice brings; until then a retained version is never removed, the safe side).
     ///
     /// # Errors
     /// The protection that refuses the removal.
