@@ -66,6 +66,11 @@ pub(crate) struct Values {
     /// owns their meaning), carried into the effective config for the lb's HELLO `topology` (SEAM-08 §3.6). No new key
     /// is defined here. Required in every build (S1.23: a product start dials storage too, and its HELLO needs them).
     topology: Topology,
+    /// S6.27 (every build): how many threads the PUT-ETag MD5 pool starts, 1..=[`MAX_MD5_WORKERS`];
+    /// absent means one per two CPUs the lb may run on (`pipeline::md5x::workers_for`). For a host where the lb shares
+    /// few cores with storage (a BlueField-3's eight).
+    #[serde(default)]
+    md5_workers: Option<u32>,
     /// D9-4c PILOT (bed only): how many storage sessions the exec path holds, 1..=[`MAX_EXEC_SESSIONS`]; absent means
     /// [`MAX_EXEC_SESSIONS`].
     #[cfg(feature = "bed-file-identity")]
@@ -217,6 +222,9 @@ struct Authz {
 /// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`). A product build always opens this many (S1.23: the
 /// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
+
+/// S6.27: the most PUT-ETag MD5 workers the lb starts, and the `md5_workers` key's upper bound.
+pub(crate) const MAX_MD5_WORKERS: usize = 16;
 
 /// E4b: the most storage targets (nodes) one lb dials.
 #[cfg(feature = "bed-file-identity")]
@@ -555,6 +563,8 @@ pub(crate) struct LbConfig {
     /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
     /// is always [`MAX_EXEC_SESSIONS`]).
     pub(crate) exec_sessions: u32,
+    /// S6.27: the `md5_workers` key, 1..=16; `None`: the pool sizes itself from the CPUs (`pipeline::md5x::workers_for`).
+    pub(crate) md5_workers: Option<usize>,
     /// E4b (bed only): the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) storage_targets: Vec<PathBuf>,
@@ -915,6 +925,11 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(not(feature = "bed-file-identity"))]
     let exec_sessions = MAX_EXEC_SESSIONS;
+    let md5_workers = match v.md5_workers.map(usize::try_from) {
+        None => None,
+        Some(Ok(n)) if (1..=MAX_MD5_WORKERS).contains(&n) => Some(n),
+        Some(_) => return Err(field("md5_workers", "must be 1-16")),
+    };
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     let cp018_provider = match v.authz {
         None => None,
@@ -986,6 +1001,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         catalog,
         topology,
         exec_sessions,
+        md5_workers,
         #[cfg(feature = "bed-file-identity")]
         storage_targets,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]

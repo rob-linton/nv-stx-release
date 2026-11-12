@@ -295,9 +295,43 @@ pub(crate) struct Md5Pool {
 
 static POOL: OnceLock<Option<Md5Pool>> = OnceLock::new();
 
+/// The most MD5 workers the pool starts.
+pub(crate) const MAX_WORKERS: usize = crate::config::MAX_MD5_WORKERS;
+
+/// The `md5_workers` config key, set once at start before the first PUT ([`configure_workers`]).
+static CONFIGURED_WORKERS: OnceLock<usize> = OnceLock::new();
+
+/// S6.27: records the lb's `md5_workers` key (`None`: the pool sizes itself, [`workers_for`]). Called once at start,
+/// before any PUT starts the pool; a later call changes nothing.
+pub(crate) fn configure_workers(n: Option<usize>) {
+    if let Some(n) = n {
+        let _ = CONFIGURED_WORKERS.set(n);
+    }
+}
+
+/// The pool's worker count: the configured count if any (held to 1..=[`MAX_WORKERS`]), else [`workers_for`] `cpus`.
+pub(crate) fn pool_workers(configured: Option<usize>, cpus: usize) -> usize {
+    configured.map_or_else(|| workers_for(cpus), |n| n.clamp(1, MAX_WORKERS))
+}
+
+/// S6.27: the pool's worker count for an lb that may run on `cpus` CPUs: one per two CPUs, 1..=[`MAX_WORKERS`].
+///
+/// The old `cpus / 16` (1..=4) gave an lb pinned to 16 CPUs one worker. That one worker, at 99.96% of a core, capped
+/// every 64 MiB PUT c32 cell at about 1 GiB/s on an i4i.16xlarge (12 November 2026, lane nv-stx6, diagnosis runs): the
+/// pool, not the drives, set the PUT rate. With the lb pinned to 16 CPUs and four drives, 1 / 4 / 8 workers gave 990 /
+/// 3,041 / 4,359 MiB/s, every worker near 100% each time; on one drive 4 workers reached the drive (2,224 MiB/s, as
+/// MinIO's 2,223) at about 74% each. An idle worker only waits on the pool's condvar, so a worker per two CPUs costs
+/// nothing until there are bodies to hash, and leaves the other half to the lb's runtime.
+pub(crate) fn workers_for(cpus: usize) -> usize {
+    (cpus / 2).clamp(1, MAX_WORKERS)
+}
+
 impl Md5Pool {
-    /// The process's pool, started on first use: `cpus / 16` workers (1..=4). `None` if no worker could start; a body
-    /// then hashes inline (the same digest).
+    /// The process's pool, started on first use: the `md5_workers` key's count, else [`workers_for`] the CPUs this
+    /// process may run on ([`pool_workers`]).
+    /// `available_parallelism` on Linux is the calling thread's affinity count (`sched_getaffinity`), lowered by a
+    /// cgroup CPU quota, so a pinned or quota-limited lb sizes from the cores it may use, not the host's. `None` if no
+    /// worker could start; a body then hashes inline (the same digest).
     pub(crate) fn get() -> Option<&'static Md5Pool> {
         POOL.get_or_init(|| {
             let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
@@ -306,7 +340,7 @@ impl Md5Pool {
                 wake: Condvar::new(),
             });
             let mut started = 0;
-            for n in 0..(cpus / 16).clamp(1, 4) {
+            for n in 0..pool_workers(CONFIGURED_WORKERS.get().copied(), cpus) {
                 let s = Arc::clone(&shared);
                 if std::thread::Builder::new()
                     .name(format!("lb-md5-{n}"))
