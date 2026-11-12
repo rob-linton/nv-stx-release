@@ -457,3 +457,35 @@ fn an_ordered_output_takes_its_commit_time_from_the_tso_never_the_wall_clock() {
         "{t} is behind the TSO it was ordered at"
     );
 }
+
+/// SEAM-21 INV-ADM-02 (XO ruling, 11 November 2026), the limits read of a derived output. DENY: a failed read never
+/// lets the output publish uncounted: retryable (`MD_AUTHORITY_UNAVAILABLE`) is retried, any other is refused. ALLOW:
+/// an unlimited bucket (`None`) and a limited one (its decision) both proceed to the publication, which counts the
+/// limited one at E8 (object-io `quota_tests::a_derived_output_is_counted_and_refused_over_the_limit`).
+#[test]
+fn deny_a_failed_limits_read_and_allow_an_answered_one() {
+    use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
+    let down = NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build();
+    assert_eq!(
+        quota_decision(Err(down)),
+        Err(PublishFailure::Retry(
+            nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE
+        ))
+    );
+    let malformed = NvStxError::builder(nv_stx_errors::md::MD_VALUE_MALFORMED).build();
+    assert_eq!(
+        quota_decision(Err(malformed)),
+        Err(PublishFailure::Refused(
+            nv_stx_errors::md::MD_VALUE_MALFORMED
+        ))
+    );
+    assert_eq!(quota_decision(Ok(None)), Ok(None));
+    let q = QuotaCommit {
+        ceiling: 100,
+        mode: QuotaMode::Reserved {
+            reservation: None,
+            amount: 0,
+        },
+    };
+    assert_eq!(quota_decision(Ok(Some(q))), Ok(Some(q)));
+}

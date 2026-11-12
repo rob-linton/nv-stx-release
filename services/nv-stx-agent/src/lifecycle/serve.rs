@@ -540,6 +540,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_metrics(Some(std::sync::Arc::new(
             mgmt::metrics_read::HostMetrics::new(crate::footprint::HostSources),
         )))
+        // S4.22 S1: the stored export-sink configuration, folded from its 0x80B0 records; a damaged history leaves it
+        // unopened and GET/PUT /v1/system/observability/config answer ERR_DEPENDENCY_UNAVAILABLE
+        .with_observability(
+            mgmt::observability_store::ObservabilityHost::open(
+                node.journal.clone(),
+                now.saturating_mul(1000),
+            )
+            .map_err(|e| tracing::error!(error = e, "observability config: the store did not open"))
+            .ok()
+            .map(std::sync::Arc::new),
+        )
         .with_devmode(devmode.clone())
         // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
         // 0x8021 frame leaves it unopened and the route answers ERR_DEPENDENCY_UNAVAILABLE. Slice 2a: it signs the
@@ -578,53 +589,70 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
     // root (the test-only bed-probe-root build)
     #[cfg(feature = "bed-probe-root")]
-    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
-        a.state_root.as_ref().map_or_else(
-            || mgmt::providers::SupervisorConfig::production(&runtime_dir, spec),
-            |s| {
-                let uid = std::fs::metadata(s)
-                    .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
-                mgmt::providers::SupervisorConfig::bed(s, uid, spec)
-            },
-        )
+    let provider_cfg: mgmt::providers::ConfigFor = {
+        let (state_root, runtime_dir) = (a.state_root.clone(), runtime_dir.clone());
+        Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
+            state_root.as_ref().map_or_else(
+                || mgmt::providers::SupervisorConfig::production(&runtime_dir, spec),
+                |s| {
+                    let uid = std::fs::metadata(s)
+                        .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+                    mgmt::providers::SupervisorConfig::bed(s, uid, spec)
+                },
+            )
+        })
     };
     #[cfg(not(feature = "bed-probe-root"))]
-    let provider_cfg = |spec: &'static mgmt::providers::ProviderSpec| {
-        mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
+    let provider_cfg: mgmt::providers::ConfigFor = {
+        let runtime_dir = runtime_dir.clone();
+        Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
+            mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
+        })
     };
-    // S2.2 task 5d-a (condition 2), and the XO's security ruling for revoked: an instance whose current installation is
-    // removed or revoked is not supervised, even when [providers] hosts it: its kept release link would otherwise be
-    // dialled
-    let start = mgmt::providers::start_set(
-        |instance| providers.hosts(instance),
-        |instance| {
-            packages
-                .as_ref()
-                .is_some_and(|p| p.instance_removed(instance))
-        },
-        |instance| {
-            packages
-                .as_ref()
-                .is_some_and(|p| p.instance_revoked(instance))
-        },
-    );
-    let ([cp023_status, cp020_status], mut provider_supervisors) =
-        mgmt::providers::start_hosted(&start, provider_cfg);
-    // S2.2 task 5d-a: the packages store reads which provider runs from which release (the removals' checks)
+    // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
+    // table (Start when [providers] hosts it, Stop when not hosted but installed), planned before the provider set
+    // takes the configuration; run below, only for the instances the host journal has never recorded
+    let unit_plan =
+        mgmt::unit_requests::plan(&|instance: &str| providers.hosts(instance), &*provider_cfg);
+    // S2.2 task 5d-b-1: the run set (journal first, node.toml's hosted only for an instance with no 0x8032 record;
+    // nothing new on an unreadable journal, A1) at start, and after every 0x8032 append through the packages store.
+    // S2.2 task 5d-a (condition 2): the journal decides through the instance's current installation, so an instance
+    // whose current installation is removed or revoked is not supervised even when [providers] hosts it (its kept
+    // release link would otherwise be dialled), and removing a failed or replaced installation leaves the current one
+    // running. The packages store also reads which provider runs from which release through the set (the removals'
+    // checks)
+    let provider_set = std::sync::Arc::new(mgmt::providers::ProviderSet::new(
+        providers.clone(),
+        provider_cfg,
+    ));
+    let provider_journal: std::sync::Arc<std::sync::Mutex<dyn crate::bootstrap_store::Journal>> =
+        node.journal.clone();
+    provider_set.reconcile(&provider_journal);
     if let Some(p) = &packages {
-        p.set_providers(vec![
-            (mgmt::providers::CP023.instance, cp023_status.clone()),
-            (mgmt::providers::CP020.instance, cp020_status.clone()),
-        ]);
+        p.set_providers(std::sync::Arc::clone(&provider_set));
+        // S2.2 task 5d-b: a disabled, failed, removed or revoked installation's provider whose socket still listens is
+        // stopped
+        // (the ticker's first look, a tick after start, covers an instance that left the run set across a restart)
+        provider_set.set_stopper(mgmt::installations::stopper(p));
+        // a journal-started instance whose socket is missing gets its Start re-issued: a tick after start, then at
+        // most once per RESTART_INTERVAL (fsp01, 10 November 2026: a refused Start was never re-issued)
+        provider_set.start_restarts(
+            std::sync::Arc::clone(&provider_journal),
+            mgmt::installations::starter(p),
+        );
     }
+    // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
+    let [cp023_status, cp020_status, cp006_status] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
-    // installed. Under the persisted development epoch; nothing without the mode state (fail closed). "Hosted" is the
-    // supervisors' own set: an instance whose current installation is removed (S2.2 task 5d-a) gets a Stop, never a
-    // Start of its kept release
+    // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
+    // (#1931 with #1808, `unit_requests::route`): node.toml decides only an instance with no 0x8032 record ever; a
+    // journal-decided instance the provider set supervises (cp-023, cp-020) is the provider set's; any other
+    // journal-decided instance (authn-reference) gets one request bound to its deciding record here (Start when it
+    // runs, else Stop). No instance gets two Starts, or a Start and a Stop, from the two producers
     mgmt::unit_requests::start(
         mgmt::unit_requests::Producer::below(&runtime_dir, node.node_id),
-        mgmt::unit_requests::plan(&start, &provider_cfg),
+        unit_plan,
         &*node.journal,
         devmode.as_deref(),
     );
@@ -647,6 +675,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let claim_host = claim_host
         .with_provider(cp023_status)
         .with_cp020_provider(cp020_status)
+        .with_cp006_provider(cp006_status)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
@@ -836,9 +865,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     }
                 }
                 // S1.18 slice 1: the provider supervisors end off the runtime, sending SHUTDOWN on an open session
-                for sup in std::mem::take(&mut provider_supervisors) {
-                    let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
-                }
+                let set = std::sync::Arc::clone(&provider_set);
+                let _ = tokio::task::spawn_blocking(move || set.stop_all()).await;
                 return stop(event, &notifier, watchdog);
             }
         }

@@ -2002,6 +2002,7 @@ dependencies = [
  "nv-stx-admission",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2191,8 +2192,10 @@ dependencies = [
 name = "nv-stx-cp-006-telemetry-export"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-extension-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "tracing",
 ]
 
 [[package]]
@@ -2276,6 +2279,7 @@ name = "nv-stx-cp-019-tikv-metadata"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-errors",
  "nv-stx-format",
@@ -2328,6 +2332,7 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",
@@ -2765,7 +2770,9 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-alloc-count",
+ "nv-stx-billing",
  "nv-stx-encoded-store",
  "nv-stx-errors",
  "nv-stx-format",
@@ -3713,9 +3720,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",

@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_errors::{Effect, NvStxError, io};
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
@@ -280,9 +281,159 @@ pub(crate) struct BenchAck {
     /// Option (A): the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
     replayed: std::sync::atomic::AtomicBool,
+    /// S6.20 E3b-3: the T1 audit sealer whose reserve a one-sync PUT reads before its place and before its answer
+    /// (`super::audit_reserve`); set once by the exec host (`ExecHost::with_bench`). Unset: no reserve check (tests
+    /// of the bench path alone).
+    sealer: std::sync::OnceLock<Arc<super::audit_sealer::AuditSealer>>,
+    /// SEAM-21 slice 2 R6 (flag F1: per process, so one storage node's in-process admissions are not seen by
+    /// another's W1): each limited bucket's in-process admitted bytes `P`, behind its own gate; every W1 of the bucket
+    /// runs holding it ([`Self::quota_gate`]).
+    quota_pending: Mutex<HashMap<BucketId, Arc<Mutex<u64>>>>,
     /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
     #[cfg(feature = "bed-config-source")]
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+    /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
+    pool: PublisherPool,
+}
+
+/// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
+type PublishTask = Box<dyn FnOnce() + Send>;
+
+/// S6.28 L0 (card profile of 12 November 2026: one OS thread was created and torn down per answered one-sync PUT, ~510
+/// a second at c32 on 8 cores): the publication threads are kept and reused. Each task still runs on a thread of its
+/// own, never queued behind another, because a task blocks in its key's turn ([`BenchAck::wait_turn`]) on an earlier
+/// task of the same key; queueing could leave every thread waiting on a task that has none. The cap is
+/// [`MAX_PENDING`]: `admit` holds at most that many places, and each task holds one, so a place never lacks a thread
+/// except in the instant a finished thread takes to report itself idle (the PUT then takes the normal path, as when a
+/// thread could not be spawned before).
+#[derive(Debug)]
+struct PublisherPool {
+    /// The idle threads' inboxes (a thread puts its own back after each task).
+    idle: Arc<Mutex<Vec<mpsc::SyncSender<PublishTask>>>>,
+    /// Threads alive (spawned, not yet ended).
+    alive: Arc<std::sync::atomic::AtomicUsize>,
+    /// Threads ever spawned (tests: reuse).
+    spawned: std::sync::atomic::AtomicUsize,
+    /// The most threads alive at once.
+    cap: usize,
+}
+
+impl Default for PublisherPool {
+    fn default() -> Self {
+        Self::with_cap(MAX_PENDING)
+    }
+}
+
+/// Counts a publisher thread out however it ends (a panicking task included).
+struct Alive(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl PublisherPool {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            idle: Arc::default(),
+            alive: Arc::default(),
+            spawned: std::sync::atomic::AtomicUsize::new(0),
+            cap,
+        }
+    }
+
+    /// Runs `task` on an idle thread, else on a new one while fewer than `cap` are alive.
+    ///
+    /// # Errors
+    /// The task back, not run, when every thread is busy at the cap or none could be spawned.
+    fn run(&self, task: PublishTask) -> Result<(), PublishTask> {
+        let mut task = task;
+        loop {
+            let next = self
+                .idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop();
+            let Some(inbox) = next else { break };
+            // a thread that ended (a panicked task) left its inbox closed: try the next
+            match inbox.send(task) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(t)) => task = t,
+            }
+        }
+        if self
+            .alive
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.cap).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(task);
+        }
+        let (inbox, tasks) = mpsc::sync_channel::<PublishTask>(1);
+        let idle = Arc::clone(&self.idle);
+        let alive = Alive(Arc::clone(&self.alive));
+        let first = Arc::new(Mutex::new(Some(task)));
+        let first_in = Arc::clone(&first);
+        let spawned = std::thread::Builder::new()
+            .name("bench-publish".into())
+            .spawn(move || {
+                let _alive = alive;
+                let first = first_in
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(t) = first {
+                    t();
+                }
+                loop {
+                    idle.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(inbox.clone());
+                    let Ok(t) = tasks.recv() else { return };
+                    t();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.spawned.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            // the closure (and its Alive) is dropped unrun: the count is back, and the task is still in `first`
+            Err(_) => Err(first
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .unwrap_or_else(|| Box::new(|| {}))),
+        }
+    }
+}
+
+/// R6: one in-process admission's bytes, counted in its bucket's pending total until dropped (after its publication
+/// ends, committed or not; with the PUT when it never reached one).
+#[derive(Debug)]
+pub(crate) struct QuotaHold {
+    gate: Arc<Mutex<u64>>,
+    len: u64,
+}
+
+impl QuotaHold {
+    /// Counts `len` in `pending`, the value behind `gate`, whose lock the caller holds.
+    pub(crate) fn take(gate: &Arc<Mutex<u64>>, pending: &mut u64, len: u64) -> Self {
+        *pending = pending.saturating_add(len);
+        Self {
+            gate: Arc::clone(gate),
+            len,
+        }
+    }
+}
+
+impl Drop for QuotaHold {
+    fn drop(&mut self) {
+        let mut p = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        *p = p.saturating_sub(self.len);
+    }
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -524,6 +675,29 @@ thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY (E3b-3 thread-gone test): when set, the next [`Slot::send`] on this thread finds its background
+    /// publication thread gone. The slot's job channel is closed (the thread's `recv` fails and it ends with nothing
+    /// published, as a panicked one has), so the real send fails and the job comes back. Never compiled outside
+    /// `cfg(test)`.
+    pub(crate) static PUBLISHER_THREAD_GONE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// TEST ONLY: [`PUBLISHER_THREAD_GONE`]'s effect on a slot's job channel (cleared once taken).
+#[cfg(test)]
+fn thread_gone(
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
+) -> mpsc::SyncSender<(Instant, Box<Job>, Pending)> {
+    if !PUBLISHER_THREAD_GONE.with(|g| g.replace(false)) {
+        return jobs;
+    }
+    // the thread's only sender: dropping it ends the thread before it takes a job
+    drop(jobs);
+    let (dead, _) = mpsc::sync_channel(1);
+    dead
+}
+
 /// TEST ONLY: runs and clears this thread's [`AFTER_PERMIT_VIEW`] hook, if one is set.
 #[cfg(test)]
 pub(crate) fn after_permit_view() {
@@ -541,6 +715,15 @@ pub(crate) struct Ticket {
 }
 
 impl BenchAck {
+    /// R6: `bucket`'s quota gate, holding its in-process admitted bytes.
+    pub(crate) fn quota_gate(&self, bucket: BucketId) -> Arc<Mutex<u64>> {
+        let mut gates = self
+            .quota_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(gates.entry(bucket).or_default())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -730,6 +913,33 @@ impl BenchAck {
         self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
     }
 
+    /// S6.20 E3b-3 (nv-stx5, exact pending): [`Self::pending`] summed over EVERY bucket this process holds places
+    /// for, in one pass under one lock. Not restricted to the buckets a namespace's reading has seen, so a place of a
+    /// bucket the reserve never noted counts at once (other namespaces' places count too: an overcount, the safe
+    /// direction).
+    pub(crate) fn pending_all(&self) -> u64 {
+        self.lock().buckets.values().fold(0u64, |n, q| {
+            n.saturating_add(u64::try_from(q.len()).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// S6.20 E3b-3: sets the T1 audit sealer whose reserve one-sync PUTs read (once; a second call is ignored).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_sealer(&self, sealer: Arc<super::audit_sealer::AuditSealer>) {
+        let _ = self.sealer.set(sealer);
+    }
+
+    /// S6.20 E3b-3: the T1 audit sealer, when the host set one.
+    pub(crate) fn sealer(&self) -> Option<&Arc<super::audit_sealer::AuditSealer>> {
+        self.sealer.get()
+    }
+
+    /// Review M1, S6.20 E3b-3: the eligible PUTs that took no early place (a full window, a fence, an Unknown reserve,
+    /// or a refusal at a reserve floor).
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks.load(Ordering::Relaxed)
+    }
+
     /// (published, lost): the background publications that committed, and those that did not after their answer.
     pub(crate) fn counts(&self) -> (u64, u64) {
         (
@@ -738,7 +948,8 @@ impl BenchAck {
         )
     }
 
-    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path.
+    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path. S6.20
+    /// E3b-3: also an eligible PUT refused at a T1 reserve floor, or sent to two-sync by an Unknown reserve.
     pub(crate) fn fell_back(&self) {
         let n = self
             .fallbacks
@@ -1511,6 +1722,10 @@ pub(crate) struct Job {
     /// carrier, whose stamp may predate A2 (lifted), so its head reads pre-TSO and the key's next PUT takes two-sync.
     pub(crate) tso_ordered: bool,
     pub(crate) placement_generation: u64,
+    /// SEAM-21 slice 2: the W1 decision (an in-process admission, or none) its publication carries to E8.
+    pub(crate) quota: Option<QuotaCommit>,
+    /// R6: the bytes the PUT holds in its bucket's pending total, released when the job is dropped.
+    pub(crate) hold: Option<QuotaHold>,
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
@@ -2242,6 +2457,12 @@ fn complete_job(
         handoff_event_id: job.handoff_event_id,
         // the publication port draws the object.committed event's ID when a feed or an index is on (as a PUT's)
         committed_event_id: None,
+        // S6.25: the T1 record's IDs are the ones the acked answer's carrier named (a replay re-run settles through the
+        // marker as Repeated and writes no second record)
+        audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id: job.audit_event_id,
+            outbox_event_id: job.outbox_event_id,
+        },
     };
     let (fate, overrode) = publisher.complete_upload_ordered_on(rt, &req)?;
     tracing::debug!(
@@ -2272,6 +2493,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         committed_at_ns: job.committed_at_ns,
         tso_ordered: job.tso_ordered,
         placement_generation: job.placement_generation,
+        // R6: an in-process admission commits as AdmittedLocal (never refused: the PUT was answered)
+        quota: job.quota,
         chunks: &[],
         audit_event_id: job.audit_event_id,
         outbox_event_id: job.outbox_event_id,
@@ -2279,6 +2502,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         staged_event_id: None,
         // the publisher with an object.committed feed names it (`MdPublisher`)
         committed_event_id: None,
+        // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`, which `MdBackground` is)
+        metering_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
         // a client PUT, never a derived output (WP-D2-05)
@@ -2335,9 +2560,21 @@ impl Slot {
     /// The job back, its place still held, when the thread is gone (it never is unless it panicked); the caller then
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
-        self.jobs
-            .send((Instant::now(), job, self.place))
+        let Self { jobs, place } = self;
+        #[cfg(test)]
+        let jobs = thread_gone(jobs);
+        jobs.send((Instant::now(), job, place))
             .map_err(|mpsc::SendError((_, job, place))| Unsent { job, place })
+    }
+
+    /// S6.20 E3b-3: keeps `job` and the place on the request (the thread ends with nothing published), so the caller
+    /// publishes it before the answer ([`Unsent::publish_inline`]): the T1 reserve turned Unknown between the place
+    /// and the answer, and an Unknown reserve never answers one-sync.
+    pub(crate) fn hold(self, job: Box<Job>) -> Unsent {
+        Unsent {
+            job,
+            place: self.place,
+        }
     }
 }
 
@@ -2417,9 +2654,8 @@ impl BenchPut {
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
-        let spawned = std::thread::Builder::new()
-            .name("bench-publish".into())
-            .spawn(move || {
+        // S6.28 L0: on a reused publisher thread ([`PublisherPool`]), still one thread per publication while it runs
+        let spawned = self.ack.pool.run(Box::new(move || {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
                 let _hold = live.as_ref().map(|r| r.live().hold(lease));
                 let _ = held_tx.send(());
@@ -2481,10 +2717,10 @@ impl BenchPut {
                         );
                     }
                 }
-            });
+            }));
         match spawned {
             // the thread holds the lease (or ended); the request holds the place until it hands the job over
-            Ok(_) => {
+            Ok(()) => {
                 let _ = held_rx.recv();
                 Some(Slot { jobs, place })
             }
@@ -2496,5 +2732,98 @@ impl BenchPut {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod publisher_pool_tests {
+    use super::*;
+
+    /// Runs `n` tasks one after the other on `pool`, each waited for until its thread is idle again (a thread reports
+    /// itself idle only after its task returns, so the next `run` must not race that report).
+    fn run_waited(pool: &PublisherPool, n: usize) {
+        for _ in 0..n {
+            let (done, wait) = mpsc::sync_channel::<()>(1);
+            assert!(
+                pool.run(Box::new(move || {
+                    let _ = done.send(());
+                }))
+                .is_ok()
+            );
+            wait.recv().unwrap();
+            while pool.idle.lock().unwrap().len() < pool.alive.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// S6.28 L0: publications one after another reuse one thread; none is created per publication.
+    #[test]
+    fn sequential_publications_reuse_one_thread() {
+        let pool = PublisherPool::with_cap(8);
+        run_waited(&pool, 50);
+        assert_eq!(pool.spawned.load(Ordering::Relaxed), 1);
+    }
+
+    /// S6.28 L0: the cap bounds the threads. With `cap` tasks running, one more is refused (handed back unrun: the PUT
+    /// takes the normal path), and once they end, `cap` more run on the same threads, none spawned.
+    #[test]
+    fn the_pool_size_caps_the_thread_count() {
+        let cap = 3;
+        let pool = PublisherPool::with_cap(cap);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        for _ in 0..cap {
+            let (rx, started) = (Arc::clone(&release_rx), started_tx.clone());
+            assert!(
+                pool.run(Box::new(move || {
+                    started.send(()).unwrap();
+                    let _ = rx.lock().unwrap().recv();
+                }))
+                .is_ok()
+            );
+        }
+        for _ in 0..cap {
+            started_rx.recv().unwrap();
+        }
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        assert!(
+            pool.run(Box::new(move || flag.store(true, Ordering::SeqCst)))
+                .is_err(),
+            "at the cap: refused"
+        );
+        assert!(!ran.load(Ordering::SeqCst), "a refused task never runs");
+        assert_eq!(pool.alive.load(Ordering::SeqCst), cap);
+        for _ in 0..cap {
+            release_tx.send(()).unwrap();
+        }
+        // every thread reports itself idle again
+        while pool.idle.lock().unwrap().len() < cap {
+            std::thread::yield_now();
+        }
+        run_waited(&pool, cap);
+        assert_eq!(
+            pool.spawned.load(Ordering::Relaxed),
+            cap,
+            "no thread beyond the cap"
+        );
+        assert!(pool.alive.load(Ordering::SeqCst) <= cap);
+    }
+
+    /// A task that panics ends its thread only: the thread is counted out and the next task runs on a new one.
+    #[test]
+    fn a_panicking_publication_frees_its_slot() {
+        let pool = PublisherPool::with_cap(1);
+        assert!(
+            pool.run(Box::new(|| panic!("a publication panicked")))
+                .is_ok()
+        );
+        while pool.alive.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        run_waited(&pool, 1);
+        assert_eq!(pool.spawned.load(Ordering::Relaxed), 2);
     }
 }

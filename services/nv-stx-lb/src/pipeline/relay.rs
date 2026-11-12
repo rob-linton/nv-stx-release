@@ -166,6 +166,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutBucketVersioning
             | S3OperationId::PutObjectTagging
             | S3OperationId::PutObjectLegalHold
+            | S3OperationId::PutBucketLimits
     )
 }
 
@@ -741,12 +742,52 @@ impl<C: MonotonicClock> Pipeline<C> {
         let Some(key_bytes) = r.p.key() else {
             return Err(code(err::ERR_INTERNAL));
         };
+        // E4 (a): a GET on several targets goes first to the node its key's hint names, on the B3 path (that node
+        // resolves the version itself); a node that holds none of the version's records refuses before Accepted
+        // (SOURCE_MOVED, or no allocation for the namespace: both ERR_NOT_AVAILABLE, nothing written), and the hint is
+        // dropped and the GET routed by ResolveRead below. A GET has no body, so it may be dispatched again.
+        let hint = (pool.targets() > 1 && r.p.op() == S3OperationId::GetObject).then(|| {
+            super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes)
+        });
+        if let Some(slot) = &hint
+            && let Some(holder) = self.holder_hints.get(slot)
+        {
+            match pool.pick_holder(Some(holder)) {
+                Some(exec) => match self.relay(&exec, r, body).await {
+                    Err(e) if e.error().code() == err::ERR_NOT_AVAILABLE => {
+                        tracing::debug!(
+                            "E4: the key's holder hint did not hold; routed by ResolveRead"
+                        );
+                        self.holder_hints.forget(slot);
+                    }
+                    done => return done,
+                },
+                // the hinted node is no session of this lb any more
+                None => self.holder_hints.forget(slot),
+            }
+        }
         let (exec, plan) = self.route(pool, &r, r.p.op(), key_bytes).await?;
+        if let (Some(slot), Some(Ok(p))) = (hint, &plan)
+            && let Some(holder) = plan_holder(p)
+        {
+            self.holder_hints.put(slot, holder);
+        }
+        // E4 (a): a PutObject answered 2xx hints its key to the node that stored it (`HolderHints::seed_put`)
+        let seed = (pool.targets() > 1 && r.p.op() == S3OperationId::PutObject).then(|| {
+            (
+                super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes),
+                exec.peer().storage.instance,
+            )
+        });
         let r = Relay {
             resolved: plan.as_ref(),
             ..r
         };
-        self.relay(&exec, r, body).await
+        let answered = self.relay(&exec, r, body).await;
+        if let Some((slot, holder)) = seed {
+            self.holder_hints.seed_put(slot, holder, &answered);
+        }
+        answered
     }
 
     /// [`Self::relay`] past normalization: `normalized` is the operation relayed and `key_bytes` its key. A

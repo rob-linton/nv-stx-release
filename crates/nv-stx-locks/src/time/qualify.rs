@@ -126,7 +126,7 @@ fn marzullo(intervals: &[(i64, i64)]) -> (usize, i64, i64, bool) {
                 hi = edges.get(i + 1).map_or(v, |e| e.0);
                 tied = false;
             } else if count == best && v > hi {
-                // SEAM-06 §3.15.4 step 3: an equally large agreeing set elsewhere is a disagreement, never the first
+                // Per SEAM-06 §3.15.4 step 3, an equally large agreeing set elsewhere is a disagreement, never the first
                 tied = true;
             }
         } else {
@@ -231,7 +231,7 @@ impl Qualifier {
                     p.drift_bound_ppm,
                 )
             })
-            // SEAM-06 §3.15.4 step 3 (XO ruling M3, 10 November 2026): a source whose own interval is wider than
+            // Per SEAM-06 §3.15.4 step 3 (XO ruling M3, 10 November 2026), a source whose own interval is wider than
             // 2 × max_uncertainty_ms never counts, so one wide (or delay-inflated) source cannot let a bad one
             // intersect a thin edge of it
             .filter(|&(l, h)| h.checked_sub(l).is_some_and(|w| w <= max_width))

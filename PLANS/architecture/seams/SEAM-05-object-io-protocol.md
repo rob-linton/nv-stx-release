@@ -1263,6 +1263,17 @@ One-sync crash replay [PROPOSED] (S6.20 E3a + S4.6 tags, #1661, lane nv-stx3):
   (INV-IO-22), quarantined after 3 attempts, never published without its tags.
 - Owed (E3b), a forward note and not yet a rule: the one-sync ack `AuditRef` `required:true` with a carried position
   (INV-IO-48); lane nv-stx3 brings the rule text first.
+- Key writer ordering against answered one-sync PUTs (SEAM-05 owner ruling (b), 10 November 2026; as built by #1697,
+  `services/nv-stx-storage/src/exec/bench_ack.rs`) (INV-IO-45). With a PD TSO configured, commit times are raw TSO
+  stamps everywhere, observed by the commit clock and never lifted; only the wall-clock bed path (no TSO) still lifts.
+  A key's unfinished one-sync publications are ordered by their raw stamps. Every writer of an object key that takes a
+  commit time (today the normal-path PUT and CompleteMultipartUpload; writer-lock transactions take the fence but no
+  commit time) first calls `fence_key_writer`: the key takes no new early place, the writer waits for the key's
+  already-answered publications to settle (bounded by the request deadline and the read barrier, else
+  `MD_AUTHORITY_UNAVAILABLE`, nothing written), and only then takes its commit time through `KeyWriterFence::issue`. A
+  time not strictly later than the key's highest answered stamp is refused (`ERR_INTERNAL`, one ERROR log, nothing
+  written), never lifted; that path is reachable only through a bug. Scope is one storage node; other nodes' answered
+  PUTs are ordered by the cross-node barrier.
 
 ### 3.26 Maintenance plan/apply protocol (CP-016, CP-017)
 

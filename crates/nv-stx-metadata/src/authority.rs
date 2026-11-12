@@ -297,6 +297,13 @@ pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
 /// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
 pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; `GET /{bucket}?x-nv-stx-limits`): the
+/// operation a `BucketAdmin` scope carries for a read of the bucket's BucketConfigDocument `0x0A`/`0x0100`. Equal to the
+/// kernel's `op::GET_BUCKET_LIMITS`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64; `PUT /{bucket}?x-nv-stx-limits`): likewise,
+/// for its write.
+pub const OP_PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -400,8 +407,8 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, the two policy writes, the versioning write and the two destination-grant writes);
-        // any other operation's context never opens one
+        // context (create, delete, the two policy writes, the versioning write, the two destination-grant writes and,
+        // slice 1 of SEAM-21, the bucket-limits read and write); any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
@@ -410,6 +417,8 @@ impl MetadataScope {
             OP_PUT_BUCKET_VERSIONING,
             OP_CREATE_DESTINATION_GRANT,
             OP_REVOKE_DESTINATION_GRANT,
+            OP_GET_BUCKET_LIMITS,
+            OP_PUT_BUCKET_LIMITS,
         ]
         .contains(&op)
         {
@@ -1304,6 +1313,12 @@ pub trait Record: Sized + Send + Sync {
     fn self_key_in(&self, _ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
         Ok(None)
     }
+    /// The SEAM-02 §3.12 capability codes this body's value header must name in `required_caps` (§3.5; INV-MD-39):
+    /// the store writes them with the body, so a reader that does not know one refuses the record. None by default;
+    /// PluginBinding names `md.binding-settings` exactly when it carries settings (C2).
+    fn required_caps(&self) -> Vec<u16> {
+        Vec::new()
+    }
 }
 
 fn check_schema_version(found: u16, known: u16) -> Result<(), MdError> {
@@ -1936,6 +1951,215 @@ impl crate::records::destination_grant::DestinationGrant {
             grant: nv_stx_types::id::DestinationGrantId::from_bytes(id).map_err(|_| {
                 MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
             })?,
+        })
+    }
+}
+
+/// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).
+pub const FAMILY_BUCKET_CONFIG_DOCUMENT: u8 = 0x0A;
+
+/// BucketConfigDocument `0x0A` key of a bucket's limits (§3.4.4: `(bucket_id, config_kind)`, `config_kind` `0x0100`
+/// reserved for SEAM-21 bucket limits). The only BucketConfigDocument key v1 builds (SEAM-21 slice 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketLimitsKey {
+    pub bucket: BucketId,
+}
+
+impl ReadSetKey for BucketLimitsKey {
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .u16(crate::records::bucket_limits::CONFIG_KIND_BUCKET_LIMITS);
+        Ok(())
+    }
+}
+
+read_set_key!(BucketLimitsKey);
+
+impl Record for crate::records::bucket_limits::BucketLimitsDocument {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION;
+    type Key = BucketLimitsKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<BucketLimitsKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket it is stored under, so another bucket's document is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::bucket_limits::BucketLimitsDocument {
+    fn own_key(&self) -> Result<BucketLimitsKey, MdError> {
+        let id: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not 16 bytes"))?;
+        Ok(BucketLimitsKey {
+            bucket: BucketId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not a BucketId"))?,
+        })
+    }
+}
+
+/// The QuotaReservation family tag (§3.4.4 `0x60`; SEAM-21 §3.7.3).
+pub const FAMILY_QUOTA_RESERVATION: u8 = 0x60;
+/// The UsageCounterShard family tag (§3.4.4 `0x61`; SEAM-21 §3.7.2).
+pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
+
+/// QuotaReservation `0x60` key of a bucket-scope reservation (§3.4.4: `(scope_kind, scope_id, reservation_id)` with
+/// `scope_kind` `0x04` Bucket): the only scope SEAM-21 slice 2 writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaReservationKey {
+    pub bucket: BucketId,
+    pub reservation: ReservationId,
+}
+
+impl ReadSetKey for QuotaReservationKey {
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(QUOTA_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .id(self.reservation.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// UsageCounterShard `0x61` key of a bucket-scope shard (§3.4.4: `(scope_kind, scope_id, dimension, shard)` with
+/// `scope_kind` `0x04` Bucket).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageCounterShardKey {
+    pub bucket: BucketId,
+    pub dimension: u16,
+    pub shard: u16,
+}
+
+impl ReadSetKey for UsageCounterShardKey {
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(QUOTA_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .u16(self.dimension)
+            .u16(self.shard);
+        Ok(())
+    }
+}
+
+/// SEAM-21 §3.3 `scope_kind` Bucket, the key byte of [`QuotaReservationKey`] and [`UsageCounterShardKey`].
+const QUOTA_SCOPE_BUCKET: u8 = 0x04;
+
+read_set_key!(QuotaReservationKey, UsageCounterShardKey);
+
+/// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
+fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
+    if kind != u32::from(QUOTA_SCOPE_BUCKET) {
+        return Err(MdCodecError::ValueMalformed(
+            "quota record of a scope this release does not key",
+        )
+        .into());
+    }
+    let id: [u8; 16] = scope_id
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed("quota scope_id is not 16 bytes"))?;
+    Ok(BucketId::from_bytes(id)
+        .map_err(|_| MdCodecError::ValueMalformed("quota scope_id is not a BucketId"))?)
+}
+
+impl Record for crate::records::quota::QuotaReservation {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::quota::QUOTA_RESERVATION_SCHEMA_VERSION;
+    type Key = QuotaReservationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::quota::QUOTA_RESERVATION_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<QuotaReservationKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names its reservation and (first entry) its scope, so a record is only ever
+        // stored under its own key
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::quota::QuotaReservation {
+    fn own_key(&self) -> Result<QuotaReservationKey, MdError> {
+        let first = self
+            .entries
+            .first()
+            .ok_or(MdCodecError::ValueMalformed("reservation has no entry"))?;
+        let id: [u8; 16] = self
+            .reservation_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("reservation_id is not 16 bytes"))?;
+        Ok(QuotaReservationKey {
+            bucket: quota_bucket(first.scope_kind, &first.scope_id)?,
+            reservation: ReservationId::from_bytes(id).map_err(|_| {
+                MdCodecError::ValueMalformed("reservation_id is not a ReservationId")
+            })?,
+        })
+    }
+}
+
+impl Record for crate::records::quota::UsageCounterShard {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION;
+    type Key = UsageCounterShardKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<UsageCounterShardKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names its scope, dimension and shard
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::quota::UsageCounterShard {
+    fn own_key(&self) -> Result<UsageCounterShardKey, MdError> {
+        Ok(UsageCounterShardKey {
+            bucket: quota_bucket(self.scope_kind, &self.scope_id)?,
+            dimension: u16::try_from(self.dimension)
+                .map_err(|_| MdCodecError::ValueMalformed("shard dimension above 0xFFFF"))?,
+            shard: u16::try_from(self.shard)
+                .map_err(|_| MdCodecError::ValueMalformed("shard index above 0xFFFF"))?,
         })
     }
 }
@@ -3027,6 +3251,9 @@ impl Record for crate::records::plugin_binding::PluginBinding {
             self.generation,
         )?))
     }
+    fn required_caps(&self) -> Vec<u16> {
+        crate::records::plugin_binding::PluginBinding::required_caps(self)
+    }
 }
 
 impl Record for crate::records::plugin_binding::BindingSetHead {
@@ -3402,8 +3629,12 @@ pub enum Guard {
         role: u16,
         expected: u64,
     },
+    /// SEAM-05 G10 (SEAM-21 slice 2): the QuotaReservation `0x60` record at `key` is present in state `Reserved`, read
+    /// locked, so its key enters the write set; an absent one was released (its holder fenced) and refuses with
+    /// `ADM_RESERVATION_FENCED`. The guard carries the reservation's scope key (the key's tuple starts with the scope, so
+    /// a bare `ReservationId` cannot name it).
     QuotaReservation {
-        reservation: ReservationId,
+        key: QuotaReservationKey,
     },
     RecordLive {
         record: RecordId,

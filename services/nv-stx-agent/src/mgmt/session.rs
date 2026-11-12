@@ -577,6 +577,17 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return super::observability::route(s, head, &session, host).await;
     }
+    // S4.22 S1: the configuration PUT checks node.admin and Idempotency-Key before it reads a body that may exceed
+    // 16 KiB; a target with a query is refused there, never routed elsewhere
+    if head.method == "PUT"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::observability::CONFIG_PATH
+    {
+        return super::observability::update_route(s, head, &session, host, request).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -707,6 +718,14 @@ async fn route<S: AsyncRead + Unpin>(
         "search.query" => super::search::search(&rq.body, &session, host).await,
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
+        // S4.22 S1: the stored export-sink configuration, for node.admin only
+        "system.observability.config.get" => {
+            super::observability::get_route(&rq.target, &session, host)
+        }
+        // served above, before the body is read (S4.22 S1)
+        "system.observability.config.update" => concealed(),
+        // S4.22 S6: the built-in alerts, for node.admin only
+        "system.observability.alerts.list" => super::alerts::list_route(&rq.target, &session, host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),
@@ -1014,14 +1033,15 @@ fn node_services(
 }
 
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider
-/// entry's state taken from its own supervisor (CP-023's session, CP-020's management session; `not_installed` when
-/// node.toml does not host it).
+/// entry's state taken from its own supervisor (CP-023's and CP-006's sessions, CP-020's management session;
+/// `not_installed` when node.toml does not host it).
 fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
     let mut services = node::empty_host_services();
     // SEAM-17 INV-MGT-06: one provider down fails only its entry; each entry reads only its own supervisor
     for (service, status) in [
         (node::CP023_PROVIDER_SERVICE, &host.provider),
         (node::CP020_PROVIDER_SERVICE, &host.cp020),
+        (node::CP006_PROVIDER_SERVICE, &host.cp006),
     ] {
         let state = status.get().as_str();
         for s in services.iter_mut().filter(|s| s.service == service) {

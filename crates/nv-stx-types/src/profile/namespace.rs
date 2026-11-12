@@ -59,6 +59,7 @@ pub const REGISTERED_CAPABILITIES: &[(&str, u16, u16)] = &[
     ("format.record", 0x0001, 1),
     ("transport.rdma.plaintext", 0x0002, 1),
     ("crypto.suite.aes-256-gcm", 0x0003, 1),
+    ("md.binding-settings", 0x0004, 1),
 ];
 
 impl CapabilityId {

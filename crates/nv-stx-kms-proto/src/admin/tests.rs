@@ -355,6 +355,7 @@ fn a_get_key_request_decodes_and_its_answer_fits_the_result_body() {
     let good = GetKeyBody {
         key_id: vec![0x0d; 16],
         after_version: 0,
+        sub_op: KEY_QUERY_GET,
     };
     let mut r = request();
     r.op = OP_GET_KEY;
@@ -397,6 +398,122 @@ fn a_get_key_request_decodes_and_its_answer_fits_the_result_body() {
 
 /// The answer is strict: a zero key, versions out of order, past `next_version` or with an unknown state, an
 /// `Active` version at or past `next_version`, and one entry over the cap are refused.
+fn full_list() -> ListKeysAnswer {
+    ListKeysAnswer {
+        keys: (0..LIST_KEYS_MAX)
+            .map(|i| {
+                let mut key_id = vec![0xf0; 16];
+                key_id[15] = u8::try_from(i).unwrap();
+                KeySummary {
+                    key_id,
+                    current_active: u64::MAX - 1,
+                    next_version: u64::MAX,
+                }
+            })
+            .collect(),
+        more: true,
+    }
+}
+
+/// Op 0x0228 `ListKeys`: the body with no cursor and with one round trips; a zero cursor, an `after_version` and an
+/// unknown sub-op are refused. The largest answer (64 lineages, every number at its widest) fits the result body.
+#[test]
+fn a_list_keys_body_is_strict_and_its_answer_fits_the_result_body() {
+    let first = GetKeyBody {
+        key_id: Vec::new(),
+        after_version: 0,
+        sub_op: KEY_QUERY_LIST,
+    };
+    let next = GetKeyBody {
+        key_id: vec![0x0d; 16],
+        ..first.clone()
+    };
+    for b in [&first, &next] {
+        let back = GetKeyBody::decode_body(&b.encode_body().unwrap()).unwrap();
+        assert_eq!(&back, b);
+    }
+    assert_eq!(first.list_cursor().unwrap(), None);
+    assert!(next.list_cursor().unwrap().is_some());
+    let mut r = request();
+    r.op = OP_GET_KEY;
+    r.op_body = first.encode_body().unwrap().to_vec();
+    assert_eq!(decode_request(&enc(&r)).unwrap().op_code(), 0x0228);
+    let cases: [(GetKeyBody, &str); 3] = [
+        (
+            GetKeyBody {
+                key_id: vec![0; 16],
+                ..first.clone()
+            },
+            "key_id",
+        ),
+        (
+            GetKeyBody {
+                after_version: 1,
+                ..first.clone()
+            },
+            "after_version",
+        ),
+        (
+            GetKeyBody {
+                sub_op: 2,
+                ..first.clone()
+            },
+            "sub_op",
+        ),
+    ];
+    for (b, name) in cases {
+        assert_eq!(
+            GetKeyBody::decode_body(&prost::Message::encode_to_vec(&b)),
+            Err(FrameError::Field(name)),
+            "{name}"
+        );
+    }
+    // GetKey (sub-op 0) still needs its key
+    let get_without_key = GetKeyBody {
+        sub_op: KEY_QUERY_GET,
+        ..first
+    };
+    assert_eq!(
+        GetKeyBody::decode_body(&prost::Message::encode_to_vec(&get_without_key)),
+        Err(FrameError::Field("key_id"))
+    );
+
+    let a = full_list();
+    let bytes = a.encode_body().unwrap();
+    assert!(bytes.len() <= MAX_OP_BODY, "{} bytes", bytes.len());
+    assert_eq!(ListKeysAnswer::decode_body(&bytes).unwrap(), a);
+}
+
+/// The list answer is strict: a zero key, keys out of order or repeated, a bad version pair, and one entry over the cap
+/// are refused.
+#[test]
+fn the_list_keys_answer_is_strict() {
+    type Bad = fn(&mut ListKeysAnswer);
+    let cases: [Bad; 6] = [
+        |a| a.keys[0].key_id = vec![0; 16],
+        |a| a.keys.swap(0, 1),
+        |a| a.keys[1].key_id = a.keys[0].key_id.clone(),
+        |a| a.keys[0].next_version = 0,
+        |a| a.keys[0].current_active = a.keys[0].next_version,
+        |a| {
+            a.keys.push(KeySummary {
+                key_id: vec![0xff; 16],
+                current_active: 0,
+                next_version: 1,
+            })
+        },
+    ];
+    for (i, f) in cases.into_iter().enumerate() {
+        let mut a = full_list();
+        f(&mut a);
+        assert_eq!(
+            ListKeysAnswer::decode_body(&prost::Message::encode_to_vec(&a)),
+            Err(FrameError::Field("keys")),
+            "case {i}"
+        );
+    }
+}
+
 #[test]
 fn the_get_key_answer_is_strict() {
     type Bad = fn(&mut GetKeyAnswer);

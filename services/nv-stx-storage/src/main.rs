@@ -37,6 +37,9 @@ mod broker;
 mod catalog_source;
 mod config;
 mod engines;
+// The XO's S1.23 e2e finding (11 November 2026, the lb's ruling of 10 November 2026): the nvstx.log.v1 subscriber
+// `main` installs first, every build
+mod log;
 // S1.23 P5b/P3b: the product C2 META host over the signed catalog and the meta-plane client, built by a product start
 // (step 2) and served by the product acceptor
 #[cfg(feature = "provider-cp-019")]
@@ -109,37 +112,30 @@ fn install_providers() -> Result<(), NvStxError> {
 }
 
 fn main() -> ExitCode {
+    // The XO's S1.23 e2e finding (11 November 2026; the lb's ruling of 10 November 2026): the log first, in every build
+    // (`log`): one `nvstx.log.v1` line per event under `RUST_LOG`, else `info`, to stderr (journald); a bed build's
+    // lines move to the pool's spool once it opens (`pools::spool::LOG`, WP-D0-11 PR-3). Then the one startup line.
+    #[cfg(not(feature = "bed-config-source"))]
+    log::install(log::Stderr);
     #[cfg(feature = "bed-config-source")]
-    install_bed_log();
+    log::install(&pools::spool::LOG);
+    log::startup();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
-    ExitCode::from(run(std::env::args_os().skip(1)))
-}
-
-/// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November
-/// 2026): one `nvstx.log.v1` JSON line per event (SEAM-18 §3.4), env filter `RUST_LOG`, else `info`. Lines go to
-/// stderr until the pool opens, then to the bounded file `<mount>/nv-stx-spool/storage/log.v1.jsonl`
-/// ([`pools::spool::LogSink`]). A product build installs no subscriber and links none (tests/bed_log.rs), so its events
-/// are still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
-#[cfg(feature = "bed-config-source")]
-fn install_bed_log() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // Installed once, first thing; a failed install leaves the events unwritten, as in a product build
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(pools::spool::LogLayer::new(&pools::spool::LOG))
-        .try_init();
+    let code = run(std::env::args_os().skip(1));
+    // the spool log writer lingers between batches and its static is never dropped, so the last lines (the exit's own
+    // reason among them) are flushed here, bounded; the span writer flushes when the engine drops it
+    #[cfg(feature = "bed-config-source")]
+    pools::spool::LOG.flush(pools::spool::EXIT_FLUSH);
+    ExitCode::from(code)
 }
 
 /// Storage's start, from its arguments (SEAM-19 §3.2 L386: `nv-stx-storage --config <path>`, nothing else).
 ///
 /// A valid configuration goes on to [`serve::run`], which binds, reports `READY=1` and serves until `SIGTERM` (exit 0).
-/// A refusal is a `tracing::error!` event naming the rule and the key path, plus one stderr line for the launcher
-/// (SEAM-18 owns the subscriber; until it is installed the event is not written anywhere).
+/// A refusal is a `tracing::error!` event naming the rule and the key path, written as an `nvstx.log.v1` line by the
+/// subscriber `main` installs (`log`, every build), plus one plain stderr line for the launcher.
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
     let args: Vec<std::ffi::OsString> = args.into_iter().collect();
     // S1.23 P6: the `check-front` subcommand (#1834's phase-2 contract), the one argv besides `--config <path>`
@@ -264,11 +260,11 @@ fn read_latch_read(
     rt.block_on(first_tenant::read_latch_run(&cfg))
 }
 
-/// The one stderr line the T1 launcher prints on a refused start (a product build installs no tracing subscriber; a
-/// `bed-config-source` build also writes the event above).
+/// The one plain stderr line the T1 launcher prints on a refused start; every build also writes the event above as an
+/// `nvstx.log.v1` record (`log`).
 #[allow(
     clippy::print_stderr,
-    reason = "the launcher's refusal line; no subscriber yet"
+    reason = "the launcher's plain refusal line (its contract), beside the nvstx.log.v1 record"
 )]
 fn config_refused(e: &config::StorageConfigError) {
     eprintln!("nv-stx-storage: configuration refused ({}): {e}", e.rule());

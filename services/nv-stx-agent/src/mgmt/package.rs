@@ -243,13 +243,14 @@ pub(crate) struct PackageHost {
     /// `GET /v1/system/config` over the console channel (WP-D1-03 T6a): the node and its footprint host, as the
     /// `agent.mgmt` route reads them from the claim host. Unset: the channel's config route is unavailable.
     channel_config: std::sync::OnceLock<ChannelConfig>,
-    /// The hosted provider supervisors' statuses, in `providers::HOSTED` order (S2.2 task 5d-a): which provider
-    /// process has a session up from which admitted release. Set once the supervisors start; unset (a test's store, or
-    /// before they start), no provider process is known to run.
-    providers: std::sync::OnceLock<Vec<(&'static str, super::providers::ProviderStatus)>>,
     /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
     /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
     helper: (PathBuf, PathBuf, std::time::Duration),
+    /// S2.2 task 5d-b-1 (`super::installations`): the provider supervisors the run set drives, reconciled after every
+    /// `0x8032` append. Unset (a test's store): no supervisor is started or stopped. Their statuses are also which
+    /// provider process has a session up from which admitted release (S2.2 task 5d-a); unset (a test's store, or
+    /// before they start), no provider process is known to run.
+    providers: std::sync::OnceLock<Arc<super::providers::ProviderSet>>,
     inner: Mutex<Inner>,
 }
 
@@ -857,12 +858,12 @@ impl PackageHost {
             upgrades: Mutex::new(crate::upgrade::reconcile::UpgradeMem::default()),
             upgrade_replays: Mutex::new(Vec::new()),
             channel_config: std::sync::OnceLock::new(),
-            providers: std::sync::OnceLock::new(),
             helper: (
                 PathBuf::from(nv_stx_config::helper::HELPER_QUEUE_DIR),
                 PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
                 HELPER_WAIT,
             ),
+            providers: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -1994,12 +1995,79 @@ impl PackageHost {
         let _ = self.channel_config.set(c);
     }
 
-    /// The hosted provider supervisors' statuses by instance (S2.2 task 5d-a), set once after they start.
-    pub(crate) fn set_providers(
+    /// S2.2 task 5d-b-1: the provider supervisors an installation's `0x8032` appends reconcile (set once at start).
+    pub(crate) fn set_providers(&self, set: Arc<super::providers::ProviderSet>) {
+        let _ = self.providers.set(set);
+    }
+
+    /// See [`Self::set_providers`].
+    #[cfg(test)]
+    pub(crate) fn providers(&self) -> Option<&Arc<super::providers::ProviderSet>> {
+        self.providers.get()
+    }
+
+    /// Recomputes the run set from the host journal and matches the supervisors to it (plan decision 1; A1 on an
+    /// unreadable journal). Takes the journal's lock alone, never under `inner`. Blocking when a supervisor stops.
+    ///
+    /// S2.2 task 5d-a, condition 2 (an instance whose current installation is removed is not supervised, even when
+    /// `[providers]` hosts it) is the run set's own rule: the journal decides for every instance it has a record of,
+    /// through its current installation (`nv_stx_config::provider_run::Fold::deciding`), and node.toml only for one
+    /// with none.
+    pub(crate) fn reconcile_providers(&self) {
+        if let Some(set) = self.providers.get() {
+            set.reconcile(&self.journal);
+        }
+    }
+
+    /// Asks the provider set's ticker to recompute the run set and the stop set at its next tick (S2.2 task 5d-b), for
+    /// an append made on the async runtime; non-blocking. Unset (a test's store): nothing.
+    pub(crate) fn request_provider_reconcile(&self) {
+        if let Some(set) = self.providers.get() {
+            set.request_reconcile();
+        }
+    }
+
+    /// Hands the provider set a committed revoke's `mode` for `instance`'s `revoked` record at `seq` (S2.2 M3,
+    /// `ProviderSet::note_revoke`); non-blocking. Unset (a test's store): nothing, so the stop is a cancel.
+    pub(crate) fn note_revoke(
         &self,
-        statuses: Vec<(&'static str, super::providers::ProviderStatus)>,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
     ) {
-        let _ = self.providers.set(statuses);
+        if let Some(set) = self.providers.get() {
+            set.note_revoke(instance, seq, mode);
+        }
+    }
+
+    /// Hands the provider set a committed removal's `teardown` for `instance`'s `removed` record at `seq`, with the
+    /// removal's operation end (S2.2 task 5d-b-3, `ProviderSet::note_removal`); non-blocking. Unset (a test's store):
+    /// the end is told `NotStopped` at once (nothing will stop the provider here).
+    pub(crate) fn note_removal(
+        &self,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
+        on_end: Option<super::providers::OnTeardownEnd>,
+    ) {
+        match self.providers.get() {
+            Some(set) => set.note_removal(instance, seq, mode, on_end),
+            None => {
+                if let Some(f) = on_end {
+                    f(super::providers::TeardownEnd::NotStopped);
+                }
+            }
+        }
+    }
+
+    /// Before a new installation of `instance` journals anything (S2.2 M3, the XO's fail-closed ruling; S2.2 task
+    /// 5d-b-3: a removal's drain too): a pending revoke or removal drain of the instance stops its provider now
+    /// (`ProviderSet::preempt_drain`). True when nothing is pending
+    /// or the Stop executed; false refuses the installation. Unset (a test's store): true. Blocking.
+    pub(crate) fn preempt_drain(&self, instance: &str) -> bool {
+        self.providers
+            .get()
+            .is_none_or(|set| set.preempt_drain(instance, &self.journal))
     }
 
     /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
@@ -2014,66 +2082,15 @@ impl PackageHost {
     /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
     /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
     pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {
-        self.providers
-            .get()?
-            .iter()
-            .find(|(i, _)| *i == instance)
-            .and_then(|(_, s)| s.running_release())
+        self.providers.get()?.running_release(instance)
     }
 
     /// Whether any hosted provider has a session up from release `digest` (S2.2 task 5c-1, "mapped"; it holds even
     /// after the installation that started it is gone).
     pub(crate) fn release_running(&self, digest: &[u8; 32]) -> bool {
-        self.providers.get().is_some_and(|ps| {
-            ps.iter()
-                .any(|(_, s)| s.running_release().as_ref() == Some(digest))
-        })
-    }
-
-    /// Whether `instance` is removed (S2.2 task 5d-a, condition 2: the supervisor start set leaves it out): its current
-    /// installation ([`super::installations::current_installation`]) is removed, or, when none of its installations
-    /// was ever active, every one of them is. Removing a failed or a replaced installation leaves the instance's
-    /// current one running. A record that does not decode counts as removed (fail closed: nothing starts what may be
-    /// removed); an instance with no record is not removed.
-    pub(crate) fn instance_removed(&self, instance: &str) -> bool {
-        use nv_stx_config::installation_record::InstallationState;
-        let Ok(j) = self.journal.lock() else {
-            return true;
-        };
-        let Ok(records) = super::installations::indexed_records(j.frames()) else {
-            return true;
-        };
-        let mine: Vec<_> = records
-            .iter()
-            .map(|(_, r)| r)
-            .filter(|r| r.instance.as_str() == instance)
-            .collect();
-        let removed = |id| {
-            mine.iter()
-                .rev()
-                .find(|r| r.installation_id == id)
-                .is_some_and(|r| r.state == InstallationState::Removed)
-        };
-        match super::installations::current_installation(mine.iter().copied(), instance) {
-            Some((current, _)) => removed(current),
-            None => !mine.is_empty() && mine.iter().all(|r| removed(r.installation_id)),
-        }
-    }
-
-    /// Whether `instance` is revoked (the XO's security ruling: a revoked installation never starts at boot, so the
-    /// supervisor start set leaves it out): [`super::installations::instance_revoked`] over the journal's `0x8032`
-    /// records, read once at start like [`Self::instance_removed`]. A journal that cannot be read, or a record that does
-    /// not decode, counts as revoked (fail closed: nothing starts what may be revoked); an instance with no record is
-    /// not revoked.
-    pub(crate) fn instance_revoked(&self, instance: &str) -> bool {
-        let Ok(j) = self.journal.lock() else {
-            return true;
-        };
-        let Ok(records) = super::installations::indexed_records(j.frames()) else {
-            return true;
-        };
-        let all: Vec<_> = records.iter().map(|(_, r)| r).collect();
-        super::installations::instance_revoked(&all, instance)
+        self.providers
+            .get()
+            .is_some_and(|set| set.release_running(digest))
     }
 
     /// See [`Self::set_channel_config`].

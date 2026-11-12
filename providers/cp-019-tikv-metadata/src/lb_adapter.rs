@@ -63,6 +63,8 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_limits.rs"]
+mod limits;
 #[path = "lb_adapter_list.rs"]
 mod listing;
 #[path = "lb_adapter_mpl.rs"]
@@ -382,7 +384,21 @@ pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     /// True while the last `LookupCredential` found no `s3-credential-seal` ring held: the outage warning is written
     /// once per transition into that state, never once per request.
     ring_missing: AtomicBool,
+    /// The authorization providers admitted on this host, for the broker's search (SEAM-14 INV-AUZ-62). `None`, the
+    /// default, admits none: a namespace that selects a provider is then refused, never decided owner-only.
+    authz_providers: Option<AuthzProviders>,
+    /// The heads one search page may examine (SEAM-03 §3.11: [`nv_stx_metadata::list::SEARCH_SCAN_BUDGET`]).
+    search_scan_budget: u32,
 }
+
+/// The host's admitted, healthy instance of an authorization provider, if any (`resolve_evaluator`'s `admitted`).
+pub type AuthzProviders = std::sync::Arc<
+    dyn Fn(
+            &nv_stx_types::ProviderRef,
+        ) -> Option<std::sync::Arc<dyn nv_stx_auth::decision::AuthorizationEvaluator>>
+        + Send
+        + Sync,
+>;
 
 /// Most credential records the integrity alarm remembers (nv-stx3's interim ruling as SEAM-18 owner, 5 November 2026).
 pub const INTEGRITY_ALARM_KEYS: usize = 1_024;
@@ -669,7 +685,25 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
             sealer: TokenSealer::new(),
             alarm: IntegrityAlarm::default(),
             ring_missing: AtomicBool::new(false),
+            authz_providers: None,
+            search_scan_budget: nv_stx_metadata::list::SEARCH_SCAN_BUDGET,
         }
+    }
+
+    /// The same adapter with the host's admitted authorization providers, which the broker's search resolves a
+    /// namespace's selected provider through (SEAM-14 INV-AUZ-62).
+    #[must_use]
+    pub fn with_authz_providers(mut self, providers: AuthzProviders) -> Self {
+        self.authz_providers = Some(providers);
+        self
+    }
+
+    /// The same adapter with a smaller search scan budget: a test of the budget-ended page.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_search_scan_budget(mut self, heads: u32) -> Self {
+        self.search_scan_budget = heads.max(1);
+        self
     }
 
     /// The ports the adapter was built with.
@@ -1104,9 +1138,10 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `LookupLimits`, `AppendMeterCheckpoint`,
-    ///   `ReadTimeState`); refused before any read.
-    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served).
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `AppendMeterCheckpoint`, `ReadTimeState`); refused
+    ///   before any read.
+    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
+    ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
         &self,
         peer: &ServiceInstanceRef,
@@ -1148,10 +1183,14 @@ where
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
+            method::LOOKUP_LIMITS => self
+                .lookup_limits(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
             // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
             method::PAGE_WINDOW
             | method::SUBSCRIBE_INVALIDATIONS
-            | method::LOOKUP_LIMITS
             | method::APPEND_METER_CHECKPOINT
             | method::READ_TIME_STATE => {
                 Err(ServeMetaError::Failed(error(err::ERR_FEATURE_DISABLED)))

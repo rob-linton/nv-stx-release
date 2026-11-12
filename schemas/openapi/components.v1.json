@@ -161,12 +161,30 @@
           "key_prefix": { "type": "string", "maxLength": 1024 },
           "page_size": { "type": "integer", "minimum": 1, "maximum": 1000 },
           "cursor": { "type": "string", "pattern": "^([0-9a-f]{2}){1,4096}$" },
-          "content_type": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "S4.2 (d): only objects of exactly this content type, through the bucket's built-in content_type index; refused 503 MD_INDEX_NOT_READY unless that index is Ready" }
+          "content_type": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "S4.2 (d): only objects of exactly this content type, through the bucket's built-in content_type index; refused 503 MD_INDEX_NOT_READY unless that index is Ready" },
+          "want_count": { "type": "boolean", "description": "S4.2 f: the page carries the count of the hits the caller may read, from its start" },
+          "facets": {
+            "type": "array",
+            "description": "S4.2 f: facet fields, each named once; v1 serves content_type only (any other is ERR_FEATURE_DISABLED)",
+            "maxItems": 4,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+          },
+          "size": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "description": "S4.2 (h): only objects whose size in bytes is in [min, max] (inclusive; min <= max), through the bucket's built-in size index, in (size, key) order; refused 503 MD_INDEX_NOT_READY unless that index is Ready; never together with content_type (ERR_FEATURE_DISABLED)",
+            "properties": {
+              "min": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "The smallest size, inclusive; absent is 0" },
+              "max": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "The largest size, inclusive; absent is unbounded" }
+            }
+          }
         }
       },
       "SearchPage": {
         "type": "object",
-        "description": "One page of POST /v1/search in key order: nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
+        "description": "One page of POST /v1/search in key order ((size, key) order for a size search): nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
         "required": ["hits", "next_cursor"],
         "properties": {
           "hits": {
@@ -186,11 +204,45 @@
           "next_cursor": { "type": ["string", "null"] },
           "watermark": {
             "type": "object",
-            "description": "An indexed (content_type) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "description": "An indexed (content_type or size) page's SEAM-03 IndexWatermark: what the hits reflect",
             "required": ["snapshot_ts", "frontier"],
             "properties": {
               "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
               "frontier": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" } }
+            }
+          },
+          "count": {
+            "type": "object",
+            "description": "S4.2 f: present exactly when the request set want_count; over the hits the caller may read (SEAM-03 INV-MD-29). exact is false when the search budget ended the scan early",
+            "required": ["value", "exact"],
+            "properties": {
+              "value": { "type": "integer", "minimum": 0 },
+              "exact": { "type": "boolean" }
+            }
+          },
+          "facets": {
+            "type": "array",
+            "description": "S4.2 f: one facet per requested field, in the request's order, over the hits the caller may read",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "required": ["field", "values", "exact"],
+              "properties": {
+                "field": { "type": "string" },
+                "values": {
+                  "type": "array",
+                  "maxItems": 100,
+                  "items": {
+                    "type": "object",
+                    "required": ["value", "count"],
+                    "properties": {
+                      "value": { "type": "string" },
+                      "count": { "type": "integer", "minimum": 0 }
+                    }
+                  }
+                },
+                "exact": { "type": "boolean" }
+              }
             }
           }
         }
@@ -493,7 +545,7 @@
       "InstallationRemoved": {
         "type": "object",
         "additionalProperties": false,
-        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. An installation that was not running, removed in one host-journal batch with its audit record; no operation (nothing in the runtime changed). prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them",
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way)",
         "required": ["installation_id", "state", "prior_state", "teardown", "state_reason", "revision", "warnings"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -502,6 +554,7 @@
           "teardown": { "type": "string", "enum": ["drain", "cancel"] },
           "state_reason": { "type": "string", "enum": ["release_kept_reclaim_pending"] },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
           "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } }
         }
       },
@@ -1392,6 +1445,58 @@
                 "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
                 "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
                 "audit_copy": { "enum": ["unavailable", null] }
+              }
+            }
+          }
+        }
+      },
+      "ObservabilityConfigView": {
+        "type": "object",
+        "description": "This node's stored export-sink configuration (nv-stx-mgmt-api observability::ObservabilityConfigView; S4.22 S1): the generation as a decimal string (\"0\" while none is stored, then from \"1\") and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2). audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7), and null for any other. provider (S4.22 S2a) is the export provider process this node hosts, instance cp-006, in the state its services-list entry nv-stx-provider@cp-006 reports (GET /v1/system/nodes/{node_id}/services): not_installed while node.toml's interim [providers] does not name it, unavailable while the agent holds no nvpv/1 session with it, running while it does",
+        "required": ["generation", "sinks", "provider"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "provider": {
+            "type": "object",
+            "required": ["instance", "state"],
+            "properties": {
+              "instance": { "type": "string", "enum": ["cp-006"] },
+              "state": { "type": "string", "enum": ["not_installed", "unavailable", "running"] }
+            }
+          },
+          "sinks": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "planes", "audit_ack", "audit_copy"],
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
+                "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
+                "audit_ack": { "type": "string", "enum": ["durable", "none"] },
+                "audit_copy": { "enum": ["unavailable", null] }
+              }
+            }
+          }
+        }
+      },
+      "ObservabilityAlertsView": {
+        "type": "object",
+        "description": "This node's built-in alerts (nv-stx-mgmt-api observability::AlertsView; S4.22 S6): AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete, in that order. not_evaluated is a rule this node does not evaluate yet and is never reported as ok; its since is null. since is RFC 3339 UTC with milliseconds, the first evaluation this agent process made in the current state (display time only)",
+        "required": ["alerts"],
+        "properties": {
+          "alerts": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "required": ["name", "state", "since", "detail"],
+              "properties": {
+                "name": { "type": "string", "enum": ["AuditReserveLow", "AuditExportLag", "TelemetryCoverageIncomplete"] },
+                "state": { "type": "string", "enum": ["firing", "ok", "not_evaluated"] },
+                "since": { "type": ["string", "null"] },
+                "detail": { "type": "string" }
               }
             }
           }
