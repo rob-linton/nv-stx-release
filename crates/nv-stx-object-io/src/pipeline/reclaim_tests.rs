@@ -1971,3 +1971,139 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
         "handoff {last:?}"
     );
 }
+
+/// S4.12 M3: names `record` (a data member, its row already published) as member 0 of a k = 1, m = 1 stripe `stripe`
+/// whose descriptor lists `data` as its data member and `parity` as its parity member, and writes the parity's
+/// directory entry (a copy of `record`'s, member 1) and the descriptor row, as an erasure-coded publication would.
+#[cfg(feature = "ec-provisional")]
+fn stamp_stripe(
+    md: &Mem,
+    ctx: &RequestContext,
+    record: RecordId,
+    stripe: [u8; 16],
+    data: RecordId,
+    parity: RecordId,
+) {
+    use nv_stx_format::stripe::{
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
+        StripeFragment, StripeMember, encode_stripe_descriptor,
+    };
+    use nv_stx_metadata::authority::StripeDescriptorKey;
+    use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
+    let mut entry = row(md, ctx, record);
+    entry.stripe = Some(StripeRef {
+        stripe_id: stripe.to_vec(),
+        member_index: 0,
+    });
+    raw_put(md, ctx, &dir_key(record), &entry);
+    let parity_entry = RecordDirectoryEntry {
+        record_id: parity.as_bytes().to_vec(),
+        stripe: Some(StripeRef {
+            stripe_id: stripe.to_vec(),
+            member_index: 1,
+        }),
+        ..entry
+    };
+    raw_put(md, ctx, &dir_key(parity), &parity_entry);
+    let member = |r: RecordId, i: u8| StripeMember {
+        record_id: *r.as_bytes(),
+        group_offset: u64::from(i) * 5,
+        span: 5,
+    };
+    let descriptor = encode_stripe_descriptor(&StripeDescriptorV1 {
+        k: 1,
+        m: 1,
+        coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+        coding_matrix_version: CODING_MATRIX_VERSION_1,
+        stripe_id: stripe,
+        tenant_id: [1; 16],
+        namespace_id: [2; 16],
+        security_domain_id: [15; 16],
+        stripe_generation: 1,
+        topology_generation: 1,
+        stripe_data_length: 5,
+        fragment_length: 5,
+        members: vec![member(data, 0), member(parity, 1)],
+        fragments: vec![
+            StripeFragment {
+                fragment_index: 0,
+                fragment_crc32c: 7,
+            },
+            StripeFragment {
+                fragment_index: 1,
+                fragment_crc32c: 7,
+            },
+        ],
+        group_sha256: [9; 32],
+    })
+    .unwrap();
+    raw_put(
+        md,
+        ctx,
+        &StripeDescriptorKey {
+            stripe: nv_stx_types::id::EcGroupId::from_bytes(stripe).unwrap(),
+        },
+        &StripeDescriptorBody::new(descriptor).unwrap(),
+    );
+}
+
+/// S4.12 M3 (cargo feature `ec-provisional`): an erasure-coded version's parity records, which no manifest names, retire
+/// with it. ALLOW: version 0x41's record is the data member of its stripe, so retiring 0x41 flips its record and the
+/// stripe's parity record (2 rows). DENY: version 0x42's record names a stripe whose descriptor lists another record
+/// (0x41's) as its data member: the version does not own that stripe, so retiring 0x42 flips its own record only and
+/// the parity stays `Protected`. PRESERVE: the current version 0x43's record stays `Protected`.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    for g in [0x41, 0x42, 0x43] {
+        put(&md, &ctx, g);
+    }
+    let (owned, foreign) = (
+        RecordId::from_bytes([0xD1; 16]).unwrap(),
+        RecordId::from_bytes([0xD2; 16]).unwrap(),
+    );
+    stamp_stripe(
+        &md,
+        &ctx,
+        record_of(0x41),
+        [0xEA; 16],
+        record_of(0x41),
+        owned,
+    );
+    stamp_stripe(
+        &md,
+        &ctx,
+        record_of(0x42),
+        [0xEB; 16],
+        record_of(0x41),
+        foreign,
+    );
+    let scope = maintenance(&ctx);
+    let retire_g = |g| {
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(g, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(retire_g(0x41), 2, "0x41's record and its stripe's parity");
+    assert_eq!(state(&md, &ctx, record_of(0x41)), ProtectionState::Retiring);
+    assert_eq!(state(&md, &ctx, owned), ProtectionState::Retiring);
+    assert_eq!(retire_g(0x42), 1, "0x42's own record only");
+    assert_eq!(state(&md, &ctx, record_of(0x42)), ProtectionState::Retiring);
+    assert_eq!(
+        state(&md, &ctx, foreign),
+        ProtectionState::Protected,
+        "a stripe the version does not own keeps its parity"
+    );
+    assert_eq!(
+        state(&md, &ctx, record_of(0x43)),
+        ProtectionState::Protected
+    );
+}

@@ -327,6 +327,18 @@ impl PoolIdOf for XfsStore {
 /// A real CP-014 store over a fresh plain directory (what `bed_plain_dir` opens) holding the context's namespace
 /// allocation `alloc`, granted under [`CAP`].
 fn real_pool(tag: &str, pool_id: DriveId, alloc: [u8; 16], ids: &Arc<SegIds>) -> (Root, XfsStore) {
+    real_pool_sized(tag, pool_id, alloc, ids, 1 << 26)
+}
+
+/// [`real_pool`] whose segments roll over past `target` bytes (S4.12 M3: a target that holds one fragment record gives
+/// each fragment a segment of its own).
+fn real_pool_sized(
+    tag: &str,
+    pool_id: DriveId,
+    alloc: [u8; 16],
+    ids: &Arc<SegIds>,
+    target: u64,
+) -> (Root, XfsStore) {
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
@@ -367,7 +379,7 @@ fn real_pool(tag: &str, pool_id: DriveId, alloc: [u8; 16], ids: &Arc<SegIds>) ->
             provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
             record_alignment: 4096,
             check_block_size: 4096,
-            target_size_bytes: 1 << 26,
+            target_size_bytes: target,
             first_segment_generation: 1,
         },
         Arc::clone(ids) as Arc<dyn SegmentIdSource>,
