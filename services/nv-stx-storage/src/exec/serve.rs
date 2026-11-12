@@ -291,8 +291,9 @@ fn pow2_window() -> bool {
 /// `check_block_size` is a power of two (SEAM-04 §3.22, 4 KiB..=1 MiB), so a power-of-two window at least the check
 /// block starts and ends each piece of a lease on its check blocks, and the piece's CRC-32C is derived from the
 /// record's table CRCs (`wire_crc32c`) with no second pass over the bytes. The cap is min(agreed body bound, packet
-/// cap) − 64 (425 864 B on a stock host's 212 992 `wmem_max`), so a relay GET outside the band, served inline at its
-/// 1 MiB plan, took that second pass on every piece, and each window waited on more than one packet.
+/// cap, the kernel-safe packet) − 64 (the acceptor's `window_cap_of`): 81,920 B packets, so a 64 KiB window on any
+/// host, where a large `wmem_max` once allowed 512 KiB windows whose packets failed with ENOBUFS (S6.29). A record
+/// whose check block exceeds the window takes the second pass over the bytes.
 fn inline_window(plan: Option<usize>, cap: usize, pow2: bool) -> usize {
     let w = plan.unwrap_or(WINDOW_BYTES).min(cap).max(1);
     if pow2 {

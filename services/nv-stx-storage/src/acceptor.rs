@@ -1629,6 +1629,27 @@ const UNIX_PACKET_OVERHEAD: usize = 32;
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 const WINDOW_EVENT_OVERHEAD: usize = 64;
 
+/// The largest packet, header included, that a GET `WindowPosted` frame is sent in, whatever `SO_SNDBUF` allows.
+/// Linux's `unix_dgram_sendmsg` puts at most `MAX_SKB_FRAGS` pages of a packet in page fragments, and the rest in one
+/// linear head from a single kmalloc charged to the sender's memory cgroup (`GFP_KERNEL_ACCOUNT`). When that
+/// allocation fails, the send fails with ENOBUFS. A 512 KiB window, which a host with a large `wmem_max` allowed,
+/// needs a head of about 450 KB, an order-7 page allocation; under page-cache pressure that failed thousands of times
+/// a minute on the S6.29 arm B host, 12 November 2026. At this size the head stays near 16 KB (4 KiB pages, 17
+/// fragments), well inside a non-costly allocation, and the window, rounded down to a power of two, is 64 KiB.
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+const INLINE_PACKET_SAFE: usize = 81_920;
+
+/// The most window bytes one GET `WindowPosted` frame carries: the session's agreed frame bound (`body_bound`), the
+/// socket's packet cap (`send_cap`, a body length) and [`INLINE_PACKET_SAFE`], whichever is lowest, less the event's
+/// own fields.
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+fn window_cap_of(body_bound: usize, send_cap: usize) -> usize {
+    body_bound
+        .min(send_cap)
+        .min(INLINE_PACKET_SAFE.saturating_sub(HEADER_LEN))
+        .saturating_sub(WINDOW_EVENT_OVERHEAD)
+}
+
 thread_local! {
     /// Whether this session thread holds one unit of quiet-placement load (each session runs on its own thread).
     static PLACEMENT_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3246,13 +3267,12 @@ impl Conn {
         }
     }
 
-    /// The most window bytes one GET `WindowPosted` frame can carry on this connection: the session's agreed frame
-    /// bound or the socket's packet cap, whichever is lower, less the event's own fields.
+    /// The most window bytes one GET `WindowPosted` frame can carry on this connection ([`window_cap_of`]).
     fn window_cap(&self) -> usize {
-        usize::try_from(self.session.decode_limits().body_bound())
-            .unwrap_or(0)
-            .min(self.send_cap)
-            .saturating_sub(WINDOW_EVENT_OVERHEAD)
+        window_cap_of(
+            usize::try_from(self.session.decode_limits().body_bound()).unwrap_or(0),
+            self.send_cap,
+        )
     }
 }
 
@@ -5084,6 +5104,39 @@ mod tests {
             // the reused buffer holds the header and fields only, never the payload
             assert!(conn.send_buf.borrow().len() < HEADER_LEN + 32, "case {seq}");
         }
+    }
+
+    /// S6.29 ENOBUFS: a GET window packet stays within [`INLINE_PACKET_SAFE`] whatever the socket and the session
+    /// allow. Before the cap, a host whose `wmem_max` let `send_cap` reach the 1 MiB frame bound got a window of
+    /// 1 MiB − 64 (512 KiB after the power-of-two round), whose packet needed an order-7 kernel allocation. A session
+    /// before HELLO (64 KiB) and a small socket still bind below the cap.
+    #[test]
+    fn a_get_window_packet_stays_within_the_kernel_safe_size_whatever_the_socket_allows() {
+        let bound = usize::try_from(HARD_MAX_FRAME_BODY).expect("bound");
+        for send_cap in [
+            usize::MAX,
+            2 * 128 * 1024 * 1024,
+            bound,
+            425_952 - HEADER_LEN,
+        ] {
+            let cap = window_cap_of(bound, send_cap);
+            assert!(
+                HEADER_LEN + cap + WINDOW_EVENT_OVERHEAD <= INLINE_PACKET_SAFE,
+                "send_cap {send_cap}: window cap {cap}"
+            );
+            // the power-of-two window a GET then takes (serve.rs `inline_window`) is 64 KiB
+            assert_eq!(
+                1usize << (usize::BITS - 1 - cap.leading_zeros()),
+                65_536,
+                "send_cap {send_cap}"
+            );
+        }
+        // a lower bound still binds: the 64 KiB pre-HELLO session and a small socket
+        assert_eq!(
+            window_cap_of(65_536, usize::MAX),
+            65_536 - WINDOW_EVENT_OVERHEAD
+        );
+        assert_eq!(window_cap_of(bound, 40_000), 40_000 - WINDOW_EVENT_OVERHEAD);
     }
 
     /// Stage 1 (XO GO, 7 November 2026): a GET window at the lb's 256 KiB plan size. DENY: on a socket with the default
