@@ -233,3 +233,50 @@ fn aarch64_offers_neon_sixteen_lanes_before_the_baseline() {
     assert_eq!(names, ["neon", "baseline"]);
     assert_eq!(Level::detected().lanes(), MAX_LANES);
 }
+
+/// S6.27 b2 (the XO's addition): the batch widths whose lanes span more than one NEON group (a group starts at lane 8,
+/// 16 or 32: 12 = 8 + 4, 20 = 16 + 4, 24 = 16 + 8, 36 = 16 + 16 + 4), filled with 12, 17, 24 and 33 bodies of mixed
+/// lengths, at every level, against md-5; and 12, 17 and 33 bodies through the widths the level picks.
+#[test]
+fn multi_group_batches_equal_md5_crate_at_every_level() {
+    let owned: Vec<Vec<u8>> = (0..36u32)
+        .map(|i| {
+            bytes(
+                300 + i,
+                LENGTHS[(i as usize * 11 + 3) % LENGTHS.len()] + i as usize,
+            )
+        })
+        .collect();
+    let msgs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+    let want = reference(&msgs);
+    for level in Level::supported() {
+        let name = level.name();
+        assert_eq!(
+            batch::<12>(level, &msgs[..12]),
+            want[..12],
+            "12 in 12 at {name}"
+        );
+        assert_eq!(
+            batch::<20>(level, &msgs[..17]),
+            want[..17],
+            "17 in 20 at {name}"
+        );
+        assert_eq!(
+            batch::<24>(level, &msgs[..24]),
+            want[..24],
+            "24 in 24 at {name}"
+        );
+        assert_eq!(
+            batch::<36>(level, &msgs[..33]),
+            want[..33],
+            "33 in 36 at {name}"
+        );
+        for n in [12, 17, 33] {
+            assert_eq!(
+                hash_at(level, &msgs[..n]),
+                want[..n],
+                "{n} bodies at {name}"
+            );
+        }
+    }
+}
