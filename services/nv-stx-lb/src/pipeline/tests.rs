@@ -10295,6 +10295,13 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
         let namespace = e.scope.map(|s| s.namespace).unwrap_or_default();
         let ev = |event| px::StreamEvent { event: Some(event) }.encode_to_vec();
         let len = SERVED_BYTES.len() as u64;
+        // S5.13: an unresolved read's range is served as the worker serves it, its bytes only
+        let (first, end) = served_of(&read);
+        let bytes = &SERVED_BYTES[first as usize..end as usize];
+        let served = read.range_spec.as_ref().map(|_| px::ByteRange {
+            start: first,
+            end_exclusive: end,
+        });
         vec![
             ev(px::stream_event::Event::Accepted(px::Accepted {
                 exec: Some(px::ExecutionRef {
@@ -10307,6 +10314,7 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
                     length: len,
                     etag: crate::pipeline::double::PLAN_ETAG.as_bytes().to_vec(),
                     last_modified_ms: 1_700_000_000_000,
+                    served,
                     ..px::HeadConfirm::default()
                 }),
                 payload_bind: Some(px::PayloadChannelToken {
@@ -10318,13 +10326,14 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
             })),
             ev(px::stream_event::Event::WindowPosted(px::WindowPosted {
                 seq: 0,
-                logical_offset: 0,
-                len: SERVED_BYTES.len() as u32,
-                window: SERVED_BYTES.to_vec(),
-                crc32c: Crc32c.crc32c(SERVED_BYTES),
+                // the object offset of the window's first byte (a range's `first`)
+                logical_offset: first,
+                len: bytes.len() as u32,
+                window: bytes.to_vec(),
+                crc32c: Crc32c.crc32c(bytes),
             })),
             ev(px::stream_event::Event::StreamEnd(px::StreamEnd {
-                total_len: len,
+                total_len: end - first,
             })),
         ]
     }));
@@ -10335,7 +10344,10 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
                 d.record_envelope(&m.request_id, &m.trace);
                 return d.respond(m.method, &m.namespace, &m.body);
             }
-            assert!(read.is_some(), "harness: only a read Dispatch is served");
+            let Some(read) = read else {
+                panic!("harness: only a read Dispatch is served");
+            };
+            let (first, end) = served_of(&read);
             let n = answer_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if moved == Some(n) {
                 return proto::ResponseEnvelope {
@@ -10358,7 +10370,7 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
                 body: Some(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::ReadDone(px::ReadDone {
-                            bytes_sent: SERVED_BYTES.len() as u64,
+                            bytes_sent: end - first,
                             checksum_verified: true,
                         })),
                     }),
@@ -10374,11 +10386,50 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
     sc
 }
 
+/// S5.13: the bytes `[first, end)` of [`SERVED_BYTES`] the scripted worker serves for `read`: an unresolved read's
+/// `range_spec` resolved as the worker resolves it (`last` inclusive and clipped to the length; a suffix), else all.
+fn served_of(read: &nv_stx_rpc::proto::exec::ReadTarget) -> (u64, u64) {
+    let len = SERVED_BYTES.len() as u64;
+    match read.range_spec {
+        Some(nv_stx_rpc::proto::exec::RangeSpec {
+            first: Some(first),
+            last,
+            ..
+        }) => (first, last.map_or(len, |l| (l + 1).min(len))),
+        Some(nv_stx_rpc::proto::exec::RangeSpec {
+            suffix_len: Some(n),
+            ..
+        }) => (len.saturating_sub(n), len),
+        _ => (0, len),
+    }
+}
+
+/// S5.13: a direct writer that lands each write's bytes at its offset, so a test reads back exactly what the client's
+/// region received.
+struct DirectLanded(std::sync::Mutex<Vec<u8>>);
+
+impl nv_stx_transport::cuobject::DirectClientWriter for DirectLanded {
+    fn write(
+        &self,
+        _: &nv_stx_transport::cuobject::Descriptor,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> nv_stx_transport::cuobject::WriteFuture {
+        let mut region = self.0.lock().unwrap();
+        let at = offset as usize;
+        if region.len() < at + bytes.len() {
+            region.resize(at + bytes.len(), 0);
+        }
+        region[at..at + bytes.len()].copy_from_slice(&bytes);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// One GET `head` on a pipeline whose storage serves it end to end ([`get_serving_script`]), holding the direct writer
 /// `w` and a CP-021 that admits a signed cuObject GET: the answer, the double, and the bytes written on the connection.
 fn one_served_get(
     tag: &str,
-    w: Arc<DirectRecorder>,
+    w: Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
     head: Vec<u8>,
 ) -> (Answer, Arc<Double>, Vec<u8>) {
     let d = Arc::new(world().serving_plan());
@@ -10447,8 +10498,9 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     // cuObject GET was served inline over the connection, a transport its client did not ask for (SEAM-07 §3.20)
     const TOKEN: &str =
         "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
-    // ALLOW: the signed cuObject GET resolves (one C2 ResolveRead), its bytes go into the client's region through the
-    // provider, and the reply is the head with `x-amz-rdma-reply` and no body on the connection
+    // ALLOW: the signed cuObject GET takes the unresolved read (S5.13: no C2 ResolveRead, the worker resolves it), its
+    // bytes go into the client's region through the provider, and the reply is the head with `x-amz-rdma-reply` and no
+    // body on the connection
     let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
     let (a, d, written) = one_served_get(
         "rdma-served",
@@ -10483,7 +10535,12 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
             .any(|x| x == SERVED_BYTES),
         "no object byte on the connection"
     );
-    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 1);
+    // S5.13: the RDMA path never resolves first (r4b block A: the lb's ResolveRead was 5.87 ms of an 11 ms c1 GET)
+    assert_eq!(
+        d.calls(crate::pipeline::double::RESOLVE_READ),
+        0,
+        "a cuObject GET of the current version pays no C2 ResolveRead"
+    );
     // PRESERVE: a GET with no token takes the unresolved read (no ResolveRead), no RDMA write, its body inline
     let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
     let (a, d, written) = one_served_get("rdma-plain", w.clone(), get_own());
@@ -10501,6 +10558,78 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
         String::from_utf8_lossy(&written)
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
+/// S5.13 (XO GO, 12 November 2026): a cuObject GET takes the unresolved read, and the client's region is checked against
+/// the length the worker confirms (the scripted worker serves [`SERVED_BYTES`], a range as the worker resolves it):
+/// - ALLOW: the whole object lands byte-exact in a region that holds it exactly; a range the region holds lands as the
+///   range's bytes at the region's start (206); neither pays a C2 `ResolveRead`.
+/// - DENY: the whole object into a region one byte short, and a range longer than the region, are `416` with no byte
+///   posted to the region and no object byte on the connection.
+#[test]
+fn s513_a_cuobject_get_lands_byte_exact_unresolved_and_a_region_too_small_is_416_before_any_byte() {
+    // a well-formed P-5 descriptor whose region is `size` bytes (8 hex digits)
+    let get = |size: &str, range: Option<&str>| {
+        let token = format!(
+            "00007f0000001000:{size}:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201"
+        );
+        let mut extra = vec![("x-amz-rdma-token", token.as_str())];
+        extra.extend(range.map(|r| ("range", r)));
+        signed("GET", "/own/k", &extra)
+    };
+    let header = |a: &Answer, name: &str| {
+        a.response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    // ALLOW: the whole object, byte-exact, into a region of exactly its length
+    let w = Arc::new(DirectLanded(std::sync::Mutex::new(Vec::new())));
+    let (a, d, written) = one_served_get("s513-whole", w.clone(), get("00000005", None));
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert_eq!(w.0.lock().unwrap().as_slice(), SERVED_BYTES, "byte-exact");
+    assert_eq!(header(&a, "x-amz-rdma-reply").as_deref(), Some("5"));
+    assert_eq!(header(&a, "Content-Length").as_deref(), Some("0"));
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|x| x == SERVED_BYTES),
+        "no object byte on the connection"
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+    // ALLOW: a range the region holds: its bytes only, at the region's start
+    let w = Arc::new(DirectLanded(std::sync::Mutex::new(Vec::new())));
+    let (a, d, _) = one_served_get("s513-range", w.clone(), get("00000003", Some("bytes=1-3")));
+    assert_eq!(a.response.status, 206, "{:?}", a.code.name());
+    assert_eq!(
+        w.0.lock().unwrap().as_slice(),
+        &SERVED_BYTES[1..4],
+        "the range's bytes"
+    );
+    assert_eq!(header(&a, "x-amz-rdma-reply").as_deref(), Some("3"));
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+    // DENY: the whole object into a region one byte short; a range longer than the region
+    for (tag, size, range) in [
+        ("s513-short", "00000004", None),
+        ("s513-range-short", "00000002", Some("bytes=0-3")),
+    ] {
+        let w = Arc::new(DirectLanded(std::sync::Mutex::new(Vec::new())));
+        let (a, _, written) = one_served_get(tag, w.clone(), get(size, range));
+        assert_eq!(a.response.status, 416, "{tag}: {:?}", a.code.name());
+        assert_eq!(a.code, dm::DM_RANGE_INVALID, "{tag}");
+        assert!(
+            w.0.lock().unwrap().is_empty(),
+            "{tag}: no byte posted to the region"
+        );
+        assert!(header(&a, "x-amz-rdma-reply").is_none(), "{tag}");
+        assert!(
+            !written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "{tag}: no object byte on the connection"
+        );
+    }
 }
 
 /// nv-stx2's card profile (10 November 2026), the DeleteObjects bucket hint: the hint decides nothing.
