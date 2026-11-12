@@ -2222,6 +2222,67 @@ fn readiness_projects_the_registry_and_the_channel_for_the_creator_only() {
             ),
             "{body}"
         );
+        // review HIGH: an admin revoke or remove through the real routes keeps the record (state revoked/removed),
+        // and readiness no longer reports the card as registered
+        let gone = NodeId::from_bytes([0x46; 16]).unwrap().to_text();
+        let pinned: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let x = e.session(&mine).unwrap().clone();
+            Ok((
+                vec![
+                    Rec::Device(device(&gone, &["dev"])),
+                    Rec::Session(crate::store::DevSession {
+                        cards: vec![card.clone(), other.clone(), gone.clone()],
+                        ..x
+                    }),
+                ],
+                (),
+            ))
+        });
+        assert!(pinned.is_ok());
+        let (st, body) = ask(get(&readiness(&mine), Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["cards"][2].clone()),
+            (200, entry(&gone, "ready")),
+            "{body}"
+        );
+        let devices = "/v1/system/registered-devices";
+        let (st, body) = ask(post(
+            &format!("{devices}/{card}/credentials/revoke"),
+            Some(&admin),
+            &serde_json::json!({"reason": "card retired"}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let (st, body) = ask(format!(
+            "DELETE {devices}/{gone} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {admin}\r\ncontent-length: 0\r\n\r\n"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let states = held.store().read(|e| {
+            [&card, &gone]
+                .iter()
+                .map(|n| e.device(n).map(|d| d.state.clone()))
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            matches!(states.as_deref(), Ok([Some(a), Some(b)]) if a == "revoked" && b == "removed"),
+            "the records stay: {states:?}"
+        );
+        let (st, body) = ask(get(&readiness(&mine), Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["cards"].clone()),
+            (
+                200,
+                serde_json::json!([
+                    entry(&card, "not_ready"),
+                    entry(&other, "not_ready"),
+                    entry(&gone, "not_ready")
+                ])
+            ),
+            "{body}"
+        );
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);

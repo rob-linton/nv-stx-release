@@ -1154,7 +1154,14 @@ pub(crate) fn readiness(ds: &str, session: &VerifiedSession, console: &Console) 
         e.session(ds).filter(|x| x.created_by == by).map(|x| {
             x.cards
                 .iter()
-                .map(|n| (n.clone(), e.device(n).is_some()))
+                // a removed or revoked record stays in the registry but is not a registered card (no channel, no
+                // renewal: channel::not_revoked)
+                .map(|n| {
+                    let registered = e.device(n).is_some_and(|d| {
+                        d.state != super::channel::REMOVED && d.state != super::channel::REVOKED
+                    });
+                    (n.clone(), registered)
+                })
                 .collect::<Vec<_>>()
         })
     });
