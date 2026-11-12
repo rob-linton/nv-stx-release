@@ -276,6 +276,12 @@ pub(crate) mod failpoint {
         SnapshotReadBack,
         /// `EIO` reading an `audit-` file at open.
         OpenAuditRead,
+        /// An append's write reaches the segment only half way, then fails with `EIO` (a torn tail, outcome unknown).
+        AppendTorn,
+        /// An append's write lands whole and its `fdatasync` fails with `EIO` (a complete unacknowledged batch).
+        AppendSyncFails,
+        /// `EIO` on the `fdatasync` of a rebuild's cut ([`super::Store::rebuild`]).
+        RebuildDataSync,
     }
 
     #[cfg(test)]
@@ -1073,6 +1079,18 @@ impl Store {
             Err(TryLockError::WouldBlock) => return Err(PersistError::Locked),
             Err(TryLockError::Error(e)) => return Err(PersistError::Io(e)),
         }
+        Self::open_locked(dir, audit, node_id, budgets, lock)
+    }
+
+    /// [`Self::open_scan`] once `lock` holds `journal.lock` (a fresh open, or [`Self::rebuild`]'s reopen under the lock it
+    /// already holds): the recovery scan and the recounts.
+    fn open_locked(
+        dir: &Path,
+        audit: &Path,
+        node_id: [u8; 16],
+        budgets: Budgets,
+        lock: File,
+    ) -> Result<Store, PersistError> {
         let mut store = Store {
             dir: dir.to_path_buf(),
             audit_dir: audit.to_path_buf(),
@@ -1503,10 +1521,24 @@ impl Store {
             return Err(PersistError::Invalid);
         };
         // SEAM-19 INV-DEP-09: one write and one fdatasync; acknowledged only after the sync succeeded
-        let written = seg
-            .file
-            .write_all(&bytes)
-            .and_then(|()| seg.file.sync_data());
+        let written = if failpoint::fault(failpoint::Fault::AppendTorn) {
+            // test harness only: half the batch reaches the file, then the write fails
+            let half = bytes
+                .get(..bytes.len().checked_div(2).unwrap_or(0))
+                .unwrap_or_default();
+            seg.file
+                .write_all(half)
+                .and_then(|()| Err(io::Error::other("failpoint: EIO after a partial write")))
+        } else if failpoint::fault(failpoint::Fault::AppendSyncFails) {
+            // test harness only: the whole batch reaches the file and its fdatasync fails
+            seg.file
+                .write_all(&bytes)
+                .and_then(|()| Err(io::Error::other("failpoint: EIO on the batch's fdatasync")))
+        } else {
+            seg.file
+                .write_all(&bytes)
+                .and_then(|()| seg.file.sync_data())
+        };
         if let Err(e) = written {
             self.read_only = Some(ReadOnlyReason::AfterIoError);
             return Err(PersistError::Io(e));
@@ -2119,6 +2151,15 @@ impl Store {
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod compaction_tests;
+
+// The in-place rebuild of a journal read-only after an I/O error (WP-D1-18 S2.18), and its store tests
+#[path = "rebuild.rs"]
+pub(crate) mod rebuild;
+#[cfg(test)]
+#[path = "rebuild_tests.rs"]
+mod rebuild_tests;
+
+pub(crate) use rebuild::{RebuildError, RebuildPlan, RebuildRefusal, Rebuilt};
 
 #[cfg(test)]
 #[allow(

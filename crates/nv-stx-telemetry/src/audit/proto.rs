@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -639,6 +639,12 @@ pub mod audit_details {
         /// 0x0007000E `mgt.account.disabled` (SEAM-17; S0.7 WP-M0-07 task 7).
         #[prost(message, tag = "458766")]
         MgtAccountDisabled(super::MgtAccountChanged),
+        /// 0x0007000F `mgt.recovery.resumed` (SEAM-17; WP-D1-18 slice 3).
+        #[prost(message, tag = "458767")]
+        MgtRecoveryResumed(super::MgtRecoveryResumed),
+        /// 0x00070010 `mgt.recovery.journal_rebuilt` (SEAM-17; WP-D1-18 S2.18).
+        #[prost(message, tag = "458768")]
+        MgtRecoveryJournalRebuilt(super::MgtRecoveryJournalRebuilt),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -838,6 +844,37 @@ pub struct MgtRecoveryPolicySet {
     /// 1..=8 SHA-256 digests of 32 bytes each (the keys' `key_id`s), in policy order.
     #[prost(bytes = "vec", tag = "4")]
     pub key_ids: Vec<u8>,
+}
+
+/// `MgtRecoveryResumed` (WP-D1-18 slice 3): never key bytes, a token or a nonce.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryResumed {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The provider ticker was asked to recompute the run set.
+    #[prost(bool, tag = "2")]
+    pub reconcile_requested: bool,
+    /// `sha256:` and the 64 lowercase hex SHA-256 of the session's recovery public key.
+    #[prost(string, tag = "3")]
+    pub key_id: String,
+}
+
+/// `MgtRecoveryJournalRebuilt` (WP-D1-18 S2.18): never key bytes, a token, a nonce or a file path.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtRecoveryJournalRebuilt {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The unacknowledged tail cut back to the last acknowledged frame boundary, in bytes.
+    #[prost(uint64, tag = "2")]
+    pub truncated_bytes: u64,
+    /// The whole frames that tail held (none was ever acknowledged).
+    #[prost(uint64, tag = "3")]
+    pub unacknowledged_frames: u64,
+    /// `sha256:` and the 64 lowercase hex SHA-256 of the session's recovery public key.
+    #[prost(string, tag = "4")]
+    pub key_id: String,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.

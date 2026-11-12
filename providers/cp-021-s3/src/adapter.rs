@@ -342,6 +342,31 @@ fn addressing(host: &[u8], alias: &[u8]) -> Result<Addressing, ErrorCode> {
     }
 }
 
+/// (S4.7) An identity-mapping document's response: `200` with `Cache-Control: no-store` and the XML body, or a `500`
+/// with no body when the document could not be formed (a value outside its alphabet).
+fn identity_response(
+    mut headers: Vec<(&'static str, String)>,
+    body: Option<Vec<u8>>,
+) -> S3Response {
+    headers.push(("Cache-Control", "no-store".to_owned()));
+    let Some(body) = body else {
+        tracing::error!("an identity-mapping document cannot be formed");
+        return S3Response {
+            status: 500,
+            headers,
+            meta_headers: Vec::new(),
+            body: Vec::new(),
+        };
+    };
+    headers.push(("Content-Type", "application/xml".to_owned()));
+    S3Response {
+        status: 200,
+        headers,
+        meta_headers: Vec::new(),
+        body,
+    }
+}
+
 /// The DEV-0 operation's §3.9 identifier.
 pub(crate) fn operation_id(op: Op) -> S3OperationId {
     match op {
@@ -352,6 +377,8 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::GetBucketLocation => S3OperationId::GetBucketLocation,
         Op::GetBucketVersioning => S3OperationId::GetBucketVersioning,
         Op::PutBucketVersioning => S3OperationId::PutBucketVersioning,
+        Op::PutObjectLockConfiguration => S3OperationId::PutObjectLockConfiguration,
+        Op::GetObjectLockConfiguration => S3OperationId::GetObjectLockConfiguration,
         Op::PutBucketPolicy => S3OperationId::PutBucketPolicy,
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
@@ -388,6 +415,10 @@ pub(crate) fn operation_id(op: Op) -> S3OperationId {
         Op::WriterLockBreak => S3OperationId::WriterLockBreak,
         Op::GetBucketLimits => S3OperationId::GetBucketLimits,
         Op::PutBucketLimits => S3OperationId::PutBucketLimits,
+        Op::PutIdentityMapping => S3OperationId::PutIdentityMapping,
+        Op::GetIdentityMapping => S3OperationId::GetIdentityMapping,
+        Op::DeleteIdentityMapping => S3OperationId::DeleteIdentityMapping,
+        Op::ListIdentityMappings => S3OperationId::ListIdentityMappings,
     }
 }
 
@@ -2101,10 +2132,25 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: body.into_bytes(),
                 }
             }
+            // S4.7 (pilot; SEAM-07 text owed in the docs PR): the mapping documents, every value of its own closed
+            // alphabet (none needs escaping); anything else is a 500 with no body, never a partial document
+            SuccessOutcome::IdentityMapping { mapping } => {
+                identity_response(headers, crate::identity::mapping_document(mapping))
+            }
+            SuccessOutcome::ListIdentityMappings {
+                mappings,
+                max_keys,
+                start_after,
+                truncated,
+            } => identity_response(
+                headers,
+                crate::identity::list_document(mappings, max_keys, start_after, truncated),
+            ),
             SuccessOutcome::DeleteBucket
             | SuccessOutcome::PutBucketPolicy
             | SuccessOutcome::DeleteBucketPolicy
-            | SuccessOutcome::RevokeDestinationGrant => S3Response {
+            | SuccessOutcome::RevokeDestinationGrant
+            | SuccessOutcome::DeleteIdentityMapping => S3Response {
                 status: 204,
                 headers,
                 meta_headers: Vec::new(),
@@ -2384,6 +2430,23 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     headers,
                     meta_headers: Vec::new(),
                     body: body.into_bytes(),
+                }
+            }
+            // S4.6 Object Lock slice 2 (SEAM-07 §3.8 row 7): S3 answers PutObjectLockConfiguration 200 with no body,
+            // and GetObjectLockConfiguration 200 with the document `bucket::render_object_lock_configuration` built
+            SuccessOutcome::PutObjectLockConfiguration => S3Response {
+                status: 200,
+                headers,
+                meta_headers: Vec::new(),
+                body: Vec::new(),
+            },
+            SuccessOutcome::GetObjectLockConfiguration { document } => {
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: document,
                 }
             }
             // S4.6 Object Lock slice 2: PutObjectRetention 200 with no body; GetObjectRetention 200 with the version's

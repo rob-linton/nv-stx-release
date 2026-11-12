@@ -5,7 +5,10 @@
 //!    and `LISTEN_FDS` from the environment); a refusal is exit 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr;
 //! 2. read the environment the agent writes through the unit; a refusal is exit 78 naming the variable, never the
 //!    value;
-//! 3. serve `nvpv/1` sessions on the listener, nv-stx-agent's only, until the unit stops the process.
+//! 3. read the optional trust anchors of the OTLP collectors (`NVSTX_CP006_TRUST_ANCHORS`, a PEM file); a refusal is
+//!    exit 78 naming the variable;
+//! 4. start the export thread (S4.22 S2b-2), then serve `nvpv/1` sessions on the listener, nv-stx-agent's only, until
+//!    the unit stops the process.
 //!
 //! No tracing subscriber is installed: no provider main in this workspace installs one yet, so the accept loop's
 //! `tracing` events go nowhere until one is added.
@@ -13,8 +16,10 @@
 
 use std::io::Write as _;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use nv_stx_cp_006_telemetry_export::export;
 use nv_stx_cp_006_telemetry_export::provider::{self, ProviderConfig};
 
 /// sysexits(3) `EX_UNAVAILABLE` (SEAM-19 §3.5, never restarted): the socket unit's listener was not adopted. Every
@@ -43,8 +48,31 @@ fn main() -> ExitCode {
             return ExitCode::from(e.exit_code());
         }
     };
+    let anchors = match export::anchors_from_env(|k| std::env::var(k).ok()) {
+        Ok(a) => a,
+        Err(e) => {
+            report(format_args!("{e}"));
+            return ExitCode::from(e.exit_code());
+        }
+    };
+    // S4.22 S2b-2: the export thread shares the exporter state and the host-method handle with the sessions
+    let rt = provider::Runtime::default();
+    let env = export::ExportEnv::production(&anchors);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (state, requester, export_stop) = (
+        Arc::clone(&rt.exporter),
+        rt.requester.clone(),
+        Arc::clone(&stop),
+    );
+    // SEAM-18 INV-TEL-36: export runs on its own thread, off the session's dispatch path
+    let spawned = std::thread::Builder::new()
+        .name("cp006-export".to_owned())
+        .spawn(move || export::run(&state, &requester, &env, export::INTERVAL, &export_stop));
+    if let Err(e) = spawned {
+        report(format_args!("the export thread did not start: {e}"));
+        return ExitCode::from(EX_UNAVAILABLE);
+    }
     // nothing sets the flag: the unit stops the process with a signal
-    let stop = AtomicBool::new(false);
-    provider::serve_listener(&listener, &cfg, &stop);
+    provider::serve_listener_with(&listener, &cfg, &stop, &rt);
     ExitCode::SUCCESS
 }

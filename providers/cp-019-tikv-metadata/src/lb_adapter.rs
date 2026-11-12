@@ -63,6 +63,8 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_indexes.rs"]
+mod indexes;
 #[path = "lb_adapter_limits.rs"]
 mod limits;
 #[path = "lb_adapter_list.rs"]
@@ -171,6 +173,43 @@ pub trait PolicySnapshot: Send {
         end: Vec<u8>,
         limit: u32,
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send;
+
+    /// (S6.28 step 2) A LIST's read of the ObjectHead range `[start, end)`: at most `limit` heads, and how many stored
+    /// rows it walked. Under a head-in-group layout it walks each object's other grouped rows too, so it stops after a
+    /// bounded number of them and names where to resume ([`HeadBatch::resume`]); the page charges the walked rows to
+    /// its scan budget (`list::PageBuilder::charge`). The default is [`PolicySnapshot::scan`]: every walked row a head.
+    ///
+    /// # Errors
+    /// As [`PolicySnapshot::scan`].
+    fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<HeadBatch, MdError>> + Send {
+        async move {
+            let rows = self.scan(start, end, limit).await?;
+            let walked = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            Ok(HeadBatch {
+                rows,
+                walked,
+                resume: None,
+            })
+        }
+    }
+}
+
+/// (S6.28 step 2) One [`PolicySnapshot::scan_heads`] read.
+#[derive(Debug, Default)]
+pub struct HeadBatch {
+    /// The heads read, `(logical key, value)` in key order.
+    pub rows: ScanPairs,
+    /// The stored rows the read walked, heads included.
+    pub walked: u32,
+    /// `Some(head key)`: the read stopped on its row budget before `limit` heads or the range's end. Every head up to
+    /// and including that object's was read; the next read starts strictly after that object. `None`: `rows` is the
+    /// whole answer (`limit` heads, or the range's end).
+    pub resume: Option<Vec<u8>>,
 }
 
 /// A borrowed snapshot reads as the snapshot itself (so a [`Prefetch`] can wrap either `&mut P` or an owned one).
@@ -208,6 +247,15 @@ impl<P: PolicySnapshot> PolicySnapshot for &mut P {
         limit: u32,
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send {
         (**self).scan(start, end, limit)
+    }
+
+    fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<HeadBatch, MdError>> + Send {
+        (**self).scan_heads(start, end, limit)
     }
 }
 
@@ -1905,6 +1953,32 @@ async fn read_bucket<P: PolicySnapshot>(
         },
         versioning,
     )))
+}
+
+/// The bucket of ID `id` (an ADMIN `B/` route's), read as [`read_bucket`] reads a name: its record `0x03` under the
+/// namespace's key gives the name, and the catalog read by that name must name this very ID. No record, no catalog
+/// entry (a bucket no longer `Active`) or a name that now names another bucket is `None`, the same concealed answer as
+/// an absent name (SEAM-14 INV-AUZ-18).
+async fn read_bucket_by_id<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    id: BucketId,
+) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+    // SEAM-03 INV-MD-05: an ID of another namespace is simply not under this namespace's key; the same answer as none
+    let Some(record) =
+        read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let name_key = BucketNameKey {
+        name: record.name.clone(),
+    }
+    .encode_in(scope)?;
+    let found = read_bucket(snap, scope, &record.name, name_key).await?;
+    Ok(found
+        .filter(|(b, _, _)| b.context.bucket == id)
+        .map(|(b, p, _versioning)| (b, p)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

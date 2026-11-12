@@ -32,7 +32,7 @@
 
 use std::io::IoSlice;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use nv_stx_encoded_store::store::{
     MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, StoredRange, VerifiedBlocks,
@@ -59,6 +59,7 @@ use rustix::fs::{
 };
 use rustix::io::{Errno, pread, pwritev};
 
+use crate::data_io::{DirectFail, PoolIo, ReadMode, read_direct_exact};
 use crate::zero_ahead::{WriteLoad, ZeroAhead, ZeroProgress, wants_zeros};
 
 /// The segment header block (§3.7).
@@ -391,6 +392,23 @@ impl LaneSync {
                 Err(_) => s.failed = true,
             }
             self.done.notify_all();
+        }
+    }
+
+    /// S6.29 `data_write_dontneed`: advises `DONTNEED` over `[start, end)` of the segment, a span a successful
+    /// [`LaneSync::wait_durable`] already covers (so its pages are clean). Advisory: the caller ignores the error.
+    ///
+    /// # Errors
+    /// The `posix_fadvise` errno.
+    pub fn advise_dontneed(&self, start: u64, end: u64) -> Result<(), Errno> {
+        let fd = self
+            .state
+            .lock()
+            .map(|s| Arc::clone(&s.fd))
+            .map_err(|_| Errno::IO)?;
+        match std::num::NonZeroU64::new(end.saturating_sub(start)) {
+            Some(len) => rustix::fs::fadvise(&*fd, start, Some(len), rustix::fs::Advice::DontNeed),
+            None => Ok(()),
         }
     }
 
@@ -1785,6 +1803,17 @@ impl Prober<'_> {
 pub struct SegmentReader {
     seg: OwnedFd,
     header: SegmentHeaderV1,
+    /// S6.29: the pool's `dontneed` or `direct` read mode; `None` reads buffered ([`SegmentReader::open`] alone).
+    io: Option<ReaderIo>,
+}
+
+/// S6.29: a reader's share of its pool's data I/O ([`crate::data_io`]).
+pub(crate) struct ReaderIo {
+    pool: Arc<PoolIo>,
+    /// The verified pool root, for the direct descriptor's open beneath it.
+    root: Arc<OwnedFd>,
+    /// The `O_DIRECT` descriptor, opened on the first read that takes `direct` (never in the other modes).
+    direct: OnceLock<OwnedFd>,
 }
 
 impl SegmentReader {
@@ -1798,13 +1827,21 @@ impl SegmentReader {
         segment_id: &[u8; 16],
         owner: &SegmentOwner,
     ) -> Result<Self, NvStxError> {
-        let seg = openat2(
-            pool_root,
-            segment_path(&owner.allocation_id, segment_id).as_str(),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            resolve(),
-        )
+        let path = segment_path(&owner.allocation_id, segment_id);
+        let open = |noatime: OFlags| {
+            openat2(
+                pool_root,
+                path.as_str(),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | noatime,
+                Mode::empty(),
+                resolve(),
+            )
+        };
+        // S6.29: a read never updates the segment's atime; storage that does not own the file (EPERM) opens without
+        let seg = match open(OFlags::NOATIME) {
+            Err(Errno::PERM) => open(OFlags::empty()),
+            r => r,
+        }
         .map_err(open_err)?;
         let mut image = vec![0u8; SEGMENT_HEADER_LEN];
         read_exact_at(seg.as_fd(), &mut image, 0)?;
@@ -1820,12 +1857,78 @@ impl SegmentReader {
         {
             return Err(mismatch("segment owner differs from the reader's grant"));
         }
-        Ok(Self { seg, header })
+        Ok(Self {
+            seg,
+            header,
+            io: None,
+        })
+    }
+
+    /// S6.29: this reader takes `pool`'s read mode; `root` is the pool root it was opened beneath. A `buffered` pool
+    /// keeps the plain reader.
+    pub(crate) fn with_io(mut self, pool: Arc<PoolIo>, root: Arc<OwnedFd>) -> Self {
+        if pool.cfg.read_mode != ReadMode::Buffered {
+            self.io = Some(ReaderIo {
+                pool,
+                root,
+                direct: OnceLock::new(),
+            });
+        }
+        self
     }
 
     /// The verified segment header.
     pub fn header(&self) -> &SegmentHeaderV1 {
         &self.header
+    }
+
+    /// Reads exactly `dst.len()` payload bytes at `off` in the pool's read mode ([`crate::data_io`]); every check after
+    /// it runs on `dst` as on a buffered read.
+    fn read_payload(&self, dst: &mut [u8], off: u64) -> Result<(), NvStxError> {
+        let Some(io) = &self.io else {
+            return read_exact_at(self.seg.as_fd(), dst, off);
+        };
+        let len = u64::try_from(dst.len()).map_err(|_| overflow())?;
+        match io.pool.mode_for(len) {
+            ReadMode::Buffered => read_exact_at(self.seg.as_fd(), dst, off),
+            ReadMode::DontNeed => {
+                read_exact_at(self.seg.as_fd(), dst, off)?;
+                // the pages are clean: a record is readable only after its fdatasync
+                io.pool.advise_read(self.seg.as_fd(), off, len);
+                Ok(())
+            }
+            ReadMode::Direct => {
+                if let Some(fd) = self.direct_fd(io)? {
+                    match read_direct_exact(fd, dst, off) {
+                        Ok(()) => {
+                            io.pool.counted_direct_read();
+                            return Ok(());
+                        }
+                        Err(DirectFail::Failed(e)) => return Err(e),
+                        Err(DirectFail::Refused(e)) => io.pool.refuse(e, "preadv"),
+                    }
+                }
+                // refused (now latched for the pool): this read is served buffered, never an error to the client
+                read_exact_at(self.seg.as_fd(), dst, off)
+            }
+        }
+    }
+
+    /// The reader's `O_DIRECT` descriptor, opened on first use; `None` once the pool is refused.
+    fn direct_fd<'a>(&'a self, io: &'a ReaderIo) -> Result<Option<BorrowedFd<'a>>, NvStxError> {
+        if let Some(fd) = io.direct.get() {
+            return Ok(Some(fd.as_fd()));
+        }
+        let path = segment_path(&self.header.allocation_id, &self.header.segment_id);
+        let Some(fd) = io
+            .pool
+            .open_direct(io.root.as_fd(), &path, self.seg.as_fd())?
+        else {
+            return Ok(None);
+        };
+        // a reader is used from one thread; a lost race only drops the second descriptor
+        let _ = io.direct.set(fd);
+        Ok(io.direct.get().map(AsFd::as_fd))
     }
 
     /// Reads `out.len()` payload bytes of the record at `loc` from payload offset `start` into `out`, verifying every
@@ -1851,7 +1954,7 @@ impl SegmentReader {
         let ReadScratch { buf, prefix } = scratch;
         buf.clear();
         buf.resize(win_len, 0);
-        read_exact_at(self.seg.as_fd(), buf, p.file_off)?;
+        self.read_payload(buf, p.file_off)?;
         let d = prefix.as_ref().ok_or_else(overflow)?;
         self.check_window(d, &p, buf)?;
         let from = usize::try_from(start.saturating_sub(p.window.start)).map_err(|_| overflow())?;
@@ -1892,7 +1995,7 @@ impl SegmentReader {
             );
         }
         let window = out.get_mut(..win_len).ok_or_else(overflow)?;
-        read_exact_at(self.seg.as_fd(), window, p.file_off)?;
+        self.read_payload(window, p.file_off)?;
         let d = scratch.prefix.as_ref().ok_or_else(overflow)?;
         self.check_window(d, &p, window)?;
         let cbs = d.header.check_block_size;
@@ -1939,7 +2042,7 @@ impl SegmentReader {
                 "buffer shorter than the payload",
             ))
         })?;
-        read_exact_at(self.seg.as_fd(), payload, p.file_off)?;
+        self.read_payload(payload, p.file_off)?;
         let mut t = [0u8; TRAILER_LEN];
         read_exact_at(self.seg.as_fd(), &mut t, p.trailer_off)?;
         let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;

@@ -150,6 +150,27 @@ fn ct_md_04_record_directory_golden() {
         );
     }
     for c in bad {
+        // S4.12 slice 1: under `ec-provisional` R11 accepts a well-formed stripe reference, so the fixture's
+        // `stripe-present` (stripe_id 0x45 × 16, member_index 1, laid by the independent reference) is a live entry
+        // with that stripe, decoded and re-encoded byte for byte; without the feature it stays refused below
+        #[cfg(feature = "ec-provisional")]
+        if c.name == "stripe-present" {
+            let e: RecordDirectoryEntry = decode_body(&c.bytes).expect("stripe-present decodes");
+            let want = RecordDirectoryEntry {
+                stripe: Some(nv_stx_metadata::records::record_directory::StripeRef {
+                    stripe_id: vec![0x45; 16],
+                    member_index: 1,
+                }),
+                ..live()
+            };
+            assert_eq!(e, want);
+            assert_eq!(
+                encode_body(&e).unwrap(),
+                c.bytes,
+                "stripe-present re-encodes"
+            );
+            continue;
+        }
         let r: Result<RecordDirectoryEntry, _> = decode_body(&c.bytes);
         let err = r.expect_err(&c.name);
         assert_eq!(
@@ -361,5 +382,90 @@ fn registry_lists_both_bodies() {
         key: nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap(),
         manifest: nv_stx_types::id::ManifestId::from_bytes([0x4D; 16]).unwrap(),
         page: 0,
+    };
+}
+
+/// S4.12 slice 1, R11 under `ec-provisional`. ALLOW: a stripe reference with a 16-byte non-zero `EcGroupId` and a member
+/// index below 255 is written and read back. DENY: a zero, empty or 15-byte stripe ID and member index 255 are refused
+/// by the writer.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn r11_accepts_a_well_formed_stripe_under_ec_provisional() {
+    use nv_stx_metadata::records::record_directory::StripeRef;
+    let with = |stripe_id: Vec<u8>, member_index: u32| RecordDirectoryEntry {
+        stripe: Some(StripeRef {
+            stripe_id,
+            member_index,
+        }),
+        ..live()
+    };
+    let ok = with(vec![0x45; 16], 5);
+    let bytes = encode_body(&ok).expect("a well-formed stripe is written");
+    assert_eq!(decode_body::<RecordDirectoryEntry>(&bytes).unwrap(), ok);
+    for (what, e) in [
+        ("zero id", with(vec![0; 16], 0)),
+        ("empty id", with(Vec::new(), 0)),
+        ("short id", with(vec![0x45; 15], 0)),
+        ("index 255", with(vec![0x45; 16], 255)),
+    ] {
+        assert!(encode_body(&e).is_err(), "{what}");
+    }
+}
+
+/// Without `ec-provisional` R11 refuses every stripe reference, a well-formed one included ("EC is M2").
+#[cfg(not(feature = "ec-provisional"))]
+#[test]
+fn r11_refuses_every_stripe_without_ec_provisional() {
+    let e = RecordDirectoryEntry {
+        stripe: Some(nv_stx_metadata::records::record_directory::StripeRef {
+            stripe_id: vec![0x45; 16],
+            member_index: 1,
+        }),
+        ..live()
+    };
+    assert!(encode_body(&e).is_err());
+}
+
+/// S4.12 slice 1: the StripeDescriptor `0x25` body is the SEAM-04 descriptor bytes verbatim (schema 0x0402, version 1).
+/// ALLOW: bytes starting `NVSTXSTR` go in and come out unchanged. DENY: another magic, an empty value, a value over the
+/// 255-member bound and an unknown schema version are refused.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn the_stripe_descriptor_body_is_stored_verbatim() {
+    use nv_stx_metadata::authority::{FAMILY_STRIPE_DESCRIPTOR, StripeDescriptorKey};
+    use nv_stx_metadata::records::record_directory::{
+        MAX_STRIPE_DESCRIPTOR_BYTES, STRIPE_DESCRIPTOR_SCHEMA_ID, StripeDescriptorBody,
+    };
+    let mut raw = b"NVSTXSTR".to_vec();
+    raw.extend_from_slice(&[0xA5; 388]);
+    let body = StripeDescriptorBody::new(raw.clone()).unwrap();
+    let mut out = Vec::new();
+    Record::encode_body(&body, &mut out).unwrap();
+    assert_eq!(out, raw);
+    assert_eq!(
+        <StripeDescriptorBody as Record>::decode_body(&out, 1).unwrap(),
+        body
+    );
+    assert!(<StripeDescriptorBody as Record>::decode_body(&out, 2).is_err());
+    assert_eq!(
+        <StripeDescriptorBody as Record>::FAMILY,
+        FAMILY_STRIPE_DESCRIPTOR
+    );
+    assert_eq!(FAMILY_STRIPE_DESCRIPTOR, 0x25);
+    assert_eq!(
+        <StripeDescriptorBody as Record>::SCHEMA_ID,
+        STRIPE_DESCRIPTOR_SCHEMA_ID
+    );
+    let mut long = b"NVSTXSTR".to_vec();
+    long.resize(MAX_STRIPE_DESCRIPTOR_BYTES + 1, 0);
+    for (what, bytes) in [
+        ("magic", b"NVSTXMPG".to_vec()),
+        ("empty", Vec::new()),
+        ("over the bound", long),
+    ] {
+        assert!(StripeDescriptorBody::new(bytes).is_err(), "{what}");
+    }
+    let _ = StripeDescriptorKey {
+        stripe: nv_stx_types::id::EcGroupId::from_bytes([0x0B; 16]).unwrap(),
     };
 }

@@ -16,7 +16,8 @@ use super::{
     REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT,
     REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_RUN, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
     REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_IMPORT_OPERATION,
-    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE, REC_REGISTERED_DEVICE,
+    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE, REC_PROFILE_DEPLOYMENT,
+    REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -651,6 +652,8 @@ pub(crate) enum Rec {
     Source(PackageSource),
     /// A package import operation (`0xC015`, [`import_op`]).
     ImportOp(ImportOperation),
+    /// A profile deployment (`0xC01A`).
+    Profile(ProfileDeployment),
 }
 
 /// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
@@ -738,6 +741,7 @@ impl Rec {
             Self::Audit(_) | Self::C1(_) => None,
             Self::Source(x) => Some((REC_PACKAGE_SOURCE, serde_json::to_vec(x).ok()?)),
             Self::ImportOp(x) => Some((REC_IMPORT_OPERATION, serde_json::to_vec(x).ok()?)),
+            Self::Profile(x) => Some((REC_PROFILE_DEPLOYMENT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -776,6 +780,7 @@ impl Rec {
                 .ok()
                 .filter(ImportOperation::valid)
                 .map(Self::ImportOp),
+            REC_PROFILE_DEPLOYMENT => serde_json::from_slice(payload).ok().map(Self::Profile),
             _ => None,
         }
     }
@@ -993,6 +998,56 @@ pub(crate) struct DeviceRollout {
     pub(crate) warnings: Vec<String>,
 }
 
+/// A profile deployment (`0xC01A`; WP-D1-02 task 8, DEV-1 task 8): one card's pinned set of provider digests, ordered
+/// dependencies first, installed one `install` job (`0xC00E`) at a time. Nothing is auto-installed: every dependency is
+/// a member of the set. Created by one administrator under one `Idempotency-Key`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProfileDeployment {
+    /// `dj_…`, minted for the profile (never a job's ID).
+    pub(crate) id: String,
+    /// The card, `nd_…`.
+    pub(crate) device: String,
+    /// The members in install order (dependencies first; ties keep the request order).
+    pub(crate) steps: Vec<ProfileStep>,
+    /// `running` | `completed` | `failed`.
+    pub(crate) state: String,
+    /// The step that failed and its job's code, in `failed` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed: Option<ProfileFailure>,
+    /// The creating administrator, `pr_…` (each step's job is created in its name, its rights re-checked then).
+    pub(crate) created_by: String,
+    /// Unix milliseconds.
+    pub(crate) created_unix_ms: u64,
+    pub(crate) updated_unix_ms: u64,
+    /// Bumped on every write.
+    pub(crate) revision: u64,
+    /// The create's `Idempotency-Key` and the SHA-256 of its body (lowercase hex), as a job's.
+    pub(crate) idempotency_key: String,
+    pub(crate) request_sha256: String,
+}
+
+/// One member of a profile deployment and its install job once created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProfileStep {
+    /// `sha256:<hex>`, the pinned `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// The hosted provider instance the step's `InstallationCreate` names.
+    pub(crate) target_instance: String,
+    /// The step's install job, `dj_…`; absent until the step starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) job: Option<String>,
+}
+
+/// Why a profile deployment failed: the step's artifact and its job's (or its job create's) registered code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProfileFailure {
+    pub(crate) artifact: String,
+    pub(crate) code: String,
+}
+
 /// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
 /// or whether it is a refused sign-in record (`mgt.session.login_failed` or `_login_throttled`).
 enum C1Fact {
@@ -1059,6 +1114,8 @@ pub(crate) struct Enrollment {
     pub(crate) package_sources: Vec<PackageSource>,
     /// The live import operations, at most 64 ([`import_op`]).
     pub(crate) import_operations: Vec<ImportOperation>,
+    /// The profile deployments, in creation order.
+    pub(crate) profiles: Vec<ProfileDeployment>,
 }
 
 impl Enrollment {
@@ -1210,6 +1267,13 @@ impl Enrollment {
             Rec::CacheEvicted(x) => x.apply(&mut self.cache),
             Rec::Source(x) => sources::apply(&mut self.package_sources, x),
             Rec::ImportOp(x) => import_op::apply(&mut self.import_operations, x),
+            Rec::Profile(x) => {
+                if let Some(slot) = self.profiles.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.profiles.push(x);
+                }
+            }
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

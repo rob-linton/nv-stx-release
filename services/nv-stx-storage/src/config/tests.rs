@@ -917,6 +917,39 @@ fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
     );
 }
 
+/// S6.27 drive write variant, DENY half: a build without `bed-config-source` refuses `[metadata] bed_stripe` as an
+/// unknown key (exit 78), so the product's write variant never depends on a bed key.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s627_bed_stripe_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-bed-stripe");
+    v["metadata"]["bed_stripe"] = json!("record");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.27 drive write variant, bed build: `record` and `batch` load, absent is `batch` (the product default), and any
+/// other word is refused rather than read as the default.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s627_the_bed_build_takes_bed_stripe_record_or_batch() {
+    use nv_stx_object_io::pipeline::put::StripeMode;
+    for (word, want) in [("record", StripeMode::Record), ("batch", StripeMode::Batch)] {
+        let mut v = values("bed-stripe");
+        v["metadata"]["bed_stripe"] = json!(word);
+        assert_eq!(parse_t(&file(v, ROLE)).expect("valid").bed_stripe, want);
+    }
+    assert_eq!(
+        parse_t(&file(values("bed-stripe-absent"), ROLE))
+            .expect("valid")
+            .bed_stripe,
+        StripeMode::Batch
+    );
+    let mut v = values("bed-stripe-bad");
+    v["metadata"]["bed_stripe"] = json!("object");
+    let e = parse_t(&file(v, ROLE)).expect_err("an unknown variant");
+    assert!(e.to_string().contains(BED_STRIPE_KEY), "{e}");
+}
+
 /// PILOT per-namespace GET digest switch, outside a bed build: `[namespace_profiles]` is an unknown key (exit 78), so a
 /// product config can never turn the digest off.
 #[cfg(not(feature = "bed-config-source"))]
@@ -1072,6 +1105,114 @@ fn s625_writer_lock_acquire_with_one_sync_on_starts() {
     assert!(c.writer_lock_acquire && !c.object_meta_one_sync);
     let d = parse_t(&file(values("wl-default"), ROLE)).expect("the default config starts");
     assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
+}
+
+/// S6.27 (XO, 12 November 2026): `drive_writers` is ON when absent, after the i4i re-run's win at N=4 and no loss at
+/// N=1. `false` still loads as off: every PUT writes inline and more than one open pool hosts no engine
+/// (`pools::tests::drive_writers_off_keeps_the_one_pool_rule`). ALLOW: `true` and `false` both load as given.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_drive_writers_is_on_by_default() {
+    let d = parse_t(&file(values("dw-default"), ROLE)).expect("the default config starts");
+    assert!(d.drive_writers, "drive_writers must default on");
+    for on in [true, false] {
+        let mut v = values("dw-set");
+        v[DRIVE_WRITERS_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("drive_writers loads");
+        assert_eq!(c.drive_writers, on);
+    }
+}
+
+/// S6.29 (XO-approved design): the three data I/O keys. Absent: `direct`, write advice on, 1 MiB (CP-014's default
+/// since the p1ab A/B, 12 November 2026). ALLOW: every read-mode word, both booleans (an explicit `false` turns the
+/// default off) and both threshold bounds load as given. DENY: any other word, a threshold outside 4096..=64 MiB and a
+/// wrongly typed value refuse the start (exit 78), never clamped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+    let d = parse_t(&file(values("dio-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.data_io, DataIo::default());
+    assert_eq!(
+        (
+            d.data_io.read_mode,
+            d.data_io.write_dontneed,
+            d.data_io.direct_min_bytes
+        ),
+        (ReadMode::Direct, true, 1 << 20)
+    );
+    // the previous I/O stays one explicit pair of keys away
+    let mut v = values("dio-buffered-off");
+    v[DATA_READ_MODE_KEY] = json!("buffered");
+    v[DATA_WRITE_DONTNEED_KEY] = json!(false);
+    let old = parse_t(&file(v, ROLE)).expect("loads").data_io;
+    assert_eq!(
+        (old.read_mode, old.write_dontneed),
+        (ReadMode::Buffered, false)
+    );
+    for (word, mode) in [
+        ("buffered", ReadMode::Buffered),
+        ("dontneed", ReadMode::DontNeed),
+        ("direct", ReadMode::Direct),
+    ] {
+        let mut v = values("dio-mode");
+        v[DATA_READ_MODE_KEY] = json!(word);
+        assert_eq!(parse_t(&file(v, ROLE)).expect(word).data_io.read_mode, mode);
+    }
+    for on in [true, false] {
+        let mut v = values("dio-wdn");
+        v[DATA_WRITE_DONTNEED_KEY] = json!(on);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("loads")
+                .data_io
+                .write_dontneed,
+            on
+        );
+    }
+    for n in [4096u64, 1 << 20, 64 << 20] {
+        let mut v = values("dio-min");
+        v[DATA_DIRECT_MIN_BYTES_KEY] = json!(n);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("loads")
+                .data_io
+                .direct_min_bytes,
+            n
+        );
+    }
+    // the field refusal (exit 78) for a word or a number outside the key's set
+    for bad in ["Direct", "mmap", "", "dont-need"] {
+        let mut v = values("dio-mode-bad");
+        v[DATA_READ_MODE_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_read_mode`: buffered, dontneed or direct"
+        );
+    }
+    for bad in [0u64, 4095, (64 << 20) + 1, u64::MAX] {
+        let mut v = values("dio-min-bad");
+        v[DATA_DIRECT_MIN_BYTES_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_direct_min_bytes`: 4096 to 67108864 (64 MiB)"
+        );
+    }
+    // a wrongly typed value is refused by the decoder, before any field rule
+    for (key, bad) in [
+        (DATA_READ_MODE_KEY, json!(1)),
+        (DATA_DIRECT_MIN_BYTES_KEY, json!(-1)),
+        (DATA_DIRECT_MIN_BYTES_KEY, json!("4096")),
+        (DATA_WRITE_DONTNEED_KEY, json!("yes")),
+    ] {
+        let mut v = values("dio-type-bad");
+        v[key] = bad;
+        let _ = refused(v);
+    }
 }
 
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
@@ -1359,6 +1500,22 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
         !parse_t(&file(off, ROLE))
             .expect("valid")
             .object_meta_one_sync
+    );
+}
+
+/// S6.28 step 2: `object_meta_head_in_group` is off when absent (metadata layout 3), and `true` turns it on (layout 4,
+/// heads in their object group).
+#[cfg(feature = "provider-cp-019")]
+#[test]
+fn the_head_in_group_key_is_off_by_default_and_true_turns_it_on() {
+    let absent = parse_t(&file(values("head-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_head_in_group);
+    let mut on = values("head-on");
+    on[OBJECT_META_HEAD_IN_GROUP_KEY] = json!(true);
+    assert!(
+        parse_t(&file(on, ROLE))
+            .expect("valid")
+            .object_meta_head_in_group
     );
 }
 
@@ -1691,5 +1848,69 @@ fn dev_gate_optional_names_only_known_gates_once() {
         json!(["get.admit", "get.admit"]),
     ] {
         assert!(optional_gates(Some(&values(bad.clone()))).is_err(), "{bad}");
+    }
+}
+
+/// S6.28 L1 (XO, 12 November 2026): `object_meta_group_publication` is a product key (every data-path build, the
+/// shipped build included), OFF when absent and on only for an explicit `true`.
+#[cfg(feature = "data-path")]
+#[test]
+fn group_publication_key_is_off_when_absent_and_on_only_when_true() {
+    let absent = parse_t(&file(values("group-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_group_publication, "off by default");
+    assert!(absent.object_meta_one_sync, "one-sync itself unchanged");
+    let mut on = values("group-on");
+    on[OBJECT_META_GROUP_PUBLICATION_KEY] = json!(true);
+    assert!(
+        parse_t(&file(on, ROLE))
+            .expect("valid")
+            .object_meta_group_publication
+    );
+    let mut off = values("group-off");
+    off[OBJECT_META_GROUP_PUBLICATION_KEY] = json!(false);
+    assert!(
+        !parse_t(&file(off, ROLE))
+            .expect("valid")
+            .object_meta_group_publication
+    );
+}
+
+/// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
+/// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
+/// pool roots than k + m.
+#[cfg(feature = "data-path")]
+#[test]
+fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
+    let d = parse_t(&file(values("ec-default"), ROLE)).expect("the default config starts");
+    assert!(d.ec_layout.is_none(), "ec_layout must default off");
+    let six = json!((0..6).map(|i| format!("/srv/p{i}")).collect::<Vec<_>>());
+    let mut v = values("ec-on");
+    v["pools"] = six.clone();
+    v[DRIVE_WRITERS_KEY] = json!(true);
+    v[crate::ec::EC_LAYOUT_KEY] = json!("4+2");
+    let c = parse_t(&file(v, ROLE)).expect("ec_layout 4+2 loads");
+    assert_eq!(c.ec_layout, Some(crate::ec::EcLayout { k: 4, m: 2 }));
+    for (i, (layout, writers, pools, rule)) in [
+        ("4-2", true, six.clone(), "\"k+m\""),
+        ("0+2", true, six.clone(), "k must be at least 1"),
+        ("4+0", true, six.clone(), "m must be at least 1"),
+        ("15+2", true, six.clone(), "at most 16"),
+        ("4+2", false, six.clone(), "drive_writers = true"),
+        ("4+2", true, json!(["/srv/p0", "/srv/p1"]), "pool roots"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("ec-deny-{i}"));
+        v["pools"] = pools;
+        v[DRIVE_WRITERS_KEY] = json!(writers);
+        v[crate::ec::EC_LAYOUT_KEY] = json!(layout);
+        match refused(v) {
+            StorageConfigError::Field { key, rule: r } => {
+                assert_eq!(key, crate::ec::EC_LAYOUT_KEY, "case {i}");
+                assert!(r.contains(rule), "case {i}: {r}");
+            }
+            other => panic!("case {i}: {other:?}"),
+        }
     }
 }

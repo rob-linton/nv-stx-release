@@ -58,8 +58,8 @@ use zeroize::Zeroizing;
 use super::Pipeline;
 use super::authz::Decided;
 use super::exec::{
-    BODY_IDLE, DispatchParts, ExecClient, ExecFail, ExecPool, GetOut, INLINE_WINDOW, Picked,
-    PutMetadata, PutStream,
+    BODY_IDLE, CLIENT_GONE, DispatchParts, ExecClient, ExecFail, ExecPool, GetOut, INLINE_WINDOW,
+    Picked, PutMetadata, PutStream,
 };
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
@@ -151,6 +151,9 @@ pub(crate) enum Relayed {
         head: S3Response,
         /// `Some`: the body stopped short of its `Content-Length`.
         aborted: Option<ErrorCode>,
+        /// The body stopped because the client ended its connection ([`CLIENT_GONE`]): a client abort, which the
+        /// connection logs at INFO, not a server fault.
+        client_gone: bool,
     },
 }
 
@@ -168,6 +171,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutObjectLegalHold
             | S3OperationId::PutObjectRetention
             | S3OperationId::PutBucketLimits
+            | S3OperationId::PutObjectLockConfiguration
     )
 }
 
@@ -1093,10 +1097,23 @@ impl<C: MonotonicClock> Pipeline<C> {
                 _ => None,
             },
         };
-        // WP RDMA R1: a cuObject GET (a signed `x-amz-rdma-token`, admitted by CP-021) keeps the resolved path below,
-        // which checks the client's region against the resolved length before any transfer and writes the body there;
-        // the unresolved read would serve it inline over the connection, a transport the client did not ask for
-        let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
+        // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): a cuObject GET (a signed `x-amz-rdma-token`, admitted by
+        // CP-021 only signed and only with a provider, `with_cuobject_get`) has its descriptor parsed before any read; a
+        // malformed one, or one with no provider, never reaches a transfer. Its bytes go into the client's region, never
+        // inline over the connection (a transport the client did not ask for). S5.13 (XO GO, 12 November 2026): it takes
+        // the unresolved read below too, so it pays no C2 `ResolveRead` (r4b block A: 5.87 ms of an 11 ms 1 MiB GET at
+        // c1); the region is checked against the length the worker confirms, before any byte
+        let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p).filter(|_| get) {
+            None => None,
+            Some(t) => {
+                let Some(w) = self.direct.clone() else {
+                    return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
+                };
+                let d = nv_stx_transport::cuobject::Descriptor::parse(t)
+                    .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
+                Some((w, d))
+            }
+        };
         // S4.6 slice 2 (XO): in an Enabled or Suspended bucket the current version may be a delete marker, whose GET is
         // 404 with `x-amz-delete-marker: true`; storage answers a marker exactly as an absent key (SEAM-20 INV-ERR-06),
         // so the lb resolves first there (one C2 read, versioned buckets only) and `resolve_current` refuses a marker. A
@@ -1113,7 +1130,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-07 INV-S3-32: a GET of `versionId=null` (or of a named version) takes the resolved path below, never this
         // unresolved one (`unresolved_if_match` is `None` unless the selector is `Current`): CP-019 names the generation,
         // which the capability binds before any read
-        if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
+        if let (true, Some(if_match)) = (get, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
@@ -1152,6 +1169,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             let adapter = &self.adapter;
             let request_id = &r.header.request_id;
             let close = r.close;
+            // S5.13: a cuObject GET's region, checked in `render`; `short` records that it was too small
+            let region = direct.as_ref().map(|(_, d)| d.clone());
+            let mut short = false;
             // the head the worker confirms is the one rendered: its generation, length, ETag, type, time, version
             // and the bytes it serves (SEAM-08 HeadConfirm 3-8), so headers and body come from one snapshot
             let mut render = |hc: &px::HeadConfirm| -> Option<Vec<u8>> {
@@ -1159,6 +1179,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .served
                     .map_or((0, hc.length), |s| (s.start, s.end_exclusive));
                 let len = end.checked_sub(first)?;
+                // S5.13 (SEAM-07 §3.20 "Ranges"): the bytes served must fit the client's region, else 416 before any
+                // byte is written there (the stream is refused at `Accepted`)
+                if region.as_ref().is_some_and(|d| !d.holds(0, len)) {
+                    short = true;
+                    return None;
+                }
                 // a commit time ResolveRead would refuse to answer (ERR_INTERNAL) is never rendered either
                 if hc.last_modified_ms == 0 {
                     return None;
@@ -1196,24 +1222,53 @@ impl<C: MonotonicClock> Pipeline<C> {
                 if !(200..300).contains(&head.status) {
                     return None;
                 }
-                let framed = super::render::frame(&head, true, close);
+                // a cuObject GET's head reaches the client only after its last RDMA write (`direct_reply`)
+                let framed = if region.is_some() {
+                    Vec::new()
+                } else {
+                    super::render::frame(&head, true, close)
+                };
                 rendered = Some((head, len));
                 Some(framed)
             };
             let emit_at = Instant::now();
-            let mut out = GetOut::pending(body);
-            let result = exec
-                .get_unresolved(&eh, parts, target, &mut render, &mut out)
-                .await;
-            let started = out.started();
-            return match (result, rendered) {
-                (Ok(()), Some((head, len))) => {
-                    self.stage.meters.emit.record(len, emit_at.elapsed());
-                    Ok(Relayed::Streamed {
-                        head,
-                        aborted: None,
-                    })
+            let (result, started, written) = match direct {
+                None => {
+                    let mut out = GetOut::pending(&mut *body);
+                    let result = exec
+                        .get_unresolved(&eh, parts, target, &mut render, &mut out)
+                        .await;
+                    (result, out.started(), None)
                 }
+                // nothing of a cuObject GET is on the connection before its reply, so any failure still renders
+                Some((writer, region)) => {
+                    let mut sink = super::direct::DirectSink::new(writer, region);
+                    let mut out = GetOut::pending(&mut sink);
+                    let result = exec
+                        .get_unresolved(&eh, parts, target, &mut render, &mut out)
+                        .await;
+                    drop(out);
+                    (result, false, Some(sink.written()))
+                }
+            };
+            if short {
+                return Err(code(dm::DM_RANGE_INVALID));
+            }
+            return match (result, rendered) {
+                (Ok(()), Some((head, len))) => match written {
+                    None => {
+                        self.stage.meters.emit.record(len, emit_at.elapsed());
+                        Ok(Relayed::Streamed {
+                            head,
+                            aborted: None,
+                            client_gone: false,
+                        })
+                    }
+                    Some(written) if written == len => {
+                        direct_reply(head, written, r.close, body).await
+                    }
+                    Some(_) => Err(code(err::ERR_INTERNAL)),
+                },
                 (Ok(()), None) => Err(code(err::ERR_INTERNAL)),
                 // nothing on the connection yet: the worker's refusal renders as a resolved GET's would (a miss and a
                 // current delete marker are the one concealed NoSuchKey, IO_NOT_FOUND; 412; 416; 403 unreleased)
@@ -1228,37 +1283,22 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Err(exec_err(ExecFail { code: c, ..e }))
                 }
                 (Err(e), rendered) => {
-                    tracing::warn!(
-                        err.code = e.code.name(),
-                        rule = e.rule,
-                        "a streamed GET stopped after its head; the connection is aborted"
-                    );
+                    let client_gone = log_stopped_after_head(&crate::status_count::COUNTS, &e);
                     let Some((head, _)) = rendered else {
                         return Err(code(err::ERR_INTERNAL));
                     };
                     Ok(Relayed::Streamed {
                         head,
                         aborted: Some(e.code),
+                        client_gone,
                     })
                 }
             };
         }
         if get {
-            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
-            // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): CP-021 admitted the token only signed and only with a
-            // provider (`with_cuobject_get`); the descriptor is parsed before any read, and a malformed one, or one
-            // with no provider, never reaches a transfer
-            let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p) {
-                None => None,
-                Some(t) => {
-                    let Some(w) = self.direct.clone() else {
-                        return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
-                    };
-                    let d = nv_stx_transport::cuobject::Descriptor::parse(t)
-                        .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
-                    Some((w, d))
-                }
-            };
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists. A cuObject GET comes here
+            // only with a named version, an If-Match the wire cannot carry, or a holder's plan (E4b); its descriptor
+            // was parsed above
             // E4b: the plan the session was routed by, when there is one (never a second snapshot)
             let plan = match r.resolved {
                 Some(Ok(plan)) => plan.clone(),
@@ -1355,19 +1395,17 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Ok(Relayed::Streamed {
                         head: rendered,
                         aborted: None,
+                        client_gone: false,
                     })
                 }
                 // nothing on the connection yet: the error renders as before streaming
                 Err(e) if !out.started() => Err(exec_err(e)),
                 Err(e) => {
-                    tracing::warn!(
-                        err.code = e.code.name(),
-                        rule = e.rule,
-                        "a streamed GET stopped after its head; the connection is aborted"
-                    );
+                    let client_gone = log_stopped_after_head(&crate::status_count::COUNTS, &e);
                     Ok(Relayed::Streamed {
                         head: rendered,
                         aborted: Some(e.code),
+                        client_gone,
                     })
                 }
             };
@@ -1799,7 +1837,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
         std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
         nv_stx_transport::cuobject::Descriptor,
     ),
-    mut rendered: S3Response,
+    rendered: S3Response,
     close: bool,
     body: &mut W,
 ) -> Result<Relayed, S3Error> {
@@ -1820,6 +1858,17 @@ async fn direct_get<W: AsyncWrite + Unpin>(
     if sink.written() != read.len {
         return Err(code(err::ERR_INTERNAL));
     }
+    direct_reply(rendered, sink.written(), close, body).await
+}
+
+/// A cuObject GET's reply once its `written` bytes are in the client's region (WP RDMA R1): the rendered head with
+/// `Content-Length: 0` and `x-amz-rdma-reply`, and no body on the connection.
+async fn direct_reply<W: AsyncWrite + Unpin>(
+    mut rendered: S3Response,
+    written: u64,
+    close: bool,
+    body: &mut W,
+) -> Result<Relayed, S3Error> {
     for (name, value) in &mut rendered.headers {
         if name.eq_ignore_ascii_case("Content-Length") {
             *value = "0".to_owned();
@@ -1827,7 +1876,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
     }
     rendered
         .headers
-        .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
+        .push(("x-amz-rdma-reply", super::direct::reply(written)));
     let framed = super::render::frame(&rendered, true, close);
     // R4: the reply after the last RDMA write is the child span `lb.reply_head` (bed_spans)
     let timer = crate::spans::Timer::start();
@@ -1837,6 +1886,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
     Ok(Relayed::Streamed {
         head: rendered,
         aborted: None,
+        client_gone: false,
     })
 }
 
@@ -1939,6 +1989,75 @@ pub(super) fn declared_len(
             .ok_or_else(|| code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
         (_, Framing::Length(n)) => Ok(n),
         _ => Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
+    }
+}
+
+/// The message of a streamed GET that stopped after its head (the connection is then aborted).
+const STOPPED_AFTER_HEAD: &str = "a streamed GET stopped after its head; the connection is aborted";
+
+/// Logs a streamed GET that stopped after its head. A client that ended its connection during the body
+/// ([`CLIENT_GONE`]: DLIO drops its prefetched GETs at an epoch end) is not a server fault: INFO, counted in `counts`'
+/// `client_aborts` so the status summary line still shows the number (XO, 12 November 2026). Any other stop (storage's
+/// side lost, a client that stalled past the idle bound) stays a WARN. Returns whether it was a client abort.
+fn log_stopped_after_head(counts: &crate::status_count::StatusCounts, e: &ExecFail) -> bool {
+    let client_gone = e.code == err::ERR_TRANSPORT_LOST && e.rule == CLIENT_GONE;
+    if client_gone {
+        counts.note_client_abort();
+        tracing::info!(
+            err.code = e.code.name(),
+            rule = e.rule,
+            "{STOPPED_AFTER_HEAD}"
+        );
+    } else {
+        tracing::warn!(
+            err.code = e.code.name(),
+            rule = e.rule,
+            "{STOPPED_AFTER_HEAD}"
+        );
+    }
+    client_gone
+}
+
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+mod stopped_after_head_tests {
+    use super::*;
+    use crate::log::capture::{logged, one_record};
+    use crate::status_count::StatusCounts;
+
+    fn level_of(counts: &StatusCounts, e: &ExecFail) -> serde_json::Value {
+        let (_, lines) = logged(|| log_stopped_after_head(counts, e));
+        one_record(&lines, STOPPED_AFTER_HEAD)["sev"].clone()
+    }
+
+    /// ALLOW: a client that ended its connection during the body is logged at INFO and counted as a client abort.
+    /// DENY: storage's side lost (same code, another rule) and a client stalled past the idle bound stay WARN and are
+    /// not counted.
+    #[test]
+    fn a_client_abort_is_info_and_counted_and_any_other_stop_stays_a_warn() {
+        let counts = StatusCounts::new();
+        let gone = ExecFail {
+            code: err::ERR_TRANSPORT_LOST,
+            rule: CLIENT_GONE,
+        };
+        assert_eq!(level_of(&counts, &gone), "INFO");
+        assert_eq!(counts.snapshot().client_aborts, 1);
+        for other in [
+            ExecFail {
+                code: err::ERR_TRANSPORT_LOST,
+                rule: "storage's session ended during the GET",
+            },
+            ExecFail {
+                code: err::ERR_DEADLINE_EXCEEDED,
+                rule: "the client took no GET body bytes within the idle bound",
+            },
+        ] {
+            assert_eq!(level_of(&counts, &other), "WARN", "{}", other.rule);
+        }
+        assert_eq!(
+            counts.snapshot().client_aborts,
+            1,
+            "only the client abort counts"
+        );
     }
 }
 

@@ -157,6 +157,10 @@ pub(crate) mod destination_grant;
 // Slice 1 of SEAM-21: the bucket-limits read and write's change and answers (owner-only bucket-admin ops 63/64)
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod bucket_limits;
+// S4.7 (WP-D3-07 task 2): the namespace identity-mapping operations after admission (SEAM-08 tag 12, CP-019's
+// identity_admin)
+#[cfg(feature = "data-path")]
+pub(crate) mod identity_mapping;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
 #[cfg(feature = "data-path")]
 pub(crate) mod spans;
@@ -184,6 +188,9 @@ pub(crate) mod part_ready;
 pub(crate) mod reclaim;
 #[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// S4.12 slice 1: a PUT's EC plan (`ec_layout`) over the node's pools, and its stripe sizing
+#[cfg(feature = "data-path")]
+pub(crate) mod ec;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;

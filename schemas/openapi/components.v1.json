@@ -247,6 +247,36 @@
           }
         }
       },
+      "IndexList": {
+        "type": "object",
+        "description": "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes (ADMIN B/metadata-indexes, S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
+        "required": ["indexes"],
+        "properties": {
+          "indexes": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "required": ["field", "state", "definition_generation", "required", "watermark"],
+              "properties": {
+                "field": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "state": { "type": "string", "enum": ["building", "ready", "failed", "dropping"] },
+                "definition_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "required": { "type": "boolean" },
+                "watermark": {
+                  "type": ["object", "null"],
+                  "description": "Where the index is complete up to: every committed change up to the outbox position frontier (the last commit order per partition), as of the metadata timestamp snapshot_ts. Never null when state is ready",
+                  "required": ["snapshot_ts", "frontier"],
+                  "properties": {
+                    "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "frontier": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "LoginResponse": {
         "type": "object",
         "additionalProperties": false,
@@ -413,7 +443,7 @@
         "required": ["id", "kind", "state", "target", "origin", "cancellable", "development_epoch", "accepted_at", "result_links"],
         "properties": {
           "id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-          "kind": { "type": "string", "enum": ["upload_complete", "plugin_installation"] },
+          "kind": { "type": "string", "enum": ["upload_complete", "plugin_installation", "service_upgrade"] },
           "state": { "type": "string", "enum": ["queued", "running", "cancelling", "awaiting_reconciliation", "succeeded", "failed", "cancelled"] },
           "target": {
             "type": "object",
@@ -1218,6 +1248,175 @@
           "state": { "type": "string", "description": "the snake_case operation state" }
         }
       },
+      "RecoveryProvidersSection": {
+        "description": "The installed providers, as GET /v1/recovery/evidence and POST /v1/recovery/resume report them",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["available", "value"],
+            "properties": {
+              "available": { "type": "boolean", "enum": [true] },
+              "value": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["providers", "installations"],
+                "properties": {
+                  "providers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["name", "release", "state"],
+                      "properties": {
+                        "name": { "type": "string", "description": "the SEAM-19 §3.2 service name, nv-stx-provider@<instance>" },
+                        "release": { "type": ["string", "null"], "description": "the artifact digest of the instance's latest installation record; null while it has none" },
+                        "state": { "type": "string", "enum": ["running", "unavailable", "not_installed"] }
+                      }
+                    }
+                  },
+                  "installations": {
+                    "type": "array",
+                    "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["installation_id", "instance", "artifact_digest", "generation", "state", "dep_code"],
+                      "properties": {
+                        "installation_id": { "type": "string" },
+                        "instance": { "type": "string", "description": "a SEAM-19 HOSTABLE_PROVIDERS instance" },
+                        "artifact_digest": { "type": "string" },
+                        "generation": { "type": "string", "description": "a decimal string" },
+                        "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+                        "dep_code": { "type": ["string", "null"], "description": "the registered code of a failed installation; null otherwise" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+        ]
+      },
+      "RecoveryResumed": {
+        "type": "object",
+        "description": "Written after the resume's audit record (kind 0x0007000F) is durable. No key bytes, token or nonce.",
+        "additionalProperties": false,
+        "required": ["node_id", "resumed_at", "reconcile_requested", "providers", "readiness"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "resumed_at": { "type": "string", "format": "date-time" },
+          "reconcile_requested": { "type": "boolean", "description": "the provider ticker was asked to recompute the run set from the journal; false when the agent has no provider set or packages store" },
+          "providers": { "$ref": "#/components/schemas/RecoveryProvidersSection" },
+          "readiness": { "type": "object", "description": "The GET /v1/readiness body, re-evaluated after the resume" }
+        }
+      },
+      "RecoveryBundleImport": {
+        "type": "object",
+        "description": "The bundle to verify: a digest the §3.14.2 uploads staged (a profile, or any other artifact alone).",
+        "additionalProperties": false,
+        "required": ["staged_artifact_digest"],
+        "properties": {
+          "staged_artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "RecoveryBundleVerdict": {
+        "type": "object",
+        "description": "One artifact of a bundle. kind, name and version are the staged record's, or the pin's when nothing is staged at the digest.",
+        "additionalProperties": false,
+        "required": ["artifact_digest", "kind", "name", "version", "verdict"],
+        "properties": {
+          "artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "kind": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "type": "string", "description": "empty when nothing is staged at the digest" },
+          "verdict": {
+            "type": "string",
+            "enum": ["staged", "not_staged", "dev_only_ineligible", "untrusted", "manifest_unreadable", "pin_mismatch"],
+            "description": "staged: served, eligible at the node's mode and epoch now, its kept manifest matching its digest and (when signed) a signer the trust policy in force still admits for its kind, unrevoked; otherwise the first check that failed"
+          }
+        }
+      },
+      "RecoveryBundleImported": {
+        "type": "object",
+        "description": "Written after the verdict's audit record is durable. Nothing is installed, activated, staged or removed.",
+        "additionalProperties": false,
+        "required": ["node_id", "checked_at", "bundle", "members", "importable"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "checked_at": { "type": "string", "format": "date-time" },
+          "bundle": { "$ref": "#/components/schemas/RecoveryBundleVerdict" },
+          "members": {
+            "type": "array",
+            "description": "a profile's pins, in manifest order; empty for any other kind",
+            "items": { "$ref": "#/components/schemas/RecoveryBundleVerdict" }
+          },
+          "importable": { "type": "boolean", "description": "true exactly when the bundle and every member are staged" }
+        }
+      },
+      "RecoveryJournalRebuild": {
+        "type": "object",
+        "description": "apply false reports what a rebuild would keep and cut (Phase A only, nothing written); apply true rebuilds a journal that is read-only after an I/O error in place.",
+        "additionalProperties": false,
+        "required": ["apply"],
+        "properties": {
+          "apply": { "type": "boolean" }
+        }
+      },
+      "RecoveryJournalRebuildReport": {
+        "type": "object",
+        "description": "Written after the rebuild's audit record (kind 0x00070010) is durable when one ran. A restart of nv-stx-agent is the documented first remedy; this route is the in-place alternative. No key bytes, token, nonce or file path.",
+        "additionalProperties": false,
+        "required": ["node_id", "checked_at", "applied", "outcome", "reason", "journal", "dropped", "preserved", "remedy"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "checked_at": { "type": "string", "format": "date-time" },
+          "applied": { "type": "boolean", "description": "this request rebuilt the journal" },
+          "outcome": { "type": "string", "enum": ["not_needed", "rebuildable", "rebuilt", "not_rebuildable"] },
+          "reason": {
+            "type": ["string", "null"],
+            "description": "set exactly when outcome is not_needed or not_rebuildable: journal_writable, damaged, unacknowledged_frames_durable, compaction_pending, audit_floor or unreadable"
+          },
+          "journal": {
+            "type": "object",
+            "description": "after the rebuild when one ran, else now",
+            "additionalProperties": false,
+            "required": ["writable", "read_only_reason", "open_rule", "snapshot_seq", "last_seq", "records"],
+            "properties": {
+              "writable": { "type": "boolean" },
+              "read_only_reason": { "type": ["string", "null"], "description": "null while writable" },
+              "open_rule": { "type": ["string", "null"], "description": "the open rule Phase A picked (0, 1, 1b, 2, 3, 4 or 5); null when the files were not read" },
+              "snapshot_seq": { "type": "string", "description": "a decimal string; 0 without a snapshot" },
+              "last_seq": { "type": "string", "description": "a decimal string: the last acknowledged seq" },
+              "records": { "type": "string", "description": "a decimal string: the acknowledged frames kept" }
+            }
+          },
+          "dropped": {
+            "type": "object",
+            "description": "what the rebuild cuts (dry run) or cut (apply): never an acknowledged frame",
+            "additionalProperties": false,
+            "required": ["truncated_bytes", "unacknowledged_frames", "temporary_files"],
+            "properties": {
+              "truncated_bytes": { "type": "string", "description": "a decimal string: the unacknowledged tail cut back to the last acknowledged frame boundary" },
+              "unacknowledged_frames": { "type": "string", "description": "a decimal string: the whole frames that tail holds" },
+              "temporary_files": { "type": "string", "description": "a decimal string: temporary files of a failed segment roll" }
+            }
+          },
+          "preserved": {
+            "type": "object",
+            "description": "never changed by a rebuild",
+            "additionalProperties": false,
+            "required": ["node_id", "floors_seq", "recovery_policy_generation"],
+            "properties": {
+              "node_id": { "type": "string" },
+              "floors_seq": { "type": ["string", "null"], "description": "the seq of the last 0x8013 frame; null before activation" },
+              "recovery_policy_generation": { "type": ["string", "null"], "description": "null when no policy is set" }
+            }
+          },
+          "remedy": { "type": "string", "description": "A restart of nv-stx-agent is the documented first remedy for a read-only host journal; this route is the in-place alternative." }
+        }
+      },
       "RecoveryEvidence": {
         "type": "object",
         "description": "Each section is {available: true, value} when its source was read, else {available: false, reason}; never empty or missing, and the route answers 200 when some sources fail. No section carries key bytes, a token, a nonce, a seal or a file path.",
@@ -1333,56 +1532,7 @@
               { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
             ]
           },
-          "providers": {
-            "oneOf": [
-              {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["available", "value"],
-                "properties": {
-                  "available": { "type": "boolean", "enum": [true] },
-                  "value": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["providers", "installations"],
-                    "properties": {
-                      "providers": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "additionalProperties": false,
-                          "required": ["name", "release", "state"],
-                          "properties": {
-                            "name": { "type": "string", "description": "the SEAM-19 §3.2 service name, nv-stx-provider@<instance>" },
-                            "release": { "type": ["string", "null"], "description": "the artifact digest of the instance's latest installation record; null while it has none" },
-                            "state": { "type": "string", "enum": ["running", "unavailable", "not_installed"] }
-                          }
-                        }
-                      },
-                      "installations": {
-                        "type": "array",
-                        "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
-                        "items": {
-                          "type": "object",
-                          "additionalProperties": false,
-                          "required": ["installation_id", "instance", "artifact_digest", "generation", "state", "dep_code"],
-                          "properties": {
-                            "installation_id": { "type": "string" },
-                            "instance": { "type": "string", "description": "a SEAM-19 HOSTABLE_PROVIDERS instance" },
-                            "artifact_digest": { "type": "string" },
-                            "generation": { "type": "string", "description": "a decimal string" },
-                            "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
-                            "dep_code": { "type": ["string", "null"], "description": "the registered code of a failed installation; null otherwise" }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
-            ]
-          },
+          "providers": { "$ref": "#/components/schemas/RecoveryProvidersSection" },
           "pending_operations": {
             "oneOf": [
               {
@@ -1724,7 +1874,26 @@
                 "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
                 "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
                 "audit_ack": { "type": "string", "enum": ["durable", "none"] },
-                "audit_copy": { "enum": ["unavailable", null] }
+                "audit_copy": { "enum": ["unavailable", null] },
+                "export": {
+                  "type": "object",
+                  "description": "S4.22 S2b-2, GET only: what the export provider last reported for this sink at the stored generation (absent while it reported nothing for it). Display data: it never changes the configuration, its revision or PUT's answer",
+                  "required": ["exported_batches", "failed_batches", "last_success", "state", "backlog_bytes", "dropped", "next_retry"],
+                  "properties": {
+                    "exported_batches": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "failed_batches": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "last_success": { "type": ["string", "null"], "format": "date-time" },
+                    "state": { "type": "string", "enum": ["ok", "backing_off"], "description": "S4.22 S3: backing_off while the last attempt failed retryably (SEAM-18 §3.29: 1 s to 5 min, jittered)" },
+                    "backlog_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "S4.22 S3: this sink's batches waiting in the provider's spool (64 MiB per node, metrics only)" },
+                    "dropped": {
+                      "type": "object",
+                      "description": "S4.22 S3: batches the full spool dropped, oldest first, per plane (only metrics is spooled)",
+                      "propertyNames": { "enum": ["logs", "metrics", "traces"] },
+                      "additionalProperties": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                    },
+                    "next_retry": { "type": ["string", "null"], "format": "date-time", "description": "S4.22 S3: while backing off, when the next attempt is due; null otherwise" }
+                  }
+                }
               }
             }
           }
@@ -1808,6 +1977,40 @@
           "from_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
           "to_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
           "loaded_digest_after_restart": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "failure": { "$ref": "#/components/schemas/Problem" },
+          "signature_status": { "type": "string" },
+          "provenance_status": { "type": "string" }
+        }
+      },
+      "ServiceUpgradePlanRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/service-upgrades (SEAM-17 §3.12; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradePlanRequest`. Both members are required. artifact_kind is a SEAM-02 ArtifactKind, and only native-dependency is served (SEAM-19 joint ruling of 12 November 2026)",
+        "required": ["artifact_kind", "staged_artifact_digest"],
+        "properties": {
+          "artifact_kind": { "type": "string", "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "profile"] },
+          "staged_artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" }
+        }
+      },
+      "ServiceUpgradeView": {
+        "type": "object",
+        "description": "A native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): nv-stx-mgmt-api `service_upgrade::ServiceUpgradeView`, ResourceMeta flattened in (kind service_upgrade, lifecycle_state = state), the projection of its 0x0040 service_upgrade operation. installed_path is present exactly in installed, failure exactly in failed; there is no activated state",
+        "required": ["id", "kind", "parents", "authority_scope", "authority_id", "revision", "lifecycle_state", "created_at", "updated_at", "links", "permitted_actions", "upgrade_id", "request", "state", "release", "signature_status", "provenance_status"],
+        "properties": {
+          "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
+          "request": { "$ref": "#/components/schemas/ServiceUpgradePlanRequest" },
+          "state": { "type": "string", "enum": ["planned", "installing", "installed", "failed"] },
+          "release": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "release_id", "artifact_digest"],
+            "properties": {
+              "name": { "type": "string" },
+              "release_id": { "type": "string" },
+              "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" }
+            }
+          },
+          "installed_path": { "type": "string" },
           "failure": { "$ref": "#/components/schemas/Problem" },
           "signature_status": { "type": "string" },
           "provenance_status": { "type": "string" }

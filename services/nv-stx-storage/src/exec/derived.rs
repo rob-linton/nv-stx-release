@@ -444,7 +444,7 @@ impl DerivedSink {
         };
         let ready = ingest_derived(
             &ctx,
-            &*data.pool,
+            &*data.drives,
             store_scope,
             &put,
             &self.limits,
@@ -497,6 +497,11 @@ impl DerivedSink {
         let req = PublishRequest {
             ctx: &ctx,
             put: &put,
+            // S4.6 OL2 2d, the publication's G11: a derived output is judged in its transaction like a PUT, with no
+            // qualified time, so a bucket default retention rule refuses it (fail closed), never publishing it unprotected
+            retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
+                None,
+            ),
             verdict: &verdict,
             commit_id,
             manifest_id,
@@ -524,6 +529,7 @@ impl DerivedSink {
             // S4.6 slice 3: a derived output presents no writer-lock token, so it publishes under NoWriterLock and a
             // client's held lock on the destination key refuses it
             writer: None,
+            ec: None,
             // S6.25 item 1(b): the metering of a derived output is not wired (the metered transitions are the PUT's
             // only, as `metering_at_start` says), so it writes no metering.evidence event, as before the switch
             metering_event_id: None,

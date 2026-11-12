@@ -358,10 +358,16 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
         op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
         op::PUT_BUCKET_VERSIONING => "s3:PutBucketVersioning",
+        op::PUT_OBJECT_LOCK_CONFIGURATION => "s3:PutBucketObjectLockConfiguration",
+        op::GET_OBJECT_LOCK_CONFIGURATION => "s3:GetBucketObjectLockConfiguration",
         op::CREATE_DESTINATION_GRANT => "nvstx:CreateDestinationGrant",
         op::REVOKE_DESTINATION_GRANT => "nvstx:RevokeDestinationGrant",
         op::GET_BUCKET_LIMITS => "nvstx:GetBucketLimits",
         op::PUT_BUCKET_LIMITS => "nvstx:PutBucketLimits",
+        op::PUT_IDENTITY_MAPPING => "nvstx:PutIdentityMapping",
+        op::GET_IDENTITY_MAPPING => "nvstx:GetIdentityMapping",
+        op::DELETE_IDENTITY_MAPPING => "nvstx:DeleteIdentityMapping",
+        op::LIST_IDENTITY_MAPPINGS => "nvstx:ListIdentityMappings",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -3104,6 +3110,118 @@ fn ct_auz_68_a_namespace_acceptance_issues_only_for_its_own_action() {
     assert!(issue_create(&bucket_ctx, &create_bucket, &authority(NS), holder()).is_ok());
 }
 
+/// S4.7 (WP-D3-07 task 2): the four identity-mapping operations. PRESERVE: each kernel code is SEAM-07's (65-68,
+/// `S3OperationId` through the dev-dependency), and the token issued from a kernel-minted namespace context (no bucket,
+/// no object, no name) equals the independent reference (`token-kcap-identity-*`, target tag 4).
+#[test]
+fn ct_auz_68_identity_mapping_tokens_equal_the_independent_reference() {
+    for (operation, s3, name) in [
+        (
+            op::PUT_IDENTITY_MAPPING,
+            S3OperationId::PutIdentityMapping,
+            "put",
+        ),
+        (
+            op::GET_IDENTITY_MAPPING,
+            S3OperationId::GetIdentityMapping,
+            "get",
+        ),
+        (
+            op::DELETE_IDENTITY_MAPPING,
+            S3OperationId::DeleteIdentityMapping,
+            "delete",
+        ),
+        (
+            op::LIST_IDENTITY_MAPPINGS,
+            S3OperationId::ListIdentityMappings,
+            "list",
+        ),
+    ] {
+        assert_eq!(operation.0, s3.code(), "{name}");
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, false);
+        let acc = accepted_for(&ctx, &ns_guards());
+        let t = issue_principal(&ctx, &acc, &authority(NS), b"").unwrap();
+        assert_eq!(
+            t.token(),
+            vector(&format!("token-kcap-identity-{name}")),
+            "{name}"
+        );
+    }
+}
+
+/// S4.7, DENY against the PRESERVE above (same fixtures): a request carrying a name, a context naming a bucket, `Write`
+/// access, another namespace's authority, and an acceptance for any other namespace action (another identity-mapping
+/// operation, CreateTenantPrincipal, CreateBucket), in both directions. Nothing is minted for any.
+#[test]
+fn ct_auz_68_identity_mapping_refuses_what_is_not_its_own_namespace_operation() {
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    let ops = [
+        (op::PUT_IDENTITY_MAPPING, "nvstx:PutIdentityMapping"),
+        (op::GET_IDENTITY_MAPPING, "nvstx:GetIdentityMapping"),
+        (op::DELETE_IDENTITY_MAPPING, "nvstx:DeleteIdentityMapping"),
+        (op::LIST_IDENTITY_MAPPINGS, "nvstx:ListIdentityMappings"),
+        (op::CREATE_PRINCIPAL, "nvstx:CreateTenantPrincipal"),
+        (op::CREATE_BUCKET, "s3:CreateBucket"),
+    ];
+    for (operation, own) in ops.iter().take(4).copied() {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, false);
+        let acc = accepted_for(&ctx, &ns_guards());
+        refuse(
+            issue_principal(&ctx, &acc, &authority(NS), b"a-name"),
+            "a request carrying a name",
+        );
+        let bucketed = create_ctx(NS, operation, AccessClass::Admin, true);
+        refuse(
+            issue_principal(
+                &bucketed,
+                &accepted_for(&bucketed, &ns_guards()),
+                &authority(NS),
+                b"",
+            ),
+            "a context naming a bucket",
+        );
+        let write = create_ctx(NS, operation, AccessClass::Write, false);
+        refuse(
+            issue_principal(
+                &write,
+                &accepted_for(&write, &ns_guards()),
+                &authority(NS),
+                b"",
+            ),
+            "Write access",
+        );
+        refuse(
+            issue_principal(&ctx, &acc, &authority(OTHER_NS), b""),
+            "another namespace's authority",
+        );
+        let as_action = |c: &RequestContext, action: &str| {
+            AcceptedDecision::for_test(
+                ns_guards(),
+                c.principal().principal,
+                ns(NS),
+                target_digest(&ns(NS), &AuthzTarget::Namespace),
+                action.parse().unwrap(),
+            )
+        };
+        for (other_op, other) in ops.iter().copied().filter(|(o, _)| *o != operation) {
+            refuse(
+                issue_principal(&ctx, &as_action(&ctx, other), &authority(NS), b""),
+                &format!("an {other} acceptance for a {own} context"),
+            );
+            // and the reverse: this operation's acceptance never issues the other's token
+            let other_ctx = create_ctx(NS, other_op, AccessClass::Admin, false);
+            refuse(
+                issue_principal(&other_ctx, &as_action(&other_ctx, own), &authority(NS), b""),
+                &format!("a {own} acceptance for an {other} context"),
+            );
+        }
+        // the paired PRESERVE on the same fixture
+        assert!(issue_principal(&ctx, &as_action(&ctx, own), &authority(NS), b"").is_ok());
+    }
+}
+
 /// #1020 review M1, the bucket target (PR-B2 review MED-1), CT-AUZ-68: DeleteBucket, PutBucketPolicy and
 /// DeleteBucketPolicy all act on the bucket, so their acceptances have equal target digests. DENY: for each of the
 /// three contexts, an acceptance for either of the other two actions is refused. ALLOW on the same fixture: the
@@ -3116,6 +3234,15 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
         // S4.6 slice 1: the versioning write acts on the bucket too
         (op::PUT_BUCKET_VERSIONING, "s3:PutBucketVersioning"),
+        // S4.6 Object Lock slice 2: the configuration's write and read act on the bucket too
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION,
+            "s3:PutBucketObjectLockConfiguration",
+        ),
+        (
+            op::GET_OBJECT_LOCK_CONFIGURATION,
+            "s3:GetBucketObjectLockConfiguration",
+        ),
         // WP-D2-05 task 2 PR-2: so do the two destination-grant writes, so neither acceptance issues for the other
         (op::CREATE_DESTINATION_GRANT, "nvstx:CreateDestinationGrant"),
         (op::REVOKE_DESTINATION_GRANT, "nvstx:RevokeDestinationGrant"),
@@ -3421,6 +3548,66 @@ fn ct_auz_68_bucket_limits_issue_only_on_their_bucket() {
             );
         }
         // the paired PRESERVE on the same fixture
+        let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
+        assert!(!t.token().is_empty());
+    }
+}
+
+/// S4.6 Object Lock slice 2 step 2c, CT-AUZ-68: the kernel's Object Lock configuration codes are SEAM-07's 40 and 41
+/// (`S3OperationId` through the dev-dependency) and nv-stx-metadata's `BucketAdmin` operations. ALLOW: each issues a
+/// kind 13 token on the bucket target from a context naming its bucket, with its own acceptance. DENY, on the same
+/// fixtures: a context naming no bucket, a request carrying a name, and Write access instead of Admin.
+#[test]
+fn ct_auz_68_object_lock_configuration_issues_only_on_its_bucket() {
+    use nv_stx_metadata::authority::{
+        OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_OBJECT_LOCK_CONFIGURATION,
+    };
+    assert_eq!(
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION.0,
+            op::GET_OBJECT_LOCK_CONFIGURATION.0
+        ),
+        (
+            S3OperationId::PutObjectLockConfiguration.code(),
+            S3OperationId::GetObjectLockConfiguration.code()
+        )
+    );
+    assert_eq!(
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION,
+            op::GET_OBJECT_LOCK_CONFIGURATION
+        ),
+        (
+            OP_PUT_OBJECT_LOCK_CONFIGURATION,
+            OP_GET_OBJECT_LOCK_CONFIGURATION
+        )
+    );
+    assert_eq!(op::PUT_OBJECT_LOCK_CONFIGURATION.0, 40);
+    assert_eq!(op::GET_OBJECT_LOCK_CONFIGURATION.0, 41);
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    for operation in [
+        op::PUT_OBJECT_LOCK_CONFIGURATION,
+        op::GET_OBJECT_LOCK_CONFIGURATION,
+    ] {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)));
+        let acc = accepted_for(&ctx, &guards());
+        let unbucketed = create_ctx(NS, operation, AccessClass::Admin, false);
+        refuse(
+            issue_delete(&unbucketed, &accepted_for(&unbucketed, &ns_guards()), b""),
+            "an Object Lock configuration context naming no bucket",
+        );
+        refuse(
+            issue_delete(&ctx, &acc, b"new-bucket"),
+            "an Object Lock configuration request carrying a name",
+        );
+        let write = create_ctx(NS, operation, AccessClass::Write, true);
+        refuse(
+            issue_delete(&write, &accepted_for(&write, &guards()), b""),
+            "Write access instead of Admin",
+        );
         let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
         assert!(!t.token().is_empty());
     }

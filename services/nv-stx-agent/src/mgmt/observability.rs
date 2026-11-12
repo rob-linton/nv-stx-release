@@ -217,7 +217,9 @@ pub(crate) fn get_route(target: &str, session: &VerifiedSession, host: &ClaimHos
     let Some(store) = host.observability.as_deref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let (view, tag) = store.view(provider_view(host));
+    // S4.22 S2b-2: the export provider's last report is display data; it never changes the entity tag
+    let report = host.cp006_export.get();
+    let (view, tag) = store.view(provider_view(host), report.as_ref());
     match serde_json::to_vec(&view) {
         Ok(b) => Answer::Tagged(200, b, tag),
         Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),

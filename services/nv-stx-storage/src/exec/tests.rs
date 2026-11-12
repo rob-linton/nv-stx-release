@@ -3444,6 +3444,7 @@ mod bed_view {
             bucket_policy_generation: 1,
             state: state as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         }
     }
 
@@ -3465,6 +3466,87 @@ mod bed_view {
             storage_format: StorageFormatVersion(1),
             namespace_epoch: NamespaceEpoch::new(1).unwrap(),
         }
+    }
+
+    /// [`store`] with A's bucket's field 64 set to `field64`.
+    fn store_with_lock(field64: Vec<u8>) -> MemPolicyStore {
+        let mut m = store(BucketState::Active);
+        let key = BucketRecordKey {
+            bucket: tid(BUCKET),
+        }
+        .encode_in(&ns(A))
+        .unwrap();
+        let record = BucketRecord {
+            provider_attachment: field64,
+            ..bucket_record(BucketState::Active)
+        };
+        m.insert(key.clone(), encode_owned(&ns(A), &key, &record).unwrap());
+        m
+    }
+
+    /// S4.6 Object Lock slice 2 step 2d, W1 (owner ruling nv-stx-8c 7(i) and 8), over real CP-019 reads of 0x03 in the
+    /// Dispatch's view (storage's own read; the lb never sees field 64). The view carries the bucket's field 64 exactly.
+    /// DENY: a lock-enabled bucket with a default rule refuses the PUT at admission, before `Accepted` (so nothing is
+    /// staged): `LK_TIME_UNQUALIFIED` with the reference provider installed (no build has qualified time); with no
+    /// provider (or one not owning the attachment) fail closed, `ERR_FEATURE_NOT_INSTALLED`, never "no lock". ALLOW
+    /// (7(v)): an unlocked bucket is admitted with or without a provider; with the provider, a lock-enabled bucket with
+    /// no rule is admitted.
+    #[test]
+    fn put_admission_refuses_a_default_rule_without_qualified_time() {
+        use crate::exec::versioning::{admit_put_retention, object_policy};
+        use nv_stx_object_io::pipeline::versioning::{
+            DefaultRetention, LockConfig, RetentionMode, RetentionPeriod, with_lock_config,
+        };
+        let fx = fixture();
+        // PRESERVE: unlocked, with and without a provider
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert!(v.bucket_lock().is_empty());
+        assert!(admit_put_retention(None, Some(&v)).is_ok());
+        assert!(admit_put_retention(object_policy(), Some(&v)).is_ok());
+        // DENY, no provider owning it: a foreign attachment present is refused, never read as "no lock"
+        let o = nv_stx_types::ProviderRef {
+            package: nv_stx_types::id::PackageId::from_bytes([0x4C; 16]).unwrap(),
+            release: nv_stx_types::id::ReleaseId::from_bytes([0x4D; 16]).unwrap(),
+            release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x4E; 32]),
+        };
+        let foreign = nv_stx_types::ProviderAttachment::new(o, 1, vec![0xB1, 0, 0, 0, 0, 0, 0])
+            .unwrap()
+            .to_cbe_vec();
+        let reads = ExecReads::new(store_with_lock(foreign.clone()), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert_eq!(v.bucket_lock(), foreign.as_slice(), "the view's field 64");
+        for p in [None, object_policy()] {
+            assert_eq!(
+                admit_put_retention(p, Some(&v)).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+        }
+        // with the reference provider installed: its own attachment, with and without a rule
+        let Some(p) = object_policy() else {
+            return;
+        };
+        let rule = LockConfig {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Compliance,
+                period: RetentionPeriod::Years(7),
+            }),
+        };
+        let none = LockConfig {
+            default_retention: None,
+        };
+        let enabled = Versioning::Enabled as i32;
+        let with_rule = with_lock_config(Some(p), &[], enabled, &rule).unwrap();
+        let reads = ExecReads::new(store_with_lock(with_rule), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert_eq!(
+            admit_put_retention(Some(p), Some(&v)).unwrap_err().code(),
+            nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+        );
+        let no_rule = with_lock_config(Some(p), &[], enabled, &none).unwrap();
+        let reads = ExecReads::new(store_with_lock(no_rule), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert!(admit_put_retention(Some(p), Some(&v)).is_ok());
     }
 
     /// D9-4 pilot (the GET audit fix's review HIGH). PRESERVE: a namespace whose policy is `NotRequired` may be served a
@@ -3605,6 +3687,7 @@ mod bed_view {
             bucket_policy_generation: 1,
             state: BucketState::Active as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         };
         let b_value = encode_owned(&ns(B), &key_of(B), &record).unwrap();
         m.insert(key_of(A), b_value);
@@ -3847,6 +3930,10 @@ mod audit_s1_tests;
 #[cfg(test)]
 #[path = "principal_tests.rs"]
 mod principal_tests;
+
+// S4.7: admission of an IdentityMapping Dispatch and the operations after it
+#[path = "identity_mapping_tests.rs"]
+mod identity_mapping_tests;
 
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
@@ -4274,6 +4361,8 @@ mod put_admit_gate {
         let key = ObjectKey::from_wire_bytes(KEY).unwrap();
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
+            versioning: None,
+            retention_time: None,
             ctx: &ctx,
             bucket: tid(BUCKET),
             key: &key,
@@ -4581,6 +4670,7 @@ mod put_admit_gate {
                 bucket_policy_generation: 1,
                 state: BucketState::Active as i32,
                 context: bucket_ctx(BUCKET).to_cbe_vec(),
+                provider_attachment: Vec::new(),
             };
             let mut body = Vec::new();
             record.encode_body(&mut body).unwrap();

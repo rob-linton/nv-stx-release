@@ -659,6 +659,26 @@ impl Flat {
                     f.u(&format!("{p}to_generation"), x.to_generation);
                     f.b(&format!("{p}key_ids"), &x.key_ids);
                 }
+                Some(Details::MgtRecoveryResumed(x)) => {
+                    let p = f.m("details.mgt_recovery_resumed");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.t(&format!("{p}reconcile_requested"), x.reconcile_requested);
+                    f.s(&format!("{p}key_id"), &x.key_id);
+                }
+                Some(Details::MgtRecoveryJournalRebuilt(x)) => {
+                    let p = f.m("details.mgt_recovery_journal_rebuilt");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}truncated_bytes"), x.truncated_bytes);
+                    f.u(
+                        &format!("{p}unacknowledged_frames"),
+                        x.unacknowledged_frames,
+                    );
+                    f.s(&format!("{p}key_id"), &x.key_id);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);
@@ -1042,6 +1062,11 @@ fn decoded_debug_carries_no_golden_value() {
             !text.contains(prefix.trim_end_matches(']')),
             "{name}: bytes in {text}"
         );
+        // the kind's registered name is shown by design (asserted above); a value is searched in the rest, so an
+        // operation name inside the kind's name (`recovery.resume` in `mgt.recovery.resumed`) is not read as a leak
+        let kind_field = format!("kind: {}", d.kind());
+        let rest = text.replacen(&kind_field, "kind: <kind>", 1);
+        assert_ne!(rest, text, "{name}: no kind field in {text}");
         for line in &c.expect[2..] {
             let (path, value) = line.split_once('=').unwrap();
             let numeric = value.bytes().all(|b| b.is_ascii_digit() || b == b'-');
@@ -1049,7 +1074,7 @@ fn decoded_debug_carries_no_golden_value() {
                 continue;
             }
             assert!(
-                !text.contains(value),
+                !rest.contains(value),
                 "{name}: {path} value in Debug: {text}"
             );
             checked += 1;

@@ -5,7 +5,9 @@
 //! string table) plus the bytes of `PT_DYNAMIC` wherever it lies, at most [`DYN_MAX`]. There is never a second full
 //! copy. A layout the bounded capture cannot see (program headers or the string table outside the prefix) is refused,
 //! never skipped. `tools/fixture-ref/nvx.py` applies the same bounds, so both verifiers give the same verdict.
-//! Since SEAM-19 0.16 the one `PT_INTERP` loader is keyed by the manifest triple (§3.28.2).
+//! Since SEAM-19 0.16 the one `PT_INTERP` loader is keyed by the manifest triple (§3.28.2). For a core artifact
+//! (`core`, `data-service`, `kms-service`, `management-service`) on a `generic-host` target every shipped file is captured the same way, one at a time, so step 7 can read each ELF's `DT_SONAME` and
+//! `DT_NEEDED` names (§3.28.2, D35 item 2; [`ElfCapture::pinned_link`]).
 
 use crate::manifest::TargetTriple;
 
@@ -30,6 +32,7 @@ const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
 const DT_STRTAB: u64 = 5;
 const DT_STRSZ: u64 = 10;
+const DT_SONAME: u64 = 14;
 const DT_VERNEED: u64 = 0x6fff_fffe;
 const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
 /// Bounds of the version-needs walk (real binaries: 2-4 files, under 40 versions).
@@ -179,6 +182,18 @@ impl ElfCapture {
                 self.tail.extend_from_slice(data.get(a..b).unwrap_or(&[]));
             }
         }
+    }
+
+    /// Whether more bytes can change nothing [`Self::pinned_link`] reads: the prefix is full and the dynamic section
+    /// is absent, refused, or captured to its end. A reader of an unpacked tree ([`crate::verify::files_vendor_linked`])
+    /// stops there instead of reading the rest of a large file.
+    pub(crate) fn complete(&self) -> bool {
+        self.prefix.len() >= ELF_PREFIX
+            && match self.state {
+                DynState::Unknown => false,
+                DynState::Absent | DynState::Bad(_) => true,
+                DynState::Range { off, len } => self.pos >= off.saturating_add(len),
+            }
     }
 
     /// The bytes of `PT_DYNAMIC`, from the prefix and the captured tail; `None` if they are not all present.
@@ -470,17 +485,7 @@ impl ElfCapture {
         let (Some(vaddr), Some(size)) = (strtab, strsz) else {
             return Err("DT_NEEDED without DT_STRTAB and DT_STRSZ");
         };
-        let table_off = phdrs
-            .loads
-            .iter()
-            .find(|(_, va, sz)| vaddr >= *va && vaddr.saturating_sub(*va) < *sz)
-            .and_then(|(o, va, _)| o.checked_add(vaddr.saturating_sub(*va)))
-            .ok_or("DT_STRTAB is not inside a PT_LOAD")?;
-        let table = usize::try_from(table_off)
-            .ok()
-            .and_then(|a| Some(a..a.checked_add(usize::try_from(size).ok()?)?))
-            .and_then(|r| self.prefix.get(r))
-            .ok_or("the dynamic string table lies outside the bounded prefix")?;
+        let table = self.string_table(phdrs, vaddr, size)?;
         Ok(needed
             .into_iter()
             .map(|at| {
@@ -495,6 +500,90 @@ impl ElfCapture {
                 Ok(name.get(..end).unwrap_or(&[]))
             })
             .collect())
+    }
+
+    /// The dynamic string table at `vaddr` (`DT_STRTAB`, `DT_STRSZ` bytes), which must lie in the prefix.
+    fn string_table(&self, phdrs: &Phdrs, vaddr: u64, size: u64) -> Result<&[u8], &'static str> {
+        let table_off = phdrs
+            .loads
+            .iter()
+            .find(|(_, va, sz)| vaddr >= *va && vaddr.saturating_sub(*va) < *sz)
+            .and_then(|(o, va, _)| o.checked_add(vaddr.saturating_sub(*va)))
+            .ok_or("DT_STRTAB is not inside a PT_LOAD")?;
+        usize::try_from(table_off)
+            .ok()
+            .and_then(|a| Some(a..a.checked_add(usize::try_from(size).ok()?)?))
+            .and_then(|r| self.prefix.get(r))
+            .ok_or("the dynamic string table lies outside the bounded prefix")
+    }
+
+    /// SEAM-19 §3.28.2 step 7 (D35 item 2): the first `DT_SONAME` or `DT_NEEDED` name, in dynamic-section order, that
+    /// `pinned` maps to a pinned vendor name; `Ok(None)` when none does or the file has no dynamic section. Read within
+    /// step 9's bounds (the 256 KiB prefix, `PT_DYNAMIC` of at most 64 KiB, the string table in the prefix). A file that
+    /// is not ELF64 little-endian, or whose names cannot all be read within those bounds up to the first pinned one, is
+    /// `Err`: an unchecked name is never passed (fail closed). The caller has seen the ELF magic. Any shipped file, not
+    /// only entrypoints; `tools/fixture-ref/nvx.py` `elf_link_names` applies the same rules.
+    pub(crate) fn pinned_link(
+        &self,
+        pinned: impl Fn(&[u8]) -> Option<&'static str>,
+    ) -> Result<Option<&'static str>, &'static str> {
+        if self.prefix.get(4) != Some(&2) || self.prefix.get(5) != Some(&1) {
+            return Err("not an ELF64 little-endian file");
+        }
+        let phdrs = match program_headers(&self.prefix) {
+            Ok(None) => return Ok(None),
+            Ok(Some(p)) => p,
+            Err(PhErr::Incomplete) => return Err("program headers outside the bounded prefix"),
+            Err(PhErr::Bad(why)) => return Err(why),
+        };
+        let (off, len) = match self.state {
+            DynState::Absent => return Ok(None),
+            DynState::Bad(why) => return Err(why),
+            DynState::Unknown => return Err("program headers outside the bounded prefix"),
+            DynState::Range { off, len } => (off, len),
+        };
+        let dynamic = self
+            .dynamic_bytes(off, len)
+            .ok_or("PT_DYNAMIC runs past the end of the file")?;
+        let (mut strtab, mut strsz, mut names) = (None, None, Vec::new());
+        let mut terminated = false;
+        for e in dynamic.as_chunks::<16>().0 {
+            let (tag, val) = (rd(e, 0, 8).unwrap_or(0), rd(e, 8, 8).unwrap_or(0));
+            match tag {
+                DT_NULL => {
+                    terminated = true;
+                    break;
+                }
+                DT_NEEDED | DT_SONAME => names.push(val),
+                DT_STRTAB => strtab = Some(val),
+                DT_STRSZ => strsz = Some(val),
+                _ => {}
+            }
+        }
+        if !terminated {
+            return Err("PT_DYNAMIC has no DT_NULL");
+        }
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let (Some(vaddr), Some(size)) = (strtab, strsz) else {
+            return Err("DT_SONAME or DT_NEEDED without DT_STRTAB and DT_STRSZ");
+        };
+        let table = self.string_table(&phdrs, vaddr, size)?;
+        for at in names {
+            let name = usize::try_from(at)
+                .ok()
+                .and_then(|a| table.get(a..))
+                .ok_or("a DT_SONAME or DT_NEEDED offset lies outside the string table")?;
+            let end = name
+                .iter()
+                .position(|c| *c == 0)
+                .ok_or("a DT_SONAME or DT_NEEDED name is not terminated")?;
+            if let Some(p) = pinned(name.get(..end).unwrap_or(&[])) {
+                return Ok(Some(p));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -531,6 +620,16 @@ mod tests {
 
     /// An ELF64 LE stub: header, PT_LOAD over the file, optional PT_INTERP and PT_DYNAMIC (as `nvx.py`'s stub).
     fn stub(needed: &[&str], interp: Option<&[u8]>, strtab_vaddr: Option<u64>) -> Vec<u8> {
+        stub_so(needed, None, interp, strtab_vaddr)
+    }
+
+    /// [`stub`] with an optional `DT_SONAME`, written after the `DT_NEEDED` entries.
+    fn stub_so(
+        needed: &[&str],
+        soname: Option<&str>,
+        interp: Option<&[u8]>,
+        strtab_vaddr: Option<u64>,
+    ) -> Vec<u8> {
         let nph = 2 + usize::from(interp.is_some());
         let mut b = vec![0u8; 64 + nph * 56];
         b[0..4].copy_from_slice(b"\x7fELF");
@@ -553,6 +652,12 @@ mod tests {
             b.extend_from_slice(n.as_bytes());
             b.push(0);
         }
+        let so_off = soname.map(|s| {
+            let o = b.len() as u64 - strtab_off;
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+            o
+        });
         let strsz = b.len() as u64 - strtab_off;
         while !b.len().is_multiple_of(8) {
             b.push(0);
@@ -564,6 +669,9 @@ mod tests {
         };
         for o in &offs {
             ent(DT_NEEDED, *o, &mut b);
+        }
+        if let Some(o) = so_off {
+            ent(DT_SONAME, o, &mut b);
         }
         ent(DT_STRTAB, strtab_vaddr.unwrap_or(strtab_off), &mut b);
         ent(DT_STRSZ, strsz, &mut b);
@@ -779,5 +887,58 @@ mod tests {
         let v = need.unwrap().expect("a glibc binary has DT_VERNEED");
         assert_eq!(v.first(), Some(&2), "{v:?}");
         assert!(crate::verify::version_le(&[2, 17], &v), "{v:?}");
+    }
+
+    /// Step 7's link names of `b`, streamed in `chunk`-byte parts, against a set holding only `libpinned.so.1`.
+    fn pinned_of(b: &[u8], chunk: usize) -> Result<Option<&'static str>, &'static str> {
+        let mut c = ElfCapture::new(None);
+        for part in b.chunks(chunk) {
+            c.push(part);
+        }
+        c.pinned_link(|n| (n == b"libpinned.so.1").then_some("libpinned.so.1"))
+    }
+
+    /// SEAM-19 §3.28.2 step 7: a pinned `DT_SONAME` or `DT_NEEDED` is found in a streamed shared object, wherever it sits
+    /// in the list; unpinned names, no dynamic section and no names pass; a name that cannot be read is refused.
+    #[test]
+    fn step7_pinned_link_reads_soname_and_needed() {
+        for chunk in [7, 64 << 10] {
+            // DENY: the soname alone, a needed name alone, a needed name after unpinned ones
+            let so = stub_so(&["libc.so.6"], Some("libpinned.so.1"), None, None);
+            assert_eq!(pinned_of(&so, chunk), Ok(Some("libpinned.so.1")));
+            let need = stub_so(
+                &["libc.so.6", "libpinned.so.1"],
+                Some("libfoo.so.1"),
+                None,
+                None,
+            );
+            assert_eq!(pinned_of(&need, chunk), Ok(Some("libpinned.so.1")));
+            // PRESERVE: unpinned names, a near miss, and an ELF without a dynamic section
+            let clean = stub_so(&["libc.so.6"], Some("libpinned.so.10"), None, None);
+            assert_eq!(pinned_of(&clean, chunk), Ok(None));
+            let mut no_dyn = stub(&[], None, None);
+            no_dyn[64 + 56..64 + 60].copy_from_slice(&0u32.to_le_bytes()); // PT_DYNAMIC -> PT_NULL
+            assert_eq!(pinned_of(&no_dyn, chunk), Ok(None));
+            assert_eq!(pinned_of(&stub(&[], None, None), chunk), Ok(None));
+        }
+        // fail closed: a string table outside every PT_LOAD, an ELF32 file, and an offset past the table
+        let far = stub_so(&[], Some("libpinned.so.1"), None, Some(0x7000_0000));
+        assert_eq!(
+            pinned_of(&far, 64 << 10),
+            Err("DT_STRTAB is not inside a PT_LOAD")
+        );
+        let mut elf32 = stub_so(&[], Some("libfoo.so.1"), None, None);
+        elf32[4] = 1;
+        assert_eq!(
+            pinned_of(&elf32, 64 << 10),
+            Err("not an ELF64 little-endian file")
+        );
+        let mut past = stub_so(&[], Some("libfoo.so.1"), None, None);
+        let n = past.len();
+        past[n - 56..n - 48].copy_from_slice(&0xffff_u64.to_le_bytes()); // DT_SONAME's value
+        assert_eq!(
+            pinned_of(&past, 64 << 10),
+            Err("a DT_SONAME or DT_NEEDED offset lies outside the string table")
+        );
     }
 }

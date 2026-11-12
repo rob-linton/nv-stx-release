@@ -70,6 +70,7 @@ pub(crate) mod direct;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
 pub(crate) mod holder_hint;
+mod identity_mapping;
 mod legal_hold;
 mod list;
 mod list_buckets;
@@ -101,6 +102,7 @@ pub(crate) use clock::BedClock;
 pub(crate) use clock::SyncedClock;
 pub(crate) use clock::{BoottimeClock, HeadClock};
 pub(crate) use endpoint::EndpointDirectory;
+pub(crate) use md5x::configure_workers as configure_md5_workers;
 
 /// The operations this slice takes past the op gate (plan D3). `tests.rs`
 /// `the_op_gate_serves_exactly_what_cp021_normalizes` holds this list to its oracle: for each of the 14 operations
@@ -161,7 +163,14 @@ pub(crate) use endpoint::EndpointDirectory;
 /// target for its owner alone, and dispatched as `Bucket` targets: storage renders the view, or checks the change
 /// against its dimension registry and commits it. The production registry enforces no dimension, so every PUT is
 /// storage's 501 `ADM_DIMENSION_UNSUPPORTED` (SEAM-21 INV-ADM-17) until a later slice enforces one.
-pub(crate) const SERVED: [S3OperationId; 43] = [
+/// The four identity-mapping operations likewise (S4.7, XO ruling (d)): their oracle is CP-021's
+/// `identity::identity_mapping_args`; each is authorized on the namespace target for its owner alone and dispatched as an
+/// `IdentityMapping` target (`identity_mapping`), never normalized.
+/// PutObjectLockConfiguration and GetObjectLockConfiguration likewise (S4.6 Object Lock slice 2): their oracles are
+/// CP-021's `put_object_lock_configuration_args` with `parse_object_lock_configuration`, and `bucket_policy_args`;
+/// both are authorized on the bucket target for its owner and dispatched as `Bucket` targets, storage's provider
+/// deciding and reading the bucket record's field 64 (the lb only relays; it never reads it).
+pub(crate) const SERVED: [S3OperationId; 49] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -205,6 +214,12 @@ pub(crate) const SERVED: [S3OperationId; 43] = [
     S3OperationId::GetObjectRetention,
     S3OperationId::GetBucketLimits,
     S3OperationId::PutBucketLimits,
+    S3OperationId::PutIdentityMapping,
+    S3OperationId::GetIdentityMapping,
+    S3OperationId::DeleteIdentityMapping,
+    S3OperationId::ListIdentityMappings,
+    S3OperationId::PutObjectLockConfiguration,
+    S3OperationId::GetObjectLockConfiguration,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -444,8 +459,9 @@ pub(crate) enum Streamed {
     /// Head and whole body written and flushed.
     Complete,
     /// The head went out but the body stopped short: the connection is aborted, never reused (the client sees fewer
-    /// bytes than `Content-Length`, never a complete response).
-    Aborted,
+    /// bytes than `Content-Length`, never a complete response). `client_gone`: the client ended its connection (a client
+    /// abort, logged at INFO), not the lb or storage.
+    Aborted { client_gone: bool },
 }
 
 /// A request's root as its connection minted and decided it: the `RequestId` (the trace ID) and the root's trace flags
@@ -805,6 +821,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // S4.7: an identity-mapping operation has CreateTenantPrincipal's head and its arguments (the subject, the SID,
+        // the page), each malformed one 400 before any lookup
+        let identity_args = if identity_mapping::is_identity_op(p.op()) {
+            match nv_stx_cp_021_s3::identity::identity_mapping_args(&p) {
+                Ok(a) => Some(a),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // per SEAM-07 §3.8 row 3, DeleteBucket has a valid name, no body and no refused header, before any lookup
         if p.op() == S3OperationId::DeleteBucket
             && let Err(e) = nv_stx_cp_021_s3::bucket::delete_bucket_args(&p)
@@ -854,6 +880,14 @@ impl<C: MonotonicClock> Pipeline<C> {
                 nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(&p).map(|_| ())
             }
             S3OperationId::GetBucketPolicy | S3OperationId::DeleteBucketPolicy => {
+                nv_stx_cp_021_s3::bucket::bucket_policy_args(&p)
+            }
+            // S4.6 Object Lock slice 2: PutObjectLockConfiguration's name, refused headers (the lock token, MFA) and
+            // body (1..=1 KiB); GetObjectLockConfiguration's are GetBucketPolicy's (a name, no body, no refused header)
+            S3OperationId::PutObjectLockConfiguration => {
+                nv_stx_cp_021_s3::bucket::put_object_lock_configuration_args(&p).map(|_| ())
+            }
+            S3OperationId::GetObjectLockConfiguration => {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(&p)
             }
             _ => Ok(()),
@@ -963,6 +997,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             S3OperationId::ListBuckets
                 | S3OperationId::CreateBucket
                 | S3OperationId::CreateTenantPrincipal
+                | S3OperationId::PutIdentityMapping
+                | S3OperationId::GetIdentityMapping
+                | S3OperationId::DeleteIdentityMapping
+                | S3OperationId::ListIdentityMappings
         ) {
             let parts = authz::DecideParts {
                 endpoint: &ep.binding,
@@ -983,6 +1021,39 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Ok(d) => d,
                 Err(code) => return fail(S3Error::code(code), Stage::Authz),
             };
+            if let Some(args) = identity_args.as_ref() {
+                // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+                // (decided and accepted before any dispatch, so a refusal mints, reads and writes nothing)
+                let accepted = match decided.accept_identity_mapping(p.op()) {
+                    Ok(a) => a,
+                    Err(code) => return fail(S3Error::code(code), Stage::Authz),
+                };
+                let Some(pool) = self.exec.as_ref() else {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                };
+                let exec = pool.pick();
+                let c = identity_mapping::IdentityMapping {
+                    p: &p,
+                    ev,
+                    args,
+                    decided: &decided,
+                    accepted: &accepted,
+                    header: &header,
+                };
+                return match self.identity_mapping(&exec, c).await {
+                    Ok(response) => Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                        streamed: None,
+                    },
+                    Err(e) => fail(e, Stage::Relay),
+                };
+            }
             if p.op() == S3OperationId::CreateTenantPrincipal {
                 // SEAM-14 OD-AUZ-30: only the namespace owner may create a principal, decided and accepted before any
                 // dispatch, so a refusal mints and writes nothing
@@ -1386,9 +1457,33 @@ impl<C: MonotonicClock> Pipeline<C> {
                         streamed: None,
                     };
                 }
-                if authz::policy_op(p.op()) || p.op() == S3OperationId::PutBucketVersioning {
+                if authz::policy_op(p.op())
+                    || matches!(
+                        p.op(),
+                        S3OperationId::PutBucketVersioning
+                            | S3OperationId::PutObjectLockConfiguration
+                            | S3OperationId::GetObjectLockConfiguration
+                    )
+                {
                     // the document is read and checked first, so a malformed one is 400 whatever storage's state
-                    let write = if p.op() == S3OperationId::PutBucketVersioning {
+                    let write = if p.op() == S3OperationId::GetObjectLockConfiguration {
+                        // S4.6 Object Lock slice 2: storage reads the configuration; the lb only relays it
+                        create_bucket::BucketWrite::GetLockConfig
+                    } else if p.op() == S3OperationId::PutObjectLockConfiguration {
+                        let Some(key) = body_key.as_ref() else {
+                            tracing::error!(
+                                "a PutObjectLockConfiguration reached its body without a re-fetched grant"
+                            );
+                            return fail(
+                                S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                                Stage::Relay,
+                            );
+                        };
+                        match Box::pin(self.lock_config_body(&p, ev, &header, key, body)).await {
+                            Ok(config) => create_bucket::BucketWrite::PutLockConfig(config),
+                            Err(e) => return fail(e, Stage::Relay),
+                        }
+                    } else if p.op() == S3OperationId::PutBucketVersioning {
                         let Some(key) = body_key.as_ref() else {
                             tracing::error!(
                                 "a PutBucketVersioning reached its body without a re-fetched grant"
@@ -1662,7 +1757,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                         op: Some(p.op()),
                         streamed: None,
                     },
-                    Ok(relay::Relayed::Streamed { head, aborted }) => Answer {
+                    Ok(relay::Relayed::Streamed {
+                        head,
+                        aborted,
+                        client_gone,
+                    }) => Answer {
                         response: head,
                         head_only: target.head_only,
                         keep_alive: keep_alive && aborted.is_none(),
@@ -1674,7 +1773,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         code: AnswerCode(aborted),
                         op: Some(p.op()),
                         streamed: Some(if aborted.is_some() {
-                            Streamed::Aborted
+                            Streamed::Aborted { client_gone }
                         } else {
                             Streamed::Complete
                         }),

@@ -240,7 +240,7 @@ pub(super) fn token(h: &Arc<ClaimHost>, uid: u32, kp: &Kp) -> String {
 }
 
 /// Every audit event of the host's journal, in order (read through the host, which holds the store's lock).
-fn events(h: &Arc<ClaimHost>) -> Vec<AuditEvent> {
+pub(super) fn events(h: &Arc<ClaimHost>) -> Vec<AuditEvent> {
     let g = h.recovery.journal().lock().unwrap();
     g.frames()
         .iter()
@@ -263,7 +263,7 @@ fn normalized(head: &str, body: &str) -> (String, String) {
 }
 
 /// ALLOW: a valid signature gives an `nvx1v_` token whose session reads `GET /v1/recovery` (200, the seven §3.19 rows:
-/// status and evidence possible, the five others `ERR_FEATURE_PLANNED`), with its `mgt.session.created` record (action 55, the
+/// status, evidence, bundles, providers, journal rebuild and resume possible, control-state `ERR_FEATURE_PLANNED`), with its `mgt.session.created` record (action 55, the
 /// recovery origin bit) and no secret in the journal. DENY: a replayed nonce, a nonce older than 60 s, a nonce for key A used with key B,
 /// a nonce of uid 1000 used by uid 1001, an unknown key_id, a signature over another node's audience and one flipped
 /// bit each get the one identical 401 `AUZ_LOGIN_FAILED` (identical but for the request ID), with the internal code
@@ -297,8 +297,15 @@ fn recovery_login_issues_a_session_and_every_refusal_is_one_answer() {
     let ops = st["operations"].as_array().unwrap();
     assert_eq!(ops.len(), 7, "{ops:?}");
     for o in ops {
-        // slice 2: the evidence row is live beside the status; the other five stay planned
-        if o["operation"] == "recovery.get" || o["operation"] == "recovery.evidence.get" {
+        // slice 2: the evidence row is live beside the status; slice 3: resume too; slice 4: providers; slice 5:
+        // bundles; S2.18: journal rebuild; control-state stays planned
+        if o["operation"] == "recovery.get"
+            || o["operation"] == "recovery.evidence.get"
+            || o["operation"] == "recovery.bundles.create"
+            || o["operation"] == "recovery.providers.create"
+            || o["operation"] == "recovery.journal.rebuild"
+            || o["operation"] == "recovery.resume"
+        {
             assert_eq!(o["possible"], true);
             assert!(o.get("reason").is_none());
         } else {
@@ -600,18 +607,18 @@ fn recovery_status_needs_this_nodes_recovery_session() {
     let (s, _, b) = rec(&h, 1000, &get("/v1/me", Some(&tok)));
     assert_eq!(s, 421, "{b}");
     assert_eq!(detail(&b), "MGT_AUTHORITY_MISMATCH");
-    // reserved rows: 401 before authentication, 501 after (evidence is live since slice 2: evidence_tests)
-    for path in ["/v1/recovery/bundles", "/v1/recovery/resume"] {
-        let method = "POST";
-        let req = |t: Option<&str>| {
-            let auth = t.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
-            format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n").into_bytes()
-        };
-        assert_eq!(rec(&h, 1000, &req(None)).0, 401, "{path}");
-        let (s, _, b) = rec(&h, 1000, &req(Some(&tok)));
-        assert_eq!(s, 501, "{path}: {b}");
-        assert_eq!(detail(&b), "ERR_FEATURE_PLANNED");
-    }
+    // the reserved row: 401 before authentication, 501 after (evidence is live since slice 2: evidence_tests; resume
+    // since slice 3: resume_tests; providers since slice 4: providers_tests; bundles since slice 5: bundles_tests;
+    // journal rebuild since S2.18: journal_rebuild_tests)
+    let path = "/v1/recovery/control-state";
+    let req = |t: Option<&str>| {
+        let auth = t.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
+        format!("POST {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n").into_bytes()
+    };
+    assert_eq!(rec(&h, 1000, &req(None)).0, 401, "{path}");
+    let (s, _, b) = rec(&h, 1000, &req(Some(&tok)));
+    assert_eq!(s, 501, "{path}: {b}");
+    assert_eq!(detail(&b), "ERR_FEATURE_PLANNED");
     // ALLOW
     assert_eq!(rec(&h, 1000, &get(rp::RECOVERY_PATH, Some(&tok))).0, 200);
 }

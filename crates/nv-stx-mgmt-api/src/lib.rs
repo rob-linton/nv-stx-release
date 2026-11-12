@@ -29,6 +29,9 @@ pub mod generated;
 pub mod health;
 /// The `0x0042` IdempotencyRecord host-journal payload codec (SEAM-17 §3.6; SEAM-20 §3.16 record fields).
 pub mod idempotency;
+/// The status of one bucket's typed indexes (SEAM-17 API-B09; SEAM-03 §3.11): ADMIN `GET B/metadata-indexes`,
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes`.
+pub mod indexes;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
 /// The node's inventory view (SEAM-17 §3.12; SEAM-11 §3.5 `NodeInventoryReport`):
@@ -68,6 +71,9 @@ pub mod route;
 pub mod scc;
 /// Typed metadata search (SEAM-17 API-B09; SEAM-03 §3.11): `POST /v1/search`.
 pub mod search;
+/// Role and provider upgrades, served for `native-dependency` only (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b):
+/// `/v1/system/service-upgrades`.
+pub mod service_upgrade;
 /// The node-local support bundle (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21): `POST /v1/system/support-bundles`.
 pub mod support_bundle;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.

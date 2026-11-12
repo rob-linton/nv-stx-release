@@ -124,6 +124,12 @@ pub(crate) trait StreamIo {
             })),
         })
     }
+    /// `true` when this stream's last failed send failed for want of memory (`ENOBUFS`, `ENOMEM`, retried for a bounded
+    /// time first), not because the session is gone: the GET answers a retryable overload instead of a lost transport.
+    /// The default (test doubles): never.
+    fn send_failed_short(&self) -> bool {
+        false
+    }
     /// (D36 (c)) The sequences of the PUT windows this stream has already read and holds for [`StreamIo::recv_event`]:
     /// before `Accepted`, the early windows the session read meanwhile. The default (test doubles) holds none.
     fn held_windows(&self) -> Vec<u32> {
@@ -343,6 +349,102 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
             reclaimer.note(req.ctx, cap);
         }
         Ok(out)
+    }
+
+    /// S6.28 L1: [`Self::publish_within`] of every request in `reqs` in ONE transaction under the first one's scope,
+    /// within `deadline`: the same outbox events (each member's IDs drawn here), and on a commit the same per-member
+    /// notes (feed, index, sealer, CP-017). Never with W6 failpoints armed (bed evidence publishes each PUT alone), nor
+    /// for members whose contexts give another scope (INV-MD-04): those answer `Failed`, so each publishes alone.
+    #[cfg(feature = "data-path")]
+    async fn publish_group_within(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> publication::GroupOutcome {
+        use nv_stx_metadata::authority::MetadataScope;
+        use publication::GroupOutcome;
+        let disabled =
+            || GroupOutcome::Failed(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
+        let internal = || GroupOutcome::Failed(NvStxError::builder(err::ERR_INTERNAL).build());
+        let Some(first) = reqs.first() else {
+            return internal();
+        };
+        if self.2.is_some() {
+            return disabled();
+        }
+        // SEAM-03 INV-MD-02: the first PUT's kernel-minted scope, only the deadline renewed; INV-MD-04: every member's
+        // context gives the same scope, or the group is not published together
+        let scope = MetadataScope::for_maintenance(first.ctx, deadline);
+        if !reqs
+            .iter()
+            .all(|r| MetadataScope::for_maintenance(r.ctx, deadline).same_authority(&scope))
+        {
+            return disabled();
+        }
+        // as `publish_within`: each member's object.committed and metering.evidence event IDs, drawn before the
+        // transaction; a missing one gives the group back
+        let mut owned = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let mut r = r.clone();
+            if let Some(id) = self
+                .4
+                .map(CommittedFeed::event_id)
+                .or_else(|| self.5.map(IndexFeed::event_id))
+            {
+                let Some(id) = id else {
+                    return internal();
+                };
+                r.committed_event_id = Some(id);
+            }
+            if self.6 == Metering::Enabled {
+                let Ok(id) = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()) else {
+                    return internal();
+                };
+                r.metering_event_id = Some(id);
+            }
+            owned.push(r);
+        }
+        let t = super::spans::Timer::start();
+        let out = publication::publish_group_in(self.0, &scope, &owned, self.6).await;
+        t.end(
+            "cp019.publish_group",
+            matches!(out, GroupOutcome::Committed(_)),
+        );
+        match &out {
+            GroupOutcome::Committed(outs) => {
+                for (r, o) in owned.iter().zip(outs) {
+                    if let (Some(feed), Some(at)) = (self.4, o.audit) {
+                        feed.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let (Some(index), Some(at)) = (self.5, o.audit) {
+                        index.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let (Some(sealer), Some(at)) = (self.3, o.audit) {
+                        sealer.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let Some((reclaimer, cap)) = self.1 {
+                        reclaimer.note(r.ctx, cap);
+                    }
+                }
+            }
+            // an outcome that may have committed: every member's partition is noted as `publish_within` notes one
+            GroupOutcome::Failed(e) => {
+                for r in &owned {
+                    if let Some(sealer) = self.3 {
+                        sealer.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                    if let Some(feed) = self.4 {
+                        feed.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                    if let Some(index) = self.5 {
+                        index.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                }
+            }
+            // nothing committed; the refused member publishes alone, through `publish_within`
+            GroupOutcome::Member(..) => {}
+        }
+        out
     }
 }
 
@@ -670,6 +772,14 @@ impl<A: BackgroundAuthority> Publish for MdBackground<A> {
             .marker_until(ctx, put, commit_id, deadline)
             .await
     }
+    #[cfg(feature = "data-path")]
+    async fn publish_group_until(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> publication::GroupOutcome {
+        self.port().publish_group_within(reqs, deadline).await
+    }
 }
 
 /// What one PUT needs from the session and the node.
@@ -691,6 +801,12 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (SEAM-04 0.14) The kernel's RECLAIM scope over the same allocation, for an abandoned chunked PUT's stream
     /// segments; `None` keeps them for CP-017.
     pub(crate) reclaim: Option<StoreScope>,
+    /// S6.27: the stripe over the node's pools (`scope` is its home), set right after the bench hold so a held record
+    /// never stripes; `None` writes every record through `store` under `scope`.
+    pub(crate) stripe: Option<nv_stx_object_io::pipeline::put::StripePlan<'a>>,
+    /// S4.12 slice 1: the node's EC plan (`ec_layout`), tried before `stripe`; a PUT it applies to is written as one
+    /// erasure-coded stripe and takes no `stripe`. `None` (the default: no `ec_layout`) changes nothing.
+    pub(crate) ec: Option<nv_stx_object_io::pipeline::ec::EcPlan<'a>>,
     /// The publication port: in product `MdPublisher` over the metadata store the GET engine reads.
     pub(crate) publisher: &'a Pb,
     /// The runtime the async engine and metadata calls run on.
@@ -772,6 +888,8 @@ where
         return Err(failure(RpcStatus::Failed, err::ERR_FEATURE_NOT_INSTALLED));
     }
     let write_scope = a.scope.clone();
+    // S4.12 slice 1: a whole-object PUT that fits one stripe is cut into exactly k records (`super::ec::limits`)
+    let (ec_plan, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let mut put = PutExec::accept(
         a.session,
         a.admitted,
@@ -779,7 +897,7 @@ where
         a.scope,
         a.lb,
         Timeouts::default(),
-        &a.limits,
+        &limits,
         entropy,
         Instant::now(),
     )?;
@@ -808,6 +926,22 @@ where
         )
     {
         put.defer_for_bench();
+    }
+    // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is a host bug, answered
+    // before any byte (fail closed, never a silent fallback to one pool)
+    let coded = match ec_plan.map(|plan| put.set_ec(plan)) {
+        None => false,
+        Some(Ok(on)) => on,
+        Some(Err(e)) => {
+            tracing::error!(err.code = %e.code(), "exec: a PUT's EC plan was refused before any byte");
+            return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL));
+        }
+    };
+    if let Some(plan) = a.stripe.filter(|_| !coded)
+        && let Err(e) = put.set_stripe(plan)
+    {
+        tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
+        return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL));
     }
     put.set_pre_publish(a.pre_publish);
     put.set_put_inspect(a.put_inspect);
@@ -991,6 +1125,48 @@ pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxEr
         .build()
 }
 
+/// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync candidate's early place, taken at admit so its permit view can be read
+/// while the body streams. Taken only when the audit reserve is below its floor (or not kept), exactly as
+/// [`bench_permit`] takes one; any other verdict, an ineligible stream or a refused place leaves the decision to
+/// [`bench_permit`] at the permit, as before. The place precedes the view (E3b-2 HIGH-2), so a revoke's policy drain,
+/// a DeleteBucket's gate and a key writer's fence see it while the body streams.
+fn early_place<St: EncodedStore, E: IdEntropy + Send>(
+    put: &mut PutExec<'_, St, E>,
+    bench: &super::bench_ack::BenchPut,
+) -> Option<super::bench_ack::Slot> {
+    if !put.early_candidate() {
+        return None;
+    }
+    let (scope, bucket) = put.read_scope();
+    let reserve = super::audit_reserve::ReserveCheck::of(&bench.ack);
+    match reserve
+        .as_ref()
+        .map(|c| c.verdict(put.context(), bucket, 0))
+    {
+        Some(super::audit_reserve::Verdict::Below(_)) | None => {}
+        Some(_) => return None,
+    }
+    let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease())?;
+    put.set_reserve_check(reserve);
+    Some(slot)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: run by [`during_body`] once, on the session's thread, after the early view was asked for and before
+    /// the body is ingested (the S6.28 A′ (d) tests: a slow body, a revoke while it streams).
+    pub(crate) static DURING_BODY: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// TEST ONLY: runs and clears this thread's [`DURING_BODY`] hook, if one is set.
+#[cfg(test)]
+fn during_body() {
+    if let Some(hook) = DURING_BODY.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
 /// eligible PUT takes its key's next place and starts its background publication (which holds the staging lease live),
 /// then reads its permit view (and its TSO), then takes its commit time from that TSO under the BenchAck lock
@@ -1006,6 +1182,7 @@ fn bench_permit<St, S, G, Pb, E>(
     p: &px::FinalValidationPermit,
     audit: px::AuditEvidence,
     io: &mut dyn StreamIo,
+    early: Option<(super::bench_ack::Slot, Option<super::put::EarlyView>)>,
 ) -> BenchStep
 where
     St: EncodedStore,
@@ -1019,11 +1196,25 @@ where
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it; the token is also
     // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)
     put.set_object_meta(bench.ack.settles());
+    // S6.28 A′: the place taken at admit (`early_place`) and the view read while the body streamed serve an eligible
+    // stream; a stream that turned out ineligible releases that place here (the slot drops) and keeps no reserve check
+    let (early_slot, early_view) = match early {
+        Some((slot, view)) if put.early_eligible() => (Some(slot), view),
+        Some((slot, _)) => {
+            // review HIGH-1: drop the place here, before the normal path's key fence waits for this key's places
+            drop(slot);
+            put.set_reserve_check(None);
+            (None, None)
+        }
+        None => (None, None),
+    };
     // E3b-2 HIGH-2 fix: the early place is taken BEFORE the permit view is read (as #1660's `BenchPut::start` was), so a
     // drain or gate that checks this process's places after a change committed at C (DeleteBucket's gate, a key
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
-    let slot = if put.early_eligible() {
+    let slot = if early_slot.is_some() {
+        early_slot
+    } else if put.early_eligible() {
         // S6.20 E3b-3: the namespace's T1 audit reserve before the place. At mutation-floor or worse the PUT takes no
         // early place and is refused (no marker, no version, no E11 row) and the sealer is kicked so the reserve drains;
         // Unknown takes two-sync (the normal path below) and succeeds as before; below the floor nothing changes
@@ -1074,6 +1265,7 @@ where
             p,
             audit,
             Instant::now(),
+            early_view,
             |order_ts| slot.issue(order_ts),
         ));
         drop(waiting);
@@ -1146,6 +1338,13 @@ where
             Early::Locked(code) => {
                 drop(slot);
                 bench.ack.locked_two_sync(code);
+            }
+            // SEAM-05 INV-IO-01: one-sync is off for lock-enabled buckets (OL2 D1, nv-stx5 + nv-stx-8c, 10 Nov 2026);
+            // the slot is dropped (nothing published, its place released), and the PUT is a key writer on the normal
+            // path below, answered only after its publication
+            Early::LockEnabled => {
+                drop(slot);
+                bench.ack.lock_enabled_two_sync();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
@@ -1242,11 +1441,43 @@ where
         put.session_lost();
         return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
     }
+    // S6.28 A′ (XO ruling, 12 Nov 2026): under an active bench start a one-sync candidate takes its early place now,
+    // before its permit view (the E3b-2 HIGH-2 order: place, view, issue), and reads that view on a thread of its own
+    // while the body streams; the permit uses it only within `put::early_view_bound`
+    let mut early = a.bench.and_then(|bench| early_place(put, bench));
+    let read = early.as_ref().map(|_| {
+        let (scope, bucket) = put.read_scope();
+        (scope, bucket, put.object_key().clone())
+    });
     // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
     // only after every window before it is written durably
     let t = super::spans::Timer::start();
-    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
-    t.end("exec.body", ingested.is_ok());
+    let (ingested, early_view) = std::thread::scope(|sc| {
+        let view = read.map(|(scope, bucket, key)| {
+            let (reads, rt, peer, admission) = (a.reads, a.rt, &a.session.peer, a.lb_admission);
+            sc.spawn(move || {
+                let mut span = super::spans::Child::new("cp019.permit_view");
+                let read_at = Instant::now();
+                let timer = super::spans::Timer::start();
+                let view = rt.block_on(reads.view_for_put(peer, admission, scope, bucket, &key));
+                span.add(timer, view.is_ok());
+                (super::put::EarlyView { read_at, view }, span)
+            })
+        });
+        // TEST ONLY: the (d) tests hold the body here, with the early view already asked for
+        #[cfg(test)]
+        during_body();
+        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
+        t.end("exec.body", ingested.is_ok());
+        (ingested, view.and_then(|h| h.join().ok()))
+    });
+    let mut early = early.take().map(|slot| {
+        let view = early_view.map(|(view, span)| {
+            super::spans::merge(span);
+            view
+        });
+        (slot, view)
+    });
     let (first, body_bytes) = ingested?;
     // D36: from every window durable (the first other event in hand) to the lb's permit received
     let mut permit_wait = Some(super::spans::Timer::start());
@@ -1300,7 +1531,7 @@ where
                 let mut fence = None;
                 // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
                 if let Some(bench) = a.bench {
-                    match bench_permit(put, a, bench, &p, audit.clone(), io) {
+                    match bench_permit(put, a, bench, &p, audit.clone(), io, early.take()) {
                         BenchStep::Normal(f) => fence = f,
                         BenchStep::Ignored => continue,
                         BenchStep::Done(r) => {

@@ -33,7 +33,7 @@ pub mod prepublish;
 pub mod validate;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
-pub use host::{BindingKey, HostError, Level, PermittedMetadata, SourceHandle};
+pub use host::{BindingKey, HostError, Level, PermittedMetadata, ReadChunk, SourceHandle};
 pub use nv_stx_plugin_sdk_macros::{callback, config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 pub use options::{Choice, OptionsPage, OptionsQuery};
@@ -205,7 +205,7 @@ pub mod prelude {
     pub use crate::{
         BindingKey, CandidateContext, Choice, CommittedEvent, Finding, HookEntry, HostError, Level,
         MetadataContext, OptionsPage, OptionsQuery, PartContext, PermittedMetadata, PrePublish,
-        SourceHandle, ValidateQuery, ValidateVerdict, WindowContext,
+        ReadChunk, SourceHandle, ValidateQuery, ValidateVerdict, WindowContext,
     };
     pub use crate::{Config, callback, config, hook};
 }

@@ -291,6 +291,17 @@ error category (MVP §16 L1089). [PROPOSED] Schema `nvstx.log.v1`:
 | Log settings can change verbosity and sampling only; they cannot mutate, suppress or redirect durable audit | [ARCH] (ADMIN §9.3 L303) |
 | Records produced by an access-log export package carry `origin=log-export` and are excluded from that package's own input, preventing recursive logging | [ARCH] (COV §6 L186; FUTURE-FEATURES FF-024 L200); mechanism [PROPOSED] |
 
+[PROPOSED] (#1944 fa2a8f68a, lane nv-stx3; the S1.23 run 7 finding "storage writes no logs") **Interim process logs
+of nv-stx-storage and nv-stx-lb, as built.** Until the `nv-stx-runtime` sink exists, each service installs its own
+subscriber as the first thing `main` does, in every build: the env filter `RUST_LOG`, else `info`, over a layer that
+writes each event as one `nvstx.log.v1` line through `nv_stx_telemetry::log` (`services/nv-stx-storage/src/log.rs`
+L18, L112-L114; `services/nv-stx-lb/src/log.rs` L89-L90). Storage's product build writes the lines to stderr
+(journald); its bed build (`bed-config-source`) writes to stderr until the pool opens and then to the pool's bounded
+spool file (`services/nv-stx-storage/src/main.rs` L113-L117). Storage then writes one INFO line, message
+`nv-stx-storage starting`, whose only fields besides the record's own are `version` (the package version), `build`
+(`product` or `bed`) and `profile` (`bluefield` when CP-015 is linked, else `generic-host`): build constants only, no
+path, address, identity or key (storage `log.rs` L21-L37, L120-L127).
+
 ### 3.5 Audit event envelope
 
 [ARCH] Audit records are namespace-private where they concern a namespace, separate from diagnostic
@@ -611,6 +622,24 @@ never a user_code, a device_code, a secret, a payload or a path. The `action` is
   0x000B0016).
 - The `action` codes of SEAM-17 §3.2 were ruled as 40-54 and renumbered to 56-70 before merge; the registry comments
   and the console constants carry 56-70.
+
+[PROPOSED] (#1908 103face8e, S2.2 tasks 5b, 5c and 5d-a; #1909 4259febd2, the revoke; nv-stx3's rulings as owner,
+nv-stx6's details as SEAM-16 owner) **Installation and staged-package kinds as built.** Every row below is stream
+`node` (J1), A1, owner SEAM-16, in `schemas/telemetry/audit-kinds.v1.toml` (L355-L429), with its details member
+numbered by its code (`audit-event.v1.proto` oneof members 524295-524299, L307-L311; messages L765-L841). Each is
+written by nv-stx-agent in the host-journal batch of the record it reports, before the answer; a refused request
+writes none. The actor is the caller (the `node.admin` principal or a binding's console delegate); claim class
+`RuntimeObserved`. Details hold IDs, codes and counts only: no path, and no principal-supplied text.
+
+| Code | Name | Details | `action` |
+|---|---|---|---|
+| 0x00080007 | `ext.installation.disabled` | `ExtInstallationDesired` {1 `instance`, 2 `artifact` 32 B, 3 `generation` (kept), 4 `old_revision` ≥ 1 (the `If-Match`), 5 `new_revision` = old + 1, 6 `desired_state` `ExtDesiredState` (1 enabled, 2 disabled; matches the kind)}; target the installation. The effective state is unchanged; `ext.installation.activated` stays the effective edge's | 74 |
+| 0x00080008 | `ext.installation.enabled` | `ExtInstallationDesired` (as 0x00080007) | 74 |
+| 0x00080009 | `ext.package.staged_removed` | `ExtPackageStagedRemoved` {1 `artifact_digest` 32 B, 2 `size_bytes` (the staged tree's regular-file bytes reclaimed), 3 `origin` `ExtRemovalOrigin` (1 local, 2 console channel), 4 `initiator_id` 16 B non-zero (the principal, or the binding), 5 `package_name`, 6 `package_version`, 7 `publisher_key_id` (empty when unsigned)}; target the staged package (`staged_package`, the upload ID that staged it); batch of the `0x8030` v2 `removed` record | 75 |
+| 0x0008000A | `ext.installation.removed` | `ExtInstallationRemoved` {1 `installation_id` 16 B, 2 `artifact_digest` 32 B, 3 `prior_state` `InstallStateCode` (the `0x8032` key 5 codes 1-5), 4 `teardown` `ExtTeardownMode` (1 drain, 2 cancel)}; batch of the `0x8032` v3 `removed` record. A drain's outcome is not in it: a forced stop is recorded in the removal's operation (SEAM-17 §3.14.3) | 76 |
+| 0x0008000B | `ext.installation.revoked` | `ExtInstallationRevoked` {1 `installation_id`, 2 `artifact_digest`, 3 `prior_state` (active), 4 `revocation_floor` ≥ 1 (the record's key 7), 5 `mode` `ExtTeardownMode`}; batch of the `0x8032` v4 `revoked` record. The revoke's free-text reason stays in the record (key 25), never in the audit stream | 77 |
+
+Every enum above is closed and append-only, and 0 is refused.
 
 ### 3.7 Audit admission paths and ordering
 

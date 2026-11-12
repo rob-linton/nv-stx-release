@@ -566,6 +566,18 @@ def validate_member(name, m):
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         k = m.get("key_ids", b"")
         need(len(k) in range(32, 257, 32), "details.key_ids")
+    elif name == "mgt_recovery_resumed":
+        # WP-D1-18 slice 3: the session's key named by its key_id text ("sha256:" + 64 lowercase hex), never key bytes
+        common_ok(m.get("common"))
+        k = m.get("key_id", "")
+        need(k.startswith("sha256:") and len(k) == 71 and all(c in "0123456789abcdef" for c in k[7:]),
+             "details.key_id")
+    elif name == "mgt_recovery_journal_rebuilt":
+        # WP-D1-18 S2.18: the session's key named by its key_id text, never key bytes; the counts are any value
+        common_ok(m.get("common"))
+        k = m.get("key_id", "")
+        need(k.startswith("sha256:") and len(k) == 71 and all(c in "0123456789abcdef" for c in k[7:]),
+             "details.key_id")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -877,6 +889,9 @@ K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused 
 K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
 K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: agent.admin.local
 K_RECOVERY_POLICY_SET, LOCAL_RECOVERY_POLICY_UPDATE = 0x0007000C, 38  # WP-D1-18 slice 1a: agent.mgmt.local
+K_RECOVERY_RESUMED, RECOVERY_RESUME = 0x0007000F, 83  # WP-D1-18 slice 3: agent.recovery.local
+K_RECOVERY_JOURNAL_REBUILT, RECOVERY_JOURNAL_REBUILD = 0x00070010, 88  # WP-D1-18 S2.18: agent.recovery.local
+ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
 K_ACCOUNT_CREATED, K_ACCOUNT_DISABLED = 0x0007000D, 0x0007000E
@@ -1427,6 +1442,28 @@ def goldens():
         "common": common("local.recovery.policy.update", origin=3), "from_generation": 1, "to_generation": 2,
         "key_ids": bytes([0xA1] * 32) + bytes([0xB2] * 32)}}
     g["kind-mgt-recovery-policy-set"] = ev
+    # WP-D1-18 slice 3: a recovery session (principal and session, origin recovery, the recovery-role origin flag) asks
+    # the node to resume (action 83 = recovery.resume) and the provider ticker is asked to reconcile; the key is named
+    # by its key_id text only (here a fixed stand-in digest), never key bytes
+    ev = base(74, K_RECOVERY_RESUMED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+              action=RECOVERY_RESUME, request_id=REQ, claim_class=3, origin_flags=ORIGIN_RECOVERY_ROLE,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node"})
+    ev["details"] = {"mgt_recovery_resumed": {
+        "common": common("recovery.resume", origin=5), "reconcile_requested": True,
+        "key_id": "sha256:" + "c3" * 32}}
+    g["kind-mgt-recovery-resumed"] = ev
+    # WP-D1-18 S2.18: a recovery session rebuilds a journal that was read-only after an I/O error, in place (action
+    # 88 = recovery.journal.rebuild): 96 bytes of an unacknowledged batch, one whole frame, cut; the key named by its
+    # key_id text only
+    ev = base(75, K_RECOVERY_JOURNAL_REBUILT)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+              action=RECOVERY_JOURNAL_REBUILD, request_id=REQ, claim_class=3, origin_flags=ORIGIN_RECOVERY_ROLE,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node"})
+    ev["details"] = {"mgt_recovery_journal_rebuilt": {
+        "common": common("recovery.journal.rebuild", origin=5), "truncated_bytes": 96, "unacknowledged_frames": 1,
+        "key_id": "sha256:" + "c4" * 32}}
+    g["kind-mgt-recovery-journal-rebuilt"] = ev
     # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
     # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
     # details, never its login, password or verifier
@@ -1771,6 +1808,13 @@ def refusals(g):
     # S0.7 WP-M0-07 task 7: an account event naming a role no node.admin can grant
     mutate("refuse-account-role-set-4", "kind-mgt-account-created", "Invalid(details.role_set)",
            lambda e: e["details"]["mgt_account_created"].update(role_set=4))
+    # WP-D1-18 slice 3: a resume record naming its key by anything but the key_id text (here the bare hex digest)
+    mutate("refuse-recovery-resumed-key-id-without-prefix", "kind-mgt-recovery-resumed", "Invalid(details.key_id)",
+           lambda e: e["details"]["mgt_recovery_resumed"].update(key_id="c3" * 32))
+    # WP-D1-18 S2.18: a rebuild record naming its key by anything but the key_id text (here the bare hex digest)
+    mutate("refuse-recovery-journal-rebuilt-key-id-without-prefix", "kind-mgt-recovery-journal-rebuilt",
+           "Invalid(details.key_id)",
+           lambda e: e["details"]["mgt_recovery_journal_rebuilt"].update(key_id="c4" * 32))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))

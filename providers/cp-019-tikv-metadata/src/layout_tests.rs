@@ -112,7 +112,7 @@ fn a_k1_layout_2_store_is_refused_by_a_k2_broker_and_left_unchanged() {
     let why = refused.unwrap_err().to_string();
     assert!(
         why.contains("layout 2 is recorded")
-            && why.contains("only layout 3")
+            && why.contains("only layouts 3 and 4")
             && why.contains("re-seed"),
         "{why}"
     );
@@ -123,4 +123,56 @@ fn a_k1_layout_2_store_is_refused_by_a_k2_broker_and_left_unchanged() {
         Ok(LayoutGate::RecordedNow)
     ));
     assert_eq!(fresh.0.get(&descriptor(3).0), Some(&descriptor(3).1));
+}
+
+#[test]
+fn the_head_in_group_key_records_layout_4_and_never_serves_a_store_of_the_other_layout() {
+    let grouped = Placement::HEADS_GROUPED;
+    // an empty store started with the key on records layout 4 and stores heads in their group
+    let mut s = Mem::default();
+    assert_eq!(
+        run(check_in_as(&mut s, Want::Exactly(grouped))).unwrap(),
+        (LayoutGate::RecordedNow, grouped)
+    );
+    assert_eq!(s.0.get(&descriptor(4).0), Some(&descriptor(4).1));
+    s.0.insert(ns_key(0x30), vec![1]);
+    assert_eq!(
+        run(check_in_as(&mut s, Want::Exactly(grouped))).unwrap(),
+        (LayoutGate::Recorded, grouped)
+    );
+    // the key off on that store: refused, nothing written
+    let before = s.0.clone();
+    assert!(matches!(
+        run(check_in_as(&mut s, Want::Exactly(Placement::PLAIN))),
+        Err(LayoutRefusal::Mismatch {
+            recorded: 4,
+            want: 3
+        })
+    ));
+    assert_eq!(s.0, before);
+    // the key on over a layout-3 store: refused
+    let mut plain = Mem::default();
+    plain.0.insert(descriptor(3).0, descriptor(3).1);
+    assert!(matches!(
+        run(check_in_as(&mut plain, Want::Exactly(grouped))),
+        Err(LayoutRefusal::Mismatch {
+            recorded: 3,
+            want: 4
+        })
+    ));
+    // the seed tools serve either layout and keep its placement
+    assert_eq!(
+        run(check_in_as(
+            &mut s,
+            Want::Any {
+                fresh: Placement::PLAIN
+            }
+        ))
+        .unwrap(),
+        (LayoutGate::Recorded, grouped)
+    );
+    assert!(matches!(
+        run(check_in(&mut plain)),
+        Ok(LayoutGate::Recorded)
+    ));
 }

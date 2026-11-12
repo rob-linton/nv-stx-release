@@ -616,6 +616,11 @@ async fn route<S: AsyncRead + Unpin>(
     if super::upgrades::is_route(&head.method, &head.target) {
         return super::upgrades::route(s, head, &session, host, request).await;
     }
+    // S2.2 task 7b: the native-dependency service-upgrade plan, start and view read their Idempotency-Key from the
+    // head (the list and /cancel stay the registry's Reserved rows, below)
+    if package::service_upgrades::is_route(&head.method, &head.target) {
+        return package::service_upgrades::route(s, head, &session, host, request).await;
+    }
     // WP-D0-07 S1.7 PR-2: the installation create reads its Idempotency-Key from the head before the body; S2.2 task
     // 5b: so does its update, with its If-Match
     if super::installations::is_route(&head.method, &head.target)
@@ -730,6 +735,24 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.system_health.get" => system_health(host),
         // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
         "search.query" => super::search::search(&rq.body, &session, host).await,
+        // S4.2 g: ADMIN B/metadata-indexes through the CP-019 broker, admitted as the search is (SEAM-03 INV-MD-28)
+        "namespaces.buckets.metadata_indexes.list" => {
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find_map(|(k, v)| (*k == name).then_some(*v))
+                    .unwrap_or_default()
+            };
+            let query = rq.target.split_once('?').map(|(_, q)| q);
+            super::indexes::list(
+                param("namespace_id"),
+                param("bucket_id"),
+                query,
+                &session,
+                host,
+            )
+            .await
+        }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -845,9 +868,9 @@ fn readiness(host: &ClaimHost) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
 }
 
-/// The readiness body, the one builder `GET /v1/readiness` and the support bundle's `readiness.json` use; `None` when
-/// the wall clock has no RFC 3339 form.
-fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
+/// The readiness body, the one builder `GET /v1/readiness`, the support bundle's `readiness.json` and
+/// `POST /v1/recovery/resume` use; `None` when the wall clock has no RFC 3339 form.
+pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
     let development = development_summary(host);
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {
@@ -1203,7 +1226,11 @@ fn system_metrics(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) ->
     let Some(source) = host.metrics.as_ref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let families = source.families();
+    let mut families = source.families();
+    // S4.22 S3: CP-006's export self-metrics, from the report its supervisor left (SEAM-18 ruling Q2)
+    families.extend(super::metrics_read::export_families(
+        host.cp006_export.get().as_ref(),
+    ));
     match super::metrics_read::system_exposition(&families) {
         Ok((text, dropped)) => {
             if dropped > 0 {

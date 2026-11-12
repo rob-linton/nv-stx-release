@@ -32,8 +32,9 @@ pub(crate) trait ExecSource: Clone + Send + Sync + 'static {
     /// Empty for a node the source does not assign.
     fn assigned_namespaces(&self, node: &NodeId) -> Vec<NamespaceScope>;
 
-    /// The mount and pool ID of `node`'s pool row (PILOT: one pool per node), or `None` when the source names none.
-    fn pool_row(&self, node: &NodeId) -> Option<(PathBuf, PoolId)>;
+    /// The mount and pool ID of each of `node`'s pool rows, in the source's order (S6.27: one per data drive); empty when
+    /// the source names none.
+    fn pool_rows(&self, node: &NodeId) -> Vec<(PathBuf, PoolId)>;
 
     /// The credential-seal ring's sealer (SEAM-14 INV-AUZ-42: the Active member only), for CreateTenantPrincipal.
     fn sealer(&self) -> &dyn SecretSealer;
@@ -58,11 +59,12 @@ pub(crate) trait ExecSource: Clone + Send + Sync + 'static {
     }
 }
 
-/// The first pool row of `rows` that names `node`.
-fn row_of(rows: &[CatalogPoolRow], node: &NodeId) -> Option<(PathBuf, PoolId)> {
+/// Every pool row of `rows` that names `node`, in order.
+fn rows_of(rows: &[CatalogPoolRow], node: &NodeId) -> Vec<(PathBuf, PoolId)> {
     rows.iter()
-        .find(|r| r.node == *node)
+        .filter(|r| r.node == *node)
         .map(|r| (r.mount.clone(), r.pool))
+        .collect()
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -82,8 +84,8 @@ mod bed {
             self.source().assigned_namespaces(node)
         }
 
-        fn pool_row(&self, node: &NodeId) -> Option<(PathBuf, PoolId)> {
-            row_of(self.source().pools(), node)
+        fn pool_rows(&self, node: &NodeId) -> Vec<(PathBuf, PoolId)> {
+            rows_of(self.source().pools(), node)
         }
 
         fn sealer(&self) -> &dyn SecretSealer {
@@ -133,10 +135,10 @@ impl ExecSource for ProductSource {
         }
     }
 
-    fn pool_row(&self, node: &NodeId) -> Option<(PathBuf, PoolId)> {
+    fn pool_rows(&self, node: &NodeId) -> Vec<(PathBuf, PoolId)> {
         match &self.stand_ins {
-            ProductStandIns::Catalog(c) => row_of(c.pools(), node),
-            ProductStandIns::None => None,
+            ProductStandIns::Catalog(c) => rows_of(c.pools(), node),
+            ProductStandIns::None => Vec::new(),
         }
     }
 
@@ -189,7 +191,7 @@ pub(crate) mod tests {
         let src = ProductSource::new(ProductStandIns::None, Arc::clone(&rings));
         let node = NodeId::from_bytes([0x4D; 16]).unwrap();
         assert!(src.assigned_namespaces(&node).is_empty());
-        assert!(src.pool_row(&node).is_none());
+        assert!(src.pool_rows(&node).is_empty());
         assert_eq!(src.token_root().active(), Some(7));
         assert!(src.token_root().key(7).is_some());
     }

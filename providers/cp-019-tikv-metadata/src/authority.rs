@@ -1260,7 +1260,7 @@ pub struct TikvPolicySnapshot {
 }
 
 enum SnapSrc {
-    Tikv(Box<tikv_client::Snapshot>),
+    Tikv(Box<crate::head_place::PlacedSnap>),
     // built only by storage's held GET (exec_reads)
     Leased {
         values: std::sync::Arc<crate::read_lease::LeasedValues>,
@@ -1408,6 +1408,33 @@ impl PolicySnapshot for TikvPolicySnapshot {
             })
             .collect())
     }
+
+    async fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<crate::lb_adapter::HeadBatch, MdError> {
+        let snap = match &mut self.src {
+            SnapSrc::Tikv(s) => s,
+            SnapSrc::Leased { leases, entry, .. } => return Err(lease_gap(leases, entry)),
+        };
+        // S6.28 step 2 (SEAM-03 INV-MD-08, the co-owner's condition 1): a head range walks at most
+        // LIST_WALK_BUDGET stored rows per read and names where to resume; the page charges them to its budget
+        let w = snap
+            .scan_heads(start..end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(crate::lb_adapter::HeadBatch {
+            rows: w
+                .rows
+                .into_iter()
+                .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                .collect(),
+            walked: w.walked,
+            resume: w.resume,
+        })
+    }
 }
 
 impl PolicyStateStore for TikvAuthority {
@@ -1453,7 +1480,7 @@ impl TikvAuthority {
         Ok((
             version,
             TikvPolicySnapshot {
-                src: SnapSrc::Tikv(Box::new(self.client.snapshot(ts, Self::snapshot_options()))),
+                src: SnapSrc::Tikv(Box::new(self.placed_snapshot(ts, Self::snapshot_options()))),
                 _active: active,
                 fresh_ts: fresh.then_some(version),
             },
@@ -1671,6 +1698,9 @@ pub struct TikvAuthority {
     /// SEAM-06 §3.15 / nv-stx's SEAM-03 ruling (b) condition 3: the node whose TimeFrontier writes this authority
     /// certifies, set once from the hosting service's verified identity; `None` refuses every frontier write.
     time_writer: Option<[u8; 16]>,
+    /// S6.28 step 2: whether ObjectHead rows are stored in their object group (metadata layout 4), set from the
+    /// recorded layout by [`TikvAuthority::check_metadata_layout`] before anything is served; layout 3 until then.
+    heads_grouped: std::sync::atomic::AtomicBool,
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -1743,10 +1773,14 @@ impl TikvAuthority {
         // final transaction's lock is resolved at once); the heads of the locks still live are not read (answered
         // `None`: the caller's per-object step waits them out); a lock that appears after the scan still fails the read
         // (the slow path)
-        let wanted: std::collections::HashSet<&Vec<u8>> = encoded.iter().collect();
+        // S6.28 step 2: TiKV's locks sit on the stored keys (a head's group key under layout 4), so the lock scan and its
+        // match run on the stored keys and the held ones map back to the logical keys the read uses
+        let place = self.placement();
+        let stored: Vec<Vec<u8>> = encoded.iter().map(|k| place.store_key(k.clone())).collect();
+        let wanted: std::collections::HashSet<&Vec<u8>> = stored.iter().collect();
         let locked: std::collections::HashSet<Vec<u8>> = match (
-            encoded.iter().min(),
-            encoded.iter().max(),
+            stored.iter().min(),
+            stored.iter().max(),
         ) {
             (Some(lo), Some(hi)) => {
                 let mut end = hi.clone();
@@ -1780,8 +1814,10 @@ impl TikvAuthority {
                         .await
                         .map_err(|e| map_client_error(&e, None))?
                 };
-                let held: std::collections::HashSet<Vec<u8>> =
-                    live.iter().map(|l| l.key.clone()).collect();
+                let held: std::collections::HashSet<Vec<u8>> = live
+                    .iter()
+                    .map(|l| place.logical_key(l.key.clone()))
+                    .collect();
                 if !held.is_empty() {
                     let oldest = live.iter().map(|l| l.lock_version).min().unwrap_or(0);
                     let ttl = live.iter().map(|l| l.lock_ttl).max().unwrap_or(0);
@@ -2072,7 +2108,34 @@ impl TikvAuthority {
             lease_wait: crate::read_lease::WRITER_WAIT,
             gc: None,
             time_writer: None,
+            heads_grouped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// S6.28 step 2: where this authority stores ObjectHead rows.
+    #[must_use]
+    pub fn placement(&self) -> crate::head_place::Placement {
+        if self.heads_grouped.load(Ordering::Acquire) {
+            crate::head_place::Placement::HEADS_GROUPED
+        } else {
+            crate::head_place::Placement::PLAIN
+        }
+    }
+
+    /// A snapshot at `ts` that reads through this authority's head placement (S6.28 step 2).
+    pub(crate) fn placed_snapshot(
+        &self,
+        ts: tikv_client::Timestamp,
+        opts: TransactionOptions,
+    ) -> crate::head_place::PlacedSnap {
+        crate::head_place::PlacedSnap::new(self.client.snapshot(ts, opts), self.placement())
+    }
+
+    /// S6.28 step 2: stores ObjectHead rows by `place` from now on. Storage sets it once, from the recorded layout,
+    /// before it serves ([`TikvAuthority::check_metadata_layout`]); the real-TiKV scenarios set it per namespace.
+    pub fn set_placement(&self, place: crate::head_place::Placement) {
+        self.heads_grouped
+            .store(place.heads_grouped(), Ordering::Release);
     }
 
     /// SEAM-06 §3.15 (nv-stx's SEAM-03 ruling (b) condition 3): this authority certifies TimeFrontier writes as
@@ -2330,7 +2393,7 @@ impl TikvAuthority {
 
 /// A §3.7a `GuardedTxn` on one pessimistic TiKV transaction under one scope (INV-MD-04).
 pub struct TikvTxn<'a> {
-    txn: Transaction,
+    txn: crate::head_place::PlacedTxn,
     scope: MetadataScope,
     /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked before every typed get, range read,
     /// put and delete and before the marker; it restricts only the two outbox-grant purposes.
@@ -2484,7 +2547,8 @@ impl MetadataAuthority for TikvAuthority {
             a.started(txn.start_timestamp().version());
         }
         Ok(TikvTxn {
-            txn,
+            // S6.28 step 2: every request of this transaction goes through the deployment's head placement
+            txn: crate::head_place::PlacedTxn::new(txn, self.placement()),
             scope: scope.clone(),
             gate,
             buf: WriteBuffer::new(&opts),
@@ -2513,7 +2577,7 @@ impl MetadataAuthority for TikvAuthority {
         refuse_grant_scope(scope)?;
         let (t, n) = owner(scope)?;
         let (ts, _active) = self.gc_tso().await?;
-        let mut snap = self.client.snapshot(ts, Self::txn_options(true));
+        let mut snap = self.placed_snapshot(ts, Self::txn_options(true));
         let head_key = ObjectHeadKey {
             bucket: sel.bucket,
             key: sel.key.clone(),
@@ -2728,7 +2792,7 @@ impl TikvTxn<'_> {
             let (owner, ts) = (self.owner, self.txn.start_timestamp());
             async move {
                 let t = Instant::now();
-                let mut s = owner.client.snapshot(ts, TikvAuthority::snapshot_options());
+                let mut s = owner.placed_snapshot(ts, TikvAuthority::snapshot_options());
                 let got = s.batch_get(read).await.map(|pairs| {
                     pairs
                         .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
@@ -3490,29 +3554,52 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(Some((key, body)))
     }
 
-    async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        // S6.25 (F) D3: the marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
-        if let Some(m) = &marker
-            && let Err(e) = self.gate.marker(m)
-        {
-            return Err(self.abort(e).await);
+    async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        self.commit_many(marker.into_iter().collect()).await
+    }
+
+    // S6.28 L1: every commit, with no marker, one (a publication) or several (a group of publications under this one
+    // scope, INV-MD-04)
+    async fn commit_many(mut self, markers: Vec<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        // S6.25 (F) D3: each marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
+        for m in &markers {
+            if let Err(e) = self.gate.marker(m) {
+                return Err(self.abort(e).await);
+            }
         }
         // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
-        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row
-        let commit_id = marker
-            .as_ref()
+        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row. A
+        // group's undetermined commit is reported under its first member's CommitId; every member is settled by its own
+        let commit_id = markers
+            .first()
             .map(|m| m.key().commit())
             .or_else(|| self.scope.self_marked_commit().copied());
-        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
+        if markers.is_empty() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
             // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
             // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
             let e = unsupported();
             return Err(self.abort(e).await);
         }
-        if let Some(m) = &marker {
-            // SEAM-03 INV-MD-60: the marker is written in the publication's own transaction, expected absent, at the
+        for m in &markers {
+            // SEAM-03 INV-MD-60: each marker is written in its publication's own transaction, expected absent, at the
             // caller's placement (D37 K1: an object publication's marker is in its object's group)
             if let Err(e) = self.queue(m.key(), Some(m.body()), Expect::Absent) {
+                return Err(self.abort(e).await);
+            }
+        }
+        // S6.28 L1: a group's members never share a key. A locking read sees TiKV, not this buffer (`apply`), so a key
+        // two members queued would be checked against the stored value twice and the later write would win unseen:
+        // refused before anything is applied, and the caller publishes each member on its own
+        if markers.len() > 1 {
+            let mut seen = std::collections::HashSet::with_capacity(self.buf.muts.len());
+            let shared = !self.buf.muts.iter().all(|m| seen.insert(m.key.as_slice()));
+            drop(seen);
+            if shared {
+                tracing::warn!(
+                    members = markers.len(),
+                    "cp-019: a group publication's members share a key; refused, each publishes alone"
+                );
+                let e = unsupported();
                 return Err(self.abort(e).await);
             }
         }
@@ -3590,8 +3677,12 @@ impl GuardedTxn for TikvTxn<'_> {
                     (e, &self._active, commit_id.as_ref())
                 {
                     // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
-                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it
+                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it. S6.28 L1:
+                    // so does every other member of a group, each until its own reconcile
                     a.undetermined(*id.as_bytes());
+                    for m in markers.iter().skip(1) {
+                        a.undetermined(*m.key().commit().as_bytes());
+                    }
                 }
                 if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
                     // a definite non-commit (since D37 cut 3 also an unlocked insert refused by TiKV's constraint check

@@ -723,6 +723,17 @@ pub const RECOVERY_CHALLENGES_PATH: &str = "/v1/recovery/challenges";
 pub const RECOVERY_SESSIONS_PATH: &str = "/v1/recovery/sessions";
 /// The evidence route (slice 2), behind the recovery session.
 pub const RECOVERY_EVIDENCE_PATH: &str = "/v1/recovery/evidence";
+/// The resume route (slice 3), behind the recovery session.
+pub const RECOVERY_RESUME_PATH: &str = "/v1/recovery/resume";
+/// The reinstall-provider route (slice 4), behind the recovery session: the node's installation create
+/// ([`crate::installation::InstallationCreate`] in, [`crate::installation::InstallationAccepted`] out).
+pub const RECOVERY_PROVIDERS_PATH: &str = "/v1/recovery/providers";
+/// The import-bundle route (slice 5), behind the recovery session: [`RecoveryBundleImport`] in,
+/// [`RecoveryBundleImported`] out.
+pub const RECOVERY_BUNDLES_PATH: &str = "/v1/recovery/bundles";
+/// The journal-rebuild route (S2.18), behind the recovery session: [`RecoveryJournalRebuild`] in,
+/// [`RecoveryJournalRebuildReport`] out.
+pub const RECOVERY_JOURNAL_REBUILD_PATH: &str = "/v1/recovery/journal/rebuild";
 /// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
 pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
 /// The length of a challenge nonce.
@@ -1104,6 +1115,201 @@ pub struct RecoveryEvidence {
     pub last_admission: EvidenceSection<AdmissionEvidence>,
 }
 
+/// The 200 of `POST /v1/recovery/resume` (SEAM-17 §3.19 Resume row): the readiness re-evaluated after the resume was
+/// audited, and whether the provider ticker was asked to recompute the run set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryResumed {
+    pub node_id: String,
+    pub resumed_at: crate::meta::Rfc3339Millis,
+    /// `false` when the agent has no provider set or packages store to ask.
+    pub reconcile_requested: bool,
+    /// The installed providers, as [`RecoveryEvidence::providers`] reports them.
+    pub providers: EvidenceSection<ProvidersEvidence>,
+    /// The body `GET /v1/readiness` answers.
+    pub readiness: crate::discovery::Readiness,
+}
+
+/// The body of `POST /v1/recovery/bundles` (SEAM-17 §3.19 Import bundle row): a digest the §3.14.2 uploads staged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryBundleImport {
+    pub staged_artifact_digest: nv_stx_types::ArtifactDigest,
+}
+
+/// What the import found for one artifact of a bundle: `Staged`, or the first check that failed, in this order.
+/// Append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleVerdict {
+    /// Served, eligible at the node's mode and epoch now, its kept manifest matching its digest and, when signed, a
+    /// signer the trust policy in force still admits for its kind, unrevoked.
+    Staged,
+    /// No served staged record at the digest (a pin only: an unserved bundle is refused).
+    NotStaged,
+    /// Development-verified, and the node is not in development at that record's epoch (`DEP_DEV_ONLY_ARTIFACT`).
+    DevOnlyIneligible,
+    /// Signed, and no recorded signer is a key the trust policy in force admits for the kind, or the digest or a
+    /// signer's key is revoked.
+    Untrusted,
+    /// The kept manifest is missing or does not hash to the digest.
+    ManifestUnreadable,
+    /// A pin whose staged record's kind or name differs from the pin's.
+    PinMismatch,
+}
+
+impl BundleVerdict {
+    /// The SEAM-19 code of a failing verdict (the import's `ext.package.rejected` record and `nv-stxctl`'s exit);
+    /// `None` for `Staged`.
+    #[must_use]
+    pub fn error_code(self) -> Option<nv_stx_errors::ErrorCode> {
+        use nv_stx_errors::dep;
+        match self {
+            Self::Staged => None,
+            Self::NotStaged | Self::PinMismatch => Some(dep::DEP_DEPENDENCY_MISSING),
+            Self::DevOnlyIneligible => Some(dep::DEP_DEV_ONLY_ARTIFACT),
+            Self::Untrusted => Some(dep::DEP_SIGNER_NOT_TRUSTED),
+            Self::ManifestUnreadable => Some(dep::DEP_ARTIFACT_DIGEST_MISMATCH),
+        }
+    }
+}
+
+/// One artifact of [`RecoveryBundleImported`]: the staged record's kind, name and version, or the pin's kind and
+/// name (and an empty version) when nothing is staged at the digest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleMember {
+    pub artifact_digest: nv_stx_types::ArtifactDigest,
+    pub kind: nv_stx_types::ArtifactKind,
+    pub name: String,
+    pub version: String,
+    pub verdict: BundleVerdict,
+}
+
+/// The 200 of `POST /v1/recovery/bundles` (SEAM-17 §3.19 Import bundle row: "Verifies signed release/configuration/
+/// recovery bundle; stages only"): the bundle's verdict and, for a `profile`, each pin's in manifest order. Nothing is
+/// installed, activated, staged or removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryBundleImported {
+    pub node_id: String,
+    pub checked_at: crate::meta::Rfc3339Millis,
+    pub bundle: BundleMember,
+    pub members: Vec<BundleMember>,
+    /// `true` exactly when the bundle and every member are [`BundleVerdict::Staged`].
+    pub importable: bool,
+}
+
+impl RecoveryBundleImported {
+    /// Whether `bundle` and every one of `members` are staged: the value [`Self::importable`] carries.
+    #[must_use]
+    pub fn all_staged(bundle: &BundleMember, members: &[BundleMember]) -> bool {
+        bundle.verdict == BundleVerdict::Staged
+            && members.iter().all(|m| m.verdict == BundleVerdict::Staged)
+    }
+}
+
+/// The `remedy` every [`RecoveryJournalRebuildReport`] carries: the route is the in-place alternative to a restart.
+pub const JOURNAL_REBUILD_REMEDY: &str = "A restart of nv-stx-agent is the documented first remedy for a read-only host \
+     journal; this route is the in-place alternative.";
+
+/// The body of `POST /v1/recovery/journal/rebuild` (SEAM-17 §3.19 Journal rebuild row): `apply: false` reports what a
+/// rebuild would keep and cut (Phase A only, nothing written); `apply: true` rebuilds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryJournalRebuild {
+    pub apply: bool,
+}
+
+/// What the rebuild found or did. Append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalRebuildOutcome {
+    /// The journal takes appends: there is nothing to rebuild.
+    NotNeeded,
+    /// A dry run: the journal is read-only after an I/O error and an apply would rebuild it in place.
+    Rebuildable,
+    /// The journal was rebuilt in place and its audit record written; it takes appends again.
+    Rebuilt,
+    /// A dry run that an apply would refuse; `reason` says why.
+    NotRebuildable,
+}
+
+/// Why there is nothing to rebuild, or why it would be refused. Append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalRebuildReason {
+    /// The journal takes appends.
+    JournalWritable,
+    /// Read-only for damage, not after an I/O error, or the files diverge from the acknowledged frames: a later slice.
+    Damaged,
+    /// The files hold a complete batch that was never acknowledged: the restart's replay decides it (SEAM-20 INV-ERR-13).
+    UnacknowledgedFramesDurable,
+    /// An interrupted compaction is left for the open to finish: the restart does it.
+    CompactionPending,
+    /// The audit share is at `recovery-floor`: the rebuild's audit record could not be written.
+    AuditFloor,
+    /// A journal file could not be read.
+    Unreadable,
+}
+
+/// The journal's state in a [`RecoveryJournalRebuildReport`]: after the rebuild when one ran, else now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRebuildState {
+    pub writable: bool,
+    /// The read-only reason's snake_case name, `null` while writable.
+    pub read_only_reason: Option<String>,
+    /// The open rule Phase A picked (`0`, `1`, `1b`, `2`, `3`, `4` or `5`); `null` when the files were not read.
+    pub open_rule: Option<String>,
+    /// Decimal strings: the newest snapshot's seq (0: none), the last acknowledged seq and the acknowledged frames kept.
+    pub snapshot_seq: String,
+    pub last_seq: String,
+    pub records: String,
+}
+
+/// What a rebuild cuts (dry run) or cut (apply): never an acknowledged frame. Decimal strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRebuildDropped {
+    /// The unacknowledged tail, cut back to the last acknowledged frame boundary.
+    pub truncated_bytes: String,
+    /// The whole frames that tail holds.
+    pub unacknowledged_frames: String,
+    /// Temporary files of a failed segment roll.
+    pub temporary_files: String,
+}
+
+/// What a rebuild never changes: the node, the last identity-floors frame and the recovery policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRebuildPreserved {
+    pub node_id: String,
+    /// The seq of the last `0x8013` frame, a decimal string; `null` before activation.
+    pub floors_seq: Option<String>,
+    /// A decimal string; `null` when no policy is set.
+    pub recovery_policy_generation: Option<String>,
+}
+
+/// The 200 of `POST /v1/recovery/journal/rebuild` (SEAM-17 §3.19 Journal rebuild row: "From the last valid snapshot
+/// and readable frames; never resets identity or floors").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryJournalRebuildReport {
+    pub node_id: String,
+    pub checked_at: crate::meta::Rfc3339Millis,
+    /// Whether this request rebuilt the journal.
+    pub applied: bool,
+    pub outcome: JournalRebuildOutcome,
+    /// Set exactly when `outcome` is `not_needed` or `not_rebuildable`.
+    pub reason: Option<JournalRebuildReason>,
+    pub journal: JournalRebuildState,
+    pub dropped: JournalRebuildDropped,
+    pub preserved: JournalRebuildPreserved,
+    /// Always [`JOURNAL_REBUILD_REMEDY`].
+    pub remedy: String,
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1133,6 +1339,182 @@ mod tests {
         want.extend_from_slice(&[7; 32]);
         want.extend_from_slice(&[9; 32]);
         assert_eq!(m, want);
+    }
+
+    /// The import-bundle wire forms. DENY: an unknown member in the request or a verdict entry, a digest that is not
+    /// `sha256:` + 64 lowercase hex, an unknown verdict, a retired kind. ALLOW: both bodies round-trip with the
+    /// snake_case verdicts and kebab-case kinds the components document names, and `importable` is `all_staged`.
+    #[test]
+    fn the_bundle_bodies_round_trip_and_refuse_unknown_members() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        let req: RecoveryBundleImport =
+            serde_json::from_str(&format!(r#"{{"staged_artifact_digest":"{d}"}}"#)).unwrap();
+        assert_eq!(req.staged_artifact_digest.to_string(), d);
+        for bad in [
+            format!(r#"{{"staged_artifact_digest":"{d}","x":1}}"#),
+            format!(r#"{{"staged_artifact_digest":"{}"}}"#, d.to_uppercase()),
+            r#"{"staged_artifact_digest":"sha256:ab"}"#.to_owned(),
+            "{}".to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<RecoveryBundleImport>(&bad).is_err(),
+                "{bad}"
+            );
+        }
+        let member = |verdict| BundleMember {
+            artifact_digest: req.staged_artifact_digest,
+            kind: nv_stx_types::ArtifactKind::NativeDependency,
+            name: "n".into(),
+            version: "1.0.0".into(),
+            verdict,
+        };
+        let all = [
+            (BundleVerdict::Staged, "staged"),
+            (BundleVerdict::NotStaged, "not_staged"),
+            (BundleVerdict::DevOnlyIneligible, "dev_only_ineligible"),
+            (BundleVerdict::Untrusted, "untrusted"),
+            (BundleVerdict::ManifestUnreadable, "manifest_unreadable"),
+            (BundleVerdict::PinMismatch, "pin_mismatch"),
+        ];
+        for (v, text) in all {
+            let j = serde_json::to_value(member(v)).unwrap();
+            assert_eq!(j["verdict"], text);
+            assert_eq!(j["kind"], "native-dependency");
+            assert_eq!(
+                serde_json::from_value::<BundleMember>(j).unwrap(),
+                member(v)
+            );
+        }
+        let codes: Vec<_> = all
+            .iter()
+            .map(|(v, _)| v.error_code().and_then(|c| c.name()))
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                None,
+                Some("DEP_DEPENDENCY_MISSING"),
+                Some("DEP_DEV_ONLY_ARTIFACT"),
+                Some("DEP_SIGNER_NOT_TRUSTED"),
+                Some("DEP_ARTIFACT_DIGEST_MISMATCH"),
+                Some("DEP_DEPENDENCY_MISSING"),
+            ]
+        );
+        let mut j = serde_json::to_value(member(BundleVerdict::Staged)).unwrap();
+        j["verdict"] = serde_json::json!("installed");
+        assert!(serde_json::from_value::<BundleMember>(j.clone()).is_err());
+        j["verdict"] = serde_json::json!("staged");
+        j["extra"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<BundleMember>(j.clone()).is_err());
+        j.as_object_mut().unwrap().remove("extra");
+        j["kind"] = serde_json::json!("debug-tool");
+        assert!(serde_json::from_value::<BundleMember>(j).is_err());
+        let ok = member(BundleVerdict::Staged);
+        assert!(RecoveryBundleImported::all_staged(&ok, &[]));
+        assert!(RecoveryBundleImported::all_staged(
+            &ok,
+            std::slice::from_ref(&ok)
+        ));
+        assert!(!RecoveryBundleImported::all_staged(
+            &ok,
+            &[ok.clone(), member(BundleVerdict::NotStaged)]
+        ));
+        assert!(!RecoveryBundleImported::all_staged(
+            &member(BundleVerdict::Untrusted),
+            &[]
+        ));
+    }
+
+    /// The journal-rebuild wire forms. DENY: a request without `apply`, with another member or a non-boolean `apply`; a
+    /// report with an unknown member, an unknown outcome or reason. ALLOW: both bodies round-trip with the snake_case
+    /// outcomes and reasons the components document names, `null` members included.
+    #[test]
+    fn the_journal_rebuild_bodies_round_trip_and_refuse_unknown_members() {
+        for (text, apply) in [(r#"{"apply":false}"#, false), (r#"{"apply":true}"#, true)] {
+            let r: RecoveryJournalRebuild = serde_json::from_str(text).unwrap();
+            assert_eq!(r.apply, apply);
+            assert_eq!(serde_json::to_string(&r).unwrap(), text);
+        }
+        for bad in [
+            "{}",
+            r#"{"apply":1}"#,
+            r#"{"apply":"true"}"#,
+            r#"{"apply":true,"x":1}"#,
+            "[]",
+        ] {
+            assert!(
+                serde_json::from_str::<RecoveryJournalRebuild>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        let report = RecoveryJournalRebuildReport {
+            node_id: "nd_0123456789abcdefghjkmnpqrs".into(),
+            checked_at: crate::meta::Rfc3339Millis::try_from("2026-11-12T01:02:03.004Z".to_owned())
+                .unwrap(),
+            applied: false,
+            outcome: JournalRebuildOutcome::NotRebuildable,
+            reason: Some(JournalRebuildReason::UnacknowledgedFramesDurable),
+            journal: JournalRebuildState {
+                writable: false,
+                read_only_reason: Some("after_io_error".into()),
+                open_rule: None,
+                snapshot_seq: "0".into(),
+                last_seq: "7".into(),
+                records: "7".into(),
+            },
+            dropped: JournalRebuildDropped {
+                truncated_bytes: "0".into(),
+                unacknowledged_frames: "0".into(),
+                temporary_files: "0".into(),
+            },
+            preserved: JournalRebuildPreserved {
+                node_id: "nd_0123456789abcdefghjkmnpqrs".into(),
+                floors_seq: None,
+                recovery_policy_generation: Some("1".into()),
+            },
+            remedy: JOURNAL_REBUILD_REMEDY.into(),
+        };
+        let j = serde_json::to_value(&report).unwrap();
+        assert_eq!(j["outcome"], "not_rebuildable");
+        assert_eq!(j["reason"], "unacknowledged_frames_durable");
+        assert!(j["journal"]["open_rule"].is_null() && j["preserved"]["floors_seq"].is_null());
+        assert_eq!(
+            serde_json::from_value::<RecoveryJournalRebuildReport>(j.clone()).unwrap(),
+            report
+        );
+        for (o, text) in [
+            (JournalRebuildOutcome::NotNeeded, "not_needed"),
+            (JournalRebuildOutcome::Rebuildable, "rebuildable"),
+            (JournalRebuildOutcome::Rebuilt, "rebuilt"),
+            (JournalRebuildOutcome::NotRebuildable, "not_rebuildable"),
+        ] {
+            assert_eq!(serde_json::to_value(o).unwrap(), text);
+        }
+        for (r, text) in [
+            (JournalRebuildReason::JournalWritable, "journal_writable"),
+            (JournalRebuildReason::Damaged, "damaged"),
+            (
+                JournalRebuildReason::UnacknowledgedFramesDurable,
+                "unacknowledged_frames_durable",
+            ),
+            (
+                JournalRebuildReason::CompactionPending,
+                "compaction_pending",
+            ),
+            (JournalRebuildReason::AuditFloor, "audit_floor"),
+            (JournalRebuildReason::Unreadable, "unreadable"),
+        ] {
+            assert_eq!(serde_json::to_value(r).unwrap(), text);
+        }
+        let mut bad = j.clone();
+        bad["extra"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<RecoveryJournalRebuildReport>(bad).is_err());
+        let mut bad = j.clone();
+        bad["outcome"] = serde_json::json!("reset");
+        assert!(serde_json::from_value::<RecoveryJournalRebuildReport>(bad).is_err());
+        let mut bad = j;
+        bad["reason"] = serde_json::json!("unclaimed");
+        assert!(serde_json::from_value::<RecoveryJournalRebuildReport>(bad).is_err());
     }
 
     #[test]

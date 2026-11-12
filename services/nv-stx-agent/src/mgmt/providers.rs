@@ -35,7 +35,9 @@
 //! `installations/<installation-id>/active -> ../../releases/<d>`); only the `(instance, entrypoint)` key differs
 //! ([`ProviderSpec::release`]). There is no second digest mechanism.
 //!
-//! The supervisor dispatches nothing yet, and never runs on the async runtime.
+//! The supervisor dispatches nothing yet, and never runs on the async runtime. A CP-006 session with an
+//! [`ExportContext`] (S4.22 S2b-2) is served instead of only watched: `CONFIG_APPLY` of the stored configuration and
+//! the host method `metrics_snapshot` ([`serve_export`]).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -54,8 +56,12 @@ use nv_stx_config::helper::HostedInstance;
 use nv_stx_config::installation_record::Teardown;
 use nv_stx_config::provider_run::{self, RunSource};
 use nv_stx_extension_api::provider_channel::host::{
-    ChannelError, FamilyRef, HostSession, ProviderExpectation, Timeouts,
+    ChannelError, FamilyRef, HostSession, Incoming, ProviderExpectation, Timeouts,
 };
+use nv_stx_telemetry::export::channel::{self as export_channel, BodyError};
+
+use super::metrics_read::SystemMetricSource;
+use super::observability_store::{ExportReport, ExportStatus, ObservabilityHost};
 
 use crate::bootstrap_store::Journal;
 
@@ -313,9 +319,48 @@ pub(crate) struct SupervisorConfig {
     pub(crate) release_owner: u32,
     pub(crate) uid: ProviderUid,
     pub(crate) backoff: Backoff,
+    /// What a CP-006 session serves (S4.22 S2b-2): `None` keeps the session idle, watched for its end only.
+    pub(crate) export: Option<Arc<ExportContext>>,
 }
 
+/// What the agent serves the export provider over its session (S4.22 S2b-2; SEAM-18 §3.29, ruling Q1): the stored
+/// configuration as `CONFIG_APPLY`, and the host method `metrics_snapshot` of `nv-stx.telemetry-export.v1`, which
+/// answers this agent's system-scope series and records the provider's sink status for `GET`.
+pub(crate) struct ExportContext {
+    pub(crate) observability: Arc<ObservabilityHost>,
+    pub(crate) metrics: Arc<dyn SystemMetricSource>,
+    pub(crate) status: ExportStatus,
+    /// The OTLP producer's instance: drawn once per agent process, so a restart re-anchors the provider's epoch.
+    pub(crate) producer_instance: u64,
+    /// `service.instance.id`: the node ID's text form.
+    pub(crate) service_instance_id: String,
+}
+
+impl std::fmt::Debug for ExportContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportContext")
+            .field("service_instance_id", &self.service_instance_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `service.name` of the agent's exported series.
+pub(crate) const EXPORT_SERVICE_NAME: &str = "nv-stx-agent";
+/// How long one wait for the provider's next request lasts before the stored configuration is looked at again.
+const EXPORT_WAIT: Duration = Duration::from_secs(1);
+/// How long a started frame may take to arrive whole.
+const EXPORT_FRAME: Duration = Duration::from_secs(5);
+
 impl SupervisorConfig {
+    /// This configuration, serving `export` when it is CP-006's (every other instance ignores it).
+    #[must_use]
+    pub(crate) fn with_export(mut self, export: Option<Arc<ExportContext>>) -> Self {
+        if *self.spec == CP006 {
+            self.export = export;
+        }
+        self
+    }
+
     /// A card: the instance's socket below `/run/nv-stx` (CP-023 `providers/cp-023/nvpv.sock`, CP-020
     /// `provider-mgmt/cp-020/mgmt.sock`), the release layout below `/var/lib/nv-stx` owned by root, and the
     /// instance's account from `/etc/passwd`.
@@ -329,6 +374,7 @@ impl SupervisorConfig {
             release_owner: 0,
             uid: ProviderUid::Account(PathBuf::from(PASSWD)),
             backoff: Backoff::PRODUCTION,
+            export: None,
         }
     }
 
@@ -345,6 +391,7 @@ impl SupervisorConfig {
             release_owner: uid,
             uid: ProviderUid::Fixed(uid),
             backoff: Backoff::PRODUCTION,
+            export: None,
         }
     }
 }
@@ -359,9 +406,81 @@ struct Control {
     session: Mutex<Option<HostSession>>,
     /// Set by [`Self::quiesce`]: the supervisor no longer owns the instance's status (a newer supervisor may).
     detached: AtomicBool,
+    /// A test's hold points ([`QuiesceRace`]); unset, they do nothing.
+    #[cfg(test)]
+    race: OnceLock<Arc<QuiesceRace>>,
+}
+
+/// A test's hold points forcing the losing order of S2b-2 merge review HIGH-1, a revoke's [`Control::quiesce`] against
+/// the supervisor thread after the CP-006 export loop: quiesce sets its flags, then waits; the supervisor, held just
+/// after the loop returned until those flags are set, runs its stopped branch first; only then does quiesce take the
+/// session. Each wait is bounded ([`Self::BOUND`]) as a safety net, and an expired bound is recorded.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct QuiesceRace {
+    state: Mutex<RaceState>,
+    moved: Condvar,
+}
+
+/// Which hold points of a [`QuiesceRace`] were reached, and whether a bound expired.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RaceState {
+    /// `quiesce` set `detached` and `stopped` and is about to take the session.
+    pub(crate) flags_set: bool,
+    /// The supervisor thread ran its stopped branch after the export loop.
+    pub(crate) supervisor_ran: bool,
+    /// A wait ended on its bound, not on the other side.
+    pub(crate) expired: bool,
+}
+
+#[cfg(test)]
+impl QuiesceRace {
+    const BOUND: Duration = Duration::from_secs(10);
+
+    pub(crate) fn state(&self) -> RaceState {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mark_and_wait(&self, mark: impl FnOnce(&mut RaceState), until: impl Fn(&RaceState) -> bool) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        mark(&mut g);
+        self.moved.notify_all();
+        let (mut g, t) = self
+            .moved
+            .wait_timeout_while(g, Self::BOUND, |s| !until(s))
+            .unwrap_or_else(PoisonError::into_inner);
+        if t.timed_out() {
+            g.expired = true;
+        }
+    }
 }
 
 impl Control {
+    /// [`QuiesceRace`]: `quiesce` has set its flags; it waits for the supervisor's stopped branch.
+    #[cfg(test)]
+    fn race_flags_set(&self) {
+        if let Some(r) = self.race.get() {
+            r.mark_and_wait(|s| s.flags_set = true, |s| s.supervisor_ran);
+        }
+    }
+
+    /// [`QuiesceRace`]: the export loop returned; the supervisor waits for `quiesce`'s flags.
+    #[cfg(test)]
+    fn race_supervisor_returned(&self) {
+        if let Some(r) = self.race.get() {
+            r.mark_and_wait(|_| {}, |s| s.flags_set);
+        }
+    }
+
+    /// [`QuiesceRace`]: the supervisor ran its stopped branch; `quiesce` may take the session now.
+    #[cfg(test)]
+    fn race_supervisor_ran(&self) {
+        if let Some(r) = self.race.get() {
+            r.mark_and_wait(|s| s.supervisor_ran = true, |_| true);
+        }
+    }
+
     fn detached(&self) -> bool {
         self.detached.load(Ordering::SeqCst)
     }
@@ -392,6 +511,8 @@ impl Control {
         self.detached.store(true, Ordering::SeqCst);
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.wake.notify_all();
+        #[cfg(test)]
+        self.race_flags_set();
         self.take_session()
     }
 
@@ -951,6 +1072,12 @@ impl ProviderSet {
         self.reconcile_owed.store(true, Ordering::SeqCst);
     }
 
+    /// Whether a reconcile is owed to the ticker (a test with no ticker reads what a route asked for).
+    #[cfg(test)]
+    pub(crate) fn reconcile_is_owed(&self) -> bool {
+        self.reconcile_owed.load(Ordering::SeqCst)
+    }
+
     /// The same set with a test's restart interval (the Stop interval too) and tick.
     #[cfg(test)]
     pub(crate) fn with_restart_timing(mut self, interval: Duration, tick: Duration) -> Self {
@@ -965,6 +1092,19 @@ impl ProviderSet {
     pub(crate) fn with_drain_grace(mut self, grace: Duration) -> Self {
         self.drain_grace = grace;
         self
+    }
+
+    /// Arms `race`'s hold points on `instance`'s running supervisor ([`QuiesceRace`]); false when none runs or one was
+    /// armed already.
+    #[cfg(test)]
+    pub(crate) fn arm_quiesce_race(&self, instance: &str, race: &Arc<QuiesceRace>) -> bool {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        HOSTED
+            .iter()
+            .zip(running.iter())
+            .find(|(s, _)| s.instance == instance)
+            .and_then(|(_, slot)| slot.as_ref())
+            .is_some_and(|sup| sup.control.race.set(Arc::clone(race)).is_ok())
     }
 
     /// The revoke mode held for `instance`, with its record's seq (S2.2 M3; a test's view of the bounded map).
@@ -1621,15 +1761,30 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                 status.set_running(digest);
                 delay = cfg.backoff.initial;
                 tracing::info!(provider = instance, admitted_digest = %hex(&digest), "nvpv/1 session up");
-                let why = liveness(watch);
+                // S4.22 S2b-2: CP-006 with an export context is served through the session the control holds
+                let why = match cfg.export.as_deref() {
+                    Some(ctx) => {
+                        drop(watch);
+                        serve_export(ctx, control)
+                    }
+                    None => liveness(watch),
+                };
+                #[cfg(test)]
+                control.race_supervisor_returned();
                 // S2.2 M3: a revoke's drain or cancel set the status already, and a newer supervisor may own it now
                 if !control.detached() {
                     status.set_down();
                 }
                 control.set_live(None);
                 if control.stopped() {
-                    // agent shutdown: the provider is told, then the session closes (a revoke took it already)
-                    control.shutdown_held();
+                    // agent shutdown: the provider is told, then the session closes. A revoke's drain or cancel
+                    // (detached) is waiting in `quiesce` to take the session itself, and the export loop held it until
+                    // now: it is left there, never shut down here with the drain's grace lost (S2b-2 merge review HIGH-1)
+                    if !control.detached() {
+                        control.shutdown_held();
+                    }
+                    #[cfg(test)]
+                    control.race_supervisor_ran();
                     break;
                 }
                 drop(control.take_session());
@@ -1749,6 +1904,103 @@ fn liveness(mut watch: UnixStream) -> String {
         Ok(_) => "the provider sent an unsolicited byte (protocol violation)".to_owned(),
         Err(e) => format!("session read failed: {}", e.kind()),
     }
+}
+
+/// Serves the export provider's session until it ends or the supervisor stops (S4.22 S2b-2): the stored configuration
+/// goes out as `CONFIG_APPLY` whenever its generation differs from the one this session last carried, and each
+/// `metrics_snapshot` request is answered with this agent's system-scope series. Any other request is answered
+/// `ERR_UNSUPPORTED` by the session; anything but a request ends it. Returns why the session ended.
+fn serve_export(ctx: &ExportContext, control: &Control) -> String {
+    // the session stays in the control (S2.2 M3: a revoke's drain or cancel takes it from there); each round holds it
+    // for at most EXPORT_WAIT plus a frame, and a taken session ends this loop
+    let lock = || {
+        control
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let family = lock()
+        .as_ref()
+        .map(|s| s.family_index(export_channel::FAMILY_ID, export_channel::FAMILY_MAJOR));
+    let Some(Some(family)) = family else {
+        return "the session did not negotiate nv-stx.telemetry-export.v1".to_owned();
+    };
+    let methods = [(family, export_channel::METHOD_METRICS_SNAPSHOT)];
+    let mut carried = 0u64;
+    while !control.stopped() {
+        let mut held = lock();
+        let Some(session) = held.as_mut() else {
+            return "the session was taken by a drain or cancel".to_owned();
+        };
+        if let Some((generation, body)) = ctx.observability.export_config()
+            && generation != carried
+        {
+            // the provider is configured only by the stored generation, pinned in the frame (SEAM-16 §3.19.5)
+            match session.config_apply(family, generation, &body) {
+                Ok(()) => tracing::info!(
+                    provider = CP006.instance,
+                    generation,
+                    "export configuration sent"
+                ),
+                Err(ChannelError::TooLarge(_)) => {
+                    // fail closed (XO ruling on S2b-2 review MED-3): the generation that does not fit may remove a
+                    // sink, so the provider gets an empty set pinned to it, which revokes every earlier grant
+                    tracing::warn!(
+                        provider = CP006.instance,
+                        generation,
+                        "export configuration over max_body; an empty sink set is sent in its place"
+                    );
+                    if let Err(e) =
+                        session.config_apply(family, generation, &export_channel::empty_config())
+                    {
+                        return format!("CONFIG_APPLY failed: {e:?}");
+                    }
+                }
+                Err(e) => return format!("CONFIG_APPLY failed: {e:?}"),
+            }
+            carried = generation;
+        }
+        match session.next_request(EXPORT_WAIT, EXPORT_FRAME, &methods) {
+            Ok(Incoming::Idle) => {}
+            Ok(Incoming::Request(req)) => {
+                let answer = snapshot_answer(ctx, &req.body);
+                if let Err(e) = session.respond(req, answer) {
+                    return format!("RESPONSE failed: {e:?}");
+                }
+            }
+            Ok(Incoming::Unsupported { family, method }) => {
+                tracing::warn!(
+                    provider = CP006.instance,
+                    family,
+                    method,
+                    "undeclared host method refused"
+                );
+            }
+            Err(e) => return format!("{e:?}"),
+        }
+    }
+    "the supervisor stopped".to_owned()
+}
+
+/// The answer to one `metrics_snapshot` request: the provider's sink status is recorded for `GET` (display only),
+/// then this agent's system-scope series are encoded.
+fn snapshot_answer(ctx: &ExportContext, body: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let req = export_channel::decode_request(body).map_err(|e| match e {
+        BodyError::TooMany => "ERR_LIMIT_EXCEEDED",
+        _ => "ERR_MALFORMED_MESSAGE",
+    })?;
+    // SEAM-18 INV-TEL-36: the report is display data; it never reaches the configuration or a mutation's answer
+    ctx.status.set(ExportReport {
+        generation: req.generation,
+        sinks: req.sinks,
+    });
+    // SEAM-18 INV-TEL-09: only system-scope series of system-exported families cross to the exporter
+    Ok(export_channel::encode_snapshot(
+        ctx.producer_instance,
+        EXPORT_SERVICE_NAME,
+        &ctx.service_instance_id,
+        &ctx.metrics.families(),
+    ))
 }
 
 /// The admitted release digest `<d>` of the instance `cfg.spec` names (R-D): the one rule shared with the helper's

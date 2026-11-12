@@ -1700,6 +1700,76 @@ domain = "interned:registered_metric_name"
 bound = 256
 justify = "one value per registered metric name; the registry is closed and generated"
 
+# CP-006 export self-metrics (S4.22 S3; SEAM-18 owner ruling Q2, 10 November 2026). Served by the agent at
+# GET /v1/system/metrics from CP-006's last sink-status report. `sink` is the configured sink name (at most 16 per
+# generation, SeriesBudget 32 with __overflow__ across re-applies). Ruling Q2 names the outcome key `outcome`, but the
+# registry-wide `outcome` has another enum and a row may not redeclare it, so the row key is `result` (owed a seam row).
+
+[[metric]]
+name = "nvstx_tel_export_spool_bytes"
+type = "gauge"
+unit = "bytes"
+labels = ["sink"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "CP-006"
+basis = "Export spool backlog per sink, 64 MiB per node (SEAM-18 §3.29; owner ruling Q2)"
+[[metric.key]]
+key = "sink"
+domain = "interned:export_sink"
+bound = 32
+
+[[metric]]
+name = "nvstx_tel_export_dropped_total"
+type = "counter"
+unit = "count"
+labels = ["sink", "plane"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "CP-006"
+basis = "Batches the full export spool dropped, oldest first; loss is visible (SEAM-18 §3.29, INV-TEL-36; owner ruling Q2)"
+[[metric.key]]
+key = "sink"
+domain = "interned:export_sink"
+bound = 32
+[[metric.key]]
+key = "plane"
+domain = "enum"
+values = ["metrics", "logs", "traces", "audit"]
+
+[[metric]]
+name = "nvstx_tel_export_batches_total"
+type = "counter"
+unit = "count"
+labels = ["sink", "result"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "CP-006"
+basis = "Export batch outcomes per sink (SEAM-18 §3.29; owner ruling Q2)"
+note = "ruling Q2's `outcome` key is `result` here: the registry-wide `outcome` enum differs and may not be redeclared"
+[[metric.key]]
+key = "sink"
+domain = "interned:export_sink"
+bound = 32
+[[metric.key]]
+key = "result"
+domain = "enum"
+values = ["ok", "retried", "rejected", "dropped"]
+
+[[metric]]
+name = "nvstx_tel_export_reconnects_total"
+type = "counter"
+unit = "count"
+labels = ["sink"]
+scope = "sys"
+owner_seam = "SEAM-18"
+source_service = "CP-006"
+basis = "Collector dials made after a failed attempt, while backing off (SEAM-18 §3.29; owner ruling Q2)"
+[[metric.key]]
+key = "sink"
+domain = "interned:export_sink"
+bound = 32
+
 # SEAM-23 rows (nv-stx3 ruling K1, 10 November 2026)
 
 [[metric]]

@@ -14,11 +14,11 @@
 //! [`assemble_bucket`] is the read-time oracle of §3.6.1 / §3.16: it builds the `BucketContext` an answer carries from
 //! the catalog entry and the record read at one timestamp, and refuses a pair that disagrees.
 
-use super::publication::{Body, bad, id, in_range, required_enum};
+use super::publication::{Body, MAX_PROVIDER_ATTACHMENT_LEN, bad, id, in_range, required_enum};
 use crate::error::MdCodecError;
-use nv_stx_types::BucketContext;
 use nv_stx_types::canon::Cbe;
 use nv_stx_types::id::PrincipalId;
+use nv_stx_types::{BucketContext, ProviderAttachment};
 use std::fmt;
 
 /// `schema_version` of each body here (their own, not the publication bodies').
@@ -90,6 +90,20 @@ pub struct BucketRecord {
     pub state: i32,
     #[prost(bytes = "vec", tag = "10")]
     pub context: Vec<u8>,
+    /// S4.6 Object Lock slice 2 (owner rulings of nv-stx5 and nv-stx, 10 November 2026): empty (absent), or exactly one
+    /// SEAM-02 `ProviderAttachment`, the version-lifecycle provider's Object Lock configuration, which MD never
+    /// interprets. Present means the bucket is lock-enabled. Not a BucketContext input (R14's context checks ignore it).
+    #[prost(bytes = "vec", tag = "64")]
+    pub provider_attachment: Vec<u8>,
+}
+
+impl BucketRecord {
+    /// Whether the bucket is Object Lock enabled: field 64 is present (owner ruling D2). Presence is all core reads;
+    /// the configuration inside belongs to the provider.
+    #[must_use]
+    pub fn lock_enabled(&self) -> bool {
+        !self.provider_attachment.is_empty()
+    }
 }
 
 /// PolicyDocument `0x06` v1, bucket policy (R15). `Debug` shows the length only: the document is never rendered.
@@ -202,6 +216,21 @@ impl Body for BucketRecord {
         }
         if ctx.encryption.id.as_bytes().as_slice() != self.encryption_profile.as_slice() {
             return Err(bad("context encryption profile differs from the record"));
+        }
+        // SEAM-03 INV-MD-38: field 64 is absent or exactly one structurally valid attachment (the R5 rule of
+        // ObjectVersion), never filler; the provider's bytes are not interpreted (SEAM-02 §3.13d)
+        if self.lock_enabled()
+            && (self.provider_attachment.len() > MAX_PROVIDER_ATTACHMENT_LEN
+                || ProviderAttachment::from_cbe_slice(&self.provider_attachment).is_err())
+        {
+            return Err(bad(
+                "provider_attachment is not one SEAM-02 ProviderAttachment",
+            ));
+        }
+        // SEAM-03 INV-MD-38: a lock-enabled bucket stays versioned (MVP §7 L548), checked on presence alone, on write
+        // and on read
+        if self.lock_enabled() && self.versioning != Versioning::Enabled as i32 {
+            return Err(bad("a lock-enabled bucket's versioning is not Enabled"));
         }
         Ok(())
     }

@@ -1,0 +1,310 @@
+//! S4.12 slice 1 (cargo feature `ec-provisional`): the PUT session's half of one-stripe erasure coding
+//! ([`super::super::ec`]). [`PutSession::set_ec`] takes the node's EC plan before any byte; the session then gathers its
+//! `k` records, computes the `m` parity fragments with the injected coder over the data zero-padded to the record size,
+//! and writes all `k + m` fragments at once, one record per pool, each on that pool's own writer threads
+//! ([`DynDriveIo`]); the write that cuts the last record returns only once all `k + m` are durable (SEAM-05 INV-IO-01:
+//! a stripe is acknowledged only with every fragment durable, SEAM-04 §3.12). [`PutSession::finish`] then encodes the
+//! SEAM-04 §3.12 descriptor with the engine's own SHA-256 as `group_sha256`.
+
+use std::sync::Arc;
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
+use nv_stx_errors::{NvStxError, err};
+use nv_stx_format::crc32c::crc32c;
+use nv_stx_format::desc::MediaClass;
+use nv_stx_format::record::RecordKind;
+use nv_stx_format::segment::LaneClass;
+use nv_stx_format::stripe::{
+    CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
+    StripeFragment, StripeMember, encode_stripe_descriptor,
+};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{EcGroupId, SecurityDomainId};
+
+use super::super::drive_io::{DriveId, DynDriveIo};
+use super::super::ec::{EcPlain, EcPlan, EcRows, ParityCoder};
+use super::{
+    GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob, answered_all,
+    bind_store_scope, refuse,
+};
+
+/// An EC session's plan and, once written, its stripe.
+pub(super) struct EcState<'s> {
+    k: u8,
+    m: u8,
+    coder: Arc<dyn ParityCoder>,
+    drives: &'s dyn DynDriveIo,
+    pools: Vec<(DriveId, StoreScope)>,
+    topology_generation: u64,
+    /// The gather budget the stripe's `k` records and `m` parity buffers hold beyond the session's own batch.
+    _hold: Option<GatherHold>,
+    written: Option<Written>,
+}
+
+/// A written stripe: its ID, its members and their CRCs in member order, and the parity records' receipts.
+struct Written {
+    stripe_id: EcGroupId,
+    members: Vec<StripeMember>,
+    fragments: Vec<StripeFragment>,
+    parity: Vec<DurabilityReceipt>,
+}
+
+/// A PUT written plain under the EC layout: logged at debug with its reason, never an error.
+fn plain(reason: EcPlain) -> Result<bool, NvStxError> {
+    tracing::debug!(
+        ec.plain = ?reason,
+        "io.put: written plain under the EC layout (not one whole stripe of this slice)"
+    );
+    Ok(false)
+}
+
+impl<'s, St: EncodedStore> PutSession<'s, St> {
+    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe over `plan`: its `k` records (exactly the session's
+    /// planned count; [`super::super::ec::ec_limits`] sizes them) on pools `0..k` and `m` parity records on pools
+    /// `k..k + m`, all through `plan.drives`. Applies before any byte to a fresh whole body written as records on the
+    /// shared lane, not held and not striped; otherwise the session is unchanged and this returns `Ok(false)` (logged
+    /// `ec.plain` at debug). Every scope must be bound to `ctx` for WRITE, the pools distinct and open, and the coder the
+    /// one provisional scheme the descriptor codec knows.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a plan that is not as above; `bind_store_scope`'s refusal of a scope.
+    pub fn set_ec(&mut self, ctx: &RequestContext, plan: EcPlan<'s>) -> Result<bool, NvStxError> {
+        if self.ec.is_some()
+            || self.stripe.is_some()
+            || self.inline.is_some()
+            || self.holds_record()
+            || self.stream.is_some()
+            || self.cutter.received() > 0
+        {
+            return plain(EcPlain::Session);
+        }
+        let (k, m) = (usize::from(plan.k), usize::from(plan.m));
+        if k == 0
+            || m == 0
+            || plan.pools.len() != k.saturating_add(m)
+            || plan.topology_generation == 0
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        // SEAM-04 INV-PF-04: the descriptor records the coder's scheme, so only the one registered (provisional) scheme
+        // is written, never another coder's bytes under its code
+        if plan.coder.scheme()
+            != (
+                CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+                CODING_MATRIX_VERSION_1,
+            )
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        let open = plan.drives.pool_ids();
+        for (i, (pool, scope)) in plan.pools.iter().enumerate() {
+            // SEAM-05 INV-IO-14: every fragment's scope is this request's own namespace, under WRITE with its epoch
+            bind_store_scope(ctx, scope, StoreOps::WRITE)?;
+            // SEAM-05 INV-IO-16: the k + m fragments sit on k + m distinct pools
+            if !open.contains(pool) || plan.pools[..i].iter().any(|(p, _)| p == pool) {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+        }
+        if self.planned != k {
+            return plain(EcPlain::TooSmall);
+        }
+        // SEAM-05 INV-IO-40: the stripe is bounded by k records of the record size; its records beyond the session's
+        // own batch and its m parity buffers draw on the gather budget, and without it the PUT is written plain
+        let extra = u64::try_from(k.saturating_sub(self.batch).saturating_add(m))
+            .ok()
+            .and_then(|n| n.checked_mul(self.record_size))
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let hold = if extra == 0 {
+            None
+        } else {
+            match self.budget.take(extra) {
+                Some(h) => Some(h),
+                None => return plain(EcPlain::NoBudget),
+            }
+        };
+        self.batch = k;
+        self.ec = Some(EcState {
+            k: plan.k,
+            m: plan.m,
+            coder: plan.coder,
+            drives: plan.drives,
+            pools: plan.pools,
+            topology_generation: plan.topology_generation,
+            _hold: hold,
+            written: None,
+        });
+        Ok(true)
+    }
+
+    /// Whether this session writes one erasure-coded stripe (S4.12 slice 1).
+    pub fn erasure_coded(&self) -> bool {
+        self.ec.is_some()
+    }
+
+    /// Writes the stripe: the `k` gathered records and their `m` parity fragments, one record per pool, all at once on
+    /// their pools' own threads, each job's receipts checked on their own (SEAM-04 INV-PF-11). A failed job fails the
+    /// PUT; the others' records are orphans for the reclaimer, as an abandoned PUT's are.
+    pub(super) async fn write_ec(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let payloads = core::mem::take(&mut self.pending);
+        let rs = usize::try_from(self.record_size).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let Self {
+            ec,
+            receipts,
+            security_domain,
+            profile_context,
+            staging_lease,
+            ..
+        } = self;
+        let Some(s) = ec.as_mut() else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        let (k, m) = (usize::from(s.k), usize::from(s.m));
+        // every data fragment but the last is a whole record; the last is 1..=rs bytes (SEAM-04 §3.12 group cut)
+        let shaped = payloads.len() == k
+            && payloads.iter().enumerate().all(|(i, p)| {
+                !p.is_empty() && p.len() <= rs && (i.saturating_add(1) == k || p.len() == rs)
+            });
+        if s.written.is_some() || !shaped || !receipts.is_empty() {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        let mut parity = vec![vec![0u8; rs]; m];
+        {
+            // the last data fragment zero-padded to rs for the computation only; it is written unpadded
+            let last = payloads.last().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            let padded = (last.len() < rs).then(|| {
+                let mut v = vec![0u8; rs];
+                if let Some(head) = v.get_mut(..last.len()) {
+                    head.copy_from_slice(last);
+                }
+                v
+            });
+            let data: Vec<&[u8]> = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, p)| match &padded {
+                    Some(v) if i.saturating_add(1) == k => v.as_slice(),
+                    _ => p.as_slice(),
+                })
+                .collect();
+            let mut out: Vec<&mut [u8]> = parity.iter_mut().map(Vec::as_mut_slice).collect();
+            s.coder.encode_into(s.k, s.m, &data, &mut out)?;
+        }
+        let stripe_id = ids.ec_group_id()?;
+        let rs64 = self_len(rs)?;
+        let mut members = Vec::with_capacity(k.saturating_add(m));
+        let mut fragments = Vec::with_capacity(k.saturating_add(m));
+        let mut records = Vec::with_capacity(k.saturating_add(m));
+        for (i, payload) in payloads.into_iter().chain(parity).enumerate() {
+            let index = u8::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            let span = u32::try_from(payload.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            let record_id = ids.record_id()?;
+            members.push(StripeMember {
+                record_id: *record_id.as_bytes(),
+                group_offset: u64::from(index)
+                    .checked_mul(rs64)
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                span,
+            });
+            // SEAM-04 INV-PF-29: each fragment's checksum, of its bytes as written, persists in the descriptor
+            fragments.push(StripeFragment {
+                fragment_index: index,
+                fragment_crc32c: crc32c(&payload),
+            });
+            records.push(OwnedRecord {
+                record_id,
+                kind: RecordKind::DataChunk,
+                security_domain: *security_domain,
+                representation: RAW,
+                logical_length: u64::from(span),
+                payload,
+                tlvs: vec![profile_context.clone()],
+                staging_lease: *staging_lease,
+            });
+        }
+        let mut jobs = Vec::with_capacity(records.len());
+        for (r, (pool, scope)) in records.into_iter().zip(&s.pools) {
+            jobs.push(InFlight::issue(
+                s.drives,
+                *pool,
+                WriteJob {
+                    scope: scope.clone(),
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: vec![r],
+                    stream: None,
+                },
+            ));
+        }
+        // SEAM-05 INV-IO-01: the stripe is durable only with all k + m fragments durable (SEAM-04 §3.12)
+        answered_all(&mut jobs).await;
+        let mut all = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            all.extend(j.receipts()?);
+        }
+        if all.len() != k.saturating_add(m) {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        let parity_receipts = all.split_off(k);
+        receipts.extend(all);
+        tracing::debug!(stripe = ?stripe_id, k, m, "io.put: one erasure-coded stripe written");
+        s.written = Some(Written {
+            stripe_id,
+            members,
+            fragments,
+            parity: parity_receipts,
+        });
+        Ok(())
+    }
+}
+
+/// `n` as a u64 (checked).
+fn self_len(n: usize) -> Result<u64, NvStxError> {
+    u64::try_from(n).map_err(|_| refuse(err::ERR_INTERNAL))
+}
+
+/// The stripe's rows for [`PutSession::finish`]: `None` without a stripe; with one, the SEAM-04 §3.12 descriptor (its
+/// group digest the engine's own SHA-256 of the body, its owner the session's scope and security domain) and the
+/// parity receipts.
+pub(super) fn rows(
+    ec: Option<&EcState<'_>>,
+    scope: &StoreScope,
+    security_domain: SecurityDomainId,
+    record_size: u64,
+    sha256: &[u8; 32],
+    logical_length: u64,
+) -> Result<Option<EcRows>, NvStxError> {
+    let Some(s) = ec else {
+        return Ok(None);
+    };
+    let w = s
+        .written
+        .as_ref()
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let (coding_scheme, coding_matrix_version) = s.coder.scheme();
+    let d = StripeDescriptorV1 {
+        k: s.k,
+        m: s.m,
+        coding_scheme,
+        coding_matrix_version,
+        stripe_id: *w.stripe_id.as_bytes(),
+        tenant_id: *scope.tenant.as_bytes(),
+        namespace_id: *scope.namespace.as_bytes(),
+        security_domain_id: *security_domain.as_bytes(),
+        stripe_generation: 1,
+        topology_generation: s.topology_generation,
+        stripe_data_length: logical_length,
+        fragment_length: record_size,
+        members: w.members.clone(),
+        fragments: w.fragments.clone(),
+        group_sha256: *sha256,
+    };
+    let descriptor = encode_stripe_descriptor(&d).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(Some(EcRows {
+        stripe_id: w.stripe_id,
+        k: s.k,
+        m: s.m,
+        descriptor,
+        parity: w.parity.clone(),
+    }))
+}

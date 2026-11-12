@@ -153,6 +153,7 @@ fn seed_bucket(m: &mut MemPolicyStore, s: &NamespaceScope, name: &str, id: u8, o
             bucket_policy_generation: 9,
             state: BucketState::Active as i32,
             context: bucket_ctx(id).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     );
     let k = PolicyStripeKey {
@@ -326,7 +327,9 @@ fn search_request(
 /// [`request`] in A's `photos` with the S4.2 (d) `content_type` filter.
 fn indexed(who: u8, prefix: &str, ct: &str, page: u16, cursor: Option<Vec<u8>>) -> Vec<u8> {
     let mut r = broker::decode_request(&request(who, a(), "photos", prefix, page, cursor)).unwrap();
-    let BrokerOp::Search(s) = &mut r.op;
+    let BrokerOp::Search(s) = &mut r.op else {
+        panic!("not a search")
+    };
     s.content_type = Some(ct.into());
     broker::encode_request(&r).unwrap()
 }
@@ -495,6 +498,7 @@ fn page(f: &Fx<'_>, body: &[u8]) -> SearchPage {
     match answer(f, ServiceRole::Agent, body).1 {
         BrokerAnswer::Page(p) => p,
         BrokerAnswer::Refused(c) => panic!("refused {c:?}"),
+        BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
     }
 }
 
@@ -502,6 +506,7 @@ fn refused(f: &Fx<'_>, body: &[u8]) -> (Vec<u8>, nv_stx_errors::ErrorCode) {
     match answer(f, ServiceRole::Agent, body) {
         (b, BrokerAnswer::Refused(c)) => (b, c),
         (_, BrokerAnswer::Page(p)) => panic!("answered {} hits", p.hits.len()),
+        (_, BrokerAnswer::Indexes(l)) => panic!("answered {} indexes", l.indexes.len()),
     }
 }
 
@@ -850,7 +855,9 @@ fn indexed_request(
         facets,
     ))
     .unwrap();
-    let BrokerOp::Search(s) = &mut r.op;
+    let BrokerOp::Search(s) = &mut r.op else {
+        panic!("not a search")
+    };
     s.content_type = Some(ct.into());
     broker::encode_request(&r).unwrap()
 }
@@ -1229,7 +1236,9 @@ fn size_request(
         facets,
     ))
     .unwrap();
-    let BrokerOp::Search(s) = &mut r.op;
+    let BrokerOp::Search(s) = &mut r.op else {
+        panic!("not a search")
+    };
     s.size_range = Some(broker::SizeRange { min, max });
     broker::encode_request(&r).unwrap()
 }
@@ -1402,7 +1411,9 @@ fn a_size_range_needs_a_ready_size_index_and_never_rides_with_content_type() {
             &[],
         ))
         .unwrap();
-        let BrokerOp::Search(s) = &mut r.op;
+        let BrokerOp::Search(s) = &mut r.op else {
+            panic!("not a search")
+        };
         s.content_type = Some("text/plain".into());
         s.bucket = BucketName::new(bucket).unwrap();
         broker::encode_request(&r).unwrap()
@@ -1754,3 +1765,8 @@ fn fixture_parts() -> FixtureParts {
         holders: vec![],
     }
 }
+
+// S4.2 slice g: the index list, over this module's store and fixture
+#[cfg(test)]
+#[path = "lb_adapter_indexes_tests.rs"]
+mod indexes;

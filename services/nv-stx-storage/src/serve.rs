@@ -762,7 +762,12 @@ pub(crate) async fn product_prestart(
                     start.identity.audit_seal_key(),
                     nv_stx_kernel_clock::read,
                 )
-                .with_cluster(start.identity.cluster());
+                .with_cluster(start.identity.cluster())
+                // S4.12 slice 1: `ec_layout` with the injected coder; set with none injected, the start is refused
+                .with_ec(
+                    crate::ec::at_start(cfg.ec_layout, crate::ec::installed_coder())
+                        .map_err(StartError::Config)?,
+                );
                 // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
                 // with the start-time crash replay above. Its fallbacks come from the signed catalog before anything is
                 // served: more than one `holders[]` node, or a bucket versioning that cannot be read, sends every PUT
@@ -771,6 +776,8 @@ pub(crate) async fn product_prestart(
                 let bench =
                     crate::exec::bench_ack::object_meta_gate(None, cfg.object_meta_one_sync);
                 if let Some(ack) = &bench {
+                    // S6.28 L1: group publication, off unless the product key turns it on
+                    ack.set_group_publication(cfg.object_meta_group_publication);
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -875,6 +882,11 @@ async fn start_and_serve(
     // is checked where the bed source is loaded (`meta_host::build`)
     #[cfg(feature = "bed-config-source")]
     let bench = crate::exec::bench_ack::object_meta_gate(bench, cfg.object_meta_one_sync);
+    // S6.28 L1: group publication, off unless the key turns it on (the same product key on the bed)
+    #[cfg(feature = "bed-config-source")]
+    if let Some(ack) = &bench {
+        ack.set_group_publication(cfg.object_meta_group_publication);
+    }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;
@@ -1083,6 +1095,15 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
+            // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
+            .with_stripe(cfg.bed_stripe)
+            // S6.27: the per-drive writer path and striping, off unless `drive_writers = true`
+            .with_drive_writers(cfg.drive_writers)
+            // S4.12 slice 1: `ec_layout` with the injected coder; set with none injected, the start is refused
+            .with_ec(
+                crate::ec::at_start(cfg.ec_layout, crate::ec::installed_coder())
+                    .map_err(StartError::Config)?,
+            )
             .with_cluster(ident.cluster())
             .with_writer_lock_acquire(cfg.writer_lock_acquire)
             .with_builtin_indexes(crate::exec::index_feed::IndexFields {
@@ -1347,6 +1368,8 @@ async fn start_and_serve(
             &cfg.pools,
             cfg.bed_plain_pools,
             cfg.small_record_lanes,
+            cfg.data_io,
+            cfg.drive_writers,
             b,
             h,
             exec_host
@@ -1368,9 +1391,11 @@ async fn start_and_serve(
         // exec server (`DataSink::hosted`: its crash replay, then the data path); without one the pools stay unhosted
         #[cfg(feature = "data-path")]
         let host: crate::pools::ProductHost = match (product_sink, read) {
-            (Some((meta, sink)), Some(read)) => {
-                Box::new(crate::pools::GetHost::new(meta, read).with_sink(Some(sink)))
-            }
+            (Some((meta, sink)), Some(read)) => Box::new(
+                crate::pools::GetHost::new(meta, read)
+                    .with_drive_writers(cfg.drive_writers)
+                    .with_sink(Some(sink)),
+            ),
             (sink, read) => {
                 if sink.is_some() {
                     tracing::error!(
@@ -1387,12 +1412,18 @@ async fn start_and_serve(
             drop(read);
             Box::new(crate::pools::Unhosted)
         };
+        // S6.29: the data I/O keys are data-path keys; a build without a data path keeps CP-014's default
+        #[cfg(feature = "data-path")]
+        let data_io = cfg.data_io;
+        #[cfg(not(feature = "data-path"))]
+        let data_io = nv_stx_cp_014_xfs_store::data_io::DataIo::default();
         Some(crate::pools::product_opening(
             &cfg.pools,
             tokio::runtime::Handle::current(),
             rows,
             product_node,
             cfg.small_record_lanes,
+            data_io,
             host,
         ))
     };

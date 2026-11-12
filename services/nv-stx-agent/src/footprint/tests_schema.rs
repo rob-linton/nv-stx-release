@@ -295,6 +295,8 @@ fn bluefield_facts() -> PlatformFacts {
         card: "bf3-b3220".into(),
         installed_abis: BTreeMap::from([("mgmt_api".into(), vec!["1.0".into()])]),
         installed_dependencies: vec![ArtifactDigest([9; 32])],
+        // verification input only: never in the footprint report's closed platform object (asserted below)
+        vendor_linked_dependencies: vec![ArtifactDigest([7; 32])],
     }
 }
 
@@ -312,6 +314,7 @@ fn generic_facts() -> PlatformFacts {
         card: String::new(),
         installed_abis: BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
@@ -441,6 +444,12 @@ fn the_schema_and_an_all_measured_report_agree() {
     assert_eq!(
         v["platform"]["installed_dependencies"],
         json!([format!("sha256:{}", "09".repeat(32))])
+    );
+    // the step-7 vendor-linked set is verification input, never a reported fact (the schema's platform is closed)
+    assert!(
+        v["platform"].get("vendor_linked_dependencies").is_none(),
+        "{}",
+        v["platform"]
     );
 }
 

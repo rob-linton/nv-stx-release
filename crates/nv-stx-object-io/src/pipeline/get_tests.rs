@@ -703,12 +703,26 @@ fn directory_entry(
     n: u8,
     compression: u16,
 ) -> RecordDirectoryEntry {
+    directory_entry_on(record, bytes, allocation(n), POOL, compression)
+}
+
+/// The pool every record of [`put`] lies on.
+const POOL: [u8; 16] = [30; 16];
+
+/// [`directory_entry`] of a record in `allocation` on `pool` (S6.27: a striped object's records lie on several).
+fn directory_entry_on(
+    record: [u8; 16],
+    bytes: &[u8],
+    allocation: [u8; 16],
+    pool: [u8; 16],
+    compression: u16,
+) -> RecordDirectoryEntry {
     let locator = encode_locator(&RecordLocatorV1 {
         span_len: 65_536,
         offset: FIRST_RECORD_OFFSET,
         segment_generation: 1,
-        pool_id: [30; 16],
-        allocation_id: allocation(n),
+        pool_id: pool,
+        allocation_id: allocation,
         segment_id: [31; 16],
         prefix_crc: 0,
     })
@@ -736,7 +750,7 @@ fn directory_entry(
         stored_length: bytes.len() as u64,
         placements: vec![Placement {
             node_id: [8; 16].to_vec(),
-            pool_id: [30; 16].to_vec(),
+            pool_id: pool.to_vec(),
             locator: locator.to_vec(),
             placement_generation: 1,
             allocation_generation: 1,
@@ -1290,6 +1304,181 @@ async fn preserve_a_bound_get_reads_each_window_into_its_granted_slot() {
     let mut big = open(&w, &ctx, &whole(b"obj")).await.unwrap();
     assert!(!big.bind_slots(pool(4096)));
     assert!(!big.starved());
+}
+
+/// S6.29 B1: a whole-object GET larger than the old 64 MiB band top, and one the size of a unet3d sample (~146 MB),
+/// streams through a session's four 1 MiB slots window by window: each handed-off slot is granted again (the lb's
+/// regrant), every byte arrives in order, and the digest is verified. No window needs more than its one slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_get_past_64_mib_streams_through_four_slots_byte_exact() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    const MIB: usize = 1024 * 1024;
+    // the read path's own pool admits 1 MiB records, as storage's 1 MiB slot sessions do
+    let w = world_sized(8, MIB as u64, 4);
+    let ctx = context(NS_A, BUCKET);
+    let opts = Opts {
+        record: MIB,
+        block: 65_536,
+        ..Opts::default()
+    };
+    for (key, len) in [
+        (&b"past-64"[..], 64 * MIB + 1),
+        (&b"unet3d"[..], 146_600_628),
+    ] {
+        let bytes = data(len, 9);
+        put(&w, &ctx, BUCKET, key, &bytes, &opts);
+        let slots = HostPool::with_reuse(
+            PoolConfig {
+                slots: 4,
+                slot_bytes: MIB as u64,
+                align: 64,
+            },
+            Reuse::SameNamespace,
+        )
+        .unwrap();
+        let mut s = open(&w, &ctx, &whole(key)).await.unwrap();
+        assert!(
+            s.bind_slots(slots.clone()),
+            "{len}: every record fits one slot"
+        );
+        for i in 0..4 {
+            s.grant_slot(i);
+        }
+        let (mut got, mut windows) = (Vec::with_capacity(len), 0usize);
+        while let Some(item) = s.next().await {
+            let v = item.unwrap();
+            assert!(v.view().len() <= MIB, "{len}: one slot per window");
+            got.extend_from_slice(v.view());
+            windows += 1;
+            let i = v.hand_off();
+            s.grant_slot(i);
+        }
+        assert_eq!(windows, len.div_ceil(MIB), "{len}");
+        assert!(got == bytes, "{len}: byte-exact");
+        assert_eq!(s.payload_check(), PayloadCheck::DigestVerified, "{len}");
+        drop(s);
+        assert_eq!(slots.stats().in_use, 0, "{len}: every slot released");
+    }
+}
+
+/// #1393 review M1 (S6.29 B1): a GET that ended early can leave a lease on one of the session's slots after the lb
+/// got the slots back, and the lb's grant for the next GET can name that slot. PRESERVE: the next GET's window waits
+/// for the old lease to drop and then reads byte-exact into the slot, instead of failing with a 500. DENY: a slot
+/// whose old lease never drops fails the GET after the bounded wait; the old owner keeps its slot throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_grant_of_a_slot_an_ended_get_still_holds_waits_for_its_release() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 3);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let slots = HostPool::with_reuse(
+        PoolConfig {
+            slots: 2,
+            slot_bytes: SLOT,
+            align: 64,
+        },
+        Reuse::SameNamespace,
+    )
+    .unwrap();
+    // the ended GET: its first window still holds slot 0 when the GET is gone
+    let mut ended = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(ended.bind_slots(slots.clone()));
+    ended.grant_slot(0);
+    let held = ended.next().await.unwrap().unwrap();
+    drop(ended);
+    assert_eq!(slots.stats().in_use, 1);
+    // PRESERVE: the next GET is granted slot 0 first; the old lease drops 100 ms later
+    let mut next = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(next.bind_slots(slots.clone()));
+    next.grant_slot(0);
+    next.grant_slot(1);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    let mut got = Vec::new();
+    while let Some(item) = next.next().await {
+        let v = item.expect("the window waits for the old lease, never a 500");
+        got.extend_from_slice(v.view());
+        let i = v.hand_off();
+        next.grant_slot(i);
+    }
+    release.join().unwrap();
+    assert_eq!(got, bytes);
+    drop(next);
+    assert_eq!(slots.stats().in_use, 0);
+    // DENY: an old lease that is never dropped fails the GET once the wait is spent, and keeps its slot
+    let mut ended = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(ended.bind_slots(slots.clone()));
+    ended.grant_slot(0);
+    let stuck = ended.next().await.unwrap().unwrap();
+    drop(ended);
+    let mut late = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(late.bind_slots(slots.clone()));
+    late.grant_slot(0);
+    let started = std::time::Instant::now();
+    assert!(matches!(late.next().await, Some(Err(_))));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(2),
+        "the wait is bounded, not skipped"
+    );
+    assert_eq!(
+        &stuck.view()[..100],
+        &bytes[..100],
+        "the old owner's slot is untouched"
+    );
+}
+
+/// #1393 review M1, the cancel case (S6.29 B1 review): a GET dropped with read-ahead windows already queued for it
+/// (each holding its relay slot) releases those slots at once, rather than parking them in the read path's channel
+/// until that read-path slot is reused, so the lb's next grant of them never waits on a lease nobody will drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_dropped_get_releases_the_slots_of_its_queued_windows() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 4);
+    // no recorded digest: the plain path, so no hasher takes the next window out of the channel
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let slots = HostPool::with_reuse(
+        PoolConfig {
+            slots: 3,
+            slot_bytes: SLOT,
+            align: 64,
+        },
+        Reuse::SameNamespace,
+    )
+    .unwrap();
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(s.bind_slots(slots.clone()));
+    for i in 0..3 {
+        s.grant_slot(i);
+    }
+    // the first window is taken and handed off; the next is read ahead into its slot and queued
+    let first = s.next().await.unwrap().unwrap();
+    assert_eq!(first.hand_off(), 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while slots.stats().in_use < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        slots.stats().in_use >= 1,
+        "a read-ahead window holds its slot"
+    );
+    // a 10 KB read finishes in microseconds: by now the window is queued for the stream, not in flight
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(s);
+    // nothing else opens a stream on this read path, so a parked window would hold its slot for good
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while slots.stats().in_use > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        slots.stats().in_use,
+        0,
+        "the dropped GET's queued windows released their slots"
+    );
 }
 
 // ---- a one-window GET reads in place (x86 64 KiB GET c1 attribution, 8 November 2026)
@@ -4224,4 +4413,144 @@ async fn e4_a_get_on_another_allocation_is_not_local_before_any_read() {
         d.bytes, bytes,
         "PRESERVE: the records' own allocation reads them"
     );
+}
+
+// ---- S6.27: an object striped over two pools, read under the kernel's per-pool scopes (SEAM-04 owner's Q1) ---------
+
+/// The second pool of a striped object, and its namespace's allocation there.
+const POOL_2: [u8; 16] = [0x3B; 16];
+const ALLOCATION_2: [u8; 16] = [0x6B; 16];
+
+/// Moves every odd record of `wr` to [`ALLOCATION_2`] on [`POOL_2`] (its stored copy and its directory entry), as a
+/// stripe over two pools leaves them.
+fn stripe_odd_records(w: &World, ctx: &RequestContext, wr: &Written) {
+    let scope = md_scope(ctx);
+    for r in wr.records.iter().skip(1).step_by(2) {
+        let bytes = {
+            let mut recs = w.store.recs.lock().unwrap();
+            let rec = recs.get_mut(r).unwrap();
+            rec.allocation = ALLOCATION_2;
+            rec.payload.clone()
+        };
+        w.meta.put(
+            &scope,
+            &wr.dir(*r),
+            &directory_entry_on(*r, &bytes, ALLOCATION_2, POOL_2, COMPRESSION_NONE),
+        );
+    }
+}
+
+/// `ctx`'s READ scope on the second pool: the same tenant, namespace and capability, its allocation there.
+fn second_pool_scope(ctx: &RequestContext) -> StoreScope {
+    StoreScope {
+        allocation: AllocationId::from_bytes(ALLOCATION_2).unwrap(),
+        ..store_scope(ctx)
+    }
+}
+
+/// ALLOW (S6.27; SEAM-04 owner's Q1, Option A): a five-record object whose odd records lie on a second pool reads back
+/// whole and by a range across three records, each record under its own pool's kernel scope (the store double checks
+/// every read's scope against the record's allocation, as CP-014 does). PRESERVE the control: the home scope alone
+/// reads none of it: the second pool's records are refused before any read, with the concealed answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s6_27_a_two_pool_object_reads_whole_and_by_range() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(45_000, 27);
+    let wr = put(&w, &ctx, BUCKET, b"striped", &bytes, &Opts::default());
+    assert_eq!(wr.records.len(), 5, "harness: five records");
+    stripe_odd_records(&w, &ctx, &wr);
+    let both = || {
+        ReadScopes::new(
+            vec![store_scope(&ctx), second_pool_scope(&ctx)],
+            vec![POOL, POOL_2],
+        )
+        .unwrap()
+    };
+    let mut s = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), both(), exec())
+        .await
+        .unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes, "whole");
+    let ranged = get_req(
+        BUCKET,
+        b"striped",
+        VersionSelector::Current,
+        range(9_000, 21_000),
+    );
+    let mut s = w
+        .engine
+        .get(Arc::clone(&ctx), &ranged, both(), exec())
+        .await
+        .unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes[9_000..21_000], "by range");
+    let reads = w.store.reads().len();
+    let home_only = ReadScopes::new(vec![store_scope(&ctx)], vec![POOL, POOL_2]).unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), home_only, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == err::ERR_NOT_AVAILABLE),
+        "{e:?}"
+    );
+    assert_eq!(w.store.reads().len(), reads, "no read");
+}
+
+/// DENY (S6.27; SEAM-04 owner's Q1): a scope set holding another namespace's allocation on the second pool, or a
+/// second-pool scope with the WRITE bit, is refused at admission; a record on a pool this node does not host is
+/// another node's (`NotLocal`, E4). Each before any read or lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s6_27_deny_read_scopes_that_are_not_the_requests_own() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let other = context(NS_B, BUCKET);
+    let bytes = data(45_000, 28);
+    let wr = put(&w, &ctx, BUCKET, b"striped", &bytes, &Opts::default());
+    stripe_odd_records(&w, &ctx, &wr);
+    // another namespace's allocation on that pool
+    let foreign = ReadScopes::new(
+        vec![store_scope(&ctx), second_pool_scope(&other)],
+        vec![POOL, POOL_2],
+    )
+    .unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), foreign, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
+        "{e:?}"
+    );
+    // a WRITE bit
+    let mut rw = second_pool_scope(&ctx);
+    rw.ops = StoreOps::READ.union(StoreOps::WRITE);
+    rw.writer_epoch = Some(1);
+    let write = ReadScopes::new(vec![store_scope(&ctx), rw], vec![POOL, POOL_2]).unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), write, exec())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == pf::PF_OWNERSHIP_MISMATCH),
+        "{e:?}"
+    );
+    // an unknown pool: the second pool is not this node's
+    let unknown = ReadScopes::new(vec![store_scope(&ctx)], vec![POOL]).unwrap();
+    let e = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"striped"), unknown, exec())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, GetError::NotLocal), "{e:?}");
+    assert!(w.store.reads().is_empty(), "no read");
+    assert_eq!(w.pool.stats().grants, 0, "no lease");
 }
