@@ -3,12 +3,11 @@
 //!
 //! - DENY: without the `installations` delegation (`CON_ACTION_NOT_DELEGATED`); with a `?teardown=` query (no
 //!   delegable route takes one: `CON_ACTION_NOT_DELEGATED`); on another binding's installation (byte for byte an
-//!   unknown or a malformed ID's concealed 404); without a key; on its own installation while it is enabled (409
-//!   `EXT_INSTALLATION_ACTIVE`). Each journals nothing.
+//!   unknown or a malformed ID's concealed 404); without a key. Each journals nothing. (While enabled it was 409
+//!   `EXT_INSTALLATION_ACTIVE` until S2.2 task 5d-b-3, plan A4, made an active installation removable.)
 //! - ALLOW: the binding removes its own installation once disabled (200 `InstallationRemoved`, teardown `drain`), the
 //!   record and the event are its delegate's, the same key replays, and its view says `removed`.
 
-use nv_stx_errors::ext;
 use nv_stx_mgmt_api::installation::{InstallationRemoved, STATE_REASON_RELEASE_KEPT};
 use nv_stx_telemetry::audit::proto::actor::Actor;
 
@@ -139,7 +138,8 @@ fn a_binding_removes_only_its_own_disabled_installation() {
     same_bytes(&out[0], &out[1]);
     same_bytes(&out[0], &out[2]);
     assert_eq!(journal_frames(&h).len(), before);
-    // BINDING: no key, enabled (409), then disabled: removed, replayed, viewed
+    // BINDING: no key, then disabled: removed, replayed, viewed (S2.2 task 5d-b-3, plan A4: an enabled active
+    // installation is removable too, no longer 409; revoke.rs's a_delete_of_* tests cover it)
     let i = id.clone();
     let groups = [ActionGroup::Observe, ActionGroup::Installations];
     let (out, journalled) = {
@@ -148,10 +148,6 @@ fn a_binding_removes_only_its_own_disabled_installation() {
             let mut out = Vec::new();
             out.push(
                 c.remove_installation(&i, None, ActionGroup::Installations, None)
-                    .await,
-            );
-            out.push(
-                c.remove_installation(&i, Some(RM_KEY), ActionGroup::Installations, None)
                     .await,
             );
             let journalled = journal_frames(&h2).len();
@@ -178,12 +174,10 @@ fn a_binding_removes_only_its_own_disabled_installation() {
     };
     assert_eq!(journalled, before, "the refusals journal nothing");
     refused(&out[0], err::ERR_IDEMPOTENCY_KEY_REQUIRED);
-    refused(&out[1], ext::EXT_INSTALLATION_ACTIVE);
-    assert_eq!(out[1].http_status, 409);
-    for r in &out[2..4] {
+    for r in &out[1..3] {
         assert_eq!((r.http_status, code(r)), (200, None), "{r:?}");
     }
-    let a: InstallationRemoved = serde_json::from_slice(out[2].body.bytes()).unwrap();
+    let a: InstallationRemoved = serde_json::from_slice(out[1].body.bytes()).unwrap();
     assert_eq!(
         (
             a.installation_id.to_text(),
@@ -200,14 +194,14 @@ fn a_binding_removes_only_its_own_disabled_installation() {
             STATE_REASON_RELEASE_KEPT
         )
     );
-    assert_eq!(out[2].body.bytes(), out[3].body.bytes());
+    assert_eq!(out[1].body.bytes(), out[2].body.bytes());
     assert!(
-        out[3]
+        out[2]
             .headers
             .iter()
             .any(|(h, v)| *h == ResponseHeader::IdempotentReplayed && v == "true")
     );
-    let v: InstallationView = serde_json::from_slice(out[4].body.bytes()).unwrap();
+    let v: InstallationView = serde_json::from_slice(out[3].body.bytes()).unwrap();
     assert_eq!(
         (v.state.as_str(), v.desired_state.as_str()),
         ("removed", "removed")

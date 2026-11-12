@@ -230,9 +230,13 @@ pub const TEARDOWN_DRAIN: &str = "drain";
 /// `?teardown=cancel`.
 pub const TEARDOWN_CANCEL: &str = "cancel";
 
-/// The 200 of `DELETE /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.delete`,
-/// SEAM-17 §3.14.3; S2.2 task 5d-a, code first): an installation that was not running, removed. No operation: nothing
-/// in the runtime changed (the release files are kept, [`STATE_REASON_RELEASE_KEPT`]).
+/// The answer of `DELETE /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.delete`,
+/// SEAM-17 §3.14.3; S2.2 task 5d-a, code first): the installation removed. 200 with no operation when no provider was
+/// running from it, or when its running provider is cancelled (nothing in the runtime waits; the release files are
+/// kept, [`STATE_REASON_RELEASE_KEPT`]). 202 with `operation` (S2.2 task 5d-b-3, plan A4) when an active installation's
+/// running provider is drained: the operation ends `succeeded` once the provider closed its session after `SHUTDOWN`
+/// within the grace and was stopped, or `failed` with `EXT_PROVIDER_STOP_FORCED` when it was stopped without that (the
+/// removal itself is committed either way).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallationRemoved {
@@ -249,6 +253,9 @@ pub struct InstallationRemoved {
     pub state_reason: String,
     /// The installation's revision after the removal (the number of its journal records).
     pub revision: Revision,
+    /// The drain's operation (S2.2 task 5d-b-3): present exactly when the answer is 202.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Operation>,
     /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
     pub warnings: Vec<WarningView>,
 }
