@@ -270,6 +270,9 @@ pub enum ScopePurpose {
     /// ClusterBootstrap `0x2B` latch ([`crate::scope_gate`]). It has no tenant or namespace, and its product
     /// constructor arrives with 9b-2's kernel bootstrap context (nv-stx5's SEAM-03 ruling, Q1).
     ClusterBootstrap = 14,
+    /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
+    /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
+    IdentityAdmin = 15,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -297,6 +300,24 @@ pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
 /// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
 pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+/// (S4.7, WP-D3-07 task 2, pilot allocation; 58-62 are the writer-lock operations) SEAM-07 §3.9 `PutIdentityMapping`
+/// (63; `PUT /?x-nv-stx-identity-mapping`): an nv-stx extension of the S3 surface, served by nv-stx-lb to the namespace
+/// owner only, the operation an `IdentityAdmin` scope carries for a mapping create or change. Equal to the kernel's
+/// `op::PUT_IDENTITY_MAPPING`; the SEAM-07 §3.9 row is owed in the daily docs PR.
+pub const OP_PUT_IDENTITY_MAPPING: OperationCode = OperationCode(63);
+/// (S4.7) `GetIdentityMapping` (64; `GET /?x-nv-stx-identity-mapping`): likewise, one subject's mapping.
+pub const OP_GET_IDENTITY_MAPPING: OperationCode = OperationCode(64);
+/// (S4.7) `DeleteIdentityMapping` (65; `DELETE /?x-nv-stx-identity-mapping`): likewise, for its delete.
+pub const OP_DELETE_IDENTITY_MAPPING: OperationCode = OperationCode(65);
+/// (S4.7) `ListIdentityMappings` (66; `GET /?x-nv-stx-identity-mappings`): likewise, the namespace's subject rows.
+pub const OP_LIST_IDENTITY_MAPPINGS: OperationCode = OperationCode(66);
+/// The four identity-mapping operations an `IdentityAdmin` scope may carry.
+pub const IDENTITY_ADMIN_OPS: [OperationCode; 4] = [
+    OP_PUT_IDENTITY_MAPPING,
+    OP_GET_IDENTITY_MAPPING,
+    OP_DELETE_IDENTITY_MAPPING,
+    OP_LIST_IDENTITY_MAPPINGS,
+];
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -441,6 +462,27 @@ impl MetadataScope {
         ))
     }
 
+    /// (S4.7, WP-D3-07 task 2) The `IdentityAdmin` scope of an identity-mapping operation: every field from the
+    /// kernel-minted `ctx`, as [`MetadataScope::for_principal_admin`] takes them. The kernel mints such a context only
+    /// after the namespace decision allowed the caller to administer the namespace (lb, owner-only; interim: owner;
+    /// `namespace.security-admin` replaces it when namespace role bindings land).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is one of [`IDENTITY_ADMIN_OPS`].
+    pub fn for_identity_admin(ctx: &RequestContext) -> Result<Self, MdError> {
+        let op = ctx.operation();
+        // SEAM-03 INV-MD-02: an IdentityAdmin scope exists only for the four identity-mapping operations of a
+        // kernel-minted context; any other operation's context never opens one
+        if !IDENTITY_ADMIN_OPS.contains(&op) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::build(
+            Self::parts_of(ctx),
+            ScopePurpose::IdentityAdmin,
+            Some(op),
+        ))
+    }
+
     /// (WP-D0-13 task 6, basic CP-017) The `GcPlanning` scope of the reclamation that follows a committed overwrite or
     /// DELETE: every field from that request's kernel-minted `ctx`, exactly as [`MetadataScope::from_verified`] takes
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
@@ -527,6 +569,7 @@ impl MetadataScope {
         let purpose = match p.bucket_admin {
             None => ScopePurpose::ObjectIo,
             Some(OP_CREATE_PRINCIPAL) => ScopePurpose::PrincipalAdmin,
+            Some(op) if IDENTITY_ADMIN_OPS.contains(&op) => ScopePurpose::IdentityAdmin,
             Some(_) => ScopePurpose::BucketAdmin,
         };
         Self::build(
@@ -1946,6 +1989,122 @@ impl crate::records::destination_grant::DestinationGrant {
     }
 }
 
+/// The IdentityMapping family tag (§3.4.4; SEAM-14 §3.14; S4.7, WP-D3-07 task 2).
+pub const FAMILY_IDENTITY_MAPPING: u8 = 0x07;
+/// The leading key byte of a SID lookup row (§3.4.4), which no subject kind takes.
+pub const SID_LOOKUP_KEY_BYTE: u8 = 0xFF;
+
+/// IdentityMapping `0x07` subject-row key (§3.4.4): `(subject_kind, subject_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityMappingKey {
+    pub kind: crate::records::identity_mapping::SubjectKind,
+    pub subject: [u8; 16],
+}
+
+impl ReadSetKey for IdentityMappingKey {
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(self.kind.code()).id(&self.subject)?;
+        Ok(())
+    }
+}
+
+read_set_key!(IdentityMappingKey);
+
+impl ScanKey for IdentityMappingKey {
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // a SID row (0xFF) is never parsed as a subject row
+        let kind = crate::records::identity_mapping::SubjectKind::from_code(u32::from(r.byte()?))
+            .ok_or(MdCodecError::KeyMalformed(
+            "not a subject row of IdentityMapping",
+        ))?;
+        Ok(Self {
+            kind,
+            subject: r.id()?,
+        })
+    }
+}
+
+/// IdentityMapping `0x07` SID lookup row key (§3.4.4): `(0xFF, sid:esc)`, the SID in its MS-DTYP binary form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidLookupKey {
+    pub sid: Vec<u8>,
+}
+
+impl ReadSetKey for SidLookupKey {
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-14 Sid: a key is never built for a SID that cannot exist (≤ 68 bytes, revision 1)
+        if !crate::records::identity_mapping::is_binary_sid(&self.sid) {
+            return Err(MdCodecError::KeyMalformed("not a binary SID").into());
+        }
+        k.u8(SID_LOOKUP_KEY_BYTE).esc(&self.sid);
+        Ok(())
+    }
+}
+
+read_set_key!(SidLookupKey);
+
+impl Record for crate::records::identity_mapping::IdentityMapping {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION;
+    type Key = IdentityMappingKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<IdentityMappingKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the subject it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::identity_mapping::IdentityMapping {
+    fn own_key(&self) -> Result<IdentityMappingKey, MdError> {
+        let kind = self.kind().ok_or(MdCodecError::ValueMalformed(
+            "mapping subject_kind is unknown",
+        ))?;
+        let subject: [u8; 16] = self
+            .subject_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("mapping subject_id is not 16 bytes"))?;
+        Ok(IdentityMappingKey { kind, subject })
+    }
+}
+
+impl Record for crate::records::identity_mapping::SidLookup {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION;
+    type Key = SidLookupKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// The NodeWindow family tag (q90 Q1; the §3.4.4 row follows in the daily docs PR).
 pub const FAMILY_NODE_WINDOW: u8 = 0x1B;
 
@@ -3064,6 +3223,9 @@ impl Record for crate::records::plugin_binding::BindingSetHead {
 pub struct ScopedRange<R: Record> {
     /// `Some(None)`: the zero-when-absent lead ([`LeadKeyed::lead_id`]).
     lead: Option<Option<[u8; 16]>>,
+    /// (S4.7) A one-byte lead after the family header: IdentityMapping `0x07`'s `subject_kind`, so a listing reads
+    /// one kind's subject rows and never the `0xFF` SID rows of the same family.
+    lead_byte: Option<u8>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
 }
@@ -3074,8 +3236,18 @@ impl<R: Record> ScopedRange<R> {
     pub fn family() -> Self {
         Self {
             lead: None,
+            lead_byte: None,
             after: None,
             _record: core::marker::PhantomData,
+        }
+    }
+
+    /// (S4.7) The rows of `R`'s family in the scope whose key tuple starts with the byte `b`.
+    #[must_use]
+    pub fn lead_byte(b: u8) -> Self {
+        Self {
+            lead_byte: Some(b),
+            ..Self::family()
         }
     }
 
@@ -3113,6 +3285,9 @@ impl<R: Record> ScopedRange<R> {
         if let Some(lead) = &self.lead {
             // a named lead is never all-zero; the zero lead only as its family's zero-when-absent value (§3.4.2)
             p.id_or_zero(lead.as_ref())?;
+        }
+        if let Some(b) = self.lead_byte {
+            p.u8(b);
         }
         let prefix = p.as_bytes().to_vec();
         let end = crate::key::strinc(&prefix)?;
