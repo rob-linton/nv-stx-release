@@ -1211,3 +1211,8 @@ fn ct_dep_40_a_release_not_owned_by_root_is_refused() {
     assert_eq!(super::verify_release(&rel, &exp, &own), Ok(()));
     assert_eq!(reader_as(b.uid), Ok(d));
 }
+
+/// The native-dependency InstallRelease and its bind at a dependent's ActivateGeneration (joint ruling, 12 November
+/// 2026), on this module's bed.
+#[path = "native_dep_tests.rs"]
+mod native_dep;
