@@ -766,6 +766,7 @@ async fn put_into(
             versioning: None,
             writer: None,
             quota: None,
+            retention: Default::default(),
             ec: ready.ec(),
         },
     )
