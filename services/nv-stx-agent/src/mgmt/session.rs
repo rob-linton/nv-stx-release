@@ -548,24 +548,23 @@ async fn route<S: AsyncRead + Unpin>(
         // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again; a
         // session whose account is no longer active (disabled, S0.7 WP-M0-07 task 7) is its own 403: as a 401 it had
         // no rendering, and the connection closed with no answer
-        Err(code)
-            if code == auz::AUZ_DEPENDENCY_UNAVAILABLE || code == auz::AUZ_PRINCIPAL_INACTIVE =>
-        {
-            return Answer::Refused(Refusal::problem(code));
-        }
         Err(code) => {
             // SEAM-14 INV-AUZ-13: a Recovery row exists only for the recovery session, so any credential that fails here
             // on one is the wrong credential, 401 with its problem body, never an empty answer (an nvx1a_ whose
-            // principal holds no account would otherwise render AUZ_PRINCIPAL_INACTIVE, registered 403, as nothing).
-            // Route-local until the general refusal rule after #1499 lands, which makes it redundant; remove it then.
+            // principal holds no account would otherwise render AUZ_PRINCIPAL_INACTIVE). A failed store read stays the
+            // dependency's 503. Route-local until the general refusal rule after #1499 lands; remove it then.
             let path = head
                 .target
                 .split_once('?')
                 .map_or(head.target.as_str(), |(p, _)| p);
-            if route::resolve(&head.method, path)
-                .is_some_and(|(row, _)| matches!(row.class, RouteClass::Recovery { .. }))
+            if code != auz::AUZ_DEPENDENCY_UNAVAILABLE
+                && route::resolve(&head.method, path)
+                    .is_some_and(|(row, _)| matches!(row.class, RouteClass::Recovery { .. }))
             {
                 return Answer::Unauthenticated(auz::AUZ_TOKEN_INVALID);
+            }
+            if code == auz::AUZ_DEPENDENCY_UNAVAILABLE || code == auz::AUZ_PRINCIPAL_INACTIVE {
+                return Answer::Refused(Refusal::problem(code));
             }
             return Answer::Unauthenticated(code);
         }

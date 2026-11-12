@@ -215,10 +215,13 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
     assert_eq!(f["development_epoch"], "1");
     assert!(f["cluster_id"].is_null() && f["role_admission"] == serde_json::json!([]));
     assert_eq!(f["mk_fingerprint"], floors.mk_fingerprint.to_string());
-    // providers: the hosted CP-023 slot, not installed, no release
+    // providers: the hosted CP-023 and CP-020 slots, not installed, no release
     assert_eq!(
         v["providers"]["value"]["providers"],
-        serde_json::json!([{"name": "nv-stx-provider@cp-023", "release": null, "state": "not_installed"}])
+        serde_json::json!([
+            {"name": "nv-stx-provider@cp-023", "release": null, "state": "not_installed"},
+            {"name": "nv-stx-provider@cp-020", "release": null, "state": "not_installed"}
+        ])
     );
     // a source that cannot be read: no packages store on this host
     assert_eq!(
