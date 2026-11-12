@@ -1423,6 +1423,16 @@ impl<S: ExecSource> ExecHost<S> {
                         scan_ms,
                         "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
                     );
+                } else {
+                    // E5b-3 (XO, 12 Nov 2026): the start-up scan's time is logged on every start, a clean one with
+                    // nothing to replay included, so its bound can be read beside the floor's skipped/scanned
+                    tracing::info!(
+                        namespace = %scope.namespace,
+                        found = 0,
+                        segments = scanned.len(),
+                        scan_ms,
+                        "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+                    );
                 }
                 continue;
             }
@@ -1500,6 +1510,7 @@ impl<S: ExecSource> ExecHost<S> {
                 damaged,
                 quarantined,
                 tail_unverified,
+                segments = scanned.len(),
                 scan_ms,
                 replay_ms = replay_started.elapsed().as_millis(),
                 published = n.published,
