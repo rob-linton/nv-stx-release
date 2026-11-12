@@ -535,7 +535,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     bench: Option<Arc<super::bench_ack::BenchAck>>,
     /// S6.23 slice D2-1 (Z′): the answered PUTs the start replay gave up on, per key; a committed DELETE of the key
     /// withdraws them ([`super::bench_replay::GivenUp`]). In every build: main builds the replay port (`MdReplay`) under
-    /// `data-path`; only a bed DELETE withdraws (a product one's withdraw list is empty).
+    /// `data-path`, and both DELETE arms read the list through [`withdraw_list`] in every build (the XO's S6.23 HIGH of
+    /// 12 November 2026: a product DELETE withdraws too).
     given_up: Arc<super::bench_replay::GivenUp>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
@@ -1831,6 +1832,17 @@ fn replay_read_scope(a: &Allocation, cap: [u8; 16]) -> Result<StoreScope, NvStxE
         ops: StoreOps::READ,
         writer_epoch: None,
     })
+}
+
+/// S6.23 slice D2-1 (Z′): the answered PUTs of (`bucket`, `key`) the start replay gave up on, which a committed DELETE
+/// of the key withdraws. Both DELETE arms (the key DELETE and the blind withdraw-only DELETE) read their list here.
+pub(crate) fn withdraw_list(
+    given_up: &super::bench_replay::GivenUp,
+    bucket: BucketId,
+    key: &ObjectKey,
+) -> Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> {
+    // the S6.23 gate holds in every build that answers one-sync PUTs, the product's too (never a bed-only list)
+    given_up.of(bucket, key)
 }
 
 /// S6.23 D2-2: the `io.object.withdrawn` audit event and `audit.required` outbox event IDs of `n` withdrawals,
@@ -3911,10 +3923,7 @@ impl<S: ExecSource> SessionExec<S> {
         // Once S6.23's `Deleted{order_ts}` tombstone gives it a commit time, it calls `bench_ack::fence_key_writer`
         // before taking it, as the normal-path PUT and the Complete do.
         // S6.23 slice D2-1 (Z′): the key's answered PUTs the start replay gave up on, withdrawn with the DELETE
-        #[cfg(feature = "bed-config-source")]
-        let withdraw = self.host.given_up.of(bucket, &key);
-        #[cfg(not(feature = "bed-config-source"))]
-        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
         // S6.23 D2-2: each withdrawal's `io.object.withdrawn` record IDs, kernel-minted before the transaction
         let Some(withdraw_ids) = mint_withdrawal_ids(withdraw.len()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
@@ -3966,7 +3975,6 @@ impl<S: ExecSource> SessionExec<S> {
                         "exec: a DELETE withdrew an answered PUT the start replay had given up on (Abandoned marker)"
                     );
                 }
-                #[cfg(feature = "bed-config-source")]
                 if !withdraw.is_empty() {
                     self.host.given_up.withdrawn(bucket, &key, &withdraw);
                 }
@@ -4034,10 +4042,7 @@ impl<S: ExecSource> SessionExec<S> {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
         let gone = NvStxError::builder(io::IO_NOT_FOUND).build();
-        #[cfg(feature = "bed-config-source")]
-        let withdraw = self.host.given_up.of(bucket, &key);
-        #[cfg(not(feature = "bed-config-source"))]
-        let withdraw: Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> = Vec::new();
+        let withdraw = withdraw_list(&self.host.given_up, bucket, &key);
         // nothing given up: no transaction at all
         if withdraw.is_empty() {
             return failure(engine_status(&gone), &gone);
@@ -4081,7 +4086,6 @@ impl<S: ExecSource> SessionExec<S> {
                     );
                 }
                 // every listed commit is settled now (withdrawn here or before), so none is offered again
-                #[cfg(feature = "bed-config-source")]
                 self.host.given_up.withdrawn(bucket, &key, &withdraw);
                 failure(engine_status(&gone), &gone)
             }
