@@ -969,7 +969,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
     // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
     assert_eq!(ops.len(), 58, "the routes this host serves: {ops:?}");
-    assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
+    // 6 Reserved = GET /v1/system/upgrades and WP-D1-02 S2.2 task 7's five /v1/system/service-upgrades rows (1 + 5)
+    assert_eq!(reserved.len(), 6, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
@@ -3770,6 +3771,50 @@ fn a_reserved_row_answers_planned_only_to_a_session() {
         (501, "ERR_FEATURE_PLANNED".to_owned()),
         "{body}"
     );
+}
+
+/// WP-D1-02 S2.2 task 7 (XO cut (a)): `/v1/system/service-upgrades` (SEAM-17 §3.12) is five Reserved rows, so each
+/// answers planned and serves nothing (INV-MGT-34). DENY: without a session each is the 401, before the planned answer.
+/// ALLOW: with the administrator's session each is 501 `ERR_FEATURE_PLANNED` (`unsupported_feature`), never the
+/// concealed 404 or a silent success.
+#[test]
+fn the_service_upgrade_rows_answer_planned_only_to_a_session() {
+    let d = tmp("service-upgrades");
+    let h = host(&d.0, 21);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let id = "op_00000000000000000000000000";
+    let rows = [
+        ("GET", "/v1/system/service-upgrades".to_owned()),
+        ("POST", "/v1/system/service-upgrades".to_owned()),
+        ("GET", format!("/v1/system/service-upgrades/{id}")),
+        ("POST", format!("/v1/system/service-upgrades/{id}/start")),
+        ("POST", format!("/v1/system/service-upgrades/{id}/cancel")),
+    ];
+    for (method, path) in &rows {
+        let (row, _) = nv_stx_mgmt_api::route::resolve(method, path).expect("a registry row");
+        assert!(
+            row.operation.0.starts_with("system.service_upgrades."),
+            "{method} {path}"
+        );
+        assert_eq!(
+            row.class,
+            nv_stx_mgmt_api::route::RouteClass::Reserved { stage: "D1" }
+        );
+        let (status, _, body) = ask(&h, &with_auth(method, path, None));
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned()),
+            "{method} {path}"
+        );
+        let (status, _, body) = ask(&h, &with_auth(method, path, Some(&bearer)));
+        assert_eq!(
+            (status, detail(&body)),
+            (501, "ERR_FEATURE_PLANNED".to_owned()),
+            "{method} {path}: {body}"
+        );
+        assert_eq!(json(&body)["code"], "unsupported_feature", "{body}");
+    }
 }
 
 /// The J1 `mgt.session.*` events in the journal, in order: (kind, action, actor principal, target session ID).
