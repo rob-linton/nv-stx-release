@@ -731,6 +731,9 @@ pub const RECOVERY_PROVIDERS_PATH: &str = "/v1/recovery/providers";
 /// The import-bundle route (slice 5), behind the recovery session: [`RecoveryBundleImport`] in,
 /// [`RecoveryBundleImported`] out.
 pub const RECOVERY_BUNDLES_PATH: &str = "/v1/recovery/bundles";
+/// The journal-rebuild route (S2.18), behind the recovery session: [`RecoveryJournalRebuild`] in,
+/// [`RecoveryJournalRebuildReport`] out.
+pub const RECOVERY_JOURNAL_REBUILD_PATH: &str = "/v1/recovery/journal/rebuild";
 /// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
 pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
 /// The length of a challenge nonce.
@@ -1206,6 +1209,107 @@ impl RecoveryBundleImported {
     }
 }
 
+/// The `remedy` every [`RecoveryJournalRebuildReport`] carries: the route is the in-place alternative to a restart.
+pub const JOURNAL_REBUILD_REMEDY: &str = "A restart of nv-stx-agent is the documented first remedy for a read-only host \
+     journal; this route is the in-place alternative.";
+
+/// The body of `POST /v1/recovery/journal/rebuild` (SEAM-17 §3.19 Journal rebuild row): `apply: false` reports what a
+/// rebuild would keep and cut (Phase A only, nothing written); `apply: true` rebuilds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryJournalRebuild {
+    pub apply: bool,
+}
+
+/// What the rebuild found or did. Append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalRebuildOutcome {
+    /// The journal takes appends: there is nothing to rebuild.
+    NotNeeded,
+    /// A dry run: the journal is read-only after an I/O error and an apply would rebuild it in place.
+    Rebuildable,
+    /// The journal was rebuilt in place and its audit record written; it takes appends again.
+    Rebuilt,
+    /// A dry run that an apply would refuse; `reason` says why.
+    NotRebuildable,
+}
+
+/// Why there is nothing to rebuild, or why it would be refused. Append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalRebuildReason {
+    /// The journal takes appends.
+    JournalWritable,
+    /// Read-only for damage, not after an I/O error, or the files diverge from the acknowledged frames: a later slice.
+    Damaged,
+    /// The files hold a complete batch that was never acknowledged: the restart's replay decides it (SEAM-20 INV-ERR-13).
+    UnacknowledgedFramesDurable,
+    /// An interrupted compaction is left for the open to finish: the restart does it.
+    CompactionPending,
+    /// The audit share is at `recovery-floor`: the rebuild's audit record could not be written.
+    AuditFloor,
+    /// A journal file could not be read.
+    Unreadable,
+}
+
+/// The journal's state in a [`RecoveryJournalRebuildReport`]: after the rebuild when one ran, else now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRebuildState {
+    pub writable: bool,
+    /// The read-only reason's snake_case name, `null` while writable.
+    pub read_only_reason: Option<String>,
+    /// The open rule Phase A picked (`0`, `1`, `1b`, `2`, `3`, `4` or `5`); `null` when the files were not read.
+    pub open_rule: Option<String>,
+    /// Decimal strings: the newest snapshot's seq (0: none), the last acknowledged seq and the acknowledged frames kept.
+    pub snapshot_seq: String,
+    pub last_seq: String,
+    pub records: String,
+}
+
+/// What a rebuild cuts (dry run) or cut (apply): never an acknowledged frame. Decimal strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRebuildDropped {
+    /// The unacknowledged tail, cut back to the last acknowledged frame boundary.
+    pub truncated_bytes: String,
+    /// The whole frames that tail holds.
+    pub unacknowledged_frames: String,
+    /// Temporary files of a failed segment roll.
+    pub temporary_files: String,
+}
+
+/// What a rebuild never changes: the node, the last identity-floors frame and the recovery policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRebuildPreserved {
+    pub node_id: String,
+    /// The seq of the last `0x8013` frame, a decimal string; `null` before activation.
+    pub floors_seq: Option<String>,
+    /// A decimal string; `null` when no policy is set.
+    pub recovery_policy_generation: Option<String>,
+}
+
+/// The 200 of `POST /v1/recovery/journal/rebuild` (SEAM-17 §3.19 Journal rebuild row: "From the last valid snapshot
+/// and readable frames; never resets identity or floors").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryJournalRebuildReport {
+    pub node_id: String,
+    pub checked_at: crate::meta::Rfc3339Millis,
+    /// Whether this request rebuilt the journal.
+    pub applied: bool,
+    pub outcome: JournalRebuildOutcome,
+    /// Set exactly when `outcome` is `not_needed` or `not_rebuildable`.
+    pub reason: Option<JournalRebuildReason>,
+    pub journal: JournalRebuildState,
+    pub dropped: JournalRebuildDropped,
+    pub preserved: JournalRebuildPreserved,
+    /// Always [`JOURNAL_REBUILD_REMEDY`].
+    pub remedy: String,
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1319,6 +1423,98 @@ mod tests {
             &member(BundleVerdict::Untrusted),
             &[]
         ));
+    }
+
+    /// The journal-rebuild wire forms. DENY: a request without `apply`, with another member or a non-boolean `apply`; a
+    /// report with an unknown member, an unknown outcome or reason. ALLOW: both bodies round-trip with the snake_case
+    /// outcomes and reasons the components document names, `null` members included.
+    #[test]
+    fn the_journal_rebuild_bodies_round_trip_and_refuse_unknown_members() {
+        for (text, apply) in [(r#"{"apply":false}"#, false), (r#"{"apply":true}"#, true)] {
+            let r: RecoveryJournalRebuild = serde_json::from_str(text).unwrap();
+            assert_eq!(r.apply, apply);
+            assert_eq!(serde_json::to_string(&r).unwrap(), text);
+        }
+        for bad in [
+            "{}",
+            r#"{"apply":1}"#,
+            r#"{"apply":"true"}"#,
+            r#"{"apply":true,"x":1}"#,
+            "[]",
+        ] {
+            assert!(
+                serde_json::from_str::<RecoveryJournalRebuild>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        let report = RecoveryJournalRebuildReport {
+            node_id: "nd_0123456789abcdefghjkmnpqrs".into(),
+            checked_at: crate::meta::Rfc3339Millis::try_from("2026-11-12T01:02:03.004Z".to_owned())
+                .unwrap(),
+            applied: false,
+            outcome: JournalRebuildOutcome::NotRebuildable,
+            reason: Some(JournalRebuildReason::UnacknowledgedFramesDurable),
+            journal: JournalRebuildState {
+                writable: false,
+                read_only_reason: Some("after_io_error".into()),
+                open_rule: None,
+                snapshot_seq: "0".into(),
+                last_seq: "7".into(),
+                records: "7".into(),
+            },
+            dropped: JournalRebuildDropped {
+                truncated_bytes: "0".into(),
+                unacknowledged_frames: "0".into(),
+                temporary_files: "0".into(),
+            },
+            preserved: JournalRebuildPreserved {
+                node_id: "nd_0123456789abcdefghjkmnpqrs".into(),
+                floors_seq: None,
+                recovery_policy_generation: Some("1".into()),
+            },
+            remedy: JOURNAL_REBUILD_REMEDY.into(),
+        };
+        let j = serde_json::to_value(&report).unwrap();
+        assert_eq!(j["outcome"], "not_rebuildable");
+        assert_eq!(j["reason"], "unacknowledged_frames_durable");
+        assert!(j["journal"]["open_rule"].is_null() && j["preserved"]["floors_seq"].is_null());
+        assert_eq!(
+            serde_json::from_value::<RecoveryJournalRebuildReport>(j.clone()).unwrap(),
+            report
+        );
+        for (o, text) in [
+            (JournalRebuildOutcome::NotNeeded, "not_needed"),
+            (JournalRebuildOutcome::Rebuildable, "rebuildable"),
+            (JournalRebuildOutcome::Rebuilt, "rebuilt"),
+            (JournalRebuildOutcome::NotRebuildable, "not_rebuildable"),
+        ] {
+            assert_eq!(serde_json::to_value(o).unwrap(), text);
+        }
+        for (r, text) in [
+            (JournalRebuildReason::JournalWritable, "journal_writable"),
+            (JournalRebuildReason::Damaged, "damaged"),
+            (
+                JournalRebuildReason::UnacknowledgedFramesDurable,
+                "unacknowledged_frames_durable",
+            ),
+            (
+                JournalRebuildReason::CompactionPending,
+                "compaction_pending",
+            ),
+            (JournalRebuildReason::AuditFloor, "audit_floor"),
+            (JournalRebuildReason::Unreadable, "unreadable"),
+        ] {
+            assert_eq!(serde_json::to_value(r).unwrap(), text);
+        }
+        let mut bad = j.clone();
+        bad["extra"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<RecoveryJournalRebuildReport>(bad).is_err());
+        let mut bad = j.clone();
+        bad["outcome"] = serde_json::json!("reset");
+        assert!(serde_json::from_value::<RecoveryJournalRebuildReport>(bad).is_err());
+        let mut bad = j;
+        bad["reason"] = serde_json::json!("unclaimed");
+        assert!(serde_json::from_value::<RecoveryJournalRebuildReport>(bad).is_err());
     }
 
     #[test]

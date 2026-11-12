@@ -1583,6 +1583,110 @@
         "required": ["available", "reason"],
         "type": "object"
       },
+      "RecoveryJournalRebuild": {
+        "additionalProperties": false,
+        "description": "apply false reports what a rebuild would keep and cut (Phase A only, nothing written); apply true rebuilds a journal that is read-only after an I/O error in place.",
+        "properties": { "apply": { "type": "boolean" } },
+        "required": ["apply"],
+        "type": "object"
+      },
+      "RecoveryJournalRebuildReport": {
+        "additionalProperties": false,
+        "description": "Written after the rebuild's audit record (kind 0x00070010) is durable when one ran. A restart of nv-stx-agent is the documented first remedy; this route is the in-place alternative. No key bytes, token, nonce or file path.",
+        "properties": {
+          "applied": { "description": "this request rebuilt the journal", "type": "boolean" },
+          "checked_at": { "format": "date-time", "type": "string" },
+          "dropped": {
+            "additionalProperties": false,
+            "description": "what the rebuild cuts (dry run) or cut (apply): never an acknowledged frame",
+            "properties": {
+              "temporary_files": {
+                "description": "a decimal string: temporary files of a failed segment roll",
+                "type": "string"
+              },
+              "truncated_bytes": {
+                "description": "a decimal string: the unacknowledged tail cut back to the last acknowledged frame boundary",
+                "type": "string"
+              },
+              "unacknowledged_frames": {
+                "description": "a decimal string: the whole frames that tail holds",
+                "type": "string"
+              }
+            },
+            "required": ["truncated_bytes", "unacknowledged_frames", "temporary_files"],
+            "type": "object"
+          },
+          "journal": {
+            "additionalProperties": false,
+            "description": "after the rebuild when one ran, else now",
+            "properties": {
+              "last_seq": {
+                "description": "a decimal string: the last acknowledged seq",
+                "type": "string"
+              },
+              "open_rule": {
+                "description": "the open rule Phase A picked (0, 1, 1b, 2, 3, 4 or 5); null when the files were not read",
+                "type": ["string", "null"]
+              },
+              "read_only_reason": { "description": "null while writable", "type": ["string", "null"] },
+              "records": {
+                "description": "a decimal string: the acknowledged frames kept",
+                "type": "string"
+              },
+              "snapshot_seq": { "description": "a decimal string; 0 without a snapshot", "type": "string" },
+              "writable": { "type": "boolean" }
+            },
+            "required": [
+              "writable",
+              "read_only_reason",
+              "open_rule",
+              "snapshot_seq",
+              "last_seq",
+              "records"
+            ],
+            "type": "object"
+          },
+          "node_id": { "type": "string" },
+          "outcome": {
+            "enum": ["not_needed", "rebuildable", "rebuilt", "not_rebuildable"],
+            "type": "string"
+          },
+          "preserved": {
+            "additionalProperties": false,
+            "description": "never changed by a rebuild",
+            "properties": {
+              "floors_seq": {
+                "description": "the seq of the last 0x8013 frame; null before activation",
+                "type": ["string", "null"]
+              },
+              "node_id": { "type": "string" },
+              "recovery_policy_generation": { "description": "null when no policy is set", "type": ["string", "null"] }
+            },
+            "required": ["node_id", "floors_seq", "recovery_policy_generation"],
+            "type": "object"
+          },
+          "reason": {
+            "description": "set exactly when outcome is not_needed or not_rebuildable: journal_writable, damaged, unacknowledged_frames_durable, compaction_pending, audit_floor or unreadable",
+            "type": ["string", "null"]
+          },
+          "remedy": {
+            "description": "A restart of nv-stx-agent is the documented first remedy for a read-only host journal; this route is the in-place alternative.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "checked_at",
+          "applied",
+          "outcome",
+          "reason",
+          "journal",
+          "dropped",
+          "preserved",
+          "remedy"
+        ],
+        "type": "object"
+      },
       "RecoveryPendingOperation": {
         "additionalProperties": false,
         "properties": {
