@@ -9,6 +9,8 @@
 
 mod evaluator;
 pub mod nts;
+// §3.15.4 step 6, the peer check (TrustedTime T2)
+pub mod peers;
 pub mod qualify;
 
 use core::num::NonZeroU64;

@@ -43,7 +43,7 @@
 //! - `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`, the three built-in alerts with
 //!   their state (`firing`, `ok` or `not_evaluated`), since and detail, printed as the JSON body;
 //! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
-//!   (never an endpoint);
+//!   (never an endpoint), and (S4.22 S2a) `provider`, the CP-006 process's instance and state as `/services` reports it;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `config export`: the redacted desired document, `POST /v1/system/config/export` with no body (node administrators

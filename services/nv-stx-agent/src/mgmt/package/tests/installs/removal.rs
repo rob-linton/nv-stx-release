@@ -33,9 +33,12 @@ use nv_stx_config::provider_run::RunSource;
 const RM_KEY: &str = "ik_install_remove_0001";
 
 /// A provider set whose statuses are fixed, in `HOSTED` order (CP-023, CP-020), and that no supervisor writes while
-/// the run set does not name the instance: the removals' "mapped" checks read it through the packages store.
+/// the run set does not name the instance: the removals' "mapped" checks read it through the packages store. CP-006
+/// (S4.22 S2a) is always `not_installed` here.
 fn fixed_providers(dir: &std::path::Path, statuses: [ProviderStatus; 2]) -> Arc<ProviderSet> {
     let dir = dir.to_path_buf();
+    let [s23, s20] = statuses;
+    let statuses = [s23, s20, ProviderStatus::not_installed()];
     Arc::new(
         ProviderSet::new(
             Providers::default(),
@@ -909,7 +912,7 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
         Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
     );
     set.reconcile(&p.journal);
-    let [s23, s20] = set.statuses();
+    let [s23, s20, _] = set.statuses();
     assert_eq!(
         (s23.get(), s20.get()),
         (
