@@ -352,6 +352,103 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The generic profile (T1-100, XO ruling of 12 November 2026): a session with `nvstx_profile` generic runs the
+/// shipped build, so A3.1 and A3.1-storage need records carrying `generic` and no bed-* feature (the records list the
+/// resolved features: the shipped ones carry provider features beside it), and the three arm rows are deferred to the
+/// storage host's first step (a generic storage cannot start on the driver's loopback). PRESERVE: the shipped records
+/// pass both rows, and the arm rows are green with the deferral marker. DENY: a record without the feature, or with a
+/// bed-* feature beside it, is red; and the bed profile still wants bed-file-identity.
+#[test]
+fn a_generic_session_precheck_takes_the_shipped_records_and_defers_the_arm_rows() {
+    let d = scratch("pre-generic");
+    let bins: Vec<_> = ["nv-stx-lb", "nv-stx-storage"]
+        .iter()
+        .map(|p| {
+            let b = d.join(p);
+            std::fs::write(&b, format!("the shipped {p}")).unwrap();
+            b
+        })
+        .collect();
+    let sha = |b: &Path| {
+        py(&format!(
+            "import hashlib; print(json.dumps(hashlib.sha256(open({:?}, 'rb').read()).hexdigest()))",
+            b.display()
+        ))
+    };
+    let run = |profile: &str, features: Value| -> Value {
+        let mut recs = vec![];
+        for (b, pkg) in bins.iter().zip(["nv-stx-lb", "nv-stx-storage"]) {
+            let r = d.join(format!("{pkg}.record.json"));
+            std::fs::write(
+                &r,
+                json!({"profile": "release", "artifact_kind": "bin", "package": pkg,
+                       "features": features, "binary": {"sha256": sha(b)}})
+                .to_string(),
+            )
+            .unwrap();
+            recs.push(r);
+        }
+        let c = d.join("cfg-generic.json");
+        std::fs::write(
+            &c,
+            json!({"hosts": {"storage": {"alias": "s"}, "client": {"alias": "c"}}, "outbox": d,
+                   "nvstx_profile": profile,
+                   "nvstx_build_record": recs[0], "nvstx_binary": bins[0],
+                   "nvstx_storage_build_record": recs[1], "nvstx_storage_binary": bins[1]})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, out, _) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        let mut m = serde_json::Map::new();
+        for row in doc["checks"].as_array().unwrap() {
+            m.insert(row["id"].as_str().unwrap().into(), row.clone());
+        }
+        Value::Object(m)
+    };
+    let ok = |v: &Value, id: &str| v[id]["ok"] == true;
+    // PRESERVE: the shipped generic build (a2ce28cac's storage record lists these resolved features)
+    let g = run(
+        "generic",
+        json!([
+            "data-path",
+            "first-tenant",
+            "generic",
+            "provider-cp-013",
+            "provider-cp-019"
+        ]),
+    );
+    assert!(
+        ok(&g, "nvstx-profile") && ok(&g, "A3.1") && ok(&g, "A3.1-storage"),
+        "{g}"
+    );
+    for id in ["nvstx-local-start", "nvstx-local-object", "warp-nvstx"] {
+        assert!(ok(&g, id), "{id}: {g}");
+        assert!(
+            g[id]["what"]
+                .as_str()
+                .unwrap()
+                .starts_with("DEFERRED to the storage host"),
+            "{id} is deferred, never run or claimed here: {g}"
+        );
+    }
+    // DENY: the feature missing, or a bed build passed off as the shipped one
+    for feats in [
+        json!([]),
+        json!(["bed-file-identity"]),
+        json!(["generic", "bed-file-identity"]),
+    ] {
+        let v = run("generic", feats.clone());
+        assert!(!ok(&v, "A3.1") && !ok(&v, "A3.1-storage"), "{feats}: {v}");
+    }
+    // DENY: the bed profile still needs bed-file-identity, and still runs its arm rows here (red without a launcher)
+    let b = run("bed", json!(["generic"]));
+    assert!(!ok(&b, "A3.1") && !ok(&b, "nvstx-local-start"), "{b}");
+    // DENY: an unknown profile name is a red row
+    assert!(!ok(&run("shipped", json!(["generic"])), "nvstx-profile"));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// §6 holds if it holds on either host (PREREGISTRATION §6): steal is the max over the hosts, other CPU and NIC
 /// errors are summed, and kit_cpu is both kits' sum. Hand-computed: 100 ticks/s, a 1 s bracket.
 #[test]
