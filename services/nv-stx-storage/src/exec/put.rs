@@ -404,6 +404,22 @@ fn internal(check: PutCheck) -> PutRefused {
     refusal(check, RpcStatus::Internal, code(err::ERR_INTERNAL), false)
 }
 
+/// A window's bytes as [`PutExec::window`] (borrowed, copied into records) or, S6.27, [`PutExec::window_shared`] (a
+/// `Bytes` slice of the received frame, handed on as it is) takes them.
+enum WindowBody<'b> {
+    Copied(&'b [u8]),
+    Shared(prost::bytes::Bytes),
+}
+
+impl WindowBody<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Copied(b) => b,
+            Self::Shared(b) => b,
+        }
+    }
+}
+
 fn out_of_order() -> PutRefused {
     refusal(
         PutCheck::Order,
@@ -1101,6 +1117,35 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         bytes: &[u8],
         at: Instant,
     ) -> Result<(), PutRefused> {
+        self.window_with(session, posted, WindowBody::Copied(bytes), at)
+            .await
+    }
+
+    /// S6.27 (`put_zero_copy`): [`Self::window`] for a window held as `Bytes`, a slice of the frame it arrived in
+    /// (`posted` carries its fields; its own `window` is unused). The same checks in the same order; the bytes go to
+    /// `PutSession::write_shared`, which hands them to the record write as they are (never copied).
+    ///
+    /// # Errors
+    /// As [`Self::window`].
+    pub(crate) async fn window_shared(
+        &mut self,
+        session: &ExecSession,
+        posted: &px::WindowPosted,
+        bytes: prost::bytes::Bytes,
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        self.window_with(session, posted, WindowBody::Shared(bytes), at)
+            .await
+    }
+
+    async fn window_with(
+        &mut self,
+        session: &ExecSession,
+        posted: &px::WindowPosted,
+        body: WindowBody<'_>,
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        let bytes = body.as_slice();
         if self.outcome != Outcome::Pending {
             return Err(out_of_order());
         }
@@ -1134,7 +1179,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         };
-        let written = ingest.write(bytes, &mut Minted(&mut self.entropy)).await;
+        let written = match body {
+            WindowBody::Copied(b) => ingest.write(b, &mut Minted(&mut self.entropy)).await,
+            WindowBody::Shared(b) => ingest.write_shared(b, &mut Minted(&mut self.entropy)).await,
+        };
         if self.stream.is_some() {
             for r in ingest.receipts() {
                 let s = SegmentRef::of(r);

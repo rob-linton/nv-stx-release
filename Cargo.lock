@@ -2785,6 +2785,7 @@ name = "nv-stx-object-io"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
  "md-5",
  "nv-stx-admission",
  "nv-stx-alloc-count",

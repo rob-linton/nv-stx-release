@@ -32,6 +32,10 @@ pub struct OwnedRecord {
     pub representation: Representation,
     pub logical_length: u64,
     pub payload: Vec<u8>,
+    /// S6.27 (the PUT copy-cut): when not empty, the record's stored bytes are these parts in order (the received
+    /// windows, owned by reference count, never copied) and `payload` is empty; the worker writes them through
+    /// `EncodedStore::write_records_gathered`.
+    pub parts: Vec<bytes::Bytes>,
     pub tlvs: Vec<Tlv>,
     pub staging_lease: StagingLeaseId,
 }

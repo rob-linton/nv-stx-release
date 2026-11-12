@@ -108,6 +108,13 @@ impl PutMeters {
 pub(crate) trait StreamIo {
     /// The next `EVENT` frame of this stream. `Err` when the stream or the session ended (a `CANCEL`, a lost peer).
     fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed>;
+    /// S6.27 (`put_zero_copy`): [`StreamIo::recv_event`] with a `WindowPosted`'s window as a `Bytes` slice of the frame
+    /// it arrived in. The session's stream receives such a frame into a buffer of its own and decodes the window as a
+    /// slice of it, with no copy; the default (test doubles) converts `recv_event`'s event (its window's `Vec` becomes
+    /// the `Bytes`, also uncopied). The event is the same either way.
+    fn recv_event_shared(&mut self) -> Result<px::StreamEventShared, StreamClosed> {
+        self.recv_event().map(px::StreamEventShared::from)
+    }
     /// Sends one `EVENT` frame; `false` when the session is gone.
     fn send_event(&mut self, ev: px::StreamEvent) -> bool;
     /// Sends one GET `WindowPosted` frame whose `window` is `window` (`len` is its length). The session's stream sends
@@ -835,6 +842,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) put_inspect: Option<super::pre_publish::PrePublishGate>,
     /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its commit; `None` runs none.
     pub(crate) part_ready: Option<super::pre_publish::PrePublishGate>,
+    /// S6.27 (`put_zero_copy`, off by default): the body's windows are received as `Bytes` slices of their frames and
+    /// handed to the record write as they are ([`ingest_body`]); off, each window is copied into its records as before.
+    pub(crate) put_zero_copy: bool,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -946,6 +956,7 @@ where
         bench: a.bench.as_ref(),
         stamp: a.stamp,
         early: a.early_windows,
+        put_zero_copy: a.put_zero_copy,
     };
     let out = match w1 {
         Ok(()) => serve_put(&mut put, &drive, io),
@@ -1070,6 +1081,8 @@ struct Drive<'a, S, G, Pb> {
     bench: Option<&'a super::bench_ack::BenchPut>,
     stamp: crate::stamp::StampClock,
     early: u32,
+    /// S6.27: [`PutArgs::put_zero_copy`].
+    put_zero_copy: bool,
 }
 
 /// BENCH CEILING ONLY: what the bench path did with a permit.
@@ -1447,7 +1460,7 @@ where
         // TEST ONLY: the (d) tests hold the body here, with the early view already asked for
         #[cfg(test)]
         during_body();
-        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
+        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage, a.put_zero_copy);
         t.end("exec.body", ingested.is_ok());
         (ingested, view.and_then(|h| h.join().ok()))
     });
@@ -1596,6 +1609,60 @@ fn window_ok(w: &px::WindowPosted) -> bool {
     w.window.len() <= MAX_WINDOW && crc32c(&w.window) == w.crc32c
 }
 
+/// [`window_ok`] for a shared window (S6.27): the same bound and the same CRC-32C over the same bytes.
+fn shared_window_ok(w: &px::WindowPostedShared) -> bool {
+    w.window.len() <= MAX_WINDOW && crc32c(&w.window) == w.crc32c
+}
+
+/// A window queued for the ingest thread: decoded into its own `Vec` (today's path), or (S6.27, `put_zero_copy`) its
+/// fields and its bytes as a `Bytes` slice of the frame it arrived in.
+enum Queued {
+    Copied(px::WindowPosted),
+    Shared(px::WindowPosted, prost::bytes::Bytes),
+}
+
+impl Queued {
+    fn len(&self) -> usize {
+        match self {
+            Self::Copied(w) => w.window.len(),
+            Self::Shared(_, b) => b.len(),
+        }
+    }
+
+    /// The window into `put`: copied into its records ([`PutExec::window`]), or its slice handed on as it is
+    /// ([`PutExec::window_shared`]).
+    async fn write_to<St: EncodedStore, E: IdEntropy>(
+        self,
+        put: &mut PutExec<'_, St, E>,
+        session: &ExecSession,
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        match self {
+            Self::Copied(w) => put.window(session, &w, &w.window, at).await,
+            Self::Shared(w, b) => put.window_shared(session, &w, b, at).await,
+        }
+    }
+}
+
+/// S6.27: the next event as a shared window ([`StreamIo::recv_event_shared`]): its fields and its bytes (a `Bytes`
+/// slice of its frame) with its sequence number, checked as the copying path checks a window ([`shared_window_ok`]).
+/// Any other event, a bad window or a lost stream stops the body exactly as it stops the copying path.
+fn recv_shared(io: &mut dyn StreamIo) -> Result<(Queued, u32), BodyStop> {
+    let Ok(ev) = io.recv_event_shared() else {
+        return Err(BodyStop::Lost);
+    };
+    let w = match ev.event {
+        Some(px::stream_event_shared::Event::WindowPosted(w)) => w,
+        _ => return Err(BodyStop::Event(Box::new(ev.into()))),
+    };
+    if !shared_window_ok(&w) {
+        return Err(BodyStop::BadWindow);
+    }
+    let fields = w.fields();
+    let seq = fields.seq;
+    Ok((Queued::Shared(fields, w.window), seq))
+}
+
 /// The window's `WindowReleased` and the grant of the next sequence number; `false` when the stream is gone.
 fn release_and_regrant(io: &mut dyn StreamIo, seq: u32) -> bool {
     let released = event(Event::WindowReleased(px::WindowReleased { seq }));
@@ -1630,19 +1697,25 @@ enum BodyStop {
 /// `StreamEnd` still finds every record durable (SEAM-05 §3.7; SEAM-04 INV-PF-11). A refused window ends the body
 /// with that refusal, exactly as the in-line path did. Each written window is recorded on `meter` (WP-D0-11 PR-2a);
 /// the answer carries the body's written bytes.
+///
+/// S6.27 (`shared`, the product key `put_zero_copy`): the session reads each window with
+/// [`StreamIo::recv_event_shared`], so its bytes are a `Bytes` slice of the frame it arrived in, and the ingest thread
+/// hands that slice on ([`PutExec::window_shared`]): the payload is never copied between the frame and the drive
+/// writer's `pwritev`. The checks, the order, the releases and grants, the digest and the bytes written are the same.
 fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     put: &mut PutExec<'_, St, E>,
     session: &ExecSession,
     rt: &tokio::runtime::Handle,
     io: &mut dyn StreamIo,
     meter: &StageMeter,
+    shared: bool,
 ) -> Result<(px::StreamEvent, u64), PutFailure> {
     // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
     let writes = Mutex::new(super::spans::Child::new("cp014.write"));
     // S6.18: deep enough for the windows of one whole `fdatasync` batch, so the lb streams on while it syncs
     let depth = ingest_depth(put.ingest_batch());
     let (stop, written) = std::thread::scope(|sc| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(depth);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(depth);
         let ingest = &mut *put;
         let writes = &writes;
         let worker = std::thread::Builder::new()
@@ -1652,12 +1725,14 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                 for w in rx {
                     let at = Instant::now();
                     let t = super::spans::Timer::start();
-                    let wrote = rt.block_on(ingest.window(session, &w, &w.window, at));
+                    // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
+                    let len = w.len();
+                    let wrote = rt.block_on(w.write_to(ingest, session, at));
                     if let Ok(mut f) = writes.lock() {
                         f.add(t, wrote.is_ok());
                     }
                     wrote?;
-                    let n = u64::try_from(w.window.len()).unwrap_or(u64::MAX);
+                    let n = u64::try_from(len).unwrap_or(u64::MAX);
                     meter.record(n, at.elapsed());
                     bytes = bytes.saturating_add(n);
                 }
@@ -1667,6 +1742,20 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             return (BodyStop::NoThread, Some(Ok(0)));
         };
         let stop = loop {
+            // S6.27 (`put_zero_copy`): the window as a `Bytes` slice of its frame ([`recv_shared`]); else as before
+            if shared {
+                let (w, seq) = match recv_shared(&mut *io) {
+                    Ok(w) => w,
+                    Err(stop) => break stop,
+                };
+                if tx.send(w).is_err() {
+                    break BodyStop::IngestEnded;
+                }
+                if !release_and_regrant(io, seq) {
+                    break BodyStop::Lost;
+                }
+                continue;
+            }
             let Ok(ev) = io.recv_event() else {
                 break BodyStop::Lost;
             };
@@ -1678,7 +1767,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                 break BodyStop::BadWindow;
             }
             let seq = w.seq;
-            if tx.send(w).is_err() {
+            if tx.send(Queued::Copied(w)).is_err() {
                 break BodyStop::IngestEnded;
             }
             if !release_and_regrant(io, seq) {

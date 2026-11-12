@@ -46,6 +46,10 @@ md-5 = { workspace = true }
 # LifecycleDelta as the `metering.evidence` payload and checks it with the seam's own codec. L1, pure (no I/O); the
 # kernel captures values only and never links it (the kms and agent graphs stay billing-free, INV-BIL-18)
 nv-stx-billing = { workspace = true }
+# S6.27 (the PUT copy-cut): `PutSession::write_shared` takes a PUT's received windows as `Bytes` (slices of the frames
+# they arrived in) and hands them to the record write as they are (SEAM-04 `GatherWrite`), never copied. bytes 1.12.1
+# is [library] and already in the graph (prost)
+bytes = { workspace = true }
 
 [features]
 # Option (A) (small-put-parity.md; XO 8 and 9 November 2026): `PutSession::finish_keeping_lane` and `CommitLane`,

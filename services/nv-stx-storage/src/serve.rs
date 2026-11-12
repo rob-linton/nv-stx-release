@@ -762,7 +762,9 @@ pub(crate) async fn product_prestart(
                     start.identity.audit_seal_key(),
                     nv_stx_kernel_clock::read,
                 )
-                .with_cluster(start.identity.cluster());
+                .with_cluster(start.identity.cluster())
+                // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
+                .with_put_zero_copy(cfg.put_zero_copy);
                 // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
                 // with the start-time crash replay above. Its fallbacks come from the signed catalog before anything is
                 // served: more than one `holders[]` node, or a bucket versioning that cannot be read, sends every PUT
@@ -1094,6 +1096,8 @@ async fn start_and_serve(
             .with_stripe(cfg.bed_stripe)
             // S6.27: the per-drive writer path and striping, off unless `drive_writers = true`
             .with_drive_writers(cfg.drive_writers)
+            // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
+            .with_put_zero_copy(cfg.put_zero_copy)
             .with_cluster(ident.cluster())
             .with_writer_lock_acquire(cfg.writer_lock_acquire)
             .with_builtin_indexes(crate::exec::index_feed::IndexFields {

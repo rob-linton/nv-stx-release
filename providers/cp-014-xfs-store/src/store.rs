@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, PfError, ReadRequest, Representation, ScannedRecord,
+    EncodedRecord, EncodedStore, GatherBatch, PfError, ReadRequest, Representation, ScannedRecord,
     ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
 };
 use nv_stx_errors::{NvStxError, pf};
@@ -44,9 +44,29 @@ use nv_stx_types::repr;
 
 use crate::data_io::{DataIo, DataIoStats, PoolIo, ReadMode};
 use crate::lane::{
-    Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader, allocation_dir,
-    open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
+    GatherRecord, Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader,
+    allocation_dir, open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
 };
+
+/// One lane group's records in the form the batch came in (S6.27: a payload in parts stays in parts).
+enum LaneWrites<'a> {
+    Flat(Vec<RecordWrite<'a>>),
+    Gathered(Vec<GatherRecord<'a>>),
+}
+
+impl LaneWrites<'_> {
+    fn write(
+        &mut self,
+        lane: &mut Lane,
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<u64, NvStxError> {
+        match self {
+            Self::Flat(w) => lane.write(w, reg, out),
+            Self::Gathered(w) => lane.write_gathered(w, reg, out),
+        }
+    }
+}
 use crate::zero_ahead::WriteLoad;
 
 /// Fresh segment IDs from the kernel's OS CSPRNG (INV-PF-34). Never content-derived.
@@ -530,6 +550,52 @@ impl XfsStore {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.write_blocking_any(scope, batch, None)
+    }
+
+    /// S6.27 (the PUT copy-cut): [`Self::write_blocking`] for records whose payload is in parts, synchronously (the
+    /// future of [`EncodedStore::write_records_gathered`] runs this). The same checks, lanes, receipts and bytes as
+    /// `write_blocking` of the joined payloads; each record is written from its parts ([`Lane::write_gathered`]).
+    ///
+    /// # Errors
+    /// As [`Self::write_blocking`].
+    pub fn write_gathered_blocking(
+        &self,
+        scope: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        // the records' own fields; their bytes stay in `parts`
+        let metas: Vec<nv_stx_encoded_store::store::RecordWrite<'_>> =
+            batch.records.iter().map(|r| r.with_payload(&[])).collect();
+        let parts: Vec<&[&[u8]]> = batch.records.iter().map(|r| r.parts).collect();
+        self.write_blocking_any(
+            scope,
+            WriteBatch {
+                lane: batch.lane,
+                media: batch.media,
+                records: &metas,
+                stream: batch.stream,
+            },
+            Some(&parts),
+        )
+    }
+
+    /// The write path over `batch`; with `gathered`, record `i`'s payload is `gathered[i]` (its `payload` is unused).
+    fn write_blocking_any(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+        gathered: Option<&[&[&[u8]]]>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        if gathered.is_some_and(|g| g.len() != batch.records.len()) {
+            return Err(mismatch());
+        }
+        let payload_len = |i: usize| match gathered {
+            Some(g) => g
+                .get(i)
+                .and_then(|p| p.iter().try_fold(0usize, |n, x| n.checked_add(x.len()))),
+            None => batch.records.get(i).map(|r| r.payload.len()),
+        };
         // SEAM-04 INV-PF-09: the scope grants WRITE and names the writer's epoch before any byte is written
         scope.ops.check(StoreOps::WRITE)?;
         let writer_epoch = scope.writer_epoch.ok_or_else(mismatch)?;
@@ -561,12 +627,9 @@ impl XfsStore {
         if self.small_record_lanes > 1 && stream.is_none() {
             let mut turns = self.next_slot.lock().map_err(|_| poisoned_lock())?;
             for (key, idx) in &mut groups {
-                let small = idx.iter().all(|&i| {
-                    batch
-                        .records
-                        .get(i)
-                        .is_some_and(|r| r.payload.len() <= FANOUT_MAX_PAYLOAD)
-                });
+                let small = idx
+                    .iter()
+                    .all(|&i| payload_len(i).is_some_and(|n| n <= FANOUT_MAX_PAYLOAD));
                 if small {
                     // the key's own turn: its next slot, wrapping at the lane count (one entry per key ever written,
                     // as bounded as the lane map's keys)
@@ -618,14 +681,30 @@ impl XfsStore {
                 }
                 Ok(lane)
             };
-            let mut writes: Vec<RecordWrite<'_>> = Vec::with_capacity(idx.len());
-            for &i in idx {
-                let r = batch.records.get(i).ok_or_else(mismatch)?;
-                writes.push(RecordWrite {
-                    header: header_for(scope, r)?,
-                    payload: r.payload,
-                });
-            }
+            let mut writes = match gathered {
+                None => {
+                    let mut w: Vec<RecordWrite<'_>> = Vec::with_capacity(idx.len());
+                    for &i in idx {
+                        let r = batch.records.get(i).ok_or_else(mismatch)?;
+                        w.push(RecordWrite {
+                            header: header_for(scope, r)?,
+                            payload: r.payload,
+                        });
+                    }
+                    LaneWrites::Flat(w)
+                }
+                Some(g) => {
+                    let mut w: Vec<GatherRecord<'_>> = Vec::with_capacity(idx.len());
+                    for &i in idx {
+                        let r = batch.records.get(i).ok_or_else(mismatch)?;
+                        w.push(GatherRecord {
+                            header: header_for(scope, r)?,
+                            parts: g.get(i).copied().ok_or_else(mismatch)?,
+                        });
+                    }
+                    LaneWrites::Gathered(w)
+                }
+            };
             let mut attempt = 0u8;
             // zero-ahead's load: this group's write is in flight from its lane write through its sync
             let _busy = self.load.enter();
@@ -634,7 +713,7 @@ impl XfsStore {
             let (lane, sync, end) = loop {
                 let lane = self.lane_for(key, make)?;
                 let mut l = lane.lock().map_err(|_| poisoned_lock())?;
-                match l.write(&mut writes, self.reg.as_ref(), &mut lane_out) {
+                match writes.write(&mut l, self.reg.as_ref(), &mut lane_out) {
                     Ok(end) => {
                         let sync = l.sync();
                         drop(l);
@@ -1561,6 +1640,15 @@ impl EncodedStore for XfsStore {
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
         self.write_blocking(scope, batch)
+    }
+
+    // S6.27: the parts as they are, never joined (the trait's default would copy them into one buffer)
+    async fn write_records_gathered(
+        &self,
+        scope: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.write_gathered_blocking(scope, batch)
     }
 
     async fn read_record<'b>(

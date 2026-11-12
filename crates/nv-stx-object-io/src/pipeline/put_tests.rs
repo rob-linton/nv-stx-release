@@ -46,6 +46,18 @@ struct Written {
     /// Fails (writing nothing, as a failed `fdatasync` leaves no receipt) the call whose batch holds the body's record
     /// at this index.
     fail_record: Option<usize>,
+    /// S6.27: every `write_records` call (a gathered call's own included: the double joins and writes through it), the
+    /// `write_records_gathered` calls, and every gathered record's parts as (address, length), in order.
+    write_calls: usize,
+    gathered_calls: usize,
+    parts: Vec<Vec<(usize, usize)>>,
+}
+
+impl Written {
+    /// S6.27: the `write_records` calls made directly, with a joined (flat) payload.
+    fn flat_calls(&self) -> usize {
+        self.write_calls - self.gathered_calls
+    }
 }
 
 #[derive(Clone, Default)]
@@ -58,6 +70,7 @@ impl EncodedStore for MemStore {
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
         let mut w = self.0.lock().unwrap();
+        w.write_calls += 1;
         if w.fail {
             return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
         }
@@ -116,7 +129,50 @@ impl EncodedStore for MemStore {
     ) -> Result<EncodedRecord<&'b mut [u8]>, NvStxError> {
         Err(refuse(err::ERR_UNSUPPORTED))
     }
+
+    // S6.27: records where the parts live, then stores their bytes through `write_records` (joined here, by the test)
+    async fn write_records_gathered(
+        &self,
+        scope: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        {
+            let mut w = self.0.lock().unwrap();
+            w.gathered_calls += 1;
+            w.parts
+                .extend(batch.records.iter().map(|r| ptr_ranges(r.parts)));
+        }
+        let joined: Vec<Vec<u8>> = batch.records.iter().map(|r| r.parts.concat()).collect();
+        let records: Vec<RecordWrite<'_>> = batch
+            .records
+            .iter()
+            .zip(&joined)
+            .map(|(r, p)| r.with_payload(p))
+            .collect();
+        self.write_records(
+            scope,
+            WriteBatch {
+                lane: batch.lane,
+                media: batch.media,
+                records: &records,
+                stream: batch.stream,
+            },
+        )
+        .await
+    }
 }
+
+/// S6.27: each part's (address, length): where its bytes live, not what they are.
+fn ptr_ranges<B: AsRef<[u8]>>(parts: &[B]) -> Vec<(usize, usize)> {
+    parts
+        .iter()
+        .map(|p| (p.as_ref().as_ptr() as usize, p.as_ref().len()))
+        .collect()
+}
+
+// S6.27: the PUT copy-cut's session tests (shared windows, `write_shared`)
+#[path = "put_zero_copy_tests.rs"]
+mod zero_copy_tests;
 
 struct Counter(u8);
 impl RecordIds for Counter {
@@ -2454,6 +2510,9 @@ struct DriveLog {
     streams: Vec<bool>,
     /// Every record's payload by its ID byte.
     payloads: Vec<(u8, Vec<u8>)>,
+    /// S6.27: every record of parts by its ID byte: each part's (address, length), in order (its payload above is the
+    /// parts joined, by the test).
+    parts: Vec<(u8, Vec<(usize, usize)>)>,
     /// The records submitted so far.
     records: usize,
     /// The jobs submitted and not yet answered, now and at most.
@@ -2586,6 +2645,14 @@ impl crate::pipeline::drive_io::DriveIo for FakeDrives {
         for r in &job.records {
             l.payloads
                 .push((r.record_id.as_bytes()[0], r.payload.clone()));
+            // S6.27: a record of parts: its parts joined (by the test), and where they live
+            if !r.parts.is_empty() {
+                if let Some(last) = l.payloads.last_mut() {
+                    last.1 = r.parts.concat();
+                }
+                l.parts
+                    .push((r.record_id.as_bytes()[0], ptr_ranges(&r.parts)));
+            }
         }
         WriteDone {
             receipts: Ok(receipts),

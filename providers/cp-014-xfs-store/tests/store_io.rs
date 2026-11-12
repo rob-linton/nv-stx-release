@@ -2490,3 +2490,94 @@ mod data_io_modes {
         }
     }
 }
+
+/// The bytes of `r`'s whole span (prefix, payload, padding, trailer) in its segment file, read from the filesystem.
+fn span_on_disk(pool: &Pool, r: &nv_stx_encoded_store::receipt::DurabilityReceipt) -> Vec<u8> {
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r.locator.segment_id));
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut b = vec![0u8; r.locator.span_len as usize];
+    f.seek(SeekFrom::Start(r.locator.offset)).unwrap();
+    f.read_exact(&mut b).unwrap();
+    b
+}
+
+/// S6.27 (the PUT copy-cut, item b): a record written from its parts (`write_records_gathered`: one `pwritev` over
+/// prefix, the parts as they are, padding and trailer) is the record written from the joined payload. Two fresh pools
+/// with the same segment IDs take the same batch, one through `write_records` (joined), one through
+/// `write_records_gathered` (parts cut off check-block boundaries, a one-byte part, an empty part, a record of one
+/// part, and a record of more parts than one `pwritev` call takes); the receipts are equal, every span is equal byte for byte in the segment files, and the gathered records read
+/// back as the joined bytes. The oracle is the filesystem's bytes of the joined write, not the store's own view.
+#[test]
+fn s627_a_gathered_record_is_the_joined_record_on_disk() {
+    use nv_stx_encoded_store::store::{GatherBatch, GatherWrite};
+    let tlvs = [profile_context()];
+    let (p0, p1, p2) = (pattern(5, 200_003), pattern(6, 61_440), pattern(7, 9000));
+    let parts0: Vec<&[u8]> = vec![
+        &p0[..61_441],
+        &p0[61_441..61_442],
+        &p0[61_442..61_442],
+        &p0[61_442..130_001],
+        &p0[130_001..],
+    ];
+    let parts1: Vec<&[u8]> = vec![&p1[..]];
+    let parts2: Vec<&[u8]> = vec![&p2[..1], &p2[1..4097], &p2[4097..]];
+    // more parts than one pwritev call takes (GATHER_IOV = 128): the gather loop resumes across calls
+    let p3 = pattern(8, 300 * 1000 + 7);
+    let parts3: Vec<&[u8]> = p3.chunks(1000).collect();
+    assert!(parts3.len() > 128);
+    let flat_pool = pool_with(AllocationState::Active);
+    let gather_pool = pool_with(AllocationState::Active);
+    let (flat_st, gather_st) = (store(&flat_pool), store(&gather_pool));
+    let sc = scope(&OWNER, rw());
+    let recs = [
+        record(0, OWNER.security_domain_id, &p0, &tlvs),
+        record(1, OWNER.security_domain_id, &p1, &tlvs),
+        record(2, OWNER.security_domain_id, &p2, &tlvs),
+        record(3, OWNER.security_domain_id, &p3, &tlvs),
+    ];
+    let flat = block_on(flat_st.write_records(&sc, batch(&recs))).unwrap();
+    let gathered: Vec<GatherWrite<'_>> = recs
+        .iter()
+        .zip([&parts0, &parts1, &parts2, &parts3])
+        .map(|(r, parts)| GatherWrite {
+            record_id: r.record_id,
+            kind: r.kind,
+            security_domain: r.security_domain,
+            representation: r.representation,
+            logical_length: r.logical_length,
+            parts: parts.as_slice(),
+            tlvs: r.tlvs,
+            staging_lease: r.staging_lease,
+        })
+        .collect();
+    let got = block_on(gather_st.write_records_gathered(
+        &sc,
+        GatherBatch {
+            lane: LaneClass::LargeSequential,
+            media: MediaClass::Nvme,
+            records: &gathered,
+            stream: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(got, flat, "the same receipts");
+    assert_eq!(got.len(), 4);
+    for ((f, g), p) in flat.iter().zip(&got).zip([&p0, &p1, &p2, &p3]) {
+        assert_eq!(
+            span_on_disk(&gather_pool, g),
+            span_on_disk(&flat_pool, f),
+            "the same span bytes on disk"
+        );
+        assert_eq!(
+            &read_all(&gather_st, &sc, g),
+            p,
+            "read back as the joined bytes"
+        );
+        assert_eq!(
+            g.payload_crc32c,
+            crc32c_table(0, p),
+            "the CRC of the joined bytes"
+        );
+    }
+    assert_eq!(segments(&gather_pool), 1);
+}
