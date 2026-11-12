@@ -5,8 +5,8 @@
 //!
 //! - DENY, each journalling nothing: no session (401), the claim's restricted session (403), no key (400), a bad
 //!   `teardown` (422 `MGT_FIELD_INVALID`), an unknown or malformed ID (the same concealed 404); an installation that is
-//!   active and enabled, pending, or disabled or revoked but with a provider session up from its release, is 409
-//!   `EXT_INSTALLATION_ACTIVE`; a key reused for another installation or teardown is `ERR_IDEMPOTENCY_KEY_REUSED`; a
+//!   pending, or failed or revoked but with a provider session up from its release, is 409 `EXT_INSTALLATION_ACTIVE`
+//!   (an active one is removed and its running provider drained since S2.2 task 5d-b-3: revoke.rs); a key reused for another installation or teardown is `ERR_IDEMPOTENCY_KEY_REUSED`; a
 //!   key outside SEAM-17's bound is `ERR_IDEMPOTENCY_KEY_INVALID`; a removed installation is the concealed 404 to a new
 //!   key and takes no PATCH.
 //! - ALLOW: a disabled, a failed or a revoked installation is removed: 200 `InstallationRemoved`, one batch of the
@@ -58,7 +58,7 @@ fn runs_cp023(p: &PackageHost) -> Option<RunSource> {
 }
 
 /// `DELETE …/{target}` (the ID, with any query) with `token` and `key`.
-fn delete(
+pub(super) fn delete(
     h: &Arc<ClaimHost>,
     token: Option<&str>,
     key: Option<&str>,
@@ -219,15 +219,10 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
         bodies.push(v);
     }
     assert_eq!(bodies[0], bodies[1]);
-    // DENY: active and enabled (the node's WaitingForDependencies proxy: desired enabled) is not removable
-    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
-    assert_eq!(
-        (s, detail(&r)),
-        (409, "EXT_INSTALLATION_ACTIVE".to_owned()),
-        "{r}"
-    );
     assert_eq!(journal_frames(&h).len(), before);
-    // disabled, but a provider session is up from its release on its instance: still running, so not removable
+    // S2.2 task 5d-b-3 (plan A4) reverses 5d-a's two DENY cases here: an active installation, desired enabled, or
+    // desired disabled with a provider session up from its release, is now removed (a running provider drained, then
+    // stopped); revoke.rs's a_delete_of_* tests cover both. Here it is disabled, then removed after a restart
     let (s, _, r) = patch(
         &h,
         &admin,
@@ -238,21 +233,6 @@ fn a_disabled_installation_is_removed_in_one_batch_and_its_artifact_stays_staged
     );
     assert_eq!(s, 202, "{r}");
     assert_eq!(installs(&h).len(), 3);
-    h.packages.as_ref().unwrap().set_providers(fixed_providers(
-        &d.0,
-        [
-            ProviderStatus::running_from(provider().0),
-            ProviderStatus::not_installed(),
-        ],
-    ));
-    let journalled = journal_frames(&h).len();
-    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &id);
-    assert_eq!(
-        (s, detail(&r)),
-        (409, "EXT_INSTALLATION_ACTIVE".to_owned()),
-        "{r}"
-    );
-    assert_eq!(journal_frames(&h).len(), journalled);
     drop(h);
 
     // ALLOW: a restart, nothing running; the cancel teardown is recorded as given

@@ -27,6 +27,10 @@
 //! - approve compares the fingerprint as its 32 bytes, so the right one approves and a wrong one is a mismatch however
 //!   its text is cased (`nvfp1:` prefix included), and text that is no fingerprint is a mismatch recording an empty
 //!   expected fingerprint.
+//!
+//! The PDK `D/runs` writes (nv-stx3's ruling, 10 November 2026) are two more rows: a run submit and a run cancel, each
+//! a `con.dev_session.operation` record (audit codes 71 and 72, op 8 and 9) in its batch, as a build's are. Beside the
+//! table, the console's audit codes are pairwise distinct (a code names one operation; SEAM-17 §3.2).
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -85,9 +89,13 @@ enum Site {
     Expiry,
     /// A repeat redeem re-delivering the stored credential.
     Redeliver,
+    /// A PDK run submit (`D/runs`; audit code 71, nv-stx3's ruling, 10 November 2026).
+    RunSubmit,
+    /// A PDK run cancel (audit code 72).
+    RunCancel,
 }
 
-const SITES: [Site; 17] = [
+const SITES: [Site; 19] = [
     Site::Create,
     Site::Approve,
     Site::Deny,
@@ -105,6 +113,8 @@ const SITES: [Site; 17] = [
     Site::Mismatch,
     Site::Expiry,
     Site::Redeliver,
+    Site::RunSubmit,
+    Site::RunCancel,
 ];
 
 /// A served console, signed in as the first administrator.
@@ -293,7 +303,7 @@ async fn session(b: &Bed, node: &str) -> String {
             &serde_json::json!({
                 "cards": [node],
                 "workspace": "ws-c1",
-                "permitted_operations": ["builds", "artifacts", "bundles", "core_bootstraps"],
+                "permitted_operations": ["builds", "artifacts", "bundles", "core_bootstraps", "runs"],
             }),
         ))
         .await;
@@ -307,6 +317,10 @@ fn build_body() -> serde_json::Value {
 
 fn artifact_body() -> serde_json::Value {
     serde_json::json!({"artifact_digest": digest(), "package": "demo-plugin", "target": "aarch64-unknown-linux-gnu", "abi": "nvpv1"})
+}
+
+fn run_body() -> serde_json::Value {
+    serde_json::json!({"scenario": "s3/put-get", "seed": "7", "heartbeat": {"source": "driver"}})
 }
 
 /// The writes a site's route depends on (each answered as it must be, no fault yet).
@@ -356,6 +370,7 @@ async fn prelude(site: Site, b: &Bed, card: &Card, node: &str) -> Ctx {
             ctx.ds = session(b, node).await;
             let pre = match site {
                 Site::Cancel => Some(("builds", build_body())),
+                Site::RunCancel => Some(("runs", run_body())),
                 Site::Bundle | Site::CoreBootstrap => Some(("artifacts", artifact_body())),
                 _ => None,
             };
@@ -424,6 +439,8 @@ fn request(site: Site, b: &Bed, card: &Card, node: &str, ctx: &Ctx) -> String {
         ),
         Site::Build => in_session("builds", &build_body()),
         Site::Cancel => in_session("builds/1/cancel", &serde_json::json!({})),
+        Site::RunSubmit => in_session("runs", &run_body()),
+        Site::RunCancel => in_session("runs/1/cancel", &serde_json::json!({})),
         Site::Artifact => in_session("artifacts", &artifact_body()),
         Site::Bundle => in_session(
             "bundles",
@@ -657,6 +674,18 @@ fn want(site: Site, card: &Card, node: &str, ctx: &Ctx, e: &Enrollment) -> Want 
             true,
             dev_op(&ctx.ds, 7, Some(1), Some(&d)),
         ),
+        Site::RunSubmit => w(
+            "con.dev_session.operation",
+            71,
+            true,
+            dev_op(&ctx.ds, 8, Some(1), None),
+        ),
+        Site::RunCancel => w(
+            "con.dev_session.operation",
+            72,
+            true,
+            dev_op(&ctx.ds, 9, Some(1), None),
+        ),
     }
 }
 
@@ -730,6 +759,11 @@ fn state_present(site: Site, ctx: &Ctx, e: &Enrollment) -> bool {
         Site::Artifact => e.artifacts.iter().any(|a| a.session == ctx.ds),
         Site::Bundle => e.bundles.iter().any(|x| x.session == ctx.ds),
         Site::CoreBootstrap => e.core_bootstraps.iter().any(|x| x.session == ctx.ds),
+        Site::RunSubmit => e.runs.iter().any(|x| x.session == ctx.ds),
+        Site::RunCancel => e
+            .runs
+            .iter()
+            .any(|x| x.session == ctx.ds && x.state == crate::store::RunState::Cancelled),
         Site::Mismatch => e
             .authorization(&ctx.dz)
             .is_some_and(|a| a.failed_approvals == 1),
@@ -1569,4 +1603,105 @@ fn approve_matches_the_fingerprint_in_any_case_and_refuses_a_wrong_one_in_any_ca
         assert_eq!(records_of(&b, "con.enrollment.approved").len(), 3);
         b.server.abort();
     });
+}
+
+/// SEAM-17 §3.2: an audit code names one operation, so the console's codes (every `action` its C1 records carry) are
+/// pairwise distinct and never 0, 1 (`unrouted`) or 7 (retired). Some are the card registry's codes on purpose, the
+/// same operation served by both (8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 14
+/// `system.console_bindings.delete`), so this does not test disjointness from the registry.
+#[test]
+fn the_consoles_audit_codes_are_distinct() {
+    use crate::api::audit::*;
+    use crate::api::{cache_evict, groups, sources, trust};
+    // the constants are u16 or u32
+    fn wide(c: impl Into<u32>) -> u32 {
+        c.into()
+    }
+    macro_rules! named {
+        ($($c:expr),* $(,)?) => { [$((wide($c), stringify!($c))),*] };
+    }
+    let codes = named![
+        ACTION_SESSION_CREATE,
+        ACTION_SESSION_DELETE_CURRENT,
+        ACTION_SESSION_EXPIRE,
+        ACTION_LOGIN_CREDENTIALS_CHANGE,
+        ACTION_DESIRED_STATE_UPDATE,
+        ACTION_DEV_SESSIONS_START,
+        ACTION_DEV_SESSIONS_INVALIDATE,
+        ACTION_ADMINISTRATORS_ROLE_CHANGE,
+        ACTION_BINDINGS_REVOKE,
+        ACTION_BINDINGS_DELETE,
+        ACTION_GRANTS_CREATE,
+        ACTION_GRANTS_REVOKE,
+        ACTION_GRANTS_REDEEM,
+        ACTION_DEVICE_AUTHORIZATIONS_CREATE,
+        ACTION_DEVICE_AUTHORIZATIONS_APPROVE,
+        ACTION_DEVICE_AUTHORIZATIONS_DENY,
+        ACTION_DEVICE_AUTHORIZATIONS_REDEEM,
+        ACTION_REGISTERED_DEVICES_UPDATE,
+        ACTION_DEPLOYMENT_JOBS_CREATE,
+        ACTION_DEV_SESSIONS_CREATE,
+        ACTION_DEV_SESSIONS_STOP,
+        ACTION_DEV_OS_ACTIONS_CREATE,
+        ACTION_DEV_BUILDS_CREATE,
+        ACTION_DEV_BUILDS_CANCEL,
+        ACTION_DEV_ARTIFACTS_CREATE,
+        ACTION_DEV_BUNDLES_CREATE,
+        ACTION_DEV_CORE_BOOTSTRAPS_CREATE,
+        ACTION_STORE_RECOVER,
+        ACTION_DEV_RUNS_CREATE,
+        ACTION_DEV_RUNS_CANCEL,
+        trust::AUDIT_TRUST_CHANGED_ACTION,
+        groups::AUDIT_DEVICE_GROUP_CHANGED_ACTION,
+        sources::AUDIT_SOURCE_CHANGED_ACTION,
+        cache_evict::AUDIT_PACKAGE_EVICTED_ACTION,
+    ];
+    let mut seen = std::collections::BTreeMap::new();
+    for (code, name) in codes {
+        assert!(!matches!(code, 0 | 1 | 7), "{name}: reserved code {code}");
+        if let Some(other) = seen.insert(code, name) {
+            panic!("audit code {code} is both {other} and {name}");
+        }
+    }
+    assert_eq!(seen.len(), 34);
+    assert_eq!(
+        (seen[&71], seen[&72]),
+        ("ACTION_DEV_RUNS_CREATE", "ACTION_DEV_RUNS_CANCEL")
+    );
+}
+
+/// SEAM-17 §3.2: a code names one operation, so a code the console shares with the card's route registry names the
+/// same operation in both. This is the check the old clash fails: the plugin-installation row held 25 while the
+/// console's 25 is `console.administrators.role_change` (the row moved to 73, owner ruling, 10 November 2026).
+/// SEAM-17 ruling (nv-stx3): a card code may name several routes of one operation family (8 covers
+/// `auth.sessions.create` and `auth.challenges.complete`), so the console's name must be one of the card's names.
+#[test]
+fn a_code_shared_with_the_card_registry_names_the_same_operation() {
+    let table = crate::api::audit::action_operations();
+    let mut card: std::collections::BTreeMap<u32, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for r in nv_stx_mgmt_api::ROUTES.iter() {
+        if let Some(code) = r.audit_code {
+            card.entry(u32::from(code))
+                .or_default()
+                .insert(r.operation.0);
+        }
+    }
+    let mut shared = Vec::new();
+    for (code, op) in table {
+        if let Some(names) = card.get(&code) {
+            assert!(
+                names.contains(op),
+                "audit code {code} is the console's {op} but the card registry's {names:?}"
+            );
+            shared.push(code);
+        }
+    }
+    shared.dedup();
+    // the shared codes are the operations both serve; a new one is a deliberate change to this list
+    assert_eq!(
+        shared,
+        [8, 9, 14],
+        "the codes the console shares with the card"
+    );
 }

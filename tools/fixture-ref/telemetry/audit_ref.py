@@ -575,6 +575,13 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "io_object_withdrawn":
+        need(id16(m.get("commit_id", b"")), "details.commit_id")
+        need(id16(m.get("internal_generation", b"")), "details.internal_generation")
+        # the SEAM-18 owner's rule (10 November 2026): withdrawn_by is absent iff a blind withdraw-only DELETE (S6.23
+        # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
+        by = m.get("withdrawn_by", b"")
+        need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
         need(m.get("reason_code", 0) != 0, "details.reason_code")
@@ -730,7 +737,7 @@ def validate_member(name, m):
              "details.changed_fields")
     elif name == "con_job_created":
         need(id16(m.get("job_id", b"")), "details.job_id")
-        need(m.get("job_kind", 0) in (1, 2), "details.job_kind")
+        need(m.get("job_kind", 0) in (1, 2, 3, 4, 5), "details.job_kind")
         need(m.get("device_count", 0) >= 1, "details.device_count")
     elif name == "con_dev_session_created":
         need(id16(m.get("session_id", b"")), "details.session_id")
@@ -739,7 +746,7 @@ def validate_member(name, m):
              "details.node_ids")
     elif name == "con_dev_session_operation":
         need(id16(m.get("session_id", b"")), "details.session_id")
-        need(m.get("op", 0) in range(1, 8), "details.op")
+        need(m.get("op", 0) in range(1, 10), "details.op")
         s = m.get("seq")
         need(s is None or s >= 1, "details.seq")
         need(opt_len(m.get("digest", b""), 32), "details.digest")
@@ -840,6 +847,11 @@ NODE_SCOPE = {"kind": 2, "node_id": NODE}
 K_PUBLISHED = 0x00020001
 K_QUARANTINED = 0x00020002  # io.replay.record_quarantined (option (A) start replay, SEAM-05)
 SEGMENT = bytes.fromhex("7367000000000000000000000000000c")
+# S6.23 D2-2: io.object.withdrawn; 0x00020004 by the SEAM-18 owner ruling of 11 November 2026 (0x00020002 is
+# io.replay.record_quarantined, #1667; 0x00020003 is claimed by io.publication.superseded)
+K_WITHDRAWN = 0x00020004
+DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
+DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
 COMMIT = bytes.fromhex("636d000000000000000000000000000a")
 GENERATION = bytes.fromhex("6765000000000000000000000000000b")
@@ -878,9 +890,10 @@ K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
 UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 # POST /v1/system/plugin-installations (SEAM-18 owner ruling; SEAM-16's ExtInstallationChange): the J1 records of the
-# Activating / Active / Failed InstallationRecord states; action 25 = system.plugin_installations.create (SEAM-17)
+# Activating / Active / Failed InstallationRecord states; action 73 = system.plugin_installations.create (SEAM-17; it
+# was 25, which the console's administrators.role_change already held: SEAM-17 owner ruling, 10 November 2026)
 K_INST_ACTIVATING, K_INST_ACTIVATED, K_INST_FAILED = 0x00080004, 0x00080005, 0x00080006
-PLUGIN_INSTALLATIONS_CREATE = 25
+PLUGIN_INSTALLATIONS_CREATE = 73
 # S2.2 task 5b: PATCH .../{installation_id} recorded desired_state disabled or enabled (the effective state is not
 # changed; ExtInstallationDesired with the old and new revision); action 74 = system.plugin_installations.update
 K_INST_DISABLED, K_INST_ENABLED = 0x00080007, 0x00080008
@@ -1093,6 +1106,22 @@ def goldens():
               details={"io_replay_record_quarantined": {"segment_id": SEGMENT, "offset": 4096, "len": 0,
                                                         "reason_code": 0x04000001}})
     g["kind-io-replay-record-quarantined-scan"] = ev
+    # S6.23 D2-2: io.object.withdrawn, a given-up one-sync PUT withdrawn by a committed DELETE of its key (same stream)
+    ev = base(61, K_WITHDRAWN)
+    ev.update(stream={"scope": dict(ns_stream), "stream_kind": 1, "partition": b"\x00\x07"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3", "authn_method": "sigv4"}},
+              target={"scope": dict(ns_stream), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=DELETE_OBJECT, trace_id=REQ,
+              details={"io_object_withdrawn": {"commit_id": COMMIT, "internal_generation": GENERATION,
+                                               "withdrawn_by": DELETE_COMMIT}})
+    g["kind-io-object-withdrawn"] = ev
+    # S6.23 D2-3: the same withdrawal made by a blind withdraw-only DELETE, which publishes nothing and has no commit of
+    # its own: no withdrawn_by; the request_id ties the record to that DELETE (the SEAM-18 owner's rule, 10 Nov 2026)
+    ev = _copy(ev)
+    ev.update(event_id=eid(62), occurred_unix_ns=T0 + 62)
+    ev["details"]["io_object_withdrawn"].pop("withdrawn_by")
+    g["kind-io-object-withdrawn-blind"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -1921,7 +1950,7 @@ def refusals(g):
             ("dev-created-cards-ragged", "kind-con-dev-session-created", "con_dev_session_created", "node_ids",
              NODE + b"\x01"),
             ("dev-op-zero", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 0),
-            ("dev-op-eight", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 8),
+            ("dev-op-ten", "kind-con-dev-session-operation-stop", "con_dev_session_operation", "op", 10),
             ("dev-op-seq-zero", "kind-con-dev-session-operation-build", "con_dev_session_operation", "seq", 0),
             ("dev-op-digest-short", "kind-con-dev-session-operation-core-bootstrap", "con_dev_session_operation",
              "digest", b"\x01" * 31),
@@ -2099,6 +2128,13 @@ def refusals(g):
            lambda e: e.update(actor={"principal": {"principal_id": PRINCIPAL, "realm": "s3"}}))
     mutate("refuse-superseded-commit-id-short", sup, "Invalid(details.commit_id)",
            lambda e: e["details"]["io_publication_superseded"].update(commit_id=bytes([1] * 15)))
+    mutate("refuse-withdrawn-by-itself", "kind-io-object-withdrawn", "Invalid(details.withdrawn_by)",
+           lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=COMMIT))
+    # absent is the blind DELETE's form, so a present withdrawn_by is still exactly 16 bytes (the owner's rule)
+    mutate("refuse-withdrawn-by-short", "kind-io-object-withdrawn-blind", "Invalid(details.withdrawn_by)",
+           lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=bytes([1] * 15)))
+    mutate("refuse-withdrawn-generation-short", "kind-io-object-withdrawn", "Invalid(details.internal_generation)",
+           lambda e: e["details"]["io_object_withdrawn"].update(internal_generation=bytes([1] * 15)))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

@@ -303,6 +303,7 @@ const DETAILS: Shape = Shape {
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
+        (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
@@ -402,6 +403,7 @@ fn member_number(d: &Details) -> u32 {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
+        Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
@@ -1177,7 +1179,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConJobCreated(c) => {
             ensure(id16(&c.job_id), "details.job_id")?;
-            ensure((1..=2).contains(&c.job_kind), "details.job_kind")?;
+            ensure((1..=5).contains(&c.job_kind), "details.job_kind")?;
             ensure(c.device_count >= 1, "details.device_count")
         }
         Details::ConDevSessionCreated(c) => {
@@ -1192,7 +1194,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConDevSessionOperation(c) => {
             ensure(id16(&c.session_id), "details.session_id")?;
-            ensure((1..=7).contains(&c.op), "details.op")?;
+            ensure((1..=9).contains(&c.op), "details.op")?;
             ensure(c.seq.is_none_or(|s| s >= 1), "details.seq")?;
             ensure(opt_len(&c.digest, 32), "details.digest")
         }
@@ -1279,6 +1281,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.public_version_id",
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
+        }
+        Details::IoObjectWithdrawn(w) => {
+            ensure(id16(&w.commit_id), "details.commit_id")?;
+            ensure(id16(&w.internal_generation), "details.internal_generation")?;
+            // SEAM-18 INV-TEL-54: `withdrawn_by` is absent iff a blind withdraw-only DELETE (S6.23 D2-3) withdrew it (the
+            // request ID ties the record to that DELETE); present, it is the DELETE's own commit, never the withdrawn
+            // PUT's (the SEAM-18 owner's rule, 10 November 2026)
+            ensure(
+                w.withdrawn_by.is_empty()
+                    || (id16(&w.withdrawn_by) && w.withdrawn_by != w.commit_id),
+                "details.withdrawn_by",
+            )
         }
         Details::IoReplayRecordQuarantined(q) => {
             ensure(id16(&q.segment_id), "details.segment_id")?;

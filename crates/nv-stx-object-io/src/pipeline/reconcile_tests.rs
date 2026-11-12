@@ -99,6 +99,7 @@ fn delete(md: &Mem, ctx: &RequestContext) -> Result<(), NvStxError> {
             removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             withdraw: &[],
+            withdraw_ids: &[],
             versioning: None,
             marker_generation: None,
         },

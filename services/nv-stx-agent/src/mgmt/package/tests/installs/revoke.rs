@@ -882,6 +882,39 @@ fn deciding_state(p: &PackageHost, instance: &str) -> Option<InstallationState> 
     f.deciding(instance).map(|(_, r)| r.state)
 }
 
+/// The seq `instance` is bound to in the stop set of `p`'s journal (`provider_run::Fold::stop_set`, S2.2 task 5d-b),
+/// if it is in it.
+fn stop_seq(p: &PackageHost, instance: &str) -> Option<u64> {
+    let j = p.journal.lock().unwrap();
+    let f = provider_run::fold(j.frames().iter().map(|f| {
+        (
+            f.seq,
+            f.record_type,
+            f.payload_version,
+            f.payload.as_slice(),
+        )
+    }))
+    .unwrap();
+    f.stop_set().get(instance).copied()
+}
+
+/// The seq of installation `id`'s latest `0x8032` frame in `h`'s journal.
+fn latest_seq_of(h: &Arc<ClaimHost>, id: &str) -> u64 {
+    journal_frames(h)
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE
+                && irec::decode(&f.payload, f.payload_version)
+                    .unwrap()
+                    .installation_id
+                    .to_text()
+                    == id
+        })
+        .unwrap()
+        .seq
+}
+
 /// The XO's security ruling: a revoked installation never starts at boot. The run set is rebuilt from the journal
 /// frames after a restart. DENY: cp-023's current installation (A, generation 1) is revoked through the route, then a
 /// create of another release on cp-023 fails, so the instance's newest `0x8032` record is that failed installation's,
@@ -945,11 +978,14 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
         Some(InstallationState::Revoked)
     );
     assert!(!boot_start(&p, CP023.instance));
+    // DENY: the stop set binds cp-023 to A's own revoked record's seq, not to the later failed installation's
+    assert_eq!(stop_seq(&p, CP023.instance), Some(latest_seq_of(&h, &id)));
     // ALLOW: the sibling instance is neither, and starts
     assert_eq!(
         deciding_state(&p, CP020.instance),
         Some(InstallationState::Active)
     );
+    assert_eq!(stop_seq(&p, CP020.instance), None);
     assert!(boot_start(&p, CP020.instance));
     // DENY: a provider set reconciled to the journal starts no supervisor for the revoked instance and reports it not
     // installed, though node.toml hosts it
@@ -974,7 +1010,78 @@ fn a_revoked_current_installation_is_not_in_the_boot_start_set() {
         deciding_state(&p, CP023.instance),
         Some(InstallationState::Active)
     );
+    assert_eq!(stop_seq(&p, CP023.instance), None);
     assert!(boot_start(&p, CP023.instance));
+}
+
+/// S2.2 M3, end to end through the route: after the batch commits, the revoke hands the provider set its mode keyed by
+/// the `revoked` record's seq (the journal's oracle: that installation's latest `0x8032` frame). ALLOW: cp-023's revoke
+/// with `drain` (the default when absent) and cp-020's with `cancel` each reach the set for their own instance. DENY: a
+/// replay of the key hands nothing new over (the cp-023 entry, cleared by hand, stays clear), and the mode is never on
+/// the record.
+#[test]
+fn the_revoke_route_hands_its_mode_to_the_provider_set() {
+    let d = tmp("install-revoke-mode");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-020-other","security_version":0}"#,
+        "nv-stx-other",
+        "1.0.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let dir = d.0.clone();
+    let set = Arc::new(ProviderSet::new(
+        Providers::default(),
+        Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
+    ));
+    p.set_providers(Arc::clone(&set));
+    let helper = FakeHelper::start(&d.0, executes);
+    let a_id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    let o_id = install(&h, &admin, "ik_install_mode_0001", &other, "cp-020", "0");
+    // harness: both installs' UnitControl Starts are taken, and their workers' closing reconciles have run, before the
+    // revokes below, so no worker's reconcile spends a mode this test reads
+    helper.verbs_after(6);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(helper);
+    assert_eq!(set.pending_revoke(CP023.instance), None);
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &a_id);
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(
+        set.pending_revoke(CP023.instance),
+        Some((latest_seq_of(&h, &a_id), irec::Teardown::Drain))
+    );
+    let cancel =
+        serde_json::to_vec(&serde_json::json!({ "reason": REASON, "mode": "cancel" })).unwrap();
+    let (s, _, r) = revoke_with(
+        &h,
+        Some(&admin),
+        Some("ik_install_revoke_0002"),
+        &o_id,
+        &cancel,
+    );
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(
+        set.pending_revoke(CP020.instance),
+        Some((latest_seq_of(&h, &o_id), irec::Teardown::Cancel))
+    );
+    // DENY: a replay hands nothing over
+    set.note_revoke(CP023.instance, 0, irec::Teardown::Cancel);
+    set.reconcile(&p.journal);
+    assert_eq!(set.pending_revoke(CP023.instance), None);
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &a_id);
+    assert_eq!(s, 202, "{r}");
+    assert_eq!(set.pending_revoke(CP023.instance), None);
+    // the mode is in the audit details only: the v4 record carries the reason, no mode
+    let rec = installs(&h)
+        .into_iter()
+        .rev()
+        .find(|r| r.installation_id.to_text() == a_id)
+        .unwrap();
+    assert_eq!(rec.state, InstallationState::Revoked);
+    assert_eq!(rec.payload_version(), irec::PAYLOAD_VERSION_REVOKED);
 }
 
 /// The XO's ruling: revoking a replaced installation that is still `active` is allowed. A (generation 1) on cp-023 is
@@ -1042,6 +1149,7 @@ fn a_replaced_installation_is_revoked_and_its_instance_still_starts() {
         deciding_state(&p, CP023.instance),
         Some(InstallationState::Active)
     );
+    assert_eq!(stop_seq(&p, CP023.instance), None);
     assert!(boot_start(&p, CP023.instance));
 }
 
@@ -1115,4 +1223,832 @@ fn instance_revoked_reads_the_current_installations_own_latest_record() {
         &[&a_active, &a_revoked, &b_failed, &c_active],
         CP023.instance
     ));
+}
+
+// S2.2 M3, the XO's fail-closed ruling: a new installation preempts a pending revoke drain on its instance.
+
+/// A raw CP-023 at the bed's `run/providers/cp-023/nvpv.sock` that ignores `SHUTDOWN` and never closes a session: each
+/// session sends a `HELLO` hand-encoded from `schemas/rpc/ext-provider/v1/channel.proto` with the bed's admitted release
+/// (`crate::release::tests::D`) and CP-023's family, then reads until the host closes it. Started with `closes` (S2.2
+/// task 5d-b-3), it instead closes the session when a `SHUTDOWN` arrives (a provider that drains at once). Either way it
+/// records that a `SHUTDOWN` arrived.
+struct DeafProvider {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    shutdown_seen: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeafProvider {
+    fn start(d: &Path) -> Self {
+        Self::start_with(d, false)
+    }
+
+    /// Whether a `SHUTDOWN` frame arrived on any session.
+    fn saw_shutdown(&self) -> bool {
+        self.shutdown_seen.load(Ordering::SeqCst)
+    }
+
+    fn start_with(d: &Path, closes: bool) -> Self {
+        use nv_stx_extension_api::provider_channel::frame::{FrameType, HELLO_MAX};
+        use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
+        let path = d.join("run/providers/cp-023/nvpv.sock");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let release = crate::release::tests::D;
+        let mut body = vec![0x0A, 32];
+        for i in 0..32 {
+            body.push(u8::from_str_radix(&release[2 * i..2 * i + 2], 16).unwrap());
+        }
+        let id = CP023.family.0.as_bytes();
+        let mut family = vec![0x0A, u8::try_from(id.len()).unwrap()];
+        family.extend_from_slice(id);
+        family.extend_from_slice(&[0x10, u8::try_from(CP023.family.1).unwrap(), 0x18, 0]);
+        body.extend_from_slice(&[0x12, u8::try_from(family.len()).unwrap()]);
+        body.extend_from_slice(&family);
+        body.extend_from_slice(&[0x20, 1, 0x28, 1]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown_seen = Arc::new(AtomicBool::new(false));
+        let (s, seen) = (Arc::clone(&stop), Arc::clone(&shutdown_seen));
+        let thread = std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                let Ok((mut c, _)) = listener.accept() else {
+                    continue;
+                };
+                if s.load(Ordering::SeqCst) {
+                    break;
+                }
+                if write_frame(&mut c, FrameType::Hello, 0, 0, &body).is_err() {
+                    continue;
+                }
+                c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                // SHUTDOWN included: read and ignored (deaf), or the session closed at once (closes)
+                while let Ok((h, _)) = read_frame(&mut c, HELLO_MAX) {
+                    if h.frame_type == FrameType::Shutdown {
+                        seen.store(true, Ordering::SeqCst);
+                        if closes {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            path,
+            stop,
+            shutdown_seen,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.path);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+/// What the preempt tests' stopper saw at each Stop: the seq it was bound to and the store's `0x8032` record count then.
+type StopLog = Arc<Mutex<Vec<(u64, usize)>>>;
+
+/// The bed of the preempt tests: releases `a` (cp-023's first) and `next` (its re-install) staged, the bed's release
+/// layout, a host whose store has a provider set over the bed (drain grace `grace`) whose stopper is the agent's own
+/// (`installations::stopper`, the helper's `UnitControl Stop`) wrapped to log into the returned [`StopLog`], and the deaf
+/// provider. Returns the dir, the two digests, the host, the store, the set, the log and the provider.
+#[allow(clippy::type_complexity)] // the bed's handles
+fn preempt_bed(
+    tag: &str,
+    grace: Duration,
+) -> (
+    TmpDir,
+    ArtifactDigest,
+    ArtifactDigest,
+    Arc<ClaimHost>,
+    Arc<PackageHost>,
+    Arc<ProviderSet>,
+    StopLog,
+    DeafProvider,
+) {
+    preempt_bed_with(tag, grace, false)
+}
+
+/// [`preempt_bed`] whose provider closes its session on `SHUTDOWN` when `closes` (S2.2 task 5d-b-3).
+#[allow(clippy::type_complexity)] // the bed's handles
+fn preempt_bed_with(
+    tag: &str,
+    grace: Duration,
+    closes: bool,
+) -> (
+    TmpDir,
+    ArtifactDigest,
+    ArtifactDigest,
+    Arc<ClaimHost>,
+    Arc<PackageHost>,
+    Arc<ProviderSet>,
+    StopLog,
+    DeafProvider,
+) {
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp(tag);
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let next = stage_provider(&d.0, &manifest("next", 6), "nv-stx-fixture", "0.6.0");
+    crate::release::tests::lay_out(&d.0, &[]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let (dir, uid) = (d.0.clone(), fs::metadata(&d.0).unwrap().uid());
+    let set = Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_drain_grace(grace),
+    );
+    p.set_providers(Arc::clone(&set));
+    let log: StopLog = Arc::default();
+    let (real, weak, l) = (
+        crate::mgmt::installations::stopper(&p),
+        Arc::downgrade(&p),
+        Arc::clone(&log),
+    );
+    set.set_stopper(Arc::new(move |instance, seq| {
+        let records = weak.upgrade().map_or(0, |p| {
+            p.journal
+                .lock()
+                .unwrap()
+                .frames()
+                .iter()
+                .filter(|f| f.record_type == irec::RECORD_TYPE)
+                .count()
+        });
+        l.lock().unwrap().push((seq, records));
+        real(instance, seq)
+    }));
+    let provider = DeafProvider::start_with(&d.0, closes);
+    (d, a, next, h, p, set, log, provider)
+}
+
+/// cp-023 installed from `a` (generation 1) with the helper `helper`, its supervisor's session up with the deaf
+/// provider, then revoked through the route in `drain` mode and reconciled (the ticker's reconcile): the drain sends
+/// `SHUTDOWN` and waits out its grace, since the provider never closes. Returns the admin token, the seq of `a`'s
+/// `active` record and the revoked seq.
+fn drain_pending(
+    h: &Arc<ClaimHost>,
+    p: &Arc<PackageHost>,
+    set: &ProviderSet,
+    helper: &FakeHelper,
+    a: &ArtifactDigest,
+) -> (String, u64, u64) {
+    use crate::mgmt::providers::ProviderState;
+    let (_, admin) = tokens(h);
+    let id = install(h, &admin, KEY, a, "cp-023", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") != ProviderState::Running && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        set.state("cp-023"),
+        ProviderState::Running,
+        "harness: the deaf provider's hand-encoded HELLO is admitted"
+    );
+    let active = latest_seq_of(h, &id);
+    let (s, _, r) = revoke(h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    let revoked = latest_seq_of(h, &id);
+    set.reconcile(&p.journal);
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    (admin, active, revoked)
+}
+
+/// The `UnitControl` ops the helper took, with their `journal_seq`, in order (the install verbs as `None`).
+fn unit_ops(helper: &FakeHelper) -> Vec<Option<(nv_stx_config::helper::UnitOp, u64)>> {
+    helper
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| match &r.action {
+            HelperAction::UnitControl { op, .. } => Some((*op, r.journal_seq)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The XO's fail-closed ruling, DENY half. cp-023's revoke in `drain` mode is pending with a provider that ignores
+/// `SHUTDOWN` (an 8 s grace). A re-install of cp-023 inside the grace stops the revoked provider first: the helper's
+/// `UnitControl Stop` bound to the revoked seq is executed while the revoked record is still the newest `0x8032`
+/// record (the stopper's journal count equals the count before the create), before the new installation's helper verbs
+/// and before the Start of its `active` record; the create does not wait out the grace. One Stop only, also after the
+/// grace has passed.
+#[test]
+fn a_reinstall_within_the_drain_grace_stops_the_revoked_provider_first() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let grace = Duration::from_secs(8);
+    let (d, a, next, h, p, set, log, provider) = preempt_bed("install-revoke-preempt", grace);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (admin, a_active, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    std::thread::sleep(Duration::from_millis(300));
+    // no Stop yet: the grace runs
+    assert!(log.lock().unwrap().is_empty());
+    let records_before = installs(&h).len();
+    let t0 = std::time::Instant::now();
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_preempt_0001",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    assert!(
+        t0.elapsed() < grace / 2,
+        "the create waited {:?}",
+        t0.elapsed()
+    );
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    // the Stop ran bound to the revoked seq while no newer 0x8032 record existed
+    assert_eq!(log.lock().unwrap()[..], [(revoked, records_before)]);
+    let new_id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let active = latest_seq_of(&h, &new_id);
+    assert!(active > revoked);
+    assert_eq!(helper.verbs_after(7).len(), 7);
+    assert_eq!(
+        unit_ops(&helper),
+        [
+            None,
+            None,
+            Some((Start, a_active)),
+            Some((Stop, revoked)),
+            None,
+            None,
+            Some((Start, active)),
+        ]
+    );
+    std::thread::sleep(grace);
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(helper.verbs().len(), 7);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// ALLOW half: once the drain's grace has passed and its Stop was taken, a re-install of cp-023 proceeds exactly as
+/// before: no second Stop, the usual three helper verbs.
+#[test]
+fn a_reinstall_after_the_drain_grace_is_unchanged() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let grace = Duration::from_millis(600);
+    let (d, a, next, h, p, set, log, provider) = preempt_bed("install-revoke-after", grace);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (admin, a_active, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    // the drain's Stop, after its grace
+    assert_eq!(helper.verbs_after(4).len(), 4);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_preempt_0002",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    let new_id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let active = latest_seq_of(&h, &new_id);
+    assert_eq!(helper.verbs_after(7).len(), 7);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(log.lock().unwrap().len(), 1, "no extra Stop");
+    assert_eq!(
+        unit_ops(&helper),
+        [
+            None,
+            None,
+            Some((Start, a_active)),
+            Some((Stop, revoked)),
+            None,
+            None,
+            Some((Start, active)),
+        ]
+    );
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// The helper refuses every `UnitControl Stop`.
+fn refuses_stop(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::UnitControl {
+            op: nv_stx_config::helper::UnitOp::Stop,
+            ..
+        } => (Outcome::Refused, Some("DEP_HELPER_REFUSED")),
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// DENY (fail closed): a preempted drain whose Stop the helper refuses refuses the re-install `409`
+/// `EXT_REVOKE_STOP_PENDING` (retry `backoff`), and nothing is journalled.
+#[test]
+fn a_preempt_whose_stop_fails_refuses_the_install_and_writes_nothing() {
+    let (d, a, next, h, p, set, log, provider) =
+        preempt_bed("install-revoke-preempt-refused", Duration::from_secs(8));
+    let helper = FakeHelper::start(&d.0, refuses_stop);
+    let (admin, _, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    let before = journal_frames(&h).len();
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_preempt_0003",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (409, "EXT_REVOKE_STOP_PENDING".to_owned()),
+        "{r}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert_eq!(log.lock().unwrap()[..], [(revoked, installs(&h).len())]);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// nv-stx's review MED on the stop slice: the revoke alone stops a running provider. cp-023 is supervised and running
+/// (the deaf provider's session up) in a provider set wired as `lifecycle/serve.rs` wires the agent's: the agent's own
+/// stopper (`installations::stopper`), then the restart ticker (`start_restarts` with `installations::starter`), here
+/// at a 50 ms tick. cp-023 is revoked through the route in `cancel` mode, and nothing else happens: no manual reconcile
+/// and no other event. The route's `request_provider_reconcile` sets `reconcile_owed`, which the production ticker turns
+/// into a whole reconcile at its next tick. ALLOW: within a bounded time (2 s, 40 ticks), cp-023 leaves supervision and
+/// the helper's `UnitControl Stop` bound to the revoked seq arrives, the only Stop.
+#[test]
+fn a_revoke_alone_stops_the_running_provider() {
+    use crate::mgmt::providers::ProviderState;
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-revoke-alone");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    crate::release::tests::lay_out(&d.0, &[]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let (dir, uid) = (d.0.clone(), fs::metadata(&d.0).unwrap().uid());
+    let set = Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(50)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.set_stopper(crate::mgmt::installations::stopper(&p));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(&p),
+    );
+    let provider = DeafProvider::start(&d.0);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let active = latest_seq_of(&h, &id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") != ProviderState::Running && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(set.state("cp-023"), ProviderState::Running);
+    let cancel =
+        serde_json::to_vec(&serde_json::json!({ "reason": REASON, "mode": "cancel" })).unwrap();
+    let t0 = std::time::Instant::now();
+    let (s, _, r) = revoke_with(&h, Some(&admin), Some(RV_KEY), &id, &cancel);
+    assert_eq!(s, 202, "{r}");
+    let revoked = latest_seq_of(&h, &id);
+    // no reconcile here: only the route's request and the ticker
+    let until = t0 + Duration::from_secs(2);
+    while helper.verbs().len() < 4 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, active)), Some((Stop, revoked))],
+        "no Stop within 2 s of the revoke alone"
+    );
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(helper.verbs().len(), 4);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+// S2.2 task 5d-b-3 (plan A4): DELETE of an active installation drains its running provider, then stops it; a forced
+// stop is recorded in the removal's operation (its record and audit are journalled before the drain).
+
+/// The removal key of the 5d-b-3 tests.
+const DRAIN_KEY: &str = "ik_install_delete_drain_01";
+
+/// cp-023 installed from `a` (generation 1) with the helper `helper`, its supervisor's session up with the bed's
+/// provider. Returns the admin token, the seq of `a`'s `active` record and the installation ID.
+fn running_install(
+    h: &Arc<ClaimHost>,
+    set: &ProviderSet,
+    helper: &FakeHelper,
+    a: &ArtifactDigest,
+) -> (String, u64, String) {
+    use crate::mgmt::providers::ProviderState;
+    let (_, admin) = tokens(h);
+    let id = install(h, &admin, KEY, a, "cp-023", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") != ProviderState::Running && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        set.state("cp-023"),
+        ProviderState::Running,
+        "harness: the bed provider's hand-encoded HELLO is admitted"
+    );
+    let active = latest_seq_of(h, &id);
+    (admin, active, id)
+}
+
+/// Each frame's (seq, record type, payload), to show a batch is never rewritten.
+fn frame_keys(frames: &[nv_stx_journal::frame::Frame]) -> Vec<(u64, u16, Vec<u8>)> {
+    frames
+        .iter()
+        .map(|f| (f.seq, f.record_type, f.payload.clone()))
+        .collect()
+}
+
+/// DELETE of the running provider's active installation (default `drain`), answered 200 with its drain operation
+/// `running`, then the reconcile: returns the operation ID, the removed record's seq, the journal before the DELETE and
+/// the removal batch's frames.
+#[allow(clippy::type_complexity)] // the drain's handles
+fn delete_running(
+    h: &Arc<ClaimHost>,
+    p: &PackageHost,
+    set: &ProviderSet,
+    admin: &str,
+    id: &str,
+) -> (String, u64, usize, Vec<(u64, u16, Vec<u8>)>) {
+    use nv_stx_config::installation_record::Teardown;
+    let before = journal_frames(h).len();
+    let (s, _, r) = super::removal::delete(h, Some(admin), Some(DRAIN_KEY), id);
+    assert_eq!(s, 200, "{r}");
+    let v = json(&r);
+    assert_eq!(
+        (
+            v["state"].as_str(),
+            v["prior_state"].as_str(),
+            v["teardown"].as_str()
+        ),
+        (Some("removed"), Some("active"), Some("drain")),
+        "{r}"
+    );
+    assert_eq!(v["operation"]["state"], "running", "{r}");
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    // one batch: the removed record, its drain operation and ext.installation.removed
+    let frames = journal_frames(h);
+    assert_eq!(frames.len(), before + 3);
+    assert_eq!(
+        [
+            frames[before].record_type,
+            frames[before + 1].record_type,
+            frames[before + 2].record_type
+        ],
+        [
+            irec::RECORD_TYPE,
+            nv_stx_mgmt_api::operation::RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        ]
+    );
+    let removed = frames[before].seq;
+    assert_eq!(removed, latest_seq_of(h, id));
+    assert_eq!(
+        set.pending_removal("cp-023"),
+        Some((removed, Teardown::Drain))
+    );
+    set.reconcile(&p.journal);
+    (op, removed, before, frame_keys(&frames))
+}
+
+/// ALLOW (plan A4): DELETE of the active installation of a running provider that answers `SHUTDOWN` by closing its
+/// session. The drain sends `SHUTDOWN`, the provider closes, and the helper's `UnitControl Stop` bound to the removed
+/// seq follows well within the 8 s grace, the only Stop. The operation ends `succeeded` with no detail code (not
+/// forced), its terminal rev alone in its own batch; the removal batch is unchanged.
+#[test]
+fn a_delete_of_a_running_provider_that_answers_shutdown_drains_then_stops() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let grace = Duration::from_secs(8);
+    let (d, a, _, h, p, set, log, provider) = preempt_bed_with("install-delete-drain", grace, true);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (admin, active, id) = running_install(&h, &set, &helper, &a);
+    let t0 = std::time::Instant::now();
+    let (op, removed, before, batch) = delete_running(&h, &p, &set, &admin, &id);
+    let done = settled_op(&h, &op);
+    assert_eq!(
+        (done.state, done.error_detail_code.as_deref()),
+        (OperationState::Succeeded, None)
+    );
+    assert!(
+        t0.elapsed() < grace / 2,
+        "the drain waited {:?}",
+        t0.elapsed()
+    );
+    assert!(provider.saw_shutdown(), "the drain sent SHUTDOWN");
+    assert_eq!(log.lock().unwrap()[..], [(removed, installs(&h).len())]);
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, active)), Some((Stop, removed))]
+    );
+    let after = journal_frames(&h);
+    assert_eq!(after.len(), before + 4, "the operation's rev 2 alone");
+    assert_eq!(frame_keys(&after[..before + 3]), batch);
+    assert_eq!(
+        after[before + 3].record_type,
+        nv_stx_mgmt_api::operation::RECORD_TYPE
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// DENY of a graceful end (plan A4): DELETE of the active installation of a running provider that ignores `SHUTDOWN`.
+/// The drain waits out its 600 ms grace, then the helper's Stop bound to the removed seq stops it anyway, the only
+/// Stop. The operation records the forced stop: `failed` with `EXT_PROVIDER_STOP_FORCED`, its rev alone in its own
+/// batch; the removal record and its `ext.installation.removed` are not rewritten.
+#[test]
+fn a_delete_of_a_provider_that_ignores_shutdown_is_stopped_at_the_grace_and_recorded_forced() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let grace = Duration::from_millis(600);
+    let (d, a, _, h, p, set, log, provider) =
+        preempt_bed_with("install-delete-forced", grace, false);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (admin, active, id) = running_install(&h, &set, &helper, &a);
+    let t0 = std::time::Instant::now();
+    let (op, removed, before, batch) = delete_running(&h, &p, &set, &admin, &id);
+    let done = settled_op(&h, &op);
+    assert_eq!(
+        (done.state, done.error_detail_code.as_deref()),
+        (OperationState::Failed, Some("EXT_PROVIDER_STOP_FORCED"))
+    );
+    assert!(t0.elapsed() >= grace, "stopped after {:?}", t0.elapsed());
+    assert!(provider.saw_shutdown(), "the drain sent SHUTDOWN");
+    assert_eq!(log.lock().unwrap()[..], [(removed, installs(&h).len())]);
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, active)), Some((Stop, removed))]
+    );
+    let after = journal_frames(&h);
+    assert_eq!(after.len(), before + 4, "the operation's rev 2 alone");
+    assert_eq!(frame_keys(&after[..before + 3]), batch);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(log.lock().unwrap().len(), 1);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// ALLOW, no drain: DELETE of the active installation of cp-023 whose provider is not running (the bed's listener is
+/// gone before the install, so its supervisor never admits a session and its socket is not live). 200 with no
+/// operation, the batch the removed record and `ext.installation.removed` only, no teardown handed to the provider set,
+/// and the stop set alone decides: with no live socket, no Stop and no `SHUTDOWN`.
+#[test]
+fn a_delete_of_an_installation_that_is_not_running_takes_no_drain() {
+    use crate::mgmt::providers::ProviderState;
+    use nv_stx_config::helper::UnitOp::Start;
+    let (d, a, _, h, p, set, log, provider) =
+        preempt_bed("install-delete-idle", Duration::from_secs(8));
+    provider.finish();
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let active = latest_seq_of(&h, &id);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_ne!(set.state("cp-023"), ProviderState::Running);
+    let before = journal_frames(&h).len();
+    let (s, _, r) = super::removal::delete(&h, Some(&admin), Some(DRAIN_KEY), &id);
+    assert_eq!(s, 200, "{r}");
+    let v = json(&r);
+    assert!(v.get("operation").is_none(), "{r}");
+    assert_eq!(v["prior_state"], "active", "{r}");
+    let frames = journal_frames(&h);
+    assert_eq!(frames.len(), before + 2);
+    assert_eq!(
+        [frames[before].record_type, frames[before + 1].record_type],
+        [irec::RECORD_TYPE, crate::journal::store::AUDIT_RECORD]
+    );
+    assert_eq!(set.pending_removal("cp-023"), None);
+    set.reconcile(&p.journal);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(log.lock().unwrap().is_empty(), "no Stop");
+    assert_eq!(unit_ops(&helper), [None, None, Some((Start, active))]);
+    assert_eq!(journal_frames(&h).len(), before + 2);
+    set.stop_all();
+    drop(helper);
+}
+
+/// nv-stx6's addition 2 (the XO's fail-closed ruling, for a removal's drain): cp-023's DELETE drain is pending with a
+/// provider that ignores `SHUTDOWN` (an 8 s grace). A re-install of cp-023 inside the grace stops the removed provider
+/// first: the helper's `UnitControl Stop` bound to the removed seq is executed while the removed record is still the
+/// newest `0x8032` record, before the new installation's helper verbs and the Start of its `active` record; the create
+/// does not wait out the grace. The cut-short drain is recorded forced on the removal's operation. One Stop only.
+#[test]
+fn a_reinstall_within_a_delete_drain_stops_the_removed_provider_first() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let grace = Duration::from_secs(8);
+    let (d, a, next, h, p, set, log, provider) = preempt_bed("install-delete-preempt", grace);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (admin, a_active, id) = running_install(&h, &set, &helper, &a);
+    let (op, removed, _, _) = delete_running(&h, &p, &set, &admin, &id);
+    std::thread::sleep(Duration::from_millis(300));
+    // no Stop yet: the grace runs
+    assert!(log.lock().unwrap().is_empty());
+    let records_before = installs(&h).len();
+    let t0 = std::time::Instant::now();
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_preempt_0004",
+        &body(&next, "cp-023", "1"),
+    );
+    assert_eq!(s, 202, "{r}");
+    assert!(
+        t0.elapsed() < grace / 2,
+        "the create waited {:?}",
+        t0.elapsed()
+    );
+    let new_op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &new_op).state, OperationState::Succeeded);
+    // the Stop ran bound to the removed seq while no newer 0x8032 record existed
+    assert_eq!(log.lock().unwrap()[..], [(removed, records_before)]);
+    let new_id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let active = latest_seq_of(&h, &new_id);
+    assert!(active > removed);
+    assert_eq!(helper.verbs_after(7).len(), 7);
+    assert_eq!(
+        unit_ops(&helper),
+        [
+            None,
+            None,
+            Some((Start, a_active)),
+            Some((Stop, removed)),
+            None,
+            None,
+            Some((Start, active)),
+        ]
+    );
+    let done = settled_op(&h, &op);
+    assert_eq!(
+        (done.state, done.error_detail_code.as_deref()),
+        (OperationState::Failed, Some("EXT_PROVIDER_STOP_FORCED"))
+    );
+    std::thread::sleep(grace);
+    assert_eq!(log.lock().unwrap().len(), 1);
+    assert_eq!(helper.verbs().len(), 7);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
+}
+
+/// #1909 review L3 (nv-stx6's addition 3), DENY: a DELETE whose `Idempotency-Key` this principal already used for the
+/// revoke of the same installation is `ERR_IDEMPOTENCY_KEY_REUSED`, and nothing is journalled (the installation stays
+/// revoked). ALLOW: the same DELETE with a fresh key removes it.
+#[test]
+fn a_delete_reusing_a_revoke_key_is_refused_and_writes_nothing() {
+    let d = tmp("install-delete-revoke-key");
+    let a = stage_provider(&d.0, &manifest("a", 5), "nv-stx-fixture", "0.5.0");
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = install(&h, &admin, KEY, &a, "cp-023", "0");
+    helper.verbs_after(3);
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    let before = journal_frames(&h).len();
+    let (s, _, r) = super::removal::delete(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(
+        (s, detail(&r)),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned()),
+        "{r}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert_eq!(
+        installs(&h).last().unwrap().state,
+        InstallationState::Revoked
+    );
+    let (s, _, r) = super::removal::delete(&h, Some(&admin), Some(DRAIN_KEY), &id);
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        installs(&h).last().unwrap().state,
+        InstallationState::Removed
+    );
+    drop(helper);
+}
+
+/// The XO's ruling of 11 November 2026 (the fail-closed HIGH on M3), DENY half: a revoked instance the provider set
+/// does not supervise is stopped at revoke time, never only at the next agent start. authn-reference is installed and
+/// started (its `UnitControl Start` bound to its `active` record) in a provider set wired as `lifecycle/serve.rs` wires
+/// the agent's (its own stopper, the restart ticker at a 50 ms tick), then revoked through the route in the default
+/// `drain` mode, which does not apply (no session). With no agent restart and no manual reconcile, within 2 s the
+/// helper gets exactly one more request: the `UnitControl Stop` of `nv-stx-provider@authn-reference.socket` bound to
+/// the revoked record's seq, with the installed release as `expected_release`, under the persisted epoch; nothing more
+/// after a further 500 ms.
+#[test]
+fn a_revoked_unsupervised_unit_is_stopped_at_revoke_time() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-revoke-unsupervised");
+    let a = stage_provider(&d.0, &manifest("authn", 5), "nv-stx-fixture", "0.5.0");
+    crate::release::tests::lay_out(&d.0, &[]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let (dir, uid) = (d.0.clone(), fs::metadata(&d.0).unwrap().uid());
+    let set = Arc::new(
+        ProviderSet::new(
+            Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(50)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.set_stopper(crate::mgmt::installations::stopper(&p));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(&p),
+    );
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let id = install(&h, &admin, KEY, &a, "authn-reference", "0");
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    let active = latest_seq_of(&h, &id);
+    assert_eq!(unit_ops(&helper)[2], Some((Start, active)));
+    let t0 = std::time::Instant::now();
+    let (s, _, r) = revoke(&h, Some(&admin), Some(RV_KEY), &id);
+    assert_eq!(s, 202, "{r}");
+    let revoked = latest_seq_of(&h, &id);
+    assert!(revoked > active);
+    let until = t0 + Duration::from_secs(2);
+    while helper.verbs().len() < 4 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, active)), Some((Stop, revoked))],
+        "no Stop bound to the revoked seq within 2 s of the revoke, with no restart"
+    );
+    let stop = helper.seen.lock().unwrap()[3].clone();
+    match &stop.action {
+        HelperAction::UnitControl {
+            unit,
+            expected_release,
+            instance_token,
+            ..
+        } => {
+            assert_eq!(unit.as_str(), "nv-stx-provider@authn-reference.socket");
+            assert_eq!(*expected_release, a);
+            assert_eq!(*instance_token, None);
+        }
+        other => panic!("not a UnitControl: {other:?}"),
+    }
+    // the same epoch and node as the install's own Start (the store's request path)
+    let start = helper.seen.lock().unwrap()[2].clone();
+    assert_eq!(
+        (stop.expected_development_epoch, stop.node_id),
+        (start.expected_development_epoch, start.node_id)
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(helper.verbs().len(), 4, "exactly one Stop per revoke");
+    set.stop_all();
+    drop(helper);
+}
+
+/// ALLOW half (no regression): a supervised provider's revoke stays the provider set's. cp-023, running with the deaf
+/// provider, is revoked in `drain` mode with a 600 ms grace; the set's stopper takes the one Stop, bound to the revoked
+/// seq, after the grace, and the revoke-time path sends none (`route` leaves a supervised instance to the set): the
+/// helper sees exactly the install's verbs, cp-023's Start and that one Stop, also 500 ms later. The `cancel` half is
+/// `a_revoke_alone_stops_the_running_provider`'s exact four requests.
+#[test]
+fn a_supervised_revoke_sends_no_route_stop() {
+    use nv_stx_config::helper::UnitOp::{Start, Stop};
+    let (d, a, _next, h, p, set, log, provider) =
+        preempt_bed("install-revoke-supervised", Duration::from_millis(600));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_admin, a_active, revoked) = drain_pending(&h, &p, &set, &helper, &a);
+    assert_eq!(helper.verbs_after(4).len(), 4);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        unit_ops(&helper),
+        [None, None, Some((Start, a_active)), Some((Stop, revoked))],
+        "one Stop, the provider set's"
+    );
+    let stops = log.lock().unwrap().clone();
+    assert_eq!(stops.len(), 1, "the set's stopper took the one Stop");
+    assert_eq!(stops[0].0, revoked);
+    set.stop_all();
+    provider.finish();
+    drop(helper);
 }
