@@ -13,6 +13,9 @@
 //!    BucketAlreadyOwnedByYou) or `MD_BUCKET_EXISTS` (409 BucketAlreadyExists).
 //! 5. CP-021 renders `200` with `Location: /{bucket}`.
 
+use nv_stx_cp_021_s3::bucket::{
+    DefaultRetention, ObjectLockConfiguration, RetentionMode, RetentionPeriod,
+};
 use nv_stx_errors::{err, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::op as cap_op;
 use nv_stx_kernel::authority::{
@@ -22,8 +25,9 @@ use nv_stx_kernel::authority::{
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_rpc::exec::{
     BUCKET_OPERATION_CREATE, BUCKET_OPERATION_CREATE_GRANT, BUCKET_OPERATION_DELETE,
-    BUCKET_OPERATION_DELETE_POLICY, BUCKET_OPERATION_GET_LIMITS, BUCKET_OPERATION_PUT_LIMITS,
-    BUCKET_OPERATION_PUT_POLICY, BUCKET_OPERATION_PUT_VERSIONING, BUCKET_OPERATION_REVOKE_GRANT,
+    BUCKET_OPERATION_DELETE_POLICY, BUCKET_OPERATION_GET_LIMITS, BUCKET_OPERATION_GET_LOCK_CONFIG,
+    BUCKET_OPERATION_PUT_LIMITS, BUCKET_OPERATION_PUT_LOCK_CONFIG, BUCKET_OPERATION_PUT_POLICY,
+    BUCKET_OPERATION_PUT_VERSIONING, BUCKET_OPERATION_REVOKE_GRANT,
 };
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -64,6 +68,20 @@ pub(super) struct Create<'r, 'p> {
 fn internal(what: &str) -> S3Error {
     tracing::error!(what, "a CreateBucket cannot be formed");
     S3Error::code(err::ERR_INTERNAL)
+}
+
+/// S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026): an Object Lock request
+/// (`needed`: a lock-enabled CreateBucket, or bucket op 8/9) goes only on a session whose storage negotiated feature
+/// bit 23 `exec.object-lock-config`; on any other the lb answers 501 NotImplemented itself and dispatches nothing.
+fn object_lock_negotiated(exec: &ExecClient, needed: bool) -> Result<(), S3Error> {
+    // SEAM-08 INV-RPC-05: never sent to a storage that did not offer the bit
+    if needed && !exec.negotiated(nv_stx_rpc::features::Feature::EXEC_OBJECT_LOCK_CONFIG) {
+        tracing::debug!(
+            "exec: an Object Lock request on a session without bit 23; 501, nothing dispatched"
+        );
+        return Err(S3Error::code(err::ERR_FEATURE_NOT_INSTALLED));
+    }
+    Ok(())
 }
 
 /// The generations a create pins (SEAM-08 §3.8): the decision's view, and generation 1 for the bucket pipeline the
@@ -190,6 +208,14 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
         )
         .map_err(domain)?;
+        // S4.6 Object Lock slice 2: `x-amz-bucket-object-lock-enabled: true` (CP-021's head check, already passed, read
+        // again here: it is pure) is BucketTarget.object_lock_enabled (tag 7; SEAM-08 co-owner ruling, lane nv-stx-8c,
+        // 10 November 2026); storage creates the bucket lock-enabled and versioning Enabled in the create's transaction,
+        // or refuses it (no provider 501, unavailable 503), never a plain bucket
+        let object_lock_enabled = nv_stx_cp_021_s3::bucket::create_bucket_args(c.p)?.object_lock;
+        // SEAM-08 INV-RPC-05: only a storage that negotiated bit 23 reads the flag (an older one would create a plain
+        // bucket), so without it the lb answers 501 itself and dispatches nothing
+        object_lock_negotiated(exec, object_lock_enabled)?;
         let (capability_id, token) = issue_bucket(&ctx, accepted, &authority, name, peer)?;
         let parts = DispatchParts {
             // a Bucket target's op is its S3OperationId, big-endian (SEAM-08 0.15)
@@ -210,6 +236,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             document: Vec::new(),
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            object_lock_enabled,
             expected_generation: 0,
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
@@ -281,6 +308,22 @@ impl<C: MonotonicClock> Pipeline<C> {
                 vec![status.wire()],
                 Ok(SuccessOutcome::PutBucketVersioning),
             ),
+            // S4.6 Object Lock slice 2: the configuration CP-021 parsed, in its wire form; storage's provider decides
+            BucketWrite::PutLockConfig(config) => (
+                cap_op::PUT_OBJECT_LOCK_CONFIGURATION,
+                BUCKET_OPERATION_PUT_LOCK_CONFIG,
+                px::BUCKET_OP_PUT_LOCK_CONFIG,
+                lock_config_to_wire(&config),
+                Ok(SuccessOutcome::PutObjectLockConfiguration),
+            ),
+            // S4.6 Object Lock slice 2: the read; storage answers the configuration in `BucketDone.object_lock`
+            BucketWrite::GetLockConfig => (
+                cap_op::GET_OBJECT_LOCK_CONFIGURATION,
+                BUCKET_OPERATION_GET_LOCK_CONFIG,
+                px::BUCKET_OP_GET_LOCK_CONFIG,
+                Vec::new(),
+                Err(FromDone::LockConfig),
+            ),
             // WP-D2-05 task 2 PR-2: the release digest CP-021 read; storage mints the grant ID
             BucketWrite::CreateGrant(digest) => {
                 release_digest = digest.to_vec();
@@ -327,6 +370,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 )
             }
         };
+        // S4.6 Object Lock slice 2, SEAM-08 INV-RPC-05: ops 8/9 go only to a storage that negotiated bit 23; on any
+        // other session the lb answers 501 itself, before a context or a token exists, and dispatches nothing
+        object_lock_negotiated(
+            exec,
+            matches!(
+                target_op,
+                px::BUCKET_OP_PUT_LOCK_CONFIG | px::BUCKET_OP_GET_LOCK_CONFIG
+            ),
+        )?;
         let peer = exec.peer();
         let scope = *d.authority.scope();
         let bucket = d.decided.bucket.clone();
@@ -383,28 +435,48 @@ impl<C: MonotonicClock> Pipeline<C> {
             document,
             release_digest,
             grant_id,
+            object_lock_enabled: false,
             expected_generation,
         };
         let done = exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         // WP-D2-05 task 2 PR-2: storage's minted grant is present exactly for a create (SEAM-08 BucketDone.grant_id);
-        // slice 1 of SEAM-21: a view exactly for a GetBucketLimits, a limits generation only for the two limits ops
+        // slice 1 of SEAM-21: a view exactly for a GetBucketLimits, a limits generation only for the two limits ops;
+        // S4.6 Object Lock slice 2: the configuration exactly for its read (BucketDone.object_lock)
         let no_limits = done.document.is_empty() && done.limits_generation == 0;
+        let no_lock = done.object_lock.is_empty();
         let rendered = match outcome {
-            Ok(outcome) if done.grant_id.is_empty() && no_limits => {
+            Ok(outcome) if done.grant_id.is_empty() && no_limits && no_lock => {
                 Some(self.adapter.render_success(outcome, &d.header.request_id))
             }
             Ok(_) => None,
-            Err(FromDone::Grant) if no_limits => <[u8; 16]>::try_from(done.grant_id.as_slice())
-                .ok()
-                .and_then(|b| nv_stx_types::id::DestinationGrantId::from_bytes(b).ok())
-                .map(|g| {
-                    let text = g.to_text();
+            Err(FromDone::Grant) if no_limits && no_lock => {
+                <[u8; 16]>::try_from(done.grant_id.as_slice())
+                    .ok()
+                    .and_then(|b| nv_stx_types::id::DestinationGrantId::from_bytes(b).ok())
+                    .map(|g| {
+                        let text = g.to_text();
+                        self.adapter.render_success(
+                            SuccessOutcome::CreateDestinationGrant { grant_id: &text },
+                            &d.header.request_id,
+                        )
+                    })
+            }
+            // the lb never reads field 64: it renders the configuration storage's provider read from it
+            Err(FromDone::LockConfig) if done.grant_id.is_empty() && no_limits => {
+                lock_config_from_wire(&done.object_lock).map(|c| {
                     self.adapter.render_success(
-                        SuccessOutcome::CreateDestinationGrant { grant_id: &text },
+                        SuccessOutcome::GetObjectLockConfiguration {
+                            document: nv_stx_cp_021_s3::bucket::render_object_lock_configuration(
+                                &c,
+                            ),
+                        },
                         &d.header.request_id,
                     )
-                }),
-            Err(FromDone::LimitsView) if done.grant_id.is_empty() && !done.document.is_empty() => {
+                })
+            }
+            Err(FromDone::LimitsView)
+                if done.grant_id.is_empty() && no_lock && !done.document.is_empty() =>
+            {
                 Some(self.adapter.render_success(
                     SuccessOutcome::GetBucketLimits {
                         document: done.document,
@@ -416,6 +488,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // a committed change always has a generation past the one it replaced
             Err(FromDone::LimitsWritten)
                 if done.grant_id.is_empty()
+                    && no_lock
                     && done.document.is_empty()
                     && done.limits_generation > expected_generation =>
             {
@@ -433,6 +506,55 @@ impl<C: MonotonicClock> Pipeline<C> {
             S3Error::code(err::ERR_INTERNAL)
         })
     }
+}
+
+/// S4.6 Object Lock slice 2: CP-021's configuration in its SEAM-08 wire form (`PUT_LOCK_CONFIG`'s document,
+/// `nv_stx_rpc::exec::LOCK_CONFIG_LEN` bytes: mode, unit, amount big-endian; all zero for no default rule).
+pub(super) fn lock_config_to_wire(c: &ObjectLockConfiguration) -> Vec<u8> {
+    use nv_stx_rpc::exec as wire;
+    let Some(r) = c.default_retention else {
+        return vec![0; wire::LOCK_CONFIG_LEN];
+    };
+    let mode = match r.mode {
+        RetentionMode::Governance => wire::LOCK_MODE_GOVERNANCE,
+        RetentionMode::Compliance => wire::LOCK_MODE_COMPLIANCE,
+    };
+    let (unit, amount) = match r.period {
+        RetentionPeriod::Days(n) => (wire::LOCK_UNIT_DAYS, n),
+        RetentionPeriod::Years(n) => (wire::LOCK_UNIT_YEARS, n),
+    };
+    let mut out = vec![mode, unit];
+    out.extend_from_slice(&amount.to_be_bytes());
+    out
+}
+
+/// The inverse of [`lock_config_to_wire`] for `GET_LOCK_CONFIG`'s `BucketDone.object_lock`; `None` for anything not
+/// well formed (an absent configuration included: storage answers a bucket without one as not found, never empty).
+pub(super) fn lock_config_from_wire(b: &[u8]) -> Option<ObjectLockConfiguration> {
+    use nv_stx_rpc::exec as wire;
+    if !wire::lock_config_well_formed(b) {
+        return None;
+    }
+    let [mode, unit, a0, a1, a2, a3] = *b else {
+        return None;
+    };
+    let amount = u32::from_be_bytes([a0, a1, a2, a3]);
+    let default_retention = match (mode, unit) {
+        (0, 0) => None,
+        (m, u) => Some(DefaultRetention {
+            mode: match m {
+                wire::LOCK_MODE_GOVERNANCE => RetentionMode::Governance,
+                wire::LOCK_MODE_COMPLIANCE => RetentionMode::Compliance,
+                _ => return None,
+            },
+            period: match u {
+                wire::LOCK_UNIT_DAYS => RetentionPeriod::Days(amount),
+                wire::LOCK_UNIT_YEARS => RetentionPeriod::Years(amount),
+                _ => return None,
+            },
+        }),
+    };
+    Some(ObjectLockConfiguration { default_retention })
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
@@ -500,6 +622,30 @@ impl<C: MonotonicClock> Pipeline<C> {
         nv_stx_cp_021_s3::bucket::parse_versioning(&document)
     }
 
+    /// S4.6 Object Lock slice 2: PutObjectLockConfiguration's `ObjectLockConfiguration`, read as
+    /// [`Self::versioning_body`] reads its body (`put_object_lock_configuration_args` bounded it at 1 KiB), its named
+    /// digest checked over the whole body first (SEAM-07 INV-S3-20), then parsed by CP-021.
+    ///
+    /// # Errors
+    /// The body's [`S3Error`]; `400 BadDigest` for a body that does not match its named digest; CP-021's
+    /// `parse_object_lock_configuration` refusals.
+    pub(super) async fn lock_config_body<R: AsyncBufRead + Unpin>(
+        &self,
+        p: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        header: &MetaHeader,
+        key: &dyn nv_stx_s3::sigv4::SigningKeyProvider,
+        body: &mut R,
+    ) -> Result<ObjectLockConfiguration, S3Error> {
+        let args = nv_stx_cp_021_s3::bucket::put_object_lock_configuration_args(p)?;
+        let validator = self.adapter.body_validator(p, ev, key)?;
+        let document = read_body(p, header, validator, body).await?;
+        if let Some(digest) = &args.digest {
+            nv_stx_cp_021_s3::delete::check_digest(digest, &document)?;
+        }
+        nv_stx_cp_021_s3::bucket::parse_object_lock_configuration(&document)
+    }
+
     /// SEAM-21 slice 1: PutBucketLimits' change, read through CP-021's validator under the re-fetched grant `key`
     /// (`put_bucket_limits_args` bounded it at 4 KiB and read the one `If-Match`), its named digest checked over the
     /// whole body first (SEAM-07 INV-S3-20), then parsed as the SEAM-21 §3.5 JSON change, so a malformed one is 400
@@ -543,6 +689,8 @@ enum FromDone {
     LimitsView,
     /// PutBucketLimits: the generation storage committed.
     LimitsWritten,
+    /// GetObjectLockConfiguration (S4.6 Object Lock slice 2): the configuration storage answered.
+    LockConfig,
 }
 
 /// Which write [`Pipeline::bucket_write`] sends.
@@ -555,6 +703,10 @@ pub(super) enum BucketWrite {
     DeletePolicy,
     /// PutBucketVersioning (S4.6 slice 1) with the `Status` CP-021's parser accepted.
     PutVersioning(nv_stx_cp_021_s3::bucket::VersioningStatus),
+    /// PutObjectLockConfiguration (S4.6 Object Lock slice 2) with the configuration CP-021's parser accepted.
+    PutLockConfig(ObjectLockConfiguration),
+    /// GetObjectLockConfiguration (S4.6 Object Lock slice 2).
+    GetLockConfig,
     /// CreateDestinationGrant (WP-D2-05 task 2 PR-2) of the release digest CP-021's head check read.
     CreateGrant([u8; 32]),
     /// RevokeDestinationGrant (WP-D2-05 task 2 PR-2) of the grant CP-021's head check parsed.

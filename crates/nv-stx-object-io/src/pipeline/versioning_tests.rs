@@ -62,6 +62,64 @@ pub(crate) fn held_field64() -> Vec<u8> {
         .to_cbe_vec()
 }
 
+/// The double's bucket configuration: `[0xB1, mode 0|1|2, unit 0|1|2, amount u8]`, all zero but the tag for no rule
+/// (a test encoding of its own, smaller than the reference provider's).
+fn encode_config(c: &LockConfig) -> Result<Vec<u8>, NvStxError> {
+    Ok(match c.default_retention {
+        None => vec![0xB1, 0, 0, 0],
+        Some(r) => {
+            let mode = match r.mode {
+                RetentionMode::Governance => 1,
+                RetentionMode::Compliance => 2,
+            };
+            let (unit, n) = match r.period {
+                RetentionPeriod::Days(n) => (1, n),
+                RetentionPeriod::Years(n) => (2, n),
+            };
+            let n = u8::try_from(n)
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            vec![0xB1, mode, unit, n]
+        }
+    })
+}
+
+fn decode_config(b: &[u8]) -> Result<LockConfig, NvStxError> {
+    let default_retention = match *b {
+        [0xB1, 0, 0, 0] => None,
+        [0xB1, m @ 1..=2, u @ 1..=2, n @ 1..=u8::MAX] => Some(DefaultRetention {
+            mode: if m == 1 {
+                RetentionMode::Governance
+            } else {
+                RetentionMode::Compliance
+            },
+            period: if u == 1 {
+                RetentionPeriod::Days(n.into())
+            } else {
+                RetentionPeriod::Years(n.into())
+            },
+        }),
+        _ => return Err(refuse(err::ERR_INTERNAL)),
+    };
+    Ok(LockConfig { default_retention })
+}
+
+/// A bucket's field 64 as [`Locking`] writes it for `config`.
+pub(crate) fn bucket_field64(config: &LockConfig) -> Vec<u8> {
+    let o = lock_owner();
+    ProviderAttachment::new(o.provider, o.schema, encode_config(config).unwrap())
+        .unwrap()
+        .to_cbe_vec()
+}
+
+/// A lock-enabled bucket's field 64 with no default rule.
+pub(crate) fn lock_enabled_field64() -> Vec<u8> {
+    bucket_field64(&LockConfig {
+        default_retention: None,
+    })
+}
+
 impl VersionPolicy for Locking {
     fn on_publish(&self, state: Versioning) -> PublishDisposition {
         Aws { attachment: false }.on_publish(state)
@@ -78,11 +136,37 @@ impl VersionPolicy for Locking {
     fn lock_owner(&self) -> Option<LockOwner> {
         Some(lock_owner())
     }
-    fn admit_legal_hold(&self, state: Versioning) -> Result<(), NvStxError> {
+    fn admit_legal_hold(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        match bucket_lock {
+            None => Err(NvStxError::builder(nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED).build()),
+            Some(b) => decode_config(b).map(|_| ()),
+        }
+    }
+    fn lock_config(&self, bucket_lock: Option<&[u8]>) -> Result<Option<LockConfig>, NvStxError> {
+        bucket_lock.map(decode_config).transpose()
+    }
+    fn admit_lock_config_change(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        state: Versioning,
+    ) -> Result<(), NvStxError> {
+        if let Some(b) = bucket_lock {
+            decode_config(b)?;
+        }
         match state {
             Versioning::Enabled => Ok(()),
             _ => Err(NvStxError::builder(nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED).build()),
         }
+    }
+    fn set_lock_config(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        next: &LockConfig,
+    ) -> Result<Vec<u8>, NvStxError> {
+        if let Some(b) = bucket_lock {
+            decode_config(b)?;
+        }
+        encode_config(next)
     }
     fn legal_hold(&self, lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
         Ok(if lock_state(lock)?.0 {
@@ -99,8 +183,8 @@ impl VersionPolicy for Locking {
         let (_, r) = lock_state(lock)?;
         Ok(encode_lock(hold == LegalHold::On, r))
     }
-    fn admit_retention(&self, state: Versioning) -> Result<(), NvStxError> {
-        self.admit_legal_hold(state)
+    fn admit_retention(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        self.admit_legal_hold(bucket_lock)
     }
     fn retention(&self, lock: Option<&[u8]>) -> Result<Option<Retention>, NvStxError> {
         Ok(lock_state(lock)?.1)
@@ -123,6 +207,28 @@ impl VersionPolicy for Locking {
             })
             .build()),
             (false, None) => Ok(()),
+        }
+    }
+    /// S4.6 Object Lock slice 2 step 2d, as the ruling's table: no rule none; a rule without time
+    /// `LK_TIME_UNQUALIFIED`; a rule with time a retention from `upper` (a double that computes one, so core's refusal
+    /// of any retention is exercised; the reference provider refuses instead).
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<RuleRetention>, NvStxError> {
+        let Some(b) = bucket_lock else {
+            return Ok(None);
+        };
+        match (decode_config(b)?.default_retention, now) {
+            (None, _) => Ok(None),
+            (Some(_), None) => {
+                Err(NvStxError::builder(nv_stx_errors::lk::LK_TIME_UNQUALIFIED).build())
+            }
+            (Some(r), Some(t)) => Ok(Some(RuleRetention {
+                mode: r.mode,
+                retain_until_ms: t.upper_ms.saturating_add(86_400_000),
+            })),
         }
     }
 }
@@ -177,6 +283,95 @@ pub(crate) fn encode_lock(hold: bool, r: Option<Retention>) -> Option<Vec<u8>> {
     }
 }
 
+/// A bucket's field 64 with a `GOVERNANCE` 1-day default rule, as [`Locking`] writes it.
+pub(crate) fn rule_field64() -> Vec<u8> {
+    bucket_field64(&LockConfig {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(1),
+        }),
+    })
+}
+
+/// S4.6 Object Lock slice 2 step 2d, `default_retention_gate` (owner ruling nv-stx-8c 7; oracle: the ruling's rows).
+/// ALLOW (7(v)): an unlocked bucket passes with no provider at all, an unavailable one, or one keeping no lock state;
+/// a lock-enabled bucket with no rule passes, with or without time. DENY: a rule with no qualified time is
+/// `LK_TIME_UNQUALIFIED`; a retention answered with time is refused `ERR_FEATURE_NOT_INSTALLED` (per-version retention
+/// deferred: core never writes one); a lock-enabled bucket with no provider, one keeping no lock state, or another
+/// schema's attachment is `ERR_FEATURE_NOT_INSTALLED`, an unavailable provider `ERR_PROVIDER_UNAVAILABLE`, malformed
+/// bytes `ERR_INTERNAL`, and a provider without the method refuses (fail closed), never "no retention".
+#[test]
+fn a_default_rule_is_never_applied_without_qualified_time() {
+    let t = QualifiedTime {
+        lower_ms: 10,
+        upper_ms: 20,
+    };
+    let unlocked: [Option<&dyn VersionPolicy>; 4] = [
+        None,
+        Some(&Down),
+        Some(&Aws { attachment: false }),
+        Some(&Locking),
+    ];
+    for p in unlocked {
+        for now in [None, Some(t)] {
+            assert!(
+                default_retention_gate(p, &[], now).is_ok(),
+                "PRESERVE unlocked"
+            );
+        }
+    }
+    for now in [None, Some(t)] {
+        assert!(default_retention_gate(Some(&Locking), &lock_enabled_field64(), now).is_ok());
+    }
+    let rule = rule_field64();
+    assert_eq!(
+        default_retention_gate(Some(&Locking), &rule, None)
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+    );
+    assert_eq!(
+        default_retention_gate(Some(&Locking), &rule, Some(t))
+            .unwrap_err()
+            .code(),
+        err::ERR_FEATURE_NOT_INSTALLED
+    );
+    for (p, field64, want) in [
+        (None, rule.clone(), err::ERR_FEATURE_NOT_INSTALLED),
+        (None, lock_enabled_field64(), err::ERR_FEATURE_NOT_INSTALLED),
+        (
+            Some(&Aws { attachment: false } as &dyn VersionPolicy),
+            lock_enabled_field64(),
+            err::ERR_FEATURE_NOT_INSTALLED,
+        ),
+        (Some(&Down), rule.clone(), err::ERR_PROVIDER_UNAVAILABLE),
+        (
+            Some(&Liar),
+            lock_enabled_field64(),
+            err::ERR_FEATURE_NOT_INSTALLED,
+        ),
+        (Some(&Locking), vec![0xA5; 4], err::ERR_INTERNAL),
+        (Some(&Locking), held_field64(), err::ERR_INTERNAL),
+    ] {
+        for now in [None, Some(t)] {
+            assert_eq!(
+                default_retention_gate(p, &field64, now).unwrap_err().code(),
+                want
+            );
+        }
+    }
+    let o = lock_owner();
+    let other_schema = ProviderAttachment::new(o.provider, 3, vec![0xB1, 0, 0, 0])
+        .unwrap()
+        .to_cbe_vec();
+    assert_eq!(
+        default_retention_gate(Some(&Locking), &other_schema, None)
+            .unwrap_err()
+            .code(),
+        err::ERR_FEATURE_NOT_INSTALLED
+    );
+}
+
 /// ALLOW: no lock state is always removable, with or without a provider; the owner's held state refuses removal and
 /// its OFF state (none) admits it. DENY: lock state with no provider keeping it, or another provider's or schema's
 /// (routed by owner alone, never read), and malformed field-64 bytes.
@@ -224,21 +419,278 @@ fn the_removal_gate_routes_field_64_by_its_owner() {
         removal_gate(Some(&Locking), &[0xA5; 4]).unwrap_err().code(),
         err::ERR_INTERNAL
     );
-    // a write: ON gives exactly the held attachment, OFF removes it; only an Enabled bucket admits one
+    // a write: ON gives exactly the held attachment, OFF removes it; only a lock-enabled bucket admits one (slice 2)
+    let locked = lock_enabled_field64();
     assert_eq!(
-        with_legal_hold(Some(&Locking), E, &[], LegalHold::On).unwrap(),
+        with_legal_hold(Some(&Locking), &locked, &[], LegalHold::On).unwrap(),
         held
     );
     assert!(
-        with_legal_hold(Some(&Locking), E, &held, LegalHold::Off)
+        with_legal_hold(Some(&Locking), &locked, &held, LegalHold::Off)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        with_legal_hold(Some(&Locking), U, &[], LegalHold::On)
+        with_legal_hold(Some(&Locking), &[], &[], LegalHold::On)
             .unwrap_err()
             .code(),
         nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED
+    );
+}
+
+/// S4.6 Object Lock slice 2, nv-stx6 condition 4: placing a hold keys on the bucket's field 64. DENY: a bucket that is
+/// not lock-enabled (no field 64, whatever its versioning) refuses `LK_OBJECT_LOCK_NOT_ENABLED`; a bucket field 64 of
+/// another provider or schema is refused `ERR_FEATURE_NOT_INSTALLED` for placing and clearing alike (never read as "no
+/// lock", condition 2); a malformed one `ERR_INTERNAL`; a version's hold bytes as the bucket's configuration are
+/// refused by the provider. ALLOW: a lock-enabled bucket, with or without a default rule, admits a hold; clearing in a
+/// bucket that is not lock-enabled is admitted.
+#[test]
+fn a_hold_is_placed_only_in_a_lock_enabled_bucket() {
+    let held = held_field64();
+    assert_eq!(
+        with_legal_hold(Some(&Locking), &[], &[], LegalHold::On)
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED
+    );
+    assert!(
+        with_legal_hold(Some(&Locking), &[], &held, LegalHold::Off)
+            .unwrap()
+            .is_empty()
+    );
+    let ruled = bucket_field64(&LockConfig {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(30),
+        }),
+    });
+    for b in [lock_enabled_field64(), ruled] {
+        assert_eq!(
+            with_legal_hold(Some(&Locking), &b, &[], LegalHold::On).unwrap(),
+            held
+        );
+    }
+    let o = lock_owner();
+    let foreign = ProviderAttachment::new(
+        ProviderRef {
+            release: nv_stx_types::id::ReleaseId::from_bytes([0x22; 16]).unwrap(),
+            ..o.provider
+        },
+        o.schema,
+        vec![0xB1, 0, 0, 0],
+    )
+    .unwrap()
+    .to_cbe_vec();
+    let other_schema = ProviderAttachment::new(o.provider, 2, vec![0xB1, 0, 0, 0])
+        .unwrap()
+        .to_cbe_vec();
+    for b in [&foreign, &other_schema] {
+        for (h, f) in [(LegalHold::On, &[][..]), (LegalHold::Off, &held[..])] {
+            assert_eq!(
+                with_legal_hold(Some(&Locking), b, f, h).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+        }
+    }
+    assert_eq!(
+        with_legal_hold(Some(&Locking), &[0xA5; 4], &[], LegalHold::On)
+            .unwrap_err()
+            .code(),
+        err::ERR_INTERNAL
+    );
+    // cross-kind: a version's hold attachment where the bucket's configuration belongs
+    assert_eq!(
+        with_legal_hold(Some(&Locking), &held, &[], LegalHold::On)
+            .unwrap_err()
+            .code(),
+        err::ERR_INTERNAL
+    );
+    // fail closed on the provider: none keeping lock state, or one that cannot decide, clearing included
+    let locked = lock_enabled_field64();
+    for (p, want) in [
+        (None, err::ERR_FEATURE_NOT_INSTALLED),
+        (
+            Some(&Aws { attachment: false } as &dyn VersionPolicy),
+            err::ERR_FEATURE_NOT_INSTALLED,
+        ),
+        (
+            Some(&Down as &dyn VersionPolicy),
+            err::ERR_PROVIDER_UNAVAILABLE,
+        ),
+    ] {
+        for (h, f) in [(LegalHold::On, &[][..]), (LegalHold::Off, &held[..])] {
+            assert_eq!(with_legal_hold(p, &locked, f, h).unwrap_err().code(), want);
+        }
+    }
+}
+
+/// A provider that breaks the lock-configuration contract: it reads a present attachment as no configuration and
+/// returns empty bytes for a write.
+#[derive(Debug)]
+struct Liar;
+
+impl VersionPolicy for Liar {
+    fn on_publish(&self, s: Versioning) -> PublishDisposition {
+        Locking.on_publish(s)
+    }
+    fn on_delete(&self, s: Versioning) -> DeleteDisposition {
+        Locking.on_delete(s)
+    }
+    fn writes_attachment(&self) -> bool {
+        false
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    fn lock_owner(&self) -> Option<LockOwner> {
+        Some(lock_owner())
+    }
+    fn lock_config(&self, _: Option<&[u8]>) -> Result<Option<LockConfig>, NvStxError> {
+        Ok(None)
+    }
+    fn admit_lock_config_change(&self, _: Option<&[u8]>, _: Versioning) -> Result<(), NvStxError> {
+        Ok(())
+    }
+    fn set_lock_config(&self, _: Option<&[u8]>, _: &LockConfig) -> Result<Vec<u8>, NvStxError> {
+        Ok(Vec::new())
+    }
+}
+
+/// `lock_config_of`. ALLOW: no field 64 is no configuration with no provider at all (a bucket that is not
+/// lock-enabled needs none); the owner's bytes read back as written. DENY: a present field 64 with no provider keeping
+/// lock state, another provider's or schema's (`ERR_FEATURE_NOT_INSTALLED`), an unavailable provider
+/// (`ERR_PROVIDER_UNAVAILABLE`), malformed bytes or bytes the provider cannot read (`ERR_INTERNAL`), and a provider
+/// reading a present attachment as none (`ERR_INTERNAL`, fail closed).
+#[test]
+fn a_bucket_configuration_is_read_by_its_owner_only() {
+    assert_eq!(lock_config_of(None, &[]).unwrap(), None);
+    assert_eq!(lock_config_of(Some(&Down), &[]).unwrap(), None);
+    let rule = LockConfig {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Compliance,
+            period: RetentionPeriod::Years(2),
+        }),
+    };
+    let b = bucket_field64(&rule);
+    assert_eq!(lock_config_of(Some(&Locking), &b).unwrap(), Some(rule));
+    for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
+        assert_eq!(
+            lock_config_of(p, &b).unwrap_err().code(),
+            err::ERR_FEATURE_NOT_INSTALLED
+        );
+    }
+    assert_eq!(
+        lock_config_of(Some(&Down), &b).unwrap_err().code(),
+        err::ERR_PROVIDER_UNAVAILABLE
+    );
+    let o = lock_owner();
+    let other_schema = ProviderAttachment::new(o.provider, 3, vec![0xB1, 0, 0, 0])
+        .unwrap()
+        .to_cbe_vec();
+    assert_eq!(
+        lock_config_of(Some(&Locking), &other_schema)
+            .unwrap_err()
+            .code(),
+        err::ERR_FEATURE_NOT_INSTALLED
+    );
+    for bad in [vec![0xA5; 4], held_field64()] {
+        assert_eq!(
+            lock_config_of(Some(&Locking), &bad).unwrap_err().code(),
+            err::ERR_INTERNAL
+        );
+    }
+    assert_eq!(
+        lock_config_of(Some(&Liar), &b).unwrap_err().code(),
+        err::ERR_INTERNAL
+    );
+}
+
+/// `with_lock_config`. ALLOW: enabling an Enabled bucket gives exactly the owner's attachment; a rule change over a
+/// lock-enabled bucket gives the whole new one. DENY: enabling an Unversioned or Suspended bucket
+/// (`LK_OBJECT_LOCK_NOT_ENABLED`), no provider keeping lock state, another provider's field 64, an unavailable
+/// provider, a state no record holds, a rule the provider refuses, and a provider returning empty bytes (never an
+/// empty field 64: there is no "disabled").
+#[test]
+fn a_bucket_configuration_is_written_whole_and_never_empty() {
+    let none = LockConfig {
+        default_retention: None,
+    };
+    let rule = LockConfig {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(1),
+        }),
+    };
+    assert_eq!(
+        with_lock_config(Some(&Locking), &[], E, &none).unwrap(),
+        lock_enabled_field64()
+    );
+    assert_eq!(
+        with_lock_config(Some(&Locking), &lock_enabled_field64(), E, &rule).unwrap(),
+        bucket_field64(&rule)
+    );
+    for s in [U, S] {
+        assert_eq!(
+            with_lock_config(Some(&Locking), &[], s, &none)
+                .unwrap_err()
+                .code(),
+            nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED
+        );
+    }
+    for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
+        assert_eq!(
+            with_lock_config(p, &[], E, &none).unwrap_err().code(),
+            err::ERR_FEATURE_NOT_INSTALLED
+        );
+    }
+    assert_eq!(
+        with_lock_config(Some(&Down), &[], E, &none)
+            .unwrap_err()
+            .code(),
+        err::ERR_PROVIDER_UNAVAILABLE
+    );
+    let o = lock_owner();
+    let foreign = ProviderAttachment::new(
+        ProviderRef {
+            package: nv_stx_types::id::PackageId::from_bytes([0x11; 16]).unwrap(),
+            ..o.provider
+        },
+        o.schema,
+        vec![0xB1, 0, 0, 0],
+    )
+    .unwrap()
+    .to_cbe_vec();
+    assert_eq!(
+        with_lock_config(Some(&Locking), &foreign, E, &none)
+            .unwrap_err()
+            .code(),
+        err::ERR_FEATURE_NOT_INSTALLED
+    );
+    for bad in [0, 4, -1] {
+        assert_eq!(
+            with_lock_config(Some(&Locking), &[], bad, &none)
+                .unwrap_err()
+                .code(),
+            err::ERR_INTERNAL
+        );
+    }
+    let too_long = LockConfig {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Compliance,
+            period: RetentionPeriod::Days(300),
+        }),
+    };
+    assert_eq!(
+        with_lock_config(Some(&Locking), &[], E, &too_long)
+            .unwrap_err()
+            .code(),
+        err::ERR_INTERNAL
+    );
+    assert_eq!(
+        with_lock_config(Some(&Liar), &[], E, &none)
+            .unwrap_err()
+            .code(),
+        err::ERR_INTERNAL
     );
 }
 
@@ -359,4 +811,47 @@ fn field_64_is_present_exactly_when_declared() {
     );
     assert!(check_attachment(false, &[]).is_ok());
     assert!(check_attachment(true, &[1]).is_ok());
+}
+
+/// S4.6 Object Lock slice 2 step 2c, the lock-enabled CreateBucket's field 64. ALLOW: the provider's configuration with
+/// no rule, exactly `with_lock_config` over an Enabled bucket with no field 64. DENY: no provider, one keeping no lock
+/// state (`ERR_FEATURE_NOT_INSTALLED`) and an unavailable one (`ERR_PROVIDER_UNAVAILABLE`): never a plain bucket.
+#[test]
+fn a_lock_enabled_create_takes_the_providers_configuration_or_is_refused() {
+    assert_eq!(
+        lock_enabled_at_create(Some(&Locking)).unwrap(),
+        lock_enabled_field64()
+    );
+    for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
+        assert_eq!(
+            lock_enabled_at_create(p).unwrap_err().code(),
+            err::ERR_FEATURE_NOT_INSTALLED
+        );
+    }
+    assert_eq!(
+        lock_enabled_at_create(Some(&Down)).unwrap_err().code(),
+        err::ERR_PROVIDER_UNAVAILABLE
+    );
+}
+
+/// S4.6 Object Lock slice 2 step 2c (owner ruling D3). DENY: Suspended (or any state but Enabled) for a lock-enabled
+/// bucket is `LK_OBJECT_LOCK_IRREVERSIBLE`. ALLOW: Enabled → Enabled on a lock bucket, and every state on a bucket that
+/// is not lock-enabled (the provider then decides).
+#[test]
+fn a_lock_enabled_bucket_admits_only_enabled() {
+    for to in [
+        Versioning::Suspended,
+        Versioning::Unversioned,
+        Versioning::Unspecified,
+    ] {
+        assert_eq!(
+            admit_versioning_change(true, to).unwrap_err().code(),
+            nv_stx_errors::lk::LK_OBJECT_LOCK_IRREVERSIBLE,
+            "{to:?}"
+        );
+    }
+    assert!(admit_versioning_change(true, Versioning::Enabled).is_ok());
+    for to in [Versioning::Enabled, Versioning::Suspended] {
+        assert!(admit_versioning_change(false, to).is_ok(), "{to:?}");
+    }
 }

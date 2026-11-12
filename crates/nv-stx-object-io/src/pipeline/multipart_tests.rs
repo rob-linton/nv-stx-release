@@ -6,7 +6,10 @@
 use super::*;
 
 use nv_stx_metadata::authority::{Record, RecordDirectoryKey, RecordKey};
-use nv_stx_metadata::records::policy_state::BucketState;
+use nv_stx_metadata::records::policy_state::{BucketState, Versioning};
+use nv_stx_metadata::records::publication::PublicVersionKind;
+
+use crate::pipeline::versioning::{PublicVersion, VersionPolicy};
 use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
 use nv_stx_types::Cbe;
 
@@ -60,6 +63,17 @@ pub(crate) fn seed_bucket_in(
     versioning: Versioning,
     state: BucketState,
 ) {
+    seed_bucket_lock(md, ctx, versioning, state, Vec::new());
+}
+
+/// [`seed_bucket_in`] with field 64 `field64` (S4.6 Object Lock slice 2: present = lock-enabled).
+fn seed_bucket_lock(
+    md: &Mem,
+    ctx: &RequestContext,
+    versioning: Versioning,
+    state: BucketState,
+    field64: Vec<u8>,
+) {
     let b = bucket_ctx();
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),
@@ -72,6 +86,7 @@ pub(crate) fn seed_bucket_in(
         bucket_policy_generation: 1,
         state: state as i32,
         context: b.to_cbe_vec(),
+        provider_attachment: field64,
     };
     let k = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))
@@ -93,6 +108,8 @@ fn upload_req<'a>(ctx: &'a RequestContext, k: &'a ObjectKey, commit: u8) -> Uplo
         placement_generation: 7,
         checksum_alg: 0,
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
+        versioning: None,
+        retention_time: None,
     }
 }
 
@@ -238,22 +255,51 @@ fn the_requested_checksum_algorithm_is_recorded_and_a_part_of_another_is_refused
     part_alg(&md, &ctx, 1, 0x31, 0xD1, 1).expect("no algorithm requested");
 }
 
-/// DENY: a versioned or suspended bucket is `ERR_UNSUPPORTED` (versioned multipart is out of the pilot), and nothing
-/// is written.
+/// [`create`] with `p` bound as the version-lifecycle provider (S4.6 slice 2b).
+fn create_bound(
+    md: &Mem,
+    ctx: &RequestContext,
+    p: Option<&dyn VersionPolicy>,
+) -> Result<(), NvStxError> {
+    let k = key(KEY);
+    let req = UploadRequest {
+        versioning: p,
+        ..upload_req(ctx, &k, 0xC1)
+    };
+    block_on(create_upload(md, &req))
+}
+
+/// DENY (S4.6 slice 2b, fail closed as the PUT): a versioned or suspended bucket with no provider bound is 501
+/// `ERR_FEATURE_NOT_INSTALLED`; a bound provider that cannot decide is 503; a provider declaring an attachment is
+/// refused by core. Nothing is written. ALLOW: the same bucket with a bound, answering provider creates the upload.
 #[test]
-fn create_deny_versioned_bucket_is_unsupported_and_writes_nothing() {
+fn create_on_a_versioned_bucket_needs_a_bound_answering_provider() {
+    use crate::pipeline::versioning::tests::{Aws, Down};
+    let declaring = Aws { attachment: true };
+    let answering = Aws { attachment: false };
     for v in [Versioning::Enabled, Versioning::Suspended] {
         let ctx = context();
         let md = Mem::default();
         seed_bucket(&md, &ctx, v);
         let before = rows(&md);
-        assert_eq!(
-            create(&md, &ctx, KEY).unwrap_err().code(),
-            err::ERR_UNSUPPORTED,
-            "{v:?}"
-        );
-        assert_eq!(rows(&md), before);
-        assert!(md.0.lock().unwrap().markers.is_empty());
+        for (p, code) in [
+            (None, err::ERR_FEATURE_NOT_INSTALLED),
+            (
+                Some(&Down as &dyn VersionPolicy),
+                err::ERR_PROVIDER_UNAVAILABLE,
+            ),
+            (Some(&declaring as &dyn VersionPolicy), err::ERR_INTERNAL),
+        ] {
+            assert_eq!(
+                create_bound(&md, &ctx, p).unwrap_err().code(),
+                code,
+                "{v:?}"
+            );
+            assert_eq!(rows(&md), before);
+            assert!(md.0.lock().unwrap().markers.is_empty());
+        }
+        create_bound(&md, &ctx, Some(&answering)).expect("a bound provider decides");
+        assert_eq!(state(&md, &ctx), UploadState::Initiated);
     }
 }
 
@@ -618,6 +664,8 @@ fn complete_event(
             metadata: None,
             gated: None,
             gate: None,
+            versioning: None,
+            retention_time: None,
         },
     ))
 }
@@ -678,6 +726,10 @@ fn complete_allow_publishes_the_assembly_and_completes_the_upload() {
     assert_eq!(out.etag, ETAG_E1_E2.to_vec());
     assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
     assert_eq!(out.generation, complete_gen());
+    assert_eq!(
+        out.public_version, None,
+        "an unversioned bucket names no version"
+    );
     assert_eq!(out.version_seq, 1);
     assert_eq!(out.commit_id, CommitId::from_bytes([0xC5; 16]).unwrap());
     assert_eq!(md.0.lock().unwrap().commits, commits + 1);
@@ -981,23 +1033,256 @@ fn deleting_bucket_refuses_create_and_complete_as_not_found() {
     assert_eq!(state(&md, &ctx), UploadState::Completed);
 }
 
-/// DENY: a bucket that became versioned after Create is `ERR_UNSUPPORTED` (versioned multipart is outside the pilot);
-/// nothing is written.
+/// [`complete`] of parts 1 and 2 with `p` bound as the version-lifecycle provider (S4.6 slice 2b).
+fn complete_bound(
+    md: &Mem,
+    ctx: &RequestContext,
+    p: Option<&dyn VersionPolicy>,
+) -> Result<CompleteOutcome, NvStxError> {
+    let k = key(KEY);
+    let listed: Vec<ListedPart<'_>> = [(1, E1), (2, E2)]
+        .iter()
+        .map(|(n, e)| ListedPart {
+            part_number: *n,
+            etag: e,
+            checksum_alg: 0,
+            checksum: &[],
+        })
+        .collect();
+    block_on(complete_upload(
+        md,
+        &CompleteRequest {
+            ctx,
+            bucket: bucket_ctx().bucket,
+            key: &k,
+            upload_id: upload_id(),
+            generation: complete_gen(),
+            commit_id: CommitId::from_bytes([0xC5; 16]).unwrap(),
+            audit: crate::pipeline::multipart::tests::complete_audit(),
+            manifest_id: ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap(),
+            parts: &listed,
+            committed_at_ns: 1_762_000_000_000_000_001,
+            placement_generation: 7,
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            committed_event_id: None,
+            metadata: None,
+            gated: None,
+            gate: None,
+            versioning: p,
+            retention_time: None,
+        },
+    ))
+}
+
+/// S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): CompleteMultipartUpload publishes through its own
+/// transaction, so G11 runs there too. RACE/DENY: an upload begun in a lock-enabled bucket with no rule, whose bucket
+/// then gets a default rule, is refused `LK_TIME_UNQUALIFIED` at Complete: nothing is written and the upload stays
+/// `Initiated` (never published unprotected). Create judges the rule too (advisory): with the rule present a Create is
+/// refused the same way and writes nothing. ALLOW: with no rule the same upload completes as an Enabled bucket's
+/// version.
 #[test]
-fn complete_deny_versioned_bucket_is_unsupported() {
+fn complete_and_create_refuse_a_default_rule_without_qualified_time() {
+    use crate::pipeline::versioning::tests::{Locking, lock_enabled_field64, rule_field64};
     let ctx = context();
     let md = Mem::default();
     two_parts(&md, &ctx);
-    seed_bucket(&md, &ctx, Versioning::Enabled);
+    seed_bucket_lock(
+        &md,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        rule_field64(),
+    );
     let before = rows(&md);
     assert_eq!(
-        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+        complete_bound(&md, &ctx, Some(&Locking))
             .unwrap_err()
             .code(),
-        err::ERR_UNSUPPORTED
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
     );
-    assert_eq!(rows(&md), before);
+    assert_eq!(rows(&md), before, "Complete published nothing");
     assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // Create, advisory: refused before it writes an upload
+    let md2 = Mem::default();
+    seed_bucket_lock(
+        &md2,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        rule_field64(),
+    );
+    let k = key(KEY);
+    let req = UploadRequest {
+        versioning: Some(&Locking),
+        ..upload_req(&ctx, &k, 0xC1)
+    };
+    let before = rows(&md2);
+    assert_eq!(
+        block_on(create_upload(&md2, &req)).unwrap_err().code(),
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+    );
+    assert_eq!(rows(&md2), before, "Create wrote nothing");
+    // ALLOW: the rule gone (a lock-enabled bucket with none), the same upload completes
+    seed_bucket_lock(
+        &md,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        lock_enabled_field64(),
+    );
+    complete_bound(&md, &ctx, Some(&Locking)).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
+/// The generations of the PUTs the versioned Complete tests publish before it. `Case` numbers its records from the
+/// generation's low nibble, so these avoid the nibbles of [`two_parts`]' parts (0x21, 0x22): a shared record ID would
+/// conflict on its RecordOwner row.
+const NULL_PUT: u8 = 0x53;
+const VERSIONED_PUT: u8 = 0x54;
+
+/// Publishes a 5-byte PUT of KEY at generation `g` (commit `c`), with `p` bound.
+fn put_bound(md: &Mem, ctx: &RequestContext, g: u8, c: u8, p: Option<&dyn VersionPolicy>) {
+    let case = Case::new(g, c, &[5]);
+    let req = PublishRequest {
+        versioning: p,
+        ..case.req(ctx)
+    };
+    block_on(crate::pipeline::publication::publish(md, &req)).unwrap();
+}
+
+/// The object's head and the assembled version.
+fn head_and_assembly(md: &Mem, ctx: &RequestContext) -> (ObjectHead, ObjectVersion) {
+    let b = bucket_ctx().bucket;
+    let head = read::<ObjectHead>(
+        md,
+        ctx,
+        &ObjectHeadKey {
+            bucket: b,
+            key: key(KEY),
+        },
+    )
+    .unwrap()
+    .record;
+    let v = read::<ObjectVersion>(
+        md,
+        ctx,
+        &ObjectVersionKey {
+            bucket: b,
+            key: key(KEY),
+            generation: complete_gen(),
+        },
+    )
+    .unwrap()
+    .record;
+    (head, v)
+}
+
+/// Whether KEY's version at generation byte `g` exists.
+fn version_exists(md: &Mem, ctx: &RequestContext, g: u8) -> bool {
+    read::<ObjectVersion>(
+        md,
+        ctx,
+        &ObjectVersionKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            generation: InternalGenerationId::from_bytes([g; 16]).unwrap(),
+        },
+    )
+    .is_some()
+}
+
+/// DENY (S4.6 slice 2b, fail closed as the PUT): a bucket that became versioned after Create, with no provider bound, is
+/// 501 `ERR_FEATURE_NOT_INSTALLED`; a bound provider that cannot decide is 503; a declaring provider is refused by core.
+/// Nothing is written and the upload stays `Initiated`.
+#[test]
+fn complete_on_a_versioned_bucket_without_an_answering_provider_writes_nothing() {
+    use crate::pipeline::versioning::tests::{Aws, Down};
+    let declaring = Aws { attachment: true };
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let ctx = context();
+        let md = Mem::default();
+        two_parts(&md, &ctx);
+        seed_bucket(&md, &ctx, v);
+        let before = rows(&md);
+        for (p, code) in [
+            (None, err::ERR_FEATURE_NOT_INSTALLED),
+            (
+                Some(&Down as &dyn VersionPolicy),
+                err::ERR_PROVIDER_UNAVAILABLE,
+            ),
+            (Some(&declaring as &dyn VersionPolicy), err::ERR_INTERNAL),
+        ] {
+            assert_eq!(
+                complete_bound(&md, &ctx, p).unwrap_err().code(),
+                code,
+                "{v:?}"
+            );
+            assert_eq!(rows(&md), before);
+            assert_eq!(state(&md, &ctx), UploadState::Initiated);
+        }
+    }
+}
+
+/// ALLOW (S4.6 slice 2b): on an Enabled bucket with a bound provider, Complete publishes a `Versioned` version as a PUT
+/// would: it becomes current, the key's null version stays readable and stays the head's null version, nothing is
+/// handed to CP-017, and the version carries no provider state (SEAM-03 R5 field 64: the provider declares none).
+#[test]
+fn an_enabled_complete_publishes_a_versioned_version_and_keeps_the_null_one() {
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::versioning::tests::Aws;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put_bound(&md, &ctx, NULL_PUT, 0x61, None);
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let before = handoffs(&md, &ctx).len();
+    let out = complete_bound(&md, &ctx, Some(&p)).unwrap();
+    assert_eq!(out.generation, complete_gen());
+    assert_eq!(out.public_version, Some(PublicVersion::Versioned));
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    let (head, v) = head_and_assembly(&md, &ctx);
+    assert_eq!(head.current, vec![COMPLETE_GEN; 16]);
+    assert_eq!(head.null_version, vec![NULL_PUT; 16]);
+    assert_eq!(v.public_version, PublicVersionKind::Versioned as i32);
+    assert!(v.provider_attachment.is_empty());
+    assert!(version_exists(&md, &ctx, NULL_PUT));
+    assert_eq!(handoffs(&md, &ctx).len(), before);
+}
+
+/// ALLOW (S4.6 slice 2b): on a Suspended bucket, Complete publishes the `null` version: it replaces the key's old null
+/// version, which alone is handed to CP-017, while a `Versioned` noncurrent version stays.
+#[test]
+fn a_suspended_complete_replaces_only_the_null_version() {
+    use crate::pipeline::gc_handoff::Handoff;
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::versioning::tests::Aws;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put_bound(&md, &ctx, NULL_PUT, 0x61, None);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    put_bound(&md, &ctx, VERSIONED_PUT, 0x62, Some(&p));
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let before = handoffs(&md, &ctx).len();
+    let out = complete_bound(&md, &ctx, Some(&p)).unwrap();
+    assert_eq!(out.public_version, Some(PublicVersion::Null));
+    let (head, v) = head_and_assembly(&md, &ctx);
+    assert_eq!(head.current, vec![COMPLETE_GEN; 16]);
+    assert_eq!(head.null_version, vec![COMPLETE_GEN; 16]);
+    assert_eq!(v.public_version, PublicVersionKind::Null as i32);
+    assert!(v.provider_attachment.is_empty());
+    let after = handoffs(&md, &ctx);
+    assert_eq!(after.len(), before + 1);
+    assert!(matches!(
+        &after.last().unwrap().2,
+        Handoff::Superseded { generation: g, .. }
+            if *g == InternalGenerationId::from_bytes([NULL_PUT; 16]).unwrap()
+    ));
+    assert!(version_exists(&md, &ctx, VERSIONED_PUT));
 }
 
 /// DENY (C2): the upload pinned another pipeline generation (`ERR_UNSUPPORTED`: the pilot cannot re-encode) or
@@ -1123,13 +1408,14 @@ fn concurrent_multiparts_of_two_keys_create_and_complete_in_one_attempt() {
     );
     assert_eq!(state(&md, &ctx), UploadState::Completed);
 
-    // the same held locks on a versioned bucket: Create and Complete are still refused, writing nothing
+    // the same held locks on a versioned bucket with no provider bound (S4.6 slice 2b): Create and Complete are still
+    // refused (501), writing nothing
     let md = Mem::default();
     seed_bucket(&md, &ctx, Versioning::Enabled);
     hold_another_keys_multipart(&md, &ctx);
     assert_eq!(
         create(&md, &ctx, KEY).unwrap_err().code(),
-        err::ERR_UNSUPPORTED
+        err::ERR_FEATURE_NOT_INSTALLED
     );
     let md = Mem::default();
     two_parts(&md, &ctx);
@@ -1140,7 +1426,7 @@ fn concurrent_multiparts_of_two_keys_create_and_complete_in_one_attempt() {
         complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
             .unwrap_err()
             .code(),
-        err::ERR_UNSUPPORTED
+        err::ERR_FEATURE_NOT_INSTALLED
     );
     assert_eq!(rows(&md), before);
     assert_eq!(state(&md, &ctx), UploadState::Initiated);
@@ -1718,6 +2004,8 @@ fn gated_req<'a>(
     gated: Option<&'a CompleteCandidate>,
 ) -> CompleteRequest<'a> {
     CompleteRequest {
+        versioning: None,
+        retention_time: None,
         ctx,
         bucket: bucket_ctx().bucket,
         key: k,
@@ -1927,6 +2215,7 @@ fn complete_req<'a>(
     commit: u8,
 ) -> CompleteRequest<'a> {
     CompleteRequest {
+        versioning: None,
         ctx,
         bucket: bucket_ctx().bucket,
         key: k,
@@ -1943,6 +2232,7 @@ fn complete_req<'a>(
         metadata: None,
         gated: None,
         gate: None,
+        retention_time: None,
     }
 }
 

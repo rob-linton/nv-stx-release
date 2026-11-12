@@ -38,11 +38,14 @@ use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, DestinationGrantKey,
     GuardedTxn, MarkerPut, MdError, MetadataAuthority, MetadataScope, OP_CREATE_BUCKET,
-    OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY, OP_PUT_BUCKET_POLICY,
-    OP_PUT_BUCKET_VERSIONING, OP_REVOKE_DESTINATION_GRANT, PolicyStripeKey, STRIPES, ScopePurpose,
-    StripeScope, TxnOptions, bucket_content_ranges, commit_placed,
+    OP_CREATE_DESTINATION_GRANT, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY,
+    OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_BUCKET_POLICY, OP_PUT_BUCKET_VERSIONING,
+    OP_PUT_OBJECT_LOCK_CONFIGURATION, OP_REVOKE_DESTINATION_GRANT, OutboxEventDraft,
+    PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions, bucket_content_ranges,
+    commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
+use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::destination_grant::{
     ACTION_DERIVED_CREATE, DestinationGrant, GrantState,
 };
@@ -56,7 +59,7 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
 use nv_stx_types::id::{
-    BucketEncryptionProfileId, BucketId, CommitId, DestinationGrantId, PrincipalId,
+    BucketEncryptionProfileId, BucketId, CommitId, DestinationGrantId, OutboxEventId, PrincipalId,
     SecurityDomainId,
 };
 use nv_stx_types::profile::{BucketTransformConfig, EncryptionMode};
@@ -150,6 +153,7 @@ pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, 
             bucket_policy_generation: 1,
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
         document: PolicyDocument {
             document: OWNER_ONLY_POLICY.to_vec(),
@@ -308,6 +312,47 @@ pub struct CreateBucketRequest<'a> {
     pub created_at_ns: i64,
     /// The storage-minted commit identity the publication marker carries.
     pub commit_id: CommitId,
+    /// S4.6 Object Lock slice 2: `Some` for a lock-enabled create (S3 `x-amz-bucket-object-lock-enabled: true`):
+    /// the record is written versioning Enabled with this field 64, in the create's own transaction (nv-stx-8c
+    /// condition 6); `None` for a plain bucket (Unversioned, no field 64), exactly as before.
+    pub object_lock: Option<LockConfigWrite<'a>>,
+}
+
+/// One write of a bucket's Object Lock configuration, BucketRecord field 64 (S4.6 Object Lock slice 2), with the
+/// `bucket.config-changed` outbox event it commits with (nv-stx-8c condition 2). CP-019 stores both as given and
+/// interprets neither: the attachment is the version-lifecycle provider's (SEAM-02 INV-DM-46), the payload SEAM-06's
+/// `ProtectionChangeEvent` (kind `object_lock_config_changed`), both built by the caller.
+#[derive(Clone, Debug)]
+pub struct LockConfigWrite<'a> {
+    /// The new field 64: one encoded SEAM-02 `ProviderAttachment`, never empty (Object Lock is never turned off).
+    pub attachment: &'a [u8],
+    /// The event's payload.
+    pub payload: &'a [u8],
+    /// The event's storage-minted ID.
+    pub event_id: OutboxEventId,
+    /// The event's advisory time.
+    pub time_ns: i64,
+    /// The request's trace ID, if any.
+    pub trace_id: Option<[u8; 16]>,
+}
+
+/// The `bucket.config-changed` draft of `w` in a transaction committed under `commit_id` (SEAM-03 §3.6.6, §3.12: a
+/// bucket configuration event is not an object event, so partition 0).
+fn config_changed(
+    scope: &MetadataScope,
+    commit_id: CommitId,
+    w: &LockConfigWrite<'_>,
+) -> OutboxEventDraft {
+    OutboxEventDraft {
+        event_id: w.event_id,
+        class: EventClass::BucketConfigChanged,
+        partition: 0,
+        time_ns: w.time_ns,
+        commit_id: Some(commit_id),
+        policy_generation: scope.policy_generation().get(),
+        trace_id: w.trace_id,
+        data: w.payload.to_vec(),
+    }
 }
 
 /// A DeleteBucket's metadata, under a `BucketAdmin` scope of operation `DeleteBucket`.
@@ -375,6 +420,19 @@ pub(crate) fn integrity(what: &'static str) -> MdError {
     MdCodecError::ValueMalformed(what).into()
 }
 
+/// S4.6 Object Lock slice 2 (owner ruling D3 (ii), 10 November 2026): a rewrite of a BucketRecord never drops its
+/// field 64. Object Lock is never turned off; the provider refuses that first (`LK_OBJECT_LOCK_IRREVERSIBLE`), and this
+/// is the store's backstop, read against the record this transaction already holds. Presence only, never the bytes.
+fn keeps_lock(current: &BucketRecord, next: &BucketRecord) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-38: a lock-enabled bucket stays lock-enabled (MVP §7 L548)
+    if current.lock_enabled() && !next.lock_enabled() {
+        return Err(integrity(
+            "a bucket record rewrite drops its Object Lock attachment",
+        ));
+    }
+    Ok(())
+}
+
 /// CreateBucket's reads and writes in `txn`, every write queued and nothing committed; returns the marker to commit
 /// with.
 pub(crate) async fn stage_create<T: BucketAdminTxn>(
@@ -417,7 +475,7 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
             refuse(md::MD_BUCKET_EXISTS)
         });
     }
-    let new = new_bucket_records(&NewBucket {
+    let mut new = new_bucket_records(&NewBucket {
         bucket: req.bucket,
         name: req.name,
         owner,
@@ -425,6 +483,19 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         security_domain: req.security_domain,
         created_at_ns: req.created_at_ns,
     })?;
+    // S4.6 Object Lock slice 2 (nv-stx-8c condition 6): a lock-enabled bucket is born versioning Enabled with its
+    // field 64, on the same 0x03 put as the create, so no reader ever sees it unlocked; the record's own rules (R5, R14)
+    // refuse an empty or malformed attachment on this write
+    if let Some(lock) = &req.object_lock {
+        if lock.attachment.is_empty() {
+            return Err(integrity(
+                "a lock-enabled create carries no Object Lock attachment",
+            ));
+        }
+        new.record.versioning = Versioning::Enabled as i32;
+        new.record.provider_attachment = lock.attachment.to_vec();
+        new.record.check()?;
+    }
     // SEAM-03 INV-MD-16: every record is insert-if-absent, so a reused bucket ID conflicts instead of overwriting
     txn.put_if_revision(&name_key, &new.catalog, None)?;
     txn.put_if_revision(&BucketRecordKey { bucket: req.bucket }, &new.record, None)?;
@@ -446,6 +517,12 @@ pub(crate) async fn stage_create<T: BucketAdminTxn>(
         &new.document,
         None,
     )?;
+    // S4.6 Object Lock slice 2 (nv-stx-8c condition 2): a lock configuration written commits with its
+    // `bucket.config-changed` event, last before the commit (OD-MD-06)
+    if let Some(lock) = &req.object_lock {
+        txn.emit(config_changed(req.scope, req.commit_id, lock))
+            .await?;
+    }
     Ok(marker(req.bucket, req.commit_id))
 }
 
@@ -503,6 +580,7 @@ pub(crate) async fn stage_delete<T: BucketAdminTxn>(
     }
     let mut deleting = current.record.clone();
     deleting.state = BucketState::Deleting as i32;
+    keeps_lock(&current.record, &deleting)?;
     // SEAM-03 INV-MD-38: §3.6.1, the Active -> Deleting commit releases the name in the same transaction
     txn.put_if_revision(&record_key, &deleting, Some(current.revision))?;
     txn.delete::<BucketNameEntry>(&name_key)?;
@@ -533,6 +611,7 @@ pub(crate) async fn stage_put_policy<T: BucketAdminTxn>(
         .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
     let mut record = current.record.clone();
     record.bucket_policy_generation = next;
+    keeps_lock(&current.record, &record)?;
     txn.put_if_revision(&record_key, &record, Some(current.revision))?;
     // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
     for stripe in 0..STRIPES {
@@ -605,9 +684,12 @@ pub struct PutBucketVersioningRequest<'a> {
     pub commit_id: CommitId,
 }
 
-/// The provider's admission of one versioning change, `(from, to)`, run inside the transaction against the record
-/// read for update, so the decision and the write see the same state.
-pub type AdmitVersioning<'a> = &'a (dyn Fn(Versioning, Versioning) -> Result<(), MdError> + Sync);
+/// The provider's admission of one versioning change, `(from, to, lock_enabled)`, run inside the transaction against
+/// the record read for update, so the decision and the write see the same state. `lock_enabled` is the record's field
+/// 64 presence (S4.6 Object Lock slice 2: presence only, never the bytes), so the caller refuses a Suspend of a
+/// lock-enabled bucket before anything is written; [`keeps_lock`] and R14 stay the store's backstop.
+pub type AdmitVersioning<'a> =
+    &'a (dyn Fn(Versioning, Versioning, bool) -> Result<(), MdError> + Sync);
 
 async fn stage_put_versioning<T: BucketAdminTxn>(
     txn: &mut T,
@@ -625,7 +707,7 @@ async fn stage_put_versioning<T: BucketAdminTxn>(
     }
     let from = Versioning::try_from(current.record.versioning)
         .map_err(|_| integrity("the bucket record's versioning is not a known state"))?;
-    admit(from, req.to)?;
+    admit(from, req.to, current.record.lock_enabled())?;
     // S4.6 slice 2 (the F5 race): the change advances the bucket's policy generation and every one of its S stripes,
     // as a policy write does. An object DELETE decided on the old state at its snapshot locks its key's stripe and finds
     // it newer, so it conflicts and decides again; one that locked first makes this commit wait. The lb's policy view
@@ -638,6 +720,7 @@ async fn stage_put_versioning<T: BucketAdminTxn>(
     let mut record = current.record.clone();
     record.versioning = req.to as i32;
     record.bucket_policy_generation = next;
+    keeps_lock(&current.record, &record)?;
     // BucketContext carries no versioning input, so the record and its stripes change (R16 holds: 0x03 is the write)
     txn.put_if_revision(&record_key, &record, Some(current.revision))?;
     // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
@@ -687,6 +770,141 @@ where
             let _ = txn.rollback().await;
             Err(e)
         }
+    }
+}
+
+/// A PutObjectLockConfiguration's metadata (S4.6 Object Lock slice 2), under a `BucketAdmin` scope of that operation.
+#[derive(Debug)]
+pub struct PutLockConfigRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted context; its deadline bounds the transaction.
+    pub scope: &'a MetadataScope,
+    /// The bucket, resolved in the scope's namespace.
+    pub bucket: BucketId,
+    /// The storage-minted commit identity the publication marker and the event carry.
+    pub commit_id: CommitId,
+    /// The event's storage-minted ID.
+    pub event_id: OutboxEventId,
+    /// The event's advisory time.
+    pub time_ns: i64,
+    /// The request's trace ID, if any.
+    pub trace_id: Option<[u8; 16]>,
+}
+
+/// What the caller decides for one configuration write, from the bucket's field 64 (empty: absent) and versioning as
+/// read for update in the writing transaction: the new field 64 and the event's payload (the version-lifecycle
+/// provider's admission and encoding, SEAM-16; SEAM-06's payload). A refusal is returned unchanged, with nothing
+/// written.
+pub type DecideLockConfig<'a> =
+    &'a (dyn Fn(&[u8], Versioning) -> Result<(Vec<u8>, Vec<u8>), MdError> + Sync);
+
+async fn stage_put_lock_config<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &PutLockConfigRequest<'_>,
+    decide: DecideLockConfig<'_>,
+) -> Result<PublicationMarker, MdError> {
+    let record_key = BucketRecordKey { bucket: req.bucket };
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is concealed; read
+    // for update, so a configuration write and a versioning write of one bucket conflict instead of both deciding on
+    // the same state
+    let Some(current) = txn.get_for_update::<BucketRecord>(&record_key).await? else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    let versioning = Versioning::try_from(current.record.versioning)
+        .map_err(|_| integrity("the bucket record's versioning is not a known state"))?;
+    let (attachment, payload) = decide(&current.record.provider_attachment, versioning)?;
+    // SEAM-03 INV-MD-38: Object Lock is never turned off; a decision with no attachment is a wiring fault
+    if attachment.is_empty() {
+        return Err(integrity(
+            "an Object Lock configuration write carries no attachment",
+        ));
+    }
+    // Owner ruling D1 (nv-stx-8c, final with nv-stx5): only 0x03 changes. No bucket_generation or policy generation
+    // moves and no stripe is written: the lb never sees field 64, and SEAM-05 G11 reads 0x03 inside the publication
+    // transaction, which is the fence against a PUT decided under the old configuration
+    let mut record = current.record.clone();
+    record.provider_attachment = attachment;
+    keeps_lock(&current.record, &record)?;
+    // SEAM-03 INV-MD-38: R5 and R14 (field 64 present => versioning Enabled) on the write, before it is queued
+    record.check()?;
+    txn.put_if_revision(&record_key, &record, Some(current.revision))?;
+    let write = LockConfigWrite {
+        attachment: &record.provider_attachment,
+        payload: &payload,
+        event_id: req.event_id,
+        time_ns: req.time_ns,
+        trace_id: req.trace_id,
+    };
+    // nv-stx-8c condition 2: the `bucket.config-changed` event commits with the 0x03 rewrite, last before the commit
+    txn.emit(config_changed(req.scope, req.commit_id, &write))
+        .await?;
+    Ok(marker(req.bucket, req.commit_id))
+}
+
+/// Writes a bucket's Object Lock configuration (BucketRecord field 64) in one guarded transaction (S4.6 Object Lock
+/// slice 2): the record read for update, `decide` (the provider's admission and new bytes, against that record), the
+/// record rewritten with the new field 64 by CAS on its revision, and the `bucket.config-changed` event, committed
+/// together under the request's `CommitId`.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `PutObjectLockConfiguration`, before anything
+///   is read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
+/// - `decide`'s refusal (`LK_OBJECT_LOCK_NOT_ENABLED` for a bucket whose versioning is not Enabled), nothing written.
+/// - `MD_VALUE_MALFORMED`: an empty or malformed attachment, or one the record's rules refuse.
+/// - `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn put_bucket_lock_config<A>(
+    authority: &A,
+    req: &PutLockConfigRequest<'_>,
+    decide: DecideLockConfig<'_>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_PUT_OBJECT_LOCK_CONFIGURATION)?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_put_lock_config(&mut txn, req, decide).await {
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Reads a bucket's Object Lock configuration (S4.6 Object Lock slice 2): its BucketRecord field 64, empty when absent
+/// (the bucket is not lock-enabled). Nothing is written; the transaction is rolled back.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `GetObjectLockConfiguration`, before anything
+///   is read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
+/// - The store's failure class or the decoder's (never an empty answer in place of a failure, INV-MD-19).
+pub async fn get_bucket_lock_config<A>(
+    authority: &A,
+    scope: &MetadataScope,
+    bucket: BucketId,
+) -> Result<Vec<u8>, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(scope, OP_GET_OBJECT_LOCK_CONFIGURATION)?;
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let read = txn.get::<BucketRecord>(&BucketRecordKey { bucket }).await;
+    let _ = txn.rollback().await;
+    // SEAM-03 INV-MD-02: another namespace's bucket of this ID is absent here, concealed as one that does not exist
+    match read? {
+        Some(r) if r.record.state == BucketState::Active as i32 => Ok(r.record.provider_attachment),
+        _ => Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
     }
 }
 
