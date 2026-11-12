@@ -569,6 +569,66 @@ pub(crate) fn spawn_away_then(
     })
 }
 
+/// What [`spawn_limited`]'s storage did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LimitReport {
+    /// Sessions that reached Ready (the lb's HELLO_FINISH verified), all held open until the stop.
+    pub(crate) ready: usize,
+    /// Connections over the limit, closed at once with nothing read or sent.
+    pub(crate) refused: usize,
+}
+
+/// Storage's session limit (nv-stx-storage `acceptor::MAX_SESSIONS`, a further connection closed at once with no
+/// wire signal): binds `path` and serves conformant handshakes ([`Script::conformant`], [`After::Close`]) to the first
+/// `limit` connections, holding each socket open until `stop`, and closes every later connection as soon as it is
+/// accepted. The connections are served one at a time, as the lb's start forms its sessions one after another.
+#[allow(
+    dead_code,
+    reason = "only the session-share start tests run storage's session limit"
+)]
+pub(crate) fn spawn_limited(
+    path: &Path,
+    id: StorageId,
+    limit: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<LimitReport> {
+    use std::sync::atomic::Ordering;
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("socket dir");
+    let _ = std::fs::remove_file(path);
+    let listener = SeqpacketListener::bind(path, 0o600).expect("bind");
+    rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+    let path: PathBuf = path.to_path_buf();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut held = Vec::new();
+        let mut r = LimitReport::default();
+        // bounded: a test that never stops it still ends
+        while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(120) {
+            let Ok(sock) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            if held.len() >= limit {
+                r.refused += 1;
+                drop(sock);
+                continue;
+            }
+            rustix::net::sockopt::set_socket_timeout(
+                &sock,
+                rustix::net::sockopt::Timeout::Recv,
+                Some(Duration::from_secs(30)),
+            )
+            .expect("timeout");
+            let seen = serve(&sock, &path, &id, &Script::conformant(&id));
+            if seen.finish_verified == Some(true) {
+                r.ready += 1;
+            }
+            held.push(sock);
+        }
+        r
+    })
+}
+
 /// The next connection, with a 30 s receive timeout; `None` after 30 s without one.
 fn accept_within(listener: &SeqpacketListener) -> Option<SeqpacketSocket> {
     let start = Instant::now();
