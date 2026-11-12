@@ -766,7 +766,7 @@ pub fn complete_events(e: &CompleteEvents<'_>) -> Result<Vec<OutboxEventDraft>, 
                 .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
     }
-    // SEAM-05 E11 (SEAM-18 INV-TEL-02): the version's T1 record commits with it; a refused event fails the Complete
+    // SEAM-18 INV-TEL-02: the version's T1 record commits with it (SEAM-05 E11); a refused event fails the Complete
     let published = super::published_audit::Published {
         ctx: e.ctx,
         bucket: e.bucket,
