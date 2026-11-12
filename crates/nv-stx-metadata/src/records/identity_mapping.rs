@@ -254,7 +254,7 @@ pub fn plan_put(
     target_sid_row: Option<&SidLookup>,
 ) -> Result<MappingPlan, MappingRefused> {
     check_current(current, current_sid_row, req.kind, &req.subject)?;
-    // SEAM-14 §3.14: a SID names at most one subject, ever, within the namespace
+    // per SEAM-14 §3.14, a SID names at most one subject, ever, within the namespace
     if target_sid_row.is_some_and(|r| !r.names(req.kind, &req.subject)) {
         return Err(MappingRefused::SidInUse);
     }

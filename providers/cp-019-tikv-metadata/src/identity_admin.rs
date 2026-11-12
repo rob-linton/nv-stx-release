@@ -76,7 +76,7 @@ fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> 
 
 fn refused(r: MappingRefused) -> MdError {
     match r {
-        // SEAM-14 §3.14: a SID names at most one subject, ever, within the namespace
+        // per SEAM-14 §3.14, a SID names at most one subject, ever, within the namespace
         MappingRefused::SidInUse => refuse(auz::AUZ_SID_IN_USE),
         MappingRefused::NotFound => refuse(err::ERR_CONCEALED_NOT_FOUND),
         MappingRefused::Inconsistent => {
@@ -133,7 +133,7 @@ async fn stage_plan<T: GuardedTxn>(
     for (sid, row) in &plan.sid_rows {
         txn.put(&SidLookupKey { sid: sid.clone() }, row)?;
     }
-    // SEAM-14 §3.14 / §3.12: a mapping change advances NsPolicy, so every decision, cache entry and capability bound to
+    // per SEAM-14 §3.14 and §3.12, a mapping change advances NsPolicy, so every decision, cache entry and capability bound to
     // the old SID realm is refused at acceptance; stripe 0 is read for update, so two changes conflict
     let stripe0 = PolicyStripeKey {
         scope: StripeScope::Namespace,
@@ -197,7 +197,7 @@ pub async fn put_identity_mapping<A: MetadataAuthority>(
     req: &PutIdentityMappingRequest<'_>,
 ) -> Result<IdentityMapping, MdError> {
     check_scope(req.scope, OP_PUT_IDENTITY_MAPPING)?;
-    // SEAM-14 §3.14 provenance Admin: the writer is the context's principal; a scope with none never writes
+    // per SEAM-14 §3.14 (provenance Admin), the writer is the context's principal; a scope with none never writes
     let admin = *req
         .scope
         .principal()

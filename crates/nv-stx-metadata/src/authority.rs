@@ -2035,7 +2035,7 @@ pub struct SidLookupKey {
 impl ReadSetKey for SidLookupKey {
     const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
     fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
-        // SEAM-14 Sid: a key is never built for a SID that cannot exist (≤ 68 bytes, revision 1)
+        // per SEAM-14 §3.14 (Sid), a key is never built for a SID that cannot exist (≤ 68 bytes, revision 1)
         if !crate::records::identity_mapping::is_binary_sid(&self.sid) {
             return Err(MdCodecError::KeyMalformed("not a binary SID").into());
         }
