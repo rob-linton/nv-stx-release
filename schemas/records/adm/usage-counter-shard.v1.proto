@@ -1,0 +1,35 @@
+// x-nv-stx-seam: SEAM-21
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-21 §3.7.2 record body of one escrow shard (SEAM-21 slice 2, logical_total_bytes per bucket): SEAM-03
+// UsageCounterShard `0x61`, keyed `(scope_kind:u8, scope_id:id128, dimension:u16, shard:u16)`, `schema_id` 0x1503 (a
+// pilot allocation in SEAM-21's 0x15xx range), `schema_version` 1. The SEAM-03 §3.6.11 row and the key-layout `schemas`
+// entry are owed in the daily docs PR.
+//
+// The Rust mirror is `nv-stx-metadata::records::quota::UsageCounterShard` (hand-written); nv-stx-admission's `escrow`
+// module does the arithmetic. Slice 2 keeps ONE shard (shard 0) per limited bucket (S = 1, owner ruling R2), written
+// only for a bucket whose limits document holds a finite logical_total_bytes ceiling (R1); a PutBucketLimits does not
+// touch it.
+//
+// Rules (every violation is MD_VALUE_MALFORMED; a writer never stores what a reader refuses, INV-MD-38):
+// - scope_kind 0x02..=0x06 with a non-zero 16-byte scope_id, dimension 1..=0xFFFF, shard < 64; all equal to the key's.
+// - committed: SEAM-21 types it i64 (a free may land on another shard when S > 1); with S = 1 slice 2 never writes it
+//   below zero, so a negative value is refused.
+// - allowance, fence, constraint_generation, updated_tso_ms: 0 in slice 2 (the ceiling is read from the limits
+//   document; no lease, rebalance or trusted time on this path yet). holder (mode N) is not carried.
+syntax = "proto3";
+
+package nvstx.adm.v1;
+
+message UsageCounterShard {
+  uint32 scope_kind = 1;
+  bytes scope_id = 2;
+  uint32 dimension = 3;
+  uint32 shard = 4;
+  uint64 allowance = 5;
+  int64 committed = 6;
+  uint64 reserved = 7;
+  uint64 fence = 8;
+  uint64 constraint_generation = 9;
+  uint64 updated_tso_ms = 10;
+}
