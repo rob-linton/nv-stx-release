@@ -930,6 +930,14 @@ fn cli_calls_resolve_to_their_operations() {
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
         ("index list", get(index_list_command())),
+        (
+            "bucket versions",
+            get(Command::BucketVersions {
+                tenant: tenant_text(),
+                namespace: namespace_text(),
+                bucket_id: bucket_id_text(),
+            }),
+        ),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -4443,6 +4451,94 @@ fn index_list_command() -> Command {
         namespace: namespace_text(),
         bucket_id: bucket_id_text(),
     }
+}
+
+/// `bucket versions` (S4.2 C2). ALLOW: the verb parses, sends
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts?tenant_id=<id>` and renders BUCKET
+/// SNAPSHOT-TS VERSIONS DELETE-MARKERS. DENY: a missing option, an ID of the wrong kind or a value that would reshape
+/// the target is refused before any request; the concealed 404 is a problem, never a table.
+#[test]
+fn the_bucket_versions_verb_parses_sends_its_target_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let base = [
+        "bucket",
+        "versions",
+        "--tenant",
+        tn,
+        "--namespace",
+        ns,
+        "--bucket-id",
+        bk,
+    ];
+    let command = Command::BucketVersions {
+        tenant: tn.to_owned(),
+        namespace: ns.to_owned(),
+        bucket_id: bk.to_owned(),
+    };
+    assert_eq!(parse(&base), Ok(command.clone()));
+    assert!(USAGE.contains(
+        "bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>"
+    ));
+    let other_tenant = format!("{tn}&namespace_id={ns}");
+    let other_bucket = format!("{bk}/../{bk}");
+    for (opt, v) in [
+        ("--tenant", "tn_x"),
+        ("--tenant", other_tenant.as_str()),
+        ("--namespace", bk),
+        ("--bucket-id", "photos"),
+        ("--bucket-id", ns),
+        ("--bucket-id", other_bucket.as_str()),
+    ] {
+        let mut words = base;
+        let at = words.iter().position(|w| *w == opt).unwrap() + 1;
+        words[at] = v;
+        assert!(parse(&words).is_err(), "{words:?}");
+    }
+    for bad in [
+        &base[..6],
+        &[&base[..], &["--bucket", "photos"]].concat(),
+        &[&base[..], &["--page-size", "5"]].concat(),
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let body = format!(
+        r#"{{"bucket_id":"{bk}","snapshot_ts":"77","versions":"12","delete_markers":"3"}}"#
+    );
+    let w = bk.chars().count();
+    let table = format!(
+        "{:<w$}  SNAPSHOT-TS  VERSIONS  DELETE-MARKERS\n{bk}  77           12        3\n",
+        "BUCKET"
+    );
+    assert_eq!(versions_table(body.as_bytes()).unwrap(), table);
+    assert!(versions_table(b"{}").is_none());
+    // the round trip: one GET of the documented target, the table on stdout
+    let (code, out, lines) = run_seq(
+        command.clone(),
+        Output::Table,
+        vec![(200, body.clone())],
+        "bucket-versions",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!(
+            "GET /v1/namespaces/{ns}/buckets/{bk}/version-counts?tenant_id={tn} HTTP/1.1"
+        )]
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), table);
+    // DENY: the broker's concealed refusal is a 404 problem, never a table
+    let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
+    let (code, out, _) = run_seq(
+        command,
+        Output::Table,
+        vec![(404, problem.to_owned())],
+        "bucket-versions-404",
+    );
+    assert_ne!(code, 0);
+    assert!(!String::from_utf8(out).unwrap().contains("VERSIONS"));
 }
 
 /// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends

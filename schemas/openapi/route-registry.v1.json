@@ -1972,6 +1972,34 @@
           { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } }
         ]
       }
+    },
+    {
+      "operation": "namespaces.buckets.version_counts.get",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.version_counts.get" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B09",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "VersionCounts",
+      "openapi": {
+        "summary": "One bucket's whole version counts (S4.2 C2; SEAM-03 §3.7 count_bucket_versions, OD-MD-26 (a), through the CP-019 broker, OD-MD-09): the number of object versions and of delete markers, read at one fresh metadata timestamp under a namespace snapshot lease the broker registers and releases. Counts only: no key, version ID or resume position. Admitted as B/metadata-indexes is, but for s3:ListBucketVersions: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucketVersions on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable, or a store that cannot protect the read, is 503; a count that outruns its bound is 504",
+        "success": { "status": 200, "description": "The bucket's version counts" },
+        "problems": [400, 401, 403, 404, 500, 503, 504],
+        "query": [
+          { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } }
+        ]
+      }
     }
   ]
 }

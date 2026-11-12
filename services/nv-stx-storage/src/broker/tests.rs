@@ -108,3 +108,38 @@ fn a_frame_over_its_bound_closes_the_connection_unread() {
     l.stop();
     let _ = std::fs::remove_dir_all(&rt);
 }
+
+/// S4.2 C2: a version count runs under the long bound, every other call (and an undecodable body) under the short one,
+/// and the bounds nest: the broker's count deadline < this host's count bound < the agent's wait.
+#[test]
+fn a_version_count_gets_the_long_bound_and_nothing_else_does() {
+    use nv_stx_metadata::broker::{
+        BrokerOp, BrokerRequest, CountVersions, ListIndexes, encode_request,
+    };
+    use nv_stx_types::NamespaceScope;
+    use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
+    let req = |op| {
+        encode_request(&BrokerRequest {
+            principal: PrincipalId::from_bytes([0x41; 16]).unwrap(),
+            scope: NamespaceScope {
+                tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+                namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+            },
+            trace: None,
+            op,
+        })
+        .unwrap()
+    };
+    let bucket = BucketId::from_bytes([0x42; 16]).unwrap();
+    assert_eq!(
+        bound_for(&req(BrokerOp::CountVersions(CountVersions { bucket }))),
+        COUNT_CALL_BOUND
+    );
+    assert_eq!(
+        bound_for(&req(BrokerOp::ListIndexes(ListIndexes { bucket }))),
+        CALL_BOUND
+    );
+    assert_eq!(bound_for(b"\x0a\x01"), CALL_BOUND);
+    assert!(CALL_BOUND < COUNT_CALL_BOUND);
+    assert!(COUNT_CALL_BOUND < std::time::Duration::from_secs(25));
+}

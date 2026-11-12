@@ -206,6 +206,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
+     bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -309,6 +310,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("me show", "me.get"),
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
+    ("bucket versions", "namespaces.buckets.version_counts.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -535,6 +537,14 @@ pub(crate) enum Command {
     /// ID text, so no argument can reshape the target. The table is FIELD STATE GENERATION REQUIRED WATERMARK-TS
     /// FRONTIER.
     IndexList {
+        tenant: String,
+        namespace: String,
+        bucket_id: String,
+    },
+    /// `bucket versions --tenant <id> --namespace <id> --bucket-id <id>` (S4.2 C2; SEAM-03 §3.7
+    /// `count_bucket_versions`): `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/version-counts?tenant_id=<id>`,
+    /// each a checked SEAM-02 ID text. The table is BUCKET SNAPSHOT-TS VERSIONS DELETE-MARKERS.
+    BucketVersions {
         tenant: String,
         namespace: String,
         bucket_id: String,
@@ -1215,6 +1225,13 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         } => Some(nv_stx_mgmt_api::indexes::indexes_target(
             namespace, bucket_id, tenant,
         )),
+        Command::BucketVersions {
+            tenant,
+            namespace,
+            bucket_id,
+        } => Some(nv_stx_mgmt_api::version_counts::version_counts_target(
+            namespace, bucket_id, tenant,
+        )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -1302,6 +1319,35 @@ fn columns<const N: usize>(header: [String; N], rows: impl Iterator<Item = [Stri
         s.push('\n');
     }
     s
+}
+
+/// The `bucket versions` table: BUCKET SNAPSHOT-TS VERSIONS DELETE-MARKERS, one row; `None` when the body is not a
+/// version count, and the raw body is printed instead.
+pub(crate) fn versions_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::version_counts::VersionCountsView =
+        serde_json::from_slice(body).ok()?;
+    let rows = [
+        [
+            "BUCKET".to_owned(),
+            "SNAPSHOT-TS".to_owned(),
+            "VERSIONS".to_owned(),
+            "DELETE-MARKERS".to_owned(),
+        ],
+        [v.bucket_id, v.snapshot_ts, v.versions, v.delete_markers],
+    ];
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
 }
 
 /// The `index list` table: FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER, one row per index (`-` for no
@@ -1853,6 +1899,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 bucket_id: b.to_owned(),
             }
         }
+        (["bucket", "versions"], None) => {
+            // as `index list`: the bucket by its ID, never resolved here
+            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket_id) else {
+                return Err(
+                    "bucket versions needs --tenant, --namespace and --bucket-id".to_owned(),
+                );
+            };
+            // each value goes into the request target: only checked text, never percent-encoded
+            TenantId::parse_text(t)
+                .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            BucketId::parse_text(b)
+                .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+            Command::BucketVersions {
+                tenant: t.to_owned(),
+                namespace: n.to_owned(),
+                bucket_id: b.to_owned(),
+            }
+        }
         (["system", "metrics"], None) => Command::SystemMetrics,
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
@@ -2005,7 +2071,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
-                 `index list --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
+                 `bucket versions --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
@@ -2034,9 +2101,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err("--last-event-id and --max-seconds belong to `events watch` only".to_owned());
     }
     if (tenant.is_some() || namespace.is_some())
-        && !matches!(command, Command::Search(_) | Command::IndexList { .. })
+        && !matches!(
+            command,
+            Command::Search(_) | Command::IndexList { .. } | Command::BucketVersions { .. }
+        )
     {
-        return Err("--tenant and --namespace belong to `search` and `index list` only".to_owned());
+        return Err(
+            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only"
+                .to_owned(),
+        );
     }
     if (bucket.is_some()
         || prefix.is_some()
@@ -2052,8 +2125,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
-    if bucket_id.is_some() && !matches!(command, Command::IndexList { .. }) {
-        return Err("--bucket-id belongs to `index list` only".to_owned());
+    if bucket_id.is_some()
+        && !matches!(
+            command,
+            Command::IndexList { .. } | Command::BucketVersions { .. }
+        )
+    {
+        return Err("--bucket-id belongs to `index list` and `bucket versions` only".to_owned());
     }
     if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
         return Err("--subject and --key-file belong to `login` only".to_owned());
@@ -3166,6 +3244,7 @@ pub(crate) fn run_paced(
                     Command::MeShow => me_table(&body),
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
+                    Command::BucketVersions { .. } => versions_table(&body),
                     _ => None,
                 })
                 .flatten();

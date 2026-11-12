@@ -753,6 +753,25 @@ async fn route<S: AsyncRead + Unpin>(
             )
             .await
         }
+        // S4.2 C2: a bucket's version counts through the CP-019 broker, admitted as the index list but for
+        // s3:ListBucketVersions (SEAM-03 §3.7 count_bucket_versions)
+        "namespaces.buckets.version_counts.get" => {
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find_map(|(k, v)| (*k == name).then_some(*v))
+                    .unwrap_or_default()
+            };
+            let query = rq.target.split_once('?').map(|(_, q)| q);
+            super::version_counts::get(
+                param("namespace_id"),
+                param("bucket_id"),
+                query,
+                &session,
+                host,
+            )
+            .await
+        }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
