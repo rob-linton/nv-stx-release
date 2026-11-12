@@ -1473,7 +1473,7 @@ fn host_job(
         (Some(issued), Some(lease)) if issued == h => lease,
         _ => return Err(ExtError::HandleInvalid),
     };
-    // SEAM-16 §3.18: the coordinator's durable record answers; its refusal is the worker's EXT_LEASE_FENCED
+    // the coordinator's durable record answers (SEAM-16 §3.18); its refusal is the worker's EXT_LEASE_FENCED
     if method == METHOD_HEARTBEAT {
         lease.heartbeat()?;
     } else {
