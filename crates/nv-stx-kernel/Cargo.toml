@@ -105,7 +105,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-11", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24"]
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-11", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24", "SEAM-25"]
 layer          = "kernel"
 role           = "library"
 unsafe-policy  = "forbid"

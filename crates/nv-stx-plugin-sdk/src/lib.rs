@@ -28,15 +28,33 @@ pub const SEAM_VERSION: &str = "1.0";
 pub mod context;
 pub mod decision;
 pub mod host;
+pub mod options;
 pub mod prepublish;
+pub mod validate;
 
 pub use context::{CandidateContext, CommittedEvent, MetadataContext, PartContext, WindowContext};
 pub use host::{BindingKey, HostError, Level};
-pub use nv_stx_plugin_sdk_macros::hook;
+pub use nv_stx_plugin_sdk_macros::{callback, config, hook};
 pub use nv_stx_plugin_sdk_rt::HookEntry;
+pub use options::{Choice, OptionsPage, OptionsQuery};
 pub use prepublish::PrePublish;
+pub use validate::{Finding, ValidateQuery, ValidateVerdict};
 
 use decision::{Decision, Reason};
+
+/// A plugin's typed bucket-binding settings, declared with `#[config]` on a struct (SEAM-16 §3.13, §3.22.1). The
+/// macro implements it; authors never do.
+///
+/// [DESIGN] interim (WP-D1-08 task 2, slice C1): the declaration only. `nv-stx-plugin pack` writes [`Self::SCHEMA`]
+/// as the package's `bucket_binding` scope schema; delivering the bound values to the worker (`MetadataContext<T>`)
+/// is slice C2.
+pub trait Config {
+    /// The `bucket_binding` scope's JSON Schema, in the subset the agent admits (SEAM-16 V9), keys sorted.
+    const SCHEMA: &'static str;
+    /// The marker, length and schema `pack` finds in the built worker; not part of the author API.
+    #[doc(hidden)]
+    const EMBEDDED: &'static [u8];
+}
 
 /// The signature of a metadata gate.
 pub type HookFn = fn(&MetadataContext) -> Decision;
@@ -57,15 +75,34 @@ pub type InspectFn = fn(&WindowContext<'_>) -> Decision;
 /// `Decision::Continue` covers this part only, never the assembled object.
 pub type PartFn = fn(&PartContext) -> Decision;
 
+/// The signature of a `config.options` callback (WP-D2-02 task 3): `Ok` is one page of choices for the queried
+/// field; `Err` is a typed author error, which the broker reports as an unavailable resolver, never as an empty list.
+/// The query is all it sees: no host handle, so it cannot cause an effect (SEAM-16 INV-EXT-47).
+pub type OptionsFn = fn(&OptionsQuery) -> Result<OptionsPage, Reason>;
+
+/// The signature of a `config.validate` callback (WP-D2-02 task 3): `Ok` is the verdict on the candidate, valid or
+/// invalid with field-scoped findings; `Err` is a typed author error, which the broker reports as an unavailable
+/// validator, never as valid. The query is all it sees: no host handle, so it cannot cause an effect (SEAM-16
+/// INV-EXT-47).
+pub type ValidateFn = fn(&ValidateQuery) -> Result<ValidateVerdict, Reason>;
+
 /// Runs a worker with the given hooks; `plugin!` calls it from `main`.
 pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
     nv_stx_plugin_sdk_rt::main_with(hooks, entry)
 }
 
 /// Generates `fn main()` for a worker serving the listed `#[hook]` functions:
-/// `plugin!("entry-name", handler_a, handler_b);`.
+/// `plugin!("entry-name", handler_a, handler_b);`. A plugin with settings names its `#[config]` type first:
+/// `plugin!("entry-name", config = Settings, handler_a);`, which keeps the schema in the worker's bytes for
+/// `nv-stx-plugin pack` (never read at run time).
 #[macro_export]
 macro_rules! plugin {
+    ($entry:literal, config = $cfg:ty, $($handler:ident),+ $(,)?) => {
+        fn main() -> ::std::process::ExitCode {
+            ::core::hint::black_box(<$cfg as $crate::Config>::EMBEDDED);
+            $crate::run($entry, &[$($handler::ENTRY),+])
+        }
+    };
     ($entry:literal, $($handler:ident),+ $(,)?) => {
         fn main() -> ::std::process::ExitCode {
             $crate::run($entry, &[$($handler::ENTRY),+])
@@ -73,18 +110,18 @@ macro_rules! plugin {
     };
 }
 
-/// Used by the code `#[hook]` generates; not part of the author API.
+/// Used by the code `#[hook]` and `#[callback]` generate; not part of the author API.
 #[doc(hidden)]
 pub mod __private {
     use crate::{
         CandidateContext, CandidateFn, CommittedEvent, EventFn, HookFn, InspectFn, MetadataContext,
-        PartContext, PartFn, WindowContext,
+        OptionsFn, OptionsQuery, PartContext, PartFn, ValidateFn, ValidateQuery, WindowContext,
     };
     pub use nv_stx_plugin_sdk_rt::Handler;
     pub use nv_stx_plugin_sdk_rt::proto::hook_result::Result as WireResult;
     pub use nv_stx_plugin_sdk_rt::proto::{
-        CandidateInput, CommittedInput, Decision as WireDecision, InspectInput, MetadataInput,
-        PartInput, StreamWindow, WorkerError,
+        CandidateInput, CommittedInput, ConfigCallbackRequest, Decision as WireDecision,
+        InspectInput, MetadataInput, PartInput, StreamWindow, WorkerError,
     };
 
     /// Runs the typed `multipart.part-ready` gate `f` on one part and returns the wire decision. The parameter type
@@ -102,6 +139,34 @@ pub mod __private {
         f: InspectFn,
     ) -> WireDecision {
         f(&WindowContext::from_input(input, window, bytes)).to_proto()
+    }
+
+    /// Runs the typed `config.options` callback `f` on the broker's query: `Ok` becomes its checked wire page (a page
+    /// outside the SDK bounds becomes a typed error), `Err` a typed author error carrying the reason. The parameter
+    /// type pins the callback signature, as for [`dispatch`].
+    pub fn dispatch_options(input: &ConfigCallbackRequest, f: OptionsFn) -> WireResult {
+        let query = OptionsQuery::from_wire(input);
+        match f(&query) {
+            Ok(page) => page.to_wire(&query),
+            Err(r) => WireResult::Error(WorkerError {
+                code: String::new(),
+                detail: r.as_str().to_owned(),
+            }),
+        }
+    }
+
+    /// Runs the typed `config.validate` callback `f` on the broker's query: `Ok` becomes its checked wire verdict,
+    /// stated explicitly (a verdict outside the SDK bounds becomes a typed error), `Err` a typed author error carrying
+    /// the reason. The parameter type pins the callback signature, as for [`dispatch`].
+    pub fn dispatch_validate(input: &ConfigCallbackRequest, f: ValidateFn) -> WireResult {
+        let query = ValidateQuery::from_wire(input);
+        match f(&query) {
+            Ok(verdict) => verdict.to_wire(),
+            Err(r) => WireResult::Error(WorkerError {
+                code: String::new(),
+                detail: r.as_str().to_owned(),
+            }),
+        }
     }
 
     /// Runs the typed `object.pre-publish` gate `f` on a candidate input: `Ok` becomes its checked wire answer (a
@@ -137,9 +202,10 @@ pub mod __private {
 /// What plugin authors import.
 pub mod prelude {
     pub use crate::decision::{Code, Decision, Reason};
-    pub use crate::hook;
     pub use crate::{
-        BindingKey, CandidateContext, CommittedEvent, HookEntry, HostError, Level, MetadataContext,
-        PartContext, PrePublish, WindowContext,
+        BindingKey, CandidateContext, Choice, CommittedEvent, Finding, HookEntry, HostError, Level,
+        MetadataContext, OptionsPage, OptionsQuery, PartContext, PrePublish, ValidateQuery,
+        ValidateVerdict, WindowContext,
     };
+    pub use crate::{Config, callback, config, hook};
 }

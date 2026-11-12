@@ -489,12 +489,24 @@ impl core::fmt::Debug for HeldSnapshot {
     }
 }
 
+/// S6 B1: the shape of a PUT Dispatch view's lease entry (keyed under its BucketRecord key): a tag no GET shape starts
+/// with (a GET's begins with its guard length, a `u32` far below `0xFF00_0000`), then the carried set's canonical bytes,
+/// so an entry answers only a view of that bucket under exactly that guard set.
+pub(crate) fn put_view_shape(guards: &PolicyGuardSet) -> Vec<u8> {
+    use nv_stx_types::canon::Cbe as _;
+    let mut s = b"\xFFput-view".to_vec();
+    s.extend_from_slice(&guards.to_cbe_vec());
+    s
+}
+
 /// [`read_exec_facts`] over `authority`, also returning the snapshot it read at for the request's object reads.
 ///
 /// `guards` (a request with no `object`, a PutObject): the carried guard set [`HeldSnapshot::guards_current`] re-reads
 /// next, fetched in the view's own batch rounds (the PUT twin of S6.11's [`ObjectPrime::guards`]), so that re-read is
 /// answered from the snapshot's cache with no round of its own. A cache only: the same snapshot, the same `read_guard`
 /// check and answer. Ignored when `object` is given (its own `guards` field) and for a scope with no stand-in.
+/// S6 B1: with read leases on, a view with a carried set and no object is answered from a live entry of that bucket
+/// and set (no TSO, no TiKV read), and a view read from TiKV populates one ([`put_view_shape`]).
 ///
 /// # Errors
 /// As [`read_exec_facts`].
@@ -529,6 +541,20 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
                 (l, head.map(|h| entry_key(&h, o.shape)))
             })
         }
+        // S6 B1, the PUT's Dispatch view (x86 profile, 10 Nov: a one-sync PUT read TiKV twice before its publication,
+        // this view and the permit's): the view of a bucket under a carried guard set is answered from a live entry
+        // like a GET's. SEAM-14 INV-AUZ-29: the lease is a validated cache, never an unvalidated one: every writer of
+        // a leased record (bucket, policy stripe, credential) revokes it in its own commit and waits out this node
+        // before it answers, so a guard decision read here never outlives a write it does not show
+        (true, Some(b), None) => match (authority.read_leases(), guards) {
+            (Some(l), Some(g)) => Some((
+                l,
+                BucketRecordKey { bucket: b }
+                    .encode_in(scope)
+                    .map(|k| entry_key(&k, &put_view_shape(g))),
+            )),
+            _ => None,
+        },
         _ => None,
     };
     let lease = match lease {
@@ -567,7 +593,7 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
             prime_object_read(&mut raw, scope, b, o.key, o.generation, &guard_keys, extra).await?;
             if let Some(h) = o.hints {
                 // S6 B1: only a GET that carries its own served flag can have its reads cached
-                let lease = lease.and_then(|(l, k)| o.served.map(|s| (l, k, s)));
+                let lease = lease.clone().and_then(|(l, k)| o.served.map(|s| (l, k, s)));
                 remember_reads(&mut raw, h, head_key, lease);
             }
         }
@@ -580,7 +606,28 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
             prime_view(&mut raw, scope, bucket_key, has_ns, &guard_keys).await?;
         }
     }
+    // S6 B1, the PUT's Dispatch view: its reads (this snapshot's, the guard re-read's included, delivered when the held
+    // snapshot drops) populate its entry, only once the view itself was read (the GET's rule: a failed read caches
+    // nothing)
+    let served: Option<crate::read_lease::Served> = match (&lease, object) {
+        (Some((l, k)), None) => {
+            let served = crate::read_lease::Served::default();
+            let (l, k, s) = (Arc::clone(l), k.clone(), Arc::clone(&served));
+            raw.record_reads(
+                HINT_MAX_KEYS,
+                Box::new(move |reads| match reads {
+                    Some(reads) => l.want(k, reads, s),
+                    None => l.note(crate::read_lease::Stat::LogDropped),
+                }),
+            );
+            Some(served)
+        }
+        _ => None,
+    };
     let facts = facts_in(&mut raw, stand_ins, scope, bucket).await?;
+    if let Some(s) = served {
+        s.store(true, std::sync::atomic::Ordering::Release);
+    }
     Ok((facts, HeldSnapshot { raw, ts, opened }))
 }
 

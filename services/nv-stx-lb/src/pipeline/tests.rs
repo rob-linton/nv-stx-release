@@ -269,6 +269,7 @@ fn pipeline_clocked(
         meta: MetaClient::new(client),
         policy_cache: authz::PolicyCache::default(),
         bucket_hints: authz::BucketHints::default(),
+        holder_hints: super::holder_hint::HolderHints::default(),
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
@@ -10408,6 +10409,13 @@ const SERVED_BYTES: &[u8; 5] = b"hello";
 /// target names, or a fixed one for an unresolved read, the plan's length and ETag), one inline window of
 /// [`SERVED_BYTES`] and `StreamEnd`; the RESPONSE is `Completed(ReadDone)`. Everything else goes to `d`.
 fn get_serving_script(s: &StorageId, d: &Arc<Double>) -> Script {
+    get_serving_script_moving(s, d, None)
+}
+
+/// [`get_serving_script`], except that the read `Dispatch` numbered `moved` (0-based), when set, is refused before
+/// `Accepted` as a node holding none of the version's records refuses it: SEAM-08 `SOURCE_MOVED`, `ERR_NOT_AVAILABLE`
+/// (E4 (a), storage's `GetError::NotLocal`).
+fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize>) -> Script {
     use nv_stx_rpc::proto::{self, exec as px};
     use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
     use prost::Message as _;
@@ -10427,10 +10435,16 @@ fn get_serving_script(s: &StorageId, d: &Arc<Double>) -> Script {
         };
         (e, read)
     };
+    let event_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answer_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     sc.events = Some(Arc::new(move |m| {
         let (e, Some(read)) = read_of(m) else {
             return Vec::new();
         };
+        let n = event_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if moved == Some(n) {
+            return Vec::new();
+        }
         let generation = if read.generation.is_empty() {
             vec![0x5A; 16]
         } else {
@@ -10480,6 +10494,21 @@ fn get_serving_script(s: &StorageId, d: &Arc<Double>) -> Script {
                 return d.respond(m.method, &m.namespace, &m.body);
             }
             assert!(read.is_some(), "harness: only a read Dispatch is served");
+            let n = answer_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if moved == Some(n) {
+                return proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::SourceMoved.to_wire(),
+                    error: Some(
+                        NvStxError::builder(err::ERR_NOT_AVAILABLE)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec();
+            }
             proto::ResponseEnvelope {
                 status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
                 error: None,
@@ -10630,6 +10659,253 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
         String::from_utf8_lossy(&written)
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
+/// E4 (a), the lb's per-key holder hint on a multi-target pool (the XO's pick of 10 November 2026). Three GETs of one key,
+/// on a pool whose one session sits at target 1 of 2 (so the lb routes as on a two-node bed), its storage the golden
+/// plan's holder:
+/// - the first GET has no hint: one C2 `ResolveRead`, routed to the plan's holder, served, and the hint written;
+/// - DENY (a stale hint): the second GET goes to the hinted node on the B3 path, which refuses it `SOURCE_MOVED` before
+///   `Accepted` (the key's records moved to another node); the hint is dropped and the GET routed by `ResolveRead`,
+///   and the answer is `200` with the version's bytes, never a 404, a 5xx or another version's bytes;
+/// - PRESERVE: the third GET takes the re-written hint: served with no `ResolveRead` at all.
+#[test]
+fn e4_a_stale_holder_hint_falls_back_to_resolve_read_and_serves_the_right_bytes() {
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-holder-hint");
+    // the second read Dispatch (index 1) is the stale hint's
+    let sc = get_serving_script_moving(&storage, &d, Some(1));
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            assert!(
+                p.exec.as_ref().is_some_and(|x| x.targets() == 2),
+                "harness: two targets"
+            );
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a,
+                    conn.into_inner().1,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                ));
+            }
+            out
+        });
+    for (i, (a, written, _)) in out.iter().enumerate() {
+        assert_eq!(a.response.status, 200, "GET {i}: {:?}", a.code.name());
+        assert!(
+            written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "GET {i}: the version's bytes on the connection"
+        );
+    }
+    let resolves: Vec<usize> = out.iter().map(|(_, _, r)| *r).collect();
+    assert_eq!(
+        resolves,
+        [1, 2, 2],
+        "ResolveRead: the first GET, the stale hint's fallback, none for the re-hinted third"
+    );
+}
+
+/// E4 (a) seeded at the write (run 6): a hint a PutObject seeded is used, and when it is stale it falls back as any hint.
+/// A first GET writes the key's slot; the hint is then re-seeded as a 2xx PutObject on a node with no session here would
+/// seed it (the key "moved" to a node this lb cannot reach), and as a 2xx PutObject on the pool's own node would:
+/// - DENY (stale, unreachable node): the GET drops the seeded hint and is routed by `ResolveRead`, `200` with the
+///   version's bytes, never a 503 or 404;
+/// - DENY (stale, refused): the re-seeded node refuses the read `SOURCE_MOVED` before `Accepted`; the GET falls back to
+///   `ResolveRead` and serves the right bytes;
+/// - PRESERVE: the seed itself is taken (a fresh seed on the holder serves with no `ResolveRead`).
+#[test]
+fn e4_a_a_stale_put_seeded_hint_falls_back_and_serves_the_right_bytes() {
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-seeded-hint");
+    // read Dispatches: 0 the first GET, 1 the unreachable seed's fallback, 2 the refused seed (moved), 3 its fallback,
+    // 4 the fresh seed's GET
+    let sc = get_serving_script_moving(&storage, &d, Some(2));
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let elsewhere = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0xE4; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(1).unwrap(),
+    };
+    assert_ne!(elsewhere, holder, "harness: another node");
+    let stored = Ok(super::relay::Relayed::Response(
+        nv_stx_s3::adapter::S3Response {
+            status: 200,
+            headers: Vec::new(),
+            meta_headers: Vec::new(),
+            body: Vec::new(),
+        },
+    ));
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            let mut out = Vec::new();
+            for seed in [None, Some(elsewhere), Some(holder), Some(holder)] {
+                if let Some(node) = seed {
+                    let slots = p.holder_hints.slots();
+                    assert_eq!(slots.len(), 1, "harness: one key's slot");
+                    p.holder_hints.seed_put(slots[0], node, &stored);
+                }
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a,
+                    conn.into_inner().1,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                ));
+            }
+            out
+        });
+    for (i, (a, written, _)) in out.iter().enumerate() {
+        assert_eq!(a.response.status, 200, "GET {i}: {:?}", a.code.name());
+        assert!(
+            written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "GET {i}: the version's bytes on the connection"
+        );
+    }
+    let resolves: Vec<usize> = out.iter().map(|(_, _, r)| *r).collect();
+    assert_eq!(
+        resolves,
+        [1, 2, 3, 3],
+        "ResolveRead: the first GET, both stale seeds' fallbacks, none for the fresh seed"
+    );
+}
+
+/// E4 (a) tenancy (#1957 review M1): a holder hint is keyed by the request's authorized scope (tenant, namespace) and
+/// decided bucket, through the lb's own GET path (`relay_pooled`). Every hint below names the pool's own node, so a hint
+/// that were taken would serve with no `ResolveRead`:
+/// - DENY: hints for the same key under another tenant, another namespace and another bucket are never taken; the GET
+///   pays its `ResolveRead`, and the hint it writes is the request's own scope's slot;
+/// - ALLOW: a hint written under the request's own tenant, namespace and bucket is taken: served with no `ResolveRead`.
+#[test]
+fn e4_a_a_hint_under_another_tenant_namespace_or_bucket_is_never_taken() {
+    use super::holder_hint::slot;
+    use nv_stx_types::scope::NamespaceScope;
+    let scope = |t: [u8; 16], n: [u8; 16]| NamespaceScope {
+        tenant: TenantId::from_bytes(t).unwrap(),
+        namespace: NamespaceId::from_bytes(n).unwrap(),
+    };
+    let bucket = |name: &[u8]| {
+        nv_stx_types::id::BucketId::from_bytes(crate::pipeline::double::bucket_id(&A, name))
+            .unwrap()
+    };
+    let own = slot(&scope(T, A), &bucket(b"own"), b"k");
+    let foreign = [
+        slot(&scope([0x12; 16], A), &bucket(b"own"), b"k"),
+        slot(&scope(T, B), &bucket(b"own"), b"k"),
+        slot(&scope(T, A), &bucket(b"other"), b"k"),
+    ];
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-hint-scope");
+    let sc = get_serving_script_moving(&storage, &d, None);
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            let mut out = Vec::new();
+            for own_hinted in [false, true] {
+                // the own slot is cleared first, so it cannot drop a foreign hint that were the same slot
+                p.holder_hints.forget(&own);
+                for s in foreign {
+                    p.holder_hints.put(s, holder);
+                }
+                if own_hinted {
+                    p.holder_hints.put(own, holder);
+                }
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a.response.status,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                    p.holder_hints.get(&own),
+                ));
+            }
+            out
+        });
+    let (status, resolves, written) = out[0];
+    assert_eq!(status, 200);
+    assert_eq!(
+        resolves, 1,
+        "DENY: no hint of another tenant, namespace or bucket was taken"
+    );
+    assert_eq!(
+        written,
+        Some(holder),
+        "the GET's own hint is its authorized scope's slot"
+    );
+    let (status, resolves, _) = out[1];
+    assert_eq!(status, 200);
+    assert_eq!(
+        resolves, 1,
+        "ALLOW: the own tenant, namespace and bucket's hint was taken"
+    );
 }
 
 /// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to

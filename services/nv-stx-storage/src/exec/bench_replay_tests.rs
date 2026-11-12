@@ -64,6 +64,9 @@ use super::bench_replay::{
     Replayed, Settled, decide, replay_namespace, settle_until_clear,
 };
 
+// MASTER_PLAN S6.25: exactly one object.committed event and one job per acked one-sync PUT, over the real publication
+mod committed_once;
+
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
     b[15] = n;
@@ -1184,6 +1187,7 @@ impl Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            outbox_events: 1,
             versioned: false,
             unversioned: false,
         })
@@ -2243,6 +2247,11 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     assert_eq!(n.published, 1);
 }
 
+// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; the
+// metering switch is a bed key (`[billing]`, `bed-config-source` only), so these run in the bed's builds, as before
+#[cfg(feature = "bed-config-source")]
+mod metering;
+
 // SEAM-13 INV-ID-09: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the answer
 // a recovery view's `admission` takes (INV-ID-10 feed, INV-ID-56 no feed). Each DENY is paired with an ALLOW.
 
@@ -2673,6 +2682,7 @@ impl super::put::Publish for Heads {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            outbox_events: 1,
             versioned: false,
             unversioned: false,
         })

@@ -97,11 +97,26 @@ message RotateKeyBody {
 }
 
 // Op 0x0228 ListKeys / GetKey (§3.19 op table: namespace scope, `namespace.key-admin`, read-only, no state change).
-// This version carries GetKey only: one lineage of the request's namespace. Another namespace's lineage answers as an
-// unknown one (AUZ_NOT_FOUND). The answer is GetKeyAnswer in KmsAdminResult.body.
+// sub_op 0 (absent) GetKey: one lineage of the request's namespace; another namespace's lineage answers as an unknown
+// one (AUZ_NOT_FOUND); the answer is GetKeyAnswer. sub_op 1 ListKeys: the request's namespace's lineages after the
+// cursor key_id (absent: from the first) in KeyId byte order, never another namespace's; the answer is ListKeysAnswer.
+// Either answer is in KmsAdminResult.body.
 message GetKeyBody {
-  bytes key_id = 1;                       // 16-byte KeyId of the lineage, non-zero
-  uint64 after_version = 2;               // list the versions above this one (0: from the first)
+  bytes key_id = 1;                       // GetKey: 16-byte KeyId of the lineage, non-zero; ListKeys: the cursor or absent
+  uint64 after_version = 2;               // GetKey: list the versions above this one (0: from the first); ListKeys: absent
+  uint32 sub_op = 3;                      // 0 GetKey, 1 ListKeys; anything else is refused
+}
+
+message KeySummary {
+  bytes key_id = 1;                       // 16-byte KeyId
+  uint64 current_active = 2;              // the one Active version, absent (0) when none
+  uint64 next_version = 3;                // the next version the lineage creates
+}
+
+// Lineage IDs and version counters only: no material, wrap or provider reference.
+message ListKeysAnswer {
+  repeated KeySummary keys = 1;           // after the cursor, KeyId byte order, at most 64
+  bool more = 2;                          // more follow: ask again with the last key_id as the cursor
 }
 
 message KeyVersionInfo {

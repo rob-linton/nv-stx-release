@@ -12,7 +12,10 @@
 //!
 //! It reads no clock (rule 8: the system realtime clock is never a source).
 
-use super::{TimeState, TimeUnavailable};
+use nv_stx_types::id::NodeId;
+
+use super::qualify::{Qualifier, SourceSample, TimePolicyParams};
+use super::{TimeState, TimeUnavailable, UnixMillis};
 use crate::time::QualifiedNow;
 
 /// The §3.15.2 `sources[].kind` registry (closed, OD-LK-08 closed 0.4).
@@ -68,6 +71,7 @@ pub struct Evaluator {
     admitted: Vec<TimeSource>,
     refused: Vec<(TimeSource, SourceRefusal)>,
     policy_loaded: bool,
+    qualifier: Option<Qualifier>,
 }
 
 impl Evaluator {
@@ -93,7 +97,76 @@ impl Evaluator {
             admitted,
             refused,
             policy_loaded: sources.is_some(),
+            qualifier: None,
         }
+    }
+
+    /// The qualifying evaluator (§3.15.4; T2a of the TrustedTime design note): `nts` counts, because the NTS client is
+    /// qualified (CT-LK-45: the RFC 8915 client of [`super::nts`], its loopback DENY/ALLOW scenarios and the
+    /// public-operator run `ct-lk-45-public-nts-x86-builder-20261110`); the development test clock keeps the
+    /// [`Self::new`] rule. Samples arrive through [`Self::observe`]; [`Self::now_at`] qualifies.
+    ///
+    /// `min_agreeing_sources` below 2 counts as 2 unless the development-mode epoch is active (§3.15.2: 1 is allowed
+    /// only in single-node development), so a production node never qualifies on one source.
+    #[must_use]
+    pub fn qualifying(
+        sources: &[TimeSource],
+        mut params: TimePolicyParams,
+        development_epoch_active: bool,
+        node: NodeId,
+        hwm_lower: Option<UnixMillis>,
+    ) -> Self {
+        let (mut admitted, mut refused) = (Vec::new(), Vec::new());
+        for s in sources {
+            match s.kind {
+                SourceKind::Nts => admitted.push(s.clone()),
+                SourceKind::DevelopmentTestClock if development_epoch_active => {
+                    admitted.push(s.clone())
+                }
+                SourceKind::DevelopmentTestClock => {
+                    refused.push((s.clone(), SourceRefusal::TestClockOutsideDevelopment));
+                }
+            }
+        }
+        if !development_epoch_active {
+            params.min_agreeing_sources = params.min_agreeing_sources.max(2);
+        }
+        let qualifier = Qualifier::new(params, node, admitted.len(), hwm_lower);
+        Self {
+            admitted,
+            refused,
+            policy_loaded: true,
+            qualifier: Some(qualifier),
+        }
+    }
+
+    /// Records the latest sample of the admitted source `source_id` (§3.15.4 step 1). `false` for a source that is
+    /// not admitted, an inverted interval, or a reporting-mode evaluator.
+    pub fn observe(&mut self, source_id: &str, sample: SourceSample) -> bool {
+        let Some(i) = self.admitted.iter().position(|s| s.id == source_id) else {
+            return false;
+        };
+        self.qualifier
+            .as_mut()
+            .is_some_and(|q| q.observe(i, sample))
+    }
+
+    /// `TrustedTime::now()` at boottime `now_ns`: the qualifying evaluator's result, or [`Self::now`]'s refusal in
+    /// reporting mode.
+    ///
+    /// # Errors
+    /// [`TimeUnavailable`] with the §3.15.3 state.
+    pub fn now_at(&mut self, now_ns: u64) -> Result<QualifiedNow, TimeUnavailable> {
+        match self.qualifier.as_mut() {
+            Some(q) if !self.admitted.is_empty() => q.evaluate(now_ns),
+            _ => self.now(),
+        }
+    }
+
+    /// The qualification state, for the frontier writes of step 9 ([`Qualifier::frontier_due`]); `None` in
+    /// reporting mode.
+    pub fn qualifier_mut(&mut self) -> Option<&mut Qualifier> {
+        self.qualifier.as_mut()
     }
 
     /// The §3.15.3 state: `Unqualified` with no admitted source, else `Qualifying` (no sampler yet).
@@ -227,5 +300,76 @@ mod tests {
             assert_eq!(e.state(), TimeState::Unqualified);
             assert_eq!(e.refused()[0].1, SourceRefusal::NtsNotQualified);
         }
+    }
+
+    fn sample(boot_s: u64, mid_ms: i64, half_ms: i64) -> SourceSample {
+        SourceSample {
+            boottime_ns: boot_s * 1_000_000_000,
+            lower_unix_ns: (mid_ms - half_ms) * 1_000_000,
+            upper_unix_ns: (mid_ms + half_ms) * 1_000_000,
+        }
+    }
+
+    fn params(min: u8) -> TimePolicyParams {
+        let mut p =
+            TimePolicyParams::defaults(nv_stx_types::generation::TimePolicyGeneration::FIRST);
+        p.min_agreeing_sources = min;
+        p
+    }
+
+    /// CT-LK-45 ALLOW (T2a): the qualifying evaluator admits `nts` and qualifies on two agreeing NTS sources.
+    #[test]
+    fn the_qualifying_evaluator_admits_nts_and_qualifies_on_two() {
+        let node = NodeId::from_bytes([3; 16]).unwrap();
+        let srcs = [
+            src("cloudflare", SourceKind::Nts),
+            src("netnod", SourceKind::Nts),
+        ];
+        let mut e = Evaluator::qualifying(&srcs, params(2), false, node, None);
+        assert_eq!(e.admitted().len(), 2);
+        assert!(e.refused().is_empty());
+        assert_eq!(
+            e.now_at(5_000_000_000).unwrap_err().state,
+            TimeState::Qualifying
+        );
+        assert!(e.observe("cloudflare", sample(5, 1_794_268_800_000, 3)));
+        assert!(e.observe("netnod", sample(5, 1_794_268_800_002, 180)));
+        assert!(!e.observe("unknown", sample(5, 1_794_268_800_000, 3)));
+        let now = e.now_at(5_000_000_000).unwrap();
+        assert_eq!(
+            (now.lower().as_millis(), now.upper().as_millis()),
+            (1_794_268_799_997, 1_794_268_800_003)
+        );
+        assert!(
+            e.qualifier_mut()
+                .unwrap()
+                .frontier_due(5_000_000_000)
+                .is_some()
+        );
+    }
+
+    /// DENY: outside development one source never qualifies, whatever the policy says (min raised to 2); the
+    /// reporting-mode evaluator never qualifies either.
+    #[test]
+    fn one_source_never_qualifies_a_production_node() {
+        let node = NodeId::from_bytes([3; 16]).unwrap();
+        let mut e =
+            Evaluator::qualifying(&[src("n1", SourceKind::Nts)], params(1), false, node, None);
+        e.observe("n1", sample(5, 1_794_268_800_000, 3));
+        assert_eq!(
+            e.now_at(5_000_000_000).unwrap_err().state,
+            TimeState::Qualifying
+        );
+        // single-node development may use 1
+        let mut d =
+            Evaluator::qualifying(&[src("n1", SourceKind::Nts)], params(1), true, node, None);
+        d.observe("n1", sample(5, 1_794_268_800_000, 3));
+        d.now_at(5_000_000_000).unwrap();
+        let mut r = Evaluator::new(Some(&[src("n1", SourceKind::Nts)]), false);
+        assert!(!r.observe("n1", sample(5, 1_794_268_800_000, 3)));
+        assert_eq!(
+            r.now_at(5_000_000_000).unwrap_err().state,
+            TimeState::Unqualified
+        );
     }
 }
