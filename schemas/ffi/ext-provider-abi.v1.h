@@ -65,6 +65,39 @@ typedef struct nvstx_provider_api_v1 {
 nvstx_status_t nvstx_provider_query_v1(uint32_t major, uint32_t minor, nvstx_provider_api_v1_t *out,
                                        uint64_t out_size);
 
+/* The contract family nv-stx.ec.v1 (S4.12; the XO's ruling of 12 November 2026 under OD-EXT-03 interim (b)): erasure
+ * coding (CP-012) over the host's lent buffers, version 1.0. Its completion record is the 16-byte record of uint64_t
+ * op_id, nvstx_status_t status and uint32_t out_len, one per accepted batch. A batch's first input is one
+ * nvstx_provider_ec_req_v1_t; every other buffer of the batch is one fragment of exactly fragment_len bytes.
+ *   QUERY        inputs: the request alone (k, m, present, fragment_len, coding_scheme and coding_matrix_version
+ *                zero); outputs: one buffer of at least 4 bytes, which receives the provider's coding_scheme and
+ *                coding_matrix_version as two little-endian uint16_t (out_len 4).
+ *   ENCODE       inputs: the request, then the k data fragments in order; outputs: the m parity fragments in order
+ *                (out_len m * fragment_len).
+ *   RECONSTRUCT  inputs: the request, then the fragments whose bit is set in present (bit i is fragment i: data
+ *                0..k-1, parity k..k+m-1), ascending, at least k of them; outputs: the k data fragments, rebuilt
+ *                (out_len k * fragment_len).
+ * k and m are at least 1 and k + m at most 64. For ENCODE and RECONSTRUCT the request names the coding_scheme and
+ * coding_matrix_version (SEAM-04 §3.12) the host expects, and a provider that computes another refuses the batch with
+ * NVSTX_E_UNSUPPORTED. A malformed request (a size, version, unknown required flag, non-zero reserved byte, count or
+ * length the op does not take) is refused with NVSTX_E_INVALID_ARGUMENT; a refused batch holds no buffer. */
+#define NVSTX_PROVIDER_EC_FAMILY "nv-stx.ec.v1"
+#define NVSTX_PROVIDER_EC_OP_QUERY 1u
+#define NVSTX_PROVIDER_EC_OP_ENCODE 2u
+#define NVSTX_PROVIDER_EC_OP_RECONSTRUCT 3u
+
+typedef struct nvstx_provider_ec_req_v1 {
+  nvstx_hdr_t hdr;                    /*  0 struct_size 48, struct_version 1, required_flags 0 */
+  uint32_t    op;                     /* 16 NVSTX_PROVIDER_EC_OP_* */
+  uint16_t    coding_scheme;          /* 20 */
+  uint16_t    coding_matrix_version;  /* 22 */
+  uint8_t     k;                      /* 24 */
+  uint8_t     m;                      /* 25 */
+  uint8_t     reserved0[6];           /* 26 zero */
+  uint64_t    present;                /* 32 RECONSTRUCT only, else zero */
+  uint64_t    fragment_len;           /* 40 zero for QUERY */
+} nvstx_provider_ec_req_v1_t;
+
 NVSTX_STATIC_ASSERT(sizeof(nvstx_provider_ctx_t) == 16, "nvstx_provider_ctx_t is 16 bytes");
 NVSTX_STATIC_ASSERT(sizeof(nvstx_provider_buf_t) == 24, "nvstx_provider_buf_t is 24 bytes");
 NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, family) == 16, "family at 16");
@@ -72,6 +105,9 @@ NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, reserved1) == 88, "reserve
 NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, describe) == 120, "describe at 120");
 NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_api_v1_t, fini) == 160, "fini at 160");
 NVSTX_STATIC_ASSERT(sizeof(nvstx_provider_api_v1_t) == 168, "nvstx_provider_api_v1_t is 168 bytes");
+NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_ec_req_v1_t, op) == 16, "op at 16");
+NVSTX_STATIC_ASSERT(offsetof(nvstx_provider_ec_req_v1_t, present) == 32, "present at 32");
+NVSTX_STATIC_ASSERT(sizeof(nvstx_provider_ec_req_v1_t) == 48, "nvstx_provider_ec_req_v1_t is 48 bytes");
 
 #ifdef __cplusplus
 }

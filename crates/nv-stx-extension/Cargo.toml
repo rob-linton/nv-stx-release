@@ -10,8 +10,9 @@ publish.workspace = true
 gate = []
 full = ["gate"]
 # Provisional (SEAM-16 0.19, SEAM-01 0.47; WP-M0-15 F46): the `providers::cabi` loader of the provider C ABI v1 for
-# the CT-EXT-46 cdylib-vs-static prototype. No service enables it, and check-layers refuses an artifact that does
-# (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
+# the CT-EXT-46 cdylib-vs-static prototype. OD-WS-04 / OD-EXT-03 are not decided, so check-layers refuses every artifact
+# feature that enables it (CT-EXT-95) but the one allow-listed pair (S4.12; the XO's ruling of 12 November 2026 under
+# OD-EXT-03 interim (b)): nv-stx-storage's `data-path`, loading only the family `nv-stx.ec.v1` through `providers::ec`.
 cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:nv-stx-errors"]
 # `sandbox::local_dev` and `SpawnPlan::local_dev` (SEAM-16 §3.21 "Local development launch"; local development, never
 # isolation evidence): only nv-stx-plugin enables it, for `dev --invoke` and `dev --serve` (the provider side of

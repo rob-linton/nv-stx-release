@@ -74,6 +74,16 @@ static const nvstx_layout_entry_t provider_layout[] = {
     NVSTX_OFF(nvstx_provider_api_v1_t, poll),
     NVSTX_OFF(nvstx_provider_api_v1_t, cancel),
     NVSTX_OFF(nvstx_provider_api_v1_t, fini),
+    NVSTX_SZ(nvstx_provider_ec_req_v1_t),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, hdr),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, op),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, coding_scheme),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, coding_matrix_version),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, k),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, m),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, reserved0),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, present),
+    NVSTX_OFF(nvstx_provider_ec_req_v1_t, fragment_len),
 };
 
 const nvstx_layout_entry_t *nvstx_provider_layout_c11(uint32_t *n);

@@ -26,6 +26,16 @@
     "nvstx_provider_api_v1_t.submit_batch": 136,
     "nvstx_provider_api_v1_t.poll": 144,
     "nvstx_provider_api_v1_t.cancel": 152,
-    "nvstx_provider_api_v1_t.fini": 160
+    "nvstx_provider_api_v1_t.fini": 160,
+    "nvstx_provider_ec_req_v1_t.sizeof": 48,
+    "nvstx_provider_ec_req_v1_t.hdr": 0,
+    "nvstx_provider_ec_req_v1_t.op": 16,
+    "nvstx_provider_ec_req_v1_t.coding_scheme": 20,
+    "nvstx_provider_ec_req_v1_t.coding_matrix_version": 22,
+    "nvstx_provider_ec_req_v1_t.k": 24,
+    "nvstx_provider_ec_req_v1_t.m": 25,
+    "nvstx_provider_ec_req_v1_t.reserved0": 26,
+    "nvstx_provider_ec_req_v1_t.present": 32,
+    "nvstx_provider_ec_req_v1_t.fragment_len": 40
   }
 }
