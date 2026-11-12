@@ -70,7 +70,17 @@ pub(crate) fn stand_ins(
         return ProductStandIns::None;
     };
     match load(cfg, bundle) {
-        Ok(catalog) => ProductStandIns::Catalog(Arc::new(catalog)),
+        Ok(catalog) => {
+            // S1.23 run 9 DIAGNOSIS (scratch, never pushed): the catalog this start serves
+            tracing::warn!(
+                diag = "s123-run9",
+                generation = ?catalog.generation(),
+                endpoints = ?catalog.endpoints(),
+                assignments = ?catalog.assignments(),
+                "storage: metadata catalog loaded"
+            );
+            ProductStandIns::Catalog(Arc::new(catalog))
+        }
         Err(e) => {
             // SEAM-03 INV-MD-61: a refused catalog holds no stand-in; the rule and the key only, never a file value
             tracing::error!(

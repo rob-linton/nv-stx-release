@@ -771,22 +771,49 @@ where
         // SEAM-03 INV-MD-34: the fixed shape is checked before any lookup
         let req = wire::decode_lookup_credential(request)
             .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        // S1.23 run 9 DIAGNOSIS (scratch, never pushed): what storage received and which check answers
+        tracing::warn!(
+            diag = "s123-run9",
+            peer = ?peer,
+            endpoint = %req.endpoint,
+            endpoint_generation = ?req.endpoint_generation,
+            "storage: C2 LookupCredential received"
+        );
         // SEAM-14 INV-AUZ-19: only nv-stx-lb receives date-scoped signing keys; checked before any lookup
         if peer.role != ServiceRole::Lb {
+            tracing::warn!(
+                diag = "s123-run9",
+                branch = "role",
+                "storage: LookupCredential refused"
+            );
             return Err(not_assigned());
         }
         // SEAM-14 INV-AUZ-18: the credential is looked up only under the namespace of the named endpoint at its
         // current generation; an unknown endpoint and a stale generation answer like an unassigned one
-        let scope = self
+        let Some(scope) = self
             .ports
             .endpoints
             .namespace_of(&req.endpoint, req.endpoint_generation)
-            .ok_or_else(not_assigned)?;
+        else {
+            tracing::warn!(
+                diag = "s123-run9",
+                branch = "endpoint",
+                "storage: LookupCredential refused"
+            );
+            return Err(not_assigned());
+        };
         // SEAM-03 INV-MD-61 OD-MD-29: a namespace-scoped request needs the LB member's ServiceAssignment for that
         // namespace
         if !self.ports.assignments.is_assigned(peer, &scope) {
+            tracing::warn!(
+                diag = "s123-run9",
+                branch = "assignment",
+                scope = ?scope,
+                "storage: LookupCredential refused"
+            );
             return Err(not_assigned());
         }
+        tracing::warn!(diag = "s123-run9", branch = "passed", scope = ?scope, "storage: LookupCredential admitted");
         // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28, the host gate of derive's step 3a, option (r2)) no s3-credential-seal ring
         // held for the endpoint's scope answers every key 503 alike, before any read: no per-key TiKV read, decode or
         // timing difference, and no read load from a probe storm during an outage. derive's own step 3a stays as

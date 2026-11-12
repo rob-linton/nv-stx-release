@@ -438,6 +438,14 @@ impl MetaClient {
                 "the envelope scope is not the endpoint's tenant and namespace",
             ));
         }
+        // S1.23 run 9 DIAGNOSIS (scratch, never pushed): what the lb asks storage's C2 LookupCredential
+        tracing::warn!(
+            diag = "s123-run9",
+            endpoint = %req.endpoint,
+            endpoint_generation = ?req.endpoint_generation,
+            scope = ?endpoint,
+            "lb: C2 LookupCredential sent"
+        );
         let body = wire::encode_lookup_credential(req).map_err(|_| {
             refused(
                 RpcStatus::ProtocolViolation,
