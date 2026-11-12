@@ -15,6 +15,8 @@ pub(crate) mod console_double;
 pub(crate) mod console_poll;
 pub(crate) mod console_seal;
 pub(crate) mod core_audit;
+// GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
+pub(crate) mod events;
 pub(crate) mod idempotency;
 pub(crate) mod identity;
 // S4.2 g: a bucket's typed indexes through the CP-019 broker (the search's client)
@@ -23,6 +25,10 @@ pub(crate) mod indexes;
 pub(crate) mod installations;
 pub(crate) mod listener;
 pub(crate) mod local;
+// GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
+pub(crate) mod inventory;
+// GET /v1/system/logs: the agent's own nvstx.log.v1 file (SEAM-17 owner rulings G1-R3..R5)
+pub(crate) mod log_read;
 // S4.22 step 2: GET /v1/system/metrics, the system-scope exposition
 pub(crate) mod metrics_read;
 // WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
