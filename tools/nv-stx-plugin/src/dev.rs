@@ -11,7 +11,8 @@
 //! never the release pipeline of `pack`.
 //!
 //! Host calls (WP-D2-02 slice 5): the worker is granted the capabilities its `nv-stx-plugin.toml` requests, as far as
-//! local development implements them (`log.emit`, `state.private`; `local_dev::DEV_PLATFORM_CAPABILITIES`), and each
+//! local development implements them (`log.emit`, `state.private`, `metric.emit`, `metadata.read`;
+//! `local_dev::DEV_PLATFORM_CAPABILITIES`), and each
 //! invocation's allowlist is computed for its own hook. The binding's private state is one in-memory store for the
 //! whole run: every invocation, served session and replacement worker of one `dev --serve` sees the same state, and it
 //! is gone when the run ends. Each invocation's correlation is 16 fresh random bytes.
@@ -974,6 +975,8 @@ fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Fa
                     size: *size,
                     content_type: a.content_type.clone(),
                     user_metadata: a.meta.clone(),
+                    // the broker session issues the Source handle (S3.2)
+                    source_handle: Vec::new(),
                 };
                 worker
                     .pre_publish(hook, input, INVOKE_DEADLINE)
@@ -987,6 +990,8 @@ fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Fa
                     size: *size,
                     content_type: a.content_type.clone(),
                     user_metadata: a.meta.clone(),
+                    // the broker session issues the Source handle (S3.2)
+                    source_handle: Vec::new(),
                 };
                 worker
                     .notify(hook, input, INVOKE_DEADLINE)

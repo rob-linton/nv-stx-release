@@ -1,0 +1,13 @@
+# HOST_RESULT body (S3.2, WP-D2-02): the answer to host-call-describe.hex: status "" (OK, field 1 at its default and so
+# absent), value a PermittedMetadata: bucket "b1", key "k/1", size 42, content type "text/csv", user metadata
+# dataset-id = "ds-42"
+# message: HostResult
+# expect: ok
+12 2A                    # field 2 value (PermittedMetadata), length 42
+0A 02 62 31              #   field 1 bucket "b1"
+12 03 6B 2F 31           #   field 2 key "k/1"
+18 2A                    #   field 3 size 42
+22 08 74 65 78 74 2F 63 73 76  # field 4 content_type "text/csv"
+2A 13                    #   field 5 user_metadata entry, length 19
+0A 0A 64 61 74 61 73 65 74 2D 69 64  # key "dataset-id"
+12 05 64 73 2D 34 32     #     value "ds-42"

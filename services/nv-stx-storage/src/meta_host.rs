@@ -321,6 +321,11 @@ pub(crate) async fn build(
     let gc_lease = BrokerLease::new(GcConfig::default())
         .map_err(|e| HostRefused::Internal(format!("MVCC lease: no instance id ({})", e.code())))?;
     let store = store.with_gc_lease(gc_lease);
+    // nv-stx's SEAM-03 ruling (b) condition 3: this authority certifies TimeFrontier writes as the node of storage's
+    // verified identity, set once here and never per call
+    let time_writer = nv_stx_types::id::NodeId::from_bytes(ident.node_id())
+        .map_err(|_| HostRefused::Internal("time writer: no node identity".to_owned()))?;
+    let store = store.with_time_writer(&time_writer);
     match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.renew_gc_lease()).await {
         Ok(Some(Ok(r))) => tracing::info!(?r, "storage: MVCC broker lease registered"),
         Ok(Some(Err(e))) => tracing::error!(

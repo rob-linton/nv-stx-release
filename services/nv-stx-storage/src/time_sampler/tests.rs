@@ -1,0 +1,290 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use nv_stx_cp_019_tikv_metadata::time_state::{FrontierCas, TimeStateRead};
+use nv_stx_metadata::records::time_state::{encode_time_record, time_frontier_key};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const NODE: [u8; 16] = [0x5A; 16];
+/// 2026-11-11T00:00:00Z in Unix ns: the time the fake sources agree on at boottime 0.
+const T0_NS: i64 = 1_794_355_200_000_000_000;
+
+/// A boottime the test moves by hand.
+#[derive(Clone, Default)]
+struct Clock(Arc<AtomicU64>);
+impl MonotonicClock for Clock {
+    fn boottime_ns(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// An in-memory store holding a policy and a frontier record; every CAS is checked against the stored bytes as CP-019
+/// checks it (exact bytes), and recorded.
+struct Store {
+    policy: Option<TimePolicy>,
+    frontier: Mutex<Option<(TimeFrontier, u64)>>,
+    cas: Mutex<Vec<(Option<Vec<u8>>, TimeFrontier)>>,
+    lose_next: Mutex<bool>,
+}
+
+fn bytes(f: &(TimeFrontier, u64)) -> Vec<u8> {
+    encode_time_record(&time_frontier_key().unwrap(), &f.0, f.1).unwrap()
+}
+
+impl TimeStore for &Store {
+    fn read(&self) -> Result<TimeStateRead, String> {
+        let f = self.frontier.lock().unwrap().clone();
+        Ok(TimeStateRead {
+            read_ts: 1,
+            policy: self.policy.clone().map(|p| (p, 1)),
+            frontier_raw: f.as_ref().map(bytes),
+            frontier: f,
+        })
+    }
+    fn cas(&self, expected: Option<&[u8]>, new: &TimeFrontier) -> Result<FrontierCas, String> {
+        self.cas
+            .lock()
+            .unwrap()
+            .push((expected.map(<[u8]>::to_vec), new.clone()));
+        let mut f = self.frontier.lock().unwrap();
+        if std::mem::take(&mut *self.lose_next.lock().unwrap())
+            || f.as_ref().map(bytes).as_deref() != expected
+        {
+            return Ok(FrontierCas::Conflict {
+                current: f.as_ref().map(|x| x.0.clone()),
+            });
+        }
+        let rev = f.as_ref().map_or(1, |x| x.1 + 1);
+        *f = Some((new.clone(), rev));
+        Ok(FrontierCas::Applied)
+    }
+}
+
+/// Sources answering an interval of ±1 ms around the agreed time at the boottime they are sampled; `dead` sources
+/// fail.
+struct Fake {
+    dead: Vec<&'static str>,
+}
+impl Probe for Fake {
+    fn sample(
+        &mut self,
+        src: &TimePolicySource,
+        _: u32,
+        clock: &dyn MonotonicClock,
+    ) -> Result<Sample, String> {
+        if self.dead.contains(&src.id.as_str()) {
+            return Err("unreachable".into());
+        }
+        let b = clock.boottime_ns();
+        let mid = T0_NS + i64::try_from(b).unwrap();
+        Ok(Sample {
+            boottime_ns: b,
+            lower_unix_ns: mid - 1_000_000,
+            upper_unix_ns: mid + 1_000_000,
+        })
+    }
+    fn reset(&mut self) {}
+}
+
+fn policy() -> TimePolicy {
+    let src = |id: &str| TimePolicySource {
+        id: id.to_owned(),
+        kind: TimeSourceKind::Nts as i32,
+        endpoint_ref: format!("{id}.example:4460"),
+        trust_anchor_ref: "file:/etc/ssl/certs/ca-certificates.crt".to_owned(),
+    };
+    TimePolicy::with_defaults(vec![src("a"), src("b")])
+}
+
+fn store(policy: Option<TimePolicy>) -> Store {
+    Store {
+        policy,
+        frontier: Mutex::new(None),
+        cas: Mutex::new(Vec::new()),
+        lose_next: Mutex::new(false),
+    }
+}
+
+fn sampler<'a>(
+    s: &'a Store,
+    dead: Vec<&'static str>,
+    clock: &Clock,
+) -> (Sampler<&'a Store, Fake>, Arc<TimeStatus>) {
+    let status = Arc::new(TimeStatus::new(String::new()));
+    let node = NodeId::from_bytes(NODE).unwrap();
+    (
+        Sampler::new(
+            s,
+            Fake { dead },
+            Box::new(clock.clone()),
+            node,
+            false,
+            Arc::clone(&status),
+        ),
+        status,
+    )
+}
+
+/// No TimePolicy: the evaluator reports `time_policy=none`, nothing is sampled or written.
+#[test]
+fn no_policy_samples_and_writes_nothing() {
+    let s = store(None);
+    let clock = Clock::default();
+    let (mut t, status) = sampler(&s, vec![], &clock);
+    assert_eq!(t.tick(), IDLE_TICK);
+    assert!(
+        status.text().contains("time_policy=none"),
+        "{}",
+        status.text()
+    );
+    assert!(s.cas.lock().unwrap().is_empty());
+}
+
+/// ALLOW: two agreeing NTS sources qualify; the first frontier is written from an absent key (expected `None`) at
+/// generation 1, certified by this node, at the qualified lower bound; the next write waits a sample interval and then
+/// CASes from the stored bytes at generation 2.
+#[test]
+fn two_agreeing_sources_qualify_and_write_the_frontier() {
+    let s = store(Some(policy()));
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, status) = sampler(&s, vec![], &clock);
+    assert_eq!(t.tick(), Duration::from_millis(32_000));
+    assert!(
+        status
+            .text()
+            .starts_with("time=qualified policy_gen=1 sampled=2/2"),
+        "{}",
+        status.text()
+    );
+    {
+        let cas = s.cas.lock().unwrap();
+        assert_eq!(cas.len(), 1);
+        let (expected, f) = &cas[0];
+        assert_eq!(expected, &None);
+        assert_eq!(
+            (f.generation, f.certified_by.as_slice(), f.test_clock),
+            (1, &NODE[..], false)
+        );
+        assert!(f.hwm_lower_ms <= (T0_NS + 1_000_000_000) / 1_000_000);
+    }
+    assert!(status.text().ends_with(&format!(
+        "frontier_ms={}",
+        s.cas.lock().unwrap()[0].1.hwm_lower_ms
+    )));
+    // within the interval: no second write
+    clock.0.store(2_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert_eq!(s.cas.lock().unwrap().len(), 1);
+    // after it: a CAS from the stored bytes, generation 2
+    clock.0.store(34_000_000_000, Ordering::SeqCst);
+    t.tick();
+    let cas = s.cas.lock().unwrap();
+    assert_eq!(cas.len(), 2);
+    let first = (cas[0].1.clone(), 1);
+    assert_eq!(cas[1].0.as_deref(), Some(bytes(&first).as_slice()));
+    assert_eq!(cas[1].1.generation, 2);
+    assert!(cas[1].1.hwm_lower_ms > cas[0].1.hwm_lower_ms);
+}
+
+/// DENY: one reachable source of two never qualifies a production node (min_agreeing 2) and writes no frontier.
+#[test]
+fn one_source_of_two_does_not_qualify() {
+    let s = store(Some(policy()));
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, status) = sampler(&s, vec!["b"], &clock);
+    t.tick();
+    assert!(
+        status
+            .text()
+            .starts_with("time=qualifying policy_gen=1 sampled=1/2"),
+        "{}",
+        status.text()
+    );
+    assert!(s.cas.lock().unwrap().is_empty());
+}
+
+/// A lost CAS is not recorded as written: the node holds no frontier and tries again at the next tick, from the bytes
+/// it then reads.
+#[test]
+fn a_lost_cas_is_retried_from_a_fresh_read() {
+    let s = store(Some(policy()));
+    *s.lose_next.lock().unwrap() = true;
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, status) = sampler(&s, vec![], &clock);
+    t.tick();
+    assert!(
+        status.text().ends_with("frontier_ms=none"),
+        "{}",
+        status.text()
+    );
+    clock.0.store(2_000_000_000, Ordering::SeqCst);
+    t.tick();
+    let cas = s.cas.lock().unwrap();
+    assert_eq!(cas.len(), 2, "retried at the next tick");
+    assert!(s.frontier.lock().unwrap().is_some());
+}
+
+/// T2b-3 review M1: a frontier another node writes after this sampler started reaches the rollback check. The node
+/// qualifies and writes its own frontier. Another node then stores one 60 s ahead of the sources (its own certifier,
+/// a later generation). At the next tick the node is `Blocked(Rollback)`, holds the stored frontier, and offers no
+/// write behind it, so it is not refused every tick.
+#[test]
+fn a_frontier_another_node_wrote_after_start_blocks_a_rollback() {
+    let s = store(Some(policy()));
+    let clock = Clock::default();
+    clock.0.store(1_000_000_000, Ordering::SeqCst);
+    let (mut t, status) = sampler(&s, vec![], &clock);
+    t.tick();
+    assert!(
+        status.text().starts_with("time=qualified"),
+        "{}",
+        status.text()
+    );
+    let ahead_ms = (T0_NS + 1_000_000_000) / 1_000_000 + 60_000;
+    *s.frontier.lock().unwrap() = Some((
+        TimeFrontier {
+            hwm_lower_ms: ahead_ms,
+            certified_by: vec![0x77; 16],
+            generation: 2,
+            test_clock: false,
+        },
+        2,
+    ));
+    clock.0.store(40_000_000_000, Ordering::SeqCst);
+    t.tick();
+    assert!(
+        status.text().starts_with("time=blocked:Rollback"),
+        "{}",
+        status.text()
+    );
+    assert!(
+        status.text().ends_with(&format!("frontier_ms={ahead_ms}")),
+        "{}",
+        status.text()
+    );
+    assert_eq!(
+        s.cas.lock().unwrap().len(),
+        1,
+        "only the node's own first write"
+    );
+}
+
+/// The real probe refuses a trust anchor that is not `file:<absolute path>` before any connection (fail closed).
+#[test]
+fn the_probe_refuses_an_unresolvable_anchor_before_dialing() {
+    let mut p = NtsProbe::default();
+    for anchor in ["bundle:nts-roots-v1", "file:relative.pem", ""] {
+        assert!(p.config(anchor).is_err(), "{anchor}");
+    }
+    let src = TimePolicySource {
+        id: "x".into(),
+        kind: TimeSourceKind::Nts as i32,
+        endpoint_ref: "no-port".into(),
+        trust_anchor_ref: "file:/nonexistent.pem".into(),
+    };
+    assert!(p.sample(&src, 100, &Clock::default()).is_err());
+}
