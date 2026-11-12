@@ -7596,8 +7596,8 @@ async fn s34_consume(
     )
 }
 
-/// Whether the store holds `k`, read raw at one fresh timestamp (independent of the adapter under test).
-#[cfg(feature = "test-doubles")]
+/// Whether the store holds `k`, read raw at one fresh timestamp (independent of the adapter under test). In every
+/// feature set: the S6.28 step 2 layout scenario uses it too.
 async fn s34_raw_has(raw: &TransactionClient, k: Vec<u8>) -> Result<bool, String> {
     let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
     let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
