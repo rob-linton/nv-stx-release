@@ -1839,20 +1839,17 @@ print(json.dumps(out))
     assert_eq!(nc["http"][0], Value::Null, "{r}");
     // T1-37 plan §2.3: where a count is present, the 503s warp retried silently make the mix NoData (WARP_5XX_MAX 0);
     // the other mix still scores (PRESERVE)
-    for (case, why) in [("retried 503", "3 5xx responses")] {
-        let c = &r[case];
-        assert_eq!(
-            c["rows"],
-            json!([["get", 0.977]]),
-            "{case}: only GET scored: {r}"
-        );
-        assert_eq!(c["errors"][0]["mix"], "put", "{case}: {r}");
-        assert!(
-            c["errors"][0]["first"].as_str().unwrap().contains(why),
-            "{case}: {r}"
-        );
-        assert_eq!(c["step"][0][0], 3, "{case}: {r}");
-    }
+    let c = &r["retried 503"];
+    assert_eq!(c["rows"], json!([["get", 0.977]]), "only GET scored: {r}");
+    assert_eq!(c["errors"][0]["mix"], "put", "{r}");
+    assert!(
+        c["errors"][0]["first"]
+            .as_str()
+            .unwrap()
+            .contains("3 5xx responses"),
+        "{r}"
+    );
+    assert_eq!(c["step"][0][0], 3, "{r}");
     std::fs::remove_dir_all(d).unwrap();
 }
 
