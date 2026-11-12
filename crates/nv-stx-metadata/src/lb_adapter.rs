@@ -192,25 +192,51 @@ pub enum QuotaScopeRef {
     PrincipalInNamespace(PrincipalId),
 }
 
+/// (SEAM-21 slice 1) A `LookupLimits` request names one scope, so the answer's generation is that scope's.
+pub const LOOKUP_LIMITS_SCOPES: usize = 1;
+/// (SEAM-21 slice 1) The largest SEAM-21 `LimitTerms` record form: ceiling 9 + guaranteed 8 + burst 9 bytes.
+pub const LIMIT_TERMS_MAX: usize = 26;
+
 /// The answer to `LookupLimits`: per scope and dimension, one SEAM-21 `LimitTerms` in its record-body encoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LimitsAnswer {
     pub terms: Vec<(QuotaScopeRef, u16, Vec<u8>)>,
-    pub limits_generation: LimitsGeneration,
+    /// (SEAM-21 slice 1) The scope's limits document generation; `None` when it has no document (every term is the
+    /// SEAM-21 registry default; the document's ETag is `"lim-0"`).
+    pub limits_generation: Option<LimitsGeneration>,
 }
 
 impl LimitsAnswer {
-    /// The §3.16 shape: every term's dimension is a SEAM-21 §3.4 code in 0x0010-0x0013.
+    /// The §3.16 shape: every term's dimension is a SEAM-21 §3.4 code in 0x0010-0x0013, named once per scope, its terms
+    /// 1..=[`LIMIT_TERMS_MAX`] bytes; at most four terms per scope of the one-scope request.
     pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "LookupLimits";
         if self
             .terms
             .iter()
             .any(|(_, d, _)| !LIMIT_DIMENSIONS.contains(d))
         {
-            return Err(ShapeReject::shape(
-                "LookupLimits",
-                "dimension outside 0x0010-0x0013",
-            ));
+            return Err(ShapeReject::shape(OP, "dimension outside 0x0010-0x0013"));
+        }
+        if self.terms.len() > LOOKUP_LIMITS_SCOPES * LIMIT_DIMENSIONS.len() {
+            return Err(ShapeReject::shape(OP, "more than four terms"));
+        }
+        if self
+            .terms
+            .iter()
+            .any(|(_, _, t)| t.is_empty() || t.len() > LIMIT_TERMS_MAX)
+        {
+            return Err(ShapeReject::shape(OP, "terms outside 1..=26 bytes"));
+        }
+        for (i, (s, d, _)) in self.terms.iter().enumerate() {
+            if self
+                .terms
+                .iter()
+                .take(i)
+                .any(|(s2, d2, _)| s2 == s && d2 == d)
+            {
+                return Err(ShapeReject::shape(OP, "a scope's dimension named twice"));
+            }
         }
         Ok(())
     }
@@ -503,6 +529,37 @@ pub struct ListObjects {
     /// `encoding-type=url`: changes only the rendering, but is a query fingerprint input (SEAM-07 §3.13), so a token
     /// never crosses between the two forms.
     pub encoding_url: bool,
+    /// (S4.6 slice 3b) `Some`: a ListObjectVersions page of a versioned bucket, every version of each key from the
+    /// ObjectVersionOrder `0x19` rows, newest first; `None`: the ObjectHead page.
+    pub versions: Option<VersionListing>,
+}
+
+/// (S4.6 slice 3b) The versions mode of a `ListObjects` request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VersionListing {
+    /// The client's `version-id-marker` (with `start_after` its `key-marker`): the page resumes after that version of
+    /// that key. `None`: after every version of `start_after`.
+    pub after: Option<VersionMarker>,
+}
+
+/// (S4.6 slice 3b) A `version-id-marker`: `null`, or the generation a versioned ID's token names (SEAM-02 OD-DM-02).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VersionMarker {
+    Null,
+    Generation(InternalGenerationId),
+}
+
+/// (S4.6 slice 3b) What a versions-mode entry says of its version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntryVersion {
+    /// The version's generation; nv-stx-lb renders its public ID from it (and `null` when `null`).
+    pub generation: InternalGenerationId,
+    /// The key's null version (`VersionId` `null`).
+    pub null: bool,
+    /// The key's current version.
+    pub latest: bool,
+    /// A delete marker (no length or ETag).
+    pub delete_marker: bool,
 }
 
 impl core::fmt::Debug for ListObjects {
@@ -520,6 +577,7 @@ impl core::fmt::Debug for ListObjects {
             )
             .field("max_keys", &self.max_keys)
             .field("encoding_url", &self.encoding_url)
+            .field("versions", &self.versions)
             .finish()
     }
 }
@@ -552,6 +610,15 @@ impl ListObjects {
         if self.max_keys > LIST_PAGE_MAX {
             return Err(ShapeReject::shape(OP, "max_keys above 1,000"));
         }
+        // S3: a version-id-marker without a key-marker has no position
+        if let Some(VersionListing { after: Some(_) }) = self.versions
+            && self.start_after.is_empty()
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "a version marker without start_after",
+            ));
+        }
         Ok(())
     }
 }
@@ -565,6 +632,8 @@ pub struct ListEntry {
     pub etag: Vec<u8>,
     /// Milliseconds since the Unix epoch.
     pub last_modified_ms: u64,
+    /// (S4.6 slice 3b) The version, exactly on a versions-mode page.
+    pub version: Option<EntryVersion>,
 }
 
 impl core::fmt::Debug for ListEntry {
@@ -617,6 +686,15 @@ impl ListObjectsAnswer {
                 return Err(ShapeReject::shape(
                     OP,
                     "entry key or etag outside its bound",
+                ));
+            }
+            // S4.6 slice 3b: a delete marker has no bytes and no ETag
+            if e.version.is_some_and(|v| v.delete_marker)
+                && (e.logical_length != 0 || !e.etag.is_empty())
+            {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "a delete marker with a length or an ETag",
                 ));
             }
         }
@@ -1022,6 +1100,17 @@ impl ListPartsAnswer {
 pub struct LookupLimits {
     pub ctx: LbVerifiedContext,
     pub scopes: Vec<QuotaScopeRef>,
+}
+
+impl LookupLimits {
+    /// (SEAM-21 slice 1) The fixed shape: exactly [`LOOKUP_LIMITS_SCOPES`] scope, so the answer's one generation is
+    /// that scope's.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        if self.scopes.len() != LOOKUP_LIMITS_SCOPES {
+            return Err(ShapeReject::shape("LookupLimits", "not exactly one scope"));
+        }
+        Ok(())
+    }
 }
 
 /// Largest [`LayoutTag`], in bytes.
@@ -1605,6 +1694,9 @@ pub struct PolicyStateAnswer {
     pub namespace_owner: Option<PrincipalId>,
     /// The endpoint namespace's authority view (0.25), required in every answer (wire field 6).
     pub namespace_authority: NamespaceAuthorityView,
+    /// `Some` exactly when `bucket` is (S4.6 slice 2, wire field 7, nv-stx5's approval): the answered bucket's stored
+    /// versioning state from the BucketRecord the read already holds, Unversioned, Enabled or Suspended only.
+    pub bucket_versioning: Option<crate::records::policy_state::Versioning>,
 }
 
 impl PolicyStateAnswer {
@@ -1689,6 +1781,21 @@ impl PolicyStateAnswer {
                 OP,
                 "bucket_owner is not present exactly with the bucket",
             ));
+        }
+        // SEAM-03 INV-MD-34: (S4.6 slice 2) the versioning state travels exactly with an answered bucket, and is a
+        // state a record may hold, never Unspecified
+        match (&self.bucket, self.bucket_versioning) {
+            (None, None) => {}
+            (Some(_), Some(v)) if v != crate::records::policy_state::Versioning::Unspecified => {}
+            (Some(_), Some(_)) => {
+                return Err(ShapeReject::shape(OP, "bucket_versioning is unspecified"));
+            }
+            _ => {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "bucket_versioning is not present exactly with the bucket",
+                ));
+            }
         }
         let (bucket, policy) = match (&self.bucket, &self.bucket_policy) {
             (None, None) => return Ok(()),

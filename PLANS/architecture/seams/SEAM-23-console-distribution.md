@@ -1165,6 +1165,29 @@ moves to `removed` too (§3.5.1; SEAM-13 0.32 §3.16 rule 1).
 | Card | `DELETE S/console-bindings/{id}` (local) | Binding `Removed`; (0.5) `con.binding.released` (reason `removed`) if connected, then channel closed; floors kept; local management unchanged [ARCH] (ADMIN §1.3 L62; ADMIN §8 L259) |
 | Console | `DELETE S/registered-devices/{device_id}` | Revokes the credential if not revoked; record becomes a `Removed` tombstone keeping `node_id`, `MK` SPKI SHA-256 and generation floors; never touches the card's data |
 
+[PROPOSED] (#1664, WP-D1-01 S2.1, lanes nv-stx4 and nv-stx3 as owner; on main at f65aba775) **The card's unregister as
+built** (`services/nv-stx-agent/src/mgmt/console.rs` `ConsoleHost::unregister`; route and answers: SEAM-17 §3.17.2):
+- `Active → Removed` and `Revoked → Removed` only. The batch is the `0x8021` frame at `removed` (every other key kept:
+  key 6 stays in the floor, keys 7 and 21 stay readable, and nothing reads the credential or pin keys again) with its
+  J1 `con.binding.removed` record, one `fdatasync`, in SEAM-13 §3.3 item 8's teardown class, so a card at the audit
+  mutation floor can still leave its console.
+- §3.5.2: `Pending → Removed` and `Transferring → Removed` are not served yet. Both answer 409
+  `ERR_OPERATION_NOT_CANCELLABLE` with nothing journalled: no cancelled-claim state and no transfer route exist on
+  main, so the 0.5 `Transferring` exit (INV-CON-55) is still owed, and a transferring binding has no local exit until
+  it lands.
+- A repeat on a `removed` binding writes no state batch and one audit-only `con.binding.removed` with `unchanged`
+  (SEAM-13's no-op rule) and answers 204, not the current view.
+- §3.13: if a session is up, the channel is marked released before the journal lock drops; the session's select is
+  biased to the release arm, so a request racing the release is refused `CON_BINDING_STALE` and never answered. The
+  card sends `con.binding.released` (reason 3 `removed`), then `GOAWAY(CON_BINDING_STALE)`, and waits for the
+  console's close for at most 2 s (a host bound, not a contract value); the channel task ends either way.
+- §3.25: the record is action 14 with node-root as actor and the request ID as field 12. `ConBindingRemoved` gains
+  the unregister form, fields 5-8: `from_state` (1 active, 3 revoked, 4 removed), `credential_generation` (key 7, 0
+  if never established), `unchanged` (exactly when `from_state` = 4) and `initiator` (1 local); `claim_id` is empty
+  and `cause` is 0. Difference from the PR's row text: the PR body named cause `consumed` as a stand-in; main writes
+  cause 0 and tells an unregister from a failed claim by `initiator` and `from_state`. A named "unregistered" cause
+  code is still owed.
+
 #### 3.7.4 Console loss
 
 The card keeps its binding and keeps reconnecting with bounded backoff (§3.14.4). Admitted workloads continue
@@ -1510,6 +1533,17 @@ pub fn authorize(req: &ChannelRequest, s: &SessionState, b: &BindingRecord, mode
     todo!()
 }
 ```
+
+[PROPOSED] (#1678, nv-stx3's SEAM-17/23 ruling C1-C4 and a-d; on main at f94ffd474) `system.trust.get` is
+`channel_delegable` in group 1 `observe`; `system.trust.update` stays undelegable (SEAM-17 §3.12). Check 6 admits it
+with no code of its own: any compiled node-authority `channel_delegable` row is admitted by (method, path) under exactly
+its group (a cluster-only row is `CON_AUTHORITY_MISMATCH`, anything else `CON_ACTION_NOT_DELEGATED`). At step 10 the
+card's console dispatch answers an admitted `GET /v1/system/trust` with the local route's body byte for byte: 200, the
+`TrustView`, `application/json` and the generation `ETag`; with no packages store, the source-none view, as the local
+route answers. Tests: CT-MGT-69's off-card half
+(`ct_mgt_69_a_channel_request_is_served_only_for_a_delegable_row_in_its_group`) and
+`the_channel_trust_get_answers_what_the_local_route_answers`. No cluster-only row exists on main, so the
+`CON_AUTHORITY_MISMATCH` arm is untested.
 
 ### 3.13 Events and card-originated operations
 
@@ -1871,6 +1905,26 @@ The same directory can be uploaded directly to a card through its local package 
 registration [ARCH] (ADMIN §1.3 L74). Unsigned offline bundles are development-only [ARCH] (DIST §4 L123). A supplied
 offline bundle is available content until explicitly installed; a zero-plugin card reports zero installations and
 never creates dummy providers [ARCH] (MVP §20 L1418; ADMIN §1.1 L21).
+
+[PROPOSED] (#1613, WP-D3-29 task 3, card-direct half; lane nv-stx3 as owner, XO GO; on main at c7baa7276) **The
+card-direct upload as built: `nv-stxctl plugins import-dir <dir>`** (`tools/nv-stxctl/src/remote/import_dir.rs`), node
+authority, over the existing `system.plugin_packages.uploads.*` routes only, with no console registration:
+- **Bundle naming.** The directory holds exactly one profile (the one `.nvx` whose manifest `artifact_kind` is
+  `profile`), one `.nvx` per pin of that profile (its manifest `dependencies[]`, each matched by digest, name and
+  kind) and one `*.dsse.json` trust timestamp envelope. Nothing else is accepted.
+- **Refused before any connection** (exit 2, naming the file): a symlink (a symlinked `<dir>` given as `link/`,
+  `link//` or `link/.` included), a directory, a FIFO, device or other non-regular file, a non-UTF-8 name, a stray
+  file, zero or two profiles, a pin without its file or with another digest, an unpinned `.nvx`, two files with one
+  digest, an unreadable artifact or a malformed envelope.
+- **Order:** the pins in `dependencies[]` order, then the profile last, each through `plugins upload`'s resumable
+  flow on the handle the preflight opened; the first failure stops the run.
+- **Trust timestamp:** shape-checked and not sent, because no card route takes the envelope on its own
+  (`PUT /v1/system/trust` takes a whole `TrustPolicy`; SEAM-19 §3.14). The JSON summary reports
+  `trust.applied=false` with the reason; the card still applies its own step 12 freshness check.
+- **Exit:** 0 only when every artifact is `verified`; 15 (`effect = partial`) when one was staged before a failure;
+  otherwise the failed upload's own SEAM-20 exit. Nothing is installed or activated (SEAM-19 INV-DEP-07).
+The console half (`nv-stxctl console packages import-dir`, through `S/plugin-packages/uploads` and `S/trust`) is
+not built yet.
 
 ### 3.17 Artifact transfer to a card
 
@@ -2416,11 +2470,13 @@ the answer.
 - **Refusals.** A batch carrying a record out of chain is refused before anything is written. The open refuses a
   broken chain, a v2 frame of another family and a v2 payload that is not a C1 event.
 - **Payload v1**, the interim JSON of WP-D1-01 task 4 (a development bed only), is read explicitly as legacy and is
-  never a C1 event. A batch that carries one through `transact` is refused. One writer is an exception on main: the
-  store's `change_admin` (console-administrator create and role change, `con.admin.role_changed`) still writes its
-  audit record as a v1 JSON `0xC00C` frame, outside the hash chain, because the kind has no registered C1 code yet
-  (owed: `0x000B000E`). That exception ends when SEAM-18 registers the kind and the record moves onto the C1 path; until
-  then administrator privilege changes are audited but not chained.
+  never a C1 event. A batch that carries one through `transact` is refused. (#1710, folding #1709) `change_admin`
+  (console-administrator create and role change) now writes `con.admin.role_changed` 0x000B000E as a C1 record in
+  the administrator record's batch (`store.rs` `change_admin`, `api/admins.rs`), so administrator privilege changes
+  are chained. The only v1 writers left on main are the interim `Rec::InterimAudit` frames, written only for a `con.*`
+  kind SEAM-18 has not registered on C1: the trust-policy `PUT` (`con.trust.changed`), the cache eviction
+  (`con.package.evicted`) and the import (`con.package.imported`) (SEAM-18 §3.6). Each moves onto C1 when its kind is
+  registered.
 
 ### 3.25 Audit and telemetry obligations
 
@@ -2454,6 +2510,30 @@ batch. Its details are listed under SEAM-18 below. It never carries the URL path
 or a secret.
 
 [PROPOSED] (#1156, lane nv-stx3) **SEAM-23 INV-CON-48:** the card records the actual algorithms in `con.binding.activated` (not in 0x8021, which has no key for them; key 24 is a later row).
+
+[PROPOSED] (#1710, which folds #1709, #1721, #1727 and #1734, lanes nv-stx4 and nv-stx3; nv-stx3's rulings as
+SEAM-23 owner, 9-10 November 2026) **The console's C1 records as built.** The kinds, details and codes are SEAM-18
+§3.6's "Console C1 kinds as built" and SEAM-17 §3.2's; this lists what writes them
+(`services/nv-stx-console/src/api/enroll.rs`, `api/jobs.rs`, `api/dev.rs`, `store.rs`):
+- **Enrollment.** The device-authorization create (only one the pre-authentication budget admitted, INV-CON-35; a
+  budget refusal stays a metric), approve, deny and redeem write `con.enrollment.requested`, `approved`, `denied` and
+  `redeemed`. The actor is anonymous on create and redeem; the target is the card. A repeat redeem with a valid proof
+  re-delivers the stored credential (INV-CON-06) and writes `redeemed` with `delivery` 2.
+- **Enrollment refusals that write state.** An approve whose `expected_fingerprint` does not match is counted and
+  writes `con.enrollment.mismatch`. The transition to Expired (TTL passed, third mismatch, third `slow_down`) writes
+  `con.enrollment.expired` from the route that observes it, in the same batch as the state; a later look at an
+  authorization already Expired writes nothing. Polls answered `pending` or `slow_down` write no record and are counted
+  by `nvstx_console_enrollment_polls_total{answer}` (SEAM-18 §3.12).
+- **Registry and jobs.** The registered-device `PATCH` writes `con.device.updated` (changed fields 1 labels, 2 groups,
+  3 delegated_actions). A recorded deployment job writes `con.job.created` (job kind 1 stage, 2 core_upgrade).
+- **Development sessions.** The create writes `con.dev_session.created`. Stop, OS actions, builds, build cancels,
+  artifacts, bundles and core bootstraps write `con.dev_session.operation`. `D/runs` (#1601, family `0xC017`) writes
+  no C1 record on main yet.
+- **Recovery.** The store's open after a reboot under an earlier boot's `POISONED` marker writes `con.store.recovered`
+  first, in its own batch, before the marker is removed.
+- **Common rules.** Every record is in the batch of the state it records, before the answer. None carries a user code,
+  `device_code`, secret, payload or path. Trust-policy changes, cache evictions and imports still write their interim
+  string kinds through the `0xC00C` family (SEAM-18 §3.6).
 
 ### 3.26 Tunables and proposed defaults
 
@@ -3026,4 +3106,5 @@ Files that must change together with this document (router skill `nv-stx-seams`;
 | 1.0 | 9 November 2026 | Merged #1287 (WP-D1-01 T5, lane nv-stx4), on main through #1316 (6685fa674): §3.15.2 "As built", `GET`/`PUT /v1/system/registered-devices/{device_id}/desired-state`: the view `{node_id, revision, source, core?, staged, installations, node_config?, receipt?, desired_state_revision_seen?}`; `PUT` needs `If-Match: "r<revision>"` (428/412), replaces the whole document, refuses unknown fields (an installation's `config` until `ConfigDocRef` exists), at most 64 `staged` and 64 `installations`; a revoked or removed device is 409 `CON_CREDENTIAL_REVOKED`; the record and its C1 `con.desired_state.updated` (audit code 21) are one durable batch. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | §3.12 checks 6 and 8 as the card runs them for `dev.*` operations (#1313 T6c: `channel.dev` plus the binding's own `pdk` role from `0x8021` key 16; `DevBinding` target, generation, mode/epoch read per request, and deadline), with the node-route dev gate of #1648. §3.20.1: `D/start` session admission and the HELLO epoch fence as built (#1303 T6b, #1313); a mode change is fenced at the next HELLO, because no `ModeChanged` EVENT exists yet. Via combined B 6685fa674, lane nv-stx4. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 8 November 2026 | #1416 (WP-D3-29 task 5, lane nv-stx3, owner rulings D329g-R1..R8): the `S/device-groups` route row (create, rename and delete need `console:devices.admin`; list and get need `console:devices.read`; rename and delete take `If-Match`). §3.24 `device_group`: family `0xC011`, the record `{id (gp), name, revision, created_unix_ms, deleted}` (the view renders `created_at`), and `members` derived from the devices' `groups` and never stored. §3.15.1 `groups`: a device may name only a live group, and deleting a group that a device names is 409 `CON_TARGET_INELIGIBLE`. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110, rows for merged code (owner nv-stx3). §3.7.3: the card's unregister as built (#1664, f65aba775): `Active`/`Revoked → Removed` in one teardown-class batch with `con.binding.removed`; `Pending`/`Transferring → Removed` not served yet (409, so INV-CON-55's `Transferring` exit is still owed); `con.binding.released` (reason `removed`), then `GOAWAY(CON_BINDING_STALE)` and a bounded close-wait, with the request racing the release refused; §3.25 the unregister form of `ConBindingRemoved` (fields 5-8, `cause` 0; the PR body's `consumed` stand-in is not what main writes; a named cause stays owed). §3.16: the card-direct `nv-stxctl plugins import-dir` (#1613, c7baa7276): bundle naming, the pre-connection refusals, pins then profile, the trust envelope not sent (`trust.applied=false`), exits 0/15/the upload's own. §3.12: `system.trust.get` is `channel_delegable` in `observe` and answered with the local route's body (#1678, f94ffd474). Clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

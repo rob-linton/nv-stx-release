@@ -2343,8 +2343,8 @@ fn unresolved_get(token: &str, grant: u64) -> proto::Envelope {
 
 /// B3 PRESERVE: an unresolved GET with the unbound token is admitted as a Read of `UnresolvedCurrent`. DENY (1): the
 /// unbound token presented with a named generation; DENY (2): a resolved token presented for an unresolved read, and a
-/// DELETE token carrying the zero generation (refused at decode: only an ObjectRead body may be unbound). None of the
-/// refusals spends the grant.
+/// DELETE token carrying the zero generation presented with a named generation (S6.23 D2-3: an ObjectDelete body may now
+/// be unbound, so step 5 refuses the mismatch). None of the refusals spends the grant.
 #[test]
 fn b3_an_unresolved_get_is_admitted_only_with_an_unbound_read_token() {
     let mut fx = Fx::std();
@@ -2374,6 +2374,41 @@ fn b3_an_unresolved_get_is_admitted_only_with_an_unbound_read_token() {
             generation: BoundGeneration::UnresolvedCurrent
         }
     );
+    assert_eq!(
+        a.capability.body().binding.generation,
+        BoundGeneration::UnresolvedCurrent
+    );
+}
+
+/// S6.23 D2-3 (shape A; SEAM-14 INV-AUZ-68, the owner's conditions 2 and 3). PRESERVE: a DELETE with no generation and
+/// the unbound ObjectDelete token is admitted as `Withdraw`, the withdraw-only target that never reaches the head-removing
+/// `delete`. DENY: the unbound token with a named generation (it never removes a version), a resolved DELETE token with
+/// no generation (a resolved token never withdraws blind), and the unbound GET token on a blind DELETE (another kind and
+/// operation). None of the refusals spends the grant.
+#[test]
+fn d23_a_blind_delete_is_admitted_only_as_a_withdrawal_with_an_unbound_delete_token() {
+    fn blind(token: &str, grant: u64) -> proto::Envelope {
+        let mut del = delete_with(A, token, grant);
+        if let Some(Body::Dispatch(d)) = del.body.as_mut()
+            && let Some(px::target_identity::Kind::Delete(t)) =
+                d.target.as_mut().and_then(|t| t.kind.as_mut())
+        {
+            t.generation = Vec::new();
+        }
+        del
+    }
+    let mut fx = Fx::std();
+    let gw = reserve_write(&mut fx, A, 1);
+    // DENY: the unbound DELETE token never names (so never removes) a version
+    deny_capability(fx.admit(&delete_with(A, "token-delete-a-unresolved", gw), fx.at(1)));
+    // DENY: a token bound to a generation never admits a blind DELETE
+    deny_capability(fx.admit(&blind("token-delete-a", gw), fx.at(2)));
+    // DENY: the unbound GET token is not a DELETE token
+    deny_capability(fx.admit(&blind("token-get-a-unresolved", gw), fx.at(3)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // PRESERVE: the unbound DELETE token on a blind DELETE is a withdrawal, on the same unspent grant
+    let a = admitted(fx.admit(&blind("token-delete-a-unresolved", gw), fx.at(4)));
+    assert_eq!(a.target, AdmittedTarget::Withdraw);
     assert_eq!(
         a.capability.body().binding.generation,
         BoundGeneration::UnresolvedCurrent
@@ -2460,8 +2495,8 @@ fn a_put_is_refused_before_accepted_when_its_guards_moved_or_their_reread_failed
 /// D37 item C (b) step 1: which `Dispatch` kinds this worker re-reads the carried guards for (serve.rs, the one
 /// selection `dispatch_traced` uses). PRESERVE: a PutObject and an unresolved GET are re-read. DENY of the widening: a
 /// resolved GET (its lb ResolveRead rechecked them), a DELETE and no target are not. `serve` exists in a
-/// bed-config-source build only.
-#[cfg(feature = "bed-config-source")]
+/// `data-path` build only.
+#[cfg(feature = "data-path")]
 #[test]
 fn the_carried_guards_are_reread_for_a_put_and_an_unresolved_get_only() {
     let kind = |env: &proto::Envelope| match env.body.as_ref() {
@@ -2494,8 +2529,8 @@ fn the_carried_guards_are_reread_for_a_put_and_an_unresolved_get_only() {
 }
 
 /// B3: the If-Match comparison is the lb's (strong, byte-exact, quotes stripped from the stored ETag, weak never
-/// matches), and HeadConfirm's Content-Type bound is the read plan's. `serve` exists in a bed-config-source build only.
-#[cfg(feature = "bed-config-source")]
+/// matches), and HeadConfirm's Content-Type bound is the read plan's. `serve` exists in a `data-path` build only.
+#[cfg(feature = "data-path")]
 #[test]
 fn b3_if_match_and_content_type_bound() {
     use super::serve::etag_matches;
@@ -2947,6 +2982,7 @@ fn tagging_with(n: u8, token: &str, op: u32, operation: u16, grant: u64) -> prot
             key: KEY.to_vec(),
             generation: raw(GEN).to_vec(),
             tags,
+            legal_hold: 0,
         }),
         operation,
     );
@@ -3062,11 +3098,81 @@ fn deny_tagging_with_another_token_namespace_operation_or_grant() {
 }
 
 // =====================================================================================================================
+// S4.6 Object Lock slice 1: PutObjectLegalHold (kind 14 LEGAL_HOLD, 44) and GetObjectLegalHold (ObjectRead, 45)
+// =====================================================================================================================
+
+/// A legal-hold write (`op` PUT_LEGAL_HOLD, ON) or read (GET_LEGAL_HOLD) of `raw(GEN)`, the claim naming `operation`.
+fn hold_with(token: &str, op: u32, operation: u16, grant: u64) -> proto::Envelope {
+    let put = op == px::METADATA_OP_PUT_LEGAL_HOLD;
+    let mut env = multipart_dispatch_as(
+        A,
+        token,
+        grant,
+        px::target_identity::Kind::Metadata(px::MetadataTarget {
+            op,
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            generation: raw(GEN).to_vec(),
+            tags: Vec::new(),
+            legal_hold: if put { px::LEGAL_HOLD_ON } else { 0 },
+        }),
+        operation,
+    );
+    let wire_op: u16 = if put { 44 } else { 45 };
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => d.op = wire_op.to_be_bytes().to_vec(),
+        _ => panic!("a Dispatch"),
+    }
+    env
+}
+
+/// ALLOW: a PutObjectLegalHold with its kind 14 `LEGAL_HOLD` token on a Write grant, and a GetObjectLegalHold with its
+/// `ObjectRead` token on a Read grant, are admitted as `Metadata` of that generation. DENY (the SEAM-14 owner's
+/// conditions 1 and 3), each spending no grant: a `TAG` token on the legal-hold write, the `LEGAL_HOLD` token on a tag
+/// write and on the legal-hold read, a GetObject token on the read (its binding names 21), the claim of the other
+/// legal-hold operation, a Read grant for the write and a Write grant for the read.
+#[test]
+fn legal_hold_admitted_only_with_its_own_token_and_grant() {
+    let put = px::METADATA_OP_PUT_LEGAL_HOLD;
+    let get = px::METADATA_OP_GET_LEGAL_HOLD;
+    let mut fx = Fx::std();
+    let w = reserve_write(&mut fx, A, 1);
+    let r = fx.reserve(A, 2, fx.t0);
+    let bound = InternalGenerationId::from_bytes(raw(GEN)).unwrap();
+    for (i, env) in [
+        hold_with("token-tag-put-a", put, 44, w),
+        tagging_with(A, "token-hold-put-a", px::METADATA_OP_PUT_TAGGING, 27, w),
+        hold_with("token-hold-put-a", get, 45, r),
+        hold_with("token-get-a", get, 45, r),
+        hold_with("token-hold-put-a", put, 45, w),
+        hold_with("token-hold-get-a", get, 44, r),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match fx.admit(env, fx.at(u64::try_from(i).unwrap() + 1)) {
+            Err(e) => assert_eq!(e.status, RpcStatus::CapabilityInvalid, "case {i}"),
+            Ok(_) => panic!("DENY case {i}: admitted"),
+        }
+    }
+    deny_credit(fx.admit(&hold_with("token-hold-put-a", put, 44, r), fx.at(10)));
+    deny_credit(fx.admit(&hold_with("token-hold-get-a", get, 45, w), fx.at(11)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let a = admitted(fx.admit(&hold_with("token-hold-put-a", put, 44, w), fx.at(12)));
+    assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
+    // the read on a session of its own (one request ID per admitted dispatch)
+    let mut fx = Fx::std();
+    let r = fx.reserve(A, 1, fx.t0);
+    let a = admitted(fx.admit(&hold_with("token-hold-get-a", get, 45, r), fx.at(1)));
+    assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
+}
+
+// =====================================================================================================================
 // D9 E3: the bed's CP-019-backed view (plan-d9-e3 §3), over CP-019's in-memory store of real encoded records and the
 // sealed skeleton fixture (SEAM-03 OD-MD-29; SEAM-01 INV-WS-40: `LbAdapterFixture::for_test` in cfg(test) code only)
 // =====================================================================================================================
 
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 mod bed_view {
     use super::*;
 
@@ -3154,6 +3260,35 @@ mod bed_view {
         let value = encode_owned(&ns(A), &key, &bucket_record(state)).unwrap();
         m.insert(key, value);
         m
+    }
+
+    /// q87 MP1: `store` with A's upload `UPLOAD` of `KEY` in bucket `BUCKET`, in `state`, requesting `checksum_alg`, as a
+    /// real encoded record.
+    pub(super) fn with_upload(
+        m: &mut MemPolicyStore,
+        state: nv_stx_metadata::records::multipart::UploadState,
+        checksum_alg: u32,
+    ) {
+        use nv_stx_metadata::authority::MultipartUploadKey;
+        let key = MultipartUploadKey {
+            bucket: tid(BUCKET),
+            upload: nv_stx_types::id::UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+        }
+        .encode_in(&ns(A))
+        .unwrap();
+        let upload = nv_stx_metadata::records::multipart::MultipartUpload {
+            upload_id: raw(UPLOAD).to_vec(),
+            key: KEY.to_vec(),
+            initiated_ns: 1,
+            owner_principal: vec![6; 16],
+            state: state as i32,
+            policy_generation: 4,
+            encryption_profile: vec![14; 16],
+            checksum_alg,
+            ..Default::default()
+        };
+        let value = encode_owned(&ns(A), &key, &upload).unwrap();
+        m.insert(key, value);
     }
 
     /// A's NsPolicy stripe 0 at `generation` ([`store`]'s is 4).
@@ -3572,6 +3707,10 @@ mod put_tests;
 #[path = "bucket_tests.rs"]
 mod bucket_tests;
 
+// the S1 slice (SEAM-18 §3.7): a real admission refusal read back from the node spool; the D1 bed names
+#[path = "audit_s1_tests.rs"]
+mod audit_s1_tests;
+
 #[cfg(test)]
 #[path = "principal_tests.rs"]
 mod principal_tests;
@@ -3692,7 +3831,7 @@ fn allow_2_a_burst_at_twice_the_c32_rate_never_exhausts_the_default_table() {
 }
 
 /// WP-D1-07 slice 2: put.admit on a PutObject (`exec::put_admit`), the zero-plugin default and every refusal.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 mod put_admit_gate {
     use super::*;
     use crate::exec::put_admit::{run as run_with, zero_plugin_gate};
@@ -3708,7 +3847,7 @@ mod put_admit_gate {
         ctx: &RequestContext,
         t: &px::PutTarget,
     ) -> Result<(), (RpcStatus, nv_stx_errors::ErrorCode)> {
-        run_with(g, None, ctx, t)
+        run_with(g, None, false, ctx, t)
     }
 
     /// WP-D1-07 task 6 (SEAM-18 §3.14): a provider's `put.admit` is the Dispatch's one `ext.hook` line, naming the
@@ -3720,7 +3859,7 @@ mod put_admit_gate {
         let ctx = put_ctx();
         spans::open();
         assert_eq!(
-            run_with(&*zero_plugin_gate(), None, &ctx, &target(true)),
+            run_with(&*zero_plugin_gate(), None, false, &ctx, &target(true)),
             Ok(())
         );
         assert!(spans::close().is_empty(), "the zero-plugin host ran a hook");
@@ -3729,6 +3868,7 @@ mod put_admit_gate {
             (
                 Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("dataset-id metadata is required"),
+                    code: None,
                 }),
                 "EXT_HOOK_DENIED",
                 1,
@@ -3737,7 +3877,7 @@ mod put_admit_gate {
             (Err(ExtError::WorkerCrashed), "EXT_WORKER_CRASHED", 1),
         ] {
             spans::open();
-            let _ = run_with(&fixed(answer), Some(PKG), &ctx, &target(true));
+            let _ = run_with(&fixed(answer), Some(PKG), false, &ctx, &target(true));
             let lines = spans::close();
             assert_eq!(lines.len(), 1, "{outcome}: {lines:?}");
             let c = &lines[0];
@@ -3761,6 +3901,7 @@ mod put_admit_gate {
             run_with(
                 &fixed(Ok(GateOutcome::Continue)),
                 Some(PKG),
+                false,
                 &ctx,
                 &target(true)
             ),
@@ -3769,7 +3910,329 @@ mod put_admit_gate {
         assert!(spans::close().is_empty());
     }
 
-    fn put_ctx() -> Arc<RequestContext> {
+    /// WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23): `get.admit` asks the gate with the resolved version's
+    /// Content-Type and metadata and records its own `ext.hook` line; `continue` serves, and a veto or a failed gate
+    /// refuses with its registered code (INV-EXT-18), never a pass.
+    #[test]
+    fn get_admit_asks_the_gate_with_the_version_s_metadata_and_refuses_on_a_veto_or_a_failure() {
+        const PKG: [u8; 32] = [0x5d; 32];
+        let ctx = put_ctx();
+        let md: [(&[u8], &[u8]); 2] = [
+            (b"x-nvstx-plugin-dev-schema-version", b"3"),
+            (b"owner", b"team-a"),
+        ];
+        let view = || MetadataView {
+            content_type: b"text/csv",
+            user_metadata: &md,
+        };
+        for (answer, want, outcome, failed) in [
+            (Ok(GateOutcome::Continue), Ok(()), "continue", 0),
+            (
+                Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("schema-version 3 only"),
+                    code: None,
+                }),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED)),
+                "EXT_HOOK_DENIED",
+                1,
+            ),
+            (
+                Err(ExtError::WorkerCrashed),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_WORKER_CRASHED)),
+                "EXT_WORKER_CRASHED",
+                1,
+            ),
+        ] {
+            let g = fixed(answer);
+            spans::open();
+            let got =
+                crate::exec::put_admit::run_view(&g, Some(PKG), false, &ctx, "get.admit", view());
+            let lines = spans::close();
+            assert_eq!(got, want, "{outcome}");
+            assert_eq!(
+                *g.1.lock().unwrap(),
+                [(0x0009, b"text/csv".to_vec(), 2)],
+                "{outcome}: the gate saw get.admit and the version's metadata"
+            );
+            let l: Vec<_> = lines
+                .iter()
+                .map(|l| (l.op, l.calls, l.failed, l.ext.map(|e| (e.hook, e.outcome))))
+                .collect();
+            assert_eq!(
+                l,
+                [(spans::EXT_HOOK, 1, failed, Some(("get.admit", outcome)))],
+                "{outcome}"
+            );
+        }
+    }
+
+    /// A gate that continues every `put.admit` and answers `object.pre-publish` with one result.
+    struct PrePublishes(Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError>);
+
+    impl HookDispatcher for PrePublishes {
+        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+            Ok(PlanRef::Empty)
+        }
+        fn metadata_gate(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: MetadataView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            Ok(GateOutcome::Continue)
+        }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+            _: Duration,
+        ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+            self.0.clone()
+        }
+    }
+
+    /// WP-D2-02 (the bed's `put.admit calls 2, failed 1`, evidence wp-d2-02-pre-publish-bed-x86-20261108): a gated
+    /// PUT's two hooks are two `ext.hook` lines, each naming its own hook and outcome. An allowed pre-publish
+    /// (`publish`) is not a failure; a denied one is, on its own line, while put.admit's line stays `continue`.
+    #[test]
+    fn a_gated_put_s_two_hooks_are_two_ext_hook_lines_and_an_allowed_pre_publish_is_not_failed() {
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let md = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        for (answer, outcome, failed) in [
+            (
+                Ok(PrePublishOutcome::Publish {
+                    metadata: vec![(b"seen-size".to_vec(), b"3".to_vec())],
+                }),
+                "publish",
+                0,
+            ),
+            (
+                Ok(PrePublishOutcome::Deny {
+                    reason: BoundedReason::new("deny- keys are refused"),
+                }),
+                "EXT_HOOK_DENIED",
+                1,
+            ),
+        ] {
+            let g = crate::exec::pre_publish::PrePublishGate {
+                gate: Arc::new(PrePublishes(answer)),
+                package: PKG,
+                optional: false,
+                receipts: None,
+            };
+            spans::open();
+            assert_eq!(
+                run_with(&*g.gate, Some(PKG), false, &ctx, &target(false)),
+                Ok(())
+            );
+            let c = crate::exec::pre_publish::Candidate {
+                bucket: tid(BUCKET),
+                key: &key,
+                len: 3,
+                metadata: &md,
+            };
+            let published = crate::exec::pre_publish::run(&g, &ctx, &c, None);
+            assert_eq!(published.is_ok(), failed == 0, "{outcome}");
+            let lines = spans::close();
+            let got: Vec<_> = lines
+                .iter()
+                .map(|l| (l.op, l.calls, l.failed, l.ext.map(|e| (e.hook, e.outcome))))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (spans::EXT_HOOK, 1, 0, Some(("put.admit", "continue"))),
+                    (
+                        spans::EXT_HOOK,
+                        1,
+                        failed,
+                        Some(("object.pre-publish", outcome))
+                    ),
+                ],
+                "{outcome}"
+            );
+        }
+    }
+
+    /// WP-D2-03 task 3 (b) (XO binding): a CompleteMultipartUpload's pre-publish answer mints a receipt bound to the
+    /// ordered parts' digest and goes through the same release decision as a PUT's. ALLOW: an allowing gate with a
+    /// clean receipt publishes. DENY: the same allow whose receipt expired before the decision (a clock that jumps past
+    /// its lifetime) is refused with nothing to publish (`complete_upload_gated` returns the gate's `Err` before any
+    /// commit), and so is a veto. The receipt names the Complete's candidate generation.
+    #[test]
+    fn a_gated_complete_publishes_only_on_a_releasing_receipt_over_its_parts() {
+        use crate::exec::receipts::ReceiptBook;
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static T: AtomicU64 = AtomicU64::new(1_000);
+        fn jumping() -> u64 {
+            T.fetch_add(10, Ordering::SeqCst)
+        }
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        let c = crate::exec::pre_publish::Candidate {
+            bucket: tid(BUCKET),
+            key: &key,
+            len: 6 << 20,
+            metadata: &none,
+        };
+        let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
+        let generation: InternalGenerationId = tid(BUCKET);
+        let parts_digest = [0x9A; 32];
+        let allow = || Ok(PrePublishOutcome::Publish { metadata: vec![] });
+        let gate = |answer, book: ReceiptBook| crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(answer)),
+            package: PKG,
+            optional: false,
+            receipts: Some(Arc::new(book)),
+        };
+        // ALLOW
+        let steady = ReceiptBook::with_clock(node, PKG, 1, None, || 1_000).unwrap();
+        let g = gate(allow(), steady);
+        assert_eq!(
+            crate::exec::pre_publish::run(&g, &ctx, &c, Some((generation, parts_digest))),
+            Ok(none.clone())
+        );
+        // DENY: the allow's receipt expired before the decision
+        let late = ReceiptBook::with_clock(node, PKG, 1, Some(1), jumping).unwrap();
+        let g = gate(allow(), late);
+        assert_eq!(
+            crate::exec::pre_publish::run(&g, &ctx, &c, Some((generation, parts_digest))),
+            Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL))
+        );
+        // DENY: a veto
+        let steady = ReceiptBook::with_clock(node, PKG, 1, None, || 1_000).unwrap();
+        let g = gate(
+            Ok(PrePublishOutcome::Deny {
+                reason: BoundedReason::new("no"),
+            }),
+            steady,
+        );
+        assert_eq!(
+            crate::exec::pre_publish::run(&g, &ctx, &c, Some((generation, parts_digest))),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+        );
+    }
+
+    /// WP-D2-03 task 4, Q3 (c), and the `gated_complete` wiring (task 3 (b) review MED): a Complete bound to a
+    /// pre-publish gate hands object-io the answer gate and, in its request, the proposal gate the commit runs inside
+    /// its version transaction. ALLOW: the admission's pipeline and policy generations still hold, and the answer's
+    /// receipt binds the Complete's generation and ordered-parts digest (it is found for that digest, never another).
+    /// DENY: a moved pipeline or policy generation, or a missing record, refuses (`IO_PUBLISH_CONFLICT`); object-io's
+    /// commit then publishes nothing (`a_complete_s_gate_runs_in_its_transaction_on_its_own_reads`).
+    #[test]
+    fn a_gated_complete_carries_its_proposal_gate_and_binds_its_receipt_to_the_parts() {
+        use crate::exec::receipts::ReceiptBook;
+        use crate::exec::tests::bed_view;
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
+        use nv_stx_metadata::records::publication::PolicyStripe;
+        use nv_stx_object_io::pipeline::multipart::{CompleteCandidate, CompleteRequest};
+        use nv_stx_object_io::pipeline::publication::GateFacts;
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let generation: InternalGenerationId = tid(BUCKET);
+        let req = CompleteRequest {
+            ctx: &ctx,
+            bucket: tid(BUCKET),
+            key: &key,
+            upload_id: tid(0x71),
+            generation,
+            commit_id: tid(0x72),
+            manifest_id: tid(0x73),
+            parts: &[],
+            committed_at_ns: 1,
+            placement_generation: 1,
+            handoff_event_id: tid(0x74),
+            committed_event_id: None,
+            audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+                audit_event_id: tid(0xA7),
+                outbox_event_id: tid(0xA8),
+            },
+            metadata: None,
+            gated: None,
+            gate: None,
+        };
+        let node = nv_stx_types::id::NodeId::from_bytes([0x11; 16]).unwrap();
+        let book = Arc::new(ReceiptBook::with_clock(node, PKG, 1, Some(60_000), || 1_000).unwrap());
+        let g = crate::exec::pre_publish::PrePublishGate {
+            gate: Arc::new(PrePublishes(Ok(PrePublishOutcome::Publish {
+                metadata: vec![],
+            }))),
+            package: PKG,
+            optional: false,
+            receipts: Some(book.clone()),
+        };
+        let pipeline = ctx.bucket().unwrap().pipeline_generation.get();
+        let policy = ctx.policy_generation().get();
+        let record = |p: u64| {
+            let mut b = bed_view::bucket_record(BucketState::Active);
+            b.pipeline_generation = p;
+            b
+        };
+        let parts_digest = [0x9A; 32];
+        let out = crate::exec::serve::complete_gated_with(&g, &req, |r, gate| {
+            let pg = r
+                .gate
+                .expect("a gated Complete carries its proposal gate into the commit");
+            let admit = |b: Option<BucketRecord>, s: Option<PolicyStripe>| {
+                pg.admit(&GateFacts {
+                    bucket: b.as_ref(),
+                    policy_stripe0: s.as_ref(),
+                })
+                .map_err(|e| e.code())
+            };
+            let conflict = Err(nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+            // ALLOW
+            assert_eq!(
+                admit(Some(record(pipeline)), Some(bed_view::stripe0(policy))),
+                Ok(())
+            );
+            // DENY
+            assert_eq!(
+                admit(Some(record(pipeline + 1)), Some(bed_view::stripe0(policy))),
+                conflict
+            );
+            assert_eq!(
+                admit(Some(record(pipeline)), Some(bed_view::stripe0(policy + 1))),
+                conflict
+            );
+            assert_eq!(admit(None, Some(bed_view::stripe0(policy))), conflict);
+            assert_eq!(admit(Some(record(pipeline)), None), conflict);
+            gate(&CompleteCandidate {
+                len: 6 << 20,
+                etag: vec![],
+                parts_digest,
+            })
+        });
+        let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        assert_eq!(out.map_err(|e| e.code()), Ok(none.clone()));
+        let c = crate::exec::pre_publish::Candidate {
+            bucket: tid(BUCKET),
+            key: &key,
+            len: 6 << 20,
+            metadata: &none,
+        };
+        let hook = nv_stx_extension_api::hooks::HookId::from_name("object.pre-publish").unwrap();
+        assert!(
+            book.reuse(&book.facts(&ctx, &c, generation, parts_digest, hook))
+                .is_some()
+        );
+        assert!(
+            book.reuse(&book.facts(&ctx, &c, generation, [0x9B; 32], hook))
+                .is_none()
+        );
+    }
+
+    pub(super) fn put_ctx() -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),
             target_scope: ns(A),
@@ -3833,6 +4296,15 @@ mod put_admit_gate {
             ));
             self.0.clone()
         }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+            _: Duration,
+        ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+            Err(ExtError::HookError)
+        }
     }
 
     fn fixed(r: Result<GateOutcome, ExtError>) -> Fixed {
@@ -3866,6 +4338,7 @@ mod put_admit_gate {
         // DENY: a veto is EXT_HOOK_DENIED (gate_rejected, S3 AccessDenied 403), never a pass
         let deny = fixed(Ok(GateOutcome::Deny {
             reason: BoundedReason::new("dataset-id metadata is required"),
+            code: None,
         }));
         assert_eq!(
             run(&deny, &ctx, &target(false)),
@@ -3991,6 +4464,7 @@ mod put_admit_gate {
         fn deny() -> Fixed {
             fixed(Ok(GateOutcome::Deny {
                 reason: BoundedReason::new("dataset-id metadata is required"),
+                code: None,
             }))
         }
 
@@ -4006,14 +4480,30 @@ mod put_admit_gate {
         fn a_listed_bucket_s_put_goes_through_put_admit_and_a_refusing_provider_refuses_it() {
             let (mem, ctx, g) = (stored("gated-bucket"), put_ctx(), deny());
             assert_eq!(
-                block_on(admit(&g, None, Some(&list()), &mem, &ctx, &target(true))),
+                block_on(admit(
+                    &g,
+                    None,
+                    false,
+                    Some(&list()),
+                    &mem,
+                    &ctx,
+                    &target(true)
+                )),
                 Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
             );
             assert_eq!(calls(&g), 1);
             // and a provider that lets it through admits it
             let ok = fixed(Ok(GateOutcome::Continue));
             assert_eq!(
-                block_on(admit(&ok, None, Some(&list()), &mem, &ctx, &target(true))),
+                block_on(admit(
+                    &ok,
+                    None,
+                    false,
+                    Some(&list()),
+                    &mem,
+                    &ctx,
+                    &target(true)
+                )),
                 Ok(())
             );
             assert_eq!(calls(&ok), 1);
@@ -4025,7 +4515,7 @@ mod put_admit_gate {
             let l = list();
             for _ in 0..2 {
                 assert_eq!(
-                    block_on(admit(&g, None, Some(&l), &mem, &ctx, &target(true))),
+                    block_on(admit(&g, None, false, Some(&l), &mem, &ctx, &target(true))),
                     Ok(())
                 );
             }
@@ -4040,6 +4530,7 @@ mod put_admit_gate {
                 block_on(admit(
                     &g,
                     None,
+                    false,
                     Some(&list()),
                     &Mem::default(),
                     &ctx,
@@ -4053,7 +4544,15 @@ mod put_admit_gate {
                 *body = vec![0xFF; 3];
             }
             assert_eq!(
-                block_on(admit(&g, None, Some(&list()), &mem, &ctx, &target(true))),
+                block_on(admit(
+                    &g,
+                    None,
+                    false,
+                    Some(&list()),
+                    &mem,
+                    &ctx,
+                    &target(true)
+                )),
                 Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
             );
             assert_eq!(calls(&g), 2);
@@ -4071,6 +4570,7 @@ mod put_admit_gate {
                 let r = crate::exec::put_admit::then_put(
                     g,
                     None,
+                    false,
                     Some((Some(&list()), mem)),
                     |f| block_on(f),
                     &ctx,
@@ -4142,6 +4642,7 @@ mod put_admit_gate {
                         deadline_ms: 2_000,
                     }],
                     order: 1,
+                    settings: None,
                 };
                 store(&mem, &b.self_key().unwrap().unwrap(), &b);
             }
@@ -4155,7 +4656,15 @@ mod put_admit_gate {
         fn the_bucket_s_binding_records_decide_before_the_list() {
             let (ctx, l) = (put_ctx(), list());
             let put = |g: &Fixed, mem: &Mem| {
-                block_on(admit(g, Some(DEV), Some(&l), mem, &ctx, &target(true)))
+                block_on(admit(
+                    g,
+                    Some(DEV),
+                    false,
+                    Some(&l),
+                    mem,
+                    &ctx,
+                    &target(true),
+                ))
             };
             // the records win over the list: listed, but its head row binds nothing, so no provider call
             let g = deny();
@@ -4178,6 +4687,7 @@ mod put_admit_gate {
             let r = crate::exec::put_admit::then_put(
                 &ok,
                 Some(DEV),
+                false,
                 Some((Some(&l), &other)),
                 |f| block_on(f),
                 &ctx,
@@ -4221,6 +4731,7 @@ mod put_admit_gate {
                     Some(_) => Ok(GateOutcome::Continue),
                     None => Ok(GateOutcome::Deny {
                         reason: BoundedReason::new("dataset-id metadata is required"),
+                        code: None,
                     }),
                 }
             }
@@ -4375,6 +4886,106 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
+    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
+    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
+    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
+    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
+    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
+    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
+    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cp007 = root.join("plugins/cp-007-validator");
+        assert!(
+            cp007.join("Cargo.toml").is_file(),
+            "harness: {} is missing (NO DATA)",
+            cp007.display()
+        );
+        let target_dir = root.join("target/s3-8-cp007");
+        // the plugin's directory is the working directory, so rustup honours the plugins workspace's toolchain file
+        let built = std::process::Command::new("cargo")
+            .args(["build", "--offline", "--locked", "--manifest-path"])
+            .arg(cp007.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&cp007)
+            .output()
+            .unwrap_or_else(|e| panic!("harness: cargo did not start (NO DATA): {e}"));
+        assert!(
+            built.status.success(),
+            "harness: CP-007 did not build (NO DATA): {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let exe = target_dir.join("debug/nv-stx-cp-007-validator");
+        let bytes = std::fs::read(&exe).unwrap();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
+        );
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let gate = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe: exe.clone(),
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+        })
+        .unwrap();
+        let with = |md: &[(&str, &str)]| px::PutTarget {
+            user_metadata: md
+                .iter()
+                .map(|(name, value)| px::UserMetadataEntry {
+                    name: name.as_bytes().to_vec(),
+                    value: value.as_bytes().to_vec(),
+                })
+                .collect(),
+            ..target(false)
+        };
+        let code = |r: Result<(), (RpcStatus, nv_stx_errors::ErrorCode)>| r.map_err(|(_, c)| c);
+        let ctx = put_ctx();
+        let put = |md: &[(&str, &str)]| code(run(&*gate, &ctx, &with(md)));
+        // ALLOW
+        assert_eq!(
+            put(&[("dataset-id", "ds-7"), ("classification", "internal")]),
+            Ok(())
+        );
+        assert_eq!(
+            put(&[
+                ("dataset-id", "ds-7"),
+                ("classification", "public"),
+                ("record-count", "42"),
+            ]),
+            Ok(())
+        );
+        // DENY: each kind of mismatch is CP-007's veto
+        for md in [
+            &[("classification", "public")][..],
+            &[("dataset-id", "ds-7")][..],
+            &[("dataset-id", ""), ("classification", "public")][..],
+            &[("dataset-id", "ds-7"), ("classification", "secret")][..],
+            &[
+                ("dataset-id", "ds-7"),
+                ("classification", "public"),
+                ("record-count", "-1"),
+            ][..],
+        ] {
+            assert_eq!(put(md), Err(nv_stx_errors::ext::EXT_HOOK_DENIED), "{md:?}");
+        }
+        // ALLOW after a veto: the worker still serves
+        assert_eq!(
+            put(&[("dataset-id", "ds-8"), ("classification", "restricted")]),
+            Ok(())
+        );
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
     /// D36 (c), nv-stx6's SEAM-16 condition: the PUT arm, the first reader of the stream and so of its early windows,
     /// runs only after `put.admit` Continue. DENY: a veto (EXT_HOOK_DENIED) and a failed gate (EXT_HOOK_TIMEOUT,
     /// EXT_PROVIDER_UNAVAILABLE) answer without it. ALLOW: Continue runs it once.
@@ -4389,6 +5000,7 @@ mod put_admit_gate {
             (
                 fixed(Ok(GateOutcome::Deny {
                     reason: BoundedReason::new("dataset-id metadata is required"),
+                    code: None,
                 })),
                 nv_stx_errors::ext::EXT_HOOK_DENIED,
             ),
@@ -4405,6 +5017,7 @@ mod put_admit_gate {
             let r = crate::exec::put_admit::then_put(
                 &gate,
                 None,
+                false,
                 no_records,
                 |f| block_on(f),
                 &ctx,
@@ -4419,6 +5032,7 @@ mod put_admit_gate {
         let r = crate::exec::put_admit::then_put(
             &allow,
             None,
+            false,
             no_records,
             |f| block_on(f),
             &ctx,
@@ -4427,5 +5041,314 @@ mod put_admit_gate {
         );
         assert_eq!(r, Ok(()));
         assert_eq!(read.get(), 1);
+    }
+}
+
+/// nv-stx2's card profile of 10 November 2026 (71 ms of an 82.5 ms DELETE outside every span): a DELETE's root read and
+/// its transaction are each one span class under the Dispatch, also when a W6 failpoint leaves the commit unknown (the
+/// transaction class then counts as failed); outside an open Dispatch the DELETE records nothing.
+#[cfg(feature = "bed-config-source")]
+mod delete_spans {
+    use super::*;
+    use crate::exec::failpoint::W6;
+    use crate::exec::spans;
+    use nv_stx_errors::Effect;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+
+    #[test]
+    fn a_delete_s_root_read_and_transaction_are_each_one_span_class() {
+        let mem = crate::exec::audit_sealer::run_tests::Mem::default();
+        let ctx = super::put_admit_gate::put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let req = DeleteRequest {
+            ctx: &ctx,
+            bucket: tid(BUCKET),
+            key: &key,
+            generation: tid(0x61),
+            commit_id: tid(0x62),
+            handoff_event_id: tid(0x63),
+            now_ns: 0,
+            removed_event_id: None,
+            withdraw: &[],
+            withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for fp in [None, Some(W6::BeforeCommit)] {
+            spans::open();
+            let (_, deleted) = rt.block_on(crate::exec::serve::delete_steps(&mem, &req, fp));
+            let got = spans::close();
+            let classes: Vec<_> = got.iter().map(|c| (c.op, c.calls)).collect();
+            assert_eq!(
+                classes,
+                [("cp019.version_root", 1), ("cp019.delete", 1)],
+                "{fp:?}"
+            );
+            assert_eq!(got[1].failed, u32::from(deleted.is_err()), "{fp:?}");
+            if fp.is_some() {
+                assert_eq!(deleted.unwrap_err().effect(), Effect::Unknown);
+            }
+        }
+        let _ = rt.block_on(crate::exec::serve::delete_steps(&mem, &req, None));
+        assert!(spans::close().is_empty(), "no Dispatch open: nothing");
+    }
+}
+
+// =====================================================================================================================
+// S4.6 slice 3: the holder's own PutObject under its lock, fingerprint first (nv-stx7's ruling, 9 November 2026). The
+// tokens are the oracle's (`d91_dispatch_admission_ref.py`): A's PUT token whose SEAM-05 io (IoCapabilityFields 0x0501)
+// names `lock_token_fp(put-lock-token)`, names none, or is malformed
+// =====================================================================================================================
+
+mod put_lock {
+    use super::*;
+
+    /// A PUT in namespace A presenting the oracle's `token`, with `lock_token` in `PutTarget.lock_token` (field 8).
+    fn locked_put(fx: &mut Fx, token: &str, lock_token: Vec<u8>) -> proto::Envelope {
+        let g = reserve_write(fx, A, 1);
+        let mut env = put(A, token, GEN, Some(3), g);
+        let Some(Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put() targets a PUT")
+        };
+        t.lock_token = lock_token;
+        env
+    }
+
+    /// Admits `token` with `lock_token` on a fresh session; returns the result, the debug events, and whether the
+    /// request's write grant was still unspent afterwards.
+    fn try_admit(token: &str, lock_token: Vec<u8>) -> (Result<Admission, Refused>, String, bool) {
+        let mut fx = Fx::std();
+        let env = locked_put(&mut fx, token, lock_token);
+        let at = fx.at(1);
+        let (r, events) = captured(|| fx.admit(&env, at));
+        let grant = match env.body.as_ref() {
+            Some(Body::Dispatch(d)) => match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
+                Some(px::credit_ref::Kind::GrantId(g)) => *g,
+                _ => unreachable!("put() spends a grant"),
+            },
+            _ => unreachable!("put() builds a Dispatch"),
+        };
+        let what = GrantFor {
+            scope: ns(A),
+            class: CreditClass::Write,
+            request_id: raw(REQUEST),
+            route_attempt: 1,
+        };
+        let unspent = r.is_err()
+            && fx.s.dedupe_len() == 0
+            && fx.credits.redeem(fx.s.session.unwrap(), grant, what, at);
+        (r, events, unspent)
+    }
+
+    #[track_caller]
+    fn deny_lock(r: Result<Admission, Refused>) -> Refused {
+        deny(
+            r,
+            AdmitCheck::LockToken,
+            RpcStatus::Failed,
+            nv_stx_errors::lk::LK_TOKEN_INVALID,
+        )
+    }
+
+    /// DENY (fingerprint first): the PUT token's io names fingerprint A and the PUT presents token B. Refused at b2,
+    /// right after `verify`, before `revalidate`, the dedupe and the grant: nothing recorded, the grant unspent, and no
+    /// `LockFpMatched` exists, which is the only thing the open takes (so nothing was opened). The log names only the
+    /// case: no token or fingerprint bytes (SEAM-06 INV-LK-40).
+    #[test]
+    fn deny_a_token_the_io_fingerprint_does_not_name_before_any_open() {
+        let (r, events, unspent) = try_admit("token-put-stage-a-io-fp", v("put-lock-token-other"));
+        deny_lock(r);
+        assert!(unspent, "refused before the dedupe and the grant");
+        assert!(events.contains("case=\"fp_mismatch\""), "{events}");
+        let other = v("put-lock-token-other");
+        for secret in [
+            &other[..8],
+            &nv_stx_locks::token::lock_token_fp(&v("put-lock-token"))[..8],
+        ] {
+            let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+            let dbg = format!("{secret:?}");
+            let dbg = dbg.trim_end_matches(']');
+            assert!(!events.contains(&hex) && !events.contains(dbg), "{events}");
+        }
+    }
+
+    /// DENY each side missing: a token with no io fingerprint (no io at all, or an io that names none) and an io
+    /// fingerprint with no token. Every case is the same bytes as the mismatch (INV-LK-17: no oracle), each logged by
+    /// its case only.
+    #[test]
+    fn deny_each_side_missing_with_the_same_bytes() {
+        let (mismatch, _, _) = try_admit("token-put-stage-a-io-fp", v("put-lock-token-other"));
+        let mismatch = wire(&deny_lock(mismatch));
+        for (token, lock_token, case) in [
+            ("token-put-stage-a", v("put-lock-token"), "missing_fp"),
+            (
+                "token-put-stage-a-io-none",
+                v("put-lock-token"),
+                "missing_fp",
+            ),
+            ("token-put-stage-a-io-fp", Vec::new(), "unexpected_fp"),
+        ] {
+            let (r, events, unspent) = try_admit(token, lock_token);
+            assert_eq!(wire(&deny_lock(r)), mismatch, "{token}");
+            assert!(unspent, "{token}");
+            assert!(
+                events.contains(&format!("case=\"{case}\"")),
+                "{token}: {events}"
+            );
+        }
+    }
+
+    /// DENY: a malformed io (version 2; one trailing byte) is `AUZ_CAPABILITY_INVALID` at decode, before any token
+    /// work, whether or not the PUT presents the matching token (the agreed codes; `IO_CAPABILITY_INVALID` stays HELD).
+    #[test]
+    fn deny_a_malformed_io_at_decode() {
+        for token in ["token-put-stage-a-io-v2", "token-put-stage-a-io-trailing"] {
+            for lock_token in [v("put-lock-token"), Vec::new()] {
+                let (r, events, unspent) = try_admit(token, lock_token);
+                deny(
+                    r,
+                    AdmitCheck::IoFields,
+                    RpcStatus::CapabilityInvalid,
+                    auz::AUZ_CAPABILITY_INVALID,
+                );
+                assert!(unspent, "{token}");
+                assert!(!events.contains("case="), "no token work: {events}");
+            }
+        }
+    }
+
+    /// ALLOW: the holder's PUT (its token under its own io fingerprint) is admitted with the fingerprint proof and no
+    /// writer yet (the handler opens the proof); the dedupe is recorded as for any PUT. ALLOW: an unlocked PUT, with no
+    /// io or an io that names no fingerprint, carries no proof.
+    #[test]
+    fn allow_the_holders_put_and_an_unlocked_put() {
+        let (r, _, _) = try_admit("token-put-stage-a-io-fp", v("put-lock-token"));
+        let a = admitted(r);
+        assert!(a.lock.is_some());
+        assert!(a.writer.is_none());
+        for token in ["token-put-stage-a", "token-put-stage-a-io-none"] {
+            let (r, _, _) = try_admit(token, Vec::new());
+            let a = admitted(r);
+            assert!(a.lock.is_none() && a.writer.is_none(), "{token}");
+        }
+    }
+
+    /// The handler's open (`writer_lock::open_put_lock`) over a really sealed token. ALLOW: the holder's token for
+    /// this namespace, bucket and exact key names its fence and the requesting principal as the owner. DENY (each
+    /// `None`, answered as the one `LK_TOKEN_INVALID`): another cluster, a token for another key, a token of namespace
+    /// B, and a ring that does not hold the sealing key.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn the_opened_token_names_its_fence_and_the_requesting_owner() {
+        use crate::exec::lock_fp::match_put_lock;
+        use crate::exec::writer_lock::{lock_token_key, open_put_lock};
+        use nv_stx_cp_019_tikv_metadata::token_seal::{RingKey, RingKeyState, TokenRootRing};
+        use nv_stx_locks::token::{LockTokenHeader, LockTokenPayload, lock_token_fp, seal};
+        use nv_stx_object_io::pipeline::publication::HeldWriter;
+        use nv_stx_types::generation::{FencingCounter, LockTokenKeyGeneration, WriterFenceRef};
+        use zeroize::Zeroizing;
+
+        struct Ring(Zeroizing<[u8; 32]>, u32);
+        impl TokenRootRing for Ring {
+            fn key(&self, key_id: u32) -> Option<RingKey<'_>> {
+                (key_id == self.1).then_some(RingKey {
+                    secret: &self.0,
+                    state: RingKeyState::Active,
+                    not_after_ms: u64::MAX,
+                })
+            }
+            fn active(&self) -> Option<u32> {
+                Some(self.1)
+            }
+        }
+        let ring = Ring(Zeroizing::new([0x42; 32]), 1);
+        let cluster = nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap();
+        let epoch = NamespaceEpoch::new(1).unwrap();
+        let session = nv_stx_types::id::LockSessionId::from_bytes([0x5E; 16]).unwrap();
+        let counter = FencingCounter::new(4).unwrap();
+        let identity_in = |n: u8, key: &[u8]| nv_stx_locks::LockIdentity {
+            tenant: tid(0x01),
+            namespace: tid(n),
+            bucket: tid(BUCKET),
+            key: ObjectKey::from_wire_bytes(key).unwrap(),
+        };
+        let sealed = |n: u8, key: &[u8]| {
+            let identity = identity_in(n, key);
+            let header = LockTokenHeader {
+                cluster,
+                scope: ns(n),
+                bucket: tid(BUCKET),
+                scope_generation: epoch,
+                expires_at_ms: core::num::NonZeroU64::MAX,
+                sealing_key_id: LockTokenKeyGeneration::new(1).unwrap(),
+            };
+            let payload = LockTokenPayload {
+                workflow: true,
+                identity_digest: identity.digest(),
+                namespace_epoch: epoch,
+                fencing_counter: counter,
+                lock_session_id: session,
+                owner_principal_id: tid(0x08),
+                issued_at_ms: 0,
+            };
+            let key = lock_token_key(&ring, 1, &ns(n), true).unwrap();
+            seal(
+                &header,
+                &payload,
+                &key,
+                [0x3B; nv_stx_types::token::NONCE_LEN],
+            )
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+        };
+        let proof = |bytes: &[u8]| {
+            match_put_lock(bytes, Some(&lock_token_fp(bytes)))
+                .unwrap()
+                .unwrap()
+        };
+        // the admitted context of A's PUT of "k" by principal 08
+        let (r, _, _) = try_admit("token-put-stage-a", Vec::new());
+        let a = admitted(r);
+        let holder = sealed(A, KEY);
+        assert_eq!(
+            open_put_lock(&proof(&holder), &a.ctx, cluster, &ring),
+            Some(HeldWriter {
+                fence: WriterFenceRef {
+                    identity_digest: identity_in(A, KEY).digest(),
+                    fencing_counter: counter,
+                    session,
+                    namespace_epoch: epoch,
+                },
+                owner: a.ctx.principal().principal,
+            })
+        );
+        let other_cluster = nv_stx_types::id::ClusterId::from_bytes([0x5D; 16]).unwrap();
+        assert_eq!(
+            open_put_lock(&proof(&holder), &a.ctx, other_cluster, &ring),
+            None
+        );
+        assert_eq!(
+            open_put_lock(&proof(&sealed(A, b"k2")), &a.ctx, cluster, &ring),
+            None
+        );
+        assert_eq!(
+            open_put_lock(&proof(&sealed(B, KEY)), &a.ctx, cluster, &ring),
+            None
+        );
+        let empty = Ring(Zeroizing::new([0x42; 32]), 2);
+        assert_eq!(
+            open_put_lock(&proof(&holder), &a.ctx, cluster, &empty),
+            None
+        );
     }
 }

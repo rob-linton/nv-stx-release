@@ -1,7 +1,8 @@
 //! The built binary over real stdio: EOF exits 0; one session (initialize, tools/list, a tool call through a fake
 //! `nv-stxctl` named by `NV_STX_CTL`) writes only JSON-RPC lines to stdout; calls run concurrently (a long call never
 //! blocks `ping`), `notifications/cancelled` kills the call's child and suppresses its answer, a reused in-flight id
-//! and a ninth concurrent call are refused without spawning, and EOF cancels what is in flight.
+//! and a ninth concurrent call are refused without spawning; EOF answers the calls already received (a drain bounded by
+//! `--eof-drain`) and cancels what still runs at the bound.
 //!
 //! One test runs the REAL `nv-stxctl` under the adapter (`capabilities_show`), against a local TCP listener that
 //! accepts and closes: the CLI's own exit 13 must come back as kind `transport_failure`. The binary is taken from
@@ -211,7 +212,7 @@ fn a_session_over_stdio_answers_each_request_on_its_own_line() {
     assert_eq!(code, Some(0));
     assert!(rest.is_empty(), "{rest:?}");
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 28);
     assert_eq!(lines[2]["id"], 3);
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(
@@ -228,12 +229,12 @@ fn a_session_over_stdio_answers_each_request_on_its_own_line() {
 }
 
 /// M1: a call whose child sleeps 30 s does not hold up a later `ping`, which is answered in well under a second; EOF
-/// then cancels the call (its child is gone, it is never answered) and the adapter exits 0.
+/// then drains for `--eof-drain 1`, cancels the call (its child is gone, it is never answered) and the adapter exits 0.
 #[test]
 fn a_long_call_does_not_block_ping() {
     let d = scratch("ping");
     let p = sleeper(&d);
-    let mut s = Session::start(&p, &[], &[]);
+    let mut s = Session::start(&p, &["--eof-drain", "1"], &[]);
     s.send(&call(1, "capabilities_show", &json!({})));
     assert!(eventually(Duration::from_secs(10), || pids(&d).len() == 1));
     let t0 = Instant::now();
@@ -255,7 +256,7 @@ fn a_long_call_does_not_block_ping() {
 fn a_cancelled_call_kills_its_child_and_sends_no_response() {
     let d = scratch("cancel");
     let p = sleeper(&d);
-    let mut s = Session::start(&p, &[], &[]);
+    let mut s = Session::start(&p, &["--eof-drain", "1"], &[]);
     s.send(&call(7, "capabilities_show", &json!({})));
     assert!(
         eventually(Duration::from_secs(10), || pids(&d).len() == 1),
@@ -312,7 +313,7 @@ fn cancel_for_an_unknown_id_is_ignored() {
 fn a_reused_in_flight_id_is_refused() {
     let d = scratch("reuse");
     let p = sleeper(&d);
-    let mut s = Session::start(&p, &[], &[]);
+    let mut s = Session::start(&p, &["--eof-drain", "1"], &[]);
     s.send(&call(5, "capabilities_show", &json!({})));
     assert!(eventually(Duration::from_secs(10), || pids(&d).len() == 1));
     s.send(&call(5, "capabilities_show", &json!({})));
@@ -339,7 +340,7 @@ fn a_reused_in_flight_id_is_refused() {
 fn calls_over_the_cap_are_refused_without_spawning() {
     let d = scratch("cap");
     let p = sleeper(&d);
-    let mut s = Session::start(&p, &[], &[]);
+    let mut s = Session::start(&p, &["--eof-drain", "1"], &[]);
     for id in 1..=CAP as u64 {
         s.send(&call(id, "capabilities_show", &json!({})));
     }
@@ -367,13 +368,13 @@ fn calls_over_the_cap_are_refused_without_spawning() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// EOF with calls in flight: every child is killed, nothing is answered, and the adapter exits 0 within the bound
-/// (kill plus the reader grace), far inside the children's 30 s sleep.
+/// EOF with calls still running at the drain bound (`--eof-drain 1`): every child is killed, nothing is answered, and
+/// the adapter exits 0 within the bound (drain plus kill plus the reader grace), far inside the children's 30 s sleep.
 #[test]
-fn eof_cancels_in_flight_calls_and_exits_0() {
+fn eof_cancels_calls_still_running_at_the_drain_bound_and_exits_0() {
     let d = scratch("eof");
     let p = sleeper(&d);
-    let mut s = Session::start(&p, &[], &[]);
+    let mut s = Session::start(&p, &["--eof-drain", "1"], &[]);
     s.send(&call(1, "capabilities_show", &json!({})));
     s.send(&call(
         2,
@@ -604,5 +605,31 @@ fn the_real_nv_stxctl_maps_a_dropped_connection_to_transport_failure() {
         "the real CLI, run directly: {}",
         String::from_utf8_lossy(&direct.stderr)
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// XO ruling (12 November 2026): a scripted client pipes six requests (four of them calls whose child takes 2 s) and
+/// closes stdin at once; the adapter answers all six, then exits 0 (default drain, 30 s).
+#[test]
+fn a_piped_script_that_closes_stdin_gets_every_answer() {
+    let d = scratch("pipe");
+    let p = fake(&d, "sleep 2\nprintf '{}'\nexit 0");
+    let mut s = Session::start(&p, &[], &[]);
+    s.send(&ping(1));
+    for id in 2..=5 {
+        s.send(&call(id, "capabilities_show", &json!({})));
+    }
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}");
+    let (code, rest) = s.close(Duration::from_secs(25));
+    assert_eq!(code, Some(0));
+    let mut ids: Vec<u64> = rest.iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3, 4, 5, 6], "{rest:?}");
+    for v in rest
+        .iter()
+        .filter(|v| (2..=5).contains(&v["id"].as_u64().unwrap()))
+    {
+        assert_eq!(v["result"]["isError"], false, "{v}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

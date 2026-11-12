@@ -45,7 +45,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-fn block_on<F: Future>(f: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = core::pin::pin!(f);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
@@ -55,12 +55,12 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-fn code<T: core::fmt::Debug>(r: Result<T, MdError>) -> ErrorCode {
+pub(crate) fn code<T: core::fmt::Debug>(r: Result<T, MdError>) -> ErrorCode {
     r.unwrap_err().code()
 }
 
 /// A raw snapshot the bucket-admin paths never open (the double refuses `read_snapshot`).
-struct NoSnap;
+pub(crate) struct NoSnap;
 
 impl PolicySnapshot for NoSnap {
     async fn get(&mut self, _key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
@@ -78,17 +78,24 @@ impl PolicySnapshot for NoSnap {
 
 /// The in-memory store: encoded values (header and body) by key.
 #[derive(Default)]
-struct Mem {
+pub(crate) struct Mem {
     rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     begins: AtomicUsize,
     pages: AtomicUsize,
 }
 
 impl Mem {
-    fn snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    pub(crate) fn snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         self.rows.lock().unwrap().clone()
     }
-    fn get<R: Record>(&self, scope: &MetadataScope, k: &R::Key) -> Option<Versioned<R>> {
+    /// Stores `bytes` at `key` as is (a test may plant a value no CP-019 writer would store).
+    pub(crate) fn insert_value(&self, key: Vec<u8>, bytes: Vec<u8>) {
+        self.rows.lock().unwrap().insert(key, bytes);
+    }
+    pub(crate) fn begins(&self) -> usize {
+        self.begins.load(Ordering::SeqCst)
+    }
+    pub(crate) fn get<R: Record>(&self, scope: &MetadataScope, k: &R::Key) -> Option<Versioned<R>> {
         let key = k.encode(scope).unwrap();
         let bytes = self.rows.lock().unwrap().get(&key).cloned()?;
         Some(crate::authority::decode_record::<R>(&key, &bytes).unwrap())
@@ -156,7 +163,7 @@ struct Write {
     expect: Expect,
 }
 
-struct MemTxn<'a> {
+pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     writes: Vec<Write>,
@@ -360,7 +367,7 @@ impl MetadataAuthority for Mem {
 }
 
 /// A scope of namespace `ns` (tenant 1) for principal `who`: `BucketAdmin` of `op`, or `ObjectIo` for `None`.
-fn scope(ns: u8, who: u8, op: Option<OperationCode>) -> MetadataScope {
+pub(crate) fn scope(ns: u8, who: u8, op: Option<OperationCode>) -> MetadataScope {
     let tenant = TenantId::from_bytes([1; 16]).unwrap();
     MetadataScope::for_test(TestScopeParts {
         tenant,
@@ -382,15 +389,20 @@ fn scope(ns: u8, who: u8, op: Option<OperationCode>) -> MetadataScope {
     })
 }
 
-fn bucket(b: u8) -> BucketId {
+pub(crate) fn bucket(b: u8) -> BucketId {
     BucketId::from_bytes([b; 16]).unwrap()
 }
 
-fn commit(c: u8) -> CommitId {
+pub(crate) fn commit(c: u8) -> CommitId {
     CommitId::from_bytes([c; 16]).unwrap()
 }
 
-fn create<'a>(s: &'a MetadataScope, b: u8, name: &'a [u8], c: u8) -> CreateBucketRequest<'a> {
+pub(crate) fn create<'a>(
+    s: &'a MetadataScope,
+    b: u8,
+    name: &'a [u8],
+    c: u8,
+) -> CreateBucketRequest<'a> {
     CreateBucketRequest {
         scope: s,
         bucket: bucket(b),
@@ -410,9 +422,9 @@ fn delete(s: &MetadataScope, b: u8, c: u8) -> DeleteBucketRequest<'_> {
     }
 }
 
-const A: u8 = 0x2A;
-const B: u8 = 0x2B;
-const OWNER: u8 = 6;
+pub(crate) const A: u8 = 0x2A;
+pub(crate) const B: u8 = 0x2B;
+pub(crate) const OWNER: u8 = 6;
 const OTHER: u8 = 9;
 
 #[test]
@@ -1137,6 +1149,29 @@ fn put_bucket_versioning_stores_the_state_the_provider_admitted() {
             (Versioning::Enabled, Versioning::Suspended)
         ]
     );
+    // S4.6 slice 2 (the F5 race): each change advanced the policy generation and all S stripes with it (1 → 3), so a
+    // DELETE decided at an older snapshot finds its key's stripe newer and conflicts
+    let rec = mem
+        .get::<BucketRecord>(
+            &put,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.bucket_policy_generation, 3);
+    for stripe in 0..STRIPES {
+        let s = mem
+            .get::<PolicyStripe>(
+                &put,
+                &PolicyStripeKey {
+                    scope: StripeScope::Bucket(bucket(0x30)),
+                    stripe,
+                },
+            )
+            .unwrap();
+        assert_eq!(s.record.policy_generation, 3, "stripe {stripe}");
+    }
 }
 
 /// S4.6 slice 1 DENY: the provider's refusal is the answer and nothing is written; another namespace's scope is concealed

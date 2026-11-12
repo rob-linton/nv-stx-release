@@ -458,8 +458,11 @@ First rows (WP-D0-05 S4c-1a; codes assigned in this order; SEAM-26 §3.20 alread
 | 0x00070005 | `mgt.session.revoked` | node (J1) | A1 | `auz-audit-details.v1.proto#MgtSessionRevoked (owed)` | SEAM-14 | ADMIN §3 L106; SEAM-14 §3.21 (node logout). Envelope as 0x00070004 [PROPOSED] (S1.11, #1015) |
 | 0x00070006 | `mgt.session.login_failed` (1.0) | node (J1) | A1 | `audit-event.v1.proto#MgtLoginRefused` {1 common `MgtCommon`, 2 `source_key` 1-16 B (the throttle's `SourceKey` of the window's first refusal), 3 `suppressed` uint32} | SEAM-14 | Anonymous actor, target the node, action 8 `auth.sessions.create`, Denied `AUZ_LOGIN_FAILED`; folded per §3.7 "Refused node logins" [PROPOSED] (S1.11, #1033) |
 | 0x00070007 | `mgt.session.login_throttled` (1.0) | node (J1) | A1 | `audit-event.v1.proto#MgtLoginRefused` (as 0x00070006) | SEAM-14 | As 0x00070006, Denied `AUZ_RATE_LIMITED` [PROPOSED] (S1.11, #1033) |
+| 0x0007000D | `mgt.account.created` (1.0, #1499) | node (J1) | A1 | `audit-event.v1.proto#MgtAccountChanged` {1 common `MgtCommon`, 2 `principal_id` 16 B, 3 `role_set` 1-3 (bit 0 `node.operator`, bit 1 `node.read-only`)}, never the login, the password or its verifier | SEAM-17 | ADMIN §3 L106; SEAM-14 §3.19. A node.admin created a node-local account (`POST /v1/system/accounts`, action 39), in the one batch of its `0x8060` record; actor the node.admin principal, target the node [PROPOSED] |
+| 0x0007000E | `mgt.account.disabled` (1.0, #1499) | node (J1) | A1 | `audit-event.v1.proto#MgtAccountChanged` (as 0x0007000D: the principal and the roles it held) | SEAM-17 | ADMIN §3 L106; SEAM-14 §3.19. A node.admin disabled a node-local account (`…/{principal_id}/disable`, action 40), in the one batch of its next `0x8060` generation [PROPOSED] |
 | 0x000C0001 | `tel.audit.reserve_tier_changed` | per-scope | A1 | `audit-event.v1.proto#TelAuditReserveTierChanged` | SEAM-18 | MVP §16 L1195; §3.9 |
 | 0x00020001 | `io.object.published` (0.15) | namespace (T1) | A1: every publication, in every namespace (SEAM-05 0.6; no namespace policy can turn it off until SEAM-05's owed per-namespace rule exists). The object key is not in `details`; it enters only as a §3.2 S3-class redacted `AuditTarget` addition, owed with the kind's producer (X10b) | `audit-event.v1.proto#IoObjectPublished` | SEAM-05 | MVP §20 L1438 ("mandatory audit capture for the mutation"); SEAM-05 E11, INV-IO-48 |
+| 0x00020002 | `io.replay.record_quarantined` (1.0, #1667) | namespace | A1 | `audit-event.v1.proto#IoReplayRecordQuarantined` {1 `segment_id` 16 B, 2 `offset`, 3 `len` (0 = to the segment's end), 4 `reason_code` (the SEAM-20 code that refused it, never 0), 5 `commit_id` 0 or 16 B, 6 `internal_generation` 0 or 16 B} | SEAM-05 | MVP §16 L1095; SEAM-04 §3.19 step 3. The start replay of option (A) quarantined an acknowledged record it cannot publish; the replay is the actor, every start writes it again while the record stays quarantined, and it carries no object key or payload (the bucket is the target when the record's `OBJECT_META` decodes, else the namespace) [PROPOSED]. The next `io` codes are claimed by open branches (`io.publication.superseded`, `io.object.withdrawn`) and land with their code |
 | 0x000F0001 | `rpc.request.rejected` (0.15) | infrastructure (S1, node scope) | A1, which for a refusal kind means "mandatory, never dropped" (every admitted record is kept, and a folded rejection is counted into a record, with the one bounded crash loss of §3.7 "Rejection folding"), not "durable before an acknowledgement": nothing is acknowledged, the refusal is answered on the wire first and the record is admitted after it (§3.9 exemption) | `audit-event.v1.proto#RpcRequestRejected` | SEAM-08 | MVP §16 L1095 (security-relevant events audited); SEAM-08 §7; INV-TEL-55 |
 | 0x00010003 | `auz.credential.seal_integrity_failed` (0.16) | infrastructure (S1, node scope; system-only, never a namespace or tenant stream) | A1, which for a refusal kind means "mandatory, never lost without a count" (§3.7 "Integrity alarms"), not "durable before an acknowledgement": nothing is acknowledged, the caller's answer is the unknown key's and goes first | `auz-audit-details.v1.proto#CredentialSealIntegrityFailed (owed)` | SEAM-14 | MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); SEAM-14 §3.8 0.28 (per-record integrity faults) |
 | 0x000A0002 | `dev.mode.enable` (1.0) | node (J1) | A1 | none | SEAM-19 | ADMIN §9.5 L332-L336; `action` = SEAM-17 MGT audit_code 5 [PROPOSED] (S1.7/S1.8, #1027) |
@@ -530,6 +533,13 @@ are in §3.7 "Integrity alarms".
 
 [PROPOSED] (#1153, lane nv-stx3) **SEAM-18:** `con.binding.activated` 0x000B0002 and `con.binding.removed` 0x000B0003 with their details. `alg` is owed in the activated details (MED above).
 
+[PROPOSED] (#1664, WP-D1-01 S2.1; on main at f65aba775) **SEAM-18 §3.6, `con.binding.removed` 0x000B0003** also records a
+node-root unregister (SEAM-23 §3.7.3): action 14 (SEAM-17 `system.console_bindings.delete`), actor node-root, the
+request ID in field 12, and `ConBindingRemoved`'s unregister form, fields 5-8 (`from_state`, `credential_generation`,
+`unchanged`, `initiator` = 1 local), with an empty `claim_id` and `cause` 0. A claim failure keeps action 10, its
+`cause` 1-8 and fields 5-8 at 0. A repeat on a removed binding is one audit-only record with `unchanged` = true. The
+registry row's comment in `audit-kinds.v1.toml` still names only the claim-failure use (a code-side follow-up).
+
 [PROPOSED] (#1156, lane nv-stx3) **SEAM-18** (`audit-event.v1.proto`, the member table): `ConBindingActivated` gains 13 `alg_credential` and 14 `alg_desired_state`, each 1-64 ASCII graphic bytes, holding the success body's `alg` names.
 
 [PROPOSED] (#1303, WP-D1-01 T6b, lane nv-stx4; on main through combined B 6685fa674; nv-stx3's rulings as owner of
@@ -567,6 +577,40 @@ of SEAM-18 and SEAM-23, 8 November 2026) **Console kinds and stream sets, as bui
 record of every SEAM-23 device-group write. It is interim: the console store writes it through its `0xC00C` audit
 family, in the same batch as the write, until the console's C1 path exists. The code is reserved for that move, and
 `audit-kinds.v1.toml` has no row for it yet.
+
+[PROPOSED] (#1710, which folds #1709, #1721, #1727 and #1734, WP-D1-01 and WP-D3-29, lanes nv-stx4 and nv-stx3; and
+#1423; nv-stx3's rulings as owner of SEAM-17, SEAM-18 and SEAM-23, 9-10 November 2026) **Console C1 kinds as built.**
+`con.device_group.changed` 0x000B0012 above is now a registry row on C1 (details `ConDeviceGroupChanged` {1 `change`
+1-3: created, renamed, deleted}), so the interim note above is superseded. Every row below is stream `console` (C1),
+A1, owner SEAM-23, in `audit-kinds.v1.toml`, with its details member numbered by its code (oneof members
+720910-720929 in `audit-event.v1.proto`). Each record is written in the console store's batch with the state it
+records, before the answer, so an unknown outcome reconciles by request ID. Details hold IDs, codes and counts only:
+never a user_code, a device_code, a secret, a payload or a path. The `action` is SEAM-17 §3.2's code.
+
+| Code | Name | Details | `action` |
+|---|---|---|---|
+| 0x000B000E | `con.admin.role_changed` | `ConAdminRoleChanged` {1 `actor` 16 B, 2 `target` 16 B, 3 `from_role` (absent on a create), 4 `to_role` 1-2}: the console store's `0xC002` role byte, never a login, password or verifier | 25 |
+| 0x000B0013 | `con.source.changed` | `ConSourceChanged` {1 `source_id` 16 B (`po`), 2 `change` 1-3: created, updated, deleted}, never the URL, the allowed hosts or the credential reference | 34 |
+| 0x000B0017 | `con.enrollment.requested` | `ConEnrollmentRequested` {1 `authorization_id` (`dz`), 2 `node_id`, 3 `key_fingerprint` 32 B}; only for a create the pre-authentication budget admitted (SEAM-23 INV-CON-35: a budget refusal stays a metric); actor anonymous | 56 |
+| 0x000B0018 | `con.enrollment.approved` | `ConEnrollmentApproved` {1 `authorization_id`, 2 `node_id`, 3 `action_groups` 0-8 B (one SEAM-23 §3.5.3 code per byte, strictly ascending), 4 `unrecognized_count` 0-16 (delegated names that are no group name and so grant nothing)} | 57 |
+| 0x000B0019 | `con.enrollment.denied` | `ConEnrollmentDenied` {1 `authorization_id`, 2 `node_id`} | 58 |
+| 0x000B001A | `con.enrollment.redeemed` | `ConEnrollmentRedeemed` {1 `authorization_id`, 2 `node_id`, 3 `binding_id` 0 or 16 B (empty until the card's HELLO names it), 4 `delivery` 1 first, 2 redelivery}; actor anonymous | 59 |
+| 0x000B001B | `con.device.updated` | `ConDeviceUpdated` {1 `node_id`, 2 `changed_fields` 1-3 B, strictly ascending: 1 labels, 2 groups, 3 delegated_actions}, never the values | 60 |
+| 0x000B001C | `con.job.created` | `ConJobCreated` {1 `job_id` (`dj`), 2 `job_kind` 1 stage, 2 core_upgrade (the codec accepts 1..=2; later actions append codes), 3 `device_count` ≥ 1} | 61 |
+| 0x000B001D | `con.dev_session.created` | `ConDevSessionCreated` {1 `session_id` (`ds`), 2 `node_ids` 16 B per pinned card, 1-16 cards}. 0x000B000C and 0x000B000D still cover start and the epoch fence | 62 |
+| 0x000B001E | `con.dev_session.operation` | `ConDevSessionOperation` {1 `session_id`, 2 `op` 1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle, 7 core_bootstrap (the codec accepts 1..=7), 3 `seq` optional ≥ 1, 4 `digest` 0 or 32 B}: one kind for seven operations, each keeping its own code | 63-69 |
+| 0x000B001F | `con.store.recovered` | `ConStoreRecovered` {1 `poisoned_boot_id` 16 B, 2 `current_boot_id` 16 B (never the poisoned one), 3 `chain_index` (the last C1 index replayed, 0 when none)}; actor system | 70 |
+| 0x000B0020 | `con.enrollment.mismatch` | `ConEnrollmentMismatch` {1 `authorization_id`, 2 `node_id`, 3 `expected_fingerprint` 0 or 32 B (empty when the administrator's text is not a v1 fingerprint), 4 `presented_fingerprint` 32 B}; outcome denied `CON_FINGERPRINT_MISMATCH` | 57 |
+| 0x000B0021 | `con.enrollment.expired` | `ConEnrollmentExpired` {1 `authorization_id`, 2 `node_id`, 3 `observed_by` 1 approve, 2 deny, 3 redeem}; outcome denied, written only on the transition to Expired (a third mismatch writes 0x000B0020 then 0x000B0021 in one batch) | 57, 58 or 59 |
+
+- **Store recovery.** After a reboot under an earlier boot's `POISONED` marker, the open replays what the disk holds and
+  writes `con.store.recovered` as the first C1 record, in its own batch, and only then removes the marker. A failed
+  batch poisons the store again.
+- **Still interim on the `0xC00C` path** (string kinds, no registry row yet): `con.trust.changed` (action 28, reserved
+  for 0x000B0011), `con.package.evicted` (36, reserved for 0x000B0015) and `con.package.imported` (37, reserved for
+  0x000B0016).
+- The `action` codes of SEAM-17 §3.2 were ruled as 40-54 and renumbered to 56-70 before merge; the registry comments
+  and the console constants carry 56-70.
 
 ### 3.7 Audit admission paths and ordering
 
@@ -1030,6 +1074,7 @@ widens scope.
 | `nvstx_io_stage_peak_depth` | gauge | `dir`, `stage` | sys (node) | storage (lb as above) | Where a queue builds, per stage (MVP §18 L1239); §3.12.1 (0.9) |
 | `nvstx_auth_credential_integrity_faults_total` (0.16; owner SEAM-14) | counter | `reason` (`aead`, `malformed`, `foreign_owner` today; a per-metric key declared on this row, taking only the reasons registered in the §3.6 0x00010003 `reason` row, so its cardinality is bounded by that row) | sys | storage (CP-019) | Counts every per-record credential integrity fault, the occurrences the §3.6 dedupe suppresses, the ones folded into an overflow event (§3.6 "Rate bound") and the ones not admitted included (`auz.credential.seal_integrity_failed`, §3.7 "Integrity alarms"); host/security observations stay system-only (MVP §16 L1107) |
 | `nvstx_auth_peer_namespace_mismatch_total` (0.16; owner SEAM-14) | counter | `path` (`cache`, `meta`; a per-metric key declared on this row) | sys | lb | Counts every storage-peer answer for another namespace, suppressed, folded (§3.6 "Rate bound") and not-admitted ones included (`auz.peer.namespace_mismatch`); namespaces agree (MVP §6 L448), system-only (MVP §16 L1107) |
+| `nvstx_console_enrollment_polls_total` (1.0; owner SEAM-23) | counter | `answer` (`pending`, `slow_down`; a per-metric key declared on this row, so the registry-wide `outcome` is unchanged) | sys | console | Device-authorization redeem polls answered `pending` or `slow_down` (SEAM-23 §3.4.6): a poll writes no C1 record, so it is counted here. Served by the console's `GET /v1/system/metrics` (`services/nv-stx-console/src/metrics.rs`; `metrics.v1.toml` row, nv-stx3's ruling K1, 10 November 2026) [PROPOSED] |
 
 [ARCH] Per-rack capacity, fragment counts, under-protected stripes, quorum risk and rebuild progress are
 exposed through console, CLI and telemetry (MVP §11 L810). [ARCH] Provisioned versus used/reserved/burst
@@ -2791,4 +2836,5 @@ feed.
 | 1.0 | 9 November 2026 | `.yaml` registry mentions follow #1396 (f323dfcb3): metrics.v1.toml. §13 item 4's SEAM-03 and SEAM-03/09/12/15/21 rows name `metrics.v1.toml`; §3.11's S422-R1 note and the history rows keep their wording. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Merged #1254 (WP-D1-01 C1a) and #1287 (T5), on main through #1316 (6685fa674); nv-stx3's rulings as SEAM-18 and SEAM-23 owner, 8 November 2026: §3.6 "Console kinds and stream sets, as built": a kind row's `stream` is one class or a non-empty set (codegen `KindRow.streams`; the codec and `audit_ref.py` refuse a kind outside its set), the five `mgt.session.*` kinds are `["node", "console"]`; `con.binding.revoked`/`admin_removed` and `con.enrollment.grant_created`/`revoked`/`consumed`/`mismatch` (0x000B0005-0x000B000A, console, A1, details none) and `con.desired_state.updated` 0x000B000B (`ConDesiredStateUpdated` {from_revision, to_revision}); `LiveSource.console_id` field 4 (exactly one of `node_id`/`console_id`; C1 needs `console_id`); `MgtOrigin` 6 `http_console`. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | §3.6: console kinds `con.dev_session.started` 0x000B000C (details `none`, audit code 23) and `con.dev_session.invalidated` 0x000B000D (system actor, audit code 24) with `ConDevSessionInvalidated` {node_id, pinned_epoch, observed_epoch, observed_mode}, oneof member 720909 (#1303 WP-D1-01 T6b, lane nv-stx4, on main through combined B 6685fa674). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110 (#1664, f65aba775; SEAM-23 owner nv-stx3): §3.6 `con.binding.removed` 0x000B0003 also records a node-root console unregister: action 14, actor node-root, the request ID in field 12, `ConBindingRemoved` fields 5-8 (`from_state`, `credential_generation`, `unchanged`, `initiator` = 1 local), empty `claim_id`, `cause` 0; a repeat on a removed binding is one audit-only record with `unchanged`. The kind row's comment in `audit-kinds.v1.toml` still names only the claim-failure use (code-side follow-up). Clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

@@ -87,6 +87,8 @@ message PolicyStateAnswer {
   optional bytes bucket_owner = 4;      // 0.18: PrincipalId, the answered bucket's owner; present exactly when bucket_context is
   optional bytes namespace_owner = 5;   // 0.18: PrincipalId, the namespace's tenant root principal; absent: not held (deny)
   NamespaceAuthorityView namespace_authority = 6; // 0.25: REQUIRED in every answer; absent: the answer is refused
+  optional uint32 bucket_versioning = 7; // S4.6 slice 2: the BucketRecord's Versioning, 1 Unversioned, 2 Enabled,
+                                         // 3 Suspended; present exactly when bucket_context is; 0 and others refused
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope
@@ -144,14 +146,21 @@ message ListObjectsRequest {
   optional bytes continuation = 6;  // 1..=2,169 bytes when present
   uint32 max_keys = 7;
   bool encoding_url = 8;            // encoding-type=url: a query fingerprint input (SEAM-07 §3.13)
+  bool versions = 9;                // S4.6 slice 3b: every version of each key (ObjectVersionOrder 0x19), newest first
+  optional bytes version_marker = 10; // only with versions and start_after: empty = null, else a 16-byte generation
 }
 
-// One listed object: the ObjectHead summary of its current version (§3.6.1 HeadSummary).
+// One listed object: the ObjectHead summary of its current version (§3.6.1 HeadSummary), or on a versions page one
+// version of its key.
 message ListEntry {
   bytes key = 1;                    // 1..=1,024 bytes of UTF-8, exact
   uint64 logical_length = 2;
   bytes etag = 3;                   // <= 64 bytes, as stored
   uint64 last_modified_ms = 4;      // Unix milliseconds
+  bytes version = 5;                // versions page only: the version's 16-byte generation; empty otherwise
+  bool null_version = 6;            // the key's null version
+  bool is_latest = 7;               // the key's current version
+  bool delete_marker = 8;           // a delete marker: logical_length 0 and no etag
 }
 
 // One page in key order. At most 1,000 entries plus common prefixes; next_continuation is present exactly when
@@ -248,4 +257,34 @@ message LbReadPlan {
 message Tag {
   bytes key = 1;
   bytes value = 2;
+}
+
+// --- LookupLimits (C2 method 6; SEAM-21 slice 1, bucket limits) ------------------------------------------------------
+// The effective rate and concurrency terms (SEAM-21 §3.4 dimensions 0x0010-0x0013) of one scope inside the verified
+// context's namespace. CP-019 serves a Bucket scope from its BucketConfigDocument 0x0A config_kind 0x0100 (an absent
+// dimension is the SEAM-21 registry default) and refuses the other two kinds until their documents exist. The SEAM-03
+// §3.16 rows for these messages are owed in the daily docs PR.
+
+// SEAM-21 §3.3 scope_kind: 3 Namespace (id empty: the context's), 4 Bucket (BucketId), 6 PrincipalInNamespace
+// (PrincipalId); every other kind is refused.
+message QuotaScope {
+  uint32 kind = 1;
+  bytes id = 2;
+}
+
+message LookupLimitsRequest {
+  LbVerifiedContext ctx = 1;      // required
+  repeated QuotaScope scopes = 2; // exactly one (slice 1), so the answer's generation is that scope's
+}
+
+message LimitTerm {
+  QuotaScope scope = 1;           // required
+  uint32 dimension = 2;           // 0x0010..=0x0013
+  bytes terms = 3;                // SEAM-21 LimitTerms record form: ceiling || guaranteed u64 BE || burst, 10..=26 bytes
+}
+
+// At most four terms (one per dimension of the one scope).
+message LimitsAnswer {
+  repeated LimitTerm terms = 1;
+  uint64 limits_generation = 2;   // the scope's limits document generation; 0 (omitted): no document ("lim-0")
 }

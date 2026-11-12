@@ -2,6 +2,8 @@
 //! `ScopeGate` CP-019's does): grants minted by the kernel from a storage live view, the per-page revalidation, the
 //! read-only probe, the per-page `FeedDelivery` scope, and the committed feed delivering an idle namespace under its
 //! grant, each against the scope gate. Test-only, never integration evidence (the real-TiKV half is the bed).
+// the kernel's `outbox-scan-mint` is enabled by the bed's build only (SEAM-01 layers.toml)
+#![cfg(feature = "bed-config-source")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,7 +13,7 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nv_stx_errors::md;
@@ -46,7 +48,7 @@ use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on, bucket, ctx, scope, tid};
 use crate::exec::bench_replay::RecoveryLive;
 use crate::exec::committed_feed::{
-    ACK, CONSUMER, CommittedEvent, CommittedFeed, Deliver, Delivery, FeedRun,
+    ACK, CONSUMER, CommittedEvent, CommittedFeed, Deliver, Delivery, FeedRun, GRANT_TTL,
 };
 use crate::exec::jobs::{Finish, JobInput, Jobs};
 use nv_stx_metadata::records::job::JobState;
@@ -155,8 +157,19 @@ fn steady() -> Views {
     views(|_, _| Ok(Some(live_ns(1))))
 }
 
+/// The grants of `minted`, in order.
+fn granted(minted: Vec<Minted>) -> Vec<OutboxScanGrant> {
+    minted
+        .into_iter()
+        .filter_map(|m| match m {
+            Minted::Grant(g) => Some(g),
+            Minted::Retry(_) => None,
+        })
+        .collect()
+}
+
 fn grant() -> OutboxScanGrant {
-    let mut grants = block_on(mint_grants(&steady(), &[ns()], deadline()));
+    let mut grants = granted(block_on(mint_grants(&steady(), &[ns()], deadline())));
     assert_eq!(grants.len(), 1);
     grants.pop().unwrap()
 }
@@ -182,6 +195,7 @@ fn emitted(mem: &Mem, p: u16, order: u64) {
                 policy_generation: 4,
                 trace_id: Vec::new(),
                 data: vec![1; 8],
+                bytes_through: None,
             },
         ),
     );
@@ -196,6 +210,7 @@ fn cursor(consumer: &str, acked: u64) -> OutboxConsumer {
         acked_order: acked,
         consumer_fence: 1,
         updated_ns: 1,
+        bytes_acked: None,
     }
 }
 
@@ -242,11 +257,11 @@ fn violation<T: core::fmt::Debug>(r: Result<T, MdError>, what: &str) {
 }
 
 /// ALLOW and DENY (d) at the storage call site: one grant per namespace whose live view answers it Active; a namespace
-/// the view does not answer (unknown or not Active) and one whose view could not be read are skipped; an instance that
-/// is not storage mints none.
+/// the view does not answer (unknown or not Active) and one whose view could not be read are skipped (S3.4: answered
+/// `Retry`, in order); an instance that is not storage mints none.
 #[test]
 fn s625f_one_grant_per_live_namespace_and_a_refused_one_is_skipped() {
-    let grants = block_on(mint_grants(
+    let minted = block_on(mint_grants(
         &views(|s, _| {
             if s.namespace == tid(0x04) {
                 Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
@@ -266,6 +281,24 @@ fn s625f_one_grant_per_live_namespace_and_a_refused_one_is_skipped() {
         ],
         deadline(),
     ));
+    let retried: Vec<NamespaceScope> = minted
+        .iter()
+        .filter_map(|m| match m {
+            Minted::Retry(s) => Some(*s),
+            Minted::Grant(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        retried,
+        vec![
+            other_ns(),
+            NamespaceScope {
+                tenant: tid(0x01),
+                namespace: tid(0x04),
+            },
+        ]
+    );
+    let grants = granted(minted);
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].scope(), ns());
     assert_eq!(grants[0].minted_by(), local().issuer);
@@ -276,7 +309,7 @@ fn s625f_one_grant_per_live_namespace_and_a_refused_one_is_skipped() {
     let mut lb_views = steady();
     lb_views.local = lb;
     let none = block_on(mint_grants(&lb_views, &[ns()], deadline()));
-    assert!(none.is_empty());
+    assert!(matches!(none.as_slice(), [Minted::Retry(s)] if *s == ns()));
 }
 
 /// ALLOW, the read-only probe: an idle namespace's undelivered event (no cursor yet) is found in its partition and
@@ -612,6 +645,11 @@ fn put_row<R: nv_stx_metadata::authority::Record>(mem: &Mem, k: &R::Key, v: &R) 
 /// into the start replay, so nothing re-drives it and no PUT notes the namespace after the restart. The bucket record
 /// is the bucket's.
 fn two_sync_put_left(mem: &Mem, key: &[u8]) {
+    two_sync_put_at(mem, key, 1);
+}
+
+/// [`two_sync_put_left`] with its event at `order` of `P`.
+fn two_sync_put_at(mem: &Mem, key: &[u8], order: u64) {
     bucket_row(mem);
     version_row(mem, key);
     let data = Committed {
@@ -624,10 +662,36 @@ fn two_sync_put_left(mem: &Mem, key: &[u8]) {
     }
     .encode()
     .unwrap();
-    emitted(mem, P, 1);
-    if let Some((_, e)) = mem.outbox.lock().unwrap().get_mut(&(P, 1)) {
-        e.data = data;
-    }
+    event_at(mem, order, EventClass::ObjectCommitted, data);
+}
+
+/// An outbox event of `class` at `order` of `P` (any order: its ID is the order's bytes), as its own commit wrote it.
+fn event_at(mem: &Mem, order: u64, class: EventClass, data: Vec<u8>) {
+    let mut b = [0x7E; 16];
+    b[8..].copy_from_slice(&order.to_be_bytes());
+    let id = OutboxEventId::from_bytes(b).unwrap();
+    mem.outbox.lock().unwrap().insert(
+        (P, order),
+        (
+            OutboxEventKey {
+                partition: P,
+                commit_order: order,
+                event: id,
+            },
+            OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: event_type(class),
+                time_ns: 1,
+                partition: u32::from(P),
+                commit_order: order,
+                commit_id: vec![0x33; 16],
+                policy_generation: 4,
+                trace_id: Vec::new(),
+                data,
+                bytes_through: None,
+            },
+        ),
+    );
 }
 
 /// The observer double: takes every event and keeps what it was handed.
@@ -650,9 +714,18 @@ fn now() -> u64 {
 /// A fresh committed feed (a started process: nothing of a previous one's table or jobs in memory), its job holder,
 /// and `port` as its grants' live view (`None`: no grant path, the feed before S6.25 (F)).
 fn feed(port: Option<Views>) -> (CommittedFeed, Arc<Seen>) {
+    feed_at(port, now)
+}
+
+/// [`feed`] with `clock` as its clock (Unix ms; S3.4's backoff runs on it).
+fn feed_at(port: Option<Views>, clock: fn() -> u64) -> (CommittedFeed, Arc<Seen>) {
     let seen = Arc::new(Seen::default());
-    let mut f = CommittedFeed::new(Box::new(Port(seen.clone())), Arc::default())
-        .with_jobs(Jobs::with_holder([0xA1; 16], now));
+    let mut f = CommittedFeed::new(
+        Box::new(Port(seen.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_jobs(Jobs::with_holder([0xA1; 16], clock));
     if let Some(p) = port {
         f = f.with_grant_live(Box::new(p));
     }
@@ -719,6 +792,7 @@ fn s625f_condition_3_end_to_end_a_delivery_under_the_grant_equals_one_under_a_li
             content_type: b"image/png".to_vec(),
             user_metadata: vec![(b"colour".to_vec(), b"blue".to_vec())],
             generation: [0x45; 16],
+            bucket_id: bucket(),
         }]
     );
     let (jg, jc) = (jobs(&granted), jobs(&noted));
@@ -798,4 +872,279 @@ fn s625f_e_the_feed_drops_a_grant_refused_at_a_delivery_page() {
     f.committed(&ctx(), bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
     assert_eq!(seen.0.lock().unwrap().len(), 1);
+}
+
+/// The live-view double of the S3.4 tests: `answer(nth read)`, the number of reads kept in `reads`.
+fn counted(
+    reads: &Arc<AtomicUsize>,
+    answer: impl Fn(usize) -> Answer + Send + Sync + 'static,
+) -> Views {
+    let r = reads.clone();
+    views(move |_, n| {
+        r.store(n + 1, Ordering::SeqCst);
+        answer(n)
+    })
+}
+
+/// What one delivery of the two-sync PUT's `k` leaves: the observer called once with it, one job that succeeded, the
+/// cursor at `acked`, and no event added (no commit).
+fn delivered_once(mem: &Mem, seen: &Seen, acked_at: u64, events: usize) {
+    let s = seen.0.lock().unwrap();
+    assert_eq!(s.len(), 1, "the observer is called once");
+    assert_eq!(s[0].key, b"k".to_vec());
+    let j = mem.rows_of::<Job>();
+    assert_eq!(j.len(), 1, "one job");
+    assert_eq!(j[0].job_state(), Some(JobState::Succeeded));
+    assert_eq!(acked(mem), acked_at);
+    assert_eq!(
+        mem.outbox.lock().unwrap().len(),
+        events,
+        "no new event: no commit"
+    );
+}
+
+/// S3.4 G1 ALLOW (INV-MD-30, at least once): the namespace's first live-view read (its mint's) fails, so no grant and
+/// nothing delivered on that pass. It is not tried again before its first backoff (1 s) and is then delivered with NO
+/// new commit: one job, the observer called once. Later passes deliver nothing more.
+#[test]
+fn s34_g1_a_namespace_whose_mint_failed_is_delivered_on_a_later_pass_without_a_commit() {
+    static CLOCK: AtomicU64 = AtomicU64::new(90_000_000);
+    fn clock() -> u64 {
+        CLOCK.load(Ordering::SeqCst)
+    }
+    let mem = Mem::default();
+    two_sync_put_left(&mem, b"k");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (f, seen) = feed_at(
+        Some(counted(&reads, |n| {
+            if n == 0 {
+                Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
+            } else {
+                Ok(Some(live_ns(1)))
+            }
+        })),
+        clock,
+    );
+    f.scan_idle(&[ns()]);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 0);
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "one mint attempt");
+    assert!(mem.rows_of::<Job>().is_empty());
+    CLOCK.fetch_add(999, Ordering::SeqCst);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 0);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "not tried again before 1 s"
+    );
+    CLOCK.fetch_add(1, Ordering::SeqCst);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.failed, run.retried), (1, 0, 0));
+    CLOCK.fetch_add(600_000, Ordering::SeqCst);
+    assert_eq!(passes(&f, &mem).delivered, 0, "never delivered twice");
+    delivered_once(&mem, &seen, 1, 1);
+}
+
+/// S3.4 G2 ALLOW (INV-ERR-28): the grant is minted and the probe finds the event; the first delivery page's live read is
+/// slow and the grant's deadline passes meanwhile (nothing else moved: the view stays Active at epoch 1), so its
+/// revalidation refuses it: nothing delivered, nothing committed. After its backoff (1 s) the namespace is re-adopted
+/// under a NEW grant, minted from a fresh view, and delivered once with no new commit.
+#[test]
+fn s34_g2_a_grant_that_expired_mid_delivery_is_re_minted_and_the_event_delivered() {
+    static CLOCK: AtomicU64 = AtomicU64::new(90_000_000);
+    fn clock() -> u64 {
+        CLOCK.load(Ordering::SeqCst)
+    }
+    let mem = Mem::default();
+    two_sync_put_left(&mem, b"k");
+    // the mint (1 read) and the probe (one per partition); the next read is the first delivery page's
+    let page_read = 1 + usize::from(OUTBOX_PARTITIONS);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (f, seen) = feed_at(
+        Some(counted(&reads, move |n| {
+            if n == page_read {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Ok(Some(live_ns(1)))
+        })),
+        clock,
+    );
+    f.set_grant_ttl(Duration::from_millis(200));
+    f.scan_idle(&[ns()]);
+    let _ = mem.counts();
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 0);
+    assert!(
+        reads.load(Ordering::SeqCst) > page_read,
+        "a delivery page was revalidated"
+    );
+    assert!(seen.0.lock().unwrap().is_empty());
+    assert!(mem.rows_of::<Job>().is_empty(), "no job enqueued");
+    assert_eq!(mem.counts().1, 0, "nothing committed");
+    assert_eq!(acked(&mem), 0);
+    // not re-adopted before its backoff
+    let reads_dropped = reads.load(Ordering::SeqCst);
+    assert_eq!(block_on(f.run_once(&mem)).delivered, 0);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        reads_dropped,
+        "no read before 1 s"
+    );
+    f.set_grant_ttl(GRANT_TTL);
+    CLOCK.fetch_add(1_000, Ordering::SeqCst);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.failed, run.retried), (1, 0, 0));
+    assert_eq!(passes(&f, &mem).delivered, 0, "never delivered twice");
+    delivered_once(&mem, &seen, 1, 1);
+}
+
+/// S3.4 G2 DENY: a namespace the live view answers not Active is never granted, never delivered, and nothing is begun or
+/// written; its view is read once per backoff, the wait doubling from 1 s to the 60 s cap (proved on the test clock
+/// over 200 passes one second apart), never once per pass.
+#[test]
+fn s34_g2_deny_a_namespace_not_active_is_never_delivered_and_its_view_is_read_once_per_backoff() {
+    static CLOCK: AtomicU64 = AtomicU64::new(90_000_000);
+    fn clock() -> u64 {
+        CLOCK.load(Ordering::SeqCst)
+    }
+    let mem = Mem::default();
+    two_sync_put_left(&mem, b"k");
+    let rows = mem.rows.lock().unwrap().clone();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (f, seen) = feed_at(Some(counted(&reads, |_| Ok(None))), clock);
+    f.scan_idle(&[ns()]);
+    let _ = mem.counts();
+    let mut read_at = Vec::new();
+    for second in 0..200u64 {
+        let before = reads.load(Ordering::SeqCst);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.failed, run.retried), (0, 0, 0));
+        let now = reads.load(Ordering::SeqCst);
+        assert!(now - before <= 1, "at most one read a pass");
+        if now > before {
+            read_at.push(second);
+        }
+        CLOCK.fetch_add(1_000, Ordering::SeqCst);
+    }
+    // waits of 1, 2, 4, 8, 16, 32 s, then 60 s (the cap)
+    assert_eq!(read_at, vec![0, 1, 3, 7, 15, 31, 63, 123, 183]);
+    assert_eq!(reads.load(Ordering::SeqCst), 9);
+    assert!(seen.0.lock().unwrap().is_empty());
+    assert_eq!(mem.counts(), (0, 0, 0), "nothing begun or written");
+    assert_eq!(*mem.rows.lock().unwrap(), rows);
+    assert_eq!(acked(&mem), 0);
+}
+
+/// S3.4 G3 ALLOW: an idle namespace whose partition holds 257 events of other classes (audit, gc hand-off) before its
+/// one undelivered `object.committed` event: the first, full page names no bucket, so it looks ahead in the same read,
+/// names the event's bucket on its cursor commit and moves past the other events; the event is then delivered after
+/// the restart with NO new commit. One job, the observer called once, the cursor past it (258), and every cursor
+/// commit's marker names the event's bucket (this namespace's own).
+#[test]
+fn s34_g3_an_event_behind_a_full_page_of_other_classes_is_delivered_without_a_commit() {
+    let mem = Mem::default();
+    for order in 1..=257u64 {
+        let class = if order % 2 == 0 {
+            EventClass::GcHandoff
+        } else {
+            EventClass::AuditRequired
+        };
+        event_at(&mem, order, class, vec![1; 8]);
+    }
+    two_sync_put_at(&mem, b"k", 258);
+    let (f, seen) = feed(Some(steady()));
+    f.scan_idle(&[ns()]);
+    let run = passes(&f, &mem);
+    assert_eq!((run.delivered, run.failed, run.retried), (1, 0, 0));
+    delivered_once(&mem, &seen, 258, 258);
+    let markers = mem.markers.lock().unwrap();
+    let cursor_commits: Vec<_> = markers
+        .iter()
+        .filter(|m| m.body().key == b"object-committed-feed".to_vec())
+        .collect();
+    assert_eq!(
+        cursor_commits.len(),
+        2,
+        "one per page: past the 256, then past 258"
+    );
+    for m in cursor_commits {
+        assert_eq!(m.body().bucket_id, bucket().as_bytes().to_vec());
+    }
+}
+
+/// S3.4 G3 PRESERVE: a full page of only other classes with no `object.committed` event behind it (256 events: the
+/// page alone; 300: the lookahead reaches the end) ends the pass (no spin) unadvanced, delivering and writing nothing,
+/// as before; the partition is not queued again, so the next pass reads nothing.
+#[test]
+fn s34_g3_preserve_a_full_page_of_other_classes_with_nothing_behind_ends_the_pass_and_writes_nothing()
+ {
+    for n in [256u64, 300] {
+        let mem = Mem::default();
+        bucket_row(&mem);
+        for order in 1..=n {
+            event_at(&mem, order, EventClass::AuditRequired, vec![1; 8]);
+        }
+        let rows = mem.rows.lock().unwrap().clone();
+        let (f, seen) = feed(Some(steady()));
+        f.scan_idle(&[ns()]);
+        let _ = mem.counts();
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.failed, run.retried), (0, 0, 0), "{n}");
+        assert_eq!(mem.counts().1, 0, "{n}: nothing committed");
+        assert_eq!(*mem.rows.lock().unwrap(), rows, "{n}: nothing written");
+        assert!(mem.markers.lock().unwrap().is_empty(), "{n}");
+        assert_eq!(acked(&mem), 0, "{n}");
+        let _ = block_on(f.run_once(&mem));
+        assert_eq!(
+            mem.counts(),
+            (0, 0, 0),
+            "{n}: the partition is not queued again"
+        );
+        assert!(seen.0.lock().unwrap().is_empty(), "{n}");
+        assert!(mem.rows_of::<Job>().is_empty(), "{n}");
+    }
+}
+
+/// S3.4 (XO must-fix on #1777's review M2; INV-MD-30, at least once): more idle namespaces than one pass adopts, and more
+/// than the namespace table holds (1,024), are all reached in turn. 1,024 namespaces that get no grant are queued AHEAD
+/// of the one with an undelivered two-sync event, which comes 1,025th: it is reached, and its event delivered with no new
+/// commit, once. (Before the fix the list refused every namespace past 1,024.)
+#[test]
+fn s34_m2_the_1025th_idle_namespace_is_probed_and_its_event_delivered_without_a_commit() {
+    let mem = Mem::default();
+    two_sync_put_left(&mem, b"k");
+    let mut scopes: Vec<NamespaceScope> = (0..1_024u16)
+        .map(|i| {
+            let mut b = [0u8; 16];
+            b[0] = 0x7E;
+            b[14..].copy_from_slice(&i.to_be_bytes());
+            NamespaceScope {
+                tenant: tid(0x01),
+                namespace: nv_stx_types::id::TypedId::from_bytes(b).unwrap(),
+            }
+        })
+        .collect();
+    assert!(!scopes.contains(&ns()));
+    scopes.push(ns());
+    let probed = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let p = probed.clone();
+    // the double's outbox is not separated by namespace: the 1,024 ahead have no namespace (the mint refuses), so only
+    // `ns()` can deliver, and only once it is reached
+    let (f, seen) = feed(Some(views(move |s, _| {
+        p.lock().unwrap().insert(*s);
+        Ok((*s == ns()).then(|| live_ns(1)))
+    })));
+    f.scan_idle(&scopes);
+    let mut delivered = 0;
+    let mut passes_run = 0;
+    while delivered == 0 && passes_run < 64 {
+        delivered += block_on(f.run_once(&mem)).delivered;
+        passes_run += 1;
+    }
+    assert_eq!(delivered, 1, "the 1,025th namespace's event is delivered");
+    assert_eq!(
+        probed.lock().unwrap().len(),
+        1_025,
+        "every idle namespace was probed"
+    );
+    assert_eq!(passes(&f, &mem).delivered, 0, "never delivered twice");
+    delivered_once(&mem, &seen, 1, 1);
 }

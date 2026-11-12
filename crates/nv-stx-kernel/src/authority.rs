@@ -76,6 +76,12 @@ pub mod op {
     pub const PUT_OBJECT_TAGGING: OperationCode = OperationCode(27);
     /// SEAM-07 §3.9 `DeleteObjectTagging` (S4.6 tagging slice 2).
     pub const DELETE_OBJECT_TAGGING: OperationCode = OperationCode(28);
+    /// SEAM-07 §3.9 `PutObjectLegalHold` (S4.6 Object Lock slice 1: a kind 14 `ObjectMetadata` token of exactly
+    /// `LEGAL_HOLD`, which may name a version; the SEAM-14 owner's OK of 10 November 2026).
+    pub const PUT_OBJECT_LEGAL_HOLD: OperationCode = OperationCode(44);
+    /// SEAM-07 §3.9 `GetObjectLegalHold` (S4.6 Object Lock slice 1): an `ObjectRead` token, the read authority, never
+    /// a `LEGAL_HOLD` one (the SEAM-14 owner's condition 3).
+    pub const GET_OBJECT_LEGAL_HOLD: OperationCode = OperationCode(45);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.
@@ -112,6 +118,17 @@ pub mod op {
     pub const WRITER_LOCK_HEARTBEAT: OperationCode = OperationCode(59);
     /// `WriterLockRelease` (60): a kind 15 token binding the presented lock token's fingerprint.
     pub const WRITER_LOCK_RELEASE: OperationCode = OperationCode(60);
+    /// (S4.6 slice 3, pilot allocation) `WriterLockReconcile` (61): a kind 15 token binding the fingerprint of the old
+    /// lock token the owner presents.
+    pub const WRITER_LOCK_RECONCILE: OperationCode = OperationCode(61);
+    /// (S4.6 slice 3) `WriterLockBreak` (62): a kind 15 token with no token fingerprint, binding the break's expected
+    /// fencing counter.
+    pub const WRITER_LOCK_BREAK: OperationCode = OperationCode(62);
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; SEAM-07 row owed in nv-stx's docs PR):
+    /// a kind 13 `BucketAdmin` token naming its bucket. Equal to nv-stx-metadata's `OP_GET_BUCKET_LIMITS`.
+    pub const GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64): likewise.
+    pub const PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -399,6 +416,121 @@ pub fn mint_request_context(
             },
             admission: local.admission,
             deadline: req.deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// K-JOB: the context of an extension job's derived-output publication (WP-D2-05 slice 1; XO ruling, 9 November 2026).
+// ---------------------------------------------------------------------------------------------------------------
+//
+// A derived output skips nv-stx-lb, so nothing authenticated it there: the job's authority is its grant alone, and
+// none of the requester's is inherited. From the source event's kernel-minted context only the tenant, the namespace
+// and its epoch carry over; the profile, policy generation, storage format and bucket context come from the caller's
+// fresh read, and the principal is the extension job's own. SEAM-14 (nv-stx7, 9 November 2026): a PrincipalKind is the
+// actor; the permission is the grant, a bed-config stand-in until InvocationGrant (PluginInvocation ∩ DestinationGrant).
+//
+// Revocation: the job principal's pseudo-credential is generation 1 forever and cannot be revoked as a credential. Its
+// revocation point is the grant check the caller makes inside every publication attempt (never only at job start), so
+// removing the grant or binding refuses the next attempt; a job context is built per publication and never cached
+// beyond it.
+
+/// The extension a job runs for, as the job principal is keyed (SEAM-02 `PrincipalKind::ExtensionJob`, interim). The
+/// caller derives `principal` (it holds the hash; the kernel takes no crypto edge) as the first 16 bytes of
+/// SHA-256("nvstx-ext-job-principal-v1" ‖ tenant ‖ namespace ‖ release digest ‖ provider uid u32be ‖ binding), every
+/// field fixed-width, so the same release in two tenants is two principals; the kernel only builds the context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtensionJobPrincipal {
+    /// The job principal's ID, derived as above.
+    pub principal: PrincipalId,
+}
+
+/// The namespace and bucket state a job context is built from, read fresh by the caller for this publication (never
+/// taken from the requester's context).
+#[derive(Clone, Debug)]
+pub struct JobAuthorityRead {
+    /// The namespace profile at the read.
+    pub profile: NamespaceProfileRef,
+    /// NsPolicy stripe 0's generation at the read.
+    pub policy_generation: PolicyGeneration,
+    /// The storage format version at the read.
+    pub storage_format: StorageFormatVersion,
+    /// The namespace epoch at the read; must equal the source event's.
+    pub namespace_epoch: NamespaceEpoch,
+    /// The output's bucket, with its owner, as the read answered it.
+    pub bucket: OwnedBucket,
+}
+
+/// The context an extension job publishes its output under: the source event's tenant and namespace, the fresh read's
+/// state, the output bucket, the job principal and a fresh `deadline`, operation `PutObject`, access `Write`.
+///
+/// # Errors
+/// Nothing is minted when:
+/// - `ScopeMismatch`: the output bucket's owner is not the source namespace (or its ID disagrees with its context),
+///   the source principal acts under node authority, or this instance's admission is not its own;
+/// - `StaleGeneration`: the namespace epoch moved since the source event (a revocation or rotation in between).
+// SEAM-02 INV-DM-09: the job context comes from kernel authority (the source's minted scope and a fresh read) only
+pub fn mint_job_context(
+    local: &LocalService,
+    source: &RequestContext,
+    job: ExtensionJobPrincipal,
+    fresh: JobAuthorityRead,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    let scope = *source.scope();
+    // SEAM-02 INV-DM-18: the output bucket is bound only when its owner is the source namespace
+    if fresh.bucket.scope.ns != scope || fresh.bucket.scope.bucket != fresh.bucket.context.bucket {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-13: never a node authority at namespace scope; the job acts under the source's cluster authority
+    let authority = source.principal().authority;
+    if matches!(authority, AuthorityScope::Node(_)) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    if local.admission.service != local.issuer {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // a revocation or rotation between the source event and this publication refuses it
+    if fresh.namespace_epoch != source.fencing().namespace_epoch {
+        return Err(DomainError::StaleGeneration);
+    }
+    let generation = CredentialGeneration::new(1).ok_or(DomainError::InvalidId)?;
+    let principal = PrincipalContext {
+        principal: job.principal,
+        kind: PrincipalKind::ExtensionJob,
+        home: PrincipalHome::Tenant(scope.tenant),
+        // an extension job holds no credential: the reference names the job principal itself, at generation 1
+        credential: CredentialRef {
+            id: CredentialId::from_bytes(*job.principal.as_bytes())?,
+            generation,
+        },
+        authority,
+    };
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: fresh.profile,
+            policy_generation: fresh.policy_generation,
+            storage_format: fresh.storage_format,
+            principal,
+            operation: op::PUT_OBJECT,
+            access: AccessClass::Write,
+            bucket: Some(fresh.bucket.context),
+            object: None,
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: fresh.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
         },
     )?;
     Ok(Arc::new(ctx))
@@ -920,6 +1052,11 @@ pub fn revalidate(
     if matches!(claim.principal.authority, AuthorityScope::Node(_)) {
         return Err(DomainError::ScopeMismatch);
     }
+    // WP-D2-05 slice 1 (SEAM-14, nv-stx7): an extension job's principal is minted only by [`mint_job_context`], on the
+    // node that publishes its output; it never crosses a hop, so a claim naming one is refused
+    if claim.principal.kind == PrincipalKind::ExtensionJob {
+        return Err(DomainError::ScopeMismatch);
+    }
     // SEAM-02 INV-DM-30: a tenant principal's home is the claim's own tenant
     if matches!(claim.principal.home, PrincipalHome::Tenant(t) if t != claim.scope.tenant) {
         return Err(DomainError::ScopeMismatch);
@@ -1335,6 +1472,66 @@ mod tests {
             },
             context: bucket_ctx(b),
         }
+    }
+
+    /// The fresh read a job context is built from: another profile and policy generation than the source's.
+    fn fresh(n: u8, epoch: u64, b: u8) -> JobAuthorityRead {
+        JobAuthorityRead {
+            profile: NamespaceProfileRef {
+                profile_id: NamespaceProfileId::from_bytes([0x29; 16]).unwrap(),
+                profile_version: ProfileVersion::new(8).unwrap(),
+                trust_class: TrustClass::TrustedInfrastructure,
+            },
+            policy_generation: PolicyGeneration::new(9).unwrap(),
+            storage_format: StorageFormatVersion(1),
+            namespace_epoch: NamespaceEpoch::new(epoch).unwrap(),
+            bucket: owned_bucket(n, b),
+        }
+    }
+
+    fn job() -> ExtensionJobPrincipal {
+        ExtensionJobPrincipal {
+            principal: PrincipalId::from_bytes([0x3A; 16]).unwrap(),
+        }
+    }
+
+    /// WP-D2-05 slice 1 (XO ruling, 9 November 2026). ALLOW: a job context keeps only the source's tenant, namespace
+    /// and epoch; the profile, policy generation and bucket are the fresh read's, the principal is the job's own
+    /// (never the requester's), there is no endpoint, and the request ID is the new one. DENY: an epoch that moved since
+    /// the source and an output bucket of another namespace mint nothing. (A source under node authority cannot be
+    /// minted at all, so that refusal is a second fence.)
+    #[test]
+    fn a_job_context_keeps_only_the_source_namespace_and_epoch() {
+        let mut p = parts(2);
+        p.bucket = Some(owned_bucket(2, 4));
+        let source = mint_request_context(&authority(2, 5), &local(), p).unwrap();
+        let rid = RequestId::from_bytes([0x44; 16]).unwrap();
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(30));
+        let c = mint_job_context(&local(), &source, job(), fresh(2, 5, 4), rid, deadline).unwrap();
+        assert_eq!(*c.scope(), ns(2));
+        assert_eq!(c.fencing().namespace_epoch, NamespaceEpoch::new(5).unwrap());
+        assert_eq!(c.profile().profile_id.as_bytes(), &[0x29; 16]);
+        assert_eq!(c.policy_generation(), PolicyGeneration::new(9).unwrap());
+        assert_eq!(c.principal().kind, PrincipalKind::ExtensionJob);
+        assert_eq!(c.principal().principal.as_bytes(), &[0x3A; 16]);
+        assert_ne!(c.principal().principal, source.principal().principal);
+        assert_eq!(c.principal().home, PrincipalHome::Tenant(ns(2).tenant));
+        assert!(c.endpoint().is_none());
+        assert_eq!(c.request_id(), rid);
+        assert_eq!(
+            c.bucket().map(|b| b.bucket),
+            Some(owned_bucket(2, 4).context.bucket)
+        );
+        // DENY: the namespace epoch moved (a revocation or rotation between the event and the publication)
+        assert_eq!(
+            mint_job_context(&local(), &source, job(), fresh(2, 6, 4), rid, deadline).unwrap_err(),
+            DomainError::StaleGeneration
+        );
+        // DENY: an output bucket another namespace owns
+        assert_eq!(
+            mint_job_context(&local(), &source, job(), fresh(3, 5, 4), rid, deadline).unwrap_err(),
+            DomainError::ScopeMismatch
+        );
     }
 
     /// MEDIUM 1 of the #360 review. PRESERVE: a bucket owned by the authority's namespace binds. DENY: a bucket owned
@@ -2064,6 +2261,17 @@ mod tests {
                 DomainError::ScopeMismatch,
                 "node authority"
             );
+            // WP-D2-05 slice 1: an extension job's principal never arrives in a claim (only `mint_job_context` mints
+            // one, on the node that publishes)
+            let mut c = claim();
+            c.principal.kind = PrincipalKind::ExtensionJob;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "extension job principal"
+            );
+            // PRESERVE: the same claim with its own principal kind is still accepted
+            assert!(check(&claim(), &peer(), &live()).is_ok());
             let mut c = claim();
             c.principal.home = PrincipalHome::Tenant(TenantId::from_bytes([2; 16]).unwrap());
             assert_eq!(

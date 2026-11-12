@@ -15,6 +15,8 @@
 )]
 
 use super::*;
+use crate::acceptor::MetaServe;
+use nv_stx_types::ServiceInstanceRef;
 
 use core::num::{NonZeroU16, NonZeroU64};
 use std::time::Duration;
@@ -526,7 +528,14 @@ fn session_with(
     let fx = fixture(assigned);
     let meta: Arc<dyn MetaServe> = Arc::new(host(fx, store(fx), &rt));
     let rpc = dir.join("rpc.sock");
-    let mut ctx = crate::acceptor::ProcessCtx::new(ident, &rpc, topology, Some(meta)).unwrap();
+    let mut ctx = crate::acceptor::ProcessCtx::new(
+        ident,
+        &rpc,
+        topology,
+        Some(meta),
+        crate::acceptor::PeerRule::SameUid,
+    )
+    .unwrap();
     if let Some(e) = exec {
         ctx = ctx.with_exec(e);
     }
@@ -781,6 +790,7 @@ mod bench {
             continuation,
             max_keys: 1000,
             encoding_url: false,
+            versions: None,
         })
         .unwrap()
     }
@@ -972,6 +982,9 @@ mod bench {
                 page_size: NonZeroU16::new(10).unwrap(),
                 cursor: None,
                 content_type: None,
+                want_count: false,
+                facets: Vec::new(),
+                size_range: None,
             }),
         })
         .unwrap()

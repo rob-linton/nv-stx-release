@@ -147,7 +147,7 @@ providers/ cp-005-backup/  cp-006-telemetry-export/  cp-009-dedup/  cp-010-compr
            cp-018-authz/  cp-019-tikv-metadata/  cp-020-rack-telemetry/  cp-021-s3/  cp-022-kms-adapters/
            cp-023-admin/  authn-reference/                                                               (L5)
 plugins/   Cargo.toml (nested workspace, OD-WS-05)  cp-001-notifications/  cp-002-inventory/  cp-003-bulk-jobs/
-           cp-004-lifecycle/  cp-007-validator/  cp-008-derived-output/                                  (L6)
+           cp-004-lifecycle/  cp-007-validator/  cp-008-derived-output/  pdk-probe/                      (L6)
 native/nvidia-shim/         C/C++ noexcept wrappers + C header (SEAM-10)
 native/include/             header-only shared FFI declarations, *.h only (SEAM-10; INV-WS-02, 0.40)
 packaging/  systemd units, sysusers.d/tmpfiles.d, core-only .deb recipe (SEAM-19) (proposed here)
@@ -261,7 +261,13 @@ these slugs [PROPOSED]: `framework` (framework and developer tooling), `processi
 `identity-metadata` (CP-018, CP-019), `protocol-key` (CP-021, CP-022) and `admin-billing` (CP-023). The 23 CP
 identifiers are required first-party deliverables, one package/provider crate each [ARCH] (CPD L5); CP-005,
 CP-006 and CP-009..CP-023 are privileged product providers under `providers/`, CP-001..CP-004, CP-007 and
-CP-008 are bucket plugins under `plugins/` [ARCH] (CPD §1 L53; MKT §3 L129).
+CP-008 are bucket plugins under `plugins/` [ARCH] (CPD §1 L53; MKT §3 L129). `plugins/pdk-probe/` (package
+`nv-stx-pdk-probe`, layer L6, no `cp` key) is the small first-party plugin that exercises the PDK tools during
+construction [ARCH] (MVP §21 L1561), kept as a permanent PDK conformance consumer and separate from CP-007
+[PROPOSED] (DEV-1 WP-D1-08, OQ-D1-06; registered on main by #1790 at cdde2a6f5, which carries #1672's commit). Every
+L6 rule applies to it unchanged: only the SDK crates (INV-WS-17), no `unsafe` (INV-WS-03), never linked by another
+package (INV-WS-60 R3). Its `put.admit` continues only for a PUT with non-empty `probe-id` user metadata, and storage's
+`[dev_worker]` gate runs it through the worker supervisor (a local development launch, never isolation evidence).
 
 ### 3.3 Layering DAG
 
@@ -622,6 +628,17 @@ the kernel's own code calls no crypto, and no normal graph gains an `aws-lc-rs` 
 enables the feature since WP-D0-16 P5-3d-3a (0.78) for `accept_decision`, with no `issue()` call before P5-3d-3b, which
 wires the issuer (the lb unit test `p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b` scans its sources for one);
 `[kernel-features]` grants it first.
+[PROPOSED] (P9 9b-2a, nv-stx's SEAM-02 Q3 ruling; on main through #1848 at 3c1ff9d3c) The kernel feature
+`bootstrap-mint` (implies `object`) is granted by `[kernel-features]` to `nv-stx-storage` alone, which enables it only
+through its `first-tenant` feature. Under it the storage marker admits `TenantId` 0x0001 and `NamespaceId` 0x0002
+(`ids::STORAGE_BOOTSTRAP_ISSUED`), drawn only by `nv_stx_kernel::bootstrap::draw_first_tenant_ids`. `check-layers`
+refuses any other enabler (INV-WS-40; also a package with no `[kernel-features]` row, and a kernel feature implying
+it), an `ids::mint` turbofish naming `TenantKind`/`NamespaceKind` outside the kernel's `src/bootstrap.rs` in every
+target, and a product call of `draw_first_tenant_ids` outside `BOOTSTRAP_CALLERS` (today only nv-stx-storage's
+`src/first_tenant.rs`). Test: `p9_bootstrap_mint_is_storage_only_and_drawn_in_one_place`.
+[PROPOSED] (S6.25 (F); on main through #1745 at ab7a80547) The kernel feature `outbox-scan-mint` is likewise granted to
+`nv-stx-storage` alone, which enables it only through `bed-config-source` (its one caller, the committed feed, is
+bed-only): it mints SEAM-14 §3.16.1's `OutboxScanGrant`.
 The sealed kernel feature `test-doubles` (0.39) is not a product feature and is not listed there: `[mint.dev-only]`
 governs it instead, and its rule is stricter. `nv-stx-object-io` is the object
 engine that sequences staging, protection and commit and calls `kernel::publication` for every
@@ -1051,7 +1068,7 @@ decision (OD-WS-04); the defaults below are this seam's proposal.
 | `nv-stx-verifier` | `services/nv-stx-verifier` | runtime, identity (feature `verifier`, SEAM-13 §3.2, and the `nvid/1` verifier RPC codec, §3.4), mgmt-api, net, telemetry, config, types (feature `mint-ids` for 0x0019 and 0x00E0-0x00E7 only, §3.5), errors; the verifier journal consensus library (SEAM-13 OD-ID-03, §3.14); no `nv-stx-rpc` (SEAM-08 `nvrpc/1` only); (0.50) the attestation providers `nv-stx-attest-tpm` and `nv-stx-attest-bf3`, each only as an optional edge under the feature `provider-attest-tpm` (in `generic`) or `provider-attest-bf3` (in `default`), with the provider's `verify` feature (R2, INV-WS-60; SEAM-16 §3.19.6; `layers.toml` `[artifacts]`); `--no-default-features` is the zero-provider verifier | `static`: `nv-stx-attest-bf3` (default, the `bluefield` build); `nv-stx-attest-tpm` only under `generic` (the `generic-host` build); none with `--no-default-features` (0.50) | Verifier release |
 | Provider processes | `providers/cp-023-admin` (`process`, [ARCH] typed dispatch across the host process boundary, CPD §1 L45), `cp-005`, `cp-006`, `cp-020`, `authn-reference` and future NVIDIA adapter providers (`process`, [PROPOSED], aligned with SEAM-16 §3.19.3) | the provider crate, runtime, provider-sdk | - | Provider packages |
 | Plugin workers | `plugins/*` | `nv-stx-plugin-sdk` (+ `-rt`, `-macros`) | - | Plugin packages [ARCH] (MKT §5 L169) |
-| `nv-stx-plugin`, `nv-stx-pdk-mcp` | `tools/*` | mgmt-api (`client`, `dev`), package, errors, build and extension (`nv-stx-plugin` only), config | - | Workstation PDK [ARCH] (PDE §4 L72); `errors` for the SEAM-20 §3.26 exit codes and the registered kinds of DEP codes [PROPOSED]; `build` (0.15) so that `pack` runs the §3.16 pipeline itself, never a second one [PROPOSED]; `extension` (1.0, feature `local-launch` only) for `dev --invoke` only: the SEAM-16 §3.21 local-development launch (`sandbox::local_dev`) and its `nvwk/1` session, a tool-to-library edge that adds nothing to a core-only artifact or a service; check-layers refuses `nv-stx-extension/local-launch` on every other package's normal or build edge, in any feature forward and in any other `nv-stx-extension` feature [PROPOSED] |
+| `nv-stx-plugin`, `nv-stx-pdk-mcp` | `tools/*` | mgmt-api (`client`, `dev`), package, errors, build and extension (`nv-stx-plugin` only), config | - | Workstation PDK [ARCH] (PDE §4 L72); `errors` for the SEAM-20 §3.26 exit codes and the registered kinds of DEP codes [PROPOSED]; `build` (0.15) so that `pack` runs the §3.16 pipeline itself, never a second one [PROPOSED]; `extension` (1.0, feature `local-launch` only) for `dev --invoke` only: the SEAM-16 §3.21 local-development launch (`sandbox::local_dev`) and its `nvwk/1` session, a tool-to-library edge that adds nothing to a core-only artifact or a service; check-layers refuses `nv-stx-extension/local-launch` on every other package's normal or build edge, in any feature forward and in any other `nv-stx-extension` feature [PROPOSED]. (#1889) The one exception list is `LOCAL_LAUNCH_BED_HOLDERS` (`tools/xtask/src/layers.rs`): nv-stx-storage and nv-stx-lb may forward it only from a feature (`dev-worker`) whose closure reaches their bed feature (`bed-config-source`, `bed-file-identity`), never from `default` or `generic` (SEAM-16 §3.21) [PROPOSED] |
 
 Release builds of each artifact are separate Cargo invocations (`cargo build --locked --release -p <pkg>
 --target aarch64-unknown-linux-gnu`, with `--bin nv-stx-helper` for the helper), never `--workspace`, because
@@ -1765,6 +1782,17 @@ One pipeline [PROPOSED; 0.15, SEAM-01 owner ruling of 2 November 2026 on WP-D1-0
   deliberately does not run is a later, explicit record value and field (slice 2b, with SEAM-19's step-4 mirror).
 - `nv-stx-package` keeps its own typed mirror of the record for step 4 on purpose: the verifier shares no code with
   the producer (an independent oracle). CT-WS-53 round-trips the golden record through both types.
+
+[PROPOSED] (WP-D2-01 slice 3, lane nv-stx6, on main through #1792 at 7f2b2fa09; owner OK, 10 November 2026) **The
+build root of a nested plugin member.** For a member of a nested workspace (`plugins/`) with no lockfile of its own,
+`nv-stx-plugin pack` passes the enclosing workspace root, as `cargo locate-project --workspace` reports it, as
+`BuildSpec.root`, so the build uses the workspace's `Cargo.lock`, `rust-toolchain.toml` and `target/`; a project with
+its own `Cargo.lock` is its own root. The plugin's own gates (git, identity, entry, sdk-only) read the member. A
+member whose workspace root lies outside the member's git work tree is refused with exit 2 (SEAM-20 §3.26 invalid),
+so the build record's `source.revision` and `dirty` cover the workspace's manifest, lock and pin too
+(`tools/nv-stx-plugin/src/build.rs` `lock_root`, `run_build`). `cargo locate-project` runs outside the tree (working
+directory `/`, the PDK's own toolchain pin, offline, rustup auto-install off), so no `.cargo/config.toml` or
+`rust-toolchain.toml` of the tree is ever read for it (XO ruling, 11 November 2026).
 
 ### 3.17 Generated code
 
@@ -2776,4 +2804,5 @@ verification manifest (§3.20). Every rule in this section is [PROPOSED]; the ve
 | 1.0 | 9 November 2026 | Merged #1606 (operator ruling q74 (c), lane nv-stx7): the confined-features table gains `nv-stx-verifier/dev-host-verifier`, no grantee, in neither `default` nor `generic`, enabled by nothing else, and a `nv-stx-build` `graph.rs` `forbidden_feature`, so `xtask dist` refuses it in every artifact (INV-WS-15). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 9 November 2026 | Merged #1396 (S4.22 step 1, lane nv-stx3): §3.17 notes that a generator whose crate already has a `src/generated/` from another generator writes to `src/<module>/generated/` (the `metrics-registry` output `crates/nv-stx-telemetry/src/metric/generated/metrics.rs`), under the same header and `--check` rule. `seam-derived.toml`'s `codegen-hash` row already covers `crates/*/src/*/generated/**.rs` on main; this row does not change it. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | The §3.6 `nv-stx-helper` row and the §3.3 `layers.toml` sketch follow main's `layers.toml` `[artifacts]` (#1447 3fbdc8620). They add net (`proc_ids` only), plus dcbor and mgmt-api (`pcfg`, no `client`) for the core update (#1323). The bin path is `src/bin/nv-stx-helper/main.rs`. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110, rows for merged code. §3.1 layout and §3.2 text: `plugins/pdk-probe/` (package `nv-stx-pdk-probe`, L6, no `cp` key), registered on main by #1790 (cdde2a6f5, carrying #1672's commit; WP-D1-08 S2.8; OQ-D1-06: separate from CP-007). §3.5 kernel features as built: `bootstrap-mint` (P9 9b-2a, through #1848) granted to `nv-stx-storage` alone through its `first-tenant` feature, with `check-layers`' enabler, turbofish and `BOOTSTRAP_CALLERS` refusals; `outbox-scan-mint` (S6.25 (F), #1745) granted to `nv-stx-storage` alone through `bed-config-source`. A new L6 member and two kernel-feature rows under existing rules; no rule, ID, check or default changed; clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

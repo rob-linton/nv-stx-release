@@ -2002,6 +2002,7 @@ dependencies = [
  "nv-stx-admission",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2014,6 +2015,7 @@ dependencies = [
  "http",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-authn-reference",
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
@@ -2284,6 +2286,7 @@ name = "nv-stx-cp-019-tikv-metadata"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-errors",
  "nv-stx-format",
@@ -2336,6 +2339,7 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",
@@ -2443,6 +2447,7 @@ dependencies = [
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
+ "serde_json",
 ]
 
 [[package]]
@@ -2524,13 +2529,16 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-auth",
  "nv-stx-errors",
+ "nv-stx-journal",
  "nv-stx-kernel-buffers",
  "nv-stx-metadata",
  "nv-stx-mint-seal",
  "nv-stx-s3",
+ "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "rustix",
  "tracing",
 ]
 
@@ -2686,6 +2694,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
  "nv-stx-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -2709,6 +2718,7 @@ dependencies = [
 name = "nv-stx-mgmt-api"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
  "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
@@ -2767,7 +2777,9 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-alloc-count",
+ "nv-stx-billing",
  "nv-stx-encoded-store",
  "nv-stx-errors",
  "nv-stx-format",
@@ -2915,11 +2927,13 @@ dependencies = [
  "aws-smithy-runtime-api",
  "md-5",
  "nv-stx-alloc-count",
+ "nv-stx-config",
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
  "nv-stx-cuobject-rdma",
  "nv-stx-extension",
+ "nv-stx-locks",
  "nv-stx-net",
  "nv-stx-provider-abi",
  "nv-stx-testkit",
@@ -2973,6 +2987,7 @@ dependencies = [
  "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
+ "nv-stx-version-lifecycle-reference",
  "prost 0.14.4",
  "rcgen",
  "rustix",
@@ -3062,6 +3077,15 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "nv-stx-version-lifecycle-reference"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-errors",
+ "nv-stx-extension-api",
+ "nv-stx-types",
 ]
 
 [[package]]
@@ -3703,9 +3727,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",
@@ -5014,6 +5038,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "nv-stx-build",
  "nv-stx-package",
  "nv-stx-testkit",

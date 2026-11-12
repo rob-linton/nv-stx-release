@@ -169,6 +169,42 @@ fn t2b_policy_state_keys_follow_the_registry() {
     let by_id = S3CredentialByIdKey { credential: cred }.encode(&s).unwrap();
     assert_eq!(by_id, with(0x45, &[0x43; 16]));
     assert_eq!(validate_key(&by_id).unwrap().1.name, "S3CredentialById");
+    // Slice 1 of SEAM-21: a bucket's limits document, BucketConfigDocument 0x0A, (bucket_id, config_kind 0x0100 big-endian)
+    let limits = crate::authority::BucketLimitsKey { bucket }
+        .encode(&s)
+        .unwrap();
+    let mut tail = vec![0x30; 16];
+    tail.extend_from_slice(&[0x01, 0x00]);
+    assert_eq!(limits, with(0x0A, &tail));
+    assert_eq!(
+        validate_key(&limits).unwrap().1.name,
+        "BucketConfigDocument"
+    );
+    // Slice 2 of SEAM-21: a bucket's quota reservation (0x60) and its shard (0x61), scope_kind 0x04 Bucket
+    let reservation = nv_stx_types::id::ReservationId::from_bytes([0x51; 16]).unwrap();
+    let r = crate::authority::QuotaReservationKey {
+        bucket,
+        reservation,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut tail = vec![0x04];
+    tail.extend_from_slice(&[0x30; 16]);
+    tail.extend_from_slice(&[0x51; 16]);
+    assert_eq!(r, with(0x60, &tail));
+    assert_eq!(validate_key(&r).unwrap().1.name, "QuotaReservation");
+    let sh = crate::authority::UsageCounterShardKey {
+        bucket,
+        dimension: 0x0004,
+        shard: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut tail = vec![0x04];
+    tail.extend_from_slice(&[0x30; 16]);
+    tail.extend_from_slice(&[0x00, 0x04, 0x00, 0x00]);
+    assert_eq!(sh, with(0x61, &tail));
+    assert_eq!(validate_key(&sh).unwrap().1.name, "UsageCounterShard");
     // R14's name bound holds for the key: an empty or 64-byte name never forms a key
     for bad in [Vec::new(), vec![b'n'; 64]] {
         assert!(BucketNameKey { name: bad }.encode(&s).is_err());
@@ -1803,6 +1839,110 @@ fn t5_emit_orders_each_partition_gap_free_and_aborts_consume_no_number() {
     assert_eq!(outbox_partition_from_digest(&d), 0x1234 % 256);
 }
 
+/// Outbox byte budget (PR-1): `emit_all` stamps each event with the head's running byte count through itself and
+/// stores the total on the head, from 0 on a fresh partition and from 0 at the first counted emit of a pre-PR head;
+/// the unit is `event_bytes`, which leaves out the counter's own field; a 0 count is refused on every body.
+#[test]
+fn t5b_emit_counts_bytes_through_each_event_and_on_the_head() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let emit_all = |evs: Vec<OutboxEventDraft>| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            t.emit_all(evs).await.unwrap();
+            t.commit(None).await.unwrap();
+        })
+    };
+    let get = |order: u64, ev: u8| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let e = t
+                .get::<outbox::OutboxEvent>(&OutboxEventKey {
+                    partition: 5,
+                    commit_order: order,
+                    event: id(ev),
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .record;
+            let h = t
+                .get::<outbox::OutboxPartitionHead>(&OutboxPartitionHeadKey { partition: 5 })
+                .await
+                .unwrap()
+                .unwrap()
+                .record;
+            t.rollback().await.unwrap();
+            (e, h)
+        })
+    };
+    let mut big = draft(0x72, 5);
+    big.data = vec![9; 300];
+    emit_all(vec![draft(0x71, 5), big]);
+    let (first, _) = get(1, 0x71);
+    let (second, head) = get(2, 0x72);
+    let (b1, b2) = (outbox::event_bytes(&first), outbox::event_bytes(&second));
+    assert!(b2 > b1 + 290, "the unit follows the body");
+    assert_eq!(first.bytes_through, Some(b1));
+    assert_eq!(second.bytes_through, Some(b1 + b2));
+    assert_eq!(head.bytes_emitted, Some(b1 + b2));
+    // the counter leaves its own field out: a cleared copy counts the same
+    let mut cleared = second.clone();
+    cleared.bytes_through = None;
+    assert_eq!(outbox::event_bytes(&cleared), b2);
+    // a later emit continues the head's count
+    emit_all(vec![draft(0x73, 5)]);
+    let (third, head) = get(3, 0x73);
+    assert_eq!(
+        third.bytes_through,
+        Some(b1 + b2 + outbox::event_bytes(&third))
+    );
+    assert_eq!(head.bytes_emitted, third.bytes_through);
+    // a pre-PR head (no count) starts counting at 0 with its next emit
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        let k = OutboxPartitionHeadKey { partition: 5 };
+        let rev = t
+            .get_for_update::<outbox::OutboxPartitionHead>(&k)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        t.put_if_revision(
+            &k,
+            &outbox::OutboxPartitionHead {
+                next_order: 4,
+                last_event_id: id::<OutboxEventId>(0x73).as_bytes().to_vec(),
+                bytes_emitted: None,
+            },
+            Some(rev),
+        )
+        .unwrap();
+        t.commit(None).await.unwrap();
+    });
+    emit_all(vec![draft(0x74, 5)]);
+    let (fourth, head) = get(4, 0x74);
+    assert_eq!(fourth.bytes_through, Some(outbox::event_bytes(&fourth)));
+    assert_eq!(head.bytes_emitted, fourth.bytes_through);
+    // 0 is never a count: refused on every body
+    let mut zero = fourth.clone();
+    zero.bytes_through = Some(0);
+    let mut out = Vec::new();
+    assert!(zero.encode_body(&mut out).is_err());
+    let mut h0 = head.clone();
+    h0.bytes_emitted = Some(0);
+    assert!(h0.encode_body(&mut out).is_err());
+}
+
 /// WP-D0-11 (e) slice 2c: the OutboxConsumer `0x72` and AuditBatch `0x90` keys validate against the generated
 /// registry (the independent oracle: `families_table.rs` from `key-layout.v1.toml`), spelled byte for byte from §3.4.4;
 /// a scanned key parses back only under its own scope (DENY: another namespace's key, another family); zero components
@@ -1944,6 +2084,7 @@ fn t8_outbox_runs_are_gap_free_and_bodies_repeat_their_keys() {
                 policy_generation: 1,
                 trace_id: Vec::new(),
                 data: vec![1],
+                bytes_through: None,
             },
         )
     };
@@ -1969,6 +2110,14 @@ fn t8_outbox_runs_are_gap_free_and_bodies_repeat_their_keys() {
         code(&check_outbox_run(4, 4, 3, &ok).unwrap_err()),
         md::MD_VALUE_MALFORMED
     );
+    // §3.12 retention: a run that starts past `after + 1` is a leading gap. With nothing retained at or below `after` it
+    // is a trimmed prefix (MD_FEED_GAP, decided by the implementor); with an older event retained it is a hole, which
+    // `check_outbox_run` still refuses as MALFORMED
+    assert!(outbox_leading_gap(2, &ok));
+    assert!(!outbox_leading_gap(4, &ok));
+    assert!(!outbox_leading_gap(4, &[]));
+    assert_eq!(malformed(&ok, 2, 3), md::MD_VALUE_MALFORMED);
+    assert_eq!(code(&feed_gap()), md::MD_FEED_GAP);
 }
 
 /// Slice 2c: the OutboxConsumer body round-trips through `Record` and refuses each `outbox.v1.proto` rule break; the
@@ -1983,6 +2132,7 @@ fn t9_consumer_and_audit_batch_bodies() {
         acked_order: 12,
         consumer_fence: 1,
         updated_ns: 5,
+        bytes_acked: Some(4_096),
     };
     let mut out = Vec::new();
     c.encode_body(&mut out).unwrap();
@@ -2215,6 +2365,7 @@ fn outbox_class_page_keeps_one_class_and_reports_how_far_it_read() {
                 policy_generation: 1,
                 trace_id: Vec::new(),
                 data: Vec::new(),
+                bytes_through: None,
             },
         )
     };
@@ -2261,6 +2412,161 @@ fn t10_range_reads_default_to_feature_disabled() {
         );
         assert_eq!(
             code(&t.last_audit_batch(1, 0).await.unwrap_err()),
+            nv_stx_errors::err::ERR_FEATURE_DISABLED
+        );
+        t.rollback().await.unwrap();
+    });
+}
+
+/// WP-D3-02 task 2, CT-MD-57's class rule: an empty request is the registered set; a subset is served; a class outside
+/// a non-empty registration is `MD_SCOPE_VIOLATION`; an empty registration (every class the consumer is authorized
+/// for) serves any class.
+#[test]
+fn ct_md_57_a_consumer_is_served_only_classes_it_registered() {
+    let metering = vec![EventClass::MeteringEvidence.as_str().to_string()];
+    // ALLOW: the registered set, asked for by name or by default
+    assert_eq!(
+        consumer_read_classes(&metering, &[]).unwrap(),
+        vec![EventClass::MeteringEvidence]
+    );
+    assert_eq!(
+        consumer_read_classes(&metering, &[EventClass::MeteringEvidence]).unwrap(),
+        vec![EventClass::MeteringEvidence]
+    );
+    // DENY: an object event to a consumer registered for metering evidence only
+    for asked in [
+        vec![EventClass::ObjectCommitted],
+        vec![EventClass::MeteringEvidence, EventClass::ObjectCommitted],
+    ] {
+        assert_eq!(
+            code(&consumer_read_classes(&metering, &asked).unwrap_err()),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    assert_eq!(
+        consumer_read_classes(&[], &[EventClass::ObjectCommitted]).unwrap(),
+        vec![EventClass::ObjectCommitted]
+    );
+    assert_eq!(
+        code(&consumer_read_classes(&["no.such-class".into()], &[]).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+}
+
+/// WP-D3-02 task 2: the multi-class page keeps exactly the asked classes (all, for none asked) and still reports the
+/// whole read as `through`, so the cursor passes the classes it never served.
+#[test]
+fn outbox_classes_page_keeps_its_classes_and_reports_the_whole_read() {
+    let ev = |order: u64, class: EventClass| {
+        let id = OutboxEventId::from_bytes([u8::try_from(order).unwrap(); 16]).unwrap();
+        (
+            OutboxEventKey {
+                partition: 0,
+                commit_order: order,
+                event: id,
+            },
+            outbox::OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: outbox::event_type(class),
+                time_ns: 1,
+                partition: 0,
+                commit_order: order,
+                commit_id: Vec::new(),
+                policy_generation: 1,
+                trace_id: Vec::new(),
+                data: Vec::new(),
+                bytes_through: None,
+            },
+        )
+    };
+    let run = vec![
+        ev(1, EventClass::ObjectCommitted),
+        ev(2, EventClass::MeteringEvidence),
+        ev(3, EventClass::GcHandoff),
+    ];
+    let orders = |p: OutboxClassPage| -> (Vec<u64>, u64) {
+        (
+            p.events.iter().map(|(k, _)| k.commit_order).collect(),
+            p.through,
+        )
+    };
+    assert_eq!(
+        orders(outbox_classes_page(
+            run.clone(),
+            0,
+            10,
+            &[EventClass::MeteringEvidence]
+        )),
+        (vec![2], 3)
+    );
+    assert_eq!(
+        orders(outbox_classes_page(
+            run.clone(),
+            0,
+            10,
+            &[EventClass::ObjectCommitted, EventClass::GcHandoff]
+        )),
+        (vec![1, 3], 3)
+    );
+    assert_eq!(
+        orders(outbox_classes_page(run, 0, 10, &[])),
+        (vec![1, 2, 3], 3)
+    );
+}
+
+/// WP-D3-02 task 2 through a transaction: an unregistered consumer is answered `None` (it registers first); a
+/// registration is written once and kept, and another class set for the same consumer is `MD_CONFLICT`. DENY: a
+/// registered metering consumer asking for object events is refused before any outbox read (this double's range read
+/// would answer `ERR_FEATURE_DISABLED`). ALLOW: its own class reaches the outbox read.
+#[test]
+fn a_registered_consumer_reads_only_its_classes_and_its_registration_is_kept() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let ck = OutboxConsumerKey {
+        consumer_id: "cp023.metering".into(),
+        partition: 0,
+    };
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        assert_eq!(t.outbox_consumer_after(&ck, &[], 10).await.unwrap(), None);
+        assert!(
+            t.register_outbox_consumer(&ck, true, &[EventClass::MeteringEvidence], 5)
+                .await
+                .unwrap()
+        );
+        t.commit(None).await.unwrap();
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        assert!(
+            !t.register_outbox_consumer(&ck, true, &[EventClass::MeteringEvidence], 6)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            code(
+                &t.register_outbox_consumer(&ck, true, &[EventClass::ObjectCommitted], 6)
+                    .await
+                    .unwrap_err()
+            ),
+            md::MD_CONFLICT
+        );
+        // DENY: refused on the registration, before the outbox is read
+        assert_eq!(
+            code(
+                &t.outbox_consumer_after(&ck, &[EventClass::ObjectCommitted], 10)
+                    .await
+                    .unwrap_err()
+            ),
+            md::MD_SCOPE_VIOLATION
+        );
+        // ALLOW: the registered class goes on to the outbox read
+        assert_eq!(
+            code(&t.outbox_consumer_after(&ck, &[], 10).await.unwrap_err()),
             nv_stx_errors::err::ERR_FEATURE_DISABLED
         );
         t.rollback().await.unwrap();
@@ -2449,6 +2755,33 @@ fn job_family_keys_validate_against_the_registry() {
     }
 }
 
+/// S6.23 slice D2-1. DENY: a withdrawal is never a `Committed` marker (INV-MD-60: only the publication writes one) and
+/// never a standalone one. ALLOW: [`MarkerPut::withdrawal_of`] is `Abandoned`, names its generation, and passes.
+#[test]
+fn a_withdrawal_is_an_abandoned_object_marker_only() {
+    let bucket = BucketId::from_bytes([0xB1; 16]).unwrap();
+    let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let commit = CommitId::from_bytes([0xC1; 16]).unwrap();
+    let generation = InternalGenerationId::from_bytes([0x61; 16]).unwrap();
+    let w = MarkerPut::withdrawal_of(bucket, key.clone(), commit, generation);
+    assert!(check_withdrawal(&w).is_ok());
+    assert_eq!(w.body().outcome, bodies::MarkerOutcome::Abandoned as i32);
+    assert_eq!(w.body().generation, generation.as_bytes().to_vec());
+    assert_eq!(w.key().commit(), commit);
+    let mut committed = w.body().clone();
+    committed.outcome = bodies::MarkerOutcome::Committed as i32;
+    let c = MarkerPut::object_of(bucket, key, commit, committed);
+    assert_eq!(
+        check_withdrawal(&c).unwrap_err().code(),
+        md::MD_VALUE_MALFORMED
+    );
+    let s = MarkerPut::standalone(w.body().clone()).unwrap();
+    assert_eq!(
+        check_withdrawal(&s).unwrap_err().code(),
+        md::MD_VALUE_MALFORMED
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // S6.25 (F) D3: the grant purposes through the TEST-ONLY double's transaction (its gate is the one CP-019 asks)
 // ---------------------------------------------------------------------------------------------------------------------
@@ -2482,6 +2815,7 @@ fn s625f_cursor(acked: u64) -> outbox::OutboxConsumer {
         acked_order: acked,
         consumer_fence: 1,
         updated_ns: 1,
+        bytes_acked: None,
     }
 }
 

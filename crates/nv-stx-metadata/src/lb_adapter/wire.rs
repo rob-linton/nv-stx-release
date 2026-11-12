@@ -17,8 +17,8 @@
 //! `schemas/rpc/fixtures/md-lb-adapter/v1/` (`tools/fixture-ref/md_lb_adapter.py`).
 
 use nv_stx_types::generation::{
-    EndpointGeneration, InstanceGeneration, NamespaceEpoch, PolicyGeneration, ProfileVersion,
-    ProviderProfileGeneration,
+    EndpointGeneration, InstanceGeneration, LimitsGeneration, NamespaceEpoch, PolicyGeneration,
+    ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
     BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, NamespaceProfileId,
@@ -38,12 +38,14 @@ use core::num::{NonZeroU16, NonZeroU64};
 
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects, ListObjectsAnswer,
-    ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, ListedBucket, LookupCredential,
-    MembershipFact, NamespaceAuthorityView, PageSummary, PartEntry, PolicyStateAnswer, ReadAudit,
-    ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey, TagEntry,
-    USER_METADATA_MAX, UploadEntry, UserMetadataEntry, release_state_code, release_state_from_code,
+    LbVerifiedContext, LimitsAnswer, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects,
+    ListObjectsAnswer, ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, ListedBucket,
+    LookupCredential, LookupLimits, MembershipFact, NamespaceAuthorityView, PageSummary, PartEntry,
+    PolicyStateAnswer, QuotaScopeRef, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead,
+    ShapeReject, SigningKey, TagEntry, USER_METADATA_MAX, UploadEntry, UserMetadataEntry,
+    release_state_code, release_state_from_code,
 };
+use super::{EntryVersion, VersionListing, VersionMarker};
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
 pub const ETAG_MAX: usize = 64;
@@ -159,6 +161,8 @@ pub mod pb {
         pub namespace_owner: Option<Vec<u8>>,
         #[prost(message, optional, tag = "6")]
         pub namespace_authority: Option<NamespaceAuthorityView>,
+        #[prost(uint32, optional, tag = "7")]
+        pub bucket_versioning: Option<u32>,
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -272,6 +276,10 @@ pub mod pb {
         pub max_keys: u32,
         #[prost(bool, tag = "8")]
         pub encoding_url: bool,
+        #[prost(bool, tag = "9")]
+        pub versions: bool,
+        #[prost(bytes = "vec", optional, tag = "10")]
+        pub version_marker: Option<Vec<u8>>,
     }
 
     impl core::fmt::Debug for ListObjectsRequest {
@@ -296,6 +304,14 @@ pub mod pb {
         pub etag: Vec<u8>,
         #[prost(uint64, tag = "4")]
         pub last_modified_ms: u64,
+        #[prost(bytes = "vec", tag = "5")]
+        pub version: Vec<u8>,
+        #[prost(bool, tag = "6")]
+        pub null_version: bool,
+        #[prost(bool, tag = "7")]
+        pub is_latest: bool,
+        #[prost(bool, tag = "8")]
+        pub delete_marker: bool,
     }
 
     impl core::fmt::Debug for ListEntry {
@@ -412,6 +428,46 @@ pub mod pb {
                 .field("buckets", &self.buckets.len())
                 .finish()
         }
+    }
+
+    /// `QuotaScope` (SEAM-21 slice 1, LookupLimits): `kind` is the SEAM-21 §3.3 `scope_kind` (3 Namespace, 4 Bucket,
+    /// 6 PrincipalInNamespace), `id` the bucket or principal (empty for the namespace, which the context names).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct QuotaScope {
+        #[prost(uint32, tag = "1")]
+        pub kind: u32,
+        #[prost(bytes = "vec", tag = "2")]
+        pub id: Vec<u8>,
+    }
+
+    /// `LookupLimitsRequest` (C2 method 6).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct LookupLimitsRequest {
+        #[prost(message, optional, tag = "1")]
+        pub ctx: Option<LbVerifiedContext>,
+        #[prost(message, repeated, tag = "2")]
+        pub scopes: Vec<QuotaScope>,
+    }
+
+    /// `LimitTerm`: one scope's terms for one dimension.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct LimitTerm {
+        #[prost(message, optional, tag = "1")]
+        pub scope: Option<QuotaScope>,
+        #[prost(uint32, tag = "2")]
+        pub dimension: u32,
+        #[prost(bytes = "vec", tag = "3")]
+        pub terms: Vec<u8>,
+    }
+
+    /// `LimitsAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct LimitsAnswer {
+        #[prost(message, repeated, tag = "1")]
+        pub terms: Vec<LimitTerm>,
+        /// 0: the scope has no limits document.
+        #[prost(uint64, tag = "2")]
+        pub limits_generation: u64,
     }
 
     /// `UploadEntry`.
@@ -815,11 +871,18 @@ pub fn decode_credential_answer(
         },
         // SEAM-03 INV-MD-34: (0.32) required DM-CBE facts, consumed whole; an absent (empty) field, an unknown code, a
         // trailing byte or a zero TenantId is refused, never defaulted
-        principal_kind: cbe::<PrincipalKind>(
+        // an extension job (WP-D2-05 slice 1) holds no S3 credential: its kind in an answer is refused like an unknown
+        // code, never a principal the lb authorizes
+        principal_kind: match cbe::<PrincipalKind>(
             &w.principal_kind,
             OP_CRED,
             "principal_kind is not one PrincipalKind",
-        )?,
+        )? {
+            PrincipalKind::ExtensionJob => {
+                return Err(reject(OP_CRED, "principal_kind is not one PrincipalKind"));
+            }
+            k => k,
+        },
         principal_home: cbe::<PrincipalHome>(
             &w.principal_home,
             OP_CRED,
@@ -936,6 +999,9 @@ pub fn encode_policy_state_answer(
         bucket_owner: a.bucket_owner.map(|p| p.as_bytes().to_vec()),
         namespace_owner: a.namespace_owner.map(|p| p.as_bytes().to_vec()),
         namespace_authority: Some(view_to_pb(&a.namespace_authority)),
+        bucket_versioning: a
+            .bucket_versioning
+            .and_then(|v| u32::try_from(v as i32).ok()),
     }))
 }
 
@@ -1082,6 +1148,17 @@ pub fn decode_policy_state_answer(
                 .as_ref()
                 .ok_or_else(|| reject(OP_POLICY, "namespace_authority absent"))?,
         )?,
+        // SEAM-03 INV-MD-38: (S4.6 slice 2) only 1 Unversioned, 2 Enabled or 3 Suspended; 0 and every other value are
+        // refused, never read as a default state
+        bucket_versioning: w
+            .bucket_versioning
+            .map(|v| match v {
+                1 => Ok(crate::records::policy_state::Versioning::Unversioned),
+                2 => Ok(crate::records::policy_state::Versioning::Enabled),
+                3 => Ok(crate::records::policy_state::Versioning::Suspended),
+                _ => Err(reject(OP_POLICY, "bucket_versioning is not 1, 2 or 3")),
+            })
+            .transpose()?,
     };
     a.check_against(request)?;
     Ok(a)
@@ -1153,6 +1230,12 @@ pub fn encode_list_objects(r: &ListObjects) -> Result<Vec<u8>, ShapeReject> {
         continuation: r.continuation.clone(),
         max_keys: u32::from(r.max_keys),
         encoding_url: r.encoding_url,
+        versions: r.versions.is_some(),
+        // S4.6 slice 3b: `null` is the empty marker, a versioned ID its token's 16-byte generation
+        version_marker: r.versions.and_then(|v| v.after).map(|m| match m {
+            VersionMarker::Null => Vec::new(),
+            VersionMarker::Generation(g) => g.as_bytes().to_vec(),
+        }),
     }))
 }
 
@@ -1180,9 +1263,51 @@ pub fn decode_list_objects(bytes: &[u8]) -> Result<ListObjects, ShapeReject> {
         continuation: w.continuation,
         max_keys: u16::try_from(w.max_keys).map_err(|_| reject(OP_LIST, "max_keys above 1,000"))?,
         encoding_url: w.encoding_url,
+        versions: match (w.versions, w.version_marker) {
+            (false, None) => None,
+            (false, Some(_)) => {
+                return Err(reject(
+                    OP_LIST,
+                    "a version marker outside the versions mode",
+                ));
+            }
+            (true, None) => Some(VersionListing { after: None }),
+            (true, Some(m)) if m.is_empty() => Some(VersionListing {
+                after: Some(VersionMarker::Null),
+            }),
+            (true, Some(m)) => Some(VersionListing {
+                after: Some(VersionMarker::Generation(id(
+                    &m,
+                    InternalGenerationId::from_bytes,
+                    OP_LIST,
+                    "version_marker is not empty or a 16-byte non-zero generation",
+                )?)),
+            }),
+        },
     };
     r.check_shape()?;
     Ok(r)
+}
+
+/// (S4.6 slice 3b) A versions-mode entry's version: a 16-byte non-zero generation, or none with every flag clear.
+fn entry_version(e: &pb::ListEntry) -> Result<Option<EntryVersion>, ShapeReject> {
+    if e.version.is_empty() {
+        if e.null_version || e.is_latest || e.delete_marker {
+            return Err(reject(OP_LIST_ANSWER, "version flags without a version"));
+        }
+        return Ok(None);
+    }
+    Ok(Some(EntryVersion {
+        generation: id(
+            &e.version,
+            InternalGenerationId::from_bytes,
+            OP_LIST_ANSWER,
+            "version is not a 16-byte non-zero generation",
+        )?,
+        null: e.null_version,
+        latest: e.is_latest,
+        delete_marker: e.delete_marker,
+    }))
 }
 
 /// Encodes a `ListObjectsAnswer` after its shape check.
@@ -1200,6 +1325,13 @@ pub fn encode_list_objects_answer(a: &ListObjectsAnswer) -> Result<Vec<u8>, Shap
                 logical_length: e.logical_length,
                 etag: e.etag.clone(),
                 last_modified_ms: e.last_modified_ms,
+                version: e
+                    .version
+                    .map(|v| v.generation.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                null_version: e.version.is_some_and(|v| v.null),
+                is_latest: e.version.is_some_and(|v| v.latest),
+                delete_marker: e.version.is_some_and(|v| v.delete_marker),
             })
             .collect(),
         common_prefixes: a.common_prefixes.clone(),
@@ -1218,13 +1350,16 @@ pub fn decode_list_objects_answer(bytes: &[u8]) -> Result<ListObjectsAnswer, Sha
         entries: w
             .entries
             .into_iter()
-            .map(|e| ListEntry {
-                key: e.key,
-                logical_length: e.logical_length,
-                etag: e.etag,
-                last_modified_ms: e.last_modified_ms,
+            .map(|e| {
+                Ok(ListEntry {
+                    version: entry_version(&e)?,
+                    key: e.key,
+                    logical_length: e.logical_length,
+                    etag: e.etag,
+                    last_modified_ms: e.last_modified_ms,
+                })
             })
-            .collect(),
+            .collect::<Result<_, ShapeReject>>()?,
         common_prefixes: w.common_prefixes,
         is_truncated: w.is_truncated,
         next_continuation: w.next_continuation,
@@ -1261,6 +1396,142 @@ pub fn decode_list_buckets(bytes: &[u8]) -> Result<ListBuckets, ShapeReject> {
     };
     r.check_shape()?;
     Ok(r)
+}
+
+// --- LookupLimits (C2 method 6; SEAM-21 slice 1) -------------------------------------------------------------------
+
+const OP_LIMITS: &str = "LookupLimits";
+const OP_LIMITS_ANSWER: &str = "LimitsAnswer";
+/// SEAM-21 §3.3 `scope_kind` codes a `QuotaScope` may carry.
+const SCOPE_NAMESPACE: u32 = 3;
+const SCOPE_BUCKET: u32 = 4;
+const SCOPE_PRINCIPAL_IN_NAMESPACE: u32 = 6;
+
+fn scope_to_pb(s: &QuotaScopeRef) -> pb::QuotaScope {
+    match s {
+        QuotaScopeRef::Namespace => pb::QuotaScope {
+            kind: SCOPE_NAMESPACE,
+            id: Vec::new(),
+        },
+        QuotaScopeRef::Bucket(b) => pb::QuotaScope {
+            kind: SCOPE_BUCKET,
+            id: b.as_bytes().to_vec(),
+        },
+        QuotaScopeRef::PrincipalInNamespace(p) => pb::QuotaScope {
+            kind: SCOPE_PRINCIPAL_IN_NAMESPACE,
+            id: p.as_bytes().to_vec(),
+        },
+    }
+}
+
+// SEAM-03 INV-MD-34: a scope kind outside the three this operation serves, or an ID that does not match its kind, is
+// refused, never read as the namespace
+fn scope_from_pb(s: &pb::QuotaScope, op: &'static str) -> Result<QuotaScopeRef, ShapeReject> {
+    match s.kind {
+        SCOPE_NAMESPACE if s.id.is_empty() => Ok(QuotaScopeRef::Namespace),
+        SCOPE_NAMESPACE => Err(reject(op, "a namespace scope carries an id")),
+        SCOPE_BUCKET => Ok(QuotaScopeRef::Bucket(id(
+            &s.id,
+            BucketId::from_bytes,
+            op,
+            "scope bucket is not a 16-byte non-zero id",
+        )?)),
+        SCOPE_PRINCIPAL_IN_NAMESPACE => Ok(QuotaScopeRef::PrincipalInNamespace(id(
+            &s.id,
+            PrincipalId::from_bytes,
+            op,
+            "scope principal is not a 16-byte non-zero id",
+        )?)),
+        _ => Err(reject(op, "scope kind is not 3, 4 or 6")),
+    }
+}
+
+/// Encodes a `LookupLimitsRequest` after its shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_lookup_limits(r: &LookupLimits) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::LookupLimitsRequest {
+        ctx: Some(ctx_to_pb(&r.ctx)),
+        scopes: r.scopes.iter().map(scope_to_pb).collect(),
+    }))
+}
+
+/// Decodes a `LookupLimitsRequest` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_lookup_limits(bytes: &[u8]) -> Result<LookupLimits, ShapeReject> {
+    let w: pb::LookupLimitsRequest = wire(bytes, OP_LIMITS)?;
+    let ctx = w
+        .ctx
+        .as_ref()
+        .ok_or_else(|| reject(OP_LIMITS, "ctx is absent"))?;
+    // SEAM-03 INV-MD-34: the scope bound holds before any scope is converted
+    if w.scopes.len() != super::LOOKUP_LIMITS_SCOPES {
+        return Err(reject(OP_LIMITS, "not exactly one scope"));
+    }
+    let r = LookupLimits {
+        ctx: ctx_from_pb(ctx, OP_LIMITS)?,
+        scopes: w
+            .scopes
+            .iter()
+            .map(|s| scope_from_pb(s, OP_LIMITS))
+            .collect::<Result<_, _>>()?,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+/// Encodes a `LimitsAnswer` after its shape check.
+///
+/// # Errors
+/// The answer's [`ShapeReject`].
+pub fn encode_limits_answer(a: &LimitsAnswer) -> Result<Vec<u8>, ShapeReject> {
+    a.check_shape()?;
+    Ok(encode(&pb::LimitsAnswer {
+        terms: a
+            .terms
+            .iter()
+            .map(|(s, d, t)| pb::LimitTerm {
+                scope: Some(scope_to_pb(s)),
+                dimension: u32::from(*d),
+                terms: t.clone(),
+            })
+            .collect(),
+        limits_generation: a.limits_generation.map_or(0, LimitsGeneration::get),
+    }))
+}
+
+/// Decodes a `LimitsAnswer` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_limits_answer(bytes: &[u8]) -> Result<LimitsAnswer, ShapeReject> {
+    let w: pb::LimitsAnswer = wire(bytes, OP_LIMITS_ANSWER)?;
+    if w.terms.len() > super::LOOKUP_LIMITS_SCOPES * super::LIMIT_DIMENSIONS.len() {
+        return Err(reject(OP_LIMITS_ANSWER, "more than four terms"));
+    }
+    let a = LimitsAnswer {
+        terms: w
+            .terms
+            .into_iter()
+            .map(|t| {
+                let scope = t
+                    .scope
+                    .as_ref()
+                    .ok_or_else(|| reject(OP_LIMITS_ANSWER, "a term's scope is absent"))?;
+                let d = u16::try_from(t.dimension)
+                    .map_err(|_| reject(OP_LIMITS_ANSWER, "dimension above 0xFFFF"))?;
+                Ok((scope_from_pb(scope, OP_LIMITS_ANSWER)?, d, t.terms))
+            })
+            .collect::<Result<_, ShapeReject>>()?,
+        // 0 is the explicit "no document" (proto3 omits it); never a generation
+        limits_generation: LimitsGeneration::new(w.limits_generation),
+    };
+    a.check_shape()?;
+    Ok(a)
 }
 
 // --- ListUploads / ListParts (C2 methods 12, 13; pilot multipart listing) ---------------------------------------------

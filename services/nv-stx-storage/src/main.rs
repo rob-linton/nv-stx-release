@@ -19,6 +19,15 @@
 mod acceptor;
 // S1.23 P9: the product start's time, identity, rings and bootstrap statement (SEAM-06 OD-LK-25 widened)
 mod product_start;
+// S1.23 P3b-2 S2: the exec path's informational stamps (the bed's system clock, or the synced kernel clock)
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(
+        dead_code,
+        reason = "the exec server compiles in a product build from P3b-2 S4"
+    )
+)]
+mod stamp;
 // S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
 #[cfg(feature = "bed-config-source")]
 mod broker;
@@ -28,17 +37,26 @@ mod broker;
 mod catalog_source;
 mod config;
 mod engines;
-// S1.23 P5b: the product C2 META host over the signed catalog and the meta-plane client; a product start runs no
-// acceptor until P8 (OD-LK-25), so nothing hands it a session yet
+// The XO's S1.23 e2e finding (11 November 2026, the lb's ruling of 10 November 2026): the nvstx.log.v1 subscriber
+// `main` installs first, every build
+mod log;
+// S1.23 P5b/P3b: the product C2 META host over the signed catalog and the meta-plane client, built by a product start
+// (step 2) and served by the product acceptor
 #[cfg(feature = "provider-cp-019")]
-#[allow(dead_code, reason = "served by the product acceptor at P8")]
 mod product_meta;
+// S1.23 P3b-2 S3: the start's delivered rings as the product META host's credential-seal and token-root ports
+#[cfg(feature = "provider-cp-019")]
+mod product_rings;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
+// shared by the bed's host and the product's
+#[cfg(feature = "provider-cp-019")]
+mod meta_serve;
 // storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
 mod own_admission;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
@@ -56,8 +74,8 @@ mod serve;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod windows;
-// OD-DEP-06 (SEAM-19 §3.5): start, stop and kill of nvstx-worker@<uid>.service through systemd and the polkit rule,
-// and the systemd worker launcher; wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
+// OD-DEP-06 (SEAM-19 §3.5): storage's pool of nvstx-worker@<uid>.service slots for the shared systemd unit control
+// and worker launcher (nv-stx-extension `systemd-units`); wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the
 // extension host's worker pool later
 #[cfg_attr(
     not(feature = "dev-worker"),
@@ -90,38 +108,46 @@ fn install_providers() -> Result<(), NvStxError> {
 }
 
 fn main() -> ExitCode {
+    // The XO's S1.23 e2e finding (11 November 2026; the lb's ruling of 10 November 2026): the log first, in every build
+    // (`log`): one `nvstx.log.v1` line per event under `RUST_LOG`, else `info`, to stderr (journald); a bed build's
+    // lines move to the pool's spool once it opens (`pools::spool::LOG`, WP-D0-11 PR-3). Then the one startup line.
+    #[cfg(not(feature = "bed-config-source"))]
+    log::install(log::Stderr);
     #[cfg(feature = "bed-config-source")]
-    install_bed_log();
+    log::install(&pools::spool::LOG);
+    log::startup();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
-    ExitCode::from(run(std::env::args_os().skip(1)))
-}
-
-/// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November
-/// 2026): one `nvstx.log.v1` JSON line per event (SEAM-18 §3.4), env filter `RUST_LOG`, else `info`. Lines go to
-/// stderr until the pool opens, then to the bounded file `<mount>/nv-stx-spool/storage/log.v1.jsonl`
-/// ([`pools::spool::LogSink`]). A product build installs no subscriber and links none (tests/bed_log.rs), so its events
-/// are still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
-#[cfg(feature = "bed-config-source")]
-fn install_bed_log() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    // Installed once, first thing; a failed install leaves the events unwritten, as in a product build
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(pools::spool::LogLayer::new(&pools::spool::LOG))
-        .try_init();
+    let code = run(std::env::args_os().skip(1));
+    // the spool log writer lingers between batches and its static is never dropped, so the last lines (the exit's own
+    // reason among them) are flushed here, bounded; the span writer flushes when the engine drops it
+    #[cfg(feature = "bed-config-source")]
+    pools::spool::LOG.flush(pools::spool::EXIT_FLUSH);
+    ExitCode::from(code)
 }
 
 /// Storage's start, from its arguments (SEAM-19 §3.2 L386: `nv-stx-storage --config <path>`, nothing else).
 ///
 /// A valid configuration goes on to [`serve::run`], which binds, reports `READY=1` and serves until `SIGTERM` (exit 0).
-/// A refusal is a `tracing::error!` event naming the rule and the key path, plus one stderr line for the launcher
-/// (SEAM-18 owns the subscriber; until it is installed the event is not written anywhere).
+/// A refusal is a `tracing::error!` event naming the rule and the key path, written as an `nvstx.log.v1` line by the
+/// subscriber `main` installs (`log`, every build), plus one plain stderr line for the launcher.
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    // S1.23 P6: the `check-front` subcommand (#1834's phase-2 contract), the one argv besides `--config <path>`
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::CHECK_FRONT
+    {
+        return check_front(rest);
+    }
+    // S1.23 P6: `read-latch --config <path>` (nv-stx8's launcher contract): the latched first pair, read through CP-019
+    #[cfg(feature = "first-tenant")]
+    if let Some((first, rest)) = args.split_first()
+        && first == first_tenant::READ_LATCH
+    {
+        return read_latch(rest);
+    }
     let mut args = args.into_iter();
     let path = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
@@ -162,11 +188,79 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
     }
 }
 
-/// The one stderr line the T1 launcher prints on a refused start (a product build installs no tracing subscriber; a
-/// `bed-config-source` build also writes the event above).
+/// `nv-stx-storage check-front --config <path> --tenant <tn_…> --namespace <ns_…>` (S1.23 P6): one stdout line and
+/// the exit code of `first_tenant::front_report` (0 the latched pair, 3 not latched, 4 another tenant, 5 another
+/// namespace, 1 unchecked). It writes nothing, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "check-front's one output line is its contract with the launcher (#1834)"
+)]
+fn check_front(args: &[std::ffi::OsString]) -> u8 {
+    let checked = check_front_checked(args);
+    let (line, code) = first_tenant::front_report(&checked);
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(feature = "first-tenant")]
+fn check_front_checked(
+    args: &[std::ffi::OsString],
+) -> Result<Result<(), nv_stx_cp_019_tikv_metadata::first_tenant::FrontRefusal>, String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let a = first_tenant::parse_check_front(&args)?;
+    let cfg = config::load(&a.config)
+        .map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-check-front",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(first_tenant::check_front_run(&cfg, a.tenant, a.namespace))
+}
+
+/// `nv-stx-storage read-latch --config <path>` (S1.23 P6, nv-stx8's launcher contract): one stdout line and the exit
+/// code of `first_tenant::latch_report` (`latch: <tn_…> <ns_…>` 0, `latch: none` 3, `latch: unchecked <reason>` 1).
+/// It writes nothing, so it can run beside the service.
+#[cfg(feature = "first-tenant")]
+#[allow(
+    clippy::print_stdout,
+    reason = "read-latch's one output line is its contract with the launcher"
+)]
+fn read_latch(args: &[std::ffi::OsString]) -> u8 {
+    let read = read_latch_read(args);
+    let (line, code) = first_tenant::latch_report(&read);
+    println!("{line}");
+    u8::try_from(code).unwrap_or(1)
+}
+
+#[cfg(feature = "first-tenant")]
+fn read_latch_read(
+    args: &[std::ffi::OsString],
+) -> Result<Option<nv_stx_cp_019_tikv_metadata::first_tenant::BootstrapLatch>, String> {
+    let args = args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the arguments are not UTF-8")?;
+    let path = first_tenant::parse_read_latch(&args)?;
+    let cfg =
+        config::load(&path).map_err(|e| format!("configuration refused ({}): {e}", e.rule()))?;
+    let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
+        "storage-read-latch",
+    ))
+    .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(first_tenant::read_latch_run(&cfg))
+}
+
+/// The one plain stderr line the T1 launcher prints on a refused start; every build also writes the event above as an
+/// `nvstx.log.v1` record (`log`).
 #[allow(
     clippy::print_stderr,
-    reason = "the launcher's refusal line; no subscriber yet"
+    reason = "the launcher's plain refusal line (its contract), beside the nvstx.log.v1 record"
 )]
 fn config_refused(e: &config::StorageConfigError) {
     eprintln!("nv-stx-storage: configuration refused ({}): {e}", e.rule());
@@ -205,6 +299,52 @@ mod cli {
             run(&["--config", "/nonexistent/nvstx/storage.json"]),
             super::EXIT_CONFIG
         );
+    }
+
+    /// S1.23 P6: `check-front` is recognised only as the first argument, and a check that cannot run (bad flags, an
+    /// unreadable config) is `unchecked` (1), never a verdict code and never a start (64/78).
+    #[cfg(feature = "first-tenant")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn check_front_is_the_one_subcommand() {
+        let (t, n) = (
+            nv_stx_types::id::TenantId::from_bytes([0x0A; 16])
+                .unwrap()
+                .to_string(),
+            nv_stx_types::id::NamespaceId::from_bytes([0x0B; 16])
+                .unwrap()
+                .to_string(),
+        );
+        assert_eq!(run(&["check-front"]), 1);
+        assert_eq!(run(&["check-front", "--config", "/c", "--tenant", &t]), 1);
+        assert_eq!(
+            run(&[
+                "check-front",
+                "--config",
+                "/nonexistent/nvstx/storage.json",
+                "--tenant",
+                &t,
+                "--namespace",
+                &n
+            ]),
+            1
+        );
+        assert_eq!(run(&["--config", "/a", "check-front"]), super::EXIT_USAGE);
+    }
+
+    /// S1.23 P6: `read-latch` is recognised only as the first argument, and a read that cannot run (bad flags, an
+    /// unreadable config) is `unchecked` (1), never 0 or 3 and never a start (64/78).
+    #[cfg(feature = "first-tenant")]
+    #[test]
+    fn read_latch_is_a_subcommand_and_unrunnable_reads_are_unchecked() {
+        assert_eq!(run(&["read-latch"]), 1);
+        assert_eq!(run(&["read-latch", "--config"]), 1);
+        assert_eq!(run(&["read-latch", "--config", "/c", "--tenant", "x"]), 1);
+        assert_eq!(
+            run(&["read-latch", "--config", "/nonexistent/nvstx/storage.json"]),
+            1
+        );
+        assert_eq!(run(&["--config", "/a", "read-latch"]), super::EXIT_USAGE);
     }
 }
 

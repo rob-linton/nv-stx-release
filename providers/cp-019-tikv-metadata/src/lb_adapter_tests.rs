@@ -1310,8 +1310,9 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     assert_eq!(&*dispatched, direct.as_slice());
     let before = a.ports().store.snapshots();
     // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read (0.22: method 1,
-    // ResolveRead, is served; resolve_read_* tests cover its dispatch)
-    for m in [2, 3, 6, 7, 9] {
+    // ResolveRead, is served; resolve_read_* tests cover its dispatch; SEAM-21 slice 1: method 6, LookupLimits, is
+    // served below)
+    for m in [2, 3, 7, 9] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_FEATURE_DISABLED, "{m}")
@@ -1319,9 +1320,9 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
-    // methods 10 (ListObjects, XO ruling R1) and 11 (ListBuckets, bucket ops PR2a) are served: a body of another method
-    // is their malformed request, before any read
-    for m in [10, 11] {
+    // methods 6 (LookupLimits, SEAM-21 slice 1), 10 (ListObjects, XO ruling R1) and 11 (ListBuckets, bucket ops PR2a)
+    // are served: a body of another method is their malformed request, before any read
+    for m in [6, 10, 11] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE, "{m}")
@@ -3356,8 +3357,8 @@ mod policy_state {
         );
     }
 
-    /// SEAM-03 0.30 §3.16 item (g), D9 E3: storage's exec reads, over the same seeded store and stand-ins.
-    #[cfg(feature = "bed-config-source")]
+    /// SEAM-03 0.30 §3.16 item (g), D9 E3: storage's exec reads, over the same seeded store and stand-ins (every build
+    /// since S1.23 P3b-2).
     mod exec_reads {
         use super::*;
         use crate::lb_adapter::exec_reads::{ExecFacts, read_exec_facts};
@@ -3802,6 +3803,82 @@ mod policy_state {
             .encode_in(&ns(NS_A))
             .unwrap();
             assert_eq!(m.reads_of(&stripe0), 0);
+        }
+
+        /// A product catalog (S1.23 P6) holding NS_A's namespace authority (`stand_in(0x60)`), parsed in-crate as
+        /// `p6_product_stand_ins_refuse_without_a_catalog_and_answer_with_one` parses it.
+        fn product_catalog_for_ns_a() -> crate::catalog::ProductStandIns {
+            use crate::catalog::{Catalog, ProductStandIns};
+            let s = ns(NS_A);
+            let doc = serde_json::json!({
+                "schema": crate::catalog::SCHEMA,
+                "trust_domain": "prod",
+                "cluster": nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap().to_text(),
+                "namespaces": [{
+                    "tenant": s.tenant.to_text(),
+                    "namespace": s.namespace.to_text(),
+                    "tenant_mirror": 2,
+                    "default_bucket_profile": "none",
+                    "namespace_authority": {
+                        "profile_id": NamespaceProfileId::from_bytes([0x60; 16]).unwrap().to_text(),
+                        "profile_version": 2,
+                        "trust_class": "trusted-infrastructure",
+                        "namespace_epoch": 3,
+                        "storage_format_version": 1,
+                        "authz_selection": "0001",
+                        "read_audit": "not-required",
+                        "storage_provider_profile_generation": 5,
+                    },
+                }],
+            });
+            let (cat, _) =
+                Catalog::parse_unsigned(&serde_json::to_vec(&doc).unwrap(), |_| Ok(())).unwrap();
+            ProductStandIns::Catalog(std::sync::Arc::new(cat))
+        }
+
+        // SEAM-03 OD-MD-36: (C1; S1.23 P3b-2, the exec reads now in every build) DENY: a product build without a
+        // catalog (`ProductStandIns::None`) gives no namespace authority, so storage refuses the `Dispatch` before any
+        // namespace read: NsPolicy stripe 0 is never read, no endpoint is answered, and no stand-in value appears
+        #[test]
+        fn exec_reads_over_product_stand_ins_none_answer_no_namespace() {
+            let m = seeded();
+            let f = facts(
+                &m,
+                crate::catalog::ProductStandIns::None,
+                NS_A,
+                Some(PHOTOS),
+            )
+            .unwrap();
+            assert_eq!(
+                f.namespace, None,
+                "no namespace authority without a catalog"
+            );
+            assert!(f.endpoints.is_empty(), "no endpoint without a catalog");
+            let stripe0 = PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            assert_eq!(m.reads_of(&stripe0), 0, "no namespace read");
+        }
+
+        // PRESERVE twin (the SEAM-03 owner's C3): the same exec read over product stand-ins holding a catalog with
+        // NS_A's namespace answers the catalog's namespace authority at NsPolicy stripe 0's generation, and the
+        // owned Active bucket's context, in one snapshot (default build: no bed source, no test-doubles stand-ins)
+        #[test]
+        fn exec_reads_over_a_product_catalog_answer_its_namespace() {
+            let m = seeded();
+            let f = facts(&m, product_catalog_for_ns_a(), NS_A, Some(PHOTOS)).unwrap();
+            assert_eq!(
+                f.namespace,
+                Some(stand_in(0x60).view(PolicyGeneration::new(4).unwrap()))
+            );
+            assert_eq!(f.bucket, Some(ctx(PHOTOS, 5)));
+            assert_eq!(m.snapshots.load(Ordering::SeqCst), 1, "one snapshot");
+            // DENY half of the twin: the catalog holds NS_A only, so NS_B (same tenant) gets no namespace authority
+            let other = facts(&m, product_catalog_for_ns_a(), NS_B, None).unwrap();
+            assert_eq!(other.namespace, None);
         }
 
         // DENY: a namespace with a stand-in but no NsPolicy stripe 0 is malformed state (a structural key)

@@ -3,7 +3,9 @@
 //
 // nvwk/1 session and invocation bodies (SEAM-16 §3.12.2-§3.12.3). The 24-byte frame header carries the type; each
 // body below is the protobuf payload of one frame type. WP-M0-15 slice 2 covers the session frames and metadata
-// invocations. HOST_CALL, HOST_RESULT, INVOKE_EVENT, DATA and CREDIT bodies arrive with the dispatcher (WP-D1-07).
+// invocations. WP-D2-02 slice 3 adds HOST_CALL, HOST_RESULT and the `log` arguments, slice 4 the binding's
+// settings in HELLO_ACK, and slice 5 the state methods' bodies and InvocationContext.correlation; INVOKE_EVENT, DATA and
+// CREDIT bodies arrive with the dispatcher (WP-D1-07).
 //
 // Every frame body carries `extensions` (field 100, INV-EXT-75): an entry the receiver does not know is ignored
 // unless it is critical, and an unknown critical entry is a protocol violation.
@@ -13,6 +15,7 @@ syntax = "proto3";
 package nvstx.ext.worker.v1;
 
 import "hook.proto";  // include root: schemas/rpc/ext-worker/v1
+import "mgmt/v1/config-callback.proto";  // include root: schemas/rpc (SEAM-17 §3.16.7)
 
 message Extension {
   bool critical = 1;
@@ -53,6 +56,17 @@ message HelloAck {
   SessionLimits limits = 3;
   bytes worker_instance = 4;
   bytes allowlist_digest = 5;
+  BindingConfig config = 6;  // WP-D2-02 slice 4; a HELLO_ACK without it is a protocol violation
+  map<string, Extension> extensions = 100;
+}
+
+// The binding's validated settings (WP-D2-02 slice 4). A worker serves one (binding, binding_generation)
+// (INV-EXT-29), so they travel once, in HELLO_ACK. The broker refuses to start a session whose settings are over
+// 32 KiB, not UTF-8 or not a JSON object; it never truncates them. The worker refuses a config whose digest is not 32
+// bytes, whose settings are over 32 KiB, not UTF-8 or do not start with `{` after JSON whitespace.
+message BindingConfig {
+  bytes settings_json = 1;  // RFC 8785 (JCS) JSON, at most 32 KiB; "{}" for a configless package (INV-EXT-45)
+  bytes config_digest = 2;  // 32 bytes, SHA-256(settings_json), the receipts' config_digest
   map<string, Extension> extensions = 100;
 }
 
@@ -62,6 +76,11 @@ message InvocationContext {
   uint64 binding_set_generation = 3;  // SEAM-02 BindingSetGeneration (OD-EXT-18)
   uint32 deadline_ms = 4;
   // 5: `trace` (SEAM-18 §3.13 TraceContext v1) arrives with the dispatcher (WP-D1-07)
+  // WP-D2-02 slice 5: empty, or exactly 16 bytes: the SEAM-20 ReconcileRef ID bytes of the operation being gated (the
+  // ID's 16 big-endian bytes, never all zero). A reconcile key, never a deduplication key (an upload's parts share it),
+  // and binding-scoped by use: the worker's state is its own binding's (family 0x85). The broker refuses to send any
+  // other length; a worker reads any other length as no correlation.
+  bytes correlation = 6;
 }
 
 // Read-only request metadata for metadata gates (no body handle, INV-EXT-32).
@@ -95,11 +114,50 @@ message CandidateInput {
   map<string, string> user_metadata = 5;
 }
 
+// What a `put.inspect` gate sees of the PUT besides its window bytes (WP-D2-03 task 3, SEAM-16 §3.9 0x0002, M1 bounded
+// inspection at W2): its identity, its declared length and its request metadata. The window follows on the same
+// stream as one INVOKE_EVENT carrying `StreamWindow`, then DATA frames (raw bytes, each at most `max_control_body`,
+// END_STREAM on the last) whose lengths sum to `StreamWindow.len`. The answer is a `Decision` or a `WorkerError`; a
+// CONTINUE is no verdict over bytes the gate was not shown (§3.9 "no final clean verdict without coverage").
+message InspectInput {
+  string bucket = 1;
+  string key = 2;
+  uint64 size = 3;
+  string content_type = 4;
+  map<string, string> user_metadata = 5;
+}
+
+// 0x12 INVOKE_EVENT for `put.inspect`, broker -> worker, on the invocation's stream: one window's place in the stream
+// (SEAM-16 §3.11 stream envelope; the stream identity is the invocation's).
+message StreamWindow {
+  uint64 offset = 1;
+  uint32 len = 2;
+  bool eos = 3;
+  map<string, Extension> extensions = 100;
+}
+
+// INVOKE input of `multipart.part-ready` (SEAM-16 §3.9 0x0004, WP-D2-03 task 3; M1: a sync gate declaring no byte
+// access): one UploadPart after its records are durable and before its part commit, so a veto or a failure refuses
+// the part with nothing committed. Per-part results never establish whole-object coverage (INV-IO-24). The answer is a
+// `Decision` or a `WorkerError`.
+message PartInput {
+  string bucket = 1;
+  string key = 2;
+  string upload_id = 3;                       // the upload's canonical ID text
+  uint32 part_number = 4;                     // 1..=10000
+  uint64 size = 5;                            // the part's length in bytes
+}
+
 message HookInput {
   oneof input {
     MetadataInput metadata = 1;
     CommittedInput committed = 2;
     CandidateInput candidate = 3;
+    InspectInput inspect = 4;
+    PartInput part = 5;
+    // A configuration callback (SEAM-16 §3.22.5, SEAM-17 §3.16.7; WP-D2-02 task 3): `InvocationContext.hook` is the
+    // callback code (0x0100 config.validate, 0x0101 config.options). Side-effect free: no host handle (INV-EXT-47).
+    nvstx.mgmt.v1.ConfigCallbackRequest config_callback = 6;
   }
 }
 
@@ -141,5 +199,93 @@ message GoAway {
 message SessionError {
   string status = 1;  // an EXT_* code name
   string detail = 2;  // at most 256 bytes
+  map<string, Extension> extensions = 100;
+}
+
+// 0x18 HOST_CALL, worker -> broker, opens a new even stream that no earlier frame used; references the invocation in
+// flight (WP-D2-02 slice 3). Outside an invocation, with another invocation_id, or on a reused or odd stream it is a
+// protocol violation. The broker checks the method against the invocation's allowlist (SEAM-16 §3.12.4).
+message HostCall {
+  bytes invocation_id = 1;  // equals the in-flight Invoke's InvocationContext.invocation_id
+  uint32 method = 2;        // u16 range, SEAM-16 §3.12.4
+  bytes args = 3;           // the method's argument message, encoded (LogRecord for 0x000B, StateGetArgs for 0x0006,
+                            // StateCasArgs for 0x0007, EmitMetricArgs for 0x000A)
+  map<string, Extension> extensions = 100;
+}
+
+// 0x19 HOST_RESULT, broker -> worker, terminal on the call's stream.
+message HostResult {
+  string status = 1;  // "" = OK; otherwise an EXT_* code name (as SessionError.status)
+  bytes value = 2;    // the method's result message, encoded; empty for log and emit_metric (StateGetValue for 0x0006,
+                      // StateCasValue for 0x0007); empty with every error status
+  map<string, Extension> extensions = 100;
+}
+
+// 0x000B log's args: at most 4 KiB encoded; at most 32 log calls per invocation.
+message LogRecord {
+  uint32 level = 1;                // 1 error, 2 warn, 3 info, 4 debug; anything else is refused
+  string message = 2;              // at most 1024 bytes, no Unicode Cc character (refused, not stripped)
+  map<string, string> fields = 3;  // at most 16 entries; key [a-z][a-z0-9_]{0,31}; value at most 256 bytes, no Cc
+  map<string, Extension> extensions = 100;
+}
+
+// Binding-private state (WP-D2-02 slice 5; SEAM-16 §3.12.4 0x0006/0x0007, capability state.private). The state is the
+// calling worker's binding's (MD family 0x85, key (binding_id, binding_key)); the worker never names a binding. Bounds,
+// checked by the broker on every call: key 1..=256 bytes, value at most 61,440 bytes (60 KiB; the SEAM-16 owner's ruling
+// of 10 November 2026, nv-stx-extension-api nvwk::STATE_VALUE_MAX), at most 64 state calls per invocation; a call over a
+// bound, or a new key past the binding's store limits, is EXT_WORKER_RESOURCE_EXCEEDED and changes nothing. A call at
+// the value cap with the longest key fits one default 64 KiB control frame, in both directions.
+
+// 0x0006 state_get's args.
+message StateGetArgs {
+  bytes key = 1;  // the binding key, 1..=256 bytes
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0006 state_get's value (HostResult.value when status is "").
+message StateGetValue {
+  bool found = 1;     // false: the key is absent, and version and value are empty
+  uint64 version = 2; // >= 1 when found
+  bytes value = 3;    // at most 61,440 bytes
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0007 state_compare_exchange's args. has_expected = false: create, only if the key is absent. has_expected = true:
+// replace, only if the key's current version is expected_version (version 0 names no state, so it never matches).
+message StateCasArgs {
+  bytes key = 1;              // the binding key, 1..=256 bytes
+  bool has_expected = 2;
+  uint64 expected_version = 3;
+  bytes value = 4;            // at most 61,440 bytes
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0007 state_compare_exchange's value. A version mismatch is a normal answer, not an error status: swapped = false
+// with the key's current version (0 when it is absent), and nothing changed. On success swapped = true with the new
+// version: 1 for a created key, the old version + 1 for a replaced one. A version that would pass u64::MAX is refused
+// (EXT_WORKER_RESOURCE_EXCEEDED), and nothing changes.
+message StateCasValue {
+  bool swapped = 1;
+  uint64 version = 2;
+  map<string, Extension> extensions = 100;
+}
+
+// Plugin metrics (WP-D2-02 slice 7; SEAM-16 §3.12.4 0x000A, capability metric.emit). The approved set is the package's
+// manifest extension.metrics[] {name, kind, help}, approved with the manifest at admission (SEAM-16 owner's ruling, 10
+// November 2026). The broker looks the call's name up in that set and emits the DECLARED name, never the call's bytes.
+// Checked on every call, in order: a binding with no declared metric answers EXT_UNSUPPORTED; at most 64 metric calls
+// per invocation and args of at most 128 bytes, checked before the args are read, else EXT_WORKER_RESOURCE_EXCEEDED;
+// args that do not read, or carry an unknown critical extension, EXT_WORKER_RESOURCE_EXCEEDED; an undeclared name
+// EXT_CAPABILITY_DENIED, counted toward the session's third denial; a kind other than the declared one, or a counter
+// delta below 0, EXT_WORKER_RESOURCE_EXCEEDED (a bound, not a denial); past 256 emitted events in the binding's
+// current 1 s window EXT_WORKER_RESOURCE_EXCEEDED (not a denial), the event dropped. Refused and dropped calls are never
+// logged one by one: they are counted into the `refused` and `dropped` fields of the next emitted event. The OK answer
+// is a HostResult with status "" and an empty value.
+
+// 0x000A emit_metric's args: at most 128 bytes encoded.
+message EmitMetricArgs {
+  string name = 1;   // a declared extension.metrics[].name
+  sint64 value = 2;  // counter: a delta >= 0; gauge: any i64 (integers only, so always finite)
+  uint32 kind = 3;   // 1 counter, 2 gauge; must equal the declared kind (0 and every other value are refused)
   map<string, Extension> extensions = 100;
 }

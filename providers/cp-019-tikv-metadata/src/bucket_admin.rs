@@ -340,12 +340,12 @@ pub struct PutBucketPolicyRequest<'a> {
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
 pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
-fn refuse(code: nv_stx_errors::ErrorCode) -> MdError {
+pub(crate) fn refuse(code: nv_stx_errors::ErrorCode) -> MdError {
     NvStxError::builder(code).build()
 }
 
 /// SEAM-03 §3.6.1 (0.32): a bucket-admin transaction runs only under a `BucketAdmin` scope of its own operation.
-fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> {
+pub(crate) fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> {
     // SEAM-03 INV-MD-02: the purpose and operation come from the kernel-minted context only; any other scope opens
     // nothing
     if scope.purpose() != ScopePurpose::BucketAdmin || scope.operation() != Some(op) {
@@ -358,7 +358,7 @@ fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> 
 /// names an object publication (bucket, key, generation); a bucket-admin commit has no object, so its key is empty and
 /// its `generation` carries the bucket's ID bytes (the body requires a non-zero 16-byte value there). A reconciler
 /// reads only whether the `CommitId`'s marker exists.
-fn marker(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
+pub(crate) fn marker(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
     PublicationMarker {
         commit_id: commit_id.as_bytes().to_vec(),
         outcome: MarkerOutcome::Committed as i32,
@@ -369,7 +369,7 @@ fn marker(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
     }
 }
 
-fn integrity(what: &'static str) -> MdError {
+pub(crate) fn integrity(what: &'static str) -> MdError {
     // SEAM-18 INV-TEL-10: the bucket name is customer data and is never logged; the check names itself
     tracing::error!(check = what, "bucket admin found malformed bucket state");
     MdCodecError::ValueMalformed(what).into()
@@ -626,10 +626,32 @@ async fn stage_put_versioning<T: BucketAdminTxn>(
     let from = Versioning::try_from(current.record.versioning)
         .map_err(|_| integrity("the bucket record's versioning is not a known state"))?;
     admit(from, req.to)?;
+    // S4.6 slice 2 (the F5 race): the change advances the bucket's policy generation and every one of its S stripes,
+    // as a policy write does. An object DELETE decided on the old state at its snapshot locks its key's stripe and finds
+    // it newer, so it conflicts and decides again; one that locked first makes this commit wait. The lb's policy view
+    // (cached by generation) is invalidated with it, so its GetBucketVersioning answer follows the change
+    let next = current
+        .record
+        .bucket_policy_generation
+        .checked_add(1)
+        .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
     let mut record = current.record.clone();
     record.versioning = req.to as i32;
-    // BucketContext carries no versioning input, so the record alone changes (R16 holds: 0x03 is the write)
+    record.bucket_policy_generation = next;
+    // BucketContext carries no versioning input, so the record and its stripes change (R16 holds: 0x03 is the write)
     txn.put_if_revision(&record_key, &record, Some(current.revision))?;
+    // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
+    for stripe in 0..STRIPES {
+        txn.put(
+            &PolicyStripeKey {
+                scope: StripeScope::Bucket(req.bucket),
+                stripe,
+            },
+            &PolicyStripe {
+                policy_generation: next,
+            },
+        )?;
+    }
     Ok(marker(req.bucket, req.commit_id))
 }
 
@@ -939,4 +961,4 @@ where
 
 #[cfg(test)]
 #[path = "bucket_admin_tests.rs"]
-mod tests;
+pub(crate) mod tests;

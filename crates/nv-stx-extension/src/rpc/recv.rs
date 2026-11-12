@@ -1,7 +1,9 @@
 //! The broker's allocation-free reader for the bodies a worker sends (SEAM-16 0.13 §3.12.1, §3.12.2; INV-EXT-76).
 //!
-//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG` and `SESSION_ERROR` bodies are read in place: every string and byte field
-//! borrows the receive buffer, and the `extensions` map is counted and evaluated without being materialized. A body
+//! `HELLO`, `INVOKE_RESULT`, `PING`/`PONG`, `SESSION_ERROR` and `HOST_CALL` (WP-D2-02 slice 3) bodies, and the
+//! `StateGetArgs`/`StateCasArgs` a `HOST_CALL` carries (slice 5) and its `EmitMetricArgs` (slice 7), are read in
+//! place: every string and byte field borrows the receive buffer, and the `extensions` map is counted and evaluated
+//! without being materialized. A body
 //! with more than [`MAX_WORKER_EXTENSIONS`] `extensions` entries on the wire (duplicates counted) is refused as soon as
 //! the 17th entry is seen, and the critical flag of each entry (INV-EXT-75) is decided on a fixed table of
 //! [`MAX_WORKER_EXTENSIONS`] slots. Reading allocates nothing. Every allocation prost would make for these bodies (a
@@ -82,6 +84,8 @@ pub struct DecisionView<'a> {
     pub kind: i32,
     /// Field 2.
     pub reason: &'a str,
+    /// Field 3 (WP-D2-02 slice 6): the plugin's code, unchecked; the session resolves it against the declared codes.
+    pub code: &'a str,
 }
 
 /// A `WorkerError`, read in place.
@@ -93,24 +97,84 @@ pub struct WorkerErrorView<'a> {
     pub detail: &'a str,
 }
 
-/// A `PrePublish`, read in place: how many `MetadataProposal` entries it carries. Each entry's `name` and `value`
-/// are checked as UTF-8, as prost does; the entries themselves are read by the broker's dispatch of
-/// `object.pre-publish` (WP-D2-03), which this slice does not add.
+/// How many proposed entries a [`PrePublishView`] keeps in place: the SDK's own bound, so an SDK worker's proposal is
+/// always kept whole. The caller refuses a proposal with more entries than it kept.
+pub const MAX_KEPT_PROPOSALS: usize = 16;
+
+/// A `PrePublish`, read in place: how many `MetadataProposal` entries it carries, and the first
+/// [`MAX_KEPT_PROPOSALS`] of them as `(name, value)`, in wire order. Each entry's `name` and `value` are checked as
+/// UTF-8, as prost does. No allocation (INV-EXT-76).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PrePublishView {
+pub struct PrePublishView<'a> {
     /// Proposed entries on the wire, duplicates included.
     pub entries: usize,
+    kept: [(&'a str, &'a str); MAX_KEPT_PROPOSALS],
+}
+
+impl<'a> PrePublishView<'a> {
+    /// The kept entries: all of them when `entries <= MAX_KEPT_PROPOSALS`.
+    pub fn kept(&self) -> &[(&'a str, &'a str)] {
+        self.kept
+            .get(..self.entries.min(MAX_KEPT_PROPOSALS))
+            .unwrap_or(&[])
+    }
+}
+
+/// A `ConfigCallbackResponse` (SEAM-17 §3.16.7), read in place: how many `FieldError` and `OptionItem` entries it
+/// carries and its scalar fields. Each entry's strings are checked as UTF-8, as prost does; [`read_config_options`] and
+/// [`read_config_field_errors`] walk the entries themselves (WP-D2-02 task 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigCallbackView<'a> {
+    /// Field 1 entries on the wire (`config.validate`), duplicates included.
+    pub field_errors: usize,
+    /// Field 2 (`config.validate`), the `Verdict` as prost reads it (any `int32`; 0 = not stated).
+    pub verdict: i32,
+    /// Field 3 entries on the wire, duplicates included.
+    pub options: usize,
+    /// Field 4.
+    pub next_cursor: &'a str,
+    /// Field 5.
+    pub options_revision: u64,
+}
+
+/// One `OptionItem` of a `ConfigCallbackResponse`, read in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OptionItemView<'a> {
+    /// Field 1.
+    pub value: &'a str,
+    /// Field 2.
+    pub label: &'a str,
+    /// Field 3.
+    pub available: bool,
+    /// Field 4.
+    pub reason: &'a str,
+}
+
+/// One `FieldError` of a `ConfigCallbackResponse` (`config.validate`), read in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FieldErrorView<'a> {
+    /// Field 1.
+    pub field_id: &'a str,
+    /// Field 2.
+    pub code: &'a str,
+    /// Field 3.
+    pub message: &'a str,
 }
 
 /// The `HookResult.result` oneof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// SEAM-16 INV-EXT-76: the reader allocates nothing, so a proposal's (at most 16) kept entries live inline; one view is
+// on the stack per frame read, never stored
+#[allow(clippy::large_enum_variant)]
 pub enum ResultView<'a> {
     /// Tag 1.
     Decision(DecisionView<'a>),
     /// Tag 3, an `object.pre-publish` proposal (WP-D2-02 slice 1).
-    PrePublish(PrePublishView),
+    PrePublish(PrePublishView<'a>),
     /// Tag 5, an observer's `Ack` (it has no fields; unknown ones inside it are skipped, as prost does).
     Ack,
+    /// Tag 6, a configuration callback's answer (WP-D2-02 task 3).
+    ConfigCallback(ConfigCallbackView<'a>),
     /// Tag 15.
     Error(WorkerErrorView<'a>),
 }
@@ -149,6 +213,132 @@ pub struct SessionErrorView<'a> {
     pub detail: &'a str,
     /// As [`HelloView::unknown_critical`].
     pub unknown_critical: bool,
+}
+
+/// `HOST_CALL`, read in place (WP-D2-02 slice 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCallView<'a> {
+    /// Field 1.
+    pub invocation_id: &'a [u8],
+    /// Field 2 (u16 range on the wire contract; the low 32 bits of the varint, as prost reads `uint32`).
+    pub method: u32,
+    /// Field 3, the method's encoded arguments, borrowed.
+    pub args: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `HOST_CALL` body.
+pub fn read_host_call(body: &[u8]) -> R<HostCallView<'_>> {
+    let mut v = HostCallView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.invocation_id = c.bytes(wt)?,
+            2 => v.method = c.uint32(wt)?,
+            3 => v.args = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0006 `state_get` (`StateGetArgs`), read in place from a `HOST_CALL`'s `args` (WP-D2-02
+/// slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateGetArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateGetArgs` body.
+pub fn read_state_get_args(body: &[u8]) -> R<StateGetArgsView<'_>> {
+    let mut v = StateGetArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x0007 `state_compare_exchange` (`StateCasArgs`), read in place (WP-D2-02 slice 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateCasArgsView<'a> {
+    /// Field 1, the binding key, borrowed.
+    pub key: &'a [u8],
+    /// Field 2.
+    pub has_expected: bool,
+    /// Field 3.
+    pub expected_version: u64,
+    /// Field 4, the value, borrowed.
+    pub value: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `StateCasArgs` body.
+pub fn read_state_cas_args(body: &[u8]) -> R<StateCasArgsView<'_>> {
+    let mut v = StateCasArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.key = c.bytes(wt)?,
+            2 => v.has_expected = c.bool(wt)?,
+            3 => v.expected_version = c.uint64(wt)?,
+            4 => v.value = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
+/// The args of host method 0x000A `emit_metric` (`EmitMetricArgs`), read in place (WP-D2-02 slice 7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmitMetricArgsView<'a> {
+    /// Field 1, the metric name, borrowed (UTF-8, as prost requires).
+    pub name: &'a str,
+    /// Field 2, `sint64` (zigzag).
+    pub value: i64,
+    /// Field 3, 1 counter or 2 gauge (any other value is read as sent; the broker refuses it).
+    pub kind: u32,
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads an `EmitMetricArgs` body.
+pub fn read_emit_metric_args(body: &[u8]) -> R<EmitMetricArgsView<'_>> {
+    let mut v = EmitMetricArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.name = c.string(wt)?,
+            2 => v.value = c.sint64(wt)?,
+            3 => v.kind = c.uint32(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
 }
 
 /// Reads a `HELLO` body.
@@ -232,7 +422,119 @@ pub fn read_session_error(body: &[u8]) -> R<SessionErrorView<'_>> {
     Ok(v)
 }
 
-/// One `HookResult` field: the oneof `result` (tags 1, 3, 5 and 15).
+/// One `OptionItem` message at the cursor (prost: the last occurrence of each scalar or string wins).
+fn option_item<'a>(c: &mut Cur<'a>, wt: u8, ctx: u32) -> R<OptionItemView<'a>> {
+    let mut o = OptionItemView::default();
+    c.message(wt, ctx, |c, tag, wt, ctx| {
+        match tag {
+            1 => o.value = c.string(wt)?,
+            2 => o.label = c.string(wt)?,
+            3 => o.available = c.bool(wt)?,
+            4 => o.reason = c.string(wt)?,
+            _ => c.skip(wt, tag, ctx)?,
+        }
+        Ok(())
+    })?;
+    Ok(o)
+}
+
+/// Calls `f(ordinal, tag, wire type, cursor, depth)` for every `HookResult.result` field of an `INVOKE_RESULT` body, in
+/// wire order across every occurrence of `outcome` (which prost merges); `f` consumes the field. Unknown fields are
+/// skipped, as [`read_invoke_result`] skips them.
+fn for_each_result<'a>(
+    body: &'a [u8],
+    mut f: impl FnMut(usize, u32, u8, &mut Cur<'a>, u32) -> R<()>,
+) -> R<()> {
+    let mut ordinal = 0usize;
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        if tag != 1 {
+            c.skip(wt, tag, RECURSION_LIMIT)?;
+            continue;
+        }
+        c.message(wt, RECURSION_LIMIT, |c, tag, wt, ctx| {
+            if matches!(tag, 1 | 3 | 5 | 6 | 15) {
+                ordinal += 1;
+                f(ordinal, tag, wt, c, ctx)
+            } else {
+                c.skip(wt, tag, ctx)
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// One `FieldError` message at the cursor (prost: the last occurrence of each string wins).
+fn field_error<'a>(c: &mut Cur<'a>, wt: u8, ctx: u32) -> R<FieldErrorView<'a>> {
+    let mut e = FieldErrorView::default();
+    c.message(wt, ctx, |c, tag, wt, ctx| {
+        match tag {
+            1 => e.field_id = c.string(wt)?,
+            2 => e.code = c.string(wt)?,
+            3 => e.message = c.string(wt)?,
+            _ => c.skip(wt, tag, ctx)?,
+        }
+        Ok(())
+    })?;
+    Ok(e)
+}
+
+/// Calls `each(cursor, wire type, depth)`, in order, for every repeated field `entry_tag` of the
+/// `ConfigCallbackResponse` an `INVOKE_RESULT` body answers with, as prost materializes them: every entry of the
+/// responses that follow the body's last result of another kind (a response merges into the one before it; any other
+/// result replaces it). `each` consumes the entry.
+fn for_each_response_entry<'a>(
+    body: &'a [u8],
+    entry_tag: u32,
+    mut each: impl FnMut(&mut Cur<'a>, u8, u32) -> R<()>,
+) -> R<()> {
+    // pass 1: the ordinal of the last result field of another kind, which replaced every response before it
+    let mut last_other = 0usize;
+    for_each_result(body, |ordinal, tag, wt, c, ctx| {
+        if tag != 6 {
+            last_other = ordinal;
+        }
+        c.skip(wt, tag, ctx)
+    })?;
+    // pass 2: the entries of the responses after it
+    for_each_result(body, |ordinal, tag, wt, c, ctx| {
+        if tag != 6 || ordinal < last_other {
+            return c.skip(wt, tag, ctx);
+        }
+        c.message(wt, ctx, |c, tag, wt, ctx| {
+            if tag == entry_tag {
+                each(c, wt, ctx)
+            } else {
+                c.skip(wt, tag, ctx)
+            }
+        })
+    })
+}
+
+/// Walks, in order, the `OptionItem` entries of the `ConfigCallbackResponse` an `INVOKE_RESULT` body answers with, as
+/// prost materializes them (SEAM-17 §3.16.7; WP-D2-02 task 3). Reads in place and allocates nothing; `each` sees
+/// borrowed strings. On a body whose result is not a `ConfigCallbackResponse` it sees nothing.
+pub fn read_config_options<'a>(body: &'a [u8], mut each: impl FnMut(OptionItemView<'a>)) -> R<()> {
+    for_each_response_entry(body, 3, |c, wt, ctx| {
+        each(option_item(c, wt, ctx)?);
+        Ok(())
+    })
+}
+
+/// Walks, in order, the `FieldError` entries of the `ConfigCallbackResponse` an `INVOKE_RESULT` body answers with
+/// (`config.validate`), as prost materializes them, like [`read_config_options`]. Reads in place and allocates nothing.
+pub fn read_config_field_errors<'a>(
+    body: &'a [u8],
+    mut each: impl FnMut(FieldErrorView<'a>),
+) -> R<()> {
+    for_each_response_entry(body, 1, |c, wt, ctx| {
+        each(field_error(c, wt, ctx)?);
+        Ok(())
+    })
+}
+
+/// One `HookResult` field: the oneof `result` (tags 1, 3, 5, 6 and 15).
 fn hook_result_field<'a>(
     hr: &mut HookResultView<'a>,
     c: &mut Cur<'a>,
@@ -256,6 +558,10 @@ fn hook_result_field<'a>(
                     d.reason = c.string(wt)?;
                     Ok(())
                 }
+                3 => {
+                    d.code = c.string(wt)?;
+                    Ok(())
+                }
                 _ => c.skip(wt, tag, ctx),
             })?;
             hr.result = Some(ResultView::Decision(d));
@@ -269,10 +575,22 @@ fn hook_result_field<'a>(
             };
             c.message(wt, ctx, |c, tag, wt, ctx| match tag {
                 1 => {
+                    // prost: a string field occurring twice in one entry keeps the last value
+                    let (mut name, mut value) = ("", "");
                     c.message(wt, ctx, |c, tag, wt, ctx| match tag {
-                        1 | 2 => c.string(wt).map(|_| ()),
+                        1 => {
+                            name = c.string(wt)?;
+                            Ok(())
+                        }
+                        2 => {
+                            value = c.string(wt)?;
+                            Ok(())
+                        }
                         _ => c.skip(wt, tag, ctx),
                     })?;
+                    if let Some(slot) = p.kept.get_mut(p.entries) {
+                        *slot = (name, value);
+                    }
                     p.entries += 1;
                     Ok(())
                 }
@@ -283,6 +601,40 @@ fn hook_result_field<'a>(
         5 => {
             c.message(wt, ctx, |c, tag, wt, ctx| c.skip(wt, tag, ctx))?;
             hr.result = Some(ResultView::Ack);
+        }
+        6 => {
+            // prost: a second ConfigCallbackResponse merges into the first (its field errors and options append, its
+            // scalars are replaced); any other value is replaced once this one reads
+            let mut r = match hr.result {
+                Some(ResultView::ConfigCallback(r)) => r,
+                _ => ConfigCallbackView::default(),
+            };
+            c.message(wt, ctx, |c, tag, wt, ctx| match tag {
+                1 => {
+                    field_error(c, wt, ctx)?;
+                    r.field_errors += 1;
+                    Ok(())
+                }
+                2 => {
+                    r.verdict = c.int32(wt)?;
+                    Ok(())
+                }
+                3 => {
+                    option_item(c, wt, ctx)?;
+                    r.options += 1;
+                    Ok(())
+                }
+                4 => {
+                    r.next_cursor = c.string(wt)?;
+                    Ok(())
+                }
+                5 => {
+                    r.options_revision = c.uint64(wt)?;
+                    Ok(())
+                }
+                _ => c.skip(wt, tag, ctx),
+            })?;
+            hr.result = Some(ResultView::ConfigCallback(r));
         }
         15 => {
             let mut e = match hr.result {
@@ -451,6 +803,13 @@ impl<'a> Cur<'a> {
             return Err(ReadError::Malformed);
         }
         self.varint()
+    }
+
+    /// prost's `sint64`: a varint, zigzag-decoded (`(n >> 1) ^ -(n & 1)`).
+    #[allow(clippy::cast_possible_wrap)] // zigzag maps every u64 onto one i64; the casts are its definition
+    fn sint64(&mut self, wt: u8) -> R<i64> {
+        self.uint64(wt)
+            .map(|n| ((n >> 1) as i64) ^ -((n & 1) as i64))
     }
 
     #[allow(clippy::cast_possible_truncation)] // prost's `uint32` keeps the varint's low 32 bits

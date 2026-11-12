@@ -4187,3 +4187,41 @@ fn a_confidential_namespace_always_verifies_the_digest() {
         );
     }
 }
+
+/// E4 (a), the multi-node bed: a worker whose store scope is another allocation of the same namespace (another node's
+/// pool) holds none of the version's records. DENY: its GET is refused `NotLocal` at planning, before any read or lease
+/// (SEAM-08 SOURCE_MOVED, registered as `ERR_NOT_AVAILABLE`), never an ownership failure mid-stream. PRESERVE: the
+/// records' own allocation reads the object back whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e4_a_get_on_another_allocation_is_not_local_before_any_read() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 9);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"held-elsewhere",
+        &bytes,
+        &Opts::default(),
+    );
+    let mut other = store_scope(&ctx);
+    other.allocation = AllocationId::from_bytes([0x7E; 16]).unwrap();
+    let got = w
+        .engine
+        .get(Arc::clone(&ctx), &whole(b"held-elsewhere"), other, exec())
+        .await;
+    let Err(e) = got else {
+        panic!("DENY: a GET on another allocation was planned")
+    };
+    assert!(matches!(e, GetError::NotLocal), "{e:?}");
+    assert_eq!(e.into_error().code(), err::ERR_NOT_AVAILABLE);
+    assert_eq!(w.pool.stats().in_use, 0, "no slot was taken");
+    let mut s = open(&w, &ctx, &whole(b"held-elsewhere")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(
+        d.bytes, bytes,
+        "PRESERVE: the records' own allocation reads them"
+    );
+}

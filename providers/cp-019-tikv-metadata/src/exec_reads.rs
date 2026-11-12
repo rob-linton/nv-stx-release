@@ -1,12 +1,14 @@
-//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3, the bed only): the facts nv-stx-storage's
+//! Storage's exec reads (SEAM-03 0.30 §3.16 skeleton item (g); D36 D9 E3; every build since S1.23 P3b-2, read-only):
+//! the facts nv-stx-storage's
 //! `ExecAuthority` answers SEAM-08 `Dispatch` admission from, read in **one** snapshot through the same
 //! [`PolicyStateStore`] port and value path `ReadPolicyState` uses. This is not an LB adapter operation: nothing here is
 //! reachable from nv-stx-lb, so INV-MD-34's closed set is unchanged.
 //!
 //! The caller (nv-stx-storage) runs the acceptance rule first: it reads nothing for a namespace the session peer is not
 //! authorized for (SEAM-08 §3.8 row 1). Every answer is for the asked scope only:
-//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36, the sealed fixture or the bed
-//!   source; never a product value) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
+//! - the namespace: the [`GuardStandIns::namespace_authority`] stand-in (OD-MD-36: the sealed fixture, the bed source
+//!   or a product build's [`ProductStandIns`](crate::catalog::ProductStandIns), whose `None` holds no namespace so the
+//!   caller refuses before any namespace read) with `policy_generation` from NsPolicy stripe 0 read at the snapshot, the same rule
 //!   as `ReadPolicyState` (§3.8 writes all S stripes in one transaction);
 //! - the endpoints: the stand-in's `(EndpointId, EndpointGeneration)` rows of that scope (OD-MD-29 item (1));
 //! - the bucket: BucketRecord `0x03` by ID under the scope's key, through the §3.5 owner check, answered only when its
@@ -31,11 +33,12 @@ use crate::authority::{TikvAuthority, TikvPolicySnapshot};
 use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, MdError, MetadataScope, NamespaceKey, ObjectHeadKey, PolicyStripeKey,
-    StripeScope, WriterLockKey,
+    BucketRecordKey, MdError, MetadataScope, MultipartUploadKey, NamespaceKey, ObjectHeadKey,
+    PolicyStripeKey, StripeScope, WriterLockKey,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
+use nv_stx_metadata::records::multipart::{MultipartUpload, UploadState};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{ObjectHead, PolicyStripe};
 use nv_stx_metadata::records::writer_lock::WriterLock;
@@ -43,6 +46,7 @@ use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
 use nv_stx_types::id::InternalGenerationId;
+use nv_stx_types::id::UploadId;
 use nv_stx_types::id::{BucketId, EndpointId};
 use nv_stx_types::name::ObjectKey;
 
@@ -183,6 +187,61 @@ pub async fn read_put_facts_at<S: PolicyStateStore, G: GuardStandIns>(
         }
     };
     Ok((facts, ts, order, lock))
+}
+
+/// q87 MP1 (one-sync UploadPart on one node): what a part's early answer needs of its upload, read in its view's
+/// snapshot at the part's `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartUploadFacts {
+    /// The checksum algorithm the upload requested at Create (SEAM-08 code; 0 = none).
+    pub checksum_alg: u32,
+}
+
+/// [`read_exec_facts_at`] for a one-sync UploadPart of `upload` under `key`: also the upload, read in the same
+/// snapshot. `None` when it is absent, another key's or not `Initiated`, or does not read (the part then takes the
+/// two-sync path, whose commit refuses it as before: fail-closed, never an early answer).
+///
+/// # Errors
+/// As [`read_exec_facts_at`].
+pub async fn read_part_facts_at<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    upload: UploadId,
+) -> Result<(ExecFacts, Option<u64>, Option<PartUploadFacts>), MdError> {
+    let mut snap = store.snapshot().await?;
+    let ts = snap.read_ts();
+    let mut snap = Prefetch::new(&mut snap);
+    let bucket_key = BucketRecordKey { bucket }.encode_in(scope)?;
+    let upload_key = MultipartUploadKey { bucket, upload }.encode_in(scope)?;
+    prime_view(
+        &mut snap,
+        scope,
+        vec![bucket_key, upload_key.clone()],
+        stand_ins.namespace_authority(scope).is_some(),
+        &[],
+    )
+    .await?;
+    let facts = facts_in(&mut snap, stand_ins, scope, Some(bucket)).await?;
+    // SEAM-03 INV-MD-05: the upload passes the §3.5 owner check like every answered row; any failure is no answer
+    let upload = match read_record::<MultipartUpload, _>(&mut snap, upload_key).await {
+        Ok(Some(u))
+            if u.key.as_slice() == key.as_bytes()
+                && matches!(u.upload_state(), Ok(UploadState::Initiated)) =>
+        {
+            Some(PartUploadFacts {
+                checksum_alg: u.checksum_alg,
+            })
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(code = %e.code(), "cp-019: a part's upload does not read; the part takes two-sync");
+            None
+        }
+    };
+    Ok((facts, ts, upload))
 }
 
 /// The raw snapshot [`read_exec_facts_held`] read the view at, held so that the same request's object reads (the GET
@@ -424,12 +483,24 @@ impl core::fmt::Debug for HeldSnapshot {
     }
 }
 
+/// S6 B1: the shape of a PUT Dispatch view's lease entry (keyed under its BucketRecord key): a tag no GET shape starts
+/// with (a GET's begins with its guard length, a `u32` far below `0xFF00_0000`), then the carried set's canonical bytes,
+/// so an entry answers only a view of that bucket under exactly that guard set.
+pub(crate) fn put_view_shape(guards: &PolicyGuardSet) -> Vec<u8> {
+    use nv_stx_types::canon::Cbe as _;
+    let mut s = b"\xFFput-view".to_vec();
+    s.extend_from_slice(&guards.to_cbe_vec());
+    s
+}
+
 /// [`read_exec_facts`] over `authority`, also returning the snapshot it read at for the request's object reads.
 ///
 /// `guards` (a request with no `object`, a PutObject): the carried guard set [`HeldSnapshot::guards_current`] re-reads
 /// next, fetched in the view's own batch rounds (the PUT twin of S6.11's [`ObjectPrime::guards`]), so that re-read is
 /// answered from the snapshot's cache with no round of its own. A cache only: the same snapshot, the same `read_guard`
 /// check and answer. Ignored when `object` is given (its own `guards` field) and for a scope with no stand-in.
+/// S6 B1: with read leases on, a view with a carried set and no object is answered from a live entry of that bucket
+/// and set (no TSO, no TiKV read), and a view read from TiKV populates one ([`put_view_shape`]).
 ///
 /// # Errors
 /// As [`read_exec_facts`].
@@ -464,6 +535,20 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
                 (l, head.map(|h| entry_key(&h, o.shape)))
             })
         }
+        // S6 B1, the PUT's Dispatch view (x86 profile, 10 Nov: a one-sync PUT read TiKV twice before its publication,
+        // this view and the permit's): the view of a bucket under a carried guard set is answered from a live entry
+        // like a GET's. SEAM-14 INV-AUZ-29: the lease is a validated cache, never an unvalidated one: every writer of
+        // a leased record (bucket, policy stripe, credential) revokes it in its own commit and waits out this node
+        // before it answers, so a guard decision read here never outlives a write it does not show
+        (true, Some(b), None) => match (authority.read_leases(), guards) {
+            (Some(l), Some(g)) => Some((
+                l,
+                BucketRecordKey { bucket: b }
+                    .encode_in(scope)
+                    .map(|k| entry_key(&k, &put_view_shape(g))),
+            )),
+            _ => None,
+        },
         _ => None,
     };
     let lease = match lease {
@@ -502,7 +587,7 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
             prime_object_read(&mut raw, scope, b, o.key, o.generation, &guard_keys, extra).await?;
             if let Some(h) = o.hints {
                 // S6 B1: only a GET that carries its own served flag can have its reads cached
-                let lease = lease.and_then(|(l, k)| o.served.map(|s| (l, k, s)));
+                let lease = lease.clone().and_then(|(l, k)| o.served.map(|s| (l, k, s)));
                 remember_reads(&mut raw, h, head_key, lease);
             }
         }
@@ -515,7 +600,28 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
             prime_view(&mut raw, scope, bucket_key, has_ns, &guard_keys).await?;
         }
     }
+    // S6 B1, the PUT's Dispatch view: its reads (this snapshot's, the guard re-read's included, delivered when the held
+    // snapshot drops) populate its entry, only once the view itself was read (the GET's rule: a failed read caches
+    // nothing)
+    let served: Option<crate::read_lease::Served> = match (&lease, object) {
+        (Some((l, k)), None) => {
+            let served = crate::read_lease::Served::default();
+            let (l, k, s) = (Arc::clone(l), k.clone(), Arc::clone(&served));
+            raw.record_reads(
+                HINT_MAX_KEYS,
+                Box::new(move |reads| match reads {
+                    Some(reads) => l.want(k, reads, s),
+                    None => l.note(crate::read_lease::Stat::LogDropped),
+                }),
+            );
+            Some(served)
+        }
+        _ => None,
+    };
     let facts = facts_in(&mut raw, stand_ins, scope, bucket).await?;
+    if let Some(s) = served {
+        s.store(true, std::sync::atomic::Ordering::Release);
+    }
     Ok((facts, HeldSnapshot { raw, ts, opened }))
 }
 
@@ -551,7 +657,8 @@ async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
-    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture or the bed source)
+    // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture, the bed source or the
+    // product catalog)
     let stand_in = stand_ins.namespace_authority(scope);
     let namespace = match stand_in {
         None => None,

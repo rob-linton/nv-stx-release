@@ -297,6 +297,13 @@ pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
 /// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
 pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; `GET /{bucket}?x-nv-stx-limits`): the
+/// operation a `BucketAdmin` scope carries for a read of the bucket's BucketConfigDocument `0x0A`/`0x0100`. Equal to the
+/// kernel's `op::GET_BUCKET_LIMITS`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64; `PUT /{bucket}?x-nv-stx-limits`): likewise,
+/// for its write.
+pub const OP_PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -400,8 +407,8 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, the two policy writes, the versioning write and the two destination-grant writes);
-        // any other operation's context never opens one
+        // context (create, delete, the two policy writes, the versioning write, the two destination-grant writes and,
+        // slice 1 of SEAM-21, the bucket-limits read and write); any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
@@ -410,6 +417,8 @@ impl MetadataScope {
             OP_PUT_BUCKET_VERSIONING,
             OP_CREATE_DESTINATION_GRANT,
             OP_REVOKE_DESTINATION_GRANT,
+            OP_GET_BUCKET_LIMITS,
+            OP_PUT_BUCKET_LIMITS,
         ]
         .contains(&op)
         {
@@ -826,6 +835,31 @@ impl MarkerPut {
         }
     }
 
+    /// S6.23 slice D2-1 (Z′): the `Abandoned` marker that withdraws `commit`, an answered PUT of `key` at `generation`
+    /// whose publication was given up, queued by a later DELETE of the key in its own transaction
+    /// ([`GuardedTxn::withdraw`]).
+    #[must_use]
+    pub fn withdrawal_of(
+        bucket: BucketId,
+        key: ObjectKey,
+        commit: CommitId,
+        generation: InternalGenerationId,
+    ) -> Self {
+        Self::object_of(
+            bucket,
+            key,
+            commit,
+            PublicationMarker {
+                commit_id: Vec::new(),
+                outcome: bodies::MarkerOutcome::Abandoned as i32,
+                bucket_id: Vec::new(),
+                key: Vec::new(),
+                generation: generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            },
+        )
+    }
+
     /// The marker of a commit that publishes no object (bucket and principal admin, the audit sealer, the committed
     /// feed, the reclaim cursor): `0x16 ‖ commit_id`, whatever the body's bucket and key say.
     ///
@@ -868,6 +902,21 @@ pub async fn commit_placed<T: GuardedTxn>(
             Err(e)
         }
     }
+}
+
+/// S6.23 slice D2-1: what [`GuardedTxn::withdraw`] accepts, an object marker whose outcome is `Abandoned`; a
+/// `Committed` one is written only by its own publication (SEAM-03 INV-MD-60).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for any other outcome or a standalone placement.
+pub fn check_withdrawal(m: &MarkerPut) -> Result<(), MdError> {
+    if m.body.outcome != bodies::MarkerOutcome::Abandoned as i32 {
+        return Err(MdCodecError::ValueMalformed("a withdrawal marker is not Abandoned").into());
+    }
+    if !matches!(m.key, PublicationMarkerKey::Object { .. }) {
+        return Err(MdCodecError::ValueMalformed("a withdrawal marker names no object").into());
+    }
+    Ok(())
 }
 
 fn marker_commit(body: &PublicationMarker) -> Result<CommitId, MdError> {
@@ -1263,6 +1312,12 @@ pub trait Record: Sized + Send + Sync {
     /// `MD_VALUE_MALFORMED` or `MD_KEY_MALFORMED` when the body's own key fields cannot form a key.
     fn self_key_in(&self, _ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
         Ok(None)
+    }
+    /// The SEAM-02 §3.12 capability codes this body's value header must name in `required_caps` (§3.5; INV-MD-39):
+    /// the store writes them with the body, so a reader that does not know one refuses the record. None by default;
+    /// PluginBinding names `md.binding-settings` exactly when it carries settings (C2).
+    fn required_caps(&self) -> Vec<u16> {
+        Vec::new()
     }
 }
 
@@ -1896,6 +1951,215 @@ impl crate::records::destination_grant::DestinationGrant {
             grant: nv_stx_types::id::DestinationGrantId::from_bytes(id).map_err(|_| {
                 MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
             })?,
+        })
+    }
+}
+
+/// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).
+pub const FAMILY_BUCKET_CONFIG_DOCUMENT: u8 = 0x0A;
+
+/// BucketConfigDocument `0x0A` key of a bucket's limits (§3.4.4: `(bucket_id, config_kind)`, `config_kind` `0x0100`
+/// reserved for SEAM-21 bucket limits). The only BucketConfigDocument key v1 builds (SEAM-21 slice 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketLimitsKey {
+    pub bucket: BucketId,
+}
+
+impl ReadSetKey for BucketLimitsKey {
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .u16(crate::records::bucket_limits::CONFIG_KIND_BUCKET_LIMITS);
+        Ok(())
+    }
+}
+
+read_set_key!(BucketLimitsKey);
+
+impl Record for crate::records::bucket_limits::BucketLimitsDocument {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION;
+    type Key = BucketLimitsKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<BucketLimitsKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket it is stored under, so another bucket's document is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::bucket_limits::BucketLimitsDocument {
+    fn own_key(&self) -> Result<BucketLimitsKey, MdError> {
+        let id: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not 16 bytes"))?;
+        Ok(BucketLimitsKey {
+            bucket: BucketId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not a BucketId"))?,
+        })
+    }
+}
+
+/// The QuotaReservation family tag (§3.4.4 `0x60`; SEAM-21 §3.7.3).
+pub const FAMILY_QUOTA_RESERVATION: u8 = 0x60;
+/// The UsageCounterShard family tag (§3.4.4 `0x61`; SEAM-21 §3.7.2).
+pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
+
+/// QuotaReservation `0x60` key of a bucket-scope reservation (§3.4.4: `(scope_kind, scope_id, reservation_id)` with
+/// `scope_kind` `0x04` Bucket): the only scope SEAM-21 slice 2 writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaReservationKey {
+    pub bucket: BucketId,
+    pub reservation: ReservationId,
+}
+
+impl ReadSetKey for QuotaReservationKey {
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(QUOTA_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .id(self.reservation.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// UsageCounterShard `0x61` key of a bucket-scope shard (§3.4.4: `(scope_kind, scope_id, dimension, shard)` with
+/// `scope_kind` `0x04` Bucket).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageCounterShardKey {
+    pub bucket: BucketId,
+    pub dimension: u16,
+    pub shard: u16,
+}
+
+impl ReadSetKey for UsageCounterShardKey {
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(QUOTA_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .u16(self.dimension)
+            .u16(self.shard);
+        Ok(())
+    }
+}
+
+/// SEAM-21 §3.3 `scope_kind` Bucket, the key byte of [`QuotaReservationKey`] and [`UsageCounterShardKey`].
+const QUOTA_SCOPE_BUCKET: u8 = 0x04;
+
+read_set_key!(QuotaReservationKey, UsageCounterShardKey);
+
+/// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
+fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
+    if kind != u32::from(QUOTA_SCOPE_BUCKET) {
+        return Err(MdCodecError::ValueMalformed(
+            "quota record of a scope this release does not key",
+        )
+        .into());
+    }
+    let id: [u8; 16] = scope_id
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed("quota scope_id is not 16 bytes"))?;
+    Ok(BucketId::from_bytes(id)
+        .map_err(|_| MdCodecError::ValueMalformed("quota scope_id is not a BucketId"))?)
+}
+
+impl Record for crate::records::quota::QuotaReservation {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::quota::QUOTA_RESERVATION_SCHEMA_VERSION;
+    type Key = QuotaReservationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::quota::QUOTA_RESERVATION_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<QuotaReservationKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names its reservation and (first entry) its scope, so a record is only ever
+        // stored under its own key
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::quota::QuotaReservation {
+    fn own_key(&self) -> Result<QuotaReservationKey, MdError> {
+        let first = self
+            .entries
+            .first()
+            .ok_or(MdCodecError::ValueMalformed("reservation has no entry"))?;
+        let id: [u8; 16] = self
+            .reservation_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("reservation_id is not 16 bytes"))?;
+        Ok(QuotaReservationKey {
+            bucket: quota_bucket(first.scope_kind, &first.scope_id)?,
+            reservation: ReservationId::from_bytes(id).map_err(|_| {
+                MdCodecError::ValueMalformed("reservation_id is not a ReservationId")
+            })?,
+        })
+    }
+}
+
+impl Record for crate::records::quota::UsageCounterShard {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION;
+    type Key = UsageCounterShardKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<UsageCounterShardKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names its scope, dimension and shard
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::quota::UsageCounterShard {
+    fn own_key(&self) -> Result<UsageCounterShardKey, MdError> {
+        Ok(UsageCounterShardKey {
+            bucket: quota_bucket(self.scope_kind, &self.scope_id)?,
+            dimension: u16::try_from(self.dimension)
+                .map_err(|_| MdCodecError::ValueMalformed("shard dimension above 0xFFFF"))?,
+            shard: u16::try_from(self.shard)
+                .map_err(|_| MdCodecError::ValueMalformed("shard index above 0xFFFF"))?,
         })
     }
 }
@@ -2693,6 +2957,23 @@ pub fn check_outbox_run(
     Ok(())
 }
 
+/// §3.12 retention: whether an [`GuardedTxn::outbox_after`] run skips `after + 1`. An implementor that sees this
+/// checks whether any event of the partition at or below `after` is still retained. If none is, the events the
+/// consumer still needed were trimmed: [`feed_gap`]. If one is, the skip is a hole in retained events: corruption,
+/// left to [`check_outbox_run`]. A trim removes events from the front only, oldest first, so a trimmed prefix
+/// never leaves an older event behind.
+#[must_use]
+pub fn outbox_leading_gap(after: u64, run: &[(OutboxEventKey, outbox::OutboxEvent)]) -> bool {
+    run.first()
+        .is_some_and(|(k, _)| k.commit_order > after.saturating_add(1))
+}
+
+/// `MD_FEED_GAP`: the consumer is behind the retained outbox history (FPC §4.1, §3.12 retention). An optional
+/// consumer resets to the first retained event ([`GuardedTxn::outbox_from`]).
+pub fn feed_gap() -> MdError {
+    NvStxError::builder(nv_stx_errors::md::MD_FEED_GAP).build()
+}
+
 /// One [`GuardedTxn::outbox_class_after`] answer: the events of one class among those read, and how far the read went,
 /// so a consumer's cursor moves past the events of other classes it never sees.
 #[derive(Clone, Debug, PartialEq)]
@@ -2716,17 +2997,67 @@ pub fn outbox_class_page(
     limit: u32,
     class: EventClass,
 ) -> OutboxClassPage {
+    outbox_classes_page(run, after, limit, &[class])
+}
+
+/// [`outbox_class_page`] over a set of classes: only the events whose `type` names one of `classes`, every class when
+/// `classes` is empty (a consumer registered for every class it is authorized for); an unregistered type never matches.
+#[must_use]
+pub fn outbox_classes_page(
+    run: Vec<(OutboxEventKey, outbox::OutboxEvent)>,
+    after: u64,
+    limit: u32,
+    classes: &[EventClass],
+) -> OutboxClassPage {
     let more = run.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
     let through = run.last().map_or(after, |(k, _)| k.commit_order);
     let events = run
         .into_iter()
-        .filter(|(_, e)| outbox::class_of(&e.r#type) == Some(class))
+        .filter(|(_, e)| {
+            outbox::class_of(&e.r#type).is_some_and(|c| classes.is_empty() || classes.contains(&c))
+        })
         .collect();
     OutboxClassPage {
         events,
         through,
         more,
     }
+}
+
+/// One [`GuardedTxn::outbox_consumer_after`] answer: the registered consumer's cursor and the page read after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutboxConsumerPage {
+    /// The consumer's `acked_order` the page was read after.
+    pub acked: u64,
+    /// The events of the served classes after `acked`, and how far the read went.
+    pub page: OutboxClassPage,
+}
+
+/// SEAM-03 §3.12 `read_outbox`'s class rule: the classes one read of a consumer registered for `registered` (its
+/// OutboxConsumer `0x72` `class_filter`; empty = every class it is authorized for) may be served. An empty `requested`
+/// is the registered set; otherwise every requested class must be registered.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a requested class outside a non-empty registration; `MD_VALUE_MALFORMED` for a stored name
+/// outside the §3.6.6 registry (the body rules refuse it on decode, so only a bypassed decode reaches this).
+pub fn consumer_read_classes(
+    registered: &[String],
+    requested: &[EventClass],
+) -> Result<Vec<EventClass>, MdError> {
+    let registered = registered
+        .iter()
+        .map(|c| {
+            EventClass::parse(c).ok_or_else(|| NvStxError::builder(md::MD_VALUE_MALFORMED).build())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if requested.is_empty() {
+        return Ok(registered);
+    }
+    // read_outbox serves a consumer only a subset of the classes it registered (section 3.12, CT-MD-57)
+    if !registered.is_empty() && requested.iter().any(|c| !registered.contains(c)) {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    Ok(requested.to_vec())
 }
 
 /// The most rows one [`GuardedTxn::scan`] returns (the §3.23 batch size; a longer read pages with
@@ -2919,6 +3250,9 @@ impl Record for crate::records::plugin_binding::PluginBinding {
             self.binding()?,
             self.generation,
         )?))
+    }
+    fn required_caps(&self) -> Vec<u16> {
+        crate::records::plugin_binding::PluginBinding::required_caps(self)
     }
 }
 
@@ -3259,11 +3593,24 @@ pub enum Guard {
     /// No writer lock holds this object key (SEAM-06 §3.9 rows 9-13, S4.6). An absent WriterLock `0x12` record, or one
     /// in state `released`, passes. A present record is decoded in the same read (nv-stx5's condition 1): `active` is
     /// `LK_LOCK_HELD`, `orphaned` `LK_LOCK_ORPHANED`, `recovery-blocked` `LK_LOCK_RECOVERY_BLOCKED`, an unknown state,
-    /// kind or format `LK_UNSUPPORTED_RECORD`; a header, owner or body fault keeps its MD class (condition 2). Until
-    /// slice 3 carries the token, an owner's own PUT is refused under its lock too. The key enters the write set.
+    /// kind or format `LK_UNSUPPORTED_RECORD`; a header, owner or body fault keeps its MD class (condition 2). A
+    /// mutation with no token is refused under any lock, its owner's included; since slice 3 an owner's PutObject that
+    /// presents its token declares [`Guard::WriterLockHeld`] instead. The key enters the write set.
     NoWriterLock {
         bucket: BucketId,
         key: ObjectKey,
+    },
+    /// S4.6 slice 3 (nv-stx5's ruling of 9 November 2026): the publisher holds the writer lock on this object key, in
+    /// place of [`Guard::NoWriterLock`] when the mutation presents the lock's token (opened and fingerprint-checked by
+    /// the storage kernel before the transaction). The same WriterLock `0x12` key, evaluated where `NoWriterLock`'s is:
+    /// locked and checked in the commit's one locking batch (CP-019's `apply`), never from a snapshot read, so a break,
+    /// release or orphaning that commits in between conflicts this one. The answer is
+    /// [`crate::records::writer_lock::WriterLock::held_refusal`] (absent: `held_absent_refusal`, `LK_FENCED`). The key
+    /// enters the write set.
+    WriterLockHeld {
+        bucket: BucketId,
+        key: ObjectKey,
+        holder: crate::records::writer_lock::LockHolder,
     },
     PolicyGuards {
         set: PolicyGuardSet,
@@ -3282,8 +3629,12 @@ pub enum Guard {
         role: u16,
         expected: u64,
     },
+    /// SEAM-05 G10 (SEAM-21 slice 2): the QuotaReservation `0x60` record at `key` is present in state `Reserved`, read
+    /// locked, so its key enters the write set; an absent one was released (its holder fenced) and refuses with
+    /// `ADM_RESERVATION_FENCED`. The guard carries the reservation's scope key (the key's tuple starts with the scope, so
+    /// a bare `ReservationId` cannot name it).
     QuotaReservation {
-        reservation: ReservationId,
+        key: QuotaReservationKey,
     },
     RecordLive {
         record: RecordId,
@@ -3496,6 +3847,18 @@ pub trait GuardedTxn: Send {
     /// # Errors
     /// `MD_BOUND_EXCEEDED` past the transaction's bounds.
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError>;
+    /// S6.23 slice D2-1 (Z′): queues `m`, the `Abandoned` marker of another commit (a given-up answered PUT of the
+    /// key a DELETE removes, [`MarkerPut::withdrawal_of`]), expected absent, so it commits or fails with the rest of
+    /// this transaction. INV-MD-60 still holds: an `Abandoned` marker is written only by compare-and-swap on absence,
+    /// so a commit whose marker already exists fails the whole transaction (`MD_CONFLICT`). The default refuses.
+    ///
+    /// # Errors
+    /// [`check_withdrawal`]'s refusal; `MD_BOUND_EXCEEDED` past the transaction's bounds; `ERR_UNSUPPORTED` from an
+    /// implementor that writes no withdrawal.
+    fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
+        let _ = m;
+        Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build())
+    }
     /// Adds a guard; its key enters the write set (INV-MD-16).
     fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send;
     /// Reads `k` and evaluates [`Guard::NamespaceEpoch`] `{ expected }` from one snapshot read of both keys, so the
@@ -3613,10 +3976,16 @@ pub trait GuardedTxn: Send {
                 Some(h) => (h.record.next_order, Some(h.revision)),
                 None => (1, None),
             };
+            // outbox byte budget: the head's running count, and each event's count through itself (a pre-PR head
+            // starts at 0 here, and every later event and consumer measures from that same origin)
+            let mut bytes = head
+                .as_ref()
+                .and_then(|h| h.record.bytes_emitted)
+                .unwrap_or(0);
             let mut out = Vec::with_capacity(evs.len());
             let mut last = None;
             for ev in evs {
-                let body = outbox::OutboxEvent {
+                let mut body = outbox::OutboxEvent {
                     id: ev.event_id.as_bytes().to_vec(),
                     r#type: outbox::event_type(ev.class),
                     time_ns: ev.time_ns,
@@ -3629,7 +3998,10 @@ pub trait GuardedTxn: Send {
                     policy_generation: ev.policy_generation,
                     trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
                     data: ev.data,
+                    bytes_through: None,
                 };
+                bytes = bytes.saturating_add(outbox::event_bytes(&body));
+                body.bytes_through = Some(bytes);
                 let key = OutboxEventKey {
                     partition,
                     commit_order: order,
@@ -3653,6 +4025,7 @@ pub trait GuardedTxn: Send {
                 &outbox::OutboxPartitionHead {
                     next_order: order,
                     last_event_id: last.as_bytes().to_vec(),
+                    bytes_emitted: Some(bytes),
                 },
                 revision,
             )?;
@@ -3669,7 +4042,9 @@ pub trait GuardedTxn: Send {
     /// # Errors
     /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a partition outside `0..P` or a `limit` of 0 or
     /// above [`MAX_OUTBOX_READ`]; the store's failure class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or
-    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode; `MD_FEED_GAP` ([`feed_gap`]) when the events after
+    /// `after` start past `after + 1` and no event at or below `after` is retained: the retention trim removed what
+    /// the consumer still needed ([`outbox_leading_gap`]).
     fn outbox_after(
         &mut self,
         partition: u16,
@@ -3678,6 +4053,26 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<Vec<(OutboxEventKey, outbox::OutboxEvent)>, MdError>> + Send
     {
         let _ = (partition, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// §3.12 retention: the first `limit` (≤ [`MAX_OUTBOX_READ`]) retained events of this namespace's `partition` with
+    /// `commit_order ≥ from` (≥ 1), in order, read (not locked) at the transaction's read timestamp. The run is
+    /// gap-free from its own first event, which may lie past `from`: a trimmed prefix is not an error here. The retention
+    /// trim reads the front of a partition through it, and an optional consumer answered `MD_FEED_GAP` resets to its
+    /// first event. Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a partition outside `0..P`, a `from` of 0 or a
+    /// `limit` of 0 or above [`MAX_OUTBOX_READ`]; the store's failure class; `MD_VALUE_MALFORMED` or
+    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode or a gap inside the run.
+    fn outbox_from(
+        &mut self,
+        partition: u16,
+        from: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(OutboxEventKey, outbox::OutboxEvent)>, MdError>> + Send
+    {
+        let _ = (partition, from, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// §3.12 `read_outbox` with its class filter: the [`outbox_after`](Self::outbox_after) read of `partition` after
@@ -3698,6 +4093,82 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<OutboxClassPage, MdError>> + Send {
         let read = self.outbox_after(partition, after, limit);
         async move { Ok(outbox_class_page(read.await?, after, limit, class)) }
+    }
+    /// §3.12 `read_outbox` for a registered consumer (WP-D3-02 task 2): reads `consumer`'s OutboxConsumer `0x72` row
+    /// (not locked), then the [`outbox_after`](Self::outbox_after) read of its partition after the row's
+    /// `acked_order`, answered as only the events of `classes` ([`consumer_read_classes`]: empty = the registered
+    /// set), plus how far the read went. The registration bounds the read, never the caller: a class it does not
+    /// register is refused before any outbox read. `None`: the consumer is not registered (no row), so it registers
+    /// first ([`register_outbox_consumer`](Self::register_outbox_consumer)) and is never served before.
+    ///
+    /// # Errors
+    /// [`consumer_read_classes`]'s; the row read's; as [`outbox_after`](Self::outbox_after).
+    fn outbox_consumer_after(
+        &mut self,
+        consumer: &OutboxConsumerKey,
+        classes: &[EventClass],
+        limit: u32,
+    ) -> impl Future<Output = Result<Option<OutboxConsumerPage>, MdError>> + Send {
+        async move {
+            let Some(row) = self.get::<outbox::OutboxConsumer>(consumer).await? else {
+                return Ok(None);
+            };
+            let served = consumer_read_classes(&row.record.class_filter, classes)?;
+            let acked = row.record.acked_order;
+            let run = self.outbox_after(consumer.partition, acked, limit).await?;
+            Ok(Some(OutboxConsumerPage {
+                acked,
+                page: outbox_classes_page(run, acked, limit, &served),
+            }))
+        }
+    }
+    /// Queues `consumer`'s registration for `classes` (its OutboxConsumer `0x72` row: `acked_order` 0, fence 1, the
+    /// class names sorted) when it has none; a registered consumer keeps its row. The registration is the consumer's
+    /// own code's constant, written by storage, never a value a request carries. Commit the transaction to keep it.
+    /// `true` when it queued the row.
+    ///
+    /// # Errors
+    /// `MD_CONFLICT` for a stored registration of other classes (a consumer's classes never change in place); the row
+    /// read's; as [`put_if_revision`](Self::put_if_revision).
+    fn register_outbox_consumer(
+        &mut self,
+        consumer: &OutboxConsumerKey,
+        mandatory: bool,
+        classes: &[EventClass],
+        updated_ns: i64,
+    ) -> impl Future<Output = Result<bool, MdError>> + Send {
+        let mut class_filter: Vec<String> =
+            classes.iter().map(|c| c.as_str().to_string()).collect();
+        class_filter.sort_unstable();
+        class_filter.dedup();
+        async move {
+            // SEAM-03 INV-MD-16: the row is locked before it is written
+            if let Some(row) = self
+                .get_for_update::<outbox::OutboxConsumer>(consumer)
+                .await?
+            {
+                return if row.record.class_filter == class_filter {
+                    Ok(false)
+                } else {
+                    Err(conflict())
+                };
+            }
+            self.put_if_revision(
+                consumer,
+                &outbox::OutboxConsumer {
+                    consumer_id: consumer.consumer_id.clone(),
+                    mandatory,
+                    class_filter,
+                    max_evidence_version: 0,
+                    acked_order: 0,
+                    consumer_fence: 1,
+                    updated_ns,
+                    bytes_acked: None,
+                },
+                None,
+            )?;
+            Ok(true)
+        }
     }
     /// §3.7 `scan`: at most `limit` (1..=[`MAX_SCAN_READ`]) rows of `r` in key order, read (not locked) at the
     /// transaction's read timestamp, over [`ScopedRange::bounds`] under this transaction's scope only (INV-MD-07).

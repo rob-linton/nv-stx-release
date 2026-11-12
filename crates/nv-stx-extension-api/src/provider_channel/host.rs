@@ -346,6 +346,8 @@ pub struct HostSession {
     accepted: Vec<bool>,
     /// For each offered family index: its `(id, major)`.
     offered: Vec<(String, u32)>,
+    /// For each offered family index: the minor version the provider offered.
+    minors: Vec<u32>,
     max_body: u32,
     next_stream: u64,
     next_request: u64,
@@ -447,6 +449,53 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
+/// The write half of [`DeadlineReader`]: a provider that stops reading fills the send buffer, and a blocking write
+/// would then outlive the dispatch deadline. Before each `write` the timeout is set to the time left; none left is
+/// `TimedOut`, and a full buffer at expiry is `WouldBlock`.
+struct DeadlineWriter<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl io::Write for DeadlineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_write_timeout(Some(left))?;
+        (&*self.stream).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `write_frame` bounded by one absolute deadline for the whole frame; the stream's write timeout is cleared again
+/// afterwards, whatever the outcome.
+fn write_frame_until(
+    stream: &UnixStream,
+    frame_type: FrameType,
+    stream_id: u64,
+    body: &[u8],
+    until: Instant,
+) -> io::Result<()> {
+    let r = write_frame(
+        &mut DeadlineWriter { stream, until },
+        frame_type,
+        0,
+        stream_id,
+        body,
+    );
+    let _ = stream.set_write_timeout(None);
+    r
+}
+
+/// How long a best-effort `SESSION_ERROR` may wait for room in the send buffer: it is sent after a deadline or a
+/// refusal, so it has no budget of its own, and a provider that stopped reading must not hold the host.
+const SESSION_ERROR_WRITE_BOUND: Duration = Duration::from_millis(50);
+
 /// `read_frame` bounded by `within` from now, for the whole frame.
 fn read_frame_within(
     stream: &UnixStream,
@@ -482,7 +531,13 @@ fn send_session_error(stream: &mut UnixStream, status: &str, detail: &str) {
         extensions: Default::default(),
     }
     .encode_to_vec();
-    let _ = write_frame(stream, FrameType::SessionError, 0, 0, &body);
+    let _ = write_frame_until(
+        stream,
+        FrameType::SessionError,
+        0,
+        &body,
+        Instant::now() + SESSION_ERROR_WRITE_BOUND,
+    );
 }
 
 /// Refuses an expectation with no admitted release: an all-zero digest names no release, so no `HELLO` can be checked
@@ -703,6 +758,7 @@ impl HostSession {
         };
         write_frame(&mut stream, FrameType::HelloAck, 0, 0, &ack.encode_to_vec())
             .map_err(|e| unavailable(format!("HELLO_ACK: {e}")))?;
+        let minors = hello.families.iter().map(|f| f.minor).collect();
         Ok(HostSession {
             stream,
             accepted,
@@ -711,6 +767,7 @@ impl HostSession {
                 .iter()
                 .map(|f| (f.id.clone(), f.major))
                 .collect(),
+            minors,
             max_body: frame::DEFAULT_MAX_BODY,
             next_stream: 1,
             next_request: 1,
@@ -820,6 +877,16 @@ impl HostSession {
             .unwrap_or(false)
     }
 
+    /// The minor version the provider offered for the family at this `HELLO` index, if the host accepted it. A
+    /// family's channel minor is the lower of this and the host's own.
+    pub fn offered_minor(&self, family: u16) -> Option<u32> {
+        let i = usize::from(family);
+        if !self.accepts(family) {
+            return None;
+        }
+        self.minors.get(i).copied()
+    }
+
     /// Sends one `DISPATCH`, carrying the correlation and trace of `ids` (built by [`DispatchIds::new`], so never
     /// all zeros), and waits for its `DISPATCH_RESULT` within `deadline`. A failure after the `DISPATCH` was written
     /// carries these `ids`, so `err.to_error()` reconciles by the identity that was sent.
@@ -869,11 +936,23 @@ impl HostSession {
         // unknown), carrying the ids this DISPATCH was sent with
         let sent = *ids;
         let interrupted = |detail: String| ChannelError::Interrupted { detail, ids: sent };
-        if let Err(e) = write_frame(&mut self.stream, FrameType::Dispatch, 0, stream_id, &header) {
+        // one deadline bounds the whole dispatch, the write as well as the read: a provider that stops reading must
+        // not hold the host past it once the send buffer is full
+        let until = Instant::now() + deadline.max(Duration::from_millis(1));
+        if let Err(e) =
+            write_frame_until(&self.stream, FrameType::Dispatch, stream_id, &header, until)
+        {
+            // a partial frame may be on the wire, so the session is closed and nothing more is written to it
             self.closed = true;
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                return Err(ChannelError::DeadlineExceeded { ids: sent });
+            }
             return Err(interrupted(format!("DISPATCH: {e}")));
         }
-        let (h, frame_body) = match read_frame_within(&self.stream, self.max_body, deadline) {
+        let (h, frame_body) = match read_frame_until(&self.stream, self.max_body, until) {
             Ok(x) => x,
             Err(ReadError::Io(e))
                 if matches!(
@@ -1411,23 +1490,7 @@ mod tests {
         echo: bool,
     ) -> (UnixStream, std::thread::JoinHandle<(FrameType, Vec<u8>)>) {
         let (host, mut prov) = UnixStream::pair().unwrap();
-        let hello = Hello {
-            release_digest: vec![5; 32],
-            families: families
-                .iter()
-                .map(|(id, major)| proto::FamilyOffer {
-                    id: (*id).to_owned(),
-                    major: *major,
-                    minor: 0,
-                })
-                .collect(),
-            service_identity_ref: String::new(),
-            abi_min: 1,
-            abi_max: 1,
-            features_required: 0,
-            features_optional: 0,
-            extensions: Default::default(),
-        };
+        let hello = hello_offering(families);
         let t = std::thread::spawn(move || {
             write_frame(&mut prov, FrameType::Hello, 0, 0, &hello.encode_to_vec()).unwrap();
             let (h, body) = read_frame(&mut prov, frame::HELLO_MAX).unwrap();
@@ -1453,6 +1516,27 @@ mod tests {
             (h.frame_type, body)
         });
         (host, t)
+    }
+
+    /// A `HELLO` offering `families` with digest `[5; 32]`.
+    fn hello_offering(families: &[(&str, u32)]) -> Hello {
+        Hello {
+            release_digest: vec![5; 32],
+            families: families
+                .iter()
+                .map(|(id, major)| proto::FamilyOffer {
+                    id: (*id).to_owned(),
+                    major: *major,
+                    minor: 0,
+                })
+                .collect(),
+            service_identity_ref: String::new(),
+            abi_min: 1,
+            abi_max: 1,
+            features_required: 0,
+            features_optional: 0,
+            extensions: Default::default(),
+        }
     }
 
     const MGMT: (&str, u32) = ("nv-stx.mgmt-handler.v1", 1);
@@ -1535,6 +1619,61 @@ mod tests {
         assert_eq!(r.status, "");
         assert_eq!(r.body, b"mgmt-echo");
         assert_eq!(t.join().unwrap().0, FrameType::HelloAck);
+    }
+
+    /// The write half of the dispatch deadline (the SEAM-20 owner's MED on #677): a provider that takes the
+    /// `HELLO_ACK` and then never reads leaves a `DISPATCH` larger than the host's send buffer blocked in `write`. The
+    /// dispatch still ends at its deadline as `DeadlineExceeded` with the ids it was sent with, and the session is
+    /// closed, never reused. The test's own bounded wait turns a regression into a failure, never a hung suite.
+    #[test]
+    fn a_dispatch_whose_provider_never_reads_meets_its_deadline() {
+        let (host, mut prov) = UnixStream::pair().unwrap();
+        // a small send buffer (the kernel raises it to its minimum), so the frame below cannot fit in it
+        rustix::net::sockopt::set_socket_send_buffer_size(&host, 4096).unwrap();
+        let hello = hello_offering(&[MGMT]);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let provider = std::thread::spawn(move || {
+            write_frame(&mut prov, FrameType::Hello, 0, 0, &hello.encode_to_vec()).unwrap();
+            let (h, _) = read_frame(&mut prov, frame::HELLO_MAX).unwrap();
+            assert_eq!(h.frame_type, FrameType::HelloAck);
+            // never reads again; the end stays open until the test is done (or its sender is dropped)
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        let mut s =
+            HostSession::handshake(host, &expect_families(&[MGMT]), Timeouts::default()).unwrap();
+        let sndbuf = rustix::net::sockopt::socket_send_buffer_size(&s.stream).unwrap();
+        // within max_body, and many times the send buffer
+        let body = vec![0xA5u8; 240 * 1024];
+        assert!(body.len() > 4 * sndbuf, "send buffer {sndbuf} bytes");
+        let deadline = Duration::from_millis(300);
+        let sent = ids(R);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let r = s.dispatch(0, 1, &body, deadline, &sent);
+            let _ = tx.send((r.map(|_| ()), start.elapsed(), s));
+        });
+        let (r, took, mut s) = rx
+            .recv_timeout(deadline + Duration::from_secs(5))
+            .expect("the dispatch was still blocked in its DISPATCH write long after its deadline");
+        let e = r.unwrap_err();
+        assert!(
+            matches!(&e, ChannelError::DeadlineExceeded { ids } if *ids == sent),
+            "{e:?}"
+        );
+        // it waited for room in the buffer until the deadline, and not much longer
+        assert!(
+            took >= deadline - Duration::from_millis(50)
+                && took < deadline + Duration::from_millis(500),
+            "the dispatch took {took:?}"
+        );
+        // a partial frame may be on the wire: the session is closed
+        assert!(matches!(
+            s.dispatch(0, 1, b"again", deadline, &sent),
+            Err(ChannelError::Unavailable(d)) if d.contains("session closed")
+        ));
+        release.send(()).unwrap();
+        provider.join().unwrap();
     }
 
     /// Provider text in a message is bounded and has no control or bidirectional-format characters.

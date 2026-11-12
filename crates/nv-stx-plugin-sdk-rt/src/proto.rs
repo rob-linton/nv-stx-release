@@ -99,6 +99,23 @@ pub struct HelloAck {
     /// Digest of the host-call allowlist.
     #[prost(bytes = "vec", tag = "5")]
     pub allowlist_digest: Vec<u8>,
+    /// The binding's settings (WP-D2-02 slice 4); the worker refuses a `HELLO_ACK` without it.
+    #[prost(message, optional, tag = "6")]
+    pub config: Option<BindingConfig>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The binding's validated settings in `HELLO_ACK` (one per worker: it serves one binding generation, INV-EXT-29).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BindingConfig {
+    /// The settings as RFC 8785 (JCS) JSON, at most 32 KiB; `{}` for a configless package.
+    #[prost(bytes = "vec", tag = "1")]
+    pub settings_json: Vec<u8>,
+    /// SHA-256 of `settings_json` (32 bytes), the receipts' `config_digest`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub config_digest: Vec<u8>,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,
@@ -119,6 +136,10 @@ pub struct InvocationContext {
     /// Deadline in milliseconds.
     #[prost(uint32, tag = "4")]
     pub deadline_ms: u32,
+    /// Empty or exactly 16 bytes: the SEAM-20 `ReconcileRef` ID bytes of the gated operation (WP-D2-02 slice 5); a
+    /// reconcile key, never a deduplication key.
+    #[prost(bytes = "vec", tag = "6")]
+    pub correlation: Vec<u8>,
 }
 
 /// Read-only request metadata.
@@ -172,11 +193,216 @@ pub struct CandidateInput {
     pub user_metadata: BTreeMap<String, String>,
 }
 
+/// The prospective scope the broker derived (`config-callback.proto` `DerivedScope`, SEAM-17 §3.16.7).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DerivedScope {
+    /// SEAM-02 `AuthorityScope` ordinal; 0 = not stated.
+    #[prost(uint32, tag = "1")]
+    pub authority: u32,
+    /// 16 bytes or empty.
+    #[prost(bytes = "vec", tag = "2")]
+    pub tenant_id: Vec<u8>,
+    /// 16 bytes or empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub namespace_id: Vec<u8>,
+    /// 16 bytes or empty.
+    #[prost(bytes = "vec", tag = "4")]
+    pub bucket_id: Vec<u8>,
+}
+
+/// One declared dependency field of the draft and its value as JSON text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Dependency {
+    /// Field ID.
+    #[prost(string, tag = "1")]
+    pub field_id: String,
+    /// The draft value as JSON text.
+    #[prost(string, tag = "2")]
+    pub value_json: String,
+}
+
+/// `ConfigCallbackRequest` (SEAM-17 §3.16.7), carried in `HookInput.config_callback`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConfigCallbackRequest {
+    /// [`CallbackKind`].
+    #[prost(enumeration = "CallbackKind", tag = "1")]
+    pub kind: i32,
+    /// 32 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub release_digest: Vec<u8>,
+    /// 32 bytes or empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub schema_digest: Vec<u8>,
+    /// Broker-derived scope.
+    #[prost(message, optional, tag = "4")]
+    pub scope: Option<DerivedScope>,
+    /// Parent-policy generation.
+    #[prost(uint64, tag = "5")]
+    pub policy_generation: u64,
+    /// SEAM-02 `DevelopmentEpoch`; 0 = not stated.
+    #[prost(uint64, tag = "6")]
+    pub development_epoch: u64,
+    /// `OPTIONS`: the field being resolved.
+    #[prost(string, tag = "7")]
+    pub field_id: String,
+    /// Declared dependency fields only.
+    #[prost(message, repeated, tag = "8")]
+    pub dependencies: Vec<Dependency>,
+    /// `VALIDATE`: the full candidate as JSON text.
+    #[prost(string, tag = "9")]
+    pub candidate_json: String,
+    /// Empty = no search.
+    #[prost(string, tag = "10")]
+    pub search: String,
+    /// Empty = first page.
+    #[prost(string, tag = "11")]
+    pub cursor: String,
+    /// 1..200.
+    #[prost(uint32, tag = "12")]
+    pub page_size: u32,
+    /// `VALIDATE`: the candidate's field values, each as JSON text.
+    #[prost(message, repeated, tag = "13")]
+    pub candidate_values: Vec<Dependency>,
+}
+
+/// `CallbackKind` (SEAM-17 §3.16.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CallbackKind {
+    /// Unset: refused.
+    Unspecified = 0,
+    /// `config.validate`.
+    Validate = 1,
+    /// `config.options`.
+    Options = 2,
+}
+
+/// One choice: its stable wire value, a label, and whether the caller may choose it now.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OptionItem {
+    /// Stable wire value.
+    #[prost(string, tag = "1")]
+    pub value: String,
+    /// Label.
+    #[prost(string, tag = "2")]
+    pub label: String,
+    /// Whether it may be chosen now.
+    #[prost(bool, tag = "3")]
+    pub available: bool,
+    /// Why not, when unavailable.
+    #[prost(string, tag = "4")]
+    pub reason: String,
+}
+
+/// `Verdict` (`config-callback.proto`): whether a `VALIDATE` answer accepts the candidate; unspecified is never valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Verdict {
+    /// No verdict: refused.
+    Unspecified = 0,
+    /// The candidate passes; no field errors.
+    Valid = 1,
+    /// The candidate fails; one or more field errors.
+    Invalid = 2,
+}
+
+/// One field-scoped finding of a `VALIDATE` answer.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FieldError {
+    /// The field the finding is about.
+    #[prost(string, tag = "1")]
+    pub field_id: String,
+    /// The author's code.
+    #[prost(string, tag = "2")]
+    pub code: String,
+    /// What is wrong.
+    #[prost(string, tag = "3")]
+    pub message: String,
+}
+
+/// `ConfigCallbackResponse` (SEAM-17 §3.16.7), carried in `HookResult.config_callback`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConfigCallbackResponse {
+    /// `VALIDATE`: the findings, in order.
+    #[prost(message, repeated, tag = "1")]
+    pub field_errors: Vec<FieldError>,
+    /// `VALIDATE`: [`Verdict`].
+    #[prost(enumeration = "Verdict", tag = "2")]
+    pub verdict: i32,
+    /// The page's choices, in order.
+    #[prost(message, repeated, tag = "3")]
+    pub options: Vec<OptionItem>,
+    /// Empty = last page.
+    #[prost(string, tag = "4")]
+    pub next_cursor: String,
+    /// 0 = not stated.
+    #[prost(uint64, tag = "5")]
+    pub options_revision: u64,
+}
+
+/// What a `put.inspect` gate sees of the PUT besides its window bytes (WP-D2-03 task 3, M1 bounded inspection).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InspectInput {
+    /// Bucket name.
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    /// Object key.
+    #[prost(string, tag = "2")]
+    pub key: String,
+    /// The object's declared length in bytes; the inspected window may cover less.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    /// Content type.
+    #[prost(string, tag = "4")]
+    pub content_type: String,
+    /// User metadata.
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub user_metadata: BTreeMap<String, String>,
+}
+
+/// What a `multipart.part-ready` gate sees of one UploadPart (WP-D2-03 task 3; M1: no part bytes).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PartInput {
+    /// Bucket name.
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    /// Object key.
+    #[prost(string, tag = "2")]
+    pub key: String,
+    /// The upload's ID text.
+    #[prost(string, tag = "3")]
+    pub upload_id: String,
+    /// The part number, 1..=10000.
+    #[prost(uint32, tag = "4")]
+    pub part_number: u32,
+    /// The part's length in bytes.
+    #[prost(uint64, tag = "5")]
+    pub size: u64,
+}
+
+/// `INVOKE_EVENT` body for `put.inspect`: one window's place in the stream (SEAM-16 §3.11 stream envelope). Its bytes
+/// follow on the same stream in `DATA` frames, the last with `END_STREAM`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StreamWindow {
+    /// Logical byte offset of the window.
+    #[prost(uint64, tag = "1")]
+    pub offset: u64,
+    /// Window length in bytes.
+    #[prost(uint32, tag = "2")]
+    pub len: u32,
+    /// Whether the window ends the object.
+    #[prost(bool, tag = "3")]
+    pub eos: bool,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
 /// Hook input.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookInput {
     /// The input.
-    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3")]
+    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3, 4, 5, 6")]
     pub input: Option<hook_input::Input>,
 }
 
@@ -194,6 +420,15 @@ pub mod hook_input {
         /// `object.pre-publish` gates.
         #[prost(message, tag = "3")]
         Candidate(super::CandidateInput),
+        /// `put.inspect` gates; the window follows in `INVOKE_EVENT` and `DATA` frames.
+        #[prost(message, tag = "4")]
+        Inspect(super::InspectInput),
+        /// `multipart.part-ready` gates.
+        #[prost(message, tag = "5")]
+        Part(super::PartInput),
+        /// Configuration callbacks (`config.validate`, `config.options`).
+        #[prost(message, tag = "6")]
+        ConfigCallback(super::ConfigCallbackRequest),
     }
 }
 
@@ -220,6 +455,9 @@ pub struct Decision {
     /// At most 256 bytes.
     #[prost(string, tag = "2")]
     pub reason: String,
+    /// A manifest-declared code (V12 syntax, at most 64 bytes) on `DENY`, or empty.
+    #[prost(string, tag = "3")]
+    pub code: String,
 }
 
 /// `Decision` enum.
@@ -281,7 +519,7 @@ pub struct PrePublish {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookResult {
     /// The result.
-    #[prost(oneof = "hook_result::Result", tags = "1, 3, 5, 15")]
+    #[prost(oneof = "hook_result::Result", tags = "1, 3, 5, 6, 15")]
     pub result: Option<hook_result::Result>,
 }
 
@@ -299,6 +537,9 @@ pub mod hook_result {
         /// An observer's acknowledgement.
         #[prost(message, tag = "5")]
         Ack(super::Ack),
+        /// A configuration callback's answer.
+        #[prost(message, tag = "6")]
+        ConfigCallback(super::ConfigCallbackResponse),
         /// A typed author error.
         #[prost(message, tag = "15")]
         Error(super::WorkerError),
@@ -367,6 +608,137 @@ pub struct SessionError {
     /// At most 256 bytes.
     #[prost(string, tag = "2")]
     pub detail: String,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x18 HOST_CALL`, worker → broker, on a new even stream; it references the invocation in flight.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostCall {
+    /// Equals the in-flight `INVOKE`'s `InvocationContext.invocation_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub invocation_id: Vec<u8>,
+    /// SEAM-16 §3.12.4 method ID (u16 range).
+    #[prost(uint32, tag = "2")]
+    pub method: u32,
+    /// The method's argument message, encoded ([`LogRecord`] for 0x000B `log`, [`StateGetArgs`] for 0x0006,
+    /// [`StateCasArgs`] for 0x0007, [`EmitMetricArgs`] for 0x000A).
+    #[prost(bytes = "vec", tag = "3")]
+    pub args: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x19 HOST_RESULT`, broker → worker, terminal on the call's stream.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostResult {
+    /// Empty: OK; otherwise an `EXT_*` code name (as `SessionError.status`).
+    #[prost(string, tag = "1")]
+    pub status: String,
+    /// The method's result message, encoded; empty for `log`, for `emit_metric` and with every error status
+    /// ([`StateGetValue`] for 0x0006, [`StateCasValue`] for 0x0007).
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x000B `log`: at most 4 KiB encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LogRecord {
+    /// 1 error, 2 warn, 3 info, 4 debug; anything else is refused.
+    #[prost(uint32, tag = "1")]
+    pub level: u32,
+    /// At most 1024 bytes, no Unicode Cc character (refused, not stripped).
+    #[prost(string, tag = "2")]
+    pub message: String,
+    /// At most 16 entries; key `[a-z][a-z0-9_]{0,31}`; value at most 256 bytes, no Cc character.
+    #[prost(btree_map = "string, string", tag = "3")]
+    pub fields: BTreeMap<String, String>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x0006 `state_get` (WP-D2-02 slice 5).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateGetArgs {
+    /// The binding key, 1..=256 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The value of host method 0x0006 `state_get`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateGetValue {
+    /// `false`: the key is absent, and `version` and `value` are empty.
+    #[prost(bool, tag = "1")]
+    pub found: bool,
+    /// At least 1 when found.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// At most 61,440 bytes (60 KiB).
+    #[prost(bytes = "vec", tag = "3")]
+    pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x0007 `state_compare_exchange`: without `has_expected`, create only if absent; with
+/// it, replace only at `expected_version`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateCasArgs {
+    /// The binding key, 1..=256 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+    /// Whether `expected_version` is set.
+    #[prost(bool, tag = "2")]
+    pub has_expected: bool,
+    /// The version the key must have (0 never matches).
+    #[prost(uint64, tag = "3")]
+    pub expected_version: u64,
+    /// At most 61,440 bytes (60 KiB).
+    #[prost(bytes = "vec", tag = "4")]
+    pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The value of host method 0x0007 `state_compare_exchange`: a mismatch is `swapped = false` with the current version
+/// (0 when absent), never an error status.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StateCasValue {
+    /// Whether the value was stored.
+    #[prost(bool, tag = "1")]
+    pub swapped: bool,
+    /// The new version when swapped; otherwise the current one, 0 when absent.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x000A `emit_metric` (WP-D2-02 slice 7): at most 128 bytes encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EmitMetricArgs {
+    /// A declared `extension.metrics[].name`.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// A counter's delta (≥ 0) or a gauge's value (any i64).
+    #[prost(sint64, tag = "2")]
+    pub value: i64,
+    /// 1 counter, 2 gauge; must equal the declared kind.
+    #[prost(uint32, tag = "3")]
+    pub kind: u32,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

@@ -187,6 +187,7 @@ pub(super) fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16
             management_ready: true,
             data_ready: false,
             roles: Vec::new(),
+            role_assignment: false,
         },
         pending_operations: Vec::new(),
         resume: None,
@@ -2217,6 +2218,7 @@ fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
             path: format!("{UPLOADS_PATH}/pu_x/chunks/0"),
             group: ActionGroup::Packages,
             operation_key: Some("ik_chan_deploy_0000000001".to_owned()),
+            expected_revision: None,
             headers: vec![(RequestHeader::ChunkSha256, "ab".repeat(32))],
             body: b"bytes".to_vec(),
         };
@@ -2503,6 +2505,111 @@ fn channel_the_session_view_carries_the_hellos_core_and_pending_operations() {
     });
 }
 
+/// WP-D3-29 t6b (SEAM-23 owner rulings RE-1, RE-5, RE-6): an admitted HELLO's role facts (key 20.3's known
+/// `DeploymentRole` names, each once in code order, and key 20.4) are stored on the device record and shown by the
+/// item and list views; a HELLO that changes nothing writes nothing (the stored `roles_as_of` stays as it was), and
+/// one that drops the source is stored. A card whose HELLO reports no role fact shows `roles: []`, `role_assignment:
+/// false` and no `roles_as_of`.
+#[test]
+fn channel_a_hellos_role_facts_are_stored_when_they_change_and_shown_in_the_device_views() {
+    use nv_stx_console_proto::hello::RoleReadiness;
+    use nv_stx_types::topology::DeploymentRole;
+
+    rt().block_on(async {
+        let b = bed("chan-role-facts").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
+        let a = Card::new(&b.console, 0xB7, 1);
+        let node = a.node.to_text();
+        let stored = || {
+            b.console
+                .store()
+                .read(|e| e.device(&node).cloned())
+                .unwrap()
+                .unwrap()
+        };
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+
+        // no role fact: nothing stored, the views say so
+        let (_, s0, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s0 = s0.unwrap();
+        handshake(&mut s0, &hello(&a, b.console_id, 1, BINDING)).await;
+        let d = stored();
+        assert!(d.observed_roles.is_empty() && !d.role_assignment);
+        assert_eq!(d.roles_as_of_unix_ms, None);
+        let (item, entry) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(item["roles"], serde_json::json!([]), "{item}");
+        assert_eq!(item["role_assignment"], false);
+        assert!(item.get("roles_as_of").is_none(), "{item}");
+        assert_eq!(entry["roles"], item["roles"]);
+        drop(s0);
+
+        // a source and roles: stored deduplicated in code order, an unknown name left out
+        let role = |r: &str| RoleReadiness {
+            role: r.to_owned(),
+            state: 1,
+        };
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.readiness.role_assignment = true;
+        h.readiness.roles = vec![
+            role(DeploymentRole::Storage.as_str()),
+            role("future-role"),
+            role(DeploymentRole::Ingress.as_str()),
+            role(DeploymentRole::Storage.as_str()),
+        ];
+        let (_, s1, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s1 = s1.unwrap();
+        handshake(&mut s1, &h).await;
+        let d = stored();
+        assert_eq!(d.observed_roles, ["ingress", "storage"]);
+        assert!(d.role_assignment);
+        assert!(d.roles_as_of_unix_ms.is_some());
+        let (item, entry) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(
+            item["roles"],
+            serde_json::json!(["ingress", "storage"]),
+            "{item}"
+        );
+        assert_eq!(item["role_assignment"], true);
+        assert!(item["roles_as_of"].is_string(), "{item}");
+        assert_eq!(
+            (&entry["roles"], &entry["role_assignment"]),
+            (&item["roles"], &item["role_assignment"])
+        );
+        drop(s1);
+
+        // the same facts again: no write (a marker put on the stored as_of survives the HELLO)
+        let mut marked = stored();
+        marked.roles_as_of_unix_ms = Some(1);
+        let r: Result<(), crate::store::TxnError<()>> = b
+            .console
+            .store()
+            .transact(|_| Ok((vec![crate::store::Rec::Device(marked)], ())));
+        assert!(r.is_ok());
+        let (_, s2, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s2 = s2.unwrap();
+        handshake(&mut s2, &h).await;
+        assert_eq!(
+            stored().roles_as_of_unix_ms,
+            Some(1),
+            "an unchanged HELLO writes nothing"
+        );
+        drop(s2);
+
+        // the source dropped (roles still listed): stored, so jobs treat the card as one without a source
+        h.readiness.role_assignment = false;
+        let (_, s3, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s3 = s3.unwrap();
+        handshake(&mut s3, &h).await;
+        let d = stored();
+        assert!(!d.role_assignment);
+        assert_eq!(d.observed_roles, ["ingress", "storage"]);
+        assert_ne!(d.roles_as_of_unix_ms, Some(1));
+        let (item, _) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(item["role_assignment"], false, "{item}");
+        drop(s3);
+    });
+}
+
 /// WP-D1-01 T6b: marks `node` delegated `dev` (the registry write T5b's PATCH makes once the card answers).
 fn delegate_dev(console: &Console, node: &NodeId) {
     use crate::store::{Rec, RegisteredDevice};
@@ -2630,6 +2737,12 @@ fn dev_session_start_is_refused_on_each_code_and_allowed_when_all_pass() {
     use nv_stx_types::id::{DevSessionId, PrincipalId};
     rt().block_on(async {
         let b = bed("chan-dev-start").await;
+        // the card answers no PING between its HELLO and the starts that need its live session: only the start checks
+        // are under test, never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms on a
+        // loaded builder and the start found no live session (504 CON_CHANNEL_DISCONNECTED: 103 of 200 runs on a
+        // shared 64-bed runtime, 12 November 2026; the same window as the delegation re-check's, #1979). R-C7 keeps
+        // its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x48, g);
         delegate_dev(&b.console, &card.node);
@@ -2711,7 +2824,7 @@ fn dev_session_start_is_refused_on_each_code_and_allowed_when_all_pass() {
         assert_eq!(started["state"], "active");
         assert_eq!(
             started["development_epochs"],
-            serde_json::json!([{"node_id": card.node.to_text(), "development_epoch": 5}])
+            serde_json::json!([{"node_id": card.node.to_text(), "development_epoch": "5"}])
         );
         assert_eq!(session_view(&b, &ds).await, started);
         let r = records(&b, "con.dev_session.started");
@@ -2757,6 +2870,11 @@ fn dev_session_fence_invalidates_on_an_epoch_change_and_keeps_the_session_on_the
     use nv_stx_telemetry::audit::proto::audit_details::Details;
     rt().block_on(async {
         let b = bed("chan-dev-fence").await;
+        // the card answers no PING between its HELLO and the starts and views that need its live session: only the
+        // epoch fence is under test, never R-C7's silence. At `HB_MS` the console closed the silent card after
+        // 3 x 60 ms on a loaded builder (504 CON_CHANNEL_DISCONNECTED: 45 of 200 runs on a shared 64-bed runtime,
+        // 12 November 2026; the same window as the delegation re-check's, #1979). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x49, g);
         delegate_dev(&b.console, &card.node);
@@ -2852,6 +2970,11 @@ fn set_delegation(console: &Console, node: &NodeId, actions: &[&str]) {
 fn dev_session_start_is_refused_when_the_dev_delegation_was_revoked_after_create() {
     rt().block_on(async {
         let b = bed("chan-dev-start-deleg").await;
+        // the card answers no PING between its HELLO and the second start: only the delegation re-check is under test,
+        // never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms, and on a loaded builder
+        // the ALLOW start found no live session (504 CON_CHANNEL_DISCONNECTED: train run 261; 178 of 200 runs under a
+        // 64-wide load, 12 November 2026). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x4a, g);
         delegate_dev(&b.console, &card.node);
@@ -3210,6 +3333,149 @@ fn dev_state_reaches_the_pinned_card_and_renders_u64s_as_decimal_strings() {
         // DENY: a card the session did not pin
         let (st, body) = read(other.node.to_text()).await.unwrap();
         assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
+    });
+}
+
+/// nv-stx3's ruling (3), 10 November 2026: `GET D/cards/{node_id}/capabilities` and `…/state` are `dev.session` read
+/// rows of the action gate, through the real route. ALLOW: the session's owner, demoted to console.read-only, reads
+/// both (200, the card's answer). DENY: as console.read-only, `D/start` and `D/stop` stay console.admin (403
+/// `AUZ_DENIED`, the session stays `active`); with a role that holds no `dev.session` row (an unknown role code) both
+/// reads are 403 `AUZ_DENIED` before anything is sent to the card.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_card_reads_are_read_rows_and_start_and_stop_stay_console_admin() {
+    use crate::store::{ConsoleRole as AdminRole, DevSessionState};
+    use nv_stx_console_proto::envelope::{
+        DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
+    };
+    use nv_stx_types::id::PrincipalId;
+    rt().block_on(async {
+        let b = bed("chan-dev-read-role").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x4f, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let read = |what: &'static str| {
+            let (http, addr, token, ds, node) =
+                (b.http.clone(), b.addr, b.token.clone(), ds.clone(), node.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{node}/{what} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let inline = |req: &ChannelRequest, body: Vec<u8>| ChannelResponse {
+            request_id: req.request_id,
+            http_status: 200,
+            error: None,
+            headers: Vec::new(),
+            operation_id: None,
+            body: BodyDescriptor::Inline(body),
+            critical_keys: Vec::new(),
+        };
+        let owner = PrincipalId::parse_text(
+            &b.console
+                .store()
+                .read(|e| e.session(&ds).map(|x| x.created_by.clone()))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        b.console
+            .store()
+            .set_role(owner, AdminRole::ReadOnly)
+            .unwrap();
+
+        // ALLOW: console.read-only reads the card's capabilities
+        let p = read("capabilities");
+        let (stream, req) = s.dev_request().await;
+        let caps = DevCapabilities {
+            ops: vec!["dev.capabilities.get".to_owned()],
+            ..DevCapabilities::default()
+        };
+        s.respond(stream, &inline(&req, caps.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ops": ["dev.capabilities.get"], "debug": [], "faults": []})
+        );
+
+        // ALLOW: and its state
+        let p = read("state");
+        let (stream, req) = s.dev_request_of(DEV_STATE_SNAPSHOT_OP).await;
+        let snapshot = DevStateSnapshot {
+            binding_generation: NonZeroU64::new(g).unwrap(),
+            credential_generation: NonZeroU64::MIN,
+            delegation_revision: 2,
+            key_epoch: 1,
+            mode: ModeCode::Development,
+            development_epoch: NonZeroU64::new(5).unwrap(),
+            journal_high_seq: 9,
+            loaded_core: None,
+            critical_keys: Vec::new(),
+        };
+        s.respond(stream, &inline(&req, snapshot.encode().unwrap()));
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["mode"].clone(), v["development_epoch"].clone()), (serde_json::json!("development"), serde_json::json!("5")));
+
+        // DENY: D/start and D/stop stay console.admin; the session is still active
+        for verb in ["start", "stop"] {
+            let (st, body) = ask(
+                &b.http,
+                b.addr,
+                admin_req("POST", &format!("/dev/v1/sessions/{ds}/{verb}"), &b.token, ""),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{verb}: {body}"
+            );
+        }
+        assert_eq!(
+            b.console
+                .store()
+                .read(|e| e.session(&ds).map(|x| x.state))
+                .unwrap(),
+            Some(DevSessionState::Active)
+        );
+
+        // DENY: a role without dev.session (an unknown role code): both reads refused before the card is asked
+        b.console
+            .store()
+            .set_role(owner, AdminRole::Unknown(9))
+            .unwrap();
+        for what in ["capabilities", "state"] {
+            let (st, body) = read(what).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{what}: {body}"
+            );
+        }
+        // the next frame the card sees is the PONG to its PING: no dev.* REQUEST was sent
         s.still_up().await;
     });
 }
