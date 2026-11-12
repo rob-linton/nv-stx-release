@@ -518,8 +518,10 @@ struct Stripe<'s> {
     scopes: Vec<(DriveId, StoreScope)>,
     start: usize,
     mode: StripeMode,
+    /// Whether records spread over the pools; otherwise every job goes to the home pool `scopes[start]`.
+    spread: bool,
     inflight: std::collections::VecDeque<InFlight<'s>>,
-    /// Variant (ii): the batches allowed in flight at once (N, or fewer, down to 1 without gather budget).
+    /// Variant (ii): the batches allowed in flight at once (`max(N, 2)`, or fewer, down to 1 without gather budget).
     depth: usize,
     /// Variant (ii): the batches issued so far (the `b` of `(h + b) mod N`).
     batches: usize,
@@ -533,7 +535,11 @@ impl Stripe<'_> {
         self.inflight.iter().map(|j| j.ids.len()).sum()
     }
 
+    /// The pool and scope of record or batch `i`: `(h + i) mod N` when spreading, else the home pool.
     fn at(&self, i: usize) -> Option<&(DriveId, StoreScope)> {
+        if !self.spread {
+            return self.scopes.get(self.start);
+        }
         let n = self.scopes.len();
         self.scopes.get(self.start.checked_add(i)? % n)
     }
@@ -805,14 +811,19 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .saturating_add(self.stripe.as_ref().map_or(0, Stripe::in_flight))
     }
 
-    /// S6.27: stripes this PUT's records over `plan`'s pools ([`StripeMode`]). It applies only to a PUT of more than one
-    /// record written as records on the shared lane (no inline body, no stream lane, no held record), over more than
-    /// one pool, before any record is cut; otherwise the session stays as it is and this returns `Ok(false)`. Every
-    /// scope must be bound to `ctx` for WRITE, the pools distinct and open in `plan.drives`, and the home scope
-    /// (`scopes[start]`) the session's own; anything else refuses (`ERR_INTERNAL`) and the session is unchanged.
+    /// S6.27: writes this PUT's records through `plan`'s drives ([`DynDriveIo`]: each pool's own worker threads, never
+    /// inline on the caller's task), the XO's default write path at any pool count, N = 1 included. It applies to a
+    /// body written as records (no inline body, no held record, at least one record) before any record is cut;
+    /// otherwise the session stays as it is and this returns `Ok(false)`. Every scope must be bound to `ctx` for
+    /// WRITE, the pools distinct and open in `plan.drives`, and the home scope (`scopes[start]`) the session's own;
+    /// anything else refuses (`ERR_INTERNAL`) and the session is unchanged.
     ///
-    /// Variant (ii) holds up to N batches in flight; the batches beyond the first take `(depth - 1) × batch ×
-    /// record_size` of the gather budget, and without it the PUT keeps one batch in flight (still rotating pools).
+    /// Only a multi-record PUT on the shared lane spreads over more than one pool (record `k` or batch `b` on pool
+    /// `(h + k)` or `(h + b) mod N`); a one-record PUT and a stream-lane PUT write wholly on the home pool (its stream
+    /// segments stay on one pool, reclaimed under its RECLAIM scope). Variant (ii) holds up to `max(N, 2)` batches in
+    /// flight (a stream-lane PUT one, in order on its stream); the batches beyond the first take `(depth - 1) × batch ×
+    /// record_size` of the gather budget, and without it the PUT keeps one batch in flight. A stream-lane PUT always
+    /// runs as (ii), never as concurrent per-record jobs on its one stream.
     ///
     /// # Errors
     /// `ERR_INTERNAL` for a plan that is not as above; `bind_store_scope`'s refusal of a scope.
@@ -823,11 +834,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     ) -> Result<bool, NvStxError> {
         let n = plan.scopes.len();
         if self.stripe.is_some()
-            || self.stream.is_some()
             || self.inline.is_some()
             || self.holds_record()
-            || self.planned <= 1
-            || n <= 1
+            || self.planned == 0
+            || n == 0
             || self.cutter.received() > 0
         {
             return Ok(false);
@@ -843,11 +853,19 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if plan.scopes.get(plan.start).map(|(_, s)| s) != Some(&self.scope) {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        let (depth, hold) = match plan.mode {
+        // a stream-lane PUT writes its stream one job at a time, in order, on its home pool
+        let mode = if self.stream.is_some() {
+            StripeMode::Batch
+        } else {
+            plan.mode
+        };
+        let spread = self.stream.is_none() && self.planned > 1 && n > 1;
+        let (depth, hold) = match mode {
             StripeMode::Record => (1, None),
+            StripeMode::Batch if self.stream.is_some() => (1, None),
             StripeMode::Batch => {
                 let batches = self.planned.div_ceil(self.batch.max(1));
-                let depth = n.min(batches).max(1);
+                let depth = n.max(2).min(batches).max(1);
                 let extra = u64::try_from(depth - 1)
                     .ok()
                     .and_then(|d| d.checked_mul(u64::try_from(self.batch).ok()?))
@@ -870,7 +888,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             drives: plan.drives,
             scopes: plan.scopes,
             start: plan.start,
-            mode: plan.mode,
+            mode,
+            spread,
             inflight: std::collections::VecDeque::new(),
             depth,
             batches: 0,
@@ -879,9 +898,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(true)
     }
 
-    /// Whether this session stripes over more than one pool (S6.27).
-    pub fn striped(&self) -> bool {
+    /// Whether this session writes through the drives (S6.27, [`Self::set_stripe`]).
+    pub fn on_drives(&self) -> bool {
         self.stripe.is_some()
+    }
+
+    /// Whether this session spreads its records over more than one pool (S6.27).
+    pub fn striped(&self) -> bool {
+        self.stripe.as_ref().is_some_and(|s| s.spread)
     }
 
     /// The gathered records as owned job records, each with a fresh ID, in object order.
@@ -904,15 +928,17 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(records)
     }
 
-    /// S6.27: writes the gathered records over the stripe. Variant (i): one job per record on pool `(h + k) mod N`,
-    /// all of them answered before this returns. Variant (ii): one job for the batch on pool `(h + b) mod N`, left in
-    /// flight while fewer than `depth` are. Either way the receipts join the body's in record order, each job's checked
-    /// on its own, and the write that cuts the last planned record returns only once every job is answered (SEAM-05
-    /// INV-IO-01). A failed job fails the PUT; the jobs still in flight are dropped (their workers finish them, and
-    /// their records are orphans for the reclaimer, as an abandoned PUT's are).
+    /// S6.27: writes the gathered records through the drives, on their workers' threads. Variant (i): one job per
+    /// record on pool `(h + k) mod N`, all of them answered before this returns. Variant (ii): one job for the batch
+    /// on pool `(h + b) mod N`, left in flight while fewer than `depth` are. (Without spreading, every job is on the
+    /// home pool.) Either way the receipts join the body's in record order, each job's checked on its own (SEAM-04
+    /// INV-PF-11: each from the `fdatasync` of its own file), and the write that cuts the last planned record returns
+    /// only once every job is answered (SEAM-05 INV-IO-01). A failed job fails the PUT; the jobs still in flight are
+    /// dropped (their workers finish them, and their records are orphans for the reclaimer, as an abandoned PUT's are).
     async fn write_striped(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
         let records = self.owned_records(ids)?;
         let planned = self.planned;
+        let stream = self.stream;
         let Self {
             stripe, receipts, ..
         } = self;
@@ -924,7 +950,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             lane: LaneClass::LargeSequential,
             media: MediaClass::Nvme,
             records,
-            stream: None,
+            stream,
         };
         let out: Result<(), NvStxError> = async {
             match s.mode {

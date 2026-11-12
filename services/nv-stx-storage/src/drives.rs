@@ -227,7 +227,9 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
         }
     }
 
-    /// A read's drive: the pool its locator names, refused when unknown or failed.
+    /// A read's drive: the pool its locator names, refused when unknown or failed. The scope is the kernel's, chosen by
+    /// the GET from its per-pool set (S6.27, the SEAM-04 owner's Q1); the set never mints or rewrites one, and CP-014
+    /// refuses a scope whose allocation is not the locator's (INV-PF-09).
     fn readable(&self, req: &ReadRequest) -> Result<&Arc<Drive<P>>, PfError> {
         let d = self.by_pool(&req.locator.pool_id)?;
         if d.failed.load(Ordering::Acquire) {

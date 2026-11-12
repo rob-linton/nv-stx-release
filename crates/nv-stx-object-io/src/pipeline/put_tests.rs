@@ -2442,6 +2442,8 @@ const POOL_B: DriveId = [0xB2; 16];
 struct DriveLog {
     /// Every job in submission order: its pool and its records' ID bytes.
     jobs: Vec<(DriveId, Vec<u8>)>,
+    /// Whether each job (same order) names a stream.
+    streams: Vec<bool>,
     /// Every record's payload by its ID byte.
     payloads: Vec<(u8, Vec<u8>)>,
     /// The records submitted so far.
@@ -2533,6 +2535,7 @@ impl crate::pipeline::drive_io::DriveIo for FakeDrives {
                     .map(|r| r.record_id.as_bytes()[0])
                     .collect(),
             ));
+            l.streams.push(job.stream.is_some());
             l.records += job.records.len();
             l.live += 1;
             l.most = l.most.max(l.live);
@@ -2624,7 +2627,7 @@ fn striped_over(
     )
     .unwrap();
     let on = s.set_stripe(&ctx, plan).unwrap();
-    assert_eq!(on, s.striped());
+    assert_eq!(on, s.on_drives());
     let mut ids = Counter(0);
     let mut first_err = None;
     for w in b.chunks(window) {
@@ -2868,15 +2871,15 @@ fn stripe_a_receipt_naming_another_pool_fails_the_put() {
     }
 }
 
-/// PRESERVE (unstriped default unchanged): a one-pool plan, a one-record PUT, an inline body and a stream-lane PUT keep
-/// today's path: `set_stripe` answers `false`, nothing reaches the drives, and the store gets today's batches.
+/// PRESERVE (the XO's default write path, 12 November 2026): with ONE pool every record still goes through the drives,
+/// never the session's own store, and variant (ii) keeps two batches in flight (`max(N, 2)`); the receipts are in
+/// object order. A one-record PUT goes whole to the home pool.
 #[test]
-fn stripe_does_not_apply_where_it_must_not() {
+fn drives_carry_every_write_at_one_pool_with_two_batches_in_flight() {
     static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
-    let ctx = context();
-    // one pool
     let st = MemStore::default();
-    let drives = FakeDrives::new(10);
+    let mut drives = FakeDrives::new(10);
+    drives.gate = true;
     let b = body(9 * 4096 + 7);
     let one = StripePlan {
         drives: &drives,
@@ -2885,39 +2888,87 @@ fn stripe_does_not_apply_where_it_must_not() {
         mode: StripeMode::Batch,
     };
     let (on, err, r) = striped_over(&st, &b, 5000, &BUDGET, one);
-    assert!(!on && err.is_none());
-    assert_eq!(r.unwrap().receipts().len(), 10);
-    assert_eq!(st.0.lock().unwrap().batches, vec![4, 4, 2]);
-    assert!(drives.log().jobs.is_empty());
-    // one record
+    assert!(on && err.is_none(), "{err:?}");
+    assert_eq!(
+        r.unwrap()
+            .receipts()
+            .iter()
+            .map(|x| x.record_id.as_bytes()[0])
+            .collect::<Vec<u8>>(),
+        (1..=10).collect::<Vec<u8>>()
+    );
+    assert!(st.0.lock().unwrap().payloads.is_empty(), "nothing inline");
+    {
+        let log = drives.log();
+        assert_eq!(
+            log.jobs,
+            vec![
+                (POOL_A, vec![1, 2, 3, 4]),
+                (POOL_A, vec![5, 6, 7, 8]),
+                (POOL_A, vec![9, 10]),
+            ]
+        );
+        assert_eq!(log.most, 2, "two batches in flight on one pool");
+        assert!(!log.forced);
+    }
+    // one record, on the home pool (h = 1: pool B)
     let st = MemStore::default();
+    let drives = FakeDrives::new(1);
     let (on, err, r) = striped_over(
         &st,
         &body(4000),
         5000,
         &BUDGET,
-        plan(&drives, 0, StripeMode::Record),
+        plan(&drives, 1, StripeMode::Record),
     );
-    assert!(!on && err.is_none());
+    assert!(on && err.is_none());
     assert_eq!(r.unwrap().receipts().len(), 1);
-    assert_eq!(st.0.lock().unwrap().batches, vec![1]);
-    // an inline body
+    assert_eq!(drives.log().jobs, vec![(POOL_B, vec![1])]);
+    assert!(st.0.lock().unwrap().payloads.is_empty());
+}
+
+/// PRESERVE: a stream-lane PUT (more records than one page) goes through the drives too, but wholly on its home pool
+/// (its stream segments on one pool), one job at a time in order on its stream, whatever the variant; it does not
+/// spread. An inline body writes no record, so it never takes the drives.
+#[test]
+fn drives_take_a_stream_put_whole_on_its_home_pool_and_no_inline_body() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    let ctx = context();
+    for mode in [StripeMode::Record, StripeMode::Batch] {
+        let st = MemStore::default();
+        let records = LIMITS.max_inline_records as usize + 1;
+        let drives = FakeDrives::new(records);
+        let (on, err, r) = striped_over(
+            &st,
+            &body(records * 4096),
+            5000,
+            &BUDGET,
+            plan(&drives, 1, mode),
+        );
+        assert!(on && err.is_none(), "{mode:?}: {err:?}");
+        assert_eq!(r.unwrap().receipts().len(), records, "{mode:?}");
+        let log = drives.log();
+        assert!(
+            log.jobs.iter().all(|(p, _)| *p == POOL_B),
+            "{mode:?}: the home pool"
+        );
+        assert_eq!(
+            log.jobs.iter().map(|(_, rs)| rs.len()).collect::<Vec<_>>(),
+            vec![4, 4, 4, 4, 1],
+            "{mode:?}: whole batches"
+        );
+        assert!(log.streams.iter().all(|s| *s), "{mode:?}: on its stream");
+        assert_eq!(log.most, 1, "{mode:?}: one job at a time");
+    }
     let st = MemStore::default();
+    let drives = FakeDrives::new(1);
     let mut s =
         PutSession::begin_object(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease()).unwrap();
     assert!(
         !s.set_stripe(&ctx, plan(&drives, 0, StripeMode::Batch))
             .unwrap()
     );
-    // a stream-lane PUT (more records than one page)
-    let big = LIMITS.record_size * (u64::from(LIMITS.max_inline_records) + 1);
-    let mut s = PutSession::begin(&ctx, &st, scope(2), &put_req(big), &LIMITS, lease()).unwrap();
-    assert!(s.stream().is_some());
-    assert!(
-        !s.set_stripe(&ctx, plan(&drives, 0, StripeMode::Batch))
-            .unwrap()
-    );
-    assert!(drives.log().jobs.is_empty(), "nothing reached the drives");
+    assert!(drives.log().jobs.is_empty());
 }
 
 /// DENY: a plan with another namespace's scope, a scope without WRITE, a pool not open on the node, the same pool

@@ -50,10 +50,10 @@ use nv_stx_object_io::pipeline::delete::{
     DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current, withdraw_given_up_only,
     written_marker,
 };
-use nv_stx_object_io::pipeline::drive_io::DriveId;
+use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
-use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
+use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, ReadScopes, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteCandidate, CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload,
     complete_upload, complete_upload_gated, create_upload,
@@ -103,6 +103,10 @@ use nv_stx_types::guard::PolicyGuardSet;
 
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
+
+// S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools
+#[cfg(test)]
+mod drive_tests;
 
 /// The inline window that fits a 64 KiB frame body: 60 KiB, so an encoded `StreamEvent` fits (nv-stx8's pilot framing,
 /// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
@@ -361,8 +365,9 @@ pub(crate) struct DataPath {
     pools: Vec<PoolData>,
     /// S6.27: the node-wide round-robin a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object.
     next_start: AtomicUsize,
-    /// S6.27 (the bed's `bed_stripe`): how a multi-record PUT stripes over more than one pool; `None` never stripes.
-    stripe: Option<StripeMode>,
+    /// S6.27: the drive write variant every PUT's records take (variant (ii) `Batch` by default; the bed's
+    /// `bed_stripe` chooses `Record` for its A/B).
+    stripe: StripeMode,
 }
 
 impl DataPath {
@@ -379,55 +384,21 @@ impl DataPath {
         store_scope(&p.allocations, ctx, capability, ops)
     }
 
-    /// The kernel store scope of a read or reclaim on the first pool that holds the namespace's allocation (with one
-    /// pool: its scope, as before S6.27).
-    fn store_scope(
-        &self,
-        ctx: &RequestContext,
-        capability: [u8; 16],
-        ops: StoreOps,
-    ) -> Option<StoreScope> {
-        self.pools
-            .iter()
-            .find_map(|p| store_scope(&p.allocations, ctx, capability, ops))
+    /// S6.27 (the SEAM-04 owner's Q1 ruling, Option A): a GET's kernel READ scopes, one per open pool that holds the
+    /// namespace's allocation, each minted by [`store_scope`] from the verified context and that pool's allocation
+    /// table under the request's capability (never WRITE), with this node's pools, so a locator only selects among
+    /// them; `None` when no pool holds the allocation (the concealed refusal, as before S6.27).
+    fn read_scopes(&self, ctx: &RequestContext, capability: [u8; 16]) -> Option<ReadScopes> {
+        read_scopes(&self.pools, ctx, capability)
     }
 
-    /// S6.27: the kernel WRITE store scope of a request on every pool whose allocation of the namespace has a valid
-    /// placement (re-checked for capacity), in pool order; or, when no pool has one, why the first pool has none (with
-    /// one pool: exactly its answer, as before S6.27).
+    /// S6.27: [`write_scopes`] over this node's pools.
     fn write_scopes(
         &self,
         ctx: &RequestContext,
         capability: [u8; 16],
     ) -> Result<Vec<(DriveId, StoreScope)>, placement::WriteRefusal> {
-        let s = ctx.scope();
-        let now = Instant::now();
-        let mut first = None;
-        let mut out = Vec::with_capacity(self.pools.len());
-        for p in &self.pools {
-            let scope = placement::write_allocation(
-                &p.allocations,
-                p.placement.as_ref(),
-                *s.tenant.as_bytes(),
-                *s.namespace.as_bytes(),
-                now,
-            )
-            .and_then(|a| {
-                scope_of(a, ctx, capability, StoreOps::WRITE)
-                    .ok_or(placement::WriteRefusal::NoAllocation)
-            });
-            match scope {
-                Ok(scope) => out.push((p.id, scope)),
-                Err(r) => {
-                    first.get_or_insert(r);
-                }
-            }
-        }
-        match (out.is_empty(), first) {
-            (true, Some(r)) => Err(r),
-            (true, None) => Err(placement::WriteRefusal::NoAllocation),
-            (false, _) => Ok(out),
-        }
+        write_scopes(&self.pools, ctx, capability)
     }
 
     /// S6.27: the next home index `h` into `n` write scopes (`n` > 0).
@@ -447,6 +418,79 @@ impl DataPath {
         let mut scopes = self.write_scopes(ctx, capability)?;
         let h = self.home(scopes.len());
         Ok(scopes.swap_remove(h).1)
+    }
+}
+
+/// S6.27 (the SEAM-04 owner's Q1 ruling, Option A): a GET's kernel READ scopes over `pools`, one per pool that holds
+/// the namespace's allocation, each minted by [`store_scope`] (never WRITE) from the verified context and that pool's
+/// allocation table under `capability`, with the pools' IDs; `None` when no pool holds the allocation.
+fn read_scopes(
+    pools: &[PoolData],
+    ctx: &RequestContext,
+    capability: [u8; 16],
+) -> Option<ReadScopes> {
+    let scopes = pools
+        .iter()
+        .filter_map(|p| store_scope(&p.allocations, ctx, capability, StoreOps::READ))
+        .collect();
+    ReadScopes::new(scopes, pools.iter().map(|p| p.id).collect())
+}
+
+/// S6.27: the kernel WRITE store scope of a request on every pool of `pools` whose allocation of the namespace has a
+/// valid placement (re-checked for capacity), in pool order; or, when no pool has one, why the first pool has none
+/// (with one pool: exactly its answer, as before S6.27).
+fn write_scopes(
+    pools: &[PoolData],
+    ctx: &RequestContext,
+    capability: [u8; 16],
+) -> Result<Vec<(DriveId, StoreScope)>, placement::WriteRefusal> {
+    let s = ctx.scope();
+    let now = Instant::now();
+    let mut first = None;
+    let mut out = Vec::with_capacity(pools.len());
+    for p in pools {
+        let scope = placement::write_allocation(
+            &p.allocations,
+            p.placement.as_ref(),
+            *s.tenant.as_bytes(),
+            *s.namespace.as_bytes(),
+            now,
+        )
+        .and_then(|a| {
+            scope_of(a, ctx, capability, StoreOps::WRITE)
+                .ok_or(placement::WriteRefusal::NoAllocation)
+        });
+        match scope {
+            Ok(scope) => out.push((p.id, scope)),
+            Err(r) => {
+                first.get_or_insert(r);
+            }
+        }
+    }
+    match (out.is_empty(), first) {
+        (true, Some(r)) => Err(r),
+        (true, None) => Err(placement::WriteRefusal::NoAllocation),
+        (false, _) => Ok(out),
+    }
+}
+
+/// S6.27: the drive write variant of every PUT unless the bed's `bed_stripe` A/B knob says otherwise: (ii), whole
+/// batches with up to `max(N, 2)` in flight (the XO's default, 12 November 2026), in every build.
+pub(crate) const DEFAULT_STRIPE: StripeMode = StripeMode::Batch;
+
+/// S6.27: one PUT's drive plan, which every PUT takes (the default write path, any pool count): its kernel WRITE scopes
+/// on the pools taking the namespace's writes, its home index `h` and the variant.
+fn drive_plan<'a>(
+    drives: &'a dyn DynDriveIo,
+    scopes: Vec<(DriveId, StoreScope)>,
+    h: usize,
+    mode: StripeMode,
+) -> StripePlan<'a> {
+    StripePlan {
+        drives,
+        scopes,
+        start: h,
+        mode,
     }
 }
 
@@ -547,8 +591,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// This node's pool rows (S6.27: one per data drive): each pool's CP-014 root and its pool ID, the opaque pool
     /// CP-013 places on (SEAM-11 §3.20).
     pools: Vec<(PathBuf, DriveId)>,
-    /// S6.27 (the bed's `bed_stripe`): how a multi-record PUT stripes over more than one pool; `None` never stripes.
-    stripe: Option<StripeMode>,
+    /// S6.27: the drive write variant every PUT's records take: (ii) `Batch` in every build, unless the bed's
+    /// `bed_stripe` chooses `Record` for its A/B.
+    stripe: StripeMode,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
@@ -794,7 +839,7 @@ impl<S: ExecSource> ExecHost<S> {
             admitted,
             device_context_digest,
             pools,
-            stripe: None,
+            stripe: DEFAULT_STRIPE,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1478,13 +1523,16 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// S6.27 (the bed's `[metadata] bed_stripe`): how a multi-record PUT stripes over this node's pools when it has
-    /// more than one; `None` (a product host) never stripes, and every PUT then lands whole on its home pool.
+    /// S6.27 (the bed's `[metadata] bed_stripe`, an A/B knob): the drive write variant of every PUT; every other host
+    /// keeps the default, (ii) `Batch`.
     #[cfg_attr(
         not(feature = "bed-config-source"),
         allow(dead_code, reason = "the knob is the bed's")
     )]
-    pub(crate) fn with_stripe(mut self, stripe: Option<StripeMode>) -> Self {
+    pub(crate) fn with_stripe(mut self, stripe: StripeMode) -> Self {
+        if stripe != StripeMode::Batch {
+            tracing::warn!(stripe = ?stripe, "exec: the drive write variant is set (bed A/B knob)");
+        }
         self.stripe = stripe;
         self
     }
@@ -2603,8 +2651,8 @@ impl<S: ExecSource> SessionExec<S> {
             BoundGeneration::UnresolvedCurrent => VersionSelector::Current,
         };
         let cap = *a.capability.header().capability_id.as_bytes();
-        let Some(store_scope) = data.store_scope(&a.ctx, cap, StoreOps::READ) else {
-            tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on the open pool");
+        let Some(store_scope) = data.read_scopes(&a.ctx, cap) else {
+            tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on an open pool");
             return code(RpcStatus::Failed, err::ERR_NOT_AVAILABLE);
         };
         let req = GetRequest {
@@ -2964,17 +3012,10 @@ impl<S: ExecSource> SessionExec<S> {
         // SEAM-04 INV-PF-21: the kernel's RECLAIM scope, same allocation and capability; release_stream names exact
         // segment generations under it, and only for a PUT abandoned before its publication began
         let reclaim = data.store_scope_on(&home, &a.ctx, cap, StoreOps::RECLAIM);
-        // S6.27: with more than one pool taking the namespace's writes, the bed's knob stripes a multi-record PUT over
-        // them (the ingest's `set_stripe` applies it only where it may)
-        let stripe = match data.stripe {
-            Some(mode) if scopes.len() > 1 => Some(StripePlan {
-                drives: &*data.drives,
-                scopes,
-                start: h,
-                mode,
-            }),
-            _ => None,
-        };
+        // S6.27 (the XO's default write path, any pool count): every PUT's records go through the drives' own writer
+        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
+        // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
+        let stripe = Some(drive_plan(&*data.drives, scopes, h, data.stripe));
         // WP-D0-13 task 6 PR-2: the namespace goes on CP-017's sweep before any record, so its orphans are found
         self.host.reclaim.note(&a.ctx, cap);
         let publisher = MdPublisher(
