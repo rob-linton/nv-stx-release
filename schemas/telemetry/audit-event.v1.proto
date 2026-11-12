@@ -604,7 +604,7 @@ message ConDeviceUpdated {
 // con.job.created: an administrator created a deployment job (§3.18).
 message ConJobCreated {
   bytes job_id = 1;                             // 16 B, the DeploymentJobId (dj)
-  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade (the job's action; later actions append codes)
+  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade, 3 install, 4 update, 5 set_state (the job's action; later actions append codes)
   uint32 device_count = 3;                      // >= 1, the job's target cards
 }
 
@@ -618,7 +618,7 @@ message ConDevSessionCreated {
 message ConDevSessionOperation {
   bytes session_id = 1;                         // 16 B (ds)
   uint32 op = 2;                                // 1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle,
-                                                // 7 core_bootstrap
+                                                // 7 core_bootstrap, 8 run, 9 run_cancel
   optional uint64 seq = 3;                      // >= 1 when present, the record's seq in the session
   bytes digest = 4;                             // 0 or 32 B, the SHA-256 artifact digest the record names
 }

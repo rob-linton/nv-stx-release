@@ -289,6 +289,61 @@ fn usage_errors_exit_2_and_never_reach_the_writer() {
     assert_eq!(rec.calls(), 0, "a usage error reached the writer");
 }
 
+/// C2 through the tool: `--settings` under the digest a configless plugin's binding pins (the configless release
+/// descriptor's scopes digest, written out here as `nv-stx-plugin pack` prints it) is refused before any write; the
+/// same settings under a real settings schema's digest are written.
+#[test]
+fn settings_under_the_configless_scopes_digest_are_refused_and_under_a_real_digest_written() {
+    const CONFIGLESS_SCOPES: &str =
+        "36066ae01d28413ffb79c58f40ce1a90ec798991f918d7a5aa4332c06b905324";
+    let rec = Recording::seeded();
+    let before = rec.snapshot();
+    let i = inputs("settings", "dev-t1");
+    let settings = i._d.file("settings.json", br#"{"mode":"enforce"}"#, 0o600);
+    let path = settings.display().to_string();
+    // DENY
+    let (code, out, err) = run_with(
+        argv(
+            &i,
+            &[
+                ("--schema-digest", CONFIGLESS_SCOPES),
+                ("--settings", path.as_str()),
+            ],
+        ),
+        &rec,
+    );
+    assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+    assert!(err.contains("--settings is refused"), "{err}");
+    assert!(out.is_empty());
+    assert_eq!(rec.calls(), 0, "the writer was called");
+    assert_eq!(rec.snapshot(), before);
+    // ALLOW
+    let real = "bb".repeat(32);
+    let (code, out, err) = run_with(
+        argv(
+            &i,
+            &[
+                ("--schema-digest", real.as_str()),
+                ("--settings", path.as_str()),
+            ],
+        ),
+        &rec,
+    );
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    // read back by a reader that knows `md.binding-settings` (0x0004; the shared `decode` knows no capability)
+    use nv_stx_metadata::authority::Record as _;
+    let id: BindingId = report(&out)["binding"].as_str().unwrap().parse().unwrap();
+    let kb = PluginBindingKey::binding(bucket(), id, 1)
+        .unwrap()
+        .encode_in(&scope())
+        .unwrap();
+    let (kh, _) = nv_stx_metadata::families::validate_key(&kb).unwrap();
+    let v = nv_stx_metadata::value::decode_value(&kh, &rec.snapshot()[&kb], &[0x0004]).unwrap();
+    let b = PluginBinding::decode_body(&v.body, v.header.schema_version).unwrap();
+    assert_eq!(b.schema_digest, vec![0xBB; 32]);
+    assert_eq!(b.settings.as_deref(), Some(&br#"{"mode":"enforce"}"#[..]));
+}
+
 #[test]
 fn no_flag_carries_a_secret() {
     for f in seed::FLAGS {

@@ -152,8 +152,9 @@ use super::package::{InstallTxn, PackageHost, eligible, idempotency_key};
 use super::session::{Answer, Head, read_body};
 use crate::journal::store::{AUDIT_RECORD, PersistPhase};
 
-/// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`).
-pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 25;
+/// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`): 73, moved from
+/// 25, which the console's `administrators.role_change` already held (SEAM-17 owner ruling, 10 November 2026).
+pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 73;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.update` (S2.2 task 5b; the registry row's `audit_code`).
 pub(crate) const ACTION_PLUGIN_INSTALLATION_UPDATE: u32 = 74;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.delete` (S2.2 task 5d-a; the registry row's `audit_code`).
