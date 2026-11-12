@@ -2565,7 +2565,6 @@ fn eof_answers_every_call_already_received() {
     let _g = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
     let d = scratch("eofdrain");
     let p = fake(&d, "sleep 2\nprintf '{}'\nexit 0");
-    drop(_g);
     let mut input = String::new();
     input.push_str(&req(1, "ping", json!({})));
     for id in 2..=5 {
@@ -2602,7 +2601,6 @@ fn eof_drain_is_bounded_and_cancels_what_is_still_running() {
         &d,
         &format!("echo $$ >> '{}/pids'\nexec sleep 30", d.display()),
     );
-    drop(_g);
     let input = format!(
         "{}{}",
         call_line(1, "capabilities_show", json!({})),

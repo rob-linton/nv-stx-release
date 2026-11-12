@@ -12,7 +12,7 @@
 //! Slice 2 serves calls concurrently (at most 8 in flight; `ping`, `initialize` and `tools/list` never wait behind a
 //! call) and honours MCP `notifications/cancelled`: the call's whole child process group is killed and the call is
 //! never answered. EOF on stdin lets the calls already received finish and answer (for at most `--eof-drain` seconds,
-//! default 30; a call still running then is cancelled, unanswered, and named on stderr) and exits 0.
+//! default 30; a call still running then is cancelled, unanswered, and counted on stderr) and exits 0.
 //!
 //! Usage: `nv-stx-pdk-mcp [--nv-stxctl <path>] [--timeout <seconds>] [--eof-drain <seconds>]`. The program is `--nv-stxctl`, else
 //! `NV_STX_CTL`, else `nv-stxctl` on `PATH`.
