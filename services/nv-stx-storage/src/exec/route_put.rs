@@ -1170,7 +1170,9 @@ where
     // stream; a stream that turned out ineligible releases that place here (the slot drops) and keeps no reserve check
     let (early_slot, early_view) = match early {
         Some((slot, view)) if put.early_eligible() => (Some(slot), view),
-        Some(_) => {
+        Some((slot, _)) => {
+            // review HIGH-1: drop the place here, before the normal path's key fence waits for this key's places
+            drop(slot);
             put.set_reserve_check(None);
             (None, None)
         }
