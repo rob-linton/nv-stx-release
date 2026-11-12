@@ -472,9 +472,11 @@ impl LocalDevWorker {
 }
 
 /// The capabilities local development implements and so can grant (WP-D2-02 slice 5): `log.emit` (0x000B, slice 3),
-/// `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`) and `metric.emit` (0x000A, slice 7, against
-/// the package's declared metrics).
-pub const DEV_PLATFORM_CAPABILITIES: [&str; 3] = ["log.emit", "state.private", "metric.emit"];
+/// `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`), `metric.emit` (0x000A, slice 7, against
+/// the package's declared metrics) and `metadata.read` (0x0002 `describe`, S3.2: the Source handle of the object an
+/// `object.pre-publish` or `object.committed` hook is invoked on).
+pub const DEV_PLATFORM_CAPABILITIES: [&str; 4] =
+    ["log.emit", "state.private", "metric.emit", "metadata.read"];
 
 /// The binding a local-development run's metric events name (WP-D2-02 slice 7). SEAM-02 §3.2 refuses the all-zero
 /// ID, so the dev binding is the smallest valid one, bytes `00…01`, text `bd_00000000000000000000000001`. No card
