@@ -37,7 +37,7 @@ use nv_stx_encoded_store::store::{
     StoreScope, WriteBatch,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, err, pf};
-use nv_stx_object_io::pipeline::drive_io::{DriveIo, PoolId, WriteDone, WriteJob};
+use nv_stx_object_io::pipeline::drive_io::{DriveId, DriveIo, WriteDone, WriteJob};
 use nv_stx_types::id::{RecordId, StagingLeaseId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -68,12 +68,12 @@ impl DriveConfig {
 
 /// A pool's `POOL.desc` identity, as every kind-1 locator names it (SEAM-04 §3.14).
 pub(crate) trait PoolIdOf {
-    fn pool_id(&self) -> PoolId;
+    fn pool_id(&self) -> DriveId;
 }
 
 #[cfg(feature = "provider-cp-014")]
 impl PoolIdOf for nv_stx_cp_014_xfs_store::lifecycle::OpenPool {
-    fn pool_id(&self) -> PoolId {
+    fn pool_id(&self) -> DriveId {
         self.store().config().pool_id
     }
 }
@@ -87,7 +87,7 @@ struct Job {
 
 /// One pool: its store, its queue and its threads.
 struct Drive<P> {
-    id: PoolId,
+    id: DriveId,
     store: Arc<P>,
     tx: Mutex<Option<SyncSender<Job>>>,
     admit: Arc<Semaphore>,
@@ -98,8 +98,8 @@ struct Drive<P> {
 /// The node's open pools, one [`Drive`] each.
 pub(crate) struct DriveSet<P> {
     drives: Vec<Arc<Drive<P>>>,
-    ids: Vec<PoolId>,
-    index: HashMap<PoolId, usize>,
+    ids: Vec<DriveId>,
+    index: HashMap<DriveId, usize>,
     /// Which pool holds an allocation (SEAM-04 §3.6: `ALLOC.desc` names one pool), for the [`EncodedStore`] calls that
     /// carry only a scope. With one pool every allocation is on it.
     allocations: RwLock<HashMap<[u8; 16], usize>>,
@@ -171,7 +171,7 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
     pub(crate) fn bind_allocation(
         &self,
         allocation: [u8; 16],
-        pool: PoolId,
+        pool: DriveId,
     ) -> Result<(), PfError> {
         let i = *self
             .index
@@ -189,7 +189,7 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
         self.writes_stopped.load(Ordering::Acquire)
     }
 
-    fn by_pool(&self, pool: &PoolId) -> Result<&Arc<Drive<P>>, PfError> {
+    fn by_pool(&self, pool: &DriveId) -> Result<&Arc<Drive<P>>, PfError> {
         self.index
             .get(pool)
             .map(|&i| &self.drives[i])
@@ -229,7 +229,7 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
 
 impl<P: EncodedStore + PoolIdOf> Drive<P> {
     fn start(
-        id: PoolId,
+        id: DriveId,
         pool: P,
         cfg: DriveConfig,
         writes_stopped: Arc<AtomicBool>,
@@ -328,7 +328,7 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
         let receipts = match out {
             Ok(r) => r,
             Err(_) => {
-                // SEAM-01 §3.12: the panic ends this job, never the node; the drive is not trusted after it
+                // panic containment (SEAM-01 §3.12 Policy::Service): the panic ends this job, never the node; the drive is not trusted after it
                 self.fail(writes_stopped, err::ERR_PANIC_CONTAINED);
                 Err(refusal(err::ERR_PANIC_CONTAINED))
             }
@@ -396,11 +396,11 @@ impl<P> Drop for DriveSet<P> {
 }
 
 impl<P: EncodedStore + PoolIdOf> DriveIo for DriveSet<P> {
-    fn pools(&self) -> &[PoolId] {
+    fn pools(&self) -> &[DriveId] {
         &self.ids
     }
 
-    async fn write(&self, pool: PoolId, job: WriteJob) -> WriteDone {
+    async fn write(&self, pool: DriveId, job: WriteJob) -> WriteDone {
         let Ok(d) = self.by_pool(&pool) else {
             return refused(job, pf::PF_POOL_UNAVAILABLE);
         };

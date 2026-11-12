@@ -13,7 +13,7 @@ use nv_stx_format::desc::MediaClass;
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_format::record::RecordKind;
 use nv_stx_format::segment::LaneClass;
-use nv_stx_object_io::pipeline::drive_io::{DriveIo, OwnedRecord, PoolId, WriteJob};
+use nv_stx_object_io::pipeline::drive_io::{DriveId, DriveIo, OwnedRecord, WriteJob};
 use nv_stx_object_io::pipeline::put::RAW;
 use nv_stx_types::id::{
     AllocationId, NamespaceId, RecordId, ScopedCapabilityId, SecurityDomainId, StagingLeaseId,
@@ -22,8 +22,8 @@ use nv_stx_types::id::{
 
 use super::{DriveConfig, DriveSet, PoolIdOf};
 
-const A: PoolId = [0xA1; 16];
-const B: PoolId = [0xB2; 16];
+const A: DriveId = [0xA1; 16];
+const B: DriveId = [0xB2; 16];
 
 /// Holds every arriving writer until `want` have arrived, or `timeout` passes (then it reports false).
 struct Gate {
@@ -57,7 +57,7 @@ impl Gate {
 
 #[derive(Default)]
 struct Fake {
-    id: PoolId,
+    id: DriveId,
     gate: Mutex<Option<Arc<Gate>>>,
     fail: Mutex<Option<ErrorCode>>,
     read_answer: Mutex<Option<ErrorCode>>,
@@ -71,7 +71,7 @@ struct Fake {
 struct Pool(Arc<Fake>);
 
 impl PoolIdOf for Pool {
-    fn pool_id(&self) -> PoolId {
+    fn pool_id(&self) -> DriveId {
         self.0.id
     }
 }
@@ -127,7 +127,7 @@ impl EncodedStore for Pool {
     }
 }
 
-fn fake(id: PoolId) -> Arc<Fake> {
+fn fake(id: DriveId) -> Arc<Fake> {
     Arc::new(Fake {
         id,
         ..Fake::default()
@@ -175,7 +175,7 @@ fn job(records: usize) -> WriteJob {
     }
 }
 
-fn read_on(pool: PoolId) -> ReadRequest {
+fn read_on(pool: DriveId) -> ReadRequest {
     ReadRequest {
         record_id: RecordId::from_bytes([9; 16]).unwrap(),
         security_domain: SecurityDomainId::from_bytes([3; 16]).unwrap(),
@@ -192,7 +192,7 @@ fn read_on(pool: PoolId) -> ReadRequest {
     }
 }
 
-async fn read_code(s: &DriveSet<Pool>, pool: PoolId) -> ErrorCode {
+async fn read_code(s: &DriveSet<Pool>, pool: DriveId) -> ErrorCode {
     let mut buf = vec![0u8; 16];
     match s.read_record(&scope(21), read_on(pool), &mut buf).await {
         Ok(_) => err::ERR_INTERNAL,

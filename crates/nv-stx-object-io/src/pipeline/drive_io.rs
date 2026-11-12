@@ -20,7 +20,7 @@ use nv_stx_format::segment::LaneClass;
 use nv_stx_types::id::{RecordId, SecurityDomainId, StagingLeaseId};
 
 /// A pool's identity: `POOL.desc`'s `pool_id`, the bytes every kind-1 locator carries (SEAM-04 §3.14).
-pub type PoolId = [u8; 16];
+pub type DriveId = [u8; 16];
 
 /// One record of a [`WriteJob`]: `RecordWrite`'s fields, with the payload and TLVs owned.
 #[derive(Clone, Debug)]
@@ -59,10 +59,10 @@ pub struct WriteDone {
 /// A node's data drives, one pool each.
 pub trait DriveIo: Send + Sync + 'static {
     /// The open pools, in a fixed order (a stripe's index `k mod N` names `pools()[k mod N]`).
-    fn pools(&self) -> &[PoolId];
+    fn pools(&self) -> &[DriveId];
 
     /// Writes `job` on `pool`'s own workers. Refused, with the payloads handed back and no I/O, when `pool` is not
     /// open on this node (`PF_POOL_UNAVAILABLE`) or the node has stopped accepting writes after a drive failed
     /// (`PF_POOL_READ_ONLY`; S6.27 R2).
-    fn write(&self, pool: PoolId, job: WriteJob) -> impl Future<Output = WriteDone> + Send;
+    fn write(&self, pool: DriveId, job: WriteJob) -> impl Future<Output = WriteDone> + Send;
 }
