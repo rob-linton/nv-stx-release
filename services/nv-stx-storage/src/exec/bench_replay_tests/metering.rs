@@ -864,3 +864,27 @@ fn host_wiring_every_exec_host_publisher_carries_the_hosts_metering_switch() {
         "the start must build the host with metering_at_start(cfg.metering_enabled): {chain}"
     );
 }
+
+/// S6.27: both starts hand `drive_writers` to the exec host. Without it a product PUT never takes a drive plan
+/// (`ExecHost::build` leaves the switch off), so its records are written inline on one pool and never striped,
+/// whatever the key says. The bed start always passed it; the product start did not until this test.
+#[test]
+fn s627_both_starts_build_the_exec_host_with_drive_writers() {
+    let start: String = product_fns(include_str!("../../serve.rs"))
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
+    for ctor in [
+        "crate::exec::serve::ExecHost::new(",
+        "crate::exec::serve::ExecHost::product(",
+    ] {
+        let at = start
+            .find(ctor)
+            .unwrap_or_else(|| panic!("the start builds the exec host with {ctor}"));
+        let chain = &start[at..at + start[at..].find(';').unwrap()];
+        assert!(
+            chain.contains(".with_drive_writers(cfg.drive_writers)"),
+            "{ctor}: the start must build the host with with_drive_writers(cfg.drive_writers): {chain}"
+        );
+    }
+}
