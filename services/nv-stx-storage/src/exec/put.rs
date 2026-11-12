@@ -2250,7 +2250,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// S6.28 A′: whether this stream may still be [`Self::early_eligible`] once its body is in: a PutObject (not a part),
     /// unconditional, with no writer-lock token, into a raw bucket, whose outcome is open. The body-dependent half (one
     /// held record, no chunks, quota and gates) is checked by `early_eligible` after the body, which discards the early
-    /// view and place of a stream that turned out ineligible.
+    /// view and place of a stream that turned out ineligible. Only a PUT whose declared length is held as one record
+    /// ([`Self::defer_for_bench`], decided at admit) is a candidate: a larger body never holds an early place while it
+    /// streams, so a GET, listing or key writer of its key is not held behind it (review MED-1, XO 12 Nov 2026).
     #[cfg(feature = "data-path")]
     pub(crate) fn early_candidate(&self) -> bool {
         let raw = self.ctx.bucket().is_some_and(|b| {
@@ -2262,6 +2264,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 )
         });
         self.outcome == Outcome::Pending
+            && self.deferring
             && self.part.is_none()
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
