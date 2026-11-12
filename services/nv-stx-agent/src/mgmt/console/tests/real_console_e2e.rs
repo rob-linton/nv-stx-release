@@ -1694,7 +1694,13 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
         json(&body),
         // WP-D1-11: dev.faults.arm is listed on every build (without dev-failpoints it answers unsupported_feature)
         serde_json::json!({
-            "ops": ["dev.capabilities.get", "dev.faults.arm", "dev.state.snapshot"],
+            "ops": [
+                "dev.capabilities.get",
+                "dev.faults.arm",
+                "dev.state.snapshot",
+                "dev.workspace.reseed",
+                "dev.workspace.reset"
+            ],
             "debug": [],
             "faults": []
         })
@@ -1731,4 +1737,116 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
             "loaded_core": null,
         })
     );
+}
+
+/// WP-D1-04 task 5 e2e, both ends real (the console process, role `pdk`, and the card's `nvcc/1` channel): a started
+/// development session's `D/reset` and `D/reseed` reach the card as `dev.workspace.reset|reseed`, which runs its
+/// §3.12 checks against its own binding and mode.
+/// - ALLOW: each answers 200 with the next workspace generation and the card's own answer, `applied` (no failpoint
+///   armed on this build, no fixture set: 0 and 0). The card's state over the channel, its latest `0x8021` (binding
+///   generation, credential generation, delegation, floors) and its journal's frame count are what they were before.
+/// - DENY: once the administrator narrows the binding to `observe`, the next `D/reset` reaches the card, which refuses
+///   it at check 7 (`CON_ACTION_NOT_DELEGATED`, its effective set lacks `dev`); the console records `refused` with that
+///   code, and the card writes nothing.
+#[test]
+fn a_workspace_reset_reaches_the_real_card_and_a_narrowed_binding_refuses_it() {
+    use crate::devmode::tests::{ROOT, dev_card, request};
+    let console = RealConsole::start("chan-devws");
+    let d = tmp("real-chan-devws");
+    let dc = dev_card(&d.0.join("devmode"), true);
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    let card = real_card_with(&d.0, 0x3c, E2E, Some(Arc::clone(&dc.dev)));
+    let binding_id = activate_with(&card, &console, 0x3c, &["observe", "dev"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3c)) == "connected"
+    });
+    let nd = node(0x3c).to_text();
+    let send = |method: &str, path: &str, body: &str| {
+        console.ask(format!(
+            "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ))
+    };
+    let create = serde_json::json!({
+        "cards": [nd],
+        "workspace": "ws-e2e-reset",
+        "permitted_operations": ["dev.workspace.reset"],
+    })
+    .to_string();
+    let (st, body) = send("POST", "/dev/v1/sessions", &create);
+    assert_eq!(st, 201, "{body}; console log: {}", console.log());
+    let ds = json(&body)["session_id"].as_str().unwrap().to_owned();
+    let (st, body) = send("POST", &format!("/dev/v1/sessions/{ds}/start"), "");
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let state = || {
+        let (st, body) = send(
+            "GET",
+            &format!("/dev/v1/sessions/{ds}/cards/{nd}/state"),
+            "",
+        );
+        assert_eq!(st, 200, "{body}; console log: {}", console.log());
+        json(&body)
+    };
+    let frames = || card.journal.lock().unwrap().store.frames().len();
+    let (state_before, binding_before, frames_before) =
+        (state(), latest_binding(&card, &binding_id), frames());
+
+    // ALLOW: reset, then reseed, applied by the card
+    for (verb, generation) in [("reset", "2"), ("reseed", "3")] {
+        let (st, body) = send("POST", &format!("/dev/v1/sessions/{ds}/{verb}"), "{}");
+        assert_eq!(st, 200, "{verb}: {body}; console log: {}", console.log());
+        let v = json(&body);
+        assert_eq!(v["workspace_generation"], generation, "{body}");
+        assert_eq!(
+            v["workspace_reset"],
+            serde_json::json!({
+                "kind": verb,
+                "requested_at": v["workspace_reset"]["requested_at"].clone(),
+                "card_state": "applied",
+                "cards": [{
+                    "node_id": nd, "state": "applied", "detail_code": null,
+                    "faults_cleared": "0", "fixtures_reseeded": "0",
+                }],
+            }),
+            "{body}"
+        );
+    }
+    assert_eq!(state(), state_before, "the card's state over the channel");
+    assert_eq!(
+        latest_binding(&card, &binding_id),
+        binding_before,
+        "the binding and its floors"
+    );
+    assert_eq!(frames(), frames_before, "the card journalled nothing");
+
+    // DENY: the binding narrowed to observe; the card itself refuses the next reset
+    let dev = console_device(&console, &token, &node(0x3c));
+    let (st, body) = console.patch_device(
+        &token,
+        &node(0x3c),
+        dev["revision"].as_u64().unwrap(),
+        r#"{"delegated_actions":["observe"]}"#,
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let narrowed = frames();
+    let (st, body) = send("POST", &format!("/dev/v1/sessions/{ds}/reset"), "{}");
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let v = json(&body);
+    assert_eq!(v["workspace_generation"], "4", "{body}");
+    assert_eq!(v["workspace_reset"]["card_state"], "refused", "{body}");
+    assert_eq!(
+        v["workspace_reset"]["cards"],
+        serde_json::json!([{
+            "node_id": nd, "state": "refused", "detail_code": "CON_ACTION_NOT_DELEGATED",
+            "faults_cleared": null, "fixtures_reseeded": null,
+        }]),
+        "{body}"
+    );
+    assert_eq!(frames(), narrowed, "the refused reset journalled nothing");
 }

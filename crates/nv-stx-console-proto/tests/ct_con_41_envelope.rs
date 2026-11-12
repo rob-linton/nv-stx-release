@@ -1037,3 +1037,91 @@ mod fault_arm {
         }
     }
 }
+
+// ---- WP-D1-04 task 5: dev.workspace.reset|reseed
+
+mod workspace_reset {
+    use std::num::NonZeroU64;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_WORKSPACE_RESEED_OP, DEV_WORKSPACE_RESET_OP, DevWorkspaceReset, DevWorkspaceResult,
+        console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+
+    fn map(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&DValue::Map(
+            e.into_iter().map(|(k, v)| (DValue::Uint(k), v)).collect(),
+        ))
+        .unwrap()
+    }
+
+    /// ALLOW: both ops carry group `dev`; each body encodes to the reference map byte for byte (written from the key
+    /// table, never through the encoder) and round trips.
+    #[test]
+    fn workspace_bodies_encode_to_the_reference_and_round_trip() {
+        for op in [DEV_WORKSPACE_RESET_OP, DEV_WORKSPACE_RESEED_OP] {
+            assert_eq!(console_op_group(op), Some(ActionGroup::Dev), "{op}");
+        }
+        let req = DevWorkspaceReset {
+            generation: NonZeroU64::new(2).unwrap(),
+            critical_keys: Vec::new(),
+        };
+        let b = req.encode().unwrap();
+        assert_eq!(b, map(vec![(1, DValue::Uint(2))]));
+        assert_eq!(DevWorkspaceReset::decode(&b).unwrap(), req);
+        let res = DevWorkspaceResult {
+            generation: NonZeroU64::new(u64::MAX).unwrap(),
+            faults_cleared: 3,
+            fixtures_reseeded: 0,
+            critical_keys: Vec::new(),
+        };
+        let b = res.encode().unwrap();
+        assert_eq!(
+            b,
+            map(vec![
+                (1, DValue::Uint(u64::MAX)),
+                (2, DValue::Uint(3)),
+                (3, DValue::Uint(0))
+            ])
+        );
+        assert_eq!(DevWorkspaceResult::decode(&b).unwrap(), res);
+    }
+
+    /// DENY: a generation of 0 or 1, a missing key, an unknown critical key or a text generation is refused by the decoder,
+    /// and generation 1 by the encoder too.
+    #[test]
+    fn a_workspace_body_out_of_its_rules_is_refused() {
+        for bad in [
+            map(vec![(1, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(1))]),
+            map(vec![]),
+            map(vec![
+                (0, DValue::Array(vec![DValue::Uint(2)])),
+                (1, DValue::Uint(2)),
+            ]),
+            map(vec![(1, DValue::Text("2".to_owned()))]),
+        ] {
+            assert!(DevWorkspaceReset::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        assert!(
+            DevWorkspaceReset {
+                generation: NonZeroU64::new(1).unwrap(),
+                critical_keys: Vec::new(),
+            }
+            .encode()
+            .is_err()
+        );
+        for bad in [
+            map(vec![(1, DValue::Uint(2)), (2, DValue::Uint(0))]),
+            map(vec![
+                (1, DValue::Uint(0)),
+                (2, DValue::Uint(0)),
+                (3, DValue::Uint(0)),
+            ]),
+        ] {
+            assert!(DevWorkspaceResult::decode(&bad).is_err(), "{bad:02x?}");
+        }
+    }
+}

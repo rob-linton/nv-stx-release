@@ -196,8 +196,9 @@ pub(crate) enum Settled {
     Unknown,
 }
 
-/// A `dev.*` read for a live session (WP-D1-01 T6c): the op and the development binding's caller-side keys; the
-/// session fills keys 1-2 (this card, its binding generation) so key 14 always matches the envelope.
+/// A `dev.*` call for a live session (WP-D1-01 T6c): the op and the development binding's caller-side keys; the
+/// session fills keys 1-2 (this card, its binding generation) so key 14 always matches the envelope. A read has no
+/// `body` and no `operation_key`; a write (`dev.workspace.*`, WP-D1-04 task 5) carries both.
 #[derive(Clone, Debug)]
 pub(crate) struct DevCall {
     pub(crate) op: &'static str,
@@ -205,6 +206,8 @@ pub(crate) struct DevCall {
     pub(crate) dev_session_id: DevSessionId,
     pub(crate) development_epoch: NonZeroU64,
     pub(crate) ttl_ms: u64,
+    pub(crate) body: Option<Vec<u8>>,
+    pub(crate) operation_key: Option<String>,
 }
 
 /// The card's answer to a [`DevCall`]: the 200's inline body, or the refusal's code.
@@ -1644,8 +1647,8 @@ fn next_request(st: &RenewSession) -> Result<(u64, NonZeroU64), ErrorCode> {
     Ok((stream, seq))
 }
 
-/// Sends the `dev.*` read `call` (T6c; nv-stx3's rulings): group `dev`, no operation key (a read), key 14 naming this
-/// card and the session's binding generation, both TTLs `call.ttl_ms`. The code is the `SESSION_ERROR` to close with
+/// Sends the `dev.*` call `call` (T6c; nv-stx3's rulings): group `dev`, the call's operation key and inline body (none
+/// for a read), key 14 naming this card and the session's binding generation, both TTLs `call.ttl_ms`. The code is the `SESSION_ERROR` to close with
 /// when it cannot be built or sent.
 fn send_dev(
     send: &mut SendStream<Bytes>,
@@ -1670,7 +1673,7 @@ fn send_dev(
         delegation_revision: st.delegation_revision,
         action_group: ActionGroup::Dev,
         op: ChannelOp::Named(call.op.to_owned()),
-        operation_key: None,
+        operation_key: call.operation_key.clone(),
         expected_revision: None,
         headers: Vec::new(),
         ttl_ms: call.ttl_ms,
@@ -1683,7 +1686,10 @@ fn send_dev(
             grant_id: None,
             ttl_ms: call.ttl_ms,
         }),
-        body: BodyDescriptor::Empty,
+        body: call
+            .body
+            .clone()
+            .map_or(BodyDescriptor::Empty, BodyDescriptor::Inline),
         critical_keys: Vec::new(),
     };
     let f = req

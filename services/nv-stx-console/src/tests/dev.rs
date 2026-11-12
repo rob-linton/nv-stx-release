@@ -991,7 +991,16 @@ fn a_workspace_reset_bumps_the_generation_and_keeps_pins_binding_and_floors() {
             let v = val(&body);
             assert_eq!(v["workspace_generation"], generation, "{body}");
             assert_eq!(v["workspace_reset"]["kind"], verb, "{body}");
+            // no live channel to the card: its answer is pending (sent nowhere), never applied
             assert_eq!(v["workspace_reset"]["card_state"], "pending", "{body}");
+            assert_eq!(
+                v["workspace_reset"]["cards"],
+                serde_json::json!([{
+                    "node_id": card, "state": "pending", "detail_code": null,
+                    "faults_cleared": null, "fixtures_reseeded": null,
+                }]),
+                "{body}"
+            );
             assert!(v["workspace_reset"]["requested_at"].is_string(), "{body}");
             assert_eq!(v["state"], "active", "{body}");
             assert_eq!(
@@ -1045,7 +1054,7 @@ fn a_workspace_reset_bumps_the_generation_and_keeps_pins_binding_and_floors() {
         let x = e.session(&mine).unwrap();
         assert_eq!(x.workspace_generation(), 3);
         assert_eq!(
-            x.workspace_reset.map(|r| r.kind),
+            x.workspace_reset.as_ref().map(|r| r.kind),
             Some(crate::store::WorkspaceResetKind::Reseed)
         );
         assert_eq!(x.development_epochs, vec![(card.clone(), 7)]);
