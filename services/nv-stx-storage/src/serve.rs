@@ -1065,6 +1065,8 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
+            // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
+            .with_stripe(cfg.bed_stripe)
             .with_cluster(ident.cluster())
             .with_writer_lock_acquire(cfg.writer_lock_acquire)
             .with_builtin_indexes(crate::exec::index_feed::IndexFields {

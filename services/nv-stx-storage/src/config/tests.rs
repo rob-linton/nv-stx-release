@@ -917,6 +917,39 @@ fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
     );
 }
 
+/// S6.27 drive write variant, DENY half: a build without `bed-config-source` refuses `[metadata] bed_stripe` as an
+/// unknown key (exit 78), so the product's write variant never depends on a bed key.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s627_bed_stripe_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-bed-stripe");
+    v["metadata"]["bed_stripe"] = json!("record");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.27 drive write variant, bed build: `record` and `batch` load, absent is `batch` (the product default), and any
+/// other word is refused rather than read as the default.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s627_the_bed_build_takes_bed_stripe_record_or_batch() {
+    use nv_stx_object_io::pipeline::put::StripeMode;
+    for (word, want) in [("record", StripeMode::Record), ("batch", StripeMode::Batch)] {
+        let mut v = values("bed-stripe");
+        v["metadata"]["bed_stripe"] = json!(word);
+        assert_eq!(parse_t(&file(v, ROLE)).expect("valid").bed_stripe, want);
+    }
+    assert_eq!(
+        parse_t(&file(values("bed-stripe-absent"), ROLE))
+            .expect("valid")
+            .bed_stripe,
+        StripeMode::Batch
+    );
+    let mut v = values("bed-stripe-bad");
+    v["metadata"]["bed_stripe"] = json!("object");
+    let e = parse_t(&file(v, ROLE)).expect_err("an unknown variant");
+    assert!(e.to_string().contains(BED_STRIPE_KEY), "{e}");
+}
+
 /// PILOT per-namespace GET digest switch, outside a bed build: `[namespace_profiles]` is an unknown key (exit 78), so a
 /// product config can never turn the digest off.
 #[cfg(not(feature = "bed-config-source"))]

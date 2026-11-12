@@ -566,6 +566,10 @@ const MAX_TIKV_CONNECTIONS: u32 = 16;
 /// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
 pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 
+/// S6.27: the key path of the bed's drive write variant, `record` or `batch` (bed builds only).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -599,6 +603,12 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_plain_pools: bool,
+    /// S6.27 bed A/B: [`BED_STRIPE_KEY`], how a PUT's records go to the drives, `record` (one job per record) or
+    /// `batch` (one job per batch, the product's way); absent is `batch`. Accepted only in a `bed-config-source`
+    /// build; every other build refuses it as an unknown key (exit 78), so the product default never depends on it.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bed_stripe: Option<String>,
     /// D36 lane fan-out: CP-014 lanes per key for small-record batches ([`SMALL_RECORD_LANES_KEY`]), every build;
     /// absent, each pool takes CP-014's default for its media class (`default_small_record_lanes`: NVMe/SSD
     /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
@@ -1024,6 +1034,9 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
+    /// S6.27: `[metadata] bed_stripe` ([`BED_STRIPE_KEY`]); `Batch` when absent, as every product build.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bed_stripe: nv_stx_object_io::pipeline::put::StripeMode,
     /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
     /// default.
     pub(crate) small_record_lanes: Option<u8>,
@@ -1399,6 +1412,13 @@ fn parse_inner(
         }
         Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
     };
+    // S6.27: the bed's record-vs-batch A/B; an unknown word is refused, never read as the default
+    #[cfg(feature = "bed-config-source")]
+    let bed_stripe = match v.metadata.bed_stripe.as_deref() {
+        None | Some("batch") => nv_stx_object_io::pipeline::put::StripeMode::Batch,
+        Some("record") => nv_stx_object_io::pipeline::put::StripeMode::Record,
+        Some(_) => return Err(field(BED_STRIPE_KEY, "must be record or batch")),
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -1572,6 +1592,8 @@ fn parse_inner(
         bed_source,
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
+        #[cfg(feature = "bed-config-source")]
+        bed_stripe,
         small_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
