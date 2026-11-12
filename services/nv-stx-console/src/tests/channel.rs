@@ -1181,6 +1181,11 @@ fn channel_renew_allow_retry_overlap_and_paired_denies() {
 fn channel_renew_previous_window_ends_at_old_not_after_and_protocol_violations_close() {
     rt().block_on(async {
         let b = bed("chan-renew-expiry").await;
+        // the card answers no PING while it builds and signs a renewal, or while the test moves the stored notAfter:
+        // only the renewal window and the protocol violations are under test, never R-C7's silence. At `HB_MS` the
+        // console closed the silent card after 3 x 60 ms under fsync load (RST_STREAM CANCEL, then "RESPONSE" in
+        // `call`: 47 of 64 runs, 12 November 2026). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let g = 1;
         let card = Card::new(&b.console, 0x91, g);
         let old = h2_client(&b.server_cert, card.certified(card.chain.clone()));
@@ -3557,6 +3562,11 @@ fn desired_state_receipts_are_signed_sent_and_settled_over_the_live_session() {
     rt().block_on(async {
         let d = scratch("chan-receipts");
         let b = bed_at(&d, None).await;
+        // the card answers no PING while the administrator's PUTs and GETs run between its frames: only the receipts
+        // are under test, never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms under
+        // fsync load (InactiveStreamId on the next PING or RESPONSE: 64 of 64 runs, 12 November 2026). R-C7 keeps its
+        // own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let ds_spki = FileKeyStore::open(d.join(crate::KEYS_DIR))
             .unwrap()
             .public_key_spki(crate::api::issuer::DESIRED_STATE_KEY)
