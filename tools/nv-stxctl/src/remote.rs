@@ -99,6 +99,11 @@
 //!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
+//! - `service-upgrades plan <sha256:…> [--idempotency-key <key>]` and `service-upgrades start <upgrade_id>
+//!   [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades` with the body
+//!   `{"artifact_kind":"native-dependency","staged_artifact_digest":…}` (the only kind the route serves), and `POST
+//!   /v1/system/service-upgrades/{upgrade_id}/start` with no body. The key is handled as for `plugins install`; the
+//!   upgrade's state is read with `api get /v1/system/service-upgrades/<upgrade_id>`.
 //! - `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26; WP-D1-14):
 //!   `PUT /v1/system/trust`. Per SEAM-17 §3.24.1 it sends the key given (checked by the §3.14 validator), else one the
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
@@ -211,6 +216,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
+     service-upgrades plan <sha256:…> [--idempotency-key <key>]   (a staged native-dependency; key generated when absent)\n          \
+     service-upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      console bindings show <binding_id>\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      console devices show <node_id>   (--authority console)\n          \
@@ -332,6 +339,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.plugin_packages.uploads.delete",
     ),
     ("plugins install", "system.plugin_installations.create"),
+    ("service-upgrades plan", "system.service_upgrades.create"),
+    ("service-upgrades start", "system.service_upgrades.start"),
     ("console bindings show", "system.console_bindings.get"),
     ("login", "auth.sessions.create"),
     ("logout", "auth.sessions.delete_current"),
@@ -378,6 +387,22 @@ pub(crate) enum Command {
         instance: String,
         /// The generation the caller expects current (default 0).
         expected_generation: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `service-upgrades plan <sha256:…> [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades`
+    /// for a staged native dependency.
+    ServiceUpgradePlan {
+        /// The staged artifact, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `service-upgrades start <upgrade_id> [--idempotency-key <key>]` (S2.2 task 7b): `POST
+    /// /v1/system/service-upgrades/{upgrade_id}/start`, no body.
+    ServiceUpgradeStart {
+        /// The canonical `op_…` text.
+        upgrade_id: String,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
@@ -1206,6 +1231,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
         | Command::Install { .. }
+        | Command::ServiceUpgradePlan { .. }
+        | Command::ServiceUpgradeStart { .. }
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ObservabilityValidate { .. }
@@ -1614,10 +1641,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
     // S4.22 S1: `system observability apply` takes all three
     let apply = matches!(words.as_slice(), ["system", "observability", "apply"]);
+    // S2.2 task 7b: both service-upgrade verbs take the key
     let keyed_verb = installing
         || matches!(
             words.as_slice(),
-            ["accounts", "create"] | ["accounts", "disable", _]
+            ["accounts", "create"]
+                | ["accounts", "disable", _]
+                | ["service-upgrades", "plan" | "start", _]
         );
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
@@ -1626,7 +1656,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--if-match belongs to `trust update` and `system observability apply` only, --file to those and \
              `system observability validate`, and --idempotency-key to `trust update`, `system observability apply`, \
-             `plugins install`, `accounts create` and `accounts disable`"
+             `plugins install`, `service-upgrades plan|start`, `accounts create` and `accounts disable`"
                 .to_owned(),
         );
     }
@@ -1905,6 +1935,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key,
             }
         }
+        // S2.2 task 7b: the native-dependency service upgrade
+        (["service-upgrades", "plan", artifact], None) => Command::ServiceUpgradePlan {
+            artifact: nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string(),
+            key: valid_key(key)?,
+        },
+        (["service-upgrades", "start", id], None) => Command::ServiceUpgradeStart {
+            upgrade_id: op_id(id)?,
+            key: valid_key(key)?,
+        },
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
@@ -1965,7 +2008,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
-                 `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]` and `console bindings show <binding_id>`"
+                 `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
+                 `service-upgrades plan <sha256:…>`, `service-upgrades start <upgrade_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
@@ -3031,6 +3075,37 @@ pub(crate) fn run_paced(
             ));
             (client.install_head(&key, payload.len()), true)
         }
+        // S2.2 task 7b: the plan's body names the one served kind; the start has none
+        Command::ServiceUpgradePlan { artifact, key } => {
+            payload = match service_upgrade_plan_body(artifact) {
+                Some(b) => b,
+                None => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades plan {artifact} --idempotency-key {key})"
+            ));
+            (client.service_upgrade_plan_head(&key, payload.len()), true)
+        }
+        Command::ServiceUpgradeStart { upgrade_id, key } => {
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades start {upgrade_id} --idempotency-key {key})"
+            ));
+            (client.service_upgrade_start(upgrade_id, &key), true)
+        }
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
         }
@@ -3198,6 +3273,15 @@ pub(crate) fn install_body(
         "target_instance": instance,
         "expected_generation": expected_generation.to_string(),
         "desired_state": nv_stx_mgmt_api::installation::DESIRED_ACTIVE,
+    }))
+    .ok()
+}
+
+/// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency.
+pub(crate) fn service_upgrade_plan_body(artifact: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "artifact_kind": "native-dependency",
+        "staged_artifact_digest": artifact,
     }))
     .ok()
 }
