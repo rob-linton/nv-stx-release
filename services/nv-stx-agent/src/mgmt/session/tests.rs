@@ -971,7 +971,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     assert_eq!(ops.len(), 58, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
-    // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
+    // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
+    // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
     for (method, path) in &recovery {

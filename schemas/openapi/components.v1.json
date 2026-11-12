@@ -1198,6 +1198,255 @@
           }
         }
       },
+      "RecoveryEvidenceUnavailable": {
+        "type": "object",
+        "description": "An evidence section whose source was not read",
+        "additionalProperties": false,
+        "required": ["available", "reason"],
+        "properties": {
+          "available": { "type": "boolean", "enum": [false] },
+          "reason": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$", "description": "an active registered SEAM-20 code name, e.g. ERR_DEPENDENCY_UNAVAILABLE (the source cannot be read) or ERR_FEATURE_PLANNED (the agent has no source yet)" }
+        }
+      },
+      "RecoveryPendingOperation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "id", "state"],
+        "properties": {
+          "kind": { "type": "string", "description": "the snake_case operation kind" },
+          "id": { "type": "string" },
+          "state": { "type": "string", "description": "the snake_case operation state" }
+        }
+      },
+      "RecoveryEvidence": {
+        "type": "object",
+        "description": "Each section is {available: true, value} when its source was read, else {available: false, reason}; never empty or missing, and the route answers 200 when some sources fail. No section carries key bytes, a token, a nonce, a seal or a file path.",
+        "additionalProperties": false,
+        "required": ["node_id", "collected_at", "session", "journal", "identity", "floors", "providers", "pending_operations", "last_admission"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "collected_at": { "type": "string", "format": "date-time" },
+          "session": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["session_id", "key_id", "expires_at"],
+            "properties": {
+              "session_id": { "type": "string" },
+              "key_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+              "expires_at": { "type": "string", "format": "date-time" }
+            }
+          },
+          "journal": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["available", "value"],
+                "properties": {
+                  "available": { "type": "boolean", "enum": [true] },
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["writable", "audit_tier", "last_seq", "live_records", "state_share"],
+                    "properties": {
+                      "writable": { "type": "boolean" },
+                      "audit_tier": { "type": "string", "enum": ["normal", "warn", "mutation_floor", "recovery_floor", "unknown"] },
+                      "last_seq": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+                      "live_records": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+                      "state_share": {
+                        "type": ["object", "null"],
+                        "additionalProperties": false,
+                        "required": ["used_bytes", "budget_bytes"],
+                        "properties": {
+                          "used_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+                          "budget_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "identity": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["available", "value"],
+                "properties": {
+                  "available": { "type": "boolean", "enum": [true] },
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["node_id", "mode", "development_epoch"],
+                    "properties": {
+                      "node_id": { "type": "string" },
+                      "mode": { "type": "string", "enum": ["production", "entering_development", "development", "disabling", "production_ineligible"] },
+                      "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+                    }
+                  }
+                }
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "floors": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["available", "value"],
+                "properties": {
+                  "available": { "type": "boolean", "enum": [true] },
+                  "value": {
+                    "type": "object",
+                    "description": "The 0x8013 IdentityFloors values (SEAM-13 §3.3); mk_fingerprint is the SEAM-13 §3.5 digest, never the key",
+                    "additionalProperties": false,
+                    "required": ["node_id", "cluster_id", "key_epoch", "mk_fingerprint", "development_epoch", "mode", "trust_bundle_generation", "revocation_feed_generation", "role_admission"],
+                    "properties": {
+                      "node_id": { "type": "string" },
+                      "cluster_id": { "type": ["string", "null"] },
+                      "key_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+                      "mk_fingerprint": { "type": "string" },
+                      "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+                      "mode": { "type": "string", "enum": ["production", "entering_development", "development", "disabling", "production_ineligible"] },
+                      "trust_bundle_generation": { "type": ["string", "null"], "pattern": "^[1-9][0-9]*$" },
+                      "revocation_feed_generation": { "type": ["string", "null"], "pattern": "^[1-9][0-9]*$" },
+                      "role_admission": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["role_code", "generation"],
+                          "properties": {
+                            "role_code": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                            "generation": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "providers": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["available", "value"],
+                "properties": {
+                  "available": { "type": "boolean", "enum": [true] },
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["providers", "installations"],
+                    "properties": {
+                      "providers": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["name", "release", "state"],
+                          "properties": {
+                            "name": { "type": "string", "description": "the SEAM-19 §3.2 service name, nv-stx-provider@<instance>" },
+                            "release": { "type": ["string", "null"], "description": "the artifact digest of the instance's latest installation record; null while it has none" },
+                            "state": { "type": "string", "enum": ["running", "unavailable", "not_installed"] }
+                          }
+                        }
+                      },
+                      "installations": {
+                        "type": "array",
+                        "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["installation_id", "instance", "artifact_digest", "generation", "state", "dep_code"],
+                          "properties": {
+                            "installation_id": { "type": "string" },
+                            "instance": { "type": "string", "description": "a SEAM-19 HOSTABLE_PROVIDERS instance" },
+                            "artifact_digest": { "type": "string" },
+                            "generation": { "type": "string", "description": "a decimal string" },
+                            "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+                            "dep_code": { "type": ["string", "null"], "description": "the registered code of a failed installation; null otherwise" }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "pending_operations": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["available", "value"],
+                "properties": {
+                  "available": { "type": "boolean", "enum": [true] },
+                  "value": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["operations", "corrupt_operations", "corrupt_count", "core_upgrade"],
+                    "properties": {
+                      "operations": { "type": "array", "items": { "$ref": "#/components/schemas/RecoveryPendingOperation" } },
+                      "corrupt_operations": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["id", "corrupt"],
+                          "properties": {
+                            "id": { "type": "string" },
+                            "corrupt": { "type": "boolean", "enum": [true] }
+                          }
+                        }
+                      },
+                      "corrupt_count": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+                      "core_upgrade": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["available", "value"],
+                            "properties": {
+                              "available": { "type": "boolean", "enum": [true] },
+                              "value": { "$ref": "#/components/schemas/RecoveryPendingOperation" }
+                            }
+                          },
+                          { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "last_admission": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["available", "value"],
+                "properties": {
+                  "available": { "type": "boolean", "enum": [true] },
+                  "value": { "type": "object", "additionalProperties": false, "properties": {}, "description": "no admission record exists in this build; the members arrive with the agent's admission source" }
+                }
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          }
+        }
+      },
       "ClaimRequest": {
         "type": "object",
         "additionalProperties": false,

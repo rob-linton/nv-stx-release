@@ -1012,7 +1012,7 @@
       "method": "GET",
       "path_template": "/v1/recovery/evidence",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.evidence.get" },
       "roles": [],
       "body": { "kind": "none" },
@@ -1024,10 +1024,11 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "response_schema": "RecoveryEvidence",
       "openapi": {
-        "summary": "Recovery evidence (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 200, "description": "The evidence" },
-        "problems": [401, 501]
+        "summary": "Journal state, identity, floors, provider and install states, pending operations and the last admission, each read or refused on its own, for a recovery session on agent.recovery.local (SEAM-17 §3.19)",
+        "success": { "status": 200, "description": "The recovery evidence" },
+        "problems": [400, 401, 403, 421, 503]
       }
     },
     {

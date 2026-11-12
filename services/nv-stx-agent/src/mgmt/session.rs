@@ -548,12 +548,26 @@ async fn route<S: AsyncRead + Unpin>(
         // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again; a
         // session whose account is no longer active (disabled, S0.7 WP-M0-07 task 7) is its own 403: as a 401 it had
         // no rendering, and the connection closed with no answer
-        Err(code)
-            if code == auz::AUZ_DEPENDENCY_UNAVAILABLE || code == auz::AUZ_PRINCIPAL_INACTIVE =>
-        {
-            return Answer::Refused(Refusal::problem(code));
+        Err(code) => {
+            // SEAM-14 INV-AUZ-13: a Recovery row exists only for the recovery session, so any credential that fails here
+            // on one is the wrong credential, 401 with its problem body, never an empty answer (an nvx1a_ whose
+            // principal holds no account would otherwise render AUZ_PRINCIPAL_INACTIVE). A failed store read stays the
+            // dependency's 503. Route-local until the general refusal rule after #1499 lands; remove it then.
+            let path = head
+                .target
+                .split_once('?')
+                .map_or(head.target.as_str(), |(p, _)| p);
+            if code != auz::AUZ_DEPENDENCY_UNAVAILABLE
+                && route::resolve(&head.method, path)
+                    .is_some_and(|(row, _)| matches!(row.class, RouteClass::Recovery { .. }))
+            {
+                return Answer::Unauthenticated(auz::AUZ_TOKEN_INVALID);
+            }
+            if code == auz::AUZ_DEPENDENCY_UNAVAILABLE || code == auz::AUZ_PRINCIPAL_INACTIVE {
+                return Answer::Refused(Refusal::problem(code));
+            }
+            return Answer::Unauthenticated(code);
         }
-        Err(code) => return Answer::Unauthenticated(code),
     };
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
@@ -1035,7 +1049,7 @@ fn node_services(
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider
 /// entry's state taken from its own supervisor (CP-023's and CP-006's sessions, CP-020's management session;
 /// `not_installed` when node.toml does not host it).
-fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
+pub(crate) fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
     let mut services = node::empty_host_services();
     // SEAM-17 INV-MGT-06: one provider down fails only its entry; each entry reads only its own supervisor
     for (service, status) in [
