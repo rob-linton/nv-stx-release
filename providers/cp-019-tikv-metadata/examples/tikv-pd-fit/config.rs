@@ -56,6 +56,16 @@ pub(crate) fn grpc_floor(cores: usize) -> u32 {
     u32::try_from(cores / 8).unwrap_or(u32::MAX).clamp(5, 16)
 }
 
+/// S6.28 [PROPOSED]: the least `storage.scheduler-worker-pool-size` a store on `cores` CPUs should run: one scheduler
+/// thread per 16 cores, within 4..=16. It is the one rule the T1 bed renders too (`local_meta.scheduler_pool`), so a bed
+/// config never trips this warning. Measured (nv-stx5, arm64 64 vCPU, gRPC 8, load split off, #2012's A/B arm S): 2
+/// threads ran at 1.67 of 2 cores under 64 KiB PUT c32; 4 (this rule at 64) gave +3.6 % obj/s with the pool at 1.97
+/// cores. The 8-core card gets the floor 4, which awaits its own card cell.
+#[must_use]
+pub(crate) fn sched_floor(cores: usize) -> u32 {
+    u32::try_from(cores / 16).unwrap_or(u32::MAX).clamp(4, 16)
+}
+
 /// The CPUs this process may run on (`nr_cpus=8` on the card); 2 when the host does not say.
 pub(crate) fn host_cores() -> usize {
     std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get)
@@ -80,6 +90,7 @@ fn value_of<'a>(toml_text: &'a str, table: &str, key: &str) -> Option<&'a str> {
 /// S6.28 step 1: what a TiKV configuration for a store on `cores` CPUs, in a deployment of `stores` TiKV stores, leaves
 /// slow (warnings, never a refusal: the operator qualifies the values, SEAM-03 §8):
 /// - `server.grpc-concurrency` unset (TiKV's own default) or below [`grpc_floor`];
+/// - `storage.scheduler-worker-pool-size` unset (TiKV's own default) or below [`sched_floor`];
 /// - with one store, load-based region splitting left on: it moves load between stores, so with one it only splits a
 ///   PUT's write set across regions (nv-stx8: 9 load splits in a minute of PUT c32, 1PC 99 % → 0 %). Off means
 ///   `[split]` `qps-threshold` ≥ 1e8, `byte-threshold` ≥ 1e11 and `region-cpu-overload-threshold-ratio` ≥ 1.0.
@@ -95,6 +106,17 @@ pub(crate) fn tuning_warnings(tikv_text: &str, cores: usize, stores: usize) -> V
         )),
         _ => out.push(format!(
             "server.grpc-concurrency is not set as a number; set at least {floor} for {cores} cores"
+        )),
+    }
+    let sched = sched_floor(cores);
+    match value_of(tikv_text, "storage", "scheduler-worker-pool-size").map(str::parse::<u32>) {
+        Some(Ok(n)) if n >= sched => {}
+        Some(Ok(n)) => out.push(format!(
+            "storage.scheduler-worker-pool-size = {n} is below {sched} for {cores} cores: PUT prewrites and commits \
+             queue on the scheduler threads"
+        )),
+        _ => out.push(format!(
+            "storage.scheduler-worker-pool-size is not set as a number; set at least {sched} for {cores} cores"
         )),
     }
     let at_least = |key: &str, min: f64| {
@@ -119,7 +141,8 @@ impl FitConfig {
         Self::starting_on(data_root, host_cores())
     }
 
-    /// [`FitConfig::starting`] for a host of `cores` CPUs (the gRPC threads follow [`grpc_floor`]).
+    /// [`FitConfig::starting`] for a host of `cores` CPUs (the gRPC threads follow [`grpc_floor`], the scheduler
+    /// threads [`sched_floor`]).
     pub(crate) fn starting_on(data_root: &str, cores: usize) -> Self {
         Self {
             data_root: data_root.trim_end_matches('/').to_string(),
@@ -135,7 +158,7 @@ impl FitConfig {
             end_point_memory_quota: "256MiB".into(),
             grpc_concurrency: grpc_floor(cores),
             readpool_max_threads: 4,
-            scheduler_pool: 2,
+            scheduler_pool: sched_floor(cores),
             max_open_files: 4096,
             max_total_wal: "1GiB".into(),
             pd_quota_backend: "8GiB".into(),
@@ -520,22 +543,71 @@ mod tests {
             w.iter().any(|w| w.contains("load-based region split")),
             "{w:?}"
         );
+        // gRPC threads and scheduler threads both unset: both named
         let unset = tuning_warnings("[server]\naddr = \"x\"\n", 8, 3);
-        assert_eq!(unset.len(), 1, "{unset:?}");
-        assert!(unset[0].contains("not set"), "{unset:?}");
-        let off = "[server]\ngrpc-concurrency = 8\n\n[split]\nqps-threshold = 100000000\n\
-                   byte-threshold = 107374182400\nregion-cpu-overload-threshold-ratio = 1.0\n";
+        assert_eq!(unset.len(), 2, "{unset:?}");
+        assert!(unset.iter().all(|w| w.contains("not set")), "{unset:?}");
+        let off = "[server]\ngrpc-concurrency = 8\n\n[storage]\nscheduler-worker-pool-size = 4\n\n[split]\n\
+                   qps-threshold = 100000000\nbyte-threshold = 107374182400\n\
+                   region-cpu-overload-threshold-ratio = 1.0\n";
         assert!(tuning_warnings(off, 16, 1).is_empty());
         // a threshold left at TiKV's value keeps load split on
         let partly = off.replace("qps-threshold = 100000000", "qps-threshold = 3000");
         assert_eq!(tuning_warnings(&partly, 16, 1).len(), 1);
         // more than one store: load split spreads load between stores, so it is not named
         assert!(tuning_warnings(&partly, 16, 3).is_empty());
-        // the same key in another table does not count
+        // the same key in another table does not count (gRPC and scheduler both unset)
         assert_eq!(
             tuning_warnings("[readpool]\ngrpc-concurrency = 8\n", 16, 3).len(),
-            1
+            2
         );
+    }
+
+    /// The scheduler floor is the T1 bed's rule (one thread per 16 cores, within 4..=16): 4 on the 8-core card and on the
+    /// 64 vCPU host measured (#2012's arm S, +3.6 % over 2). The sweep 4..=192 shows the bed's rendered line never trips
+    /// this check's scheduler warning; the old literal 2 does on every host.
+    #[test]
+    fn the_rendered_scheduler_threads_follow_the_cores() {
+        for (cores, floor) in [
+            (1, 4),
+            (8, 4),
+            (64, 4),
+            (80, 5),
+            (128, 8),
+            (256, 16),
+            (512, 16),
+        ] {
+            assert_eq!(sched_floor(cores), floor, "{cores} cores");
+            let c = FitConfig::starting_on("/r", cores);
+            assert!(
+                c.render_tikv()
+                    .contains(&format!("scheduler-worker-pool-size = {floor}\n")),
+                "{cores} cores"
+            );
+            assert!(
+                tuning_warnings(&c.render_tikv(), cores, 1)
+                    .iter()
+                    .all(|w| !w.contains("scheduler")),
+                "{cores} cores"
+            );
+        }
+        for cpus in 4..=192_usize {
+            // local_meta.scheduler_pool: max(4, min(16, cpus // 16))
+            let bed = (cpus / 16).clamp(4, 16);
+            let line = format!("[storage]\nscheduler-worker-pool-size = {bed}\n");
+            assert!(
+                tuning_warnings(&line, cpus, 1)
+                    .iter()
+                    .all(|w| !w.contains("scheduler")),
+                "the bed's {bed} on {cpus} CPUs warns"
+            );
+            let old = tuning_warnings("[storage]\nscheduler-worker-pool-size = 2\n", cpus, 1);
+            assert!(
+                old.iter()
+                    .any(|w| w.contains("scheduler-worker-pool-size = 2 is below")),
+                "{cpus} CPUs: {old:?}"
+            );
+        }
     }
 
     #[test]
