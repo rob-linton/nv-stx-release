@@ -145,7 +145,7 @@ pub(crate) struct DeployFlags<'a> {
 const DESIRED: [&str; 2] = ["enabled", "disabled"];
 
 /// An instance name: `[a-z][a-z0-9-]{0,63}`, the card's `target_instance` shape (`InstallationCreate::check`).
-fn instance(s: &str) -> Result<String, String> {
+pub(crate) fn instance(s: &str) -> Result<String, String> {
     let b = s.as_bytes();
     let ok = b.len() <= 64
         && b.first().is_some_and(u8::is_ascii_lowercase)
@@ -255,7 +255,7 @@ fn deploy_action(f: &DeployFlags<'_>) -> Result<DeployAction, String> {
 
 const USAGE: &str = "console jobs serves `list`, `show <dj_…>` and `devices <dj_…>`";
 
-fn dj(s: &str) -> Result<String, String> {
+pub(crate) fn dj(s: &str) -> Result<String, String> {
     DeploymentJobId::parse_text(s)
         .ok()
         .filter(|d| d.to_text() == s)
@@ -365,7 +365,18 @@ pub(crate) fn deploy_head(
     key: &str,
     len: usize,
 ) -> Option<String> {
-    let h = head("POST", DEPLOYMENT_JOBS_PATH, host, token, None, Some(len))?;
+    keyed_post_head(DEPLOYMENT_JOBS_PATH, host, token, key, len)
+}
+
+/// A `POST path` head ([`head`]'s) with the `Idempotency-Key` (also `console profile deploy`'s, WP-D1-02 task 8).
+pub(crate) fn keyed_post_head(
+    path: &str,
+    host: &str,
+    token: Option<&str>,
+    key: &str,
+    len: usize,
+) -> Option<String> {
+    let h = head("POST", path, host, token, None, Some(len))?;
     // the key is checked (16-128 of [A-Za-z0-9._~-]), so it cannot add a header
     nv_stx_mgmt_api::package::idempotency(key).ok()?;
     let (start, end) = h.split_at(h.rfind("Connection: close\r\n")?);
