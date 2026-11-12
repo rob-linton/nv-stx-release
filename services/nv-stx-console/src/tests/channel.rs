@@ -2737,6 +2737,12 @@ fn dev_session_start_is_refused_on_each_code_and_allowed_when_all_pass() {
     use nv_stx_types::id::{DevSessionId, PrincipalId};
     rt().block_on(async {
         let b = bed("chan-dev-start").await;
+        // the card answers no PING between its HELLO and the starts that need its live session: only the start checks
+        // are under test, never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms on a
+        // loaded builder and the start found no live session (504 CON_CHANNEL_DISCONNECTED: 103 of 200 runs on a
+        // shared 64-bed runtime, 12 November 2026; the same window as the delegation re-check's, #1979). R-C7 keeps
+        // its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x48, g);
         delegate_dev(&b.console, &card.node);
@@ -2864,6 +2870,11 @@ fn dev_session_fence_invalidates_on_an_epoch_change_and_keeps_the_session_on_the
     use nv_stx_telemetry::audit::proto::audit_details::Details;
     rt().block_on(async {
         let b = bed("chan-dev-fence").await;
+        // the card answers no PING between its HELLO and the starts and views that need its live session: only the
+        // epoch fence is under test, never R-C7's silence. At `HB_MS` the console closed the silent card after
+        // 3 x 60 ms on a loaded builder (504 CON_CHANNEL_DISCONNECTED: 45 of 200 runs on a shared 64-bed runtime,
+        // 12 November 2026; the same window as the delegation re-check's, #1979). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x49, g);
         delegate_dev(&b.console, &card.node);
