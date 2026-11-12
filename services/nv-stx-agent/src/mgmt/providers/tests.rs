@@ -2207,26 +2207,53 @@ type SeenLog = Arc<Mutex<Vec<(Seen, Instant)>>>;
 
 /// A stub CP-023 at the bed's `nvpv.sock`: each session sends a `HELLO` hand-encoded with CP-023's admitted digest and
 /// family ([`hello_body`]), then logs the type of every frame it reads. With `closes` it ends the session when it reads
-/// `SHUTDOWN`; otherwise it never closes, and holds the session until the host closes it. One session at a time.
+/// `SHUTDOWN`; otherwise it never closes, and holds the session until the host closes it. One session at a time. The
+/// `grace_ms` of every `SHUTDOWN` it reads is kept in `graces`, decoded by hand ([`shutdown_grace_ms`]).
 struct StubSession {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    graces: Arc<Mutex<Vec<u32>>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A `SHUTDOWN` body's `grace_ms` (`channel.proto`: `uint32 grace_ms = 1`), decoded here by hand, not through prost:
+/// tag `0x08`, then a varint; an empty body is 0.
+fn shutdown_grace_ms(body: &[u8]) -> Option<u32> {
+    let Some((&0x08, rest)) = body.split_first() else {
+        return body.is_empty().then_some(0);
+    };
+    let mut v = 0u64;
+    for (i, b) in rest.iter().take(5).enumerate() {
+        v |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            return u32::try_from(v).ok();
+        }
+    }
+    None
 }
 
 impl StubSession {
     fn start(b: &Bed, closes: bool, log: &SeenLog) -> Self {
+        Self::start_at(
+            b.0.join("run").join(SOCKET),
+            hello_body(
+                &exe_digest(),
+                &[(CP023.family.0, u8::try_from(CP023.family.1).unwrap())],
+            ),
+            closes,
+            log,
+        )
+    }
+
+    /// The same stub at the socket `path`, sending `body` as its `HELLO` (S2b-2 merge review HIGH-1: CP-006's).
+    fn start_at(path: PathBuf, body: Vec<u8>, closes: bool, log: &SeenLog) -> Self {
         use nv_stx_extension_api::provider_channel::frame::{FrameType, HELLO_MAX};
         use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
-        let path = b.0.join("run").join(SOCKET);
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let (s, l) = (Arc::clone(&stop), Arc::clone(log));
-        let body = hello_body(
-            &exe_digest(),
-            &[(CP023.family.0, u8::try_from(CP023.family.1).unwrap())],
-        );
+        let graces = Arc::new(Mutex::new(Vec::new()));
+        let (s, l, g) = (Arc::clone(&stop), Arc::clone(log), Arc::clone(&graces));
         let thread = std::thread::spawn(move || {
             while !s.load(std::sync::atomic::Ordering::SeqCst) {
                 let Ok((mut c, _)) = listener.accept() else {
@@ -2239,8 +2266,13 @@ impl StubSession {
                     continue;
                 }
                 c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-                while let Ok((h, _)) = read_frame(&mut c, HELLO_MAX) {
+                while let Ok((h, frame_body)) = read_frame(&mut c, HELLO_MAX) {
                     let t = h.frame_type as u8;
+                    if t == FrameType::Shutdown as u8 {
+                        g.lock()
+                            .unwrap()
+                            .push(shutdown_grace_ms(&frame_body).unwrap_or(u32::MAX));
+                    }
                     l.lock().unwrap().push((Seen::Frame(t), Instant::now()));
                     if closes && t == FrameType::Shutdown as u8 {
                         break;
@@ -2251,6 +2283,7 @@ impl StubSession {
         Self {
             path,
             stop,
+            graces,
             thread: Some(thread),
         }
     }
@@ -2486,9 +2519,14 @@ impl StubSession {
 
 /// A stopper that logs the seq it was asked into `log` and answers executed.
 fn seen_stopper(log: &SeenLog) -> Stopper {
+    seen_stopper_of(log, "cp-023")
+}
+
+/// [`seen_stopper`] for `want`, the only instance it may be asked to stop.
+fn seen_stopper_of(log: &SeenLog, want: &'static str) -> Stopper {
     let l = Arc::clone(log);
     Arc::new(move |instance: HostedInstance, seq: u64| {
-        assert_eq!(instance.as_str(), "cp-023");
+        assert_eq!(instance.as_str(), want);
         l.lock().unwrap().push((Seen::Stop(seq), Instant::now()));
         true
     })
@@ -2653,6 +2691,177 @@ fn a_cancel_revoke_stops_at_once_without_shutdown() {
     );
     assert_eq!(stops_in(&log), [9]);
     assert_eq!(set.pending_revoke("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+}
+
+// S2b-2 merge review HIGH-1: the export loop holds the session, so a revoke's or removal's quiesce could lose it to the
+// supervisor thread's own stopped branch. [`QuiesceRace`] forces that losing order: quiesce sets its flags and waits,
+// the supervisor runs its branch first, and only then does quiesce take the session.
+
+/// A provider set whose CP-006 supervisor serves the export loop (an [`ExportContext`] over an empty store, so no
+/// `CONFIG_APPLY`) to a [`StubSession`] sending CP-006's `HELLO` at its socket, never closing; CP-006 runs from its
+/// active record at seq 4, with `grace` and a stopper that logs CP-006's Stops (no ticker). [`QuiesceRace`] is armed
+/// on its supervisor once it is running. The set, the journal's frames, the journal, the race and the stub.
+#[allow(clippy::type_complexity)] // the test's five handles
+fn cp006_exporting_from_seq_4(
+    b: &Bed,
+    grace: Duration,
+    log: &SeenLog,
+) -> (
+    ProviderSet,
+    Arc<Mutex<Frames>>,
+    Arc<Mutex<dyn Journal>>,
+    Arc<QuiesceRace>,
+    StubSession,
+) {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let stub = StubSession::start_at(
+        b.0.join("run").join(CP006.socket),
+        hello_body(&exe006_digest(), &[(CP006_FAMILY, 1)]),
+        false,
+        log,
+    );
+    let jdir = b.0.join("journal");
+    std::fs::create_dir_all(&jdir).unwrap();
+    let obs_journal: Arc<Mutex<dyn crate::bootstrap_store::Journal>> = Arc::new(Mutex::new(
+        crate::journal::store::Store::open_settled(&jdir, [0x06; 16]).unwrap(),
+    ));
+    let ctx = Arc::new(ExportContext {
+        observability: Arc::new(ObservabilityHost::open(obs_journal, 1_762_400_000_000).unwrap()),
+        metrics: Arc::new(FixedMemory),
+        status: ExportStatus::default(),
+        producer_instance: 0x0123_4567_89ab_cdef,
+        service_instance_id: "node-under-test".to_owned(),
+    });
+    let (dir, uid) = (b.0.clone(), own_uid(b));
+    let set = ProviderSet::new(
+        Providers { hosted: Vec::new() },
+        Box::new(move |spec| fast_at(&dir, uid, spec).with_export(Some(Arc::clone(&ctx)))),
+    )
+    .with_restart_timing(Duration::from_millis(300), Duration::from_millis(10))
+    .with_drain_grace(grace);
+    set.set_stopper(seen_stopper_of(log, "cp-006"));
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![install_frame(4, "cp-006", Active, 1)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    set.reconcile(&journal);
+    let [_, _, s06] = set.statuses();
+    assert!(
+        wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
+        "harness: the stub's CP-006 HELLO is admitted"
+    );
+    let race = Arc::new(QuiesceRace::default());
+    assert!(
+        set.arm_quiesce_race("cp-006", &race),
+        "harness: the race is armed"
+    );
+    (set, frames, journal, race, stub)
+}
+
+/// Both hold points were reached, each on the other side's signal: the losing order really ran.
+const RACED: RaceState = RaceState {
+    flags_set: true,
+    supervisor_ran: true,
+    expired: false,
+};
+
+/// S2b-2 merge review HIGH-1, drain: CP-006 runs the export loop; its revoke, then (a fresh bed) its removal, at seq 9
+/// with teardown `drain` and a 2 s grace, while the supervisor thread runs its stopped branch before the drain's
+/// quiesce takes the session ([`QuiesceRace`]). ALLOW: the stub reads exactly one `SHUTDOWN`, carrying the drain's
+/// grace (2000 ms, decoded by hand; the supervisor's own is 1000), and the Stop bound to seq 9 comes no sooner than the
+/// grace after it; the removal's operation is told `Stopped { forced: true }` (the provider never closed), never the
+/// "no live session" stop (`forced: false`). DENY: no second Stop.
+#[test]
+fn a_drain_of_the_exporting_cp006_keeps_its_grace_when_the_supervisor_runs_first() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Revoked};
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let grace = Duration::from_secs(2);
+    for removal in [false, true] {
+        let b = bed("drain06");
+        let log: SeenLog = Arc::default();
+        let (set, frames, journal, race, stub) = cp006_exporting_from_seq_4(&b, grace, &log);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if removal {
+            frames.lock().unwrap().0.push(record_frame(
+                9,
+                &removal_of(&install_record(0x17, 1, "cp-006", Active)),
+            ));
+            let on_end: OnTeardownEnd = Box::new(move |end| {
+                let _ = tx.send(end);
+            });
+            set.note_removal("cp-006", 9, Teardown::Drain, Some(on_end));
+        } else {
+            frames
+                .lock()
+                .unwrap()
+                .0
+                .push(install_frame(9, "cp-006", Revoked, 1));
+            set.note_revoke("cp-006", 9, Teardown::Drain);
+        }
+        set.reconcile(&journal);
+        let stop = seen_at(&log, Seen::Stop(9), grace + Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("removal {removal}: no Stop: {:?}", log.lock().unwrap()));
+        assert_eq!(race.state(), RACED, "removal {removal}: harness");
+        assert_eq!(
+            *stub.graces.lock().unwrap(),
+            [2000],
+            "removal {removal}: one SHUTDOWN, with the drain's grace"
+        );
+        let sd = seen_at(&log, Seen::Frame(FrameType::Shutdown as u8), Duration::ZERO)
+            .unwrap_or_else(|| panic!("removal {removal}: no SHUTDOWN: {:?}", log.lock().unwrap()));
+        assert!(
+            stop.duration_since(sd) >= grace.saturating_sub(Duration::from_millis(50)),
+            "removal {removal}: the Stop came {:?} after SHUTDOWN, inside the {grace:?} grace",
+            stop.duration_since(sd)
+        );
+        if removal {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(10)),
+                Ok(TeardownEnd::Stopped { forced: true }),
+                "the removal reports the drain's outcome"
+            );
+        }
+        assert_eq!(stops_in(&log), [9], "removal {removal}");
+        set.stop_all();
+        stub.finish();
+    }
+}
+
+/// S2b-2 merge review HIGH-1, cancel: CP-006 runs the export loop; its revoke at seq 9 with mode `cancel`, while the
+/// supervisor thread runs its stopped branch before the cancel's quiesce takes the session ([`QuiesceRace`]). DENY: the
+/// stub reads no `SHUTDOWN` at all (a cancel never sends one, and the supervisor leaves the session to it). ALLOW: the
+/// Stop bound to seq 9 is queued, once.
+#[test]
+fn a_cancel_of_the_exporting_cp006_sends_no_shutdown_when_the_supervisor_runs_first() {
+    use nv_stx_config::installation_record::InstallationState::Revoked;
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let b = bed("cancel06");
+    let log: SeenLog = Arc::default();
+    let (set, frames, journal, race, stub) =
+        cp006_exporting_from_seq_4(&b, Duration::from_secs(4), &log);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-006", Revoked, 1));
+    set.note_revoke("cp-006", 9, Teardown::Cancel);
+    set.reconcile(&journal);
+    seen_at(&log, Seen::Stop(9), Duration::from_secs(10))
+        .unwrap_or_else(|| panic!("no Stop: {:?}", log.lock().unwrap()));
+    assert_eq!(race.state(), RACED, "harness");
+    assert_eq!(
+        (
+            stub.graces.lock().unwrap().clone(),
+            seen_at(&log, Seen::Frame(FrameType::Shutdown as u8), Duration::ZERO)
+        ),
+        (Vec::new(), None),
+        "a cancel sends no SHUTDOWN: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(stops_in(&log), [9]);
     set.stop_all();
     stub.finish();
 }

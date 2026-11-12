@@ -406,9 +406,81 @@ struct Control {
     session: Mutex<Option<HostSession>>,
     /// Set by [`Self::quiesce`]: the supervisor no longer owns the instance's status (a newer supervisor may).
     detached: AtomicBool,
+    /// A test's hold points ([`QuiesceRace`]); unset, they do nothing.
+    #[cfg(test)]
+    race: OnceLock<Arc<QuiesceRace>>,
+}
+
+/// A test's hold points forcing the losing order of S2b-2 merge review HIGH-1, a revoke's [`Control::quiesce`] against
+/// the supervisor thread after the CP-006 export loop: quiesce sets its flags, then waits; the supervisor, held just
+/// after the loop returned until those flags are set, runs its stopped branch first; only then does quiesce take the
+/// session. Each wait is bounded ([`Self::BOUND`]) as a safety net, and an expired bound is recorded.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct QuiesceRace {
+    state: Mutex<RaceState>,
+    moved: Condvar,
+}
+
+/// Which hold points of a [`QuiesceRace`] were reached, and whether a bound expired.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RaceState {
+    /// `quiesce` set `detached` and `stopped` and is about to take the session.
+    pub(crate) flags_set: bool,
+    /// The supervisor thread ran its stopped branch after the export loop.
+    pub(crate) supervisor_ran: bool,
+    /// A wait ended on its bound, not on the other side.
+    pub(crate) expired: bool,
+}
+
+#[cfg(test)]
+impl QuiesceRace {
+    const BOUND: Duration = Duration::from_secs(10);
+
+    pub(crate) fn state(&self) -> RaceState {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mark_and_wait(&self, mark: impl FnOnce(&mut RaceState), until: impl Fn(&RaceState) -> bool) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        mark(&mut g);
+        self.moved.notify_all();
+        let (mut g, t) = self
+            .moved
+            .wait_timeout_while(g, Self::BOUND, |s| !until(s))
+            .unwrap_or_else(PoisonError::into_inner);
+        if t.timed_out() {
+            g.expired = true;
+        }
+    }
 }
 
 impl Control {
+    /// [`QuiesceRace`]: `quiesce` has set its flags; it waits for the supervisor's stopped branch.
+    #[cfg(test)]
+    fn race_flags_set(&self) {
+        if let Some(r) = self.race.get() {
+            r.mark_and_wait(|s| s.flags_set = true, |s| s.supervisor_ran);
+        }
+    }
+
+    /// [`QuiesceRace`]: the export loop returned; the supervisor waits for `quiesce`'s flags.
+    #[cfg(test)]
+    fn race_supervisor_returned(&self) {
+        if let Some(r) = self.race.get() {
+            r.mark_and_wait(|_| {}, |s| s.flags_set);
+        }
+    }
+
+    /// [`QuiesceRace`]: the supervisor ran its stopped branch; `quiesce` may take the session now.
+    #[cfg(test)]
+    fn race_supervisor_ran(&self) {
+        if let Some(r) = self.race.get() {
+            r.mark_and_wait(|s| s.supervisor_ran = true, |_| true);
+        }
+    }
+
     fn detached(&self) -> bool {
         self.detached.load(Ordering::SeqCst)
     }
@@ -439,6 +511,8 @@ impl Control {
         self.detached.store(true, Ordering::SeqCst);
         *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.wake.notify_all();
+        #[cfg(test)]
+        self.race_flags_set();
         self.take_session()
     }
 
@@ -1012,6 +1086,19 @@ impl ProviderSet {
     pub(crate) fn with_drain_grace(mut self, grace: Duration) -> Self {
         self.drain_grace = grace;
         self
+    }
+
+    /// Arms `race`'s hold points on `instance`'s running supervisor ([`QuiesceRace`]); false when none runs or one was
+    /// armed already.
+    #[cfg(test)]
+    pub(crate) fn arm_quiesce_race(&self, instance: &str, race: &Arc<QuiesceRace>) -> bool {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        HOSTED
+            .iter()
+            .zip(running.iter())
+            .find(|(s, _)| s.instance == instance)
+            .and_then(|(_, slot)| slot.as_ref())
+            .is_some_and(|sup| sup.control.race.set(Arc::clone(race)).is_ok())
     }
 
     /// The revoke mode held for `instance`, with its record's seq (S2.2 M3; a test's view of the bounded map).
@@ -1676,6 +1763,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                     }
                     None => liveness(watch),
                 };
+                #[cfg(test)]
+                control.race_supervisor_returned();
                 // S2.2 M3: a revoke's drain or cancel set the status already, and a newer supervisor may own it now
                 if !control.detached() {
                     status.set_down();
@@ -1688,6 +1777,8 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                     if !control.detached() {
                         control.shutdown_held();
                     }
+                    #[cfg(test)]
+                    control.race_supervisor_ran();
                     break;
                 }
                 drop(control.take_session());
