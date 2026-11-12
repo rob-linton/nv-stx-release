@@ -380,8 +380,8 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
         .map_err(|e| config_refused(&e))?;
     #[cfg(not(feature = "provider-cp-021"))]
     let _ = bundle;
-    // E4b: a product start dials its one storage target
-    let targets = vec![session::Inputs::product(cfg, anchors, storage_uid)];
+    // S5.6: a product start dials every storage target (`storage_targets`; absent, the one registry socket)
+    let targets = session::Inputs::product_targets(cfg, &anchors, storage_uid);
     let listener = listener_inputs(serve::Inputs::endpoint(
         cfg,
         id.admission_ref.service.node,
