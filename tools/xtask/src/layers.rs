@@ -7535,6 +7535,49 @@ mod tests {
         );
     }
 
+    /// CT-WS-12 on the scaffolded CP-008 (WP-D2-01 task 2: `plugins/cp-008-derived-output` is the `async-worker`
+    /// template's render, held byte for byte by nv-stx-plugin's tests). ALLOW: the real package, loaded with the
+    /// nested `plugins/` workspace, passes the purity gate and the whole check() finds nothing about it. DENY: the
+    /// same package with an internal import (the normal path edge to nv-stx-kernel that `use nv_stx_kernel::…`
+    /// needs, and a build edge to nv-stx-types) is refused, each by its kind.
+    #[test]
+    fn ct_ws_12_the_scaffolded_cp008_is_pure_and_an_internal_import_is_refused() {
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let name = "nv-stx-cp-008-derived-output";
+        let p = real
+            .pkgs
+            .get(name)
+            .expect("harness: the nested plugins/ workspace is loaded");
+        let sdk = p
+            .deps
+            .iter()
+            .find(|d| d.name == "nv-stx-plugin-sdk")
+            .expect("harness: CP-008 depends on the SDK")
+            .clone();
+        let f = check_plugin_purity(&real, p);
+        assert!(f.ok(), "ALLOW: {f:?}");
+        let all = check(&real, &layers());
+        assert!(
+            !all.has(name),
+            "the real tree's check() names CP-008: {all:?}"
+        );
+        for (dep, kind) in [
+            ("nv-stx-kernel", DepKind::Normal),
+            ("nv-stx-types", DepKind::Build),
+        ] {
+            let mut bad = p.clone();
+            let mut d = sdk.clone();
+            d.name = dep.to_owned();
+            d.kind = kind;
+            bad.deps.push(d);
+            let f = check_plugin_purity(&real, &bad);
+            assert!(
+                f.has(&format!("plugin {name} depends on {dep} ({kind:?} edge)")),
+                "DENY {dep}: {f:?}"
+            );
+        }
+    }
+
     #[test]
     fn ct_ws_23_mint_feature_grants() {
         let l = layers();
