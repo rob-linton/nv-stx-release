@@ -1862,6 +1862,32 @@ mod job_lease {
         assert_eq!(acked(&mem, &c), 1);
     }
 
+    /// Review H1: a job port's page settles one event, so each job's lease steps run under a fresh page scope; two
+    /// events are still both delivered in one pass, in order, each as its own job.
+    #[test]
+    fn a_job_port_delivers_each_event_under_its_own_page() {
+        static NOW: AtomicU64 = AtomicU64::new(205_000_000);
+        fn now() -> u64 {
+            NOW.load(Ordering::SeqCst)
+        }
+        let (mem, c) = (Arc::new(Mem::default()), ctx());
+        one_event(&mem);
+        emitted(
+            &mem,
+            P,
+            2,
+            EventClass::ObjectCommitted,
+            committed(b"k2", 0x22, 7).encode().unwrap(),
+        );
+        let (f, s) = feed(now);
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&*mem));
+        assert_eq!((run.delivered, run.retried), (2, 0));
+        assert_eq!(*s.calls.lock().unwrap(), 2);
+        assert_eq!(f.jobs.as_ref().unwrap().enqueued.lock().unwrap().len(), 2);
+        assert_eq!(acked(&mem, &c), 2);
+    }
+
     /// DENY: the job is cancelled (fence + 1) while its worker runs: the worker's next heartbeat and checkpoint answer
     /// `EXT_LEASE_FENCED` from the coordinator's record and write nothing; the worker still acknowledges, and the feed's
     /// own checkpoint and finish are refused by the same record, so nothing is written and the cancel is the job's

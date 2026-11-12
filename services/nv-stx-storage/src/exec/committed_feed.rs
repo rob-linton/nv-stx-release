@@ -95,6 +95,10 @@ pub(crate) const FEED_TICK: Duration = Duration::from_millis(200);
 pub(crate) const CONSUMER: &str = "dev-gate/object.committed";
 /// One step's metadata deadline.
 const STEP_DEADLINE: Duration = Duration::from_secs(10);
+/// (S3.4, review H1) What a page of a port that delivers jobs ([`Deliver::takes_job`]) adds to [`STEP_DEADLINE`]: one job
+/// delivery, during which every heartbeat and checkpoint of its worker runs under the page's scope. Such a page delivers
+/// one event, so each job gets a fresh scope. At least the longest such delivery (`WorkerDeliver::DEADLINE`).
+const JOB_PAGE_EXTRA: Duration = Duration::from_secs(60);
 /// The most namespaces the feed tracks.
 const NAMESPACES_CAP: usize = 1_024;
 const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
@@ -638,7 +642,14 @@ impl CommittedFeed {
     /// The scope of one page of a namespace under `auth`: a live context's maintenance scope, or under a grant the
     /// `FeedDelivery` scope of this page's own revalidation against a fresh live view (ruling condition 1).
     async fn page_scope(&self, auth: &FeedAuthority) -> PageScope {
-        let deadline = Deadline::after(Instant::now(), STEP_DEADLINE);
+        // S3.4 (review H1): a job's lease steps run under this scope while its worker runs, so a job port's page gets one
+        // delivery's time more
+        let budget = if self.deliver.takes_job() {
+            STEP_DEADLINE + JOB_PAGE_EXTRA
+        } else {
+            STEP_DEADLINE
+        };
+        let deadline = Deadline::after(Instant::now(), budget);
         match auth {
             FeedAuthority::Live { ctx, bucket } => PageScope::Ready(
                 Box::new(MetadataScope::for_maintenance(ctx, deadline)),
@@ -1495,6 +1506,7 @@ impl CommittedFeed {
         // (INV-MD-31), so stopping at `order` consumes everything before it, other classes included
         let mut last = through;
         let mut stopped = None;
+        let mut one_job = false;
         for (i, (order, ev)) in events.iter().enumerate() {
             let Some((plan, ev)) = ev else { continue };
             match self
@@ -1506,12 +1518,21 @@ impl CommittedFeed {
                     run.recorded = run.recorded.saturating_add(1);
                     self.note_recorded(ns);
                 }
-                Settled::Skipped => run.skipped = run.skipped.saturating_add(1),
+                Settled::Skipped => {
+                    run.skipped = run.skipped.saturating_add(1);
+                    continue;
+                }
                 Settled::Retry => {
                     stopped = Some(i);
                     last = order.saturating_sub(1);
                     break;
                 }
+            }
+            // S3.4 (review H1): a job port's page settles one event, so the next job runs under a fresh page scope
+            if self.deliver.takes_job() && i + 1 < events.len() {
+                last = *order;
+                one_job = true;
+                break;
             }
         }
         // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads); only
@@ -1536,7 +1557,7 @@ impl CommittedFeed {
         }
         Ok(if stopped.is_some() {
             Drained::Stopped
-        } else if full {
+        } else if full || one_job {
             Drained::More
         } else {
             Drained::Done
@@ -1977,9 +1998,14 @@ pub(crate) struct WorkerDeliver {
     package: [u8; 32],
 }
 
+// S3.4 (review H1): a job delivery ends within its page's extra budget
+#[cfg(feature = "dev-worker")]
+const _: () = assert!(WorkerDeliver::DEADLINE.as_secs() < JOB_PAGE_EXTRA.as_secs());
+
 #[cfg(feature = "dev-worker")]
 impl WorkerDeliver {
-    /// How long one delivery may take: a job's worker heartbeats through it, so it is longer than a gate's.
+    /// How long one delivery may take: a job's worker heartbeats through it, so it is longer than a gate's. Within the
+    /// page budget a job port's page adds ([`JOB_PAGE_EXTRA`]).
     pub(crate) const DEADLINE: Duration = Duration::from_secs(30);
 
     /// A deliverer over `worker`; `None` if the catalogue lacks the hook.
