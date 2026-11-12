@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
+use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
@@ -341,12 +341,13 @@ impl Reclaimer {
     }
 
     /// One pass: consume every partition's handoffs of every namespace seen (object-io `consume_handoffs`), then sweep
-    /// each. `scope_of` is the kernel's store scope of a context (its namespace's allocation) with the given ops.
+    /// each. `scopes_of` is the kernel's (READ, RECLAIM) store scope pair of a context and capability on every pool
+    /// that holds its namespace's allocation (S6.27: one pair per pool; with one pool, at most one); each pair is swept.
     pub(crate) async fn run_once<M: MetadataAuthority, S: EncodedStore>(
         &self,
         md: &M,
         store: &S,
-        scope_of: impl Fn(&RequestContext, [u8; 16], StoreOps) -> Option<StoreScope>,
+        scopes_of: impl Fn(&RequestContext, [u8; 16]) -> Vec<(StoreScope, StoreScope)>,
     ) -> ReclaimRun {
         // P3b-2 S2: no reading, no pass (nothing is retired or unlinked); the next tick retries
         let Some(now) = self.clock.unix_ms() else {
@@ -402,38 +403,40 @@ impl Reclaimer {
                 clock: &clock,
                 grace_ms: self.delay_ms,
             });
-            let (Some(read), Some(rc)) = (
-                scope_of(&ctx, cap, StoreOps::READ),
-                scope_of(&ctx, cap, StoreOps::RECLAIM),
-            ) else {
+            let pairs = scopes_of(&ctx, cap);
+            if pairs.is_empty() {
                 tracing::warn!(
-                    "exec: a namespace seen by the reclaimer has no allocation on the open pool"
+                    "exec: a namespace seen by the reclaimer has no allocation on an open pool"
                 );
                 continue;
-            };
-            let scope = MetadataScope::for_maintenance(&ctx, deadline());
-            let plan = match plan_sweep(md, store, &scope, &read, now, self.delay_ms, orphans).await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(code = %e.code(), "exec: the reclaim sweep could not plan");
-                    continue;
-                }
-            };
-            for d in &plan {
-                // Option (A): a segment holding an answered PUT the replay did not publish keeps its bytes
-                if self.is_held(&d.segment.segment_id) {
-                    tracing::debug!(
-                        "exec: a dead-looking segment the start's replay holds is kept"
-                    );
-                    continue;
-                }
+            }
+            for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
-                match apply_sweep(md, store, &scope, &rc, d, now, self.delay_ms, orphans).await {
-                    Ok(true) => run.unlinked_segments += 1,
-                    Ok(false) => {}
+                let plan = match plan_sweep(md, store, &scope, &read, now, self.delay_ms, orphans)
+                    .await
+                {
+                    Ok(p) => p,
                     Err(e) => {
-                        tracing::warn!(code = %e.code(), "exec: a dead segment was not reclaimed")
+                        tracing::warn!(code = %e.code(), "exec: the reclaim sweep could not plan");
+                        continue;
+                    }
+                };
+                for d in &plan {
+                    // Option (A): a segment holding an answered PUT the replay did not publish keeps its bytes
+                    if self.is_held(&d.segment.segment_id) {
+                        tracing::debug!(
+                            "exec: a dead-looking segment the start's replay holds is kept"
+                        );
+                        continue;
+                    }
+                    let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                    match apply_sweep(md, store, &scope, &rc, d, now, self.delay_ms, orphans).await
+                    {
+                        Ok(true) => run.unlinked_segments += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(code = %e.code(), "exec: a dead segment was not reclaimed")
+                        }
                     }
                 }
             }

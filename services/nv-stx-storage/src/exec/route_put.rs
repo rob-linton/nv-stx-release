@@ -795,6 +795,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (SEAM-04 0.14) The kernel's RECLAIM scope over the same allocation, for an abandoned chunked PUT's stream
     /// segments; `None` keeps them for CP-017.
     pub(crate) reclaim: Option<StoreScope>,
+    /// S6.27: the stripe over the node's pools (`scope` is its home), set right after the bench hold so a held record
+    /// never stripes; `None` writes every record through `store` under `scope`.
+    pub(crate) stripe: Option<nv_stx_object_io::pipeline::put::StripePlan<'a>>,
     /// The publication port: in product `MdPublisher` over the metadata store the GET engine reads.
     pub(crate) publisher: &'a Pb,
     /// The runtime the async engine and metadata calls run on.
@@ -912,6 +915,14 @@ where
         )
     {
         put.defer_for_bench();
+    }
+    // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is a host bug, answered
+    // before any byte (fail closed, never a silent fallback to one pool)
+    if let Some(plan) = a.stripe
+        && let Err(e) = put.set_stripe(plan)
+    {
+        tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
+        return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL));
     }
     put.set_pre_publish(a.pre_publish);
     put.set_put_inspect(a.put_inspect);

@@ -122,6 +122,13 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.27 ([`DRIVE_WRITERS_KEY`]; XO, 12 November 2026): PUT records written on the per-drive writer threads and
+    /// striped over the node's pools. Only a `data-path` build accepts it (every other build: unknown key, exit 78).
+    /// OFF when absent: every PUT writes inline as before, and more than one pool is refused at load. It defaults on only
+    /// after a measured win at N=4 and no loss at N=1.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    drive_writers: bool,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
     /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
@@ -233,6 +240,10 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// the unpublished ones before serving.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
+
+/// S6.27: the key of the per-drive writer path and striping (off by default until measured).
+#[cfg(feature = "data-path")]
+pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 
 /// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
 #[cfg(feature = "data-path")]
@@ -577,6 +588,10 @@ const MAX_TIKV_CONNECTIONS: u32 = 16;
 /// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
 pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 
+/// S6.27: the key path of the bed's drive write variant, `record` or `batch` (bed builds only).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -610,6 +625,12 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_plain_pools: bool,
+    /// S6.27 bed A/B: [`BED_STRIPE_KEY`], how a PUT's records go to the drives, `record` (one job per record) or
+    /// `batch` (one job per batch, the product's way); absent is `batch`. Accepted only in a `bed-config-source`
+    /// build; every other build refuses it as an unknown key (exit 78), so the product default never depends on it.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bed_stripe: Option<String>,
     /// D36 lane fan-out: CP-014 lanes per key for small-record batches ([`SMALL_RECORD_LANES_KEY`]), every build;
     /// absent, each pool takes CP-014's default for its media class (`default_small_record_lanes`: NVMe/SSD
     /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
@@ -1035,6 +1056,9 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
+    /// S6.27: `[metadata] bed_stripe` ([`BED_STRIPE_KEY`]); `Batch` when absent, as every product build.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bed_stripe: nv_stx_object_io::pipeline::put::StripeMode,
     /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
     /// default.
     pub(crate) small_record_lanes: Option<u8>,
@@ -1071,6 +1095,9 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) drive_writers: bool,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
@@ -1413,6 +1440,13 @@ fn parse_inner(
         }
         Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
     };
+    // S6.27: the bed's record-vs-batch A/B; an unknown word is refused, never read as the default
+    #[cfg(feature = "bed-config-source")]
+    let bed_stripe = match v.metadata.bed_stripe.as_deref() {
+        None | Some("batch") => nv_stx_object_io::pipeline::put::StripeMode::Batch,
+        Some("record") => nv_stx_object_io::pipeline::put::StripeMode::Record,
+        Some(_) => return Err(field(BED_STRIPE_KEY, "must be record or batch")),
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -1586,6 +1620,8 @@ fn parse_inner(
         bed_source,
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
+        #[cfg(feature = "bed-config-source")]
+        bed_stripe,
         small_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
@@ -1607,6 +1643,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "data-path")]
+        drive_writers: v.drive_writers,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
         #[cfg(feature = "bed-config-source")]

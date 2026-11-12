@@ -3009,6 +3009,25 @@ fn mp2b_a_corrupt_complete_carrier_is_never_published_and_its_quarantine_holds_t
     assert_eq!(*md.completes.borrow(), vec![page.to_vec()]);
 }
 
+/// S6.27 (review H1 of lane nv-stx on cd3564762): a carrier on pool A whose data records sit in a segment of pool B.
+/// The segments a start holds for its unpublished carriers name both, so the orphan sweep of pool B never takes the
+/// answered PUT's bytes. Receipt-only (the pre-fix rule) leaves `[0x44; 16]` out and fails here.
+#[test]
+fn a_striped_carrier_holds_the_segments_of_its_records_on_every_pool() {
+    let (mut m, r) = meta(1, b"striped", 1, 100);
+    let mut on_b = r.locator;
+    on_b.pool_id = [0x41; 16];
+    on_b.segment_id = [0x44; 16];
+    m.records.push(nv_stx_format::object_meta::MetaRecordRef {
+        record_id: [0x45; 16],
+        locator: on_b,
+    });
+    let held = super::bench_replay::carrier_segments(&[(m, r)]);
+    assert!(held.contains(&[0x33; 16]), "the carrier's own segment");
+    assert!(held.contains(&[0x44; 16]), "its record's segment on pool B");
+    assert_eq!(held.len(), 2);
+}
+
 // ---------------------------------------------------------------- S6.28 L1: the group publication's leader and followers
 
 /// A publication port that records each group it is asked to publish (its member count) and answers `answers` in turn
