@@ -6597,15 +6597,26 @@ mod tests {
         }
     }
 
+    /// S6.29 B1: a relay plan is relayed at every length from 1 MiB up, the old 64 MiB top, one byte over it and a
+    /// ~146 MB unet3d sample included; below 1 MiB it is inline and announced.
     #[test]
     fn a_relay_plan_is_relayed_only_inside_the_size_band() {
         use nv_stx_rpc::exec::{RELAY_BAND_MAX, RELAY_BAND_MIN};
-        // in the band, both edges included: relayed
-        for n in [RELAY_BAND_MIN, RELAY_BAND_MIN + 1, RELAY_BAND_MAX] {
+        const OLD_TOP: u64 = 64 * 1024 * 1024;
+        // in the band, the lower edge included, and with no top: relayed
+        for n in [
+            RELAY_BAND_MIN,
+            RELAY_BAND_MIN + 1,
+            OLD_TOP,
+            OLD_TOP + 1,
+            146_600_628,
+            RELAY_BAND_MAX,
+        ] {
             assert_eq!(relay_band(true, n), Egress::Relay, "{n}");
         }
-        // outside it (an empty object, below, above): inline, announced as declined
-        for n in [0, RELAY_BAND_MIN - 1, RELAY_BAND_MAX + 1, u64::MAX] {
+        assert_eq!(RELAY_BAND_MAX, u64::MAX, "the band has no top");
+        // below it (an empty object, one byte short): inline, announced as declined
+        for n in [0, RELAY_BAND_MIN - 1] {
             assert_eq!(
                 relay_band(true, n),
                 Egress::Inline { declined: true },
@@ -6613,7 +6624,7 @@ mod tests {
             );
         }
         // an inline plan stays inline at any length, never announced
-        for n in [0, RELAY_BAND_MIN, RELAY_BAND_MAX + 1] {
+        for n in [0, RELAY_BAND_MIN, OLD_TOP + 1] {
             assert_eq!(
                 relay_band(false, n),
                 Egress::Inline { declined: false },
@@ -6702,6 +6713,40 @@ mod tests {
                 )
             ]
         );
+    }
+
+    /// S6.29 B1: a relayed window carries a slot reference, not its bytes, so the packet that posts a full 1 MiB slot
+    /// stays far inside the kernel-safe packet size (`acceptor::INLINE_PACKET_SAFE`) whatever the GET's length.
+    #[test]
+    fn a_relayed_full_slot_window_posts_a_packet_within_the_kernel_safe_size() {
+        use nv_stx_transport::local_ipc::relay::{RelayPool, SLOT_SIZES};
+        let slot = SLOT_SIZES[1];
+        let pool = RelayPool::create(4, slot).expect("pool");
+        let mut io = RelayIo {
+            pool,
+            events: [relay_grant(&[(0, 3, 5)])].into(),
+            posted: Vec::new(),
+        };
+        let window = vec![0x3Cu8; slot];
+        let offset = 145 * 1024 * 1024;
+        assert_eq!(
+            relay_window(
+                &mut io,
+                &mut std::collections::VecDeque::new(),
+                0,
+                offset,
+                &window,
+                7
+            ),
+            Ok(())
+        );
+        assert_eq!(io.pool.read(3, slot).as_deref(), Some(&window[..]));
+        let [posted] = io.posted.as_slice() else {
+            panic!("one post: {:?}", io.posted.len());
+        };
+        let packet = nv_stx_rpc::frame::HEADER_LEN + prost::Message::encoded_len(posted);
+        assert!(packet <= crate::acceptor::INLINE_PACKET_SAFE, "{packet} B");
+        assert!(packet < 128, "a slot reference, not the bytes: {packet} B");
     }
 
     // DENY: storage writes no slot without the grant for that very window: no grant (the stream ended), a grant for

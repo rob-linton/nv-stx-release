@@ -1306,6 +1306,130 @@ async fn preserve_a_bound_get_reads_each_window_into_its_granted_slot() {
     assert!(!big.starved());
 }
 
+/// S6.29 B1: a whole-object GET larger than the old 64 MiB band top, and one the size of a unet3d sample (~146 MB),
+/// streams through a session's four 1 MiB slots window by window: each handed-off slot is granted again (the lb's
+/// regrant), every byte arrives in order, and the digest is verified. No window needs more than its one slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_get_past_64_mib_streams_through_four_slots_byte_exact() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    const MIB: usize = 1024 * 1024;
+    // the read path's own pool admits 1 MiB records, as storage's 1 MiB slot sessions do
+    let w = world_sized(8, MIB as u64, 4);
+    let ctx = context(NS_A, BUCKET);
+    let opts = Opts {
+        record: MIB,
+        block: 65_536,
+        ..Opts::default()
+    };
+    for (key, len) in [
+        (&b"past-64"[..], 64 * MIB + 1),
+        (&b"unet3d"[..], 146_600_628),
+    ] {
+        let bytes = data(len, 9);
+        put(&w, &ctx, BUCKET, key, &bytes, &opts);
+        let slots = HostPool::with_reuse(
+            PoolConfig {
+                slots: 4,
+                slot_bytes: MIB as u64,
+                align: 64,
+            },
+            Reuse::SameNamespace,
+        )
+        .unwrap();
+        let mut s = open(&w, &ctx, &whole(key)).await.unwrap();
+        assert!(
+            s.bind_slots(slots.clone()),
+            "{len}: every record fits one slot"
+        );
+        for i in 0..4 {
+            s.grant_slot(i);
+        }
+        let (mut got, mut windows) = (Vec::with_capacity(len), 0usize);
+        while let Some(item) = s.next().await {
+            let v = item.unwrap();
+            assert!(v.view().len() <= MIB, "{len}: one slot per window");
+            got.extend_from_slice(v.view());
+            windows += 1;
+            let i = v.hand_off();
+            s.grant_slot(i);
+        }
+        assert_eq!(windows, len.div_ceil(MIB), "{len}");
+        assert!(got == bytes, "{len}: byte-exact");
+        assert_eq!(s.payload_check(), PayloadCheck::DigestVerified, "{len}");
+        drop(s);
+        assert_eq!(slots.stats().in_use, 0, "{len}: every slot released");
+    }
+}
+
+/// #1393 review M1 (S6.29 B1): a GET that ended early can leave a lease on one of the session's slots after the lb
+/// got the slots back, and the lb's grant for the next GET can name that slot. PRESERVE: the next GET's window waits
+/// for the old lease to drop and then reads byte-exact into the slot, instead of failing with a 500. DENY: a slot
+/// whose old lease never drops fails the GET after the bounded wait; the old owner keeps its slot throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_grant_of_a_slot_an_ended_get_still_holds_waits_for_its_release() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 3);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let slots = HostPool::with_reuse(
+        PoolConfig {
+            slots: 2,
+            slot_bytes: SLOT,
+            align: 64,
+        },
+        Reuse::SameNamespace,
+    )
+    .unwrap();
+    // the ended GET: its first window still holds slot 0 when the GET is gone
+    let mut ended = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(ended.bind_slots(slots.clone()));
+    ended.grant_slot(0);
+    let held = ended.next().await.unwrap().unwrap();
+    drop(ended);
+    assert_eq!(slots.stats().in_use, 1);
+    // PRESERVE: the next GET is granted slot 0 first; the old lease drops 100 ms later
+    let mut next = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(next.bind_slots(slots.clone()));
+    next.grant_slot(0);
+    next.grant_slot(1);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    let mut got = Vec::new();
+    while let Some(item) = next.next().await {
+        let v = item.expect("the window waits for the old lease, never a 500");
+        got.extend_from_slice(v.view());
+        let i = v.hand_off();
+        next.grant_slot(i);
+    }
+    release.join().unwrap();
+    assert_eq!(got, bytes);
+    drop(next);
+    assert_eq!(slots.stats().in_use, 0);
+    // DENY: an old lease that is never dropped fails the GET once the wait is spent, and keeps its slot
+    let mut ended = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(ended.bind_slots(slots.clone()));
+    ended.grant_slot(0);
+    let stuck = ended.next().await.unwrap().unwrap();
+    drop(ended);
+    let mut late = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(late.bind_slots(slots.clone()));
+    late.grant_slot(0);
+    let started = std::time::Instant::now();
+    assert!(matches!(late.next().await, Some(Err(_))));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(2),
+        "the wait is bounded, not skipped"
+    );
+    assert_eq!(
+        &stuck.view()[..100],
+        &bytes[..100],
+        "the old owner's slot is untouched"
+    );
+}
+
 // ---- a one-window GET reads in place (x86 64 KiB GET c1 attribution, 8 November 2026)
 
 /// An object with no recorded digest, so its whole GET takes the plain path (no digest thread).

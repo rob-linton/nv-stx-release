@@ -1751,7 +1751,7 @@ const WINDOW_EVENT_OVERHEAD: usize = 64;
 /// a minute on the S6.29 arm B host, 12 November 2026. At this size the head stays near 16 KB (4 KiB pages, 17
 /// fragments), well inside a non-costly allocation, and the window, rounded down to a power of two, is 64 KiB.
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
-const INLINE_PACKET_SAFE: usize = 81_920;
+pub(crate) const INLINE_PACKET_SAFE: usize = 81_920;
 
 /// The most window bytes one GET `WindowPosted` frame carries: the session's agreed frame bound (`body_bound`), the
 /// socket's packet cap (`send_cap`, a body length) and [`INLINE_PACKET_SAFE`], whichever is lowest, less the event's
