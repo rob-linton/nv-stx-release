@@ -564,6 +564,23 @@ fn install_update_and_set_state_each_reach_active_with_their_card_state() {
         reserves_before,
         "set_state delivers nothing"
     );
+    // SEAM-18 INV-TEL-43: each job's con.job.created names its action (3 install, 4 update, 5 set_state), and
+    // decodes through the envelope validator (`c1_view`)
+    let kinds: Vec<u32> = c
+        .store()
+        .read(|en: &Enrollment| {
+            crate::store::tests::c1_view(en)
+                .into_iter()
+                .filter_map(|v| match v.event.details.and_then(|x| x.details) {
+                    Some(
+                        nv_stx_telemetry::audit::proto::audit_details::Details::ConJobCreated(j),
+                    ) => Some(j.job_kind),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(kinds, [3, 4, 5], "install, update, set_state");
     let _ = std::fs::remove_dir_all(&d);
 }
 

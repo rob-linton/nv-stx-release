@@ -35,6 +35,10 @@ pub use crate::broker::metrics::{DeclaredMetric, DeclaredMetrics, MetricKind, Me
 /// One binding's in-memory state, which [`LocalDevWorker::set_state_store`] gives the worker's session (WP-D2-02
 /// slice 5); a clone shares it, so every worker of one `dev` run sees the same state.
 pub use crate::broker::state::MemoryStateStore;
+/// What [`LocalDevWorker::config_options`] asks and accepts (WP-D2-02 task 3).
+pub use crate::rpc::callback::{Choice, OptionsPage, OptionsQuery, QueryError};
+/// What [`LocalDevWorker::config_validate`] asks and accepts (WP-D2-02 task 3).
+pub use crate::rpc::callback::{Finding, ValidateQuery, ValidateVerdict};
 /// The binding's settings [`launch_configured`] sends, and their bound.
 pub use crate::rpc::hello::{BindingConfigOffer, ConfigRefusal, MAX_SETTINGS_JSON};
 /// What [`LocalDevWorker::pre_publish`] shows an `object.pre-publish` gate.
@@ -401,6 +405,48 @@ impl LocalDevWorker {
             correlation: fresh_correlation()?,
         };
         self.session.notify(hook, context, input, deadline)
+    }
+
+    /// Runs the worker's `config.options` callback on `query` within `deadline` (cut to the 2 s callback wall time;
+    /// WP-D2-02 task 3), bound to the digest the worker was executed from. `Ok` is a page within the bounds; an `Err`
+    /// (an author error, a non-page answer, a page out of bounds, a timeout or a crash) is an unavailable resolver,
+    /// never an empty page.
+    pub fn config_options(
+        &mut self,
+        query: &OptionsQuery,
+        deadline: Duration,
+    ) -> Result<OptionsPage, ExtError> {
+        let context = self.callback_context();
+        self.session
+            .config_options(context, query, self.digest, deadline)
+    }
+
+    /// Runs the worker's `config.validate` callback on `query` within `deadline` (cut to the 2 s callback wall time;
+    /// WP-D2-02 task 3), bound to the digest the worker was executed from. `Ok` is the verdict the worker stated
+    /// explicitly; an `Err` (an author error, a missing or contradictory verdict, an answer of another kind, a finding
+    /// out of bounds, a timeout or a crash) is an unavailable validator, never valid.
+    pub fn config_validate(
+        &mut self,
+        query: &ValidateQuery,
+        deadline: Duration,
+    ) -> Result<ValidateVerdict, ExtError> {
+        let context = self.callback_context();
+        self.session
+            .config_validate(context, query, self.digest, deadline)
+    }
+
+    /// The invocation context of the next callback: a fresh invocation ID and no correlation (a callback acts for no
+    /// operation, so it names no `ReconcileRef`); the session sets the code and deadline.
+    fn callback_context(&mut self) -> proto::InvocationContext {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: Vec::new(),
+        }
     }
 
     /// Ends the session (`GOAWAY`) and waits for the worker; a worker still running after `grace` is killed.

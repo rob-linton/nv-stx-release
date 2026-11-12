@@ -17,6 +17,7 @@
 
 mod accounts;
 mod core_update;
+mod exec_start;
 mod fsview;
 mod install;
 mod prepare;

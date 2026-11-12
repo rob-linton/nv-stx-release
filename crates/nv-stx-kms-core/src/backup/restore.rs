@@ -11,7 +11,8 @@
 //! 3. the shares rebuild ARR, which must match the escrow manifest's commitment (`rebuild_arr`, export's check), and
 //!    every SEK escrow and the canary open under it;
 //! 4. the infrastructure section opens under ARR and agrees with the header, the manifest and the pinned AuSK; every
-//!    namespace section opens and is read;
+//!    namespace section opens and is read; each namespace's NSK escrow (family 0x15, S4.14 CP-022) is opened under ARR
+//!    and escrowed again for the next epoch (`reescrow_roots`), so the restored member's unseal opens its NRKs;
 //! 5. in memory: a fresh member ID (not in the bundle's member history), a fresh AuSK, and the unseal manifest of the
 //!    next epoch (the current SEK and a fresh canary escrowed under ARR with the new epoch's contexts, the new ARR commitment,
 //!    the same officers, threshold, recovery generation and floor), signed by the new AuSK;
@@ -56,7 +57,8 @@ use super::{
     SECTION_ESCROW, SECTION_INFRA, SECTION_NAMESPACE, open_section, section_body, verify_bundle,
 };
 use crate::hierarchy::{
-    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment, kwp_ctx_v1_wrap,
+    ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, commitment,
+    kwp_ctx_v1_unwrap_into, kwp_ctx_v1_wrap, verify_commitment,
 };
 use crate::policy::AuditIndex;
 use crate::seal::manifest::{
@@ -67,7 +69,7 @@ use crate::secret_memory::{SecretArena, SecretSlot};
 use crate::state::ausk::{AUSK_SLOT_LEN, AuskSigner, AuthoritySigner};
 use crate::state::codec::Record as _;
 use crate::state::families::{Family, authority_key};
-use crate::state::records::{AuthorityRecord, OfficerPolicy, TrustDomain};
+use crate::state::records::{AuthorityRecord, NamespaceRootsRecord, OfficerPolicy, TrustDomain};
 use crate::state::store::{EntryContext, OpenOptions, SekSource, Store, StoreError};
 use nv_stx_types::id::{NamespaceId, TenantId};
 use nv_stx_types::scope::NamespaceScope;
@@ -324,6 +326,77 @@ fn escrow(
     })
 }
 
+/// Re-wraps each namespace's NSK escrow (family 0x15, S4.14 CP-022) for the restored `epoch`: the bundle's escrow
+/// binds the bundle's epoch, and the restored member unseals at the next one. The NSK is opened under ARR with the old
+/// context straight into a locked slot of `arena`, checked against its commitment, escrowed again under the new
+/// context and wiped. The NRK's seal under the NSK binds no epoch and is carried unchanged.
+///
+/// # Errors
+/// [`RestoreRefusalKind::Section`] for a roots record that does not decode, names another recovery generation or whose
+/// escrow does not open under ARR (nothing is written); `Internal` for the arena.
+fn reescrow_roots(
+    arr: &SecretSlot,
+    arena: &SecretArena,
+    m: &UnsealManifest,
+    epoch: u32,
+    records: &mut [RecordBytes],
+) -> Result<(), RestoreRefusal> {
+    use RestoreRefusalKind::Section;
+    for r in records
+        .iter_mut()
+        .filter(|r| r.family == Family::NamespaceEscrow.code())
+    {
+        let mut rec = NamespaceRootsRecord::from_record_bytes(&r.value)
+            .map_err(|e| refuse(Section, format!("namespace roots: {e}")))?;
+        if rec.nsk.recovery_generation != m.recovery_generation {
+            return Err(refuse(
+                Section,
+                "namespace roots of another recovery generation",
+            ));
+        }
+        let old = rec
+            .nsk
+            .escrow_context(m.authority_id, m.epoch)
+            .map_err(|_| refuse(Section, "namespace roots escrow"))?;
+        let new = EscrowContext {
+            authority_epoch: epoch,
+            ..old
+        };
+        let mut nsk = arena
+            .alloc()
+            .map_err(|e| internal(&format!("NSK slot: {e}")))?;
+        // SEAM-22 INV-KMS-41: ARR opens and wraps only escrow material, at an authority restore (R3)
+        let n = with_key(arr, |a| {
+            Ok(nsk
+                .fill(|out| kwp_ctx_v1_unwrap_into(a, &old, &rec.nsk.wrapped, out).ok())
+                .flatten())
+        })?;
+        let opened = n == Some(KEY_LEN)
+            && nsk
+                .expose(|k| verify_commitment(k, &old, &rec.nsk.commitment))
+                .unwrap_or(false);
+        if !opened {
+            return Err(refuse(
+                Section,
+                "a namespace's NSK escrow does not open under ARR",
+            ));
+        }
+        let again = nsk
+            .expose(|k| escrow(arr, &new, SecretKind::Nsk, None, k))
+            .ok_or_else(|| internal("NSK slot unavailable"))??;
+        drop(nsk);
+        rec.nsk = EscrowRecord {
+            scope: rec.nsk.scope,
+            ..again
+        };
+        r.value = zeroize::Zeroizing::new(
+            rec.to_record_bytes()
+                .map_err(|e| internal(&format!("namespace roots: {e}")))?,
+        );
+    }
+    Ok(())
+}
+
 /// Publishes `bytes` at `path` (0600) without replacing a file: a temporary in the same directory, fsynced,
 /// hard-linked, removed, the directory fsynced.
 fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -468,6 +541,10 @@ pub fn restore_bundle(
             }
             _ => return Err(refuse(Section, "an unexpected or repeated section kind")),
         }
+    }
+    // S4.14 CP-022: every NSK escrow moves to the restored epoch's context while ARR is alive
+    for (_, records) in &mut restored_ns {
+        reescrow_roots(&arr, &keys_arena, m, epoch, records)?;
     }
     let infra = infra.ok_or_else(|| refuse(Section, "the bundle has no infrastructure section"))?;
     if infra.authority_id != m.authority_id
