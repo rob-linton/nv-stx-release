@@ -31,6 +31,8 @@ pub mod bed_audit;
 pub mod bed_source;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
+/// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
+pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;

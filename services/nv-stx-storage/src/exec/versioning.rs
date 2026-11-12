@@ -17,8 +17,8 @@ use nv_stx_extension_api::version_lifecycle::{
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_object_io::pipeline::versioning::{
-    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Supersede,
-    VersionPolicy,
+    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Retention,
+    RetentionMode, Supersede, VersionPolicy,
 };
 
 /// object-io's view of the installed SEAM-16 provider: the same decisions, in object-io's own types (object-io keeps no
@@ -88,8 +88,41 @@ impl VersionPolicy for Adapter {
             },
         )
     }
+    // S4.6 Object Lock retention: the same lock state; core decided the change before `set_retention`
+    fn admit_retention(&self, state: Versioning) -> Result<(), NvStxError> {
+        self.0.admit_retention(state_of(state))
+    }
+    fn retention(&self, lock: Option<&[u8]>) -> Result<Option<Retention>, NvStxError> {
+        self.0.retention(lock).map(|r| r.map(retention_of))
+    }
+    fn set_retention(
+        &self,
+        lock: Option<&[u8]>,
+        retention: Option<Retention>,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        self.0.set_retention(
+            lock,
+            retention.map(|r| ext::LockRetention {
+                mode: match r.mode {
+                    RetentionMode::Governance => ext::RetentionMode::Governance,
+                    RetentionMode::Compliance => ext::RetentionMode::Compliance,
+                },
+                retain_until_ms: r.retain_until.as_millis(),
+            }),
+        )
+    }
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
         self.0.admit_removal(lock)
+    }
+}
+
+fn retention_of(r: ext::LockRetention) -> Retention {
+    Retention {
+        mode: match r.mode {
+            ext::RetentionMode::Governance => RetentionMode::Governance,
+            ext::RetentionMode::Compliance => RetentionMode::Compliance,
+        },
+        retain_until: nv_stx_locks::time::UnixMillis::from_millis(r.retain_until_ms),
     }
 }
 
@@ -121,9 +154,37 @@ pub(crate) fn policy() -> Option<&'static Adapter> {
     }
 }
 
-/// [`policy`] as the trait object a request carries.
+/// [`policy`] as the trait object a request carries (in a test, the one [`bind_for_test`] bound on this thread first).
 pub(crate) fn object_policy() -> Option<&'static dyn VersionPolicy> {
+    #[cfg(test)]
+    if let Some(p) = BOUND.with(core::cell::Cell::get) {
+        return Some(p);
+    }
     policy().map(|a| a as &dyn VersionPolicy)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the policy a test bound on its own thread, so a build without `provider-version-lifecycle` (the
+    /// bed's `bed-config-source`) can publish to a versioned bucket's record in a test that is not about versioning.
+    static BOUND: core::cell::Cell<Option<&'static dyn VersionPolicy>> = const { core::cell::Cell::new(None) };
+}
+
+/// Test-only: unbinds on drop, restoring what was bound before.
+#[cfg(test)]
+pub(crate) struct BoundForTest(Option<&'static dyn VersionPolicy>);
+
+#[cfg(test)]
+impl Drop for BoundForTest {
+    fn drop(&mut self) {
+        BOUND.with(|b| b.set(self.0));
+    }
+}
+
+/// Test-only: binds `p` as this thread's [`object_policy`] until the guard drops.
+#[cfg(test)]
+pub(crate) fn bind_for_test(p: &'static dyn VersionPolicy) -> BoundForTest {
+    BoundForTest(BOUND.with(|b| b.replace(Some(p))))
 }
 
 /// The provider that decides, or the refusal the client sees: none installed is `ERR_FEATURE_NOT_INSTALLED`, an

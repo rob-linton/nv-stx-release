@@ -23,8 +23,8 @@
 
 use nv_stx_errors::{NvStxError, err, lk};
 use nv_stx_extension_api::version_lifecycle::{
-    DeleteDisposition, LegalHold, LockOwner, PublicVersion, PublishDisposition, Supersede,
-    VersionLifecycleProvider, VersioningState,
+    DeleteDisposition, LegalHold, LockOwner, LockRetention, PublicVersion, PublishDisposition,
+    RetentionMode, Supersede, VersionLifecycleProvider, VersioningState,
 };
 use nv_stx_types::id::{PackageId, ReleaseId};
 use nv_stx_types::{ArtifactDigest, ProviderRef};
@@ -52,13 +52,62 @@ fn owner() -> Option<LockOwner> {
     })
 }
 
-/// The hold the stored lock state records; bytes this provider never writes are refused, never read as OFF.
-fn hold_of(lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
-    match lock {
-        None => Ok(LegalHold::Off),
-        Some(b) if b == HELD => Ok(LegalHold::On),
-        Some(_) => Err(NvStxError::builder(err::ERR_INTERNAL).build()),
+/// The lock state (schema 1): absent = nothing; `[0x01]` = a legal hold alone; with a retention, 10 bytes `[hold 0|1,
+/// mode 1 GOVERNANCE | 2 COMPLIANCE, retain_until_ms i64 big-endian]`. Bytes this provider never writes are refused,
+/// never read as unprotected.
+fn state_of(lock: Option<&[u8]>) -> Result<(LegalHold, Option<LockRetention>), NvStxError> {
+    let bad = || NvStxError::builder(err::ERR_INTERNAL).build();
+    let Some(b) = lock else {
+        return Ok((LegalHold::Off, None));
+    };
+    if b == HELD {
+        return Ok((LegalHold::On, None));
     }
+    let [h, m, rest @ ..] = b else {
+        return Err(bad());
+    };
+    let hold = match h {
+        0 => LegalHold::Off,
+        1 => LegalHold::On,
+        _ => return Err(bad()),
+    };
+    let mode = match m {
+        1 => RetentionMode::Governance,
+        2 => RetentionMode::Compliance,
+        _ => return Err(bad()),
+    };
+    let until: [u8; 8] = rest.try_into().map_err(|_| bad())?;
+    Ok((
+        hold,
+        Some(LockRetention {
+            mode,
+            retain_until_ms: i64::from_be_bytes(until),
+        }),
+    ))
+}
+
+/// The bytes [`state_of`] reads (`None`: no lock state left, field 64 removed).
+fn encode(hold: LegalHold, retention: Option<LockRetention>) -> Option<Vec<u8>> {
+    match (hold, retention) {
+        (LegalHold::Off, None) => None,
+        (LegalHold::On, None) => Some(HELD.to_vec()),
+        (h, Some(r)) => {
+            let mut v = vec![
+                u8::from(h == LegalHold::On),
+                match r.mode {
+                    RetentionMode::Governance => 1,
+                    RetentionMode::Compliance => 2,
+                },
+            ];
+            v.extend_from_slice(&r.retain_until_ms.to_be_bytes());
+            Some(v)
+        }
+    }
+}
+
+/// The hold the stored lock state records.
+fn hold_of(lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
+    state_of(lock).map(|(h, _)| h)
 }
 
 /// The provider. Stateless; [`PROVIDER`] is the one instance.
@@ -133,17 +182,37 @@ impl VersionLifecycleProvider for ReferenceVersioning {
         lock: Option<&[u8]>,
         hold: LegalHold,
     ) -> Result<Option<Vec<u8>>, NvStxError> {
-        hold_of(lock)?;
-        Ok(match hold {
-            LegalHold::On => Some(HELD.to_vec()),
-            LegalHold::Off => None,
-        })
+        let (_, retention) = state_of(lock)?;
+        Ok(encode(hold, retention))
+    }
+
+    fn admit_retention(&self, state: VersioningState) -> Result<(), NvStxError> {
+        self.admit_legal_hold(state)
+    }
+
+    fn retention(&self, lock: Option<&[u8]>) -> Result<Option<LockRetention>, NvStxError> {
+        state_of(lock).map(|(_, r)| r)
+    }
+
+    fn set_retention(
+        &self,
+        lock: Option<&[u8]>,
+        retention: Option<LockRetention>,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        let (hold, _) = state_of(lock)?;
+        Ok(encode(hold, retention))
     }
 
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
-        match hold_of(lock)? {
-            LegalHold::Off => Ok(()),
-            LegalHold::On => Err(NvStxError::builder(lk::LK_LEGAL_HOLD_ACTIVE).build()),
+        // no time is given, so any retention protects (expiry needs qualified time; until then, the safe side)
+        match state_of(lock)? {
+            (LegalHold::On, _) => Err(NvStxError::builder(lk::LK_LEGAL_HOLD_ACTIVE).build()),
+            (LegalHold::Off, Some(r)) => Err(NvStxError::builder(match r.mode {
+                RetentionMode::Compliance => lk::LK_COMPLIANCE_IMMUTABLE,
+                RetentionMode::Governance => lk::LK_RETENTION_ACTIVE,
+            })
+            .build()),
+            (LegalHold::Off, None) => Ok(()),
         }
     }
 }
@@ -219,6 +288,65 @@ mod tests {
                 p.set_legal_hold(Some(bad), LegalHold::Off).is_err(),
                 "{bad:?}"
             );
+        }
+    }
+
+    /// S4.6 Object Lock retention. ALLOW: a retention in an Enabled bucket round-trips beside the legal hold (setting
+    /// either keeps the other), and removing both leaves no lock state. DENY: a retention outside an Enabled bucket;
+    /// removing a retained version (no time is given: COMPLIANCE `LK_COMPLIANCE_IMMUTABLE`, GOVERNANCE
+    /// `LK_RETENTION_ACTIVE`); malformed 10-byte states.
+    #[test]
+    fn a_retention_is_kept_beside_the_hold_and_blocks_removal() {
+        use VersioningState as S;
+        let p = &PROVIDER;
+        assert!(p.admit_retention(S::Enabled).is_ok());
+        for s in [S::Unversioned, S::Suspended] {
+            assert_eq!(
+                p.admit_retention(s).unwrap_err().code(),
+                lk::LK_OBJECT_LOCK_NOT_ENABLED
+            );
+        }
+        let c = LockRetention {
+            mode: RetentionMode::Compliance,
+            retain_until_ms: 1_794_268_800_000,
+        };
+        let held = p.set_legal_hold(None, LegalHold::On).unwrap().unwrap();
+        let both = p.set_retention(Some(&held), Some(c)).unwrap().unwrap();
+        assert_eq!(both.len(), 10);
+        assert_eq!(p.retention(Some(&both)).unwrap(), Some(c));
+        assert_eq!(p.legal_hold(Some(&both)).unwrap(), LegalHold::On);
+        let ret_only = p
+            .set_legal_hold(Some(&both), LegalHold::Off)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.retention(Some(&ret_only)).unwrap(), Some(c));
+        assert_eq!(
+            p.admit_removal(Some(&ret_only)).unwrap_err().code(),
+            lk::LK_COMPLIANCE_IMMUTABLE
+        );
+        let g = LockRetention {
+            mode: RetentionMode::Governance,
+            ..c
+        };
+        let gov = p.set_retention(Some(&ret_only), Some(g)).unwrap().unwrap();
+        assert_eq!(
+            p.admit_removal(Some(&gov)).unwrap_err().code(),
+            lk::LK_RETENTION_ACTIVE
+        );
+        assert_eq!(p.set_retention(Some(&gov), None).unwrap(), None);
+        assert_eq!(
+            p.set_retention(Some(&both), None).unwrap(),
+            Some(HELD.to_vec())
+        );
+        let until = c.retain_until_ms.to_be_bytes().to_vec();
+        let bad_mode = [vec![1, 3], until.clone()].concat();
+        let bad_hold = [vec![2, 2], until.clone()].concat();
+        let mut short = both.clone();
+        short.pop();
+        let long = [both.clone(), vec![0]].concat();
+        for bad in [bad_mode, bad_hold, short, long] {
+            assert!(p.retention(Some(&bad)).is_err(), "{bad:?}");
+            assert!(p.admit_removal(Some(&bad)).is_err(), "{bad:?}");
         }
     }
 

@@ -12,6 +12,8 @@
 //! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
 //! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
 //! event ([`super::removed_event`]) is written only when the caller names its ID (a node running a built-in index).
+//! On a bucket with a usage shard (SEAM-21 slice 2) the removed length leaves the shard's `committed` in the same
+//! transaction.
 //!
 //! S4.6 slice 2: the bucket's versioning is the bound version-lifecycle provider's to decide
 //! ([`super::versioning::delete_disposition`]). With none bound only an unversioned bucket is served (Enabled or
@@ -220,6 +222,10 @@ async fn attempt<T: GuardedTxn + Send>(
     // SEAM-05 INV-IO-33: the destructive gate on the version this DELETE removes, read above in this transaction
     // (SEAM-03 R5 condition 3, INV-MD-44/45)
     super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
+    // SEAM-21 INV-ADM-03: (owner ruling R7) the removed version's bytes leave a limited bucket's usage in this
+    // transaction (a bucket with no shard was never counted and writes nothing)
+    *stage = "quota_free";
+    super::quota::free_in(txn, req.bucket, version.record.logical_length).await?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // R8: a head without current carries no kind, summary or manifest; its revision is the stored one + 1
@@ -383,6 +389,11 @@ async fn delete_named<T: GuardedTxn + Send>(
     // this transaction, is removed only when the provider owning it admits it (a legal hold ON never is); provider
     // state with no owner bound fails closed, as 3c's lock condition did
     super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
+    // SEAM-21 INV-ADM-03: (owner ruling R7, as the key DELETE above) the removed version's bytes leave a limited
+    // bucket's usage in this transaction; a versioned bucket counts every version (`quota::net_delta`), so without this
+    // a permanent version delete would leave its bytes counted for good (a marker's length is 0)
+    *stage = "quota_free";
+    super::quota::free_in(txn, req.bucket, version.record.logical_length).await?;
     let null_version = if named_null {
         Vec::new()
     } else {

@@ -48,6 +48,10 @@ pub enum NtsKeError {
     TooLong,
     /// The exporter refused.
     Export(rustls::Error),
+    /// The trust-anchor bundle holds no usable certificate.
+    NoAnchor,
+    /// The KE host is neither a DNS name nor an IP literal.
+    Name,
 }
 
 impl NtsKeError {
@@ -63,6 +67,8 @@ impl NtsKeError {
             Self::Closed => "nts_ke_closed",
             Self::TooLong => "nts_ke_too_long",
             Self::Export(_) => "nts_ke_export",
+            Self::NoAnchor => "nts_ke_no_anchor",
+            Self::Name => "nts_ke_name",
         }
     }
 }
@@ -84,6 +90,34 @@ fn from_io(e: &std::io::Error) -> NtsKeError {
         Some(tls) => NtsKeError::Tls(tls.clone()),
         None => NtsKeError::Io(e.kind()),
     }
+}
+
+/// A built client configuration, named so a caller holds one without naming rustls (nv-stx-storage, T2b-3).
+pub type NtsKeConfig = Arc<ClientConfig>;
+
+/// [`client_config`] trusting exactly the certificates of the PEM `bundle`: an explicit store, never the OS store
+/// (INV-WS-53). Certificates rustls refuses are skipped.
+///
+/// # Errors
+/// [`NtsKeError::NoAnchor`] when no certificate is usable; [`NtsKeError::Config`] as [`client_config`].
+pub fn client_config_from_pem(bundle: &[u8]) -> Result<NtsKeConfig, NtsKeError> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(bundle).flatten() {
+        let _ = roots.add(c);
+    }
+    if roots.is_empty() {
+        return Err(NtsKeError::NoAnchor);
+    }
+    client_config(roots)
+}
+
+/// The TLS server name of the KE host `host` (a DNS name or an IP literal), for [`exchange`].
+///
+/// # Errors
+/// [`NtsKeError::Name`] for anything else.
+pub fn server_name(host: &str) -> Result<ServerName<'static>, NtsKeError> {
+    ServerName::try_from(host.to_owned()).map_err(|_| NtsKeError::Name)
 }
 
 /// The NTS-KE client configuration: aws-lc-rs provider, TLS 1.3 only, ALPN `ntske/1`, server certificates verified

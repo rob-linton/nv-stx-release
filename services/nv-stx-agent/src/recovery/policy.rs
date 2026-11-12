@@ -63,6 +63,16 @@ pub(crate) enum Answer {
     },
 }
 
+/// The journal's own state, read under its lock in one go ([`RecoveryHost::journal_facts`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JournalFacts {
+    pub(crate) writable: bool,
+    pub(crate) audit_tier: Option<nv_stx_telemetry::audit::proto::ReserveTier>,
+    pub(crate) last_seq: u64,
+    pub(crate) live_records: usize,
+    pub(crate) state_share: Option<(u64, u64)>,
+}
+
 /// The recovery policy over the host journal.
 pub(crate) struct RecoveryHost {
     journal: Arc<Mutex<dyn Journal>>,
@@ -159,6 +169,21 @@ impl RecoveryHost {
             Ok(j) => (!j.read_only(), j.audit_tier()),
             Err(_) => (false, None),
         }
+    }
+
+    /// What `GET /v1/recovery/evidence` reports of the journal: [`Self::journal_state`] plus the last committed frame's
+    /// seq, the live frame count and the state share, all from the journal's in-memory state (no scan, no file read).
+    /// `None` when the journal's lock is poisoned.
+    pub(crate) fn journal_facts(&self) -> Option<JournalFacts> {
+        let j = self.journal.lock().ok()?;
+        let frames = j.frames();
+        Some(JournalFacts {
+            writable: !j.read_only(),
+            audit_tier: j.audit_tier(),
+            last_seq: frames.last().map_or(0, |f| f.seq),
+            live_records: frames.len(),
+            state_share: j.state_share(),
+        })
     }
 
     fn view(p: Option<&RecoveryPolicy>) -> Result<Answer, Refusal> {

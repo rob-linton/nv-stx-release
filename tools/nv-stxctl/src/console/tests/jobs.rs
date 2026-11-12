@@ -569,3 +569,95 @@ fn job_arguments_are_checked_before_any_connection() {
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }
+
+const RUNNING: &str = r#"{"deployment_job_id":"dj_00000000000000000000000001","state":"running","devices":[{"node_id":"nd_00000000000000000000000001","state":"downloading"}]}"#;
+const COMPLETED: &str = r#"{"deployment_job_id":"dj_00000000000000000000000001","state":"completed","devices":[{"node_id":"nd_00000000000000000000000001","state":"staged"}]}"#;
+const FAILED_LATER: &str = r#"{"deployment_job_id":"dj_00000000000000000000000001","state":"failed","devices":[{"node_id":"nd_00000000000000000000000001","state":"failed","error_code":"DEP_ARTIFACT_DIGEST_MISMATCH"}]}"#;
+
+/// WP-D1-14 task 3. ALLOW: `console deploy … --wait` creates the job, then reads `GET /v1/system/deployment-jobs/{dj}`
+/// until it is `completed`, prints that final job and exits 0. DENY: a job that ends `failed` exits by its card's
+/// `error_code` (never 0, and the same exit a create-time refusal of that code gives).
+#[test]
+fn deploy_wait_polls_the_job_to_its_terminal_state() {
+    let f = Fixture::new("jobs-wait");
+    let got = serve_script(
+        &f.l,
+        &f.cfg,
+        vec![(201, CREATED), (200, RUNNING), (200, COMPLETED)],
+    );
+    let (code, out, err) = f.call(
+        &f.pin,
+        &["console", "deploy", DIGEST, "--targets", ND, "--wait=30"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("{COMPLETED}\n"));
+    assert!(
+        err.contains(&format!("deployment job {DJ} created")),
+        "{err}"
+    );
+    let (head, _) = sent(&got.recv().unwrap());
+    assert!(
+        head.starts_with("POST /v1/system/deployment-jobs HTTP/1.1"),
+        "{head}"
+    );
+    for _ in 0..2 {
+        let (head, body) = sent(&got.recv().unwrap());
+        assert!(
+            head.starts_with(&format!("GET /v1/system/deployment-jobs/{DJ} HTTP/1.1")),
+            "{head}"
+        );
+        assert!(!head.contains("Idempotency-Key"), "{head}");
+        assert!(body.is_empty());
+    }
+    // the same card error as a create-time refusal gives the same exit
+    let refused = serve_script(&f.l, &f.cfg, vec![(201, FAILED)]);
+    let (refused_code, _, _) = f.call(&f.pin, &["console", "deploy", DIGEST, "--targets", ND]);
+    drop(refused);
+    let _g = serve_script(&f.l, &f.cfg, vec![(201, CREATED), (200, FAILED_LATER)]);
+    let (code, out, err) = f.call(
+        &f.pin,
+        &["console", "deploy", DIGEST, "--targets", ND, "--wait"],
+    );
+    assert_ne!(code, 0, "{err}");
+    assert_eq!(code, refused_code, "{err}");
+    assert_eq!(out, format!("{FAILED_LATER}\n"));
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// WP-D1-14 task 3. DENY: a job still running at the `--wait` limit is `outcome_unknown` (12), never 0, and names the
+/// job to read; `--wait` on another console verb, twice, or outside 1..=3600 s is a usage error before any connection.
+#[test]
+fn deploy_wait_is_bounded_and_belongs_to_deploy() {
+    let f = Fixture::new("jobs-wait-bound");
+    let _g = serve_script(
+        &f.l,
+        &f.cfg,
+        vec![(201, CREATED), (200, RUNNING), (200, RUNNING)],
+    );
+    let (code, _, err) = f.call(
+        &f.pin,
+        &["console", "deploy", DIGEST, "--targets", ND, "--wait=1"],
+    );
+    assert_eq!(code, 12, "{err}");
+    assert!(err.contains(&format!("console jobs show {DJ}")), "{err}");
+    for argv in [
+        &["console", "jobs", "list", "--wait"][..],
+        &[
+            "console",
+            "deploy",
+            DIGEST,
+            "--targets",
+            ND,
+            "--wait",
+            "--wait=5",
+        ],
+        &["console", "deploy", DIGEST, "--targets", ND, "--wait=0"],
+        &["console", "deploy", DIGEST, "--targets", ND, "--wait=3601"],
+        &["console", "deploy", DIGEST, "--targets", ND, "--wait=+5"],
+    ] {
+        let (code, _, err) = f.call(&f.pin, argv);
+        assert_eq!(code, EXIT_USAGE, "{argv:?}: {err}");
+        assert!(no_connection(&f.l), "{argv:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
