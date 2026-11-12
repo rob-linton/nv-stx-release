@@ -950,7 +950,7 @@ async fn two_open_pools_host_the_engine_over_both() {
     );
 }
 
-/// S6.27 (XO, 12 November 2026: off by default until measured). DENY: with `drive_writers` off, the default, two open
+/// S6.27 (XO, 12 November 2026; on by default since the i4i re-run). DENY: with `drive_writers = false`, two open
 /// pools host no engine (lane nv-stx's Q3 one-pool rule, as before this change). PRESERVE: one pool with it off is hosted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drive_writers_off_keeps_the_one_pool_rule() {

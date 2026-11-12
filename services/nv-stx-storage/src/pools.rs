@@ -693,7 +693,7 @@ pub(crate) struct GetHost<M> {
     /// WP-D0-11 PR-1: the mount whose spool takes the read path's stage lines (the bed's first pool).
     #[cfg(feature = "bed-config-source")]
     spool_mount: Option<PathBuf>,
-    /// S6.27 (`drive_writers`, off by default): more than one open pool is hosted only with it on; off keeps lane
+    /// S6.27 (`drive_writers`, on by default): more than one open pool is hosted only with it on; off keeps lane
     /// nv-stx's Q3 one-pool rule (no engine, `engine_stage_no_worker`), as before.
     drive_writers: bool,
 }
@@ -768,7 +768,7 @@ impl<
             );
             return keep_pools(pools);
         }
-        // S6.27: `drive_writers` off (the default until measured) keeps the one-pool rule
+        // S6.27: `drive_writers = false` keeps the one-pool rule
         if pools.len() > 1 && !self.drive_writers {
             tracing::warn!(
                 pools = pools.len(),
