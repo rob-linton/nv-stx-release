@@ -252,14 +252,14 @@ fn allow_a_product_exec_source_serves_the_catalogs_rows() {
     );
     assert_eq!(src.assigned_namespaces(&node), vec![scope()]);
     assert_eq!(
-        src.pool_row(&node),
-        Some((PathBuf::from("/srv/nvstx-pool"), pool))
+        src.pool_rows(&node),
+        vec![(PathBuf::from("/srv/nvstx-pool"), pool)]
     );
     assert!(src.stand_ins().namespace_authority(&scope()).is_some());
     // DENY: a node the catalog names in no row
     let other = NodeId::from_bytes([0x4D; 16]).unwrap();
     assert!(src.assigned_namespaces(&other).is_empty());
-    assert!(src.pool_row(&other).is_none());
+    assert!(src.pool_rows(&other).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -646,11 +646,24 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
     // `delete`: the operation acts on an existing bucket, named by the context alone (WP-D0-17 PR-2: the bucket-policy
     // writes too; the binding's operation tells storage which)
     let principal = ctx.operation() == op::CREATE_PRINCIPAL;
+    // S4.7: the four identity-mapping operations act on the namespace's SID realm, naming nothing in the token
+    let identity = matches!(
+        ctx.operation(),
+        op::PUT_IDENTITY_MAPPING
+            | op::GET_IDENTITY_MAPPING
+            | op::DELETE_IDENTITY_MAPPING
+            | op::LIST_IDENTITY_MAPPINGS
+    );
     // The SEAM-14 §3.10 action of each bucket-admin operation, the kernel's own table (never the caller's mapping)
     let (delete, action) = match ctx.operation() {
         op::CREATE_BUCKET => (false, "s3:CreateBucket"),
         // S1.14 task 3: CreateTenantPrincipal acts on the namespace, like a create (no bucket, no object)
         op::CREATE_PRINCIPAL => (false, "nvstx:CreateTenantPrincipal"),
+        // S4.7 (XO ruling (d)): the identity-mapping operations act on the namespace, like a principal create
+        op::PUT_IDENTITY_MAPPING => (false, "nvstx:PutIdentityMapping"),
+        op::GET_IDENTITY_MAPPING => (false, "nvstx:GetIdentityMapping"),
+        op::DELETE_IDENTITY_MAPPING => (false, "nvstx:DeleteIdentityMapping"),
+        op::LIST_IDENTITY_MAPPINGS => (false, "nvstx:ListIdentityMappings"),
         op::DELETE_BUCKET => (true, "s3:DeleteBucket"),
         op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
         op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
@@ -693,6 +706,12 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
                 "a CreateTenantPrincipal request carries a name",
             ));
         }
+        // SEAM-14 INV-AUZ-68: an identity-mapping operation names nothing but its namespace in the token (the subject
+        // and SID are the request's, resolved by CP-019 inside it), so a request name is refused
+        (false, None) if identity && req.name.is_empty() => BucketAdminTarget::IdentityAdmin,
+        (false, None) if identity => {
+            return Err(refused("K1", "an identity-mapping request carries a name"));
+        }
         // SEAM-14 INV-AUZ-68: a create's context names no bucket (the target is the namespace); the name is the request's
         (false, None) => BucketAdminTarget::Create {
             name: req.name.to_vec(),
@@ -717,7 +736,8 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
 }
 
 /// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`), or (S1.14
-/// task 3) for `CreateTenantPrincipal`, whose target is `CreatePrincipal` and whose request carries no name. The
+/// task 3) for `CreateTenantPrincipal`, whose target is `CreatePrincipal` and whose request carries no name, or (S4.7)
+/// for one of the four identity-mapping operations, whose target is `IdentityAdmin` and whose request carries no name. The
 /// rules, in order: the acceptance is this request's (its target recomputed from the context: the namespace for a
 /// create, the bucket for a delete); K2 the context's operation is one of the two; K8 its access class is `Admin`; K1
 /// it names no object, a create no bucket, a delete its bucket and no name; K8 it was minted by an lb kernel; K3 the

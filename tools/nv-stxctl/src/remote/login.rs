@@ -55,7 +55,7 @@ use super::{
 mod keypair;
 mod prompt;
 
-pub(crate) use keypair::{KEY_FILE_ARGUMENT, run_key_login, subject};
+pub(crate) use keypair::{KEY_FILE_ARGUMENT, NODE_AUDIENCE_PREFIX, run_key_login, subject};
 
 /// The verified connection `login` and `logout` use: a node's `agent.mgmt` pinned by its `MK` ([`NodeWire`]), or a
 /// console pinned by its TLS anchor (`crate::console`).

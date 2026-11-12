@@ -195,6 +195,20 @@ pub(crate) trait Publish {
         let _ = deadline;
         self.marker(ctx, put, commit_id).await
     }
+    /// S6.28 L1: [`Publish::publish_until`] of every request in `reqs` in ONE transaction
+    /// (`nv_stx_object_io::pipeline::publication::publish_group_in`). A port without it answers `Failed`, and its
+    /// caller publishes each request alone.
+    #[cfg(feature = "data-path")]
+    async fn publish_group_until(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> nv_stx_object_io::pipeline::publication::GroupOutcome {
+        let _ = (reqs, deadline);
+        nv_stx_object_io::pipeline::publication::GroupOutcome::Failed(code(
+            err::ERR_FEATURE_DISABLED,
+        ))
+    }
 }
 
 /// What [`Publish::gate_facts`] read: the bucket's record and the namespace's policy stripe 0, each `None` when absent.
@@ -874,6 +888,22 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// S6.18: the records the engine writes per `fdatasync` for this PUT (`PutSession::batch`); 1 before `accept`.
     pub(crate) fn ingest_batch(&self) -> usize {
         self.ingest.as_ref().map_or(1, PutSession::batch)
+    }
+
+    /// S6.27: stripes this PUT's records over the node's pools (`PutSession::set_stripe`, which applies it only to a
+    /// multi-record PUT written as records, never to a held one); called right after `accept` and the bench hold,
+    /// before any window. Whether it applies.
+    ///
+    /// # Errors
+    /// The session's refusal of a plan that is not this request's own.
+    pub(crate) fn set_stripe(
+        &mut self,
+        plan: nv_stx_object_io::pipeline::put::StripePlan<'s>,
+    ) -> Result<bool, NvStxError> {
+        match self.ingest.as_mut() {
+            Some(ingest) => ingest.set_stripe(&self.ctx, plan),
+            None => Ok(false),
+        }
     }
 
     pub(crate) fn accepted(&self) -> px::Accepted {

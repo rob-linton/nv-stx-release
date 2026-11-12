@@ -77,6 +77,7 @@ pub(crate) mod jobs;
 pub(crate) mod local;
 pub(crate) mod operations;
 pub(crate) mod packages;
+pub(crate) mod profile;
 pub(crate) mod role;
 pub(crate) mod rollout;
 pub(crate) mod sources;
@@ -884,6 +885,27 @@ async fn route<S: AsyncRead + Unpin>(
             ("GET", jobs::JobPath::Collection) => jobs::list(console),
             ("GET", jobs::JobPath::Item(dj)) => jobs::get(console, dj),
             ("GET", jobs::JobPath::Devices(dj)) => jobs::devices(console, dj),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        };
+    }
+    // WP-D1-02 task 8: the profile deployments, each a pinned set installed one job at a time
+    if let Some(p) = profile::path(&head.target) {
+        return match (head.method.as_str(), p) {
+            ("POST", profile::ProfilePath::Collection) => match packages::one_key(&head) {
+                Ok(key) => {
+                    profile::create(
+                        console,
+                        session.principal_id.to_text(),
+                        Some(*session.session_id.as_bytes()),
+                        key,
+                        body,
+                    )
+                    .await
+                }
+                Err(code) => Answer::Problem(code, None),
+            },
+            ("GET", profile::ProfilePath::Collection) => profile::list(console),
+            ("GET", profile::ProfilePath::Item(id)) => profile::get(console, id),
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         };
     }

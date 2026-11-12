@@ -247,6 +247,36 @@
           }
         }
       },
+      "IndexList": {
+        "type": "object",
+        "description": "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes (ADMIN B/metadata-indexes, S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
+        "required": ["indexes"],
+        "properties": {
+          "indexes": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "required": ["field", "state", "definition_generation", "required", "watermark"],
+              "properties": {
+                "field": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "state": { "type": "string", "enum": ["building", "ready", "failed", "dropping"] },
+                "definition_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "required": { "type": "boolean" },
+                "watermark": {
+                  "type": ["object", "null"],
+                  "description": "Where the index is complete up to: every committed change up to the outbox position frontier (the last commit order per partition), as of the metadata timestamp snapshot_ts. Never null when state is ready",
+                  "required": ["snapshot_ts", "frontier"],
+                  "properties": {
+                    "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "frontier": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "LoginResponse": {
         "type": "object",
         "additionalProperties": false,
@@ -1739,7 +1769,26 @@
                 "kind": { "type": "string", "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"] },
                 "planes": { "type": "array", "items": { "type": "string", "enum": ["logs", "metrics", "traces", "audit"] } },
                 "audit_ack": { "type": "string", "enum": ["durable", "none"] },
-                "audit_copy": { "enum": ["unavailable", null] }
+                "audit_copy": { "enum": ["unavailable", null] },
+                "export": {
+                  "type": "object",
+                  "description": "S4.22 S2b-2, GET only: what the export provider last reported for this sink at the stored generation (absent while it reported nothing for it). Display data: it never changes the configuration, its revision or PUT's answer",
+                  "required": ["exported_batches", "failed_batches", "last_success", "state", "backlog_bytes", "dropped", "next_retry"],
+                  "properties": {
+                    "exported_batches": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "failed_batches": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "last_success": { "type": ["string", "null"], "format": "date-time" },
+                    "state": { "type": "string", "enum": ["ok", "backing_off"], "description": "S4.22 S3: backing_off while the last attempt failed retryably (SEAM-18 §3.29: 1 s to 5 min, jittered)" },
+                    "backlog_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "S4.22 S3: this sink's batches waiting in the provider's spool (64 MiB per node, metrics only)" },
+                    "dropped": {
+                      "type": "object",
+                      "description": "S4.22 S3: batches the full spool dropped, oldest first, per plane (only metrics is spooled)",
+                      "propertyNames": { "enum": ["logs", "metrics", "traces"] },
+                      "additionalProperties": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                    },
+                    "next_retry": { "type": ["string", "null"], "format": "date-time", "description": "S4.22 S3: while backing off, when the next attempt is due; null otherwise" }
+                  }
+                }
               }
             }
           }

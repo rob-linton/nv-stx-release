@@ -66,6 +66,11 @@ pub(crate) struct Values {
     /// owns their meaning), carried into the effective config for the lb's HELLO `topology` (SEAM-08 §3.6). No new key
     /// is defined here. Required in every build (S1.23: a product start dials storage too, and its HELLO needs them).
     topology: Topology,
+    /// S6.27 (every build): how many threads the PUT-ETag MD5 pool starts, 1..=[`MAX_MD5_WORKERS`];
+    /// absent means one per two CPUs the lb may run on (`pipeline::md5x::workers_for`). For a host where the lb shares
+    /// few cores with storage (a BlueField-3's eight).
+    #[serde(default)]
+    md5_workers: Option<u32>,
     /// D9-4c PILOT (bed only): how many storage sessions the exec path holds, 1..=[`MAX_EXEC_SESSIONS`]; absent means
     /// [`MAX_EXEC_SESSIONS`].
     #[cfg(feature = "bed-file-identity")]
@@ -218,6 +223,9 @@ struct Authz {
 /// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
 
+/// S6.27: the most PUT-ETag MD5 workers the lb starts, and the `md5_workers` key's upper bound.
+pub(crate) const MAX_MD5_WORKERS: usize = 16;
+
 /// E4b: the most storage targets (nodes) one lb dials.
 #[cfg(feature = "bed-file-identity")]
 pub(crate) const MAX_STORAGE_TARGETS: usize = 4;
@@ -261,7 +269,15 @@ struct Listeners {
 struct LbS3 {
     #[serde(default)]
     port: Option<u32>,
+    /// Unauthenticated connections per source (IPv4 address, IPv6 /64) on `lb.s3`: 1..=[`MAX_CONNECTIONS_PER_SOURCE`].
+    /// Absent: `serve::gate::DEFAULT_PER_SOURCE` (4,096).
+    #[serde(default)]
+    max_connections_per_source: Option<u32>,
 }
+
+/// The highest `net.listeners.lb_s3.max_connections_per_source`: the listener's aggregate connection cap (SEAM-07
+/// §3.3: 8,192), so one source can never be allowed more than every source together.
+pub(crate) const MAX_CONNECTIONS_PER_SOURCE: u32 = 8_192;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -517,6 +533,8 @@ pub(crate) struct LbConfig {
     pub(crate) frontend: PlaneBinding,
     /// The `lb.s3` override: its port (SEAM-12 §3.2 `ListenerOverride`).
     pub(crate) lb_s3: ListenerOverride,
+    /// `net.listeners.lb_s3.max_connections_per_source`; `None`: the default.
+    pub(crate) lb_s3_per_source: Option<usize>,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// Quiet placement (SEAM-19 §3.10); `None` = off.
@@ -545,6 +563,8 @@ pub(crate) struct LbConfig {
     /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
     /// is always [`MAX_EXEC_SESSIONS`]).
     pub(crate) exec_sessions: u32,
+    /// S6.27: the `md5_workers` key, 1..=16; `None`: the pool sizes itself from the CPUs (`pipeline::md5x::workers_for`).
+    pub(crate) md5_workers: Option<usize>,
     /// E4b (bed only): the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) storage_targets: Vec<PathBuf>,
@@ -784,6 +804,16 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             .filter(|p| *p != 0)
             .ok_or(field("net.listeners.lb_s3.port", "must be 1-65535"))?,
     };
+    let lb_s3_per_source = match v.net.listeners.lb_s3.max_connections_per_source {
+        None => None,
+        Some(n) if (1..=MAX_CONNECTIONS_PER_SOURCE).contains(&n) => usize::try_from(n).ok(),
+        Some(_) => {
+            return Err(field(
+                "net.listeners.lb_s3.max_connections_per_source",
+                "must be 1-8192",
+            ));
+        }
+    };
     let runtime_dir = absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -895,6 +925,11 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(not(feature = "bed-file-identity"))]
     let exec_sessions = MAX_EXEC_SESSIONS;
+    let md5_workers = match v.md5_workers.map(usize::try_from) {
+        None => None,
+        Some(Ok(n)) if (1..=MAX_MD5_WORKERS).contains(&n) => Some(n),
+        Some(_) => return Err(field("md5_workers", "must be 1-16")),
+    };
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     let cp018_provider = match v.authz {
         None => None,
@@ -955,6 +990,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             address: None,
             disabled: false,
         },
+        lb_s3_per_source,
         runtime_dir,
         storage_rpc_rel,
         storage_payload_rel,
@@ -965,6 +1001,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         catalog,
         topology,
         exec_sessions,
+        md5_workers,
         #[cfg(feature = "bed-file-identity")]
         storage_targets,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
