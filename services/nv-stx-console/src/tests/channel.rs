@@ -2959,6 +2959,11 @@ fn set_delegation(console: &Console, node: &NodeId, actions: &[&str]) {
 fn dev_session_start_is_refused_when_the_dev_delegation_was_revoked_after_create() {
     rt().block_on(async {
         let b = bed("chan-dev-start-deleg").await;
+        // the card answers no PING between its HELLO and the second start: only the delegation re-check is under test,
+        // never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms, and on a loaded builder
+        // the ALLOW start found no live session (504 CON_CHANNEL_DISCONNECTED: train run 261; 178 of 200 runs under a
+        // 64-wide load, 12 November 2026). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x4a, g);
         delegate_dev(&b.console, &card.node);
