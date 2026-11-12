@@ -41,7 +41,9 @@ use nv_stx_metadata::authority::{
     FAMILY_OBJECT_VERSION_ORDER, MdError, MetadataScope, ScopePurpose,
 };
 use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf, MAX_KEY_LEN, read_header, strinc};
-use nv_stx_metadata::records::deployment_gc::{self as dg, LeaseState, OwnerScopeKind, SafePoint};
+use nv_stx_metadata::records::deployment_gc::{
+    self as dg, LeaseKind, LeaseState, OwnerScopeKind, SafePoint,
+};
 use nv_stx_metadata::records::publication::{EntryKind, ObjectVersionOrder};
 use nv_stx_metadata::value::MAX_STORED_VALUE_LEN;
 use nv_stx_types::id::{BucketId, MvccLeaseId, NamespaceId, TenantId};
@@ -99,7 +101,54 @@ impl TikvAuthority {
     ) -> Result<BucketVersionCount, MdError> {
         count(self, scope, lease, bucket, COUNT_SCAN_BATCH).await
     }
+
+    /// (S4.2 C1) `count_bucket_versions` at one fresh timestamp: registers a `SnapshotInventory` lease of the scope's
+    /// namespace held by this broker (`BrokerLease::register_namespace`), counts under it, then releases it.
+    /// The purpose is checked before anything is registered. A release that fails is logged; its row expires after
+    /// [`COUNT_LEASE_TTL`], and the coordinator fences and sweeps it, so it never holds the safe point for good.
+    ///
+    /// # Errors
+    /// As [`TikvAuthority::count_bucket_versions`]; `MD_AUTHORITY_UNAVAILABLE` on an authority without a broker
+    /// lease (no GC coordination, so no lease can protect the read); the registration's refusal.
+    pub async fn count_bucket_versions_now(
+        &self,
+        scope: &MetadataScope,
+        bucket: BucketId,
+    ) -> Result<BucketVersionCount, MdError> {
+        // SEAM-03 INV-MD-02: OD-MD-26 (a), MeteringReconcile scopes only, before any lease is written
+        if scope.purpose() != ScopePurpose::MeteringReconcile {
+            return Err(violation());
+        }
+        let (Some(t), Some(n)) = (scope.tenant_id(), scope.namespace_id()) else {
+            return Err(violation());
+        };
+        within(scope)?;
+        let gc = self
+            .gc_lease()
+            .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())?;
+        let lease = gc
+            .register_namespace(
+                self.client(),
+                t.as_bytes(),
+                n.as_bytes(),
+                LeaseKind::SnapshotInventory,
+                COUNT_LEASE_TTL,
+            )
+            .await?;
+        let id = MvccLeaseId::from_bytes(lease.lease_id).map_err(|_| malformed())?;
+        let counted = self.count_bucket_versions(scope, &id, bucket).await;
+        if let Err(e) = gc
+            .release_namespace(self.client(), t.as_bytes(), n.as_bytes(), &lease)
+            .await
+        {
+            tracing::warn!(code = %e.code(), "cp-019: a count's namespace lease was not released; it expires");
+        }
+        counted
+    }
 }
+
+/// How long a [`TikvAuthority::count_bucket_versions_now`] lease protects its timestamp if it is never released.
+pub const COUNT_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn violation() -> MdError {
     NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
