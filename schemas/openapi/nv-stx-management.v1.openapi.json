@@ -4368,6 +4368,172 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/service-upgrades": {
+      "get": {
+        "operationId": "system.service_upgrades.list",
+        "responses": {
+          "200": { "description": "Service upgrades" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The node's role and provider upgrades of staged data-service, kms-service, management-service, native-dependency, third-party-runtime and profile artifacts (SEAM-17 §3.12, §3.14.2; SEAM-19 §3.19). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "D1"
+      },
+      "post": {
+        "operationId": "system.service_upgrades.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "201": { "description": "Planned" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Plan a role or provider upgrade to a staged, verified service artifact (SEAM-17 §3.12; mechanics SEAM-19 §3.19); core and plugin/provider artifacts are not this route's. Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34); the request body is defined when the route ships",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "D1"
+      }
+    },
+    "/v1/system/service-upgrades/{upgrade_id}": {
+      "get": {
+        "operationId": "system.service_upgrades.get",
+        "responses": {
+          "200": { "description": "Service upgrade" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A role or provider upgrade's state (SEAM-17 §3.12; SEAM-19 §3.19). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "D1"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/service-upgrades/{upgrade_id}/cancel": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.service_upgrades.cancel",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": { "description": "Cancelled" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Cancel a role or provider upgrade before its unsafe boundary (SEAM-17 §3.12, §3.15's rule). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.cancel",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "D1"
+      }
+    },
+    "/v1/system/service-upgrades/{upgrade_id}/start": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upgrade_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "system.service_upgrades.start",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": { "description": "Started" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Start a planned role or provider upgrade (SEAM-17 §3.12; SEAM-19 §3.19 per-node steps). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:system.service_upgrades.start",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "D1"
+      }
+    },
     "/v1/system/support-bundles": {
       "post": {
         "operationId": "system.support_bundles.create",
