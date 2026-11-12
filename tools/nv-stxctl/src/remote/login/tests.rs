@@ -1053,3 +1053,6 @@ fn looks_secret_matches_token_shapes_only() {
         assert!(!looks_secret(s), "{s}");
     }
 }
+
+#[path = "keypair_tests.rs"]
+mod key_login;

@@ -43,7 +43,7 @@
 //! - `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`, the three built-in alerts with
 //!   their state (`firing`, `ok` or `not_evaluated`), since and detail, printed as the JSON body;
 //! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
-//!   (never an endpoint);
+//!   (never an endpoint), and (S4.22 S2a) `provider`, the CP-006 process's instance and state as `/services` reports it;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `config export`: the redacted desired document, `POST /v1/system/config/export` with no body (node administrators
@@ -68,7 +68,9 @@
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
 //!   the file, or else typed at a prompt on stdin with echo off when stdin is a terminal (WP-D1-14 (15)); `POST
 //!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
-//!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer.
+//!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer;
+//! - `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
+//!   provider login, the challenge signed with the Ed25519 key in the file (0600, owned), the token written as above.
 //!
 //! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
 //!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
@@ -220,6 +222,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
+     login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node or console authority)\n          \
      profile list\n          \
      profile show [<name>]";
@@ -514,6 +517,10 @@ pub(crate) enum Command {
         username: String,
         password_file: Option<PathBuf>,
     },
+    /// `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
+    /// provider login, `POST /v1/auth/challenges` then `.../complete`, signed with the Ed25519 key in the file; the
+    /// access token goes to the token file.
+    KeyLogin { subject: String, key_file: PathBuf },
     /// `logout` (WP-D1-14 task 2, [`login`]): `DELETE /v1/auth/sessions/current`, then the token file is removed.
     Logout,
 }
@@ -1177,6 +1184,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
+        | Command::KeyLogin { .. }
         | Command::Logout
         | Command::TrustUpdate { .. }
         | Command::AccountCreate { .. }
@@ -1400,6 +1408,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     // WP-D1-14 task 2: `login`'s own options
     let (mut username, mut password_file) = (None, None);
+    // S4.7: `login`'s ref-keypair options
+    let (mut subject, mut key_file) = (None, None);
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
     let (mut file, mut if_match, mut key) = (None, None, None);
@@ -1457,10 +1467,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--resume" => &mut resume,
             "--username" => &mut username,
             "--password-file" => &mut password_file,
+            "--subject" => &mut subject,
+            "--key-file" => &mut key_file,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
             "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
             _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
                 return Err(login::PASSWORD_ARGUMENT.to_owned());
+            }
+            "--key" | "--private-key" => return Err(login::KEY_FILE_ARGUMENT.to_owned()),
+            _ if a.starts_with("--key=")
+                || a.starts_with("--private-key=")
+                || a.starts_with("--key-file=") =>
+            {
+                return Err(login::KEY_FILE_ARGUMENT.to_owned());
             }
             _ if a.starts_with("--") && a.contains('=') => {
                 return Err(format!(
@@ -1819,6 +1838,25 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
             return Err("an argument looks like a token: a secret is never an argument".to_owned());
         }
+        (["login"], None) if subject.is_some() || key_file.is_some() => {
+            // S4.7: the ref-keypair login; a password is not part of it
+            if username.is_some() || password_file.is_some() {
+                return Err(
+                    "login takes --username [--password-file] or --subject --key-file, not both"
+                        .to_owned(),
+                );
+            }
+            let (Some(s), Some(k)) = (subject, key_file) else {
+                return Err(format!(
+                    "login --subject <subject> needs --key-file <path>, and --key-file needs --subject; {}",
+                    login::KEY_FILE_ARGUMENT
+                ));
+            };
+            Command::KeyLogin {
+                subject: login::subject(s)?,
+                key_file: PathBuf::from(k),
+            }
+        }
         (["login"], None) => {
             let Some(u) = username else {
                 return Err(format!(
@@ -1893,6 +1931,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--tenant, --namespace, --bucket, --prefix, --content-type, --size-min, --size-max, --count and --facet belong to `search` only"
                 .to_owned(),
         );
+    }
+    if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
+        return Err("--subject and --key-file belong to `login` only".to_owned());
     }
     if (username.is_some() || password_file.is_some())
         && !matches!(command, Command::Login { .. })
@@ -2660,6 +2701,10 @@ pub(crate) fn run_paced(
                 out,
                 err,
             );
+        }
+        Command::KeyLogin { subject, key_file } => {
+            let w = login::NodeWire { r, pin };
+            return login::run_key_login(&w, subject, key_file, owned, out, err);
         }
         Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}

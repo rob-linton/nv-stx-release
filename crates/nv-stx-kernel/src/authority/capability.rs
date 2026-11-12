@@ -592,6 +592,9 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): a destination grant acts on its bucket, owner only
         op::CREATE_DESTINATION_GRANT => (true, "nvstx:CreateDestinationGrant"),
         op::REVOKE_DESTINATION_GRANT => (true, "nvstx:RevokeDestinationGrant"),
+        // Slice 1 of SEAM-21 (pilot): a bucket's limits are read and written on the bucket, owner only
+        op::GET_BUCKET_LIMITS => (true, "nvstx:GetBucketLimits"),
+        op::PUT_BUCKET_LIMITS => (true, "nvstx:PutBucketLimits"),
         _ => {
             return Err(refused(
                 "K2",

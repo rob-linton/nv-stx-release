@@ -121,9 +121,37 @@ pub(crate) fn policy() -> Option<&'static Adapter> {
     }
 }
 
-/// [`policy`] as the trait object a request carries.
+/// [`policy`] as the trait object a request carries (in a test, the one [`bind_for_test`] bound on this thread first).
 pub(crate) fn object_policy() -> Option<&'static dyn VersionPolicy> {
+    #[cfg(test)]
+    if let Some(p) = BOUND.with(core::cell::Cell::get) {
+        return Some(p);
+    }
     policy().map(|a| a as &dyn VersionPolicy)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the policy a test bound on its own thread, so a build without `provider-version-lifecycle` (the
+    /// bed's `bed-config-source`) can publish to a versioned bucket's record in a test that is not about versioning.
+    static BOUND: core::cell::Cell<Option<&'static dyn VersionPolicy>> = const { core::cell::Cell::new(None) };
+}
+
+/// Test-only: unbinds on drop, restoring what was bound before.
+#[cfg(test)]
+pub(crate) struct BoundForTest(Option<&'static dyn VersionPolicy>);
+
+#[cfg(test)]
+impl Drop for BoundForTest {
+    fn drop(&mut self) {
+        BOUND.with(|b| b.set(self.0));
+    }
+}
+
+/// Test-only: binds `p` as this thread's [`object_policy`] until the guard drops.
+#[cfg(test)]
+pub(crate) fn bind_for_test(p: &'static dyn VersionPolicy) -> BoundForTest {
+    BoundForTest(BOUND.with(|b| b.replace(Some(p))))
 }
 
 /// The provider that decides, or the refusal the client sees: none installed is `ERR_FEATURE_NOT_INSTALLED`, an

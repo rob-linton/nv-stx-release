@@ -26,6 +26,9 @@ nv-stx-types  = { workspace = true }
 nv-stx-errors = { workspace = true }
 # SEAM-18 (C2): render_error logs an InternalError's code at error! (the err.* fields), never in the response
 tracing       = { workspace = true }
+# SEAM-21 slice 1: the bucket-limits ETag (`"lim-<generation>"`) and its If-Match parser, one definition with storage's
+# (L5 -> L2, default features: no JSON)
+nv-stx-admission = { workspace = true }
 
 [dev-dependencies]
 # the independent client SigV4 signer (#347), the oracle of the CT-S3-02 positives

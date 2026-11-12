@@ -6,11 +6,12 @@
 //! - Step 1-2: every sample is carried from its receipt to now along boottime and widened by `drift_bound_ppm` of
 //!   the carried span; a sample older than `evidence_max_age_ms` is not evidence.
 //! - Step 3: the largest set of intersecting intervals (Marzullo's sweep) must have at least `min_agreeing_sources`
-//!   members, else `Blocked(SourceDisagreement)`; the qualified interval is that set's intersection.
+//!   members, else `Blocked(SourceDisagreement)`; the qualified interval is that set's intersection. A source whose
+//!   carried interval is wider than `2 × max_uncertainty_ms` does not count (XO ruling, 10 November 2026).
 //! - Step 4: a half-width above `max_uncertainty_ms`, or too few fresh samples, is `Degraded` once the node has been
 //!   `Qualified` (`Qualifying` before).
-//! - Step 5: a lower bound more than `rollback_tolerance_ms` below the persisted `TimeFrontier.hwm_lower`, or an upper
-//!   bound that far below the previous qualified interval carried to now, is `Blocked(Rollback)`; a lower bound more
+//! - Step 5: an upper bound more than `rollback_tolerance_ms` below the persisted `TimeFrontier.hwm_lower`, or below
+//!   the previous qualified interval carried to now, is `Blocked(Rollback)`; a lower bound more
 //!   than `max_forward_step_ms` above that prediction is `Blocked(ForwardJump)`.
 //! - Step 9: [`Qualifier::frontier_due`] offers a new `hwm_lower` at most once per `sample_interval_ms`; the caller
 //!   CASes it and reports the write through [`Qualifier::frontier_written`].
@@ -211,6 +212,7 @@ impl Qualifier {
         }
         let p = self.params;
         let max_age = u64::from(p.evidence_max_age_ms).saturating_mul(1_000_000);
+        let max_width = i64::from(p.max_uncertainty_ms) * 2 * NS_PER_MS;
         let fresh: Vec<(i64, i64)> = self
             .samples
             .iter()
@@ -229,6 +231,10 @@ impl Qualifier {
                     p.drift_bound_ppm,
                 )
             })
+            // Per SEAM-06 §3.15.4 step 3 (XO ruling M3, 10 November 2026), a source whose own interval is wider than
+            // 2 × max_uncertainty_ms never counts, so one wide (or delay-inflated) source cannot let a bad one
+            // intersect a thin edge of it
+            .filter(|&(l, h)| h.checked_sub(l).is_some_and(|w| w <= max_width))
             .collect();
         let need = usize::from(p.min_agreeing_sources.max(1));
         if fresh.len() < need {
@@ -238,12 +244,13 @@ impl Qualifier {
         if agreeing < need || tied {
             return self.block(BlockReason::SourceDisagreement);
         }
-        if (hi - lo) / 2 > i64::from(p.max_uncertainty_ms) * NS_PER_MS {
+        if hi.checked_sub(lo).is_none_or(|w| w > max_width) {
             return self.unavailable(TimeState::Degraded);
         }
         let tolerance = i64::from(p.rollback_tolerance_ms) * NS_PER_MS;
+        // step 5 (XO ruling M2): the interval's upper bound against the frontier, so normal jitter never blocks
         if let Some(f) = self.frontier
-            && lo
+            && hi
                 < f.as_millis()
                     .saturating_mul(NS_PER_MS)
                     .saturating_sub(tolerance)
@@ -441,6 +448,56 @@ mod tests {
             q2.evaluate(20 * S).unwrap_err().state,
             TimeState::Blocked(BlockReason::Rollback)
         );
+    }
+
+    /// XO ruling M2: the frontier check reads the upper bound; exactly at hwm_lower − tolerance is allowed, 1 ns
+    /// below is Rollback.
+    #[test]
+    fn the_frontier_rollback_boundary_is_the_upper_bound() {
+        let f_ms = T0 / NS_PER_MS + 10_000;
+        let at = |upper_ns: i64| {
+            let mut q = q(2, Some(UnixMillis::from_millis(f_ms)));
+            let s = SourceSample {
+                boottime_ns: S,
+                lower_unix_ns: upper_ns - 4 * NS_PER_MS,
+                upper_unix_ns: upper_ns,
+            };
+            q.observe(0, s);
+            q.observe(1, s);
+            q.evaluate(S)
+        };
+        let edge = (f_ms - 2_000) * NS_PER_MS;
+        at(edge).unwrap();
+        assert_eq!(
+            at(edge - 1).unwrap_err().state,
+            TimeState::Blocked(BlockReason::Rollback)
+        );
+        // normal jitter: the lower bound well below the frontier, the upper bound above it, is not a rollback
+        let mut q = q(2, Some(UnixMillis::from_millis(f_ms)));
+        let s = SourceSample {
+            boottime_ns: S,
+            lower_unix_ns: (f_ms - 3_900) * NS_PER_MS,
+            upper_unix_ns: (f_ms + 50) * NS_PER_MS,
+        };
+        q.observe(0, s);
+        q.observe(1, s);
+        q.evaluate(S).unwrap();
+    }
+
+    /// XO ruling M3: a source wider than 2 × max_uncertainty never counts toward min_agreeing.
+    #[test]
+    fn deny_a_wide_source_does_not_count_and_allow_one_at_the_cap() {
+        // DENY: a ±2.5 s source plus one honest ±5 ms source: only one counts, so the node stays Qualifying
+        let mut d = q(2, None);
+        d.observe(0, sample(10, T0, 2_500));
+        d.observe(1, sample(10, T0 + 2_000 * NS_PER_MS, 5));
+        assert_eq!(d.evaluate(10 * S).unwrap_err().state, TimeState::Qualifying);
+        // ALLOW: a source exactly at the cap (±2 s) counts with an honest one inside it
+        let mut a = q(2, None);
+        a.observe(0, sample(10, T0, 2_000));
+        a.observe(1, sample(10, T0 + 1_000 * NS_PER_MS, 5));
+        let n = a.evaluate(10 * S).unwrap();
+        assert_eq!(n.lower().as_millis(), T0 / NS_PER_MS + 995);
     }
 
     #[test]
