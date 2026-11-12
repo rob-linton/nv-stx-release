@@ -138,8 +138,10 @@ pub(crate) struct Values {
 
     /// S6.27 ([`PUT_ZERO_COPY_KEY`], the PUT copy-cut): a PUT's windows are received as `Bytes` slices of their frames
     /// and handed to the record write as they are, never copied between the RPC session and the drive writer's
-    /// `pwritev`. Only a `data-path` build accepts it (every other build: unknown key, exit 78). OFF when absent; `false`
-    /// copies every window into its records as before.
+    /// `pwritev`. Only a `data-path` build accepts it (every other build: unknown key, exit 78). ON when absent in
+    /// x86_64 builds (since the two i4i.16xlarge A/Bs of 12 November 2026: +14.1 % and +16.1 % PUT MiB/s, −11.7 % and
+    /// −12.9 % CPU per GiB), OFF when absent on aarch64 until it is measured there; `false` copies every window into its
+    /// records as before.
     #[cfg(feature = "data-path")]
     #[serde(default = "put_zero_copy_default")]
     put_zero_copy: bool,
@@ -273,10 +275,13 @@ fn drive_writers_default() -> bool {
     true
 }
 
-/// S6.27 (the PUT copy-cut): off unless the values say `true`, until the A/B measures it.
+/// S6.27 (the PUT copy-cut): on for x86_64 builds unless the values say `false` (XO GO of 13 November 2026, after the
+/// copy-cut A/B and its counterbalanced repeat: `evidence/runs/s627-copycut-ab-x86-20261112/` and
+/// `evidence/runs/s627-fio-floor-ab2-x86-20261112/`). Off on every other arch, aarch64 (BF3) included, until an
+/// aarch64 A/B is measured (XO ruling of 13 November 2026 on #2086: both A/Bs ran on x86 i4i only).
 #[cfg(feature = "data-path")]
 fn put_zero_copy_default() -> bool {
-    false
+    cfg!(target_arch = "x86_64")
 }
 
 /// S6.20 E3b-3: 65,536 events (256 × `MAX_OUTBOX_READ`; nv-stx5's default, to be confirmed by a c32 reading).
@@ -313,7 +318,7 @@ pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_grou
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 
-/// S6.27: the key of the PUT copy-cut (off by default).
+/// S6.27: the key of the PUT copy-cut (on by default in x86_64 builds, off on aarch64 until measured there).
 #[cfg(feature = "data-path")]
 pub(crate) const PUT_ZERO_COPY_KEY: &str = "put_zero_copy";
 
@@ -1294,7 +1299,7 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
 
-    /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); off by default.
+    /// S6.27: the PUT copy-cut ([`PUT_ZERO_COPY_KEY`]); on by default in x86_64 builds, off on aarch64.
     #[cfg(feature = "data-path")]
     pub(crate) put_zero_copy: bool,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,

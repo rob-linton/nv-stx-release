@@ -1158,14 +1158,30 @@ fn s627_drive_writers_is_on_by_default() {
     }
 }
 
-/// S6.27 (the PUT copy-cut): `put_zero_copy` is OFF when absent, so a start without it runs today's copying PUT path.
-/// ALLOW: `true` and `false` both load as given. DENY: a wrongly typed value refuses the start (exit 78), never read as
-/// either.
+/// S6.27 (the PUT copy-cut; XO GO of 13 November 2026 after two x86 A/Bs, and the XO ruling on #2086 the same day):
+/// `put_zero_copy` is ON when absent in an x86_64 build, so a start without it takes the copy-cut PUT path, and OFF
+/// when absent in an aarch64 (BF3) build until an aarch64 A/B is measured. ALLOW: `true` and `false` both load as given
+/// on every arch (an explicit `false` keeps the copying path). DENY: a wrongly typed value refuses the start (exit 78),
+/// never read as either.
 #[cfg(feature = "data-path")]
 #[test]
-fn s627_put_zero_copy_is_off_by_default() {
+fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     let d = parse_t(&file(values("pzc-default"), ROLE)).expect("the default config starts");
-    assert!(!d.put_zero_copy, "put_zero_copy must default off");
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        d.put_zero_copy,
+        "put_zero_copy must default on in an x86_64 build"
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        !d.put_zero_copy,
+        "put_zero_copy must default off in an aarch64 build until it is measured there"
+    );
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    assert!(
+        !d.put_zero_copy,
+        "put_zero_copy must default off on an unmeasured arch"
+    );
     for on in [true, false] {
         let mut v = values("pzc-set");
         v[PUT_ZERO_COPY_KEY] = json!(on);
