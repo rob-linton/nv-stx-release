@@ -152,6 +152,9 @@ rcgen = { workspace = true }
 # P4b: the endpoint-certificate test's TLS client (a handshake against nv-stx-net's tls.s3 configuration in every build;
 # the lb's own rustls edge is optional and bed-only); dev edge only, [library]
 rustls = { workspace = true }
+# S6.27: the MD5 pool test pins its thread to 16 CPUs (`sched_setaffinity`, rustix `thread`), as a pinned lb runs; dev
+# edge only, the product graph keeps the features above
+rustix = { workspace = true, features = ["thread"] }
 
 [lints]
 workspace = true

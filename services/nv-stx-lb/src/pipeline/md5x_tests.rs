@@ -26,6 +26,56 @@ fn reference(data: &[u8]) -> [u8; 16] {
     Md5::digest(data).into()
 }
 
+/// S6.27: an lb pinned to 16 CPUs (the bench's `taskset -c 16-23,48-55`) sizes its MD5 pool past one worker. The count
+/// comes from this thread's affinity, read the way `Md5Pool::get` reads it on the first PUT (`available_parallelism`);
+/// main's `cpus / 16` gave such an lb one worker, which capped every PUT at about 1 GiB/s.
+#[test]
+fn a_pinned_sixteen_cpu_lb_gets_more_than_one_md5_worker() {
+    use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
+    std::thread::spawn(|| {
+        let all = sched_getaffinity(None).expect("harness: this thread's affinity");
+        let mut pinned = CpuSet::new();
+        let mut n = 0;
+        for cpu in 0..CpuSet::MAX_CPU {
+            if n == 16 {
+                break;
+            }
+            if all.is_set(cpu) {
+                pinned.set(cpu);
+                n += 1;
+            }
+        }
+        assert!(n >= 4, "harness: this host offers {n} CPUs");
+        sched_setaffinity(None, &pinned).expect("harness: pin this thread");
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        assert_eq!(cpus, n, "the count is the pinned affinity, not the host's");
+        let workers = pool_workers(None, cpus);
+        assert!(workers > 1, "{cpus} CPUs got {workers} worker(s)");
+        if n == 16 {
+            assert_eq!(workers, 8, "16 pinned CPUs give 8 workers");
+        }
+    })
+    .join()
+    .expect("the pinned thread");
+    // the sizes the bench and the T1-100 hosts see, and the bounds
+    assert_eq!(workers_for(16), 8);
+    assert_eq!(workers_for(8), 4);
+    assert_eq!(workers_for(1), 1);
+    assert_eq!(workers_for(0), 1);
+    assert_eq!(workers_for(72), MAX_WORKERS);
+    assert_eq!(workers_for(96), MAX_WORKERS);
+}
+
+/// S6.27: the `md5_workers` key overrides the formula, either way, and stays within 1..=MAX_WORKERS.
+#[test]
+fn the_md5_workers_key_overrides_the_cpu_formula() {
+    assert_eq!(pool_workers(None, 16), 8);
+    assert_eq!(pool_workers(Some(2), 16), 2);
+    assert_eq!(pool_workers(Some(12), 8), 12);
+    assert_eq!(pool_workers(Some(0), 16), 1);
+    assert_eq!(pool_workers(Some(99), 16), MAX_WORKERS);
+}
+
 #[test]
 fn rfc_1321_vectors() {
     let cases: [(&[u8], &str); 7] = [

@@ -16,13 +16,14 @@ use aws_lc_rs::signature::{
 use nv_stx_mgmt_api::auth::{ChallengeCompleteRequest, ChallengeRequest};
 
 use super::super::keypair::{
-    PEM_BEGIN, PEM_END, base64, hex, is_ref_keypair_message, parse_key, path_safe, unhex,
+    NODE_AUDIENCE_PREFIX, PEM_BEGIN, PEM_END, base64, hex, is_ref_keypair_message, parse_key,
+    path_safe, unhex,
 };
 use super::*;
 
 const SEED: [u8; 32] = [7; 32];
 const TXN_ID: &str = "lt_00000000000000000000000004";
-const AUDIENCE: &str = "nv-stx-node:nd_00000000000000000000000001";
+const AUDIENCE: &str = "nv-stx-mgmt:node:nd_00000000000000000000000001";
 
 /// Standard base64 with padding (RFC 4648 §4), the encoder the decoder under test is checked against.
 fn b64(bytes: &[u8]) -> String {
@@ -74,14 +75,30 @@ fn public_key() -> Vec<u8> {
         .to_vec()
 }
 
-/// The agent's `ref_keypair_message` shape for fixed facts.
-fn message() -> Vec<u8> {
+/// The audience the card in `<d>` pins (`nv-stx-mgmt:node:<its NodeId>`), from its MK certificate `ca`.
+fn node_audience(ca: &Path) -> String {
+    let r = parse_argv(&[
+        "--endpoint",
+        "https://127.0.0.1:1",
+        "--ca-file",
+        ca.to_str().unwrap(),
+        "logout",
+    ])
+    .unwrap();
+    format!(
+        "{NODE_AUDIENCE_PREFIX}{}",
+        crate::remote::load_pin(&r).unwrap().node_id.to_text()
+    )
+}
+
+/// The agent's `ref_keypair_message` shape for fixed facts and `audience`.
+fn message(audience: &str) -> Vec<u8> {
     let mut m = b"nv-stx/authn/ref-keypair/v1\0".to_vec();
     m.extend_from_slice(&[0x11; 16]);
     m.extend_from_slice(&[0x22; 32]);
     m.extend_from_slice(&[0x33; 16]);
-    m.extend_from_slice(&u16::try_from(AUDIENCE.len()).unwrap().to_be_bytes());
-    m.extend_from_slice(AUDIENCE.as_bytes());
+    m.extend_from_slice(&u16::try_from(audience.len()).unwrap().to_be_bytes());
+    m.extend_from_slice(audience.as_bytes());
     m.extend_from_slice(&[0x44; 32]);
     m
 }
@@ -235,8 +252,21 @@ fn the_key_file_parser_takes_pkcs8_ed25519_only() {
 
 #[test]
 fn only_a_ref_keypair_message_and_a_plain_transaction_id_are_accepted() {
-    let m = message();
-    assert!(is_ref_keypair_message(&m));
+    let m = message(AUDIENCE);
+    assert!(is_ref_keypair_message(&m, AUDIENCE.as_bytes()));
+    // DENY (review M1): another node's audience, of the same length or another, is refused
+    let other_node = AUDIENCE.replace("01", "02");
+    assert_eq!(other_node.len(), AUDIENCE.len());
+    for other in [other_node.as_str(), "nv-stx-mgmt:node:nd_1", ""] {
+        assert!(
+            !is_ref_keypair_message(&message(other), AUDIENCE.as_bytes()),
+            "{other}"
+        );
+        assert!(
+            is_ref_keypair_message(&message(other), other.as_bytes()),
+            "{other}"
+        );
+    }
     let mut other_domain = m.clone();
     other_domain[0] = b'N';
     let mut long_audience = m.clone();
@@ -247,7 +277,7 @@ fn only_a_ref_keypair_message_and_a_plain_transaction_id_are_accepted() {
         m[..m.len() - 1].to_vec(),
         Vec::new(),
     ] {
-        assert!(!is_ref_keypair_message(&bad));
+        assert!(!is_ref_keypair_message(&bad, AUDIENCE.as_bytes()));
     }
     assert!(path_safe(TXN_ID));
     for bad in [
@@ -267,7 +297,7 @@ fn only_a_ref_keypair_message_and_a_plain_transaction_id_are_accepted() {
 fn key_login_signs_the_challenge_and_writes_the_token() {
     let d = tmp("key-allow");
     let (cfg, ca) = card(&d);
-    let m = message();
+    let m = message(&node_audience(&ca));
     let (port, rx) = serve(
         cfg,
         vec![
@@ -392,14 +422,14 @@ fn a_bad_key_file_is_refused_before_any_connection() {
 fn a_foreign_challenge_or_a_refusal_writes_nothing() {
     let d = tmp("key-deny");
     let (cfg, ca) = card(&d);
-    let mut foreign = message();
+    let mut foreign = message(&node_audience(&ca));
     foreign[0] = b'X';
     let (port, rx) = serve(
         cfg,
         vec![
             Answer::Reply(201, challenge_ok(&foreign)),
             Answer::Reply(401, UNAUTHENTICATED.to_owned()),
-            Answer::Reply(201, challenge_ok(&message())),
+            Answer::Reply(201, challenge_ok(&message(&node_audience(&ca)))),
             Answer::Reply(401, UNAUTHENTICATED.to_owned()),
         ],
     );
@@ -447,5 +477,40 @@ fn a_foreign_challenge_or_a_refusal_writes_nothing() {
         rx.recv_timeout(Duration::from_millis(200)).is_err(),
         "no further request"
     );
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// DENY (authn, review M1): a well-formed challenge whose audience is another node's (a relayed transaction) is never
+/// signed: one request, no `complete`, no token. ALLOW is `key_login_signs_the_challenge_and_writes_the_token`, whose
+/// challenge carries this card's audience.
+#[test]
+fn a_challenge_for_another_node_is_never_signed() {
+    let d = tmp("key-audience");
+    let (cfg, ca) = card(&d);
+    let mine = node_audience(&ca);
+    assert!(mine.starts_with("nv-stx-mgmt:node:nd_"), "{mine}");
+    // another card's NodeId, so the same length and shape
+    std::fs::create_dir_all(d.join("other")).unwrap();
+    let other = node_audience(&card(&d.join("other")).1);
+    assert_ne!(other, mine);
+    let (port, rx) = serve(
+        cfg,
+        vec![Answer::Reply(201, challenge_ok(&message(&other)))],
+    );
+    profile(&d, port, &ca);
+    let k = key_file(&d, &v1_der(), 0o600);
+    let (code, out, err) = cli(&strs(&key_argv(&k)), &d, &process_owns);
+    assert_eq!(code, EXIT_INTERNAL, "{err}");
+    assert!(
+        err.contains("nothing was signed") && err.contains(&mine),
+        "{err}"
+    );
+    assert!(next(&rx).0.starts_with("POST /v1/auth/challenges HTTP/1.1"));
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "no complete is sent"
+    );
+    no_token(&out, &err);
+    assert!(!token_of(&d).exists());
     let _ = std::fs::remove_dir_all(d);
 }

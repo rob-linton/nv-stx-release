@@ -18,6 +18,7 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -52,13 +53,15 @@ use nv_stx_object_io::pipeline::delete::{
     DeleteOutcome, DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current,
     withdraw_given_up_only, written_marker,
 };
+use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
-use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
+use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, ReadScopes, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteCandidate, CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload,
     complete_upload, complete_upload_gated, create_upload,
 };
+use nv_stx_object_io::pipeline::put::{StripeMode, StripePlan};
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
 use nv_stx_object_io::pipeline::tagging::{TagsRequest, write_tags};
@@ -96,12 +99,17 @@ use super::{
     LocalExec, ReadFailed, SessionParts, UploadOp, WorkerCredits, admit, credits, envelope_scope,
 };
 use crate::acceptor::{ExecConn, ExecServe, LbExecPeer};
+use crate::drives::DriveSet;
 use crate::meta_serve::SharedAuthority;
 use nv_stx_types::Cbe as _;
 use nv_stx_types::guard::PolicyGuardSet;
 
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
+
+// S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools
+#[cfg(test)]
+mod drive_tests;
 
 /// The inline window that fits a 64 KiB frame body: 60 KiB, so an encoded `StreamEvent` fits (nv-stx8's pilot framing,
 /// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
@@ -291,8 +299,9 @@ fn pow2_window() -> bool {
 /// `check_block_size` is a power of two (SEAM-04 §3.22, 4 KiB..=1 MiB), so a power-of-two window at least the check
 /// block starts and ends each piece of a lease on its check blocks, and the piece's CRC-32C is derived from the
 /// record's table CRCs (`wire_crc32c`) with no second pass over the bytes. The cap is min(agreed body bound, packet
-/// cap) − 64 (425 864 B on a stock host's 212 992 `wmem_max`), so a relay GET outside the band, served inline at its
-/// 1 MiB plan, took that second pass on every piece, and each window waited on more than one packet.
+/// cap, the kernel-safe packet) − 64 (the acceptor's `window_cap_of`): 81,920 B packets, so a 64 KiB window on any
+/// host, where a large `wmem_max` once allowed 512 KiB windows whose packets failed with ENOBUFS (S6.29). A record
+/// whose check block exceeds the window takes the second pass over the bytes.
 fn inline_window(plan: Option<usize>, cap: usize, pow2: bool) -> usize {
     let w = plan.unwrap_or(WINDOW_BYTES).min(cap).max(1);
     if pow2 {
@@ -332,7 +341,7 @@ struct Allocation {
     gate: Arc<placement::WriteGate>,
 }
 
-/// The allocation of `(tenant, namespace)` on the open pool.
+/// The allocation of `(tenant, namespace)` in `allocations` (one pool's: each lies on one pool, SEAM-04 §3.6).
 fn allocation_of(
     allocations: &[Allocation],
     tenant: [u8; 16],
@@ -343,42 +352,152 @@ fn allocation_of(
         .find(|a| a.tenant == tenant && a.namespace == namespace)
 }
 
-/// The data path once the one pool is open.
-pub(crate) struct DataPath {
-    engine: Arc<GetEngine<SharedAuthority>>,
-    pub(crate) pool: Arc<OpenPool>,
+/// One open pool of the data path (S6.27): its ID, the allocations its `ALLOC.desc` files hold and its placement
+/// inputs, for the capacity re-check of a refused write (none without a registration row).
+struct PoolData {
+    id: DriveId,
     allocations: Vec<Allocation>,
-    /// The pool's placement inputs, for the capacity re-check of a refused write (none without a registration row).
     placement: Option<placement::PoolPlacement>,
 }
 
+/// The data path once the pools are open.
+pub(crate) struct DataPath {
+    engine: Arc<GetEngine<SharedAuthority>>,
+    /// Every open pool, one drive each (S6.27): the node's store, routing writes by allocation and reads by locator.
+    pub(crate) drives: Arc<DriveSet<OpenPool>>,
+    /// In `drives`' pool order.
+    pools: Vec<PoolData>,
+    /// S6.27: the node-wide round-robin a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object.
+    next_start: AtomicUsize,
+    /// S6.27: the drive write variant every PUT's records take (variant (ii) `Batch` by default; the bed's
+    /// `bed_stripe` chooses `Record` for its A/B).
+    stripe: StripeMode,
+    /// S6.27 (`drive_writers`, on by default): whether a PUT takes a drive plan at all; off, its records are written
+    /// inline through `drives`' one pool, as before.
+    drive_writers: bool,
+}
+
 impl DataPath {
-    /// The kernel store scope of a read or reclaim: its own namespace's allocation, under the token's capability.
-    fn store_scope(
+    /// The kernel store scope of a read or reclaim on `pool`: its own namespace's allocation there, under the token's
+    /// capability. Never WRITE ([`store_scope`]).
+    fn store_scope_on(
         &self,
+        pool: &DriveId,
         ctx: &RequestContext,
         capability: [u8; 16],
         ops: StoreOps,
     ) -> Option<StoreScope> {
-        store_scope(&self.allocations, ctx, capability, ops)
+        let p = self.pools.iter().find(|p| p.id == *pool)?;
+        store_scope(&p.allocations, ctx, capability, ops)
     }
 
-    /// The kernel WRITE store scope of a request, through its allocation's placement verdict (re-checked for
-    /// capacity), or why there is none.
+    /// S6.27 (the SEAM-04 owner's Q1 ruling, Option A): a GET's kernel READ scopes, one per open pool that holds the
+    /// namespace's allocation, each minted by [`store_scope`] from the verified context and that pool's allocation
+    /// table under the request's capability (never WRITE), with this node's pools, so a locator only selects among
+    /// them; `None` when no pool holds the allocation (the concealed refusal, as before S6.27).
+    fn read_scopes(&self, ctx: &RequestContext, capability: [u8; 16]) -> Option<ReadScopes> {
+        read_scopes(&self.pools, ctx, capability)
+    }
+
+    /// S6.27: [`write_scopes`] over this node's pools.
+    fn write_scopes(
+        &self,
+        ctx: &RequestContext,
+        capability: [u8; 16],
+    ) -> Result<Vec<(DriveId, StoreScope)>, placement::WriteRefusal> {
+        write_scopes(&self.pools, ctx, capability)
+    }
+
+    /// S6.27: the next home index `h` into `n` write scopes (`n` > 0).
+    fn home(&self, n: usize) -> usize {
+        self.next_start
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % n.max(1)
+    }
+
+    /// The kernel WRITE store scope of a request on its home pool `h` (S6.27: the node-wide rotation over the pools
+    /// that take its writes), through its allocation's placement verdict, or why there is none.
     pub(crate) fn write_scope(
         &self,
         ctx: &RequestContext,
         capability: [u8; 16],
     ) -> Result<StoreScope, placement::WriteRefusal> {
-        let s = ctx.scope();
-        let a = placement::write_allocation(
-            &self.allocations,
-            self.placement.as_ref(),
+        let mut scopes = self.write_scopes(ctx, capability)?;
+        let h = self.home(scopes.len());
+        Ok(scopes.swap_remove(h).1)
+    }
+}
+
+/// S6.27 (the SEAM-04 owner's Q1 ruling, Option A): a GET's kernel READ scopes over `pools`, one per pool that holds
+/// the namespace's allocation, each minted by [`store_scope`] (never WRITE) from the verified context and that pool's
+/// allocation table under `capability`, with the pools' IDs; `None` when no pool holds the allocation.
+fn read_scopes(
+    pools: &[PoolData],
+    ctx: &RequestContext,
+    capability: [u8; 16],
+) -> Option<ReadScopes> {
+    let scopes = pools
+        .iter()
+        .filter_map(|p| store_scope(&p.allocations, ctx, capability, StoreOps::READ))
+        .collect();
+    ReadScopes::new(scopes, pools.iter().map(|p| p.id).collect())
+}
+
+/// S6.27: the kernel WRITE store scope of a request on every pool of `pools` whose allocation of the namespace has a
+/// valid placement (re-checked for capacity), in pool order; or, when no pool has one, why the first pool has none
+/// (with one pool: exactly its answer, as before S6.27).
+fn write_scopes(
+    pools: &[PoolData],
+    ctx: &RequestContext,
+    capability: [u8; 16],
+) -> Result<Vec<(DriveId, StoreScope)>, placement::WriteRefusal> {
+    let s = ctx.scope();
+    let now = Instant::now();
+    let mut first = None;
+    let mut out = Vec::with_capacity(pools.len());
+    for p in pools {
+        let scope = placement::write_allocation(
+            &p.allocations,
+            p.placement.as_ref(),
             *s.tenant.as_bytes(),
             *s.namespace.as_bytes(),
-            Instant::now(),
-        )?;
-        scope_of(a, ctx, capability, StoreOps::WRITE).ok_or(placement::WriteRefusal::NoAllocation)
+            now,
+        )
+        .and_then(|a| {
+            scope_of(a, ctx, capability, StoreOps::WRITE)
+                .ok_or(placement::WriteRefusal::NoAllocation)
+        });
+        match scope {
+            Ok(scope) => out.push((p.id, scope)),
+            Err(r) => {
+                first.get_or_insert(r);
+            }
+        }
+    }
+    match (out.is_empty(), first) {
+        (true, Some(r)) => Err(r),
+        (true, None) => Err(placement::WriteRefusal::NoAllocation),
+        (false, _) => Ok(out),
+    }
+}
+
+/// S6.27: the drive write variant of every PUT unless the bed's `bed_stripe` A/B knob says otherwise: (ii), whole
+/// batches with up to `max(N, 2)` in flight (the XO's default, 12 November 2026), in every build.
+pub(crate) const DEFAULT_STRIPE: StripeMode = StripeMode::Batch;
+
+/// S6.27: one PUT's drive plan, which every PUT takes (the default write path, any pool count): its kernel WRITE scopes
+/// on the pools taking the namespace's writes, its home index `h` and the variant.
+fn drive_plan<'a>(
+    drives: &'a dyn DynDriveIo,
+    scopes: Vec<(DriveId, StoreScope)>,
+    h: usize,
+    mode: StripeMode,
+) -> StripePlan<'a> {
+    StripePlan {
+        drives,
+        scopes,
+        start: h,
+        mode,
     }
 }
 
@@ -476,9 +595,14 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// SEAM-13: storage's own admission, re-verified each time a crash replay builds its recovery view.
     admitted: Arc<dyn super::bench_replay::AdmittedNow>,
     device_context_digest: [u8; 16],
-    pool_root: Option<PathBuf>,
-    /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
-    pool_ref: Option<nv_stx_topology::placement::OpaquePoolRef>,
+    /// This node's pool rows (S6.27: one per data drive): each pool's CP-014 root and its pool ID, the opaque pool
+    /// CP-013 places on (SEAM-11 §3.20).
+    pools: Vec<(PathBuf, DriveId)>,
+    /// S6.27: the drive write variant every PUT's records take: (ii) `Batch` in every build, unless the bed's
+    /// `bed_stripe` chooses `Record` for its A/B.
+    stripe: StripeMode,
+    /// S6.27: the per-drive writer path and striping (`drive_writers`); on by default.
+    drive_writers: bool,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
@@ -714,17 +838,20 @@ impl<S: ExecSource> ExecHost<S> {
         stamp: crate::stamp::StampClock,
         knobs: Knobs,
     ) -> Self {
-        // PILOT: the one pool row for this node (`<mount>/nv-stx` is CP-014's pool root)
-        let row = source.pool_row(&service.issuer.node);
-        let pool_root = row
-            .as_ref()
-            .map(|(mount, _)| mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
-        let pool_ref = row
-            .as_ref()
-            .map(|(_, pool)| nv_stx_topology::placement::OpaquePoolRef::new(*pool.as_bytes()));
-        // the S1 node spool on this node's pool (SEAM-18 §3.7; SEAM-19 0.46 §3.9), opened once for the process
+        // this node's pool rows, one per data drive (`<mount>/nv-stx` is CP-014's pool root)
+        let rows = source.pool_rows(&service.issuer.node);
+        let pools = rows
+            .iter()
+            .map(|(mount, pool)| {
+                (
+                    mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT),
+                    *pool.as_bytes(),
+                )
+            })
+            .collect();
+        // the S1 node spool on this node's first pool (SEAM-18 §3.7; SEAM-19 0.46 §3.9), opened once for the process
         let s1 = super::audit_s1::start(
-            row.as_ref().map(|(mount, _)| mount.as_path()),
+            rows.first().map(|(mount, _)| mount.as_path()),
             Path::new(super::audit_s1::PRODUCERS_DIR),
             *service.issuer.node.as_bytes(),
         );
@@ -752,8 +879,9 @@ impl<S: ExecSource> ExecHost<S> {
             service,
             admitted,
             device_context_digest,
-            pool_root,
-            pool_ref,
+            pools,
+            stripe: DEFAULT_STRIPE,
+            drive_writers: false,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1075,7 +1203,7 @@ impl<S: ExecSource> ExecHost<S> {
     pub(crate) fn start_without_pool(self: &Arc<Self>) {
         // main's `ExecSource::window_source` gives the bed's holder count; a product source keeps no window (0: refused)
         let holders = self.source.window_source().map_or(0, |(h, _)| h);
-        if !pool_less_start(self.pool_root.is_some(), holders) {
+        if !pool_less_start(!self.pools.is_empty(), holders) {
             return;
         }
         let host = Arc::clone(self);
@@ -1300,8 +1428,9 @@ impl<S: ExecSource> ExecHost<S> {
                 given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
-            let meta_segments: std::collections::HashSet<[u8; 16]> =
-                metas.iter().map(|(_, r)| r.locator.segment_id).collect();
+            // the carriers' own segments and every segment their `records` name (S6.27: on any pool; review H1 of lane
+            // nv-stx on cd3564762), so a refused carrier's data records are held with it, never swept as orphans
+            let meta_segments = super::bench_replay::carrier_segments(&metas);
             let replay_started = std::time::Instant::now();
             let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
             let n = replay_namespace_quarantining(
@@ -1440,6 +1569,33 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S6.27 (the bed's `[metadata] bed_stripe`, an A/B knob): the drive write variant of every PUT; every other host
+    /// keeps the default, (ii) `Batch`.
+    #[cfg_attr(
+        not(feature = "bed-config-source"),
+        allow(dead_code, reason = "the knob is the bed's")
+    )]
+    pub(crate) fn with_stripe(mut self, stripe: StripeMode) -> Self {
+        if stripe != StripeMode::Batch {
+            tracing::warn!(stripe = ?stripe, "exec: the drive write variant is set (bed A/B knob)");
+        }
+        self.stripe = stripe;
+        self
+    }
+
+    /// S6.27 (`drive_writers`): PUT records go through the drives' own writer threads and stripe over the node's pools;
+    /// off (the default) every PUT writes inline as before.
+    pub(crate) fn with_drive_writers(mut self, on: bool) -> Self {
+        if on {
+            tracing::warn!(
+                key = crate::config::DRIVE_WRITERS_KEY,
+                "exec: PUT records are written on the per-drive writer threads (S6.27)"
+            );
+        }
+        self.drive_writers = on;
+        self
+    }
+
     /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.
     pub(crate) fn with_whole_digest_on(
         mut self,
@@ -1484,28 +1640,53 @@ pub(crate) fn whole_digest_rule(
 
 impl<S: ExecSource> DataSink for ExecHost<S> {
     fn hosted(&self, engine: Arc<dyn Any + Send + Sync>, store: Arc<dyn Any + Send + Sync>) {
-        let (Ok(engine), Ok(pool)) = (
+        let (Ok(engine), Ok(drives)) = (
             engine.downcast::<GetEngine<SharedAuthority>>(),
-            store.downcast::<OpenPool>(),
+            store.downcast::<DriveSet<OpenPool>>(),
         ) else {
             tracing::error!(
                 "exec: the hosted engine or store is not the bed's type; no Dispatch is served"
             );
             return;
         };
-        // WP-D0-15 task 5 (SEAM-11 §3.20): only allocations CP-013 proposed and the kernel validated take writes
-        let (placement, allocations) = match (self.pool_root.as_deref(), self.pool_ref) {
-            (Some(root), Some(pool)) => {
-                let p = placement::PoolPlacement::new(
-                    self.service.issuer.node,
-                    pool,
-                    Box::new(placement::PoolRoot(root.to_path_buf())),
-                );
-                let a = placement::place_pool(&p, scan_allocations(root), Instant::now());
-                (Some(p), a)
+        // WP-D0-15 task 5 (SEAM-11 §3.20): only allocations CP-013 proposed and the kernel validated take writes. S6.27:
+        // per open pool, matched to this node's row by its pool ID (the opener verified POOL.desc against that row)
+        let mut pools: Vec<PoolData> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (id, _) in drives.each() {
+            let (placement, allocations) = match self.pools.iter().find(|(_, p)| *p == id) {
+                Some((root, _)) => {
+                    let p = placement::PoolPlacement::new(
+                        self.service.issuer.node,
+                        nv_stx_topology::placement::OpaquePoolRef::new(id),
+                        Box::new(placement::PoolRoot(root.clone())),
+                    );
+                    let a = placement::place_pool(&p, scan_allocations(root), Instant::now());
+                    (Some(p), a)
+                }
+                None => {
+                    tracing::warn!(
+                        "exec: an open pool has no row of this node; it holds no allocation and takes no write"
+                    );
+                    (None, Vec::new())
+                }
+            };
+            for a in &allocations {
+                // an allocation names one pool (SEAM-04 §3.6): one found on two pools routes nowhere, so nothing is
+                // served (fail closed)
+                if !seen.insert(a.id) || drives.bind_allocation(a.id, id).is_err() {
+                    tracing::error!(
+                        "exec: an allocation is on more than one pool or cannot be bound; no Dispatch is served"
+                    );
+                    return;
+                }
             }
-            _ => (None, Vec::new()),
-        };
+            pools.push(PoolData {
+                id,
+                allocations,
+                placement,
+            });
+        }
         // option (A): the crash replay of answered PUTs whose publication never committed, before the data path serves
         // anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing and is retried until it succeeds. It runs at EVERY
         // start, whatever `object_meta_one_sync` says now (XO, review M1 raised to HIGH): a crash with the switch on
@@ -1527,8 +1708,21 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                             let upto = Some(super::bench_ack::seed_commit_clock(
                                 self.rt.block_on(self.meta.authority().current_ts()),
                             )?);
-                            let scopes =
-                                self.bench_replay(pool.store(), &allocations, upto, quarantine)?;
+                            // S6.27 (SEAM-04 owner's Q2): every pool is scanned for carriers, each against its own
+                            // allocations' replay floors (one per pool, never one for the set)
+                            let mut scopes: Vec<NamespaceScope> = Vec::new();
+                            for ((_, open), p) in drives.each().zip(&pools) {
+                                for s in self.bench_replay(
+                                    open.store(),
+                                    &p.allocations,
+                                    upto,
+                                    quarantine,
+                                )? {
+                                    if !scopes.contains(&s) {
+                                        scopes.push(s);
+                                    }
+                                }
+                            }
                             Ok::<_, super::bench_replay::ReplayFailure>((scopes, upto))
                         })
                         .join()
@@ -1583,24 +1777,29 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 }
             }
         }
+        let per_pool: Vec<Vec<Allocation>> = pools.iter().map(|p| p.allocations.clone()).collect();
         tracing::info!(
-            allocations = allocations.len(),
+            pools = pools.len(),
+            allocations = per_pool.iter().map(Vec::len).sum::<usize>(),
+            stripe = ?self.stripe,
             "exec: data path ready (pilot)"
         );
         spawn_reclaimer(
             self.reclaim.clone(),
             self.meta.clone(),
-            pool.clone(),
-            allocations.clone(),
+            drives.clone(),
+            per_pool.clone(),
             self.rt.clone(),
         );
         // option (A), E5: the replay floor follows the segments this process closes (only after the replay succeeded)
-        spawn_replay_floor(pool.clone(), allocations.clone(), self.bench.clone());
+        spawn_replay_floor(drives.clone(), per_pool, self.bench.clone());
         let _ = self.data.set(DataPath {
             engine,
-            pool,
-            allocations,
-            placement,
+            drives,
+            pools,
+            next_start: AtomicUsize::new(0),
+            stripe: self.stripe,
+            drive_writers: self.drive_writers,
         });
     }
 
@@ -2020,9 +2219,12 @@ fn settle_floor(
 /// to their allocation's floor. A wait that runs out, or a write that fails, keeps them for the next pass; a process
 /// that stops first leaves them to the next start's scan. With no bench state no PUT carries an OBJECT_META, so
 /// nothing is waited for.
+///
+/// S6.27 (SEAM-04 owner's Q2): every pool keeps its own floor: each pool's closed segments are taken from that pool and
+/// settled on its own allocations (`per_pool[i]` is pool `i` of `drives`), never one floor for the set.
 fn spawn_replay_floor(
-    pool: Arc<OpenPool>,
-    allocations: Vec<Allocation>,
+    drives: Arc<DriveSet<OpenPool>>,
+    per_pool: Vec<Vec<Allocation>>,
     bench: Option<Arc<super::bench_ack::BenchAck>>,
 ) {
     let mut cap = [0u8; 16];
@@ -2035,11 +2237,14 @@ fn spawn_replay_floor(
     let spawned = std::thread::Builder::new()
         .name("nvstx-replay-floor".into())
         .spawn(move || {
-            let mut pending: Vec<([u8; 16], [u8; 16])> = Vec::new();
+            // per pool, in `drives`' order: the (allocation, segment) pairs closed and not yet settled
+            let mut pending: Vec<Vec<([u8; 16], [u8; 16])>> = vec![Vec::new(); per_pool.len()];
             loop {
                 std::thread::sleep(FLOOR_TICK);
-                pending.extend(pool.store().take_retired());
-                if pending.is_empty() {
+                for ((_, open), p) in drives.each().zip(pending.iter_mut()) {
+                    p.extend(open.store().take_retired());
+                }
+                if pending.iter().all(Vec::is_empty) {
                     continue;
                 }
                 // the epoch is read after the take: every carrier in a segment taken holds a lower ticket
@@ -2048,24 +2253,28 @@ fn spawn_replay_floor(
                 {
                     continue;
                 }
-                let mut kept = Vec::new();
-                for a in &allocations {
-                    let segs: Vec<[u8; 16]> = pending
-                        .iter()
-                        .filter(|(alloc, _)| *alloc == a.id)
-                        .map(|(_, s)| *s)
-                        .collect();
-                    if segs.is_empty() {
-                        continue;
+                for (((_, open), allocations), pending) in
+                    drives.each().zip(&per_pool).zip(pending.iter_mut())
+                {
+                    let mut kept = Vec::new();
+                    for a in allocations {
+                        let segs: Vec<[u8; 16]> = pending
+                            .iter()
+                            .filter(|(alloc, _)| *alloc == a.id)
+                            .map(|(_, s)| *s)
+                            .collect();
+                        if segs.is_empty() {
+                            continue;
+                        }
+                        let held = replay_read_scope(a, cap)
+                            .is_ok_and(|read| settle_floor(open.store(), &read, &segs, "serving"));
+                        if !held {
+                            kept.extend(segs.iter().map(|s| (a.id, *s)));
+                        }
                     }
-                    let held = replay_read_scope(a, cap)
-                        .is_ok_and(|read| settle_floor(pool.store(), &read, &segs, "serving"));
-                    if !held {
-                        kept.extend(segs.iter().map(|s| (a.id, *s)));
-                    }
+                    // a segment of no served allocation has no floor to join
+                    *pending = kept;
                 }
-                // a segment of no served allocation has no floor to join
-                pending = kept;
             }
         });
     if spawned.is_err() {
@@ -2076,11 +2285,13 @@ fn spawn_replay_floor(
 }
 
 /// WP-D0-13 task 6: the reclaimer's thread, one pass every [`Reclaimer::tick`] for the life of the process (bed only).
+/// S6.27: a namespace is swept on every pool that holds its allocation (`per_pool[i]` is pool `i` of `drives`), each
+/// sweep under that allocation's own READ and RECLAIM scopes; the set routes each call by allocation.
 fn spawn_reclaimer(
     reclaim: Arc<Reclaimer>,
     meta: SharedAuthority,
-    pool: Arc<OpenPool>,
-    allocations: Vec<Allocation>,
+    drives: Arc<DriveSet<OpenPool>>,
+    per_pool: Vec<Vec<Allocation>>,
     rt: Handle,
 ) {
     let tick = reclaim.tick();
@@ -2089,8 +2300,16 @@ fn spawn_reclaimer(
         .spawn(move || {
             loop {
                 std::thread::sleep(tick);
-                rt.block_on(reclaim.run_once(meta.authority(), &*pool, |ctx, cap, ops| {
-                    store_scope(&allocations, ctx, cap, ops)
+                rt.block_on(reclaim.run_once(meta.authority(), &*drives, |ctx, cap| {
+                    per_pool
+                        .iter()
+                        .filter_map(|allocations| {
+                            Some((
+                                store_scope(allocations, ctx, cap, StoreOps::READ)?,
+                                store_scope(allocations, ctx, cap, StoreOps::RECLAIM)?,
+                            ))
+                        })
+                        .collect()
                 }));
             }
         });
@@ -2266,6 +2485,17 @@ fn failure(status: RpcStatus, error: &NvStxError) -> proto::ResponseEnvelope {
 
 fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelope {
     failure(status, &NvStxError::builder(c).build())
+}
+
+/// The answer of a GET whose frame could not be sent: a send refused for want of memory and still refused after its
+/// bounded retries ([`StreamIo::send_failed_short`]) is a retryable overload (`DECLINED_OVERLOAD`
+/// `ERR_RESERVE_EXHAUSTED`, the lb's 503 SlowDown when nothing was streamed yet); any other is the lost transport.
+fn send_lost(io: &dyn StreamIo) -> proto::ResponseEnvelope {
+    if io.send_failed_short() {
+        code(RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)
+    } else {
+        code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)
+    }
 }
 
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
@@ -2540,8 +2770,8 @@ impl<S: ExecSource> SessionExec<S> {
             BoundGeneration::UnresolvedCurrent => VersionSelector::Current,
         };
         let cap = *a.capability.header().capability_id.as_bytes();
-        let Some(store_scope) = data.store_scope(&a.ctx, cap, StoreOps::READ) else {
-            tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on the open pool");
+        let Some(store_scope) = data.read_scopes(&a.ctx, cap) else {
+            tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on an open pool");
             return code(RpcStatus::Failed, err::ERR_NOT_AVAILABLE);
         };
         let req = GetRequest {
@@ -2846,7 +3076,7 @@ impl<S: ExecSource> SessionExec<S> {
                         }
                     } else if !io.send_window(seq, offset, chunk, crc32c) {
                         // sent from the lease's bytes, with no copy (StreamIo::send_window)
-                        return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+                        return send_lost(io);
                     }
                     seq = seq.wrapping_add(1);
                     offset = offset.saturating_add(u64::from(len));
@@ -2858,7 +3088,7 @@ impl<S: ExecSource> SessionExec<S> {
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
         }))) {
-            return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+            return send_lost(io);
         }
         // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its own reads
         if matches!(req.version, VersionSelector::Current) {
@@ -2885,16 +3115,29 @@ impl<S: ExecSource> SessionExec<S> {
         let cap = *a.capability.header().capability_id.as_bytes();
         // WP-D0-15 task 5: the write's placement verdict; a refusal is logged with its stored reason, and a capacity
         // refusal answers PF_NO_CAPACITY (S3 ServiceUnavailable 503, retryable), re-checked at most once a second
-        let store_scope = match data.write_scope(&a.ctx, cap) {
+        let scopes = match data.write_scopes(&a.ctx, cap) {
             Ok(s) => s,
             Err(r) => {
                 tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, err.code = %r.code(), "exec: PUT or UploadPart refused before streaming");
                 return code(RpcStatus::Failed, r.code());
             }
         };
+        // S6.27: the PUT's home pool `h`, from the node-wide rotation: a single-record, inline, held or stream-lane PUT
+        // lands wholly there, a striped one starts there (record or batch 0), and its RECLAIM scope is that pool's
+        let h = data.home(scopes.len());
+        let Some((home, store_scope)) = scopes.get(h).cloned() else {
+            return code(RpcStatus::Failed, err::ERR_INTERNAL);
+        };
         // SEAM-04 INV-PF-21: the kernel's RECLAIM scope, same allocation and capability; release_stream names exact
         // segment generations under it, and only for a PUT abandoned before its publication began
-        let reclaim = data.store_scope(&a.ctx, cap, StoreOps::RECLAIM);
+        let reclaim = data.store_scope_on(&home, &a.ctx, cap, StoreOps::RECLAIM);
+        // S6.27 (the XO's default write path, any pool count): every PUT's records go through the drives' own writer
+        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
+        // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
+        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool
+        let stripe = data
+            .drive_writers
+            .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
         // WP-D0-13 task 6 PR-2: the namespace goes on CP-017's sweep before any record, so its orphans are found
         self.host.reclaim.note(&a.ctx, cap);
         let publisher = MdPublisher(
@@ -2912,9 +3155,10 @@ impl<S: ExecSource> SessionExec<S> {
             lb: self.lb_instance.clone(),
             lb_admission: self.lb_admission,
             reads: &self.host.reads,
-            store: &*data.pool,
+            store: &*data.drives,
             scope: store_scope,
             reclaim,
+            stripe,
             publisher: &publisher,
             rt: &self.host.rt,
             keys: &self.host.keys,
@@ -5016,7 +5260,7 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D0-13 task 6 PR-2: on CP-017's sweep before the carrier record, so an orphaned one is found
         self.host.reclaim.note(&a.ctx, cap);
         let Ok(lane) = nv_stx_object_io::pipeline::put::CommitLane::for_record(
-            &*data.pool,
+            &*data.drives,
             store_scope,
             &a.ctx,
             lease,
@@ -6237,6 +6481,40 @@ mod tests {
         fn max_window(&self) -> usize {
             self.0
         }
+    }
+
+    /// A stream whose every send fails; `.0`: for want of memory (still refused after the retries) or for a lost peer.
+    struct SendFails(bool);
+
+    impl StreamIo for SendFails {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            Err(StreamClosed)
+        }
+        fn send_event(&mut self, _: px::StreamEvent) -> bool {
+            false
+        }
+        fn send_failed_short(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// S6.29 arm B (ENOBUFS under page-cache fragmentation): a GET frame the kernel still refused for want of memory
+    /// after the bounded retries is a retryable overload (DECLINED_OVERLOAD ERR_RESERVE_EXHAUSTED, the lb's 503
+    /// SlowDown), never ERR_TRANSPORT_LOST; a send that failed for a lost peer stays ERR_TRANSPORT_LOST.
+    #[test]
+    fn a_get_send_short_of_memory_is_a_retryable_overload_not_a_lost_transport() {
+        let mut short = SendFails(true);
+        assert!(!short.send_window(0, 0, &[1, 2, 3], 0));
+        assert_eq!(
+            send_lost(&short),
+            code(RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)
+        );
+        let mut lost = SendFails(false);
+        assert!(!lost.send_window(0, 0, &[1, 2, 3], 0));
+        assert_eq!(
+            send_lost(&lost),
+            code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)
+        );
     }
 
     /// (operator q44 R-E) A stream over a relay pool: the lb's grants are queued, the posts recorded.

@@ -890,6 +890,22 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         self.ingest.as_ref().map_or(1, PutSession::batch)
     }
 
+    /// S6.27: stripes this PUT's records over the node's pools (`PutSession::set_stripe`, which applies it only to a
+    /// multi-record PUT written as records, never to a held one); called right after `accept` and the bench hold,
+    /// before any window. Whether it applies.
+    ///
+    /// # Errors
+    /// The session's refusal of a plan that is not this request's own.
+    pub(crate) fn set_stripe(
+        &mut self,
+        plan: nv_stx_object_io::pipeline::put::StripePlan<'s>,
+    ) -> Result<bool, NvStxError> {
+        match self.ingest.as_mut() {
+            Some(ingest) => ingest.set_stripe(&self.ctx, plan),
+            None => Ok(false),
+        }
+    }
+
     pub(crate) fn accepted(&self) -> px::Accepted {
         px::Accepted {
             exec: Some(self.exec.clone()),
