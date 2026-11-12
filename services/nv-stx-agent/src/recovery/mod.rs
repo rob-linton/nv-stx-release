@@ -3,11 +3,13 @@
 //! (rulings D118b-R1..R10) adds the recovery socket `agent.recovery.local` ([`socket`]) and the login and status over
 //! it ([`login`]): `POST /v1/recovery/challenges`, `POST /v1/recovery/sessions` and `GET /v1/recovery`. Slice 2
 //! (rulings D118c-E1..E9) adds `GET /v1/recovery/evidence` ([`evidence`]). Slice 3 adds `POST /v1/recovery/resume`
-//! ([`resume`]).
+//! ([`resume`]). Slice 4 adds `POST /v1/recovery/providers` ([`providers`]), the node's installation create for the
+//! recovery session.
 
 pub(crate) mod evidence;
 pub(crate) mod login;
 pub(crate) mod policy;
+pub(crate) mod providers;
 pub(crate) mod resume;
 pub(crate) mod socket;
 
@@ -15,6 +17,8 @@ pub(crate) mod socket;
 mod evidence_tests;
 #[cfg(test)]
 mod login_tests;
+#[cfg(test)]
+mod providers_tests;
 #[cfg(test)]
 mod resume_tests;
 #[cfg(test)]

@@ -39,7 +39,7 @@ fn resume_req(bearer: Option<&str>) -> Vec<u8> {
 }
 
 /// A generic host's platform facts (the packages store only needs well-formed ones here).
-fn facts() -> nv_stx_package::PlatformFacts {
+pub(super) fn facts() -> nv_stx_package::PlatformFacts {
     nv_stx_package::PlatformFacts {
         deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
         host_class: Some("generic-x86_64-nvme".to_owned()),
