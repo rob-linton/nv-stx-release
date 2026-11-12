@@ -1430,6 +1430,57 @@ async fn preserve_a_grant_of_a_slot_an_ended_get_still_holds_waits_for_its_relea
     );
 }
 
+/// #1393 review M1, the cancel case (S6.29 B1 review): a GET dropped with read-ahead windows already queued for it
+/// (each holding its relay slot) releases those slots at once, rather than parking them in the read path's channel
+/// until that read-path slot is reused, so the lb's next grant of them never waits on a lease nobody will drop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_dropped_get_releases_the_slots_of_its_queued_windows() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 4);
+    // no recorded digest: the plain path, so no hasher takes the next window out of the channel
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let slots = HostPool::with_reuse(
+        PoolConfig {
+            slots: 3,
+            slot_bytes: SLOT,
+            align: 64,
+        },
+        Reuse::SameNamespace,
+    )
+    .unwrap();
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(s.bind_slots(slots.clone()));
+    for i in 0..3 {
+        s.grant_slot(i);
+    }
+    // the first window is taken and handed off; the next is read ahead into its slot and queued
+    let first = s.next().await.unwrap().unwrap();
+    assert_eq!(first.hand_off(), 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while slots.stats().in_use < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        slots.stats().in_use >= 1,
+        "a read-ahead window holds its slot"
+    );
+    // a 10 KB read finishes in microseconds: by now the window is queued for the stream, not in flight
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    drop(s);
+    // nothing else opens a stream on this read path, so a parked window would hold its slot for good
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while slots.stats().in_use > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        slots.stats().in_use,
+        0,
+        "the dropped GET's queued windows released their slots"
+    );
+}
+
 // ---- a one-window GET reads in place (x86 64 KiB GET c1 attribution, 8 November 2026)
 
 /// An object with no recorded digest, so its whole GET takes the plain path (no digest thread).
