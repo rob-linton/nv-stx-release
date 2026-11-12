@@ -4314,12 +4314,28 @@ impl<S: ExecSource> SessionExec<S> {
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         let mut entropy = OsEntropy::new();
         // WP-D0-13 task 6: also the ID of the `gc.handoff` event a Complete over an existing object commits with
-        let (Ok(commit_id), Ok(manifest_id), Ok(handoff_event_id)) = (
+        // S6.25 (SEAM-05 E11, SEAM-18 T1): and the IDs of the version's `io.object.published` record, minted once: a
+        // one-sync Complete's carrier names them and its background publication writes them; a two-sync one (or the
+        // fallback, which follows a one-sync attempt that wrote nothing) commits them with the version
+        let (
+            Ok(commit_id),
+            Ok(manifest_id),
+            Ok(handoff_event_id),
+            Ok(audit_event_id),
+            Ok(audit_outbox_id),
+        ) = (
             ids::mint::<Storage, CommitKind>(&mut entropy),
             ids::mint::<Storage, ManifestKind>(&mut entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut entropy),
-        ) else {
+            ids::mint::<Storage, nv_stx_types::id::AuditEventKind>(&mut entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+        )
+        else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let audit = nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id,
+            outbox_event_id: audit_outbox_id,
         };
         let parts: Vec<ListedPart<'_>> = list
             .iter()
@@ -4353,6 +4369,7 @@ impl<S: ExecSource> SessionExec<S> {
                 handoff_event_id,
                 // the background publication mints its own (`route_put::MdPublisher::complete_upload_ordered`)
                 committed_event_id: None,
+                audit,
                 // ungated (checked above): no pre-publish result, candidate or recheck
                 metadata: None,
                 gated: None,
@@ -4403,6 +4420,7 @@ impl<S: ExecSource> SessionExec<S> {
             placement_generation: a.placement,
             handoff_event_id,
             committed_event_id,
+            audit,
             metadata: None,
             gated: None,
             gate: None,
@@ -4608,10 +4626,12 @@ pub(crate) fn complete_committed(
 ) {
     // S6.20 E3b-3 (nv-stx5, no undercount): the Complete's outbox events count in the namespace's T1
     // reserve now, in the object's partition: at most a superseded version's gc.handoff plus, with a
-    // consumer, its object.committed, so the upper bound is counted (an overcount is the safe direction)
+    // consumer, its object.committed, plus (S6.25) its T1 io.object.published record, so the upper bound is counted (an
+    // overcount is the safe direction)
     let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
     // a Complete can commit a gc.handoff and an object.committed; counting both overcounts at worst, which only makes the sealer wake sooner (SEAM-03 owner, 9 Nov)
-    for _ in 0..1 + usize::from(minted) {
+    // S6.25: and, always, its T1 io.object.published record (with it the sealer seals the partition, acking these too)
+    for _ in 0..2 + usize::from(minted) {
         sealer.committed(ctx, bucket, partition);
     }
 }
@@ -4642,7 +4662,7 @@ impl<S: ExecSource> SessionExec<S> {
     ) -> Option<proto::ResponseEnvelope> {
         use super::bench_ack::READ_BARRIER;
         use super::complete_sync::{EarlyComplete, EarlyIds, LivePorts, complete_early};
-        use nv_stx_types::id::{AuditEventKind, RecordKind, StagingLeaseKind};
+        use nv_stx_types::id::{RecordKind, StagingLeaseKind};
         let ack = self.host.bench.as_ref()?;
         let data = self.host.data.get()?;
         let bucket = tmpl.bucket;
@@ -4688,14 +4708,16 @@ impl<S: ExecSource> SessionExec<S> {
         }
         // SEAM-02 INV-DM-24: kernel-issued and random
         let mut entropy = OsEntropy::new();
-        let (Ok(lease), Ok(record_id), Ok(audit_event_id), Ok(outbox_event_id)) = (
+        let (Ok(lease), Ok(record_id)) = (
             ids::mint::<Storage, StagingLeaseKind>(&mut entropy),
             ids::mint::<Storage, RecordKind>(&mut entropy),
-            ids::mint::<Storage, AuditEventKind>(&mut entropy),
-            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
         ) else {
             return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
         };
+        // S6.25: the carrier's audit ref names the IDs the background publication's io.object.published record commits
+        // with (`complete_sync`: the job carries them to `bench_ack::complete_job`)
+        let (audit_event_id, outbox_event_id) =
+            (tmpl.audit.audit_event_id, tmpl.audit.outbox_event_id);
         let cap = *a.capability.header().capability_id.as_bytes();
         let bench = super::bench_ack::BenchPut {
             ack: Arc::clone(ack),

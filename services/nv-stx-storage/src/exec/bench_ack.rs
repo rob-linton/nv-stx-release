@@ -2341,6 +2341,12 @@ fn complete_job(
         handoff_event_id: job.handoff_event_id,
         // the publication port draws the object.committed event's ID when a feed or an index is on (as a PUT's)
         committed_event_id: None,
+        // S6.25: the T1 record's IDs are the ones the acked answer's carrier named (a replay re-run settles through the
+        // marker as Repeated and writes no second record)
+        audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id: job.audit_event_id,
+            outbox_event_id: job.outbox_event_id,
+        },
     };
     let (fate, overrode) = publisher.complete_upload_ordered_on(rt, &req)?;
     tracing::debug!(

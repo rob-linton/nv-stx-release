@@ -17,6 +17,14 @@ use nv_stx_format::manifest::{LEAF_RECORD_KIND_DATA, LeafEntry};
 const UPLOAD: u8 = 0x55;
 const OTHER_KEY: &[u8] = b"photos/b.jpg";
 
+/// (S6.25) The IDs of a test Complete's T1 `io.object.published` record.
+pub(crate) fn complete_audit() -> CompleteAudit {
+    CompleteAudit {
+        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xE7; 16]).unwrap(),
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE8; 16]).unwrap(),
+    }
+}
+
 pub(crate) fn upload_id() -> UploadId {
     UploadId::from_bytes([UPLOAD; 16]).unwrap()
 }
@@ -606,6 +614,7 @@ fn complete_event(
             placement_generation: 7,
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
             committed_event_id,
+            audit: crate::pipeline::multipart::tests::complete_audit(),
             metadata: None,
             gated: None,
             gate: None,
@@ -731,8 +740,9 @@ fn complete_allow_publishes_the_assembly_and_completes_the_upload() {
             sha256(page_of(&md, &ctx, m).as_bytes())
         );
     }
-    // head, version, order, release, root page and the marker; the upload row is rewritten, no RecordDirectory row
-    assert_eq!(rows(&md), before + 6);
+    // head, version, order, release, root page and the marker, and (S6.25, SEAM-05 E11) the T1 io.object.published
+    // outbox event with its partition head; the upload row is rewritten, no RecordDirectory row
+    assert_eq!(rows(&md), before + 8);
     let s = md.0.lock().unwrap();
     let m = s.markers.last().unwrap();
     assert_eq!(m.commit_id, vec![0xC5; 16]);
@@ -1720,6 +1730,7 @@ fn gated_req<'a>(
         placement_generation: 7,
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
         committed_event_id: None,
+        audit: crate::pipeline::multipart::tests::complete_audit(),
         metadata,
         gated,
         gate: None,
@@ -1928,6 +1939,7 @@ fn complete_req<'a>(
         placement_generation: 7,
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
         committed_event_id: None,
+        audit: crate::pipeline::multipart::tests::complete_audit(),
         metadata: None,
         gated: None,
         gate: None,
@@ -2013,6 +2025,7 @@ pub(crate) fn ordered(
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x30; 16])
                 .unwrap(),
             committed_event_id: None,
+            audit: crate::pipeline::multipart::tests::complete_audit(),
         },
     ))
 }
@@ -2207,6 +2220,7 @@ fn mp2b_an_ordered_complete_refuses_a_pinned_page_that_is_not_its_own_root() {
                 etag,
                 handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
                 committed_event_id: None,
+                audit: crate::pipeline::multipart::tests::complete_audit(),
             },
         ))
     };
@@ -2514,3 +2528,176 @@ fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
 // q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
 #[path = "multipart_mp2c_tests.rs"]
 mod mp2c;
+
+/// S6.25: a stored outbox event as (partition, commit order, type, outbox event ID, payload).
+type StoredEvent = (u16, u64, String, Vec<u8>, Vec<u8>);
+
+/// S6.25: every outbox event in the store as (partition, commit order, type, outbox event ID, payload), in key order,
+/// read back through SEAM-03's outbox codec.
+fn outbox_events(md: &Mem, ctx: &RequestContext) -> Vec<StoredEvent> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope(ctx), p, 0).unwrap();
+        for (k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            let order = u64::from_be_bytes(k[k.len() - 24..k.len() - 16].try_into().unwrap());
+            out.push((p, order, ev.r#type, ev.id, ev.data));
+        }
+    }
+    out
+}
+
+/// S6.25: the T1 records the test Complete's IDs name (`complete_audit`), each decoded through SEAM-18's audit codec
+/// (independent of the producer's builder): (partition, order, the decoded event).
+fn complete_records(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Vec<(u16, u64, nv_stx_telemetry::audit::proto::AuditEvent)> {
+    outbox_events(md, ctx)
+        .into_iter()
+        .filter(|(_, _, t, id, _)| t == "nvstx.audit.required.v1" && id == &vec![0xE8; 16])
+        .map(|(p, o, _, _, data)| {
+            (
+                p,
+                o,
+                nv_stx_telemetry::audit::decode(&data)
+                    .unwrap()
+                    .event()
+                    .clone(),
+            )
+        })
+        .collect()
+}
+
+/// S6.25: `e` is the T1 `io.object.published` record of commit `commit`, generation `generation`, at `version_seq`,
+/// in stream partition `p`, and is the last event its Complete committed in `p` (the builder's order).
+fn assert_complete_record(
+    md: &Mem,
+    ctx: &RequestContext,
+    rec: &(u16, u64, nv_stx_telemetry::audit::proto::AuditEvent),
+    commit: [u8; 16],
+    generation: [u8; 16],
+    version_seq: u64,
+) {
+    let (p, order, e) = rec;
+    assert_eq!(
+        *p,
+        crate::pipeline::committed_event::partition_of(bucket_ctx().bucket, &key(KEY)),
+        "the object's partition"
+    );
+    assert_eq!(
+        e.kind_code,
+        nv_stx_telemetry::audit::kinds::IO_OBJECT_PUBLISHED
+    );
+    assert_eq!(e.event_id, vec![0xE7; 16]);
+    let stream = e.stream.as_ref().unwrap();
+    assert_eq!(
+        stream.stream_kind,
+        nv_stx_telemetry::audit::proto::StreamKind::T1 as i32
+    );
+    assert_eq!(stream.partition, p.to_be_bytes().to_vec());
+    match e.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(nv_stx_telemetry::audit::proto::audit_details::Details::IoObjectPublished(d)) => {
+            assert_eq!(d.commit_id, commit.to_vec());
+            assert_eq!(d.internal_generation, generation.to_vec());
+            assert_eq!(
+                (d.public_version_id.as_str(), d.version_seq),
+                ("null", version_seq)
+            );
+        }
+        other => panic!("not io.object.published details: {other:?}"),
+    }
+    let last = outbox_events(md, ctx)
+        .into_iter()
+        .filter(|(q, ..)| q == p)
+        .map(|(_, o, ..)| o)
+        .max();
+    assert_eq!(
+        last,
+        Some(*order),
+        "the record is the partition's last event"
+    );
+}
+
+/// S6.25 (SEAM-05 E11; SEAM-18 owner's ruling of 11 November 2026) ALLOW, two-sync: a published Complete commits
+/// exactly one T1 `io.object.published` record of its version, with its `object.committed` and in the same
+/// transaction (one commit), LAST in the object's partition. Before S6.25 it committed none (nv-stx2's finding (1) on
+/// #1946).
+#[test]
+fn s625_a_two_sync_complete_commits_one_io_object_published_record_last() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let commits = md.0.lock().unwrap().commits;
+    let listed = listed_of(&[(1, E1), (2, E2)]);
+    let feed = nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap();
+    let out = complete_event(&md, &ctx, KEY, &listed, 0xC5, Some(feed)).unwrap();
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one transaction");
+    let recs = complete_records(&md, &ctx);
+    assert_eq!(recs.len(), 1, "one record per committed version");
+    assert_complete_record(
+        &md,
+        &ctx,
+        &recs[0],
+        [0xC5; 16],
+        *complete_gen().as_bytes(),
+        out.version_seq,
+    );
+    // its object.committed is in the same partition, before the record
+    let committed = outbox_events(&md, &ctx)
+        .into_iter()
+        .find(|(.., t, id, _)| t == "nvstx.object.committed.v1" && id == &vec![0x26; 16])
+        .expect("the object.committed event");
+    assert_eq!(committed.0, recs[0].0);
+    assert!(committed.1 < recs[0].1);
+}
+
+/// S6.25 ALLOW and the SEAM-18 owner's conditions 2 and 3, one-sync: the ordered publication of an acked Complete
+/// commits exactly one T1 record (last in its partition), under the IDs its carrier named; a re-run of the same
+/// Complete (a replay or settle) writes no second record, and nothing refused or aborted is audited.
+#[test]
+fn s625_an_ordered_complete_commits_one_record_and_a_rerun_writes_no_second() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Published, false)
+    );
+    let recs = complete_records(&md, &ctx);
+    assert_eq!(recs.len(), 1);
+    assert_complete_record(&md, &ctx, &recs[0], [0xD1; 16], [0xD1 ^ 0x0F; 16], 1);
+    // condition 2: the same Complete again (its marker settles it) writes no second record
+    let _ = ordered(&md, &ctx, &p, 0xD1, 100);
+    assert_eq!(
+        complete_records(&md, &ctx).len(),
+        1,
+        "a re-run wrote a second record"
+    );
+    // condition 3: a refused Complete (its upload is now Completed by another list) audits nothing
+    assert!(complete(&md, &ctx, KEY, &[(1, E1)], 0xC9).is_err());
+    assert_eq!(complete_records(&md, &ctx).len(), 1);
+}
+
+/// S6.25 PRESERVE: an acked Complete superseded by a later PUT of its key publishes no version, so it writes no record
+/// (the PUT has its own).
+#[test]
+fn s625_a_superseded_ordered_complete_writes_no_record() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let case = Case::new(0x43, 0x83, &[5]);
+    let mut put = case.req(&ctx);
+    put.committed_at_ns = T0 + 150;
+    put.tso_ordered = true;
+    block_on(crate::pipeline::publication::publish(&md, &put)).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Superseded, false)
+    );
+    assert!(complete_records(&md, &ctx).is_empty());
+}

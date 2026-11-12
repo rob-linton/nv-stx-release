@@ -2921,7 +2921,7 @@ mod bed_rerun {
                 seen: Mutex<Vec<Published>>,
                 live: Option<Arc<Reclaimer>>,
                 /// E3: each publication's T1 `io.object.published` inputs, `(event_id, request_id)` (the event's
-                /// `trace_id` is its request ID, `published_audit::event`).
+                /// `trace_id` is its request ID, `published_audit::event_of`).
                 events: Mutex<Vec<(AuditEventId, RequestId)>>,
                 /// S6.20 E3b-3: each publication's kernel-minted context (a test builds a restart's live view from it).
                 ctxs: Mutex<Vec<RequestContext>>,
