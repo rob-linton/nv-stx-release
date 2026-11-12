@@ -116,8 +116,8 @@ fn lookups() {
         assert!(by_ordinal(m).unwrap().id.as_str().starts_with("requests."));
     }
     // unassigned codes (55 is CreateTenantPrincipal since S1.14 task 3, 56 and 57 the destination-grant writes since
-    // WP-D2-05 task 2 PR-2, 58-62 the S4.6 writer-lock operations and 63-64 the bucket-limits operations of slice 1 of
-    // SEAM-21, so the probe past the last code is 65)
+    // WP-D2-05 task 2 PR-2, 58-62 the S4.6 writer-lock operations and 63-64 the bucket-limits operations of slice 1
+    // of SEAM-21, so the probe past the last code is 65)
     for c in [0, 14, 19, 29, 37, 46, 65, 0x7FFF, u16::MAX] {
         assert_eq!(class_of(c), None, "{c}");
     }
