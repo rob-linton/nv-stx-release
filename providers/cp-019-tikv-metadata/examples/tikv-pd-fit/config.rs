@@ -45,8 +45,80 @@ fn cn_list(cns: &[String]) -> String {
     format!("cert-allowed-cn = [{}]", items.join(", "))
 }
 
+/// S6.28 step 1 [PROPOSED]: the least `server.grpc-concurrency` a store on `cores` CPUs should run, `cores / 2` within
+/// 2..=8. Measured (nv-stx8, arm64 PUT c32 after region splits, main c075f06da): 2 gRPC threads ran at 1.87 of 2 cores
+/// and queued every view read (cp019.view 7.18 ms); 8 cut it to 1.91 ms and gave +18.5 % obj/s. On the card TiKV
+/// shares its 8 cores with nv-stx-storage and nv-stx-lb, so the card's value (4 here) awaits its own cell.
+#[must_use]
+pub(crate) fn grpc_floor(cores: usize) -> u32 {
+    u32::try_from(cores / 2).unwrap_or(u32::MAX).clamp(2, 8)
+}
+
+/// The CPUs this process may run on (`nr_cpus=8` on the card); 2 when the host does not say.
+pub(crate) fn host_cores() -> usize {
+    std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get)
+}
+
+/// The value of `key` in `[table]` of `toml_text`, unparsed (`""` is the root table); `None` when not set.
+fn value_of<'a>(toml_text: &'a str, table: &str, key: &str) -> Option<&'a str> {
+    let mut current = "";
+    for line in toml_text.lines().map(str::trim) {
+        if let Some(t) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            current = t.trim();
+        } else if let Some((k, v)) = line.split_once('=')
+            && current == table
+            && k.trim() == key
+        {
+            return Some(v.trim().trim_matches('"'));
+        }
+    }
+    None
+}
+
+/// S6.28 step 1: what a TiKV configuration for a store on `cores` CPUs, in a deployment of `stores` TiKV stores, leaves
+/// slow (warnings, never a refusal: the operator qualifies the values, SEAM-03 §8):
+/// - `server.grpc-concurrency` unset (TiKV's own default) or below [`grpc_floor`];
+/// - with one store, load-based region splitting left on: it moves load between stores, so with one it only splits a
+///   PUT's write set across regions (nv-stx8: 9 load splits in a minute of PUT c32, 1PC 99 % → 0 %). Off means
+///   `[split]` `qps-threshold` ≥ 1e8, `byte-threshold` ≥ 1e11 and `region-cpu-overload-threshold-ratio` ≥ 1.0.
+///   Unmeasured on its own yet, so not rendered: a warning only.
+#[must_use]
+pub(crate) fn tuning_warnings(tikv_text: &str, cores: usize, stores: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let floor = grpc_floor(cores);
+    match value_of(tikv_text, "server", "grpc-concurrency").map(str::parse::<u32>) {
+        Some(Ok(n)) if n >= floor => {}
+        Some(Ok(n)) => out.push(format!(
+            "server.grpc-concurrency = {n} is below {floor} for {cores} cores: view reads queue on the gRPC threads"
+        )),
+        _ => out.push(format!(
+            "server.grpc-concurrency is not set as a number; set at least {floor} for {cores} cores"
+        )),
+    }
+    let at_least = |key: &str, min: f64| {
+        value_of(tikv_text, "split", key)
+            .and_then(|v| v.parse::<f64>().ok())
+            .is_some_and(|v| v >= min)
+    };
+    let load_split_off = at_least("qps-threshold", 1e8)
+        && at_least("byte-threshold", 1e11)
+        && at_least("region-cpu-overload-threshold-ratio", 1.0);
+    if stores == 1 && !load_split_off {
+        out.push(
+            "load-based region split is on with one store: it only spreads a PUT's write set over more regions"
+                .to_string(),
+        );
+    }
+    out
+}
+
 impl FitConfig {
     pub(crate) fn starting(data_root: &str) -> Self {
+        Self::starting_on(data_root, host_cores())
+    }
+
+    /// [`FitConfig::starting`] for a host of `cores` CPUs (the gRPC threads follow [`grpc_floor`]).
+    pub(crate) fn starting_on(data_root: &str, cores: usize) -> Self {
         Self {
             data_root: data_root.trim_end_matches('/').to_string(),
             pd_client_port: 2379,
@@ -59,7 +131,7 @@ impl FitConfig {
             reserve_raft_space: "1GiB".into(),
             raft_engine_memory_limit: "512MiB".into(),
             end_point_memory_quota: "256MiB".into(),
-            grpc_concurrency: 2,
+            grpc_concurrency: grpc_floor(cores),
             readpool_max_threads: 4,
             scheduler_pool: 2,
             max_open_files: 4096,
@@ -386,6 +458,59 @@ mod tests {
         assert_eq!(
             missing_keys("[server]\ndata-dir = 1\n", &[("storage", "data-dir")]),
             vec!["storage.data-dir"]
+        );
+    }
+
+    /// S6.28 step 1: the gRPC floor follows the cores (half, within 2..=8), and the rendered default meets it on every
+    /// host size (8 on the 16-core host nv-stx8 measured, 4 on the 8-core card).
+    #[test]
+    fn the_rendered_grpc_threads_follow_the_cores() {
+        for (cores, floor) in [(1, 2), (4, 2), (8, 4), (16, 8), (64, 8)] {
+            assert_eq!(grpc_floor(cores), floor, "{cores} cores");
+            let c = FitConfig::starting_on("/r", cores);
+            assert!(
+                c.render_tikv()
+                    .contains(&format!("grpc-concurrency = {floor}\n")),
+                "{cores} cores"
+            );
+            assert!(
+                tuning_warnings(&c.render_tikv(), cores, 1)
+                    .iter()
+                    .all(|w| !w.contains("grpc"))
+            );
+        }
+    }
+
+    /// S6.28 step 1: the warnings. gRPC threads below the floor, or not set, are named; load-based split left on is named
+    /// with one store only, and not once all three thresholds turn it off (nv-stx8's unsplit arm E values).
+    #[test]
+    fn tuning_warnings_name_slow_grpc_and_load_split_on_one_store() {
+        let two = "[server]\ngrpc-concurrency = 2\n";
+        let w = tuning_warnings(two, 16, 1);
+        assert!(
+            w.iter()
+                .any(|w| w.contains("grpc-concurrency = 2 is below 8")),
+            "{w:?}"
+        );
+        assert!(
+            w.iter().any(|w| w.contains("load-based region split")),
+            "{w:?}"
+        );
+        let unset = tuning_warnings("[server]\naddr = \"x\"\n", 8, 3);
+        assert_eq!(unset.len(), 1, "{unset:?}");
+        assert!(unset[0].contains("not set"), "{unset:?}");
+        let off = "[server]\ngrpc-concurrency = 8\n\n[split]\nqps-threshold = 100000000\n\
+                   byte-threshold = 107374182400\nregion-cpu-overload-threshold-ratio = 1.0\n";
+        assert!(tuning_warnings(off, 16, 1).is_empty());
+        // a threshold left at TiKV's value keeps load split on
+        let partly = off.replace("qps-threshold = 100000000", "qps-threshold = 3000");
+        assert_eq!(tuning_warnings(&partly, 16, 1).len(), 1);
+        // more than one store: load split spreads load between stores, so it is not named
+        assert!(tuning_warnings(&partly, 16, 3).is_empty());
+        // the same key in another table does not count
+        assert_eq!(
+            tuning_warnings("[readpool]\ngrpc-concurrency = 8\n", 16, 3).len(),
+            1
         );
     }
 
