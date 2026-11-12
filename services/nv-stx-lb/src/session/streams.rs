@@ -248,9 +248,7 @@ enum Command {
     /// An abandoned stream's drain gave up waiting for storage to end it ([`Stream::abandon_within`]): storage serves
     /// one exec per session and refuses every other request while that stream is open, so the session is retired (its
     /// task ends as lost) rather than kept for requests it would refuse.
-    Retire {
-        stream: u64,
-    },
+    Retire,
 }
 
 /// One EVENT body of the lb's, in a class its caller picks by type, never inferred from the bytes (SEAM-08
@@ -639,7 +637,7 @@ impl Stream {
                                 "lb: storage did not end an abandoned exec stream within its bound; the session is retired"
                             );
                             // the retirement is queued ahead of anything a waiter for `on_end`'s release sends next
-                            let _ = commands.send(Command::Retire { stream }).await;
+                            let _ = commands.send(Command::Retire).await;
                             return;
                         }
                     },
@@ -867,7 +865,7 @@ async fn command(
             Ok(())
         }
         Command::Abandon { stream, body } => cancel(conn, stream, &body).await,
-        Command::Retire { .. } => Err(SessionError::Local(
+        Command::Retire => Err(SessionError::Local(
             "storage did not end an abandoned exec stream: the session is retired",
         )),
     }

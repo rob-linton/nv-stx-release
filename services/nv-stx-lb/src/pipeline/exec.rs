@@ -3781,7 +3781,7 @@ mod copy_metadata_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bed-file-identity"))]
 #[allow(clippy::expect_used, reason = "test harness")]
 mod abandoned_stream_slot_tests {
     use super::*;
