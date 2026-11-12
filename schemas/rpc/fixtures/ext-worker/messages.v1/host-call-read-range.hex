@@ -1,0 +1,15 @@
+# HOST_CALL body (S3.2, WP-D2-02): method 0x0001 read_range for invocation DE AD BE EF, args a ReadRangeArgs whose
+# source_handle is the 17-byte HandleRef kind 1 (source) | slot 0 | generation 1 | session tag 7, offset 4096 (the
+# bytes already read) and len 65536
+# message: HostCall
+# expect: ok
+0A 04 DE AD BE EF        # field 1 invocation_id (4 bytes)
+10 01                    # field 2 method 0x0001 read_range
+1A 1A                    # field 3 args (ReadRangeArgs), length 26
+0A 11                    #   field 1 source_handle, length 17
+01                       #     kind 1, source
+00 00 00 00              #     slot 0 (u32 BE)
+00 00 00 01              #     generation 1 (u32 BE)
+00 00 00 00 00 00 00 07  #     session tag 7 (u64 BE)
+10 80 20                 #   field 2 offset 4096
+18 80 80 04              #   field 3 len 65536

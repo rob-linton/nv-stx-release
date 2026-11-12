@@ -6,6 +6,8 @@
 //!   ([`HostMetrics`], through the footprint's [`FootprintSources`] and `parse_smaps_bytes`, so both read one way). The
 //!   label text `agent` is the agent's SEAM-13 role name (SEAM-02 §3.7). The footprint's slice-wide CPU and cgroup
 //!   values are not this service's, so they are not served as `{service="agent"}`.
+//! - **Export self-metrics (S4.22 S3).** The `nvstx_tel_export_*` rows of SEAM-18 ruling Q2, from CP-006's last
+//!   sink-status report ([`export_families`]).
 //! - **Unknown is never 0.** A reading that cannot be taken omits its series; every reading missing is an empty, valid
 //!   exposition (SEAM-18 INV-TEL-15).
 //! - **System scope only.** [`system_exposition`] keeps a family only when the registry exports it at system scope,
@@ -20,6 +22,7 @@ use nv_stx_telemetry::export::prometheus::{
 };
 use nv_stx_telemetry::metric::{ScopeClass, metrics};
 
+use super::observability_store::ExportReport;
 use crate::footprint::{FootprintSources, SMAPS_ROLLUP, parse_smaps_bytes};
 
 /// The `service` label of the agent's own series: its SEAM-13 role name (SEAM-02 §3.7).
@@ -78,6 +81,63 @@ impl<S: FootprintSources + Send + Sync> SystemMetricSource for HostMetrics<S> {
             samples,
         }]
     }
+}
+
+/// The CP-006 export self-metrics (S4.22 S3; SEAM-18 owner ruling Q2) from the provider's last sink-status `report`,
+/// one series per configured sink (at most 16, `MAX_SINKS`): `nvstx_tel_export_spool_bytes{sink}`,
+/// `nvstx_tel_export_dropped_total{sink,plane}` (the spool holds only the metrics plane, so no other plane has a
+/// series), `nvstx_tel_export_batches_total{sink,result}` and `nvstx_tel_export_reconnects_total{sink}`. No report (no
+/// provider session yet, or no sink) gives no family: unknown is never 0 (SEAM-18 INV-TEL-15).
+pub(crate) fn export_families(report: Option<&ExportReport>) -> Vec<Family> {
+    let Some(r) = report.filter(|r| !r.sinks.is_empty()) else {
+        return Vec::new();
+    };
+    let sys = |labels: Vec<(&'static str, String)>, value: Value| Sample {
+        scope: ExportScope::System,
+        labels,
+        value,
+    };
+    let count = |n: u64| Value::Counter(Number::U64(n));
+    let (mut spool, mut dropped, mut batches, mut reconnects) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for s in &r.sinks {
+        let sink = || ("sink", s.name.clone());
+        spool.push(sys(
+            vec![sink()],
+            Value::Gauge(Number::U64(s.backlog_bytes)),
+        ));
+        dropped.push(sys(
+            vec![sink(), ("plane", "metrics".to_owned())],
+            count(s.dropped_batches),
+        ));
+        for (result, n) in [
+            ("ok", s.exported_batches),
+            ("retried", s.retried_batches),
+            ("rejected", s.failed_batches),
+            ("dropped", s.dropped_batches),
+        ] {
+            batches.push(sys(vec![sink(), ("result", result.to_owned())], count(n)));
+        }
+        reconnects.push(sys(vec![sink()], count(s.reconnects)));
+    }
+    vec![
+        Family {
+            desc: &metrics::TEL_EXPORT_SPOOL_BYTES,
+            samples: spool,
+        },
+        Family {
+            desc: &metrics::TEL_EXPORT_DROPPED_TOTAL,
+            samples: dropped,
+        },
+        Family {
+            desc: &metrics::TEL_EXPORT_BATCHES_TOTAL,
+            samples: batches,
+        },
+        Family {
+            desc: &metrics::TEL_EXPORT_RECONNECTS_TOTAL,
+            samples: reconnects,
+        },
+    ]
 }
 
 /// The system-scope exposition of `families` and the number of samples left out. A family the registry does not

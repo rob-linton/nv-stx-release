@@ -1742,3 +1742,27 @@ fn dev_gate_optional_names_only_known_gates_once() {
         assert!(optional_gates(Some(&values(bad.clone()))).is_err(), "{bad}");
     }
 }
+
+/// S6.28 L1 (XO, 12 November 2026): `object_meta_group_publication` is a product key (every data-path build, the
+/// shipped build included), OFF when absent and on only for an explicit `true`.
+#[cfg(feature = "data-path")]
+#[test]
+fn group_publication_key_is_off_when_absent_and_on_only_when_true() {
+    let absent = parse_t(&file(values("group-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_group_publication, "off by default");
+    assert!(absent.object_meta_one_sync, "one-sync itself unchanged");
+    let mut on = values("group-on");
+    on[OBJECT_META_GROUP_PUBLICATION_KEY] = json!(true);
+    assert!(
+        parse_t(&file(on, ROLE))
+            .expect("valid")
+            .object_meta_group_publication
+    );
+    let mut off = values("group-off");
+    off[OBJECT_META_GROUP_PUBLICATION_KEY] = json!(false);
+    assert!(
+        !parse_t(&file(off, ROLE))
+            .expect("valid")
+            .object_meta_group_publication
+    );
+}

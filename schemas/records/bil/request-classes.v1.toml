@@ -65,3 +65,8 @@
 # owed (nv-stx docs PR)
 63 = "requests.other"
 64 = "requests.other"
+# 65-68 Put/Get/Delete/ListIdentityMappings (S4.7, pilot): namespace admin requests like 55; SEAM-25 §3.7 rows owed (docs PR)
+65 = "requests.other"
+66 = "requests.other"
+67 = "requests.other"
+68 = "requests.other"

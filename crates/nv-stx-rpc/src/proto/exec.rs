@@ -169,7 +169,7 @@ pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
     #[prost(
         oneof = "target_identity::Kind",
-        tags = "1, 2, 3, 4, 5, 7, 8, 9, 10, 11"
+        tags = "1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12"
     )]
     pub kind: Option<target_identity::Kind>,
 }
@@ -210,6 +210,129 @@ pub mod target_identity {
         /// (S4.6 writer locks, pilot) A WriterLock Acquire, Heartbeat or Release of one exact key, unary.
         #[prost(message, tag = "11")]
         WriterLock(super::WriterLockTarget),
+        /// (S4.7, pilot) A Put/Get/Delete/ListIdentityMappings on the namespace's SID realm, unary.
+        #[prost(message, tag = "12")]
+        IdentityMapping(super::IdentityMappingTarget),
+    }
+}
+
+/// (S4.7, WP-D3-07 task 2, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR) One namespace
+/// identity-mapping operation (SEAM-14 §3.14 SID realm), carrying a SEAM-14 kind 13 `BucketAdmin` token whose binding
+/// target is `IdentityAdmin`. `Dispatch.op` is the 2-byte big-endian `S3OperationId` of its operation (65-68). The
+/// subject and the SID are tenant data: `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct IdentityMappingTarget {
+    /// [`IDENTITY_MAPPING_OP_PUT`], [`IDENTITY_MAPPING_OP_GET`], [`IDENTITY_MAPPING_OP_DELETE`] or
+    /// [`IDENTITY_MAPPING_OP_LIST`]; 0 and every other code are refused.
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// PUT, GET, DELETE: [`SUBJECT_KIND_PRINCIPAL`] or [`SUBJECT_KIND_GROUP`]; LIST: the cursor's, 0 for none.
+    #[prost(uint32, tag = "2")]
+    pub subject_kind: u32,
+    /// PUT, GET, DELETE: the 16-byte `PrincipalId` or `GroupId`; LIST: the cursor's (strictly after it), or empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub subject: Vec<u8>,
+    /// PUT: the SID, MS-DTYP binary form, 12..=68 bytes; empty otherwise.
+    #[prost(bytes = "vec", tag = "4")]
+    pub sid: Vec<u8>,
+    /// LIST: 1..=[`IDENTITY_MAPPING_LIST_MAX`]; 0 otherwise.
+    #[prost(uint32, tag = "5")]
+    pub max_keys: u32,
+}
+
+impl core::fmt::Debug for IdentityMappingTarget {
+    // SEAM-18 INV-TEL-10: subjects and SIDs are tenant data; only lengths show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IdentityMappingTarget")
+            .field("op", &self.op)
+            .field("subject_kind", &self.subject_kind)
+            .field("subject_len", &self.subject.len())
+            .field("sid_len", &self.sid.len())
+            .field("max_keys", &self.max_keys)
+            .finish()
+    }
+}
+
+/// `IdentityMappingTarget.op`: PutIdentityMapping.
+pub const IDENTITY_MAPPING_OP_PUT: u32 = 1;
+/// `IdentityMappingTarget.op`: GetIdentityMapping.
+pub const IDENTITY_MAPPING_OP_GET: u32 = 2;
+/// `IdentityMappingTarget.op`: DeleteIdentityMapping.
+pub const IDENTITY_MAPPING_OP_DELETE: u32 = 3;
+/// `IdentityMappingTarget.op`: ListIdentityMappings.
+pub const IDENTITY_MAPPING_OP_LIST: u32 = 4;
+/// `subject_kind`: a principal (SEAM-03 `SubjectKind::Principal`).
+pub const SUBJECT_KIND_PRINCIPAL: u32 = 1;
+/// `subject_kind`: a group (SEAM-03 `SubjectKind::Group`).
+pub const SUBJECT_KIND_GROUP: u32 = 2;
+/// The largest LIST page (CP-019's scan bound).
+pub const IDENTITY_MAPPING_LIST_MAX: u32 = 256;
+
+/// (S4.7) What an `IdentityMappingTarget` answers. `Debug` shows counts only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct IdentityMappingDone {
+    /// PUT, GET: exactly the one stored mapping; DELETE: none; LIST: at most `max_keys`, in subject order.
+    #[prost(message, repeated, tag = "1")]
+    pub mappings: Vec<IdentityMappingEntry>,
+    /// LIST: more may follow the last entry; false otherwise.
+    #[prost(bool, tag = "2")]
+    pub truncated: bool,
+    /// PUT, DELETE: the 16-byte storage-minted `CommitId`; GET, LIST: empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub commit_id: Vec<u8>,
+}
+
+impl core::fmt::Debug for IdentityMappingDone {
+    // SEAM-18 INV-TEL-10: subjects and SIDs are tenant data; only counts show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IdentityMappingDone")
+            .field("mappings", &self.mappings.len())
+            .field("truncated", &self.truncated)
+            .field("commit_id_len", &self.commit_id.len())
+            .finish()
+    }
+}
+
+/// (S4.7) One stored subject row (SEAM-03 IdentityMapping `0x07`). `Debug` shows no subject or SID byte.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct IdentityMappingEntry {
+    /// [`SUBJECT_KIND_PRINCIPAL`] or [`SUBJECT_KIND_GROUP`].
+    #[prost(uint32, tag = "1")]
+    pub subject_kind: u32,
+    /// 16-byte `PrincipalId` or `GroupId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub subject: Vec<u8>,
+    /// The SID, MS-DTYP binary form, 12..=68 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub sid: Vec<u8>,
+    /// Start of validity, Unix ms.
+    #[prost(uint64, tag = "4")]
+    pub valid_from_ms: u64,
+    /// End of validity, Unix ms; 0 = no end.
+    #[prost(uint64, tag = "5")]
+    pub valid_until_ms: u64,
+    /// 16-byte `PrincipalId` of the administrator who wrote it.
+    #[prost(bytes = "vec", tag = "6")]
+    pub admin: Vec<u8>,
+    /// >= 1.
+    #[prost(uint64, tag = "7")]
+    pub generation: u64,
+}
+
+impl core::fmt::Debug for IdentityMappingEntry {
+    // SEAM-18 INV-TEL-10: subjects and SIDs are tenant data; only the kind, lengths and numbers show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IdentityMappingEntry")
+            .field("subject_kind", &self.subject_kind)
+            .field("subject_len", &self.subject.len())
+            .field("sid_len", &self.sid.len())
+            .field("valid_from_ms", &self.valid_from_ms)
+            .field("valid_until_ms", &self.valid_until_ms)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
     }
 }
 
@@ -855,7 +978,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -891,6 +1014,9 @@ pub mod outcome {
         /// (S4.6 Object Lock slice 2) A GetObjectRetention's answer.
         #[prost(message, tag = "9")]
         Retention(super::RetentionDone),
+        /// (S4.7, pilot) An identity-mapping operation's answer.
+        #[prost(message, tag = "10")]
+        IdentityMapping(super::IdentityMappingDone),
     }
 }
 

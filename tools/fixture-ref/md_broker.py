@@ -82,10 +82,19 @@ def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b"", ct=b"", want_c
             + (b"" if size is None else f_msg(8, size)))
 
 
-def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True):
+BUCKET = bytes([0x42] * 16)
+
+
+def list_indexes(bucket=BUCKET):
+    return f_bytes(1, bucket)
+
+
+def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True, li=None):
     body = f_bytes(1, principal) + f_bytes(2, tenant) + f_bytes(3, namespace) + f_bytes(4, trace)
     if with_op:
         body += f_msg(10, search() if op is None else op)
+    if li is not None:
+        body += f_msg(11, li)
     return body
 
 
@@ -124,9 +133,24 @@ def page(hits=None, nxt=b"", wm=None, cnt=None, facets=()):
     return body + b"".join(f_msg(5, f) for f in facets)
 
 
-def answer(pg=None, refused=0, with_page=True):
+def status(field=b"content_type", state=1, gen=1, required=False, wm=None):
+    body = f_bytes(1, field) + f_varint(2, state) + f_varint(3, gen) + f_varint(4, 1 if required else 0)
+    return body + (f_msg(5, wm) if wm is not None else b"")
+
+
+def index_list(statuses=None):
+    statuses = [status()] if statuses is None else statuses
+    return b"".join(f_msg(1, s) for s in statuses)
+
+
+def answer(pg=None, refused=0, with_page=True, indexes=None):
     body = f_msg(1, page() if pg is None else pg) if with_page else b""
-    return body + f_varint(2, refused)
+    body += f_varint(2, refused)
+    return body + (f_msg(3, indexes) if indexes is not None else b"")
+
+
+def indexes_answer(statuses=None):
+    return answer(with_page=False, indexes=index_list(statuses))
 
 
 CASES = [
@@ -236,6 +260,40 @@ CASES = [
                     facets=[facet(values=[facet_value(b"image/jpeg", 2), facet_value(b"text/plain", 1)], exact=True)]))),
     ("answer-size-watermark-missing", "answer-to:request-size-min-zero", "reject",
      "no index watermark though the search named a size_range", answer(pg=page())),
+    # S4.2 slice g: list_indexes (request tag 11) and its index list (answer tag 3)
+    ("request-list-indexes", "request", "ok", "list_indexes of bucket 0x42..., no trace",
+     request(with_op=False, li=list_indexes())),
+    ("request-two-ops", "request", "reject", "search and list_indexes both present", request(li=list_indexes())),
+    ("request-list-zero-bucket", "request", "reject", "list_indexes bucket_id all zero",
+     request(with_op=False, li=list_indexes(bucket=bytes(16)))),
+    ("request-list-short-bucket", "request", "reject", "list_indexes bucket_id 15 bytes",
+     request(with_op=False, li=list_indexes(bucket=bytes([0x42] * 15)))),
+    ("answer-indexes-building", "answer", "ok", "content_type Building, generation 1, no watermark",
+     indexes_answer()),
+    ("answer-indexes-ready", "answer", "ok", "content_type Ready, generation 2, watermark ts 9 frontier [3, 0]",
+     indexes_answer([status(state=2, gen=2, wm=watermark(ts=9, frontier=(3, 0)))])),
+    ("answer-indexes-empty", "answer", "ok", "an empty index list: indexes present, no entry", indexes_answer([])),
+    ("answer-indexes-and-page", "answer", "reject", "indexes and page",
+     answer(pg=b"", indexes=index_list())),
+    ("answer-indexes-and-refused", "answer", "reject", "indexes and refused",
+     answer(with_page=False, refused=ERR_CONCEALED_NOT_FOUND, indexes=index_list())),
+    ("answer-index-state-zero", "answer", "reject", "index state 0", indexes_answer([status(state=0)])),
+    ("answer-index-state-five", "answer", "reject", "index state 5 (unlisted)", indexes_answer([status(state=5)])),
+    ("answer-index-generation-zero", "answer", "reject", "definition_generation 0",
+     indexes_answer([status(gen=0)])),
+    ("answer-index-ready-no-watermark", "answer", "reject", "Ready without a watermark",
+     indexes_answer([status(state=2)])),
+    ("answer-index-empty-field", "answer", "reject", "an empty field", indexes_answer([status(field=b"")])),
+    ("answer-index-long-field", "answer", "reject", "a field of 65 bytes", indexes_answer([status(field=b"f" * 65)])),
+    ("answer-index-twice", "answer", "reject", "content_type named twice", indexes_answer([status(), status()])),
+    ("answer-index-watermark-ts-zero", "answer", "reject", "watermark snapshot_ts 0",
+     indexes_answer([status(wm=watermark(ts=0))])),
+    ("answer-index-watermark-no-frontier", "answer", "reject", "watermark with no frontier entry",
+     indexes_answer([status(wm=watermark(frontier=()))])),
+    ("answer-index-watermark-257", "answer", "reject", "watermark frontier of 257 entries",
+     indexes_answer([status(wm=watermark(frontier=[1] * 257))])),
+    ("answer-65-indexes", "answer", "reject", "65 indexes",
+     indexes_answer([status(field=b"f%02d" % i) for i in range(65)])),
 ]
 
 

@@ -205,6 +205,8 @@ pub(crate) fn error_document(request_id: &RequestId) -> String {
 
 /// The whole not-ready response: the status line, headers and (except for HEAD) the error document.
 pub(crate) fn render(head_only: bool, request_id: &RequestId) -> Vec<u8> {
+    // the not-ready 503 is a response like any other: counted by status class
+    crate::status_count::note(503);
     // SEAM-07 INV-S3-40: every response carries `x-amz-request-id`, the minted RequestId's canonical `rq_` text, the
     // same text as the body's <RequestId> (SEAM-20 INV-ERR-04); §3.22 (0.4): no `x-amz-id-2` and an empty <HostId/>
     // until the SEAM-13 member secret exists, never a value derived from a substitute for it
