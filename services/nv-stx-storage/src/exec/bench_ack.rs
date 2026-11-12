@@ -2687,12 +2687,21 @@ impl BenchPut {
 mod publisher_pool_tests {
     use super::*;
 
-    /// Runs `n` tasks one after the other on `pool`, each waited for.
+    /// Runs `n` tasks one after the other on `pool`, each waited for until its thread is idle again (a thread reports
+    /// itself idle only after its task returns, so the next `run` must not race that report).
     fn run_waited(pool: &PublisherPool, n: usize) {
         for _ in 0..n {
             let (done, wait) = mpsc::sync_channel::<()>(1);
-            assert!(pool.run(Box::new(move || drop(done.send(())))).is_ok());
+            assert!(
+                pool.run(Box::new(move || {
+                    let _ = done.send(());
+                }))
+                .is_ok()
+            );
             wait.recv().unwrap();
+            while pool.idle.lock().unwrap().len() < pool.alive.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
         }
     }
 
