@@ -540,6 +540,8 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
 fn ct_dep_40_another_unit_or_op_is_refused() {
     for unit in [
         "nv-stx-provider@cp-020.socket",
+        // S2a: cp-006 is hosted but has no unit row, so the helper never controls its socket
+        "nv-stx-provider@cp-006.socket",
         "nv-stx-agent.service",
         "nv-stx-provider@cp-023.service",
     ] {
@@ -1372,4 +1374,121 @@ fn merged_rule_start_of_an_unrecorded_instance_is_allowed_hosted_and_refused_unh
             assert!(!dropin(&b, row.socket).exists());
         }
     }
+}
+
+/// Queues `action` under `id` (one request per drain; each id distinct, since a re-delivered id replays its result).
+fn put_as(b: &Bed, id: &str, action: serde_json::Value) {
+    let v = serde_json::json!({"schema": "nv-stx.helper-request.v1", "request_id": id, "node_id": ND,
+        "journal_seq": 7, "expected_development_epoch": 3, "action": action});
+    put_bytes(
+        b,
+        &format!("{id}.json"),
+        &serde_json::to_vec(&v).unwrap(),
+        0o600,
+    );
+}
+
+/// S4.7 InstallRelease (piece (b)), ALLOW end to end through the real helper: a staged reference
+/// AuthenticationProvider release (kind `provider`, class `auth-provider`, the class `cargo xtask package-provider
+/// authn-reference` writes) is installed (`InstallRelease`), activated as installation `authn-reference`
+/// (`ActivateGeneration`), and its `UnitControl` Start, naming the digest of the staged manifest's bytes, gives
+/// exactly `[daemon-reload, start nv-stx-provider@authn-reference.socket]`, its service drop-in running the
+/// installed entrypoint. The oracle is computed here: the release digest is SHA-256 of the manifest bytes, the entrypoint
+/// bytes are the published known answer `abc`. DENY on the same bed: a Start naming another release is refused with
+/// no systemctl call.
+#[test]
+fn ct_dep_40_an_installed_authn_reference_release_is_activated_then_started() {
+    use crate::install::tests::{files, manifest, stage_in};
+    let b = bed_with(Some("[\"authn-reference\"]"));
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{AUTHN_PW}\n"),
+        &format!("{CP023_GR}\n{AUTHN_GR}\n"),
+    );
+    let staged = b.state.join("packages/staged");
+    std::fs::create_dir_all(&staged).unwrap();
+    mode(&staged, 0o750);
+    mode(&b.state.join("packages"), 0o755);
+    let fs = files(AUTHN.entrypoint);
+    let m = manifest("provider", "auth-provider", AUTHN.entrypoint, &fs);
+    let d = stage_in(&b.state, &m, &fs);
+    let hex = nv_stx_package::digest::hex(&nv_stx_package::sha256(&m));
+    assert_eq!(d.to_string(), format!("sha256:{hex}"));
+    let mut r = Rec {
+        service_dropin: dropin(&b, AUTHN.service),
+        ..rec(&b)
+    };
+    let ids = [
+        "op_01h00000000000000000000001",
+        "op_01h00000000000000000000002",
+        "op_01h00000000000000000000003",
+        "op_01h00000000000000000000004",
+    ];
+    put_as(
+        &b,
+        ids[0],
+        serde_json::json!({"verb": "install_release", "artifact": d.to_string()}),
+    );
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    put_as(
+        &b,
+        ids[1],
+        serde_json::json!({"verb": "activate_generation", "target": {"installation": "authn-reference"},
+            "artifact": d.to_string(), "generation": 0}),
+    );
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert!(
+        r.calls.is_empty(),
+        "install or activate ran systemctl: {:?}",
+        r.calls
+    );
+    assert_eq!(
+        std::fs::read_link(b.state.join("installations/authn-reference/active")).unwrap(),
+        Path::new(&format!("../../releases/{hex}"))
+    );
+    assert_eq!(
+        std::fs::read(
+            b.state
+                .join(format!("releases/{hex}/bin/{}", AUTHN.entrypoint))
+        )
+        .unwrap(),
+        b"abc"
+    );
+    // DENY: a Start naming another release than the one just activated
+    put_as(
+        &b,
+        ids[2],
+        serde_json::json!({"verb": "unit_control", "unit": AUTHN.socket, "op": "start",
+            "expected_release": admitted()}),
+    );
+    assert!(run(&b, &mut r).is_err());
+    assert!(
+        r.calls.is_empty(),
+        "a refused Start ran systemctl: {:?}",
+        r.calls
+    );
+    assert!(!dropin(&b, AUTHN.service).exists());
+    // ALLOW: the Start naming the activated release
+    put_as(
+        &b,
+        ids[3],
+        serde_json::json!({"verb": "unit_control", "unit": AUTHN.socket, "op": "start",
+            "expected_release": d.to_string()}),
+    );
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(r.calls, [Call::DaemonReload, Call::StartSocket(AUTHN)]);
+    let exec = format!("ExecStart=/var/lib/nv-stx/releases/{hex}/bin/nv-stx-authn-reference\n");
+    let at_start = r.service_dropin_at_start[0].clone().unwrap();
+    assert!(at_start.contains(&exec), "{at_start}");
+    assert!(
+        at_start.contains(&format!(
+            "Environment=NVSTX_PROVIDER_RELEASE_DIGEST={hex}\n"
+        )),
+        "{at_start}"
+    );
+    let res = b
+        .dir
+        .join(format!("run/nv-stx/helper/results/{}.json", ids[3]));
+    let res: serde_json::Value = serde_json::from_slice(&std::fs::read(res).unwrap()).unwrap();
+    assert_eq!(res["outcome"], "executed");
 }

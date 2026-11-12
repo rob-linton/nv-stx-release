@@ -1,0 +1,62 @@
+// x-nv-stx-seam: SEAM-06
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-06 §3.15.2 `node-time-status.v1`: the value body of SEAM-03 NodeTimeStatus `0x18` (infrastructure domain, key
+// tuple `node_id`, SEAM-03 §3.4.5), `schema_id` 0x0605, `schema_version` 1. One record per nv-stx-storage evaluator:
+// the published interval §3.15.4 step 6's peer check reads. Written only by the node it names, through CP-019's
+// internal `put_node_time_status` (the broker's writer node, set from the hosting service's verified identity, as
+// for TimeFrontier under nv-stx's SEAM-03 ruling (b)). Rust: `nv_stx_metadata::records::time_state` (hand-written
+// from this file).
+//
+// Rules (`NodeTimeStatus::check`):
+// - `node_id` is 16 bytes, not all zero, and equals the key's `node_id`.
+// - `state` is listed; `block_reason` is listed when `state` is BLOCKED and 0 otherwise.
+// - The interval: `lower_ms` = `upper_ms` = 0 (none), or 1 <= `lower_ms` <= `upper_ms`; QUALIFIED and DEGRADED carry
+//   one; `uncertainty_ms` = `upper_ms` - `lower_ms` (0 with no interval).
+// - `sources_agreeing` <= 16.
+// Production (`NodeTimeStatus::check_production`, every non-bed reader and writer): `test_clock` is false.
+syntax = "proto3";
+
+package nvstx.lk.v1;
+
+enum NodeTimeState {
+  NODE_TIME_STATE_UNSPECIFIED = 0;
+  NODE_TIME_STATE_UNQUALIFIED = 1;
+  NODE_TIME_STATE_QUALIFYING = 2;
+  NODE_TIME_STATE_QUALIFIED = 3;
+  NODE_TIME_STATE_DEGRADED = 4;
+  NODE_TIME_STATE_BLOCKED = 5;
+}
+
+// §3.15.3 alarms.
+enum TimeBlockReason {
+  TIME_BLOCK_REASON_UNSPECIFIED = 0;
+  TIME_BLOCK_REASON_ROLLBACK = 1;
+  TIME_BLOCK_REASON_FORWARD_JUMP = 2;
+  TIME_BLOCK_REASON_SOURCE_DISAGREEMENT = 3;
+  TIME_BLOCK_REASON_PEER_DISAGREEMENT = 4;
+  TIME_BLOCK_REASON_DISCONTINUITY = 5;
+}
+
+message NodeTimeStatus {
+  // The evaluator's NodeId.
+  bytes node_id = 1;
+  NodeTimeState state = 2;
+  TimeBlockReason block_reason = 3;
+  // The evaluator's steps 1-5 interval, Unix ms: its own clock bounds before the §3.15.4 step 6 peer check, published
+  // before step 6 runs so peers compare clock bounds, not final states (0/0: steps 1-5 produced none). `state` is the
+  // final state. A status Blocked by a steps 1-5 alarm is no peer status, whatever its interval.
+  int64 lower_ms = 4;
+  int64 upper_ms = 5;
+  uint32 uncertainty_ms = 6;
+  // Sources in the agreeing intersection.
+  uint32 sources_agreeing = 7;
+  // Age of the newest sample at publication.
+  uint64 last_sample_age_ms = 8;
+  // The development test clock (§3.15.6): never a production status.
+  bool test_clock = 9;
+  // The TimePolicy generation evaluated (0: no policy).
+  uint64 policy_generation = 10;
+  // 11 is reserved for `clock_quality` (SEAM-26 observation summaries), not in v1.
+  reserved 11;
+}

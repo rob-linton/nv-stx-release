@@ -35,12 +35,15 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
 // the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
 use nv_stx_format::crc32c::crc32c;
+use nv_stx_kernel::resources::admission::QuotaCommit;
+use nv_stx_kernel::resources::admission::QuotaMode;
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::quota::{self, ReleaseRequest, Released, ReserveRequest};
 use nv_stx_object_io::pipeline::reclaim::LiveLeases;
 use nv_stx_object_io::pipeline::reconcile::{self, CommitTarget, Resolution};
 use nv_stx_rpc::exec::server::Timeouts;
@@ -50,7 +53,7 @@ use nv_stx_rpc::proto::exec::stream_event::Event;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
-use nv_stx_types::id::{CommitId, IdEntropy};
+use nv_stx_types::id::{BucketId, CommitId, IdEntropy};
 
 use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
@@ -58,9 +61,13 @@ use super::committed_feed::CommittedFeed;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::index_feed::IndexFeed;
-use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::put::{Outcome, Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::quota_cache::QuotaCeilingCache;
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kernel::resources::metering::Metering;
+use nv_stx_types::id::OutboxEventKind;
 
 /// The window grants outstanding at any time: the lb posts only on a sequence number it holds.
 pub(crate) const CREDITS: u32 = 4;
@@ -181,6 +188,28 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
     }
 }
 
+/// The sealer step of an ordered (one-sync) Complete's publication `out` of `req`: committed, its outbox events (a
+/// superseded version's `gc.handoff` and, when an ID was drawn, the `object.committed` event) count in the namespace's
+/// T1 reserve now, in the object's partition, and the partition is queued for sealing (`serve::complete_committed`,
+/// the two-sync Complete's own step); failed, the namespace turns Unknown until its next load
+/// (`serve::complete_failed`: a failure that names a reconcile may have committed).
+pub(crate) fn complete_ordered_to_sealer(
+    sealer: &AuditSealer,
+    req: &multipart::OrderedComplete<'_>,
+    out: &Result<(multipart::CompleteFate, bool), NvStxError>,
+) {
+    match out {
+        Ok(_) => super::serve::complete_committed(
+            sealer,
+            req.ctx,
+            req.bucket,
+            req.key,
+            req.committed_event_id.is_some(),
+        ),
+        Err(e) => super::serve::complete_failed(sealer, req.ctx, req.bucket, e),
+    }
+}
+
 /// [`Publish`] over a `MetadataAuthority`: SEAM-05 W6-W7 through object-io's `publish`, the rows the GET engine and
 /// the lb's `ResolveRead` read. With a [`Reclaimer`] and the request's capability, a committed unversioned overwrite
 /// hands the version it took out of the head to CP-017 after the commit (WP-D0-13 task 6; no read is added to the
@@ -190,7 +219,10 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// slice 2c-2; nothing is added to the commit). With a [`CommittedFeed`] (WP-D1-07 task 5 slice 2), the publication
 /// also writes its `object.committed` outbox event (one more key in the same emit), and its partition is queued for
 /// delivery after the commit. With an [`IndexFeed`] (S4.2 slice (d)), the publication writes the same one event
-/// (whichever consumer is present), and its partition is queued for the content-type index after the commit.
+/// (whichever consumer is present), and its partition is queued for the content-type index after the commit. With
+/// [`Metering::Enabled`] (S6.25 item 1(b), `[billing] metering_enabled`), every publication through it (two-sync, and
+/// through [`MdBackground`] the one-sync background publication and the start's replay) writes the version's
+/// `metering.evidence` event in its own transaction, its ID drawn here.
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
@@ -198,7 +230,28 @@ pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) Option<&'a AuditSealer>,
     pub(crate) Option<&'a CommittedFeed>,
     pub(crate) Option<&'a IndexFeed>,
+    pub(crate) Metering,
 );
+
+/// The node's metering switch at start (S6.25 item 1(b); SEAM-25 owner ruling STOP-4, nv-stx3, 9 November 2026): the
+/// bed key `[billing] metering_enabled`. On, one WARN: the evidence is development-only (no `cp023.metering` consumer
+/// reads it and no trimmer removes it, so it accumulates in the outbox; DELETE, multipart and the other transitions
+/// are not metered yet, so levels drift). The key is bed-only (`bed-config-source`), so is this; a product build's host
+/// keeps `Metering::Disabled`.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn metering_at_start(enabled: bool) -> Metering {
+    if !enabled {
+        return Metering::Disabled;
+    }
+    tracing::warn!(
+        key = crate::config::METERING_ENABLED_KEY,
+        consumer = "none",
+        trimmer = "none",
+        "METERING: each PUT publication writes a metering.evidence outbox event; DEVELOPMENT-ONLY evidence (no \
+         cp023.metering consumer, no trimmer, PUT only: levels drift), never billing input"
+    );
+    Metering::Enabled
+}
 
 impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
     /// [`Publish::publish`], within `deadline` when given, else within `req.ctx`'s.
@@ -232,15 +285,33 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
             }
             None => req,
         };
+        // S6.25 item 1(b): with metering on, the version's metering.evidence event commits with it, its ID drawn here
+        // (the storage kernel's, SEAM-02 0x0022); no ID refuses the PUT rather than publish it unmetered
+        let metered;
+        let req = match self.6 {
+            Metering::Enabled => {
+                let id = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+                    .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+                metered = PublishRequest {
+                    metering_event_id: Some(id),
+                    ..req.clone()
+                };
+                &metered
+            }
+            Metering::Disabled => req,
+        };
         let t = super::spans::Timer::start();
+        // S6.25 item 1(b): both entries carry the node's metering switch, so a one-sync PUT's renewed-deadline
+        // publication writes the same metering.evidence event as a two-sync PUT's
         let out = match deadline {
-            None => publication::publish(self.0, req).await,
+            None => publication::publish_metered(self.0, req, self.6).await,
             // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed (option (A): it has answered)
             Some(d) => {
                 let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(req.ctx, d);
-                publication::publish_in(self.0, &scope, req).await
+                publication::publish_metered_in(self.0, &scope, req, self.6).await
             }
-        };
+        }
+        .map(|(outcome, _evidence)| outcome);
         t.end("cp019.publish", out.is_ok());
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
@@ -295,6 +366,36 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         out
     }
 
+    async fn quota_reserve(
+        &self,
+        req: &ReserveRequest<'_>,
+    ) -> Result<Option<QuotaCommit>, NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = quota::reserve(self.0, req).await;
+        t.end("cp019.quota_reserve", out.is_ok());
+        out
+    }
+
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = quota::admitted_local(self.0, ctx, bucket)
+            .await
+            .map(|q| q.map(|q| q.ceiling));
+        t.end("cp019.quota_ceiling", out.is_ok());
+        out
+    }
+
+    async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = quota::release(self.0, req).await;
+        t.end("cp019.quota_release", out.is_ok());
+        out
+    }
+
     async fn commit_part_ordered(
         &self,
         req: &PartCommitRequest<'_>,
@@ -332,6 +433,11 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let t = super::spans::Timer::start();
         let out = multipart::complete_upload_ordered(self.0, req).await;
         t.end("cp019.complete_ordered", out.is_ok());
+        // S6.20 E3b-3 B8 (nv-stx6's finding): the background publication of a one-sync Complete reports to the sealer
+        // as the two-sync Complete does, so its outbox events count in the namespace's T1 reserve and are sealed
+        if let Some(sealer) = self.3 {
+            complete_ordered_to_sealer(sealer, req, &out);
+        }
         // as the two-sync Complete (serve's `complete`): a supersede's gc.handoff may have committed with it, and the
         // assembled version's object.committed event; a failure that may have committed queues its namespace
         let partition =
@@ -448,8 +554,8 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
 /// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
 /// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
-pub(crate) struct MdBackground {
-    pub(crate) meta: crate::meta_serve::SharedAuthority,
+pub(crate) struct MdBackground<A = crate::meta_serve::SharedAuthority> {
+    pub(crate) meta: A,
     pub(crate) reclaim: Arc<Reclaimer>,
     pub(crate) cap: [u8; 16],
     pub(crate) sealer: Arc<AuditSealer>,
@@ -457,10 +563,29 @@ pub(crate) struct MdBackground {
     /// S4.2 slice (d): the content-type index feed, as the normal path's publisher carries it, so a background
     /// publication writes the same outbox event and queues the same partition.
     pub(crate) index: Option<Arc<IndexFeed>>,
+    /// S6.25 item 1(b): the node's metering switch, as the normal path's publisher carries it, so the one-sync
+    /// background publication and the start's replay write the same `metering.evidence` event as a two-sync PUT.
+    pub(crate) metering: Metering,
 }
 
-impl MdBackground {
-    fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
+/// The metadata authority a [`MdBackground`] publishes through: the node's one `TikvAuthority` in the product; the
+/// storage tests' in-memory double in theirs (the background path's metering is tested through the real port).
+pub(crate) trait BackgroundAuthority: Send + Sync {
+    /// The authority.
+    type Md: MetadataAuthority + Sync;
+    /// The authority every background publication of this node uses.
+    fn authority(&self) -> &Self::Md;
+}
+
+impl BackgroundAuthority for crate::meta_serve::SharedAuthority {
+    type Md = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+    fn authority(&self) -> &Self::Md {
+        crate::meta_serve::SharedAuthority::authority(self)
+    }
+}
+
+impl<A: BackgroundAuthority> MdBackground<A> {
+    fn port(&self) -> MdPublisher<'_, A::Md> {
         MdPublisher(
             self.meta.authority(),
             Some((&*self.reclaim, self.cap)),
@@ -468,13 +593,33 @@ impl MdBackground {
             Some(&*self.sealer),
             self.feed.as_deref(),
             self.index.as_deref(),
+            self.metering,
         )
     }
 }
 
-impl Publish for MdBackground {
+impl<A: BackgroundAuthority> Publish for MdBackground<A> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
+    }
+
+    async fn quota_reserve(
+        &self,
+        req: &ReserveRequest<'_>,
+    ) -> Result<Option<QuotaCommit>, NvStxError> {
+        self.port().quota_reserve(req).await
+    }
+
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        self.port().quota_ceiling(ctx, bucket).await
+    }
+
+    async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
+        self.port().quota_release(req).await
     }
 
     async fn commit_part_ordered(
@@ -560,6 +705,8 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
     /// body as records).
     pub(crate) limits: EngineLimits,
+    /// SEAM-21 slice 2 W1: the process's buckets last read as unlimited ([`QuotaCeilingCache`]); W1 consults it first.
+    pub(crate) quota_ceilings: &'a QuotaCeilingCache,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
     /// answered before its publication ([`bench_permit`]).
     pub(crate) bench: Option<super::bench_ack::BenchPut>,
@@ -636,9 +783,30 @@ where
         entropy,
         Instant::now(),
     )?;
+    // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
+    // FAILED with nothing written
+    let w1 = quota_w1(
+        &mut put,
+        a.publisher,
+        a.rt,
+        a.quota_ceilings,
+        Instant::now(),
+        #[cfg(feature = "data-path")]
+        a.bench.as_ref(),
+    );
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
-    // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
-    if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
+    // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet). R6: a PUT holding
+    // a durable reservation is never eligible, so it never holds its record
+    if w1.is_ok()
+        && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
+        && !matches!(
+            put.quota(),
+            Some(QuotaCommit {
+                mode: QuotaMode::Reserved { .. },
+                ..
+            })
+        )
+    {
         put.defer_for_bench();
     }
     put.set_pre_publish(a.pre_publish);
@@ -658,7 +826,19 @@ where
         stamp: a.stamp,
         early: a.early_windows,
     };
-    let out = serve_put(&mut put, &drive, io);
+    let out = match w1 {
+        Ok(()) => serve_put(&mut put, &drive, io),
+        Err(r) => Err(r.into()),
+    };
+    // SEAM-21 INV-ADM-09: (R5) a PUT that ended without committing returns its reservation, except one whose
+    // publication's outcome is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
+    if let Err(f) = &out
+        && put.outcome() != Outcome::Publishing
+        && f.status != RpcStatus::OutcomeUnknown
+        && f.error.code() != nv_stx_errors::io::IO_COMMIT_AMBIGUOUS
+    {
+        a.rt.block_on(put.release_quota(a.publisher));
+    }
     release_stream(
         &put,
         out.is_ok(),
@@ -668,6 +848,52 @@ where
         a.rt,
     );
     out
+}
+
+/// SEAM-21 slice 2 W1 (R3, R6) for an accepted PUT. Under an active bench start every W1 of a bucket runs holding the
+/// bucket's in-process gate and counts its pending in-process admissions `P`; a one-sync candidate that fits beside
+/// them is admitted in process and counted in `P` until its publication ends. Any other PUT takes the durable
+/// reservation (and is then never answered early, `PutExec::early_eligible`).
+///
+/// On both paths, first: a bucket `ceilings` read as unlimited less than `QUOTA_CEILING_TTL` before `now` skips W1
+/// with no CP-019 read; any other bucket is probed (read-only, no gate), and only a limited one (or a failed probe)
+/// goes on to the reserve, whose own transaction re-reads the ceiling.
+pub(crate) fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
+    put: &mut PutExec<'_, St, E>,
+    publisher: &Pb,
+    rt: &tokio::runtime::Handle,
+    ceilings: &QuotaCeilingCache,
+    now: Instant,
+    #[cfg(feature = "data-path")] bench: Option<&super::bench_ack::BenchPut>,
+) -> Result<(), PutRefused> {
+    // SEAM-21 INV-ADM-01: (R1/R6, #1743-stack pilot review HIGH 1) the reserve (and, under a bench start, the bucket gate) only for
+    // a LIMITED bucket. An unlimited bucket's PUTs never queue behind each other and make no reserve (it would answer
+    // `None`). SEAM-21 R2: a limit set after the probe, or less than `QUOTA_CEILING_TTL` before this PUT on another
+    // process, does not count this PUT, as for one set between W1 and E8. A probe that fails takes the reserve below,
+    // which fails closed.
+    if !rt.block_on(put.quota_limited(publisher, ceilings, now)) {
+        return Ok(());
+    }
+    #[cfg(feature = "data-path")]
+    if let Some(b) = bench {
+        let gate = b.ack.quota_gate(put.read_scope().1);
+        let mut pending = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let q = rt.block_on(put.reserve_quota(publisher, *pending, b.ack.one_sync()))?;
+        if matches!(
+            q,
+            Some(QuotaCommit {
+                mode: QuotaMode::AdmittedLocal,
+                ..
+            })
+        ) {
+            put.hold_quota(&gate, &mut pending);
+        }
+        return Ok(());
+    }
+    rt.block_on(put.reserve_quota(publisher, 0, false))
+        .map(|_| ())
 }
 
 /// (SEAM-04 0.14 §3.18 "Abandoned stream segments") Ends a chunked PUT's stream: kept when it completed or its
@@ -736,6 +962,35 @@ enum BenchStep {
     Done(Result<px::Completed, PutFailure>),
 }
 
+/// S6.20 E3b-3 (review MED-2, false-safe after durability): the answer to `e`, an error of the publication that the
+/// Unknown-at-re-check path runs after the carrier's flush. Its OBJECT_META carrier and commit mark are durable then,
+/// so the next start's replay may publish the PUT whatever `e` says: the answer's effect is `Unknown`, reconciled by
+/// the PUT's `commit_id`. The code is kept when the registry allows `unknown` for it, else it is `IO_COMMIT_AMBIGUOUS`
+/// (the registered ambiguous outcome); an error that is already `Unknown` with its reconcile is kept as it is.
+pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxError {
+    use nv_stx_errors::{Effect, ReconcileRef, io, registry};
+    if e.effect() == Effect::Unknown && e.reconcile().is_some() {
+        return e;
+    }
+    let entry = registry::lookup(e.code()).filter(|c| c.allows_effect(Effect::Unknown));
+    let code = entry.map_or(io::IO_COMMIT_AMBIGUOUS, |_| e.code());
+    tracing::warn!(
+        code = %e.code(),
+        answered = %code,
+        "E3b-3: the publication failed after the carrier's flush; answered effect unknown (the replay may publish it)"
+    );
+    let mut b = NvStxError::builder(code);
+    if entry.is_some_and(|c| c.allows_retry(e.retry())) {
+        b = b.retry(e.retry());
+    }
+    // SEAM-20 INV-ERR-13: an outcome that may still commit is never answered as a definite failure
+    b.effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
 /// eligible PUT takes its key's next place and starts its background publication (which holds the staging lease live),
 /// then reads its permit view (and its TSO), then takes its commit time from that TSO under the BenchAck lock
@@ -769,12 +1024,37 @@ where
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
     let slot = if put.early_eligible() {
-        let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
-        if slot.is_none() {
-            // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
-            bench.ack.fell_back();
+        // S6.20 E3b-3: the namespace's T1 audit reserve before the place. At mutation-floor or worse the PUT takes no
+        // early place and is refused (no marker, no version, no E11 row) and the sealer is kicked so the reserve drains;
+        // Unknown takes two-sync (the normal path below) and succeeds as before; below the floor nothing changes
+        let reserve = super::audit_reserve::ReserveCheck::of(&bench.ack);
+        let verdict = reserve
+            .as_ref()
+            .map(|c| c.verdict(put.context(), bucket, 0));
+        match verdict {
+            // SEAM-18 INV-TEL-02: refused before any side effect, never answered ahead of an audit event the reserve
+            // cannot admit
+            Some(super::audit_reserve::Verdict::Floor(_)) => {
+                bench.ack.fell_back();
+                if let Some(c) = &reserve {
+                    c.kick(put.context(), bucket);
+                }
+                return BenchStep::Done(Err(put.refuse_reserve_full().into()));
+            }
+            Some(super::audit_reserve::Verdict::Unknown) => {
+                bench.ack.fell_back();
+                None
+            }
+            Some(super::audit_reserve::Verdict::Below(_)) | None => {
+                put.set_reserve_check(reserve);
+                let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
+                if slot.is_none() {
+                    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+                    bench.ack.fell_back();
+                }
+                slot
+            }
         }
-        slot
     } else {
         None
     };
@@ -799,6 +1079,25 @@ where
         drop(waiting);
         match early {
             Early::Acked(c, job) => {
+                // S6.20 E3b-3: the reserve turned Unknown between the place and the answer: the publication runs here,
+                // before the answer (two-sync), never one-sync; the session is served meanwhile, as below
+                if put.publish_before_answer() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = a.rt;
+                    let published =
+                        super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
+                            .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    if let Err(e) = published {
+                        // review MED-2: the carrier is durable, so the next start's replay may publish it
+                        let e = unknown_after_flush(e, put.commit_id());
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
+                    }
+                    return BenchStep::Done(Ok(*c));
+                }
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
                 #[cfg(feature = "dev-failpoints")]
                 let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
@@ -819,12 +1118,13 @@ where
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
                             .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
                     if let Err(e) = published {
-                        // a marked PUT's durable mark is replayed at the next start: its outcome stays open
-                        return BenchStep::Done(Err(super::put::inline_publication_failed(
-                            put.mark_written(),
-                            commit_id,
-                            e,
-                        )));
+                        // E3b-3 (false-safe after durability, as MED-2; nv-stx5 10 Nov): the carrier is durable, so the
+                        // next start's replay may publish it, mark or no mark: the answer is always outcome-unknown
+                        let e = unknown_after_flush(e, commit_id);
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
                     }
                 }
                 return BenchStep::Done(Ok(*c));

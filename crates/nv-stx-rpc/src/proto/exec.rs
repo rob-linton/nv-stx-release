@@ -396,6 +396,10 @@ pub struct BucketTarget {
     /// REVOKE_GRANT (WP-D2-05 task 2 PR-2): the 16-byte `DestinationGrantId`; empty otherwise.
     #[prost(bytes = "vec", tag = "6")]
     pub grant_id: Vec<u8>,
+    /// (SEAM-21 slice 1) PUT_LIMITS: the generation the request's `If-Match` names (`"lim-<generation>"`; 0 for a
+    /// bucket with no limits document yet); 0 for every other op. Its `document` is the SEAM-21 JSON change.
+    #[prost(uint64, tag = "7")]
+    pub expected_generation: u64,
 }
 
 /// `BucketTarget.op`: CreateBucket.
@@ -414,6 +418,11 @@ pub const BUCKET_OP_PUT_VERSIONING: u32 = 5;
 pub const BUCKET_OP_CREATE_GRANT: u32 = 6;
 /// `BucketTarget.op`: RevokeDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the 16-byte `grant_id`.
 pub const BUCKET_OP_REVOKE_GRANT: u32 = 7;
+/// `BucketTarget.op`: GetBucketLimits (SEAM-21 slice 1, pilot): the bucket alone; answered with the limits view.
+pub const BUCKET_OP_GET_LIMITS: u32 = 8;
+/// `BucketTarget.op`: PutBucketLimits (SEAM-21 slice 1, pilot): the bucket, the JSON change in `document` and the
+/// `expected_generation`.
+pub const BUCKET_OP_PUT_LIMITS: u32 = 9;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -990,6 +999,14 @@ pub struct BucketDone {
     /// (WP-D2-05 task 2 PR-2) CREATE_GRANT: the storage-minted 16-byte `DestinationGrantId`; empty for every other op.
     #[prost(bytes = "vec", tag = "3")]
     pub grant_id: Vec<u8>,
+    /// (SEAM-21 slice 1) GET_LIMITS: the bucket's limits view (SEAM-21 JSON, storage-rendered); empty for every other
+    /// op. A read commits nothing, so a `BucketDone` with a document carries no `commit_id`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub document: Vec<u8>,
+    /// (SEAM-21 slice 1) GET_LIMITS: the limits document's generation (0: none); PUT_LIMITS: the new generation
+    /// (at least 1); 0 for every other op.
+    #[prost(uint64, tag = "5")]
+    pub limits_generation: u64,
 }
 
 /// A committed multipart part record (pilot).

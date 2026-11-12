@@ -2027,6 +2027,49 @@ impl PackageHost {
         }
     }
 
+    /// Hands the provider set a committed revoke's `mode` for `instance`'s `revoked` record at `seq` (S2.2 M3,
+    /// `ProviderSet::note_revoke`); non-blocking. Unset (a test's store): nothing, so the stop is a cancel.
+    pub(crate) fn note_revoke(
+        &self,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
+    ) {
+        if let Some(set) = self.providers.get() {
+            set.note_revoke(instance, seq, mode);
+        }
+    }
+
+    /// Hands the provider set a committed removal's `teardown` for `instance`'s `removed` record at `seq`, with the
+    /// removal's operation end (S2.2 task 5d-b-3, `ProviderSet::note_removal`); non-blocking. Unset (a test's store):
+    /// the end is told `NotStopped` at once (nothing will stop the provider here).
+    pub(crate) fn note_removal(
+        &self,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
+        on_end: Option<super::providers::OnTeardownEnd>,
+    ) {
+        match self.providers.get() {
+            Some(set) => set.note_removal(instance, seq, mode, on_end),
+            None => {
+                if let Some(f) = on_end {
+                    f(super::providers::TeardownEnd::NotStopped);
+                }
+            }
+        }
+    }
+
+    /// Before a new installation of `instance` journals anything (S2.2 M3, the XO's fail-closed ruling; S2.2 task
+    /// 5d-b-3: a removal's drain too): a pending revoke or removal drain of the instance stops its provider now
+    /// (`ProviderSet::preempt_drain`). True when nothing is pending
+    /// or the Stop executed; false refuses the installation. Unset (a test's store): true. Blocking.
+    pub(crate) fn preempt_drain(&self, instance: &str) -> bool {
+        self.providers
+            .get()
+            .is_none_or(|set| set.preempt_drain(instance, &self.journal))
+    }
+
     /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
     /// `RevocationFloor`); `None` when the manifest is gone, unreadable or holds no `u32` `security_version`. Callers
     /// fail closed on `None`.

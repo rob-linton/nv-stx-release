@@ -15,6 +15,14 @@
 //! exists). `GET /v1/system/observability/config` (`system.observability.config.get`) answers
 //! [`ObservabilityConfigView`]; with no configuration yet it is generation `"0"` and no sinks, never a 404. Sinks are
 //! keyed by name: no `ExportSinkId` exists before S2b.
+//!
+//! S4.22 S2a adds the additive member `provider` ([`ProviderView`]): the export provider process this node hosts,
+//! instance [`PROVIDER_INSTANCE`], in the state its services-list entry `nv-stx-provider@cp-006` reports
+//! (`crate::node::CP006_PROVIDER_SERVICE`): `not_installed`, `unavailable` or `running`.
+//!
+//! S4.22 S6 lists the built-in alerts: `GET /v1/system/observability/alerts` (`system.observability.alerts.list`)
+//! answers [`AlertsView`]. `AuditReserveLow` is evaluated from the host journal's audit-share tier; `AuditExportLag`
+//! and `TelemetryCoverageIncomplete` are `not_evaluated`, never `ok`. No rule configuration and no delivery (ruling Q7).
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +94,18 @@ pub struct SinkConfigView {
     pub audit_copy: Option<AuditCopy>,
 }
 
+/// The export provider process's instance name (S4.22 S2a; SEAM-19 `nv-stx-provider@<instance>`).
+pub const PROVIDER_INSTANCE: &str = "cp-006";
+
+/// The export provider process, as the services list reports it (S4.22 S2a).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderView {
+    /// Always [`PROVIDER_INSTANCE`].
+    pub instance: String,
+    /// The state of its `nv-stx-provider@cp-006` services-list entry: `not_installed`, `unavailable` or `running`.
+    pub state: String,
+}
+
 /// `GET` and `PUT /v1/system/observability/config`'s answer: the node's stored export-sink configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservabilityConfigView {
@@ -94,11 +114,128 @@ pub struct ObservabilityConfigView {
     pub generation: String,
     /// The sinks, in document order; empty while none is stored.
     pub sinks: Vec<SinkConfigView>,
+    /// The export provider process and its state (S4.22 S2a), whether or not a configuration is stored.
+    pub provider: ProviderView,
+}
+
+/// `GET /v1/system/observability/alerts` (S4.22 S6; SEAM-17 §3.12 Observability row, the system `/alerts`; SEAM-18
+/// §3.29 Alerts row, ruling Q7: in DEV-3 alerts are readable here only, with no delivery and no rule configuration).
+pub const ALERTS_PATH: &str = "/v1/system/observability/alerts";
+/// The alerts read's operation name.
+pub const ALERTS_OPERATION: &str = "system.observability.alerts.list";
+/// The built-in alert on the host journal's audit share (SEAM-18 §3.9 `warn` row): firing at `warn` or below.
+pub const AUDIT_RESERVE_LOW: &str = "AuditReserveLow";
+/// The built-in alert on R2 audit delivery lag (SEAM-18 §3.29); not evaluated before R2 delivery exists.
+pub const AUDIT_EXPORT_LAG: &str = "AuditExportLag";
+/// The built-in alert on telemetry coverage (SEAM-18 §3.29); not evaluated before coverage is reported.
+pub const TELEMETRY_COVERAGE_INCOMPLETE: &str = "TelemetryCoverageIncomplete";
+/// The built-in alerts this node lists, in this order (S6-min).
+pub const BUILTIN_ALERTS: [&str; 3] = [
+    AUDIT_RESERVE_LOW,
+    AUDIT_EXPORT_LAG,
+    TELEMETRY_COVERAGE_INCOMPLETE,
+];
+
+/// An alert's state. `not_evaluated` is a rule this node does not evaluate yet: it is never reported as `ok`, so a
+/// later-stage feature never reads as a silent ok (SEAM-17 INV-MGT-34).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertState {
+    /// The rule's condition holds.
+    Firing,
+    /// The rule was evaluated and its condition does not hold.
+    Ok,
+    /// The rule is not evaluated on this node (its input does not exist yet, or could not be read).
+    NotEvaluated,
+}
+
+/// One built-in alert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertView {
+    /// The rule's name, one of [`BUILTIN_ALERTS`].
+    pub name: String,
+    /// The state.
+    pub state: AlertState,
+    /// RFC 3339 (milliseconds, UTC) of the first evaluation this agent process made in the current state, so at the
+    /// latest the agent's start; `null` when the rule is `not_evaluated`. Display time only (no trusted time, SEAM-06).
+    pub since: Option<String>,
+    /// A short reason in words: the tier and its threshold, or why the rule is not evaluated. Never a secret, an
+    /// endpoint or a tenant value.
+    pub detail: String,
+}
+
+/// `GET /v1/system/observability/alerts`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertsView {
+    /// Every built-in alert, in [`BUILTIN_ALERTS`] order.
+    pub alerts: Vec<AlertView>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S4.22 S6: the alerts path resolves to a node.admin read with no body, no audit and no channel delegation; the
+    /// view's wire form is pinned, `not_evaluated` with a null `since` included.
+    #[test]
+    fn the_alerts_path_and_view_are_pinned() {
+        use crate::route::{ActionName, ActionSelector, BodyKind, IdempotencyRule, RevisionRule};
+        assert_eq!(ALERTS_PATH, "/v1/system/observability/alerts");
+        assert_eq!(ALERTS_OPERATION, "system.observability.alerts.list");
+        let (row, params) = crate::route::resolve("GET", ALERTS_PATH).unwrap();
+        assert!(params.is_empty());
+        assert_eq!(row.operation.0, ALERTS_OPERATION);
+        assert_eq!(
+            row.action,
+            ActionSelector::Fixed(ActionName("mgmt:system.observability.alerts.list"))
+        );
+        assert_eq!(row.roles, ["node.admin"].as_slice());
+        assert!(row.authorities.node && !row.authorities.cluster);
+        assert_eq!(row.body, BodyKind::None);
+        assert_eq!(row.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(row.revision, RevisionRule::None);
+        assert_eq!(row.audit_code, None);
+        assert!(!row.channel_delegable);
+        for m in ["POST", "PUT", "DELETE", "PATCH"] {
+            assert!(crate::route::resolve(m, ALERTS_PATH).is_none(), "{m}");
+        }
+        assert_eq!(
+            BUILTIN_ALERTS,
+            [
+                "AuditReserveLow",
+                "AuditExportLag",
+                "TelemetryCoverageIncomplete"
+            ]
+        );
+        let v = AlertsView {
+            alerts: vec![
+                AlertView {
+                    name: AUDIT_RESERVE_LOW.to_owned(),
+                    state: AlertState::Firing,
+                    since: Some("2026-11-10T20:00:00.000Z".to_owned()),
+                    detail: "warn".to_owned(),
+                },
+                AlertView {
+                    name: AUDIT_EXPORT_LAG.to_owned(),
+                    state: AlertState::NotEvaluated,
+                    since: None,
+                    detail: "planned".to_owned(),
+                },
+                AlertView {
+                    name: TELEMETRY_COVERAGE_INCOMPLETE.to_owned(),
+                    state: AlertState::Ok,
+                    since: None,
+                    detail: String::new(),
+                },
+            ],
+        };
+        let text = serde_json::to_string(&v).unwrap();
+        assert_eq!(
+            text,
+            r#"{"alerts":[{"name":"AuditReserveLow","state":"firing","since":"2026-11-10T20:00:00.000Z","detail":"warn"},{"name":"AuditExportLag","state":"not_evaluated","since":null,"detail":"planned"},{"name":"TelemetryCoverageIncomplete","state":"ok","since":null,"detail":""}]}"#
+        );
+        assert_eq!(serde_json::from_str::<AlertsView>(&text).unwrap(), v);
+    }
 
     /// The path resolves to its registry row, with the bound and the documented names.
     #[test]
@@ -182,13 +319,19 @@ mod tests {
         assert_eq!(UPDATE_OPERATION, "system.observability.config.update");
         assert_eq!(MAX_CONFIG_BYTES, 61_440);
         assert_eq!(CREDENTIAL_REF, "credential_ref");
+        assert_eq!(PROVIDER_INSTANCE, "cp-006");
+        let provider = |state: &str| ProviderView {
+            instance: PROVIDER_INSTANCE.to_owned(),
+            state: state.to_owned(),
+        };
         let none = ObservabilityConfigView {
             generation: "0".to_owned(),
             sinks: Vec::new(),
+            provider: provider("not_installed"),
         };
         assert_eq!(
             serde_json::to_string(&none).unwrap(),
-            r#"{"generation":"0","sinks":[]}"#
+            r#"{"generation":"0","sinks":[],"provider":{"instance":"cp-006","state":"not_installed"}}"#
         );
         let v = ObservabilityConfigView {
             generation: "2".to_owned(),
@@ -208,11 +351,17 @@ mod tests {
                     audit_copy: None,
                 },
             ],
+            provider: provider("running"),
         };
         let text = serde_json::to_string(&v).unwrap();
         assert_eq!(
             text,
-            r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}]}"#
+            r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}],"provider":{"instance":"cp-006","state":"running"}}"#
+        );
+        // the instance is the services list's: `nv-stx-provider@<instance>`
+        assert_eq!(
+            format!("nv-stx-provider@{PROVIDER_INSTANCE}"),
+            crate::node::CP006_PROVIDER_SERVICE
         );
         assert!(!text.contains("endpoint"));
         assert_eq!(

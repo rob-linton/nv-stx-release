@@ -368,6 +368,10 @@ impl OwnerOnlyEvaluator {
         // owner grants or revokes one extension release's right to write derived output into the bucket
         "nvstx:CreateDestinationGrant",
         "nvstx:RevokeDestinationGrant",
+        // (SEAM-21 slice 1, pilot actions; SEAM-14 §3.10 rows owed in lane nv-stx's docs PR) the bucket owner reads or
+        // changes the bucket's SEAM-21 limits
+        "nvstx:GetBucketLimits",
+        "nvstx:PutBucketLimits",
     ];
 
     /// The closed list of object-scoped data actions an owner may take on objects in their own bucket (target
@@ -740,13 +744,15 @@ mod ct_auz_64 {
     /// WP-D2-05 task 2 PR-2 (SEAM-14 §3.16, pilot actions): a destination grant is the bucket owner's to create or
     /// revoke. DENY: a member who does not own the bucket (`NotOwner`), the namespace owner who does not own it, an unread
     /// owner (`OwnerUnknown`), and either action on the namespace or an object target (`ActionNotPermitted`). ALLOW, on
-    /// the same fixture: the bucket's owner, for both.
+    /// the same fixture: the bucket's owner, for both. SEAM-21 slice 1: the bucket-limits read and write likewise.
     #[test]
     fn destination_grant_writes_are_the_bucket_owners_only() {
         let bkt = || AuthzTarget::Bucket(bucket(BKT));
         for a in [
             "nvstx:CreateDestinationGrant",
             "nvstx:RevokeDestinationGrant",
+            "nvstx:GetBucketLimits",
+            "nvstx:PutBucketLimits",
         ] {
             let s = snap(Some(OWNER));
             for who in [OTHER, NS_OWNER] {

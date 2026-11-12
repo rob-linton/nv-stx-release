@@ -69,6 +69,7 @@ mod delete_objects;
 pub(crate) mod direct;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
+pub(crate) mod holder_hint;
 mod legal_hold;
 mod list;
 mod list_buckets;
@@ -155,7 +156,12 @@ pub(crate) use endpoint::EndpointDirectory;
 /// `Metadata` dispatch (`legal_hold`), never normalized.
 /// PutObjectRetention and GetObjectRetention likewise (S4.6 Object Lock slice 2): CP-021's `put_object_retention_args`
 /// and `get_object_retention_args`, then one `Metadata` dispatch (`retention`).
-pub(crate) const SERVED: [S3OperationId; 41] = [
+/// GetBucketLimits and PutBucketLimits likewise (SEAM-21 slice 1, pilot): their oracles are CP-021's
+/// `get_bucket_limits_args` and `put_bucket_limits_args` (a PUT names exactly one `If-Match`), authorized on the bucket
+/// target for its owner alone, and dispatched as `Bucket` targets: storage renders the view, or checks the change
+/// against its dimension registry and commits it. The production registry enforces no dimension, so every PUT is
+/// storage's 501 `ADM_DIMENSION_UNSUPPORTED` (SEAM-21 INV-ADM-17) until a later slice enforces one.
+pub(crate) const SERVED: [S3OperationId; 43] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -197,6 +203,8 @@ pub(crate) const SERVED: [S3OperationId; 41] = [
     S3OperationId::WriterLockBreak,
     S3OperationId::PutObjectRetention,
     S3OperationId::GetObjectRetention,
+    S3OperationId::GetBucketLimits,
+    S3OperationId::PutBucketLimits,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -247,6 +255,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The bucket IDs PutObject's read #1 answered, so a later PutObject reads the policy state once
     /// (authz::BucketHints; never authority).
     pub(crate) bucket_hints: authz::BucketHints,
+    /// E4 (a): the storage instance that last held each GET key, on a multi-target pool (`holder_hint`).
+    pub(crate) holder_hints: holder_hint::HolderHints,
     /// The grant cache and its fetch front (D4).
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.
@@ -815,6 +825,21 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Ok(grant) => Some(create_bucket::BucketWrite::RevokeGrant(grant)),
                     Err(e) => return fail(e, Stage::Parse),
                 }
+            }
+            // Slice 1 of SEAM-21: GetBucketLimits has DeleteBucket's head; PutBucketLimits a bounded body and exactly one
+            // `If-Match` naming a limits ETag (none: 403 precondition required; two or another form: 412), each before
+            // any lookup. A PUT's change is read after the decision (`limits_body`)
+            S3OperationId::GetBucketLimits => {
+                match nv_stx_cp_021_s3::bucket::get_bucket_limits_args(&p) {
+                    Ok(()) => Some(create_bucket::BucketWrite::GetLimits),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::PutBucketLimits => {
+                if let Err(e) = nv_stx_cp_021_s3::bucket::put_bucket_limits_args(&p) {
+                    return fail(e, Stage::Parse);
+                }
+                None
             }
             _ => None,
         };
@@ -1420,8 +1445,28 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::Relay),
                     };
                 }
+                // Slice 1 of SEAM-21: PutBucketLimits' change is read and parsed after the owner's decision, so a malformed
+                // one is 400 whatever storage's registry enforces
+                let grant_write = if p.op() == S3OperationId::PutBucketLimits {
+                    let Some(key) = body_key.as_ref() else {
+                        tracing::error!(
+                            "a PutBucketLimits reached its body without a re-fetched grant"
+                        );
+                        return fail(
+                            S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                            Stage::Relay,
+                        );
+                    };
+                    match Box::pin(self.limits_body(&p, ev, &header, key, body)).await {
+                        Ok(write) => Some(write),
+                        Err(e) => return fail(e, Stage::Relay),
+                    }
+                } else {
+                    grant_write
+                };
                 // 8c''. WP-D2-05 task 2 PR-2: a destination-grant write, after the bucket owner's decision; one unary
-                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed
+                // `Bucket` dispatch whose storage mints a create's grant ID, never relayed. SEAM-21 slice 1: the two
+                // bucket-limits operations likewise (storage renders the view or commits the change)
                 if let Some(write) = grant_write {
                     let Some(pool) = self.exec.as_ref() else {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success

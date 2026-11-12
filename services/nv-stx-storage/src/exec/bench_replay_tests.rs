@@ -1094,6 +1094,8 @@ fn job_within(m: (ObjectMetaV1, DurabilityReceipt), budget: Duration) -> Job {
                 etag: job.etag.clone(),
                 committed_at_ns: job.committed_at_ns,
                 placement_generation: job.placement_generation,
+                quota: job.quota,
+                hold: None,
                 audit_event_id: job.audit_event_id,
                 outbox_event_id: job.outbox_event_id,
                 handoff_event_id: job.handoff_event_id,
@@ -1187,6 +1189,7 @@ impl Guarded {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            outbox_events: 1,
             versioned: false,
             unversioned: false,
         })
@@ -2246,6 +2249,11 @@ fn a_start_with_no_tso_is_retried_and_never_served_unseeded() {
     assert_eq!(n.published, 1);
 }
 
+// S6.25 item 1(b): the metering evidence of the two-sync, one-sync and replayed publications, over these fixtures; the
+// metering switch is a bed key (`[billing]`, `bed-config-source` only), so these run in the bed's builds, as before
+#[cfg(feature = "bed-config-source")]
+mod metering;
+
 // SEAM-13 INV-ID-09: storage's own admission "now" (`own_admission::admitted_at`, the bed's `OwnAdmission`), the answer
 // a recovery view's `admission` takes (INV-ID-10 feed, INV-ID-56 no feed). Each DENY is paired with an ALLOW.
 
@@ -2676,6 +2684,7 @@ impl super::put::Publish for Heads {
             commit_ts: 1,
             superseded: None,
             audit: None,
+            outbox_events: 1,
             versioned: false,
             unversioned: false,
         })

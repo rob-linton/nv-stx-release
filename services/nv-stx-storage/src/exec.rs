@@ -65,6 +65,11 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
+// S6.20 E3b-3: the namespace T1 audit reserve a one-sync PUT reads before its answer, kept by the sealer (which compiles
+// under `data-path` since S1.23 P3b-2 S4, so the reserve compiles there too; it is armed only by the bed's
+// `BenchAck::set_sealer` (nv-stx5 10 Nov: bed-only, product one-sync unchanged: no sealer, no check)
+#[cfg(feature = "data-path")]
+pub(crate) mod audit_reserve;
 // the S1 slice (SEAM-18 §3.7): the node spool and the after-the-answer hand-over of refused exec requests
 pub(crate) mod audit_s1;
 // S1.23 P3b-2 S4: the exec server and every module it is built from compile under `data-path` (which names CP-014 and
@@ -149,14 +154,19 @@ pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod destination_grant;
+// Slice 1 of SEAM-21: the bucket-limits read and write's change and answers (owner-only bucket-admin ops 63/64)
+#[cfg(any(test, feature = "data-path"))]
+pub(crate) mod bucket_limits;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
 #[cfg(feature = "data-path")]
 pub(crate) mod spans;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
+// SEAM-21 INV-ADM-01: (slice 2 W1) the process's cache of buckets last read as unlimited (the PUT arm skips W1 while it is fresh)
 #[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
+pub(crate) mod quota_cache;
 // WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal. Compiled with the exec server
 // (`data-path`, P3b-2 S4); its gates are set only by the `dev-gate` bed's `[dev_gate]`, so a product build runs none
 #[cfg(feature = "data-path")]

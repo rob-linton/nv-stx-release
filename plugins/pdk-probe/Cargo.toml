@@ -10,6 +10,11 @@ publish = false
 nv-stx-plugin-sdk = { path = "../../crates/nv-stx-plugin-sdk", version = "=0.1.0" }
 nv-stx-plugin-sdk-macros = { path = "../../crates/nv-stx-plugin-sdk-macros", version = "=0.1.0" }
 
+[features]
+# WP-D1-08 task 4: the tagged known-bad revision for the WP-D1-16 repair loop (a deliberately wrong probe-id
+# comparison). Debug builds only: a release build with it is a compile error, so it is never packed or shipped.
+known-bad = []
+
 [lints]
 workspace = true
 

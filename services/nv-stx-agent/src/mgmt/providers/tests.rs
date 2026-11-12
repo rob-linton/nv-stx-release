@@ -35,6 +35,15 @@ const CP020_ENTRYPOINT: &str = "nv-stx-cp-020-rack-telemetry";
 /// CP-020's nvpv socket below the run directory: the agent must never dial it.
 const CP020_NVPV: &str = "providers/cp-020/nvpv.sock";
 
+/// CP-006's release name in the bed (S4.22 S2a): a third digest the test chose.
+const D06: &str = "06c0ffee06c0ffee06c0ffee06c0ffee06c0ffee06c0ffee06c0ffee06c0ffee";
+
+/// CP-006's entrypoint, written here independently of the table.
+const CP006_ENTRYPOINT: &str = "nv-stx-cp-006-telemetry-export";
+
+/// CP-006's family, written here independently of the table (SEAM-18 ruling Q1).
+const CP006_FAMILY: &str = "nv-stx.telemetry-export.v1";
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// A temporary bed: `releases/<D>/bin/nv-stx-cp-023-admin`, `installations/cp-023/active -> ../../releases/<D>`
@@ -80,9 +89,32 @@ fn bed(tag: &str) -> Bed {
     ] {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // S4.22 S2a: CP-006's own release, by the same rule
+    let bin06 = d.join(format!("releases/{D06}/bin"));
+    std::fs::create_dir_all(&bin06).unwrap();
+    std::fs::write(bin06.join(CP006_ENTRYPOINT), b"exe").unwrap();
+    std::fs::set_permissions(
+        bin06.join(CP006_ENTRYPOINT),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("installations/cp-006")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../../releases/{D06}"),
+        d.join("installations/cp-006/active"),
+    )
+    .unwrap();
+    for p in [
+        bin06,
+        d.join(format!("releases/{D06}")),
+        d.join("installations/cp-006"),
+    ] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::create_dir_all(d.join("run/providers/cp-023")).unwrap();
     std::fs::create_dir_all(d.join("run/providers/cp-020")).unwrap();
     std::fs::create_dir_all(d.join("run/provider-mgmt/cp-020")).unwrap();
+    std::fs::create_dir_all(d.join("run/providers/cp-006")).unwrap();
     Bed(d)
 }
 
@@ -107,6 +139,11 @@ fn exe_digest() -> [u8; 32] {
 /// CP-020's admitted release in the bed.
 fn exe020_digest() -> [u8; 32] {
     decode(D20)
+}
+
+/// CP-006's admitted release in the bed.
+fn exe006_digest() -> [u8; 32] {
+    decode(D06)
 }
 
 fn fast(b: &Bed, uid: u32) -> SupervisorConfig {
@@ -785,14 +822,21 @@ fn hello_body(digest: &[u8; 32], families: &[(&str, u8)]) -> Vec<u8> {
 
 impl RawMgmt {
     fn start(b: &Bed, families: &'static [(&'static str, u8)]) -> Self {
+        Self::start_at(
+            b.0.join("run").join(CP020.socket),
+            hello_body(&exe020_digest(), families),
+        )
+    }
+
+    /// The same raw provider at any socket `path`, sending `body` as its `HELLO` (S4.22 S2a: CP-006's `nvpv.sock`).
+    fn start_at(path: PathBuf, body: Vec<u8>) -> Self {
         use nv_stx_extension_api::provider_channel::frame::{FrameType, HELLO_MAX};
         use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
-        let path = b.0.join("run").join(CP020.socket);
+        let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let answers = Arc::new(Mutex::new(Vec::new()));
         let (s, a) = (Arc::clone(&stop), Arc::clone(&answers));
-        let body = hello_body(&exe020_digest(), families);
         let thread = std::thread::spawn(move || {
             let mut held = Vec::new();
             while !s.load(std::sync::atomic::Ordering::SeqCst) {
@@ -905,7 +949,7 @@ fn both_hosted_are_independent_both_ways() {
     let p20 = Cp020::start(&b, exe020_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20] = set.statuses();
+    let [s23, s20, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -944,15 +988,190 @@ fn both_hosted_are_independent_both_ways() {
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20] = set.statuses();
+    let [s23, s20, s06] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
         Duration::from_secs(5)
     ));
     assert_eq!(s20.get(), ProviderState::NotInstalled);
+    assert_eq!(s06.get(), ProviderState::NotInstalled);
     set.stop_all();
     assert!(p23.finish() >= 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// S4.22 S2a: CP-006, hosted by the agent on its own nvpv.sock
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A fake CP-006 on its `nvpv.sock`: the hand-encoded `HELLO` of [`hello_body`] with `digest` and `families` (not
+/// CP-006's own code; that code's HELLO is proven against the same `HostSession` expectation in the provider crate's
+/// tests), holding each session open until it is finished.
+fn fake_cp006(b: &Bed, digest: [u8; 32], families: &[(&str, u8)]) -> RawMgmt {
+    RawMgmt::start_at(
+        b.0.join("run").join(CP006.socket),
+        hello_body(&digest, families),
+    )
+}
+
+/// The table: CP-006 is agent-hosted on `providers/cp-006/nvpv.sock` (SEAM-12 0x0062; rulings Q11 and C1, no
+/// management-handler socket), with its own account, family, release key and thread, not exclusive (that is CP-020's
+/// `mgmt.sock` rule), walked from the same card root; and it is the third of `[providers]`'s closed list.
+#[test]
+fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
+    assert_eq!(CP006.instance, "cp-006");
+    assert_eq!(CP006.account, "nvstx-cp006");
+    assert_eq!(CP006.family, (CP006_FAMILY, 1));
+    assert_eq!(
+        (CP006.socket, CP006.exclusive),
+        ("providers/cp-006/nvpv.sock", false)
+    );
+    assert!(!CP006.socket.contains("provider-mgmt"));
+    assert_eq!(CP006.release, ("cp-006", CP006_ENTRYPOINT));
+    assert_eq!(CP006.thread, "nvstx-cp006-supervisor");
+    let prod = SupervisorConfig::production(Path::new("/run/nv-stx"), &CP006);
+    assert_eq!(
+        prod.socket,
+        Path::new("/run/nv-stx/providers/cp-006/nvpv.sock")
+    );
+    assert_eq!(
+        (
+            prod.release_root.as_path(),
+            prod.release_state,
+            prod.release_owner
+        ),
+        (Path::new("/"), &["var", "lib", "nv-stx"][..], 0)
+    );
+    assert_eq!(HOSTED[2], &CP006);
+    assert_eq!(
+        HOSTED.map(|s| s.instance),
+        ["cp-023", "cp-020", "cp-006"],
+        "an independent spelling of the closed list"
+    );
+}
+
+/// DENY: not named by `[providers]`, CP-006 is `not_installed`, no supervisor runs and its `nvpv.sock` is never dialled
+/// (zero accepts on a counting listener), alone and through the provider set with the other two hosted; the paired
+/// positive shows the counter counts a dial.
+#[test]
+fn cp006_not_hosted_is_not_installed_and_its_socket_is_never_touched() {
+    let b = bed("c06off");
+    let uid = own_uid(&b);
+    let path = b.0.join("run").join(CP006.socket);
+    let counter = UnixListener::bind(&path).unwrap();
+    counter.set_nonblocking(true).unwrap();
+    let (status, sup) = Supervisor::start(false, fast_for(&b, uid, &CP006));
+    assert!(sup.is_none());
+    let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
+    set.reconcile(&journal_of(Vec::new(), false));
+    let [_, _, s06] = set.statuses();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(status.get().as_str(), "not_installed");
+    assert_eq!(s06.get().as_str(), "not_installed");
+    set.stop_all();
+    assert!(counter.accept().is_err(), "CP-006's nvpv.sock was dialled");
+    let _c = UnixStream::connect(&path).unwrap();
+    assert!(
+        counter.accept().is_ok(),
+        "harness: the counter counts a dial"
+    );
+}
+
+/// ALLOW: named by `[providers]` (through the provider set, as the service main drives it), with a fake provider
+/// offering `nv-stx.telemetry-export.v1` and CP-006's admitted release on its `nvpv.sock`, CP-006 is `running` and the
+/// agent answered `HELLO_ACK`; the provider gone is `unavailable`; back, it is `running` again.
+#[test]
+fn cp006_hosted_with_a_provider_on_its_socket_is_running() {
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let b = bed("c06allow");
+    let uid = own_uid(&b);
+    let p = fake_cp006(&b, exe006_digest(), &[(CP006_FAMILY, 1)]);
+    let set = provider_set(&b, uid, &["cp-006"]);
+    set.reconcile(&journal_of(Vec::new(), false));
+    let [s23, s20, s06] = set.statuses();
+    assert!(
+        wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
+        "ALLOW: hosted and up is running"
+    );
+    assert_eq!(
+        (s23.get(), s20.get()),
+        (ProviderState::NotInstalled, ProviderState::NotInstalled)
+    );
+    assert_eq!(p.finish().first(), Some(&(FrameType::HelloAck as u8)));
+    assert!(
+        wait_for(&s06, ProviderState::Unavailable, Duration::from_secs(5)),
+        "the provider gone is unavailable"
+    );
+    assert!(never_running(&s06, Duration::from_millis(300)));
+    let p = fake_cp006(&b, exe006_digest(), &[(CP006_FAMILY, 1)]);
+    assert!(
+        wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
+        "back, it is running again"
+    );
+    set.stop_all();
+    assert!(!p.finish().is_empty());
+}
+
+/// DENY (paired with `cp006_hosted_with_a_provider_on_its_socket_is_running`, the same fake and bed): a `HELLO`
+/// without CP-006's family (only the management family, or only CP-020's), a digest other than CP-006's admitted
+/// release (another digest, CP-023's), and another provider account are each never `running`, and the provider was
+/// reached each time; without an admitted CP-006 release nothing is dialled at all.
+#[test]
+fn cp006_without_its_family_release_or_account_is_never_running() {
+    let b = bed("c06deny");
+    let uid = own_uid(&b);
+    let mut other = exe006_digest();
+    other[0] ^= 0xFF;
+    type Case = (&'static str, [u8; 32], &'static [(&'static str, u8)]);
+    let cases: [Case; 4] = [
+        (
+            "mgmt family only",
+            exe006_digest(),
+            &[("nv-stx.mgmt-handler.v1", 1)],
+        ),
+        (
+            "cp-020's family only",
+            exe006_digest(),
+            &[("nv-stx.telemetry.v1", 1)],
+        ),
+        ("another digest", other, &[(CP006_FAMILY, 1)]),
+        ("cp-023's release", exe_digest(), &[(CP006_FAMILY, 1)]),
+    ];
+    for (what, digest, families) in cases {
+        let p = fake_cp006(&b, digest, families);
+        let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP006));
+        assert!(
+            never_running(&status, Duration::from_millis(1000)),
+            "{what}"
+        );
+        assert_eq!(status.get(), ProviderState::Unavailable, "{what}");
+        sup.unwrap().stop();
+        assert!(!p.finish().is_empty(), "{what}: the provider was reached");
+    }
+    // another account: the release layout's owner stays the bed's, so the release is admitted and the provider reached
+    let p = fake_cp006(&b, exe006_digest(), &[(CP006_FAMILY, 1)]);
+    let mut cfg = fast_for(&b, uid.wrapping_add(1), &CP006);
+    cfg.release_owner = uid;
+    let (status, sup) = Supervisor::start(true, cfg);
+    assert!(never_running(&status, Duration::from_millis(1000)));
+    sup.unwrap().stop();
+    assert!(
+        !p.finish().is_empty(),
+        "another account: the provider was reached"
+    );
+    // no admitted release: unavailable and the socket is never dialled
+    std::fs::remove_file(b.0.join("installations/cp-006/active")).unwrap();
+    let path = b.0.join("run").join(CP006.socket);
+    let counter = UnixListener::bind(&path).unwrap();
+    counter.set_nonblocking(true).unwrap();
+    let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP006));
+    assert!(never_running(&status, Duration::from_millis(500)));
+    assert_eq!(status.get(), ProviderState::Unavailable);
+    sup.unwrap().stop();
+    assert!(
+        counter.accept().is_err(),
+        "CP-006's nvpv.sock was dialled without an admitted release"
+    );
 }
 
 // S2.2 task 5d-b-1: the run set over a journal, and the supervisors that follow it.
@@ -1092,7 +1311,7 @@ fn s22_5db1_the_provider_set_follows_the_run_set() {
     let uid = own_uid(&b);
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &[]);
-    let [s23, s20] = set.statuses();
+    let [s23, s20, _] = set.statuses();
     assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
     set.apply(&Ok(RunSet::from([(
         "cp-023",
@@ -1138,7 +1357,7 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     bad.payload = vec![0xff];
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(vec![bad.clone()], false));
-    let [s23, s20] = set.statuses();
+    let [s23, s20, _] = set.statuses();
     assert!(never_running(&s23, Duration::from_millis(600)));
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     assert_eq!(s20.get(), ProviderState::NotInstalled);
@@ -1173,7 +1392,11 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     fresh.reconcile(&journal_of(Vec::new(), true));
     assert_eq!(
         fresh.statuses().map(|s| s.get()),
-        [ProviderState::NotInstalled, ProviderState::NotInstalled]
+        [
+            ProviderState::NotInstalled,
+            ProviderState::NotInstalled,
+            ProviderState::NotInstalled
+        ]
     );
     set.stop_all();
     assert!(
@@ -1252,7 +1475,7 @@ fn s22_5db1_a_refused_start_is_reissued_by_reconcile_and_the_second_starts_it() 
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20] = set.statuses();
+    let [s23, s20, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1405,7 +1628,7 @@ fn s22_5db_a_revoked_or_failed_record_with_a_live_socket_is_stopped_and_unsuperv
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, s20] = set.statuses();
+    let [s23, s20, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1608,7 +1831,7 @@ fn s22_5db_a_replaced_installations_records_trigger_no_stop() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _] = set.statuses();
+    let [s23, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1796,7 +2019,7 @@ fn s22_5db_a_requested_reconcile_runs_at_the_next_tick() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _] = set.statuses();
+    let [s23, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1871,7 +2094,7 @@ fn s22_5db_a_disabled_current_installation_is_stopped_and_an_enable_starts_it_ag
         }),
     );
     set.reconcile(&journal);
-    let [s23, _] = set.statuses();
+    let [s23, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1911,6 +2134,365 @@ fn s22_5db_a_disabled_current_installation_is_stopped_and_an_enable_starts_it_ag
     if let Some(pr) = provider.lock().unwrap().take() {
         assert!(pr.finish() >= 1);
     }
+}
+
+// S2.2 M3: the revoke's mode on the stop path (drain: SHUTDOWN, the grace, then the Stop; cancel or no mode: at once).
+
+/// What a mode test saw, in order: a frame type the stub provider read, or the seq of a Stop the stopper was asked
+/// (cp-023 is the only instance in these journals).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Frame(u8),
+    Stop(u64),
+}
+
+type SeenLog = Arc<Mutex<Vec<(Seen, Instant)>>>;
+
+/// A stub CP-023 at the bed's `nvpv.sock`: each session sends a `HELLO` hand-encoded with CP-023's admitted digest and
+/// family ([`hello_body`]), then logs the type of every frame it reads. With `closes` it ends the session when it reads
+/// `SHUTDOWN`; otherwise it never closes, and holds the session until the host closes it. One session at a time.
+struct StubSession {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StubSession {
+    fn start(b: &Bed, closes: bool, log: &SeenLog) -> Self {
+        use nv_stx_extension_api::provider_channel::frame::{FrameType, HELLO_MAX};
+        use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
+        let path = b.0.join("run").join(SOCKET);
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, l) = (Arc::clone(&stop), Arc::clone(log));
+        let body = hello_body(
+            &exe_digest(),
+            &[(CP023.family.0, u8::try_from(CP023.family.1).unwrap())],
+        );
+        let thread = std::thread::spawn(move || {
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut c, _)) = listener.accept() else {
+                    continue;
+                };
+                if s.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                if write_frame(&mut c, FrameType::Hello, 0, 0, &body).is_err() {
+                    continue;
+                }
+                c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                while let Ok((h, _)) = read_frame(&mut c, HELLO_MAX) {
+                    let t = h.frame_type as u8;
+                    l.lock().unwrap().push((Seen::Frame(t), Instant::now()));
+                    if closes && t == FrameType::Shutdown as u8 {
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            path,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.path);
+        self.thread.take().unwrap().join().unwrap();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A stopper that logs the seq it was asked into `log` and answers executed.
+fn seen_stopper(log: &SeenLog) -> Stopper {
+    let l = Arc::clone(log);
+    Arc::new(move |instance: HostedInstance, seq: u64| {
+        assert_eq!(instance.as_str(), "cp-023");
+        l.lock().unwrap().push((Seen::Stop(seq), Instant::now()));
+        true
+    })
+}
+
+/// When `log` first holds `want`, polling up to `within`.
+fn seen_at(log: &SeenLog, want: Seen, within: Duration) -> Option<Instant> {
+    let until = Instant::now() + within;
+    loop {
+        if let Some((_, t)) = log.lock().unwrap().iter().find(|(s, _)| *s == want) {
+            return Some(*t);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The seqs of every Stop in `log`, in order.
+fn stops_in(log: &SeenLog) -> Vec<u64> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(s, _)| match s {
+            Seen::Stop(q) => Some(*q),
+            Seen::Frame(_) => None,
+        })
+        .collect()
+}
+
+/// A provider set over the stub, with `grace` and the logging stopper, and CP-023 running from its active record at
+/// seq 4 (no ticker: each test reconciles by hand). The journal's frames, the journal and CP-023's status.
+#[allow(clippy::type_complexity)] // the test's three handles
+fn running_from_seq_4(
+    b: &Bed,
+    grace: Duration,
+    log: &SeenLog,
+) -> (
+    ProviderSet,
+    Arc<Mutex<Frames>>,
+    Arc<Mutex<dyn Journal>>,
+    ProviderStatus,
+) {
+    use nv_stx_config::installation_record::InstallationState::Active;
+    let set = provider_set(b, own_uid(b), &[])
+        .with_restart_timing(Duration::from_millis(300), Duration::from_millis(10))
+        .with_drain_grace(grace);
+    set.set_stopper(seen_stopper(log));
+    let frames = Arc::new(Mutex::new(Frames(
+        vec![install_frame(4, "cp-023", Active, 1)],
+        false,
+    )));
+    let journal: Arc<Mutex<dyn Journal>> = frames.clone();
+    set.reconcile(&journal);
+    let [s23, _, _] = set.statuses();
+    assert!(
+        wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
+        "harness: the stub's hand-encoded HELLO is admitted"
+    );
+    (set, frames, journal, s23)
+}
+
+/// ALLOW (drain): CP-023 runs from seq 4; its revoke at seq 9 with mode `drain` is handed to the set. The reconcile
+/// returns at once (it never waits on the provider) and ends supervision; the stub reads `SHUTDOWN` first, and the
+/// Stop bound to seq 9 follows. A provider that never closes is stopped by the grace bound (an injected 500 ms: no
+/// sooner than the grace after `SHUTDOWN`, and within it plus slack); one that closes at `SHUTDOWN` is stopped well
+/// before its (4 s) grace. One Stop each, never asked again, and the mode is spent.
+#[test]
+fn a_drain_revoke_shuts_the_session_down_before_its_stop() {
+    use nv_stx_config::installation_record::InstallationState::Revoked;
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let shutdown = Seen::Frame(FrameType::Shutdown as u8);
+    for (closes, grace) in [
+        (false, Duration::from_millis(500)),
+        (true, Duration::from_secs(4)),
+    ] {
+        let b = bed("drain");
+        let log: SeenLog = Arc::default();
+        let stub = StubSession::start(&b, closes, &log);
+        let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+        frames
+            .lock()
+            .unwrap()
+            .0
+            .push(install_frame(9, "cp-023", Revoked, 1));
+        set.note_revoke("cp-023", 9, Teardown::Drain);
+        let t0 = Instant::now();
+        set.reconcile(&journal);
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "closes {closes}: the reconcile waited {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(s23.get(), ProviderState::NotInstalled);
+        let stop = seen_at(&log, Seen::Stop(9), grace + Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("closes {closes}: no Stop: {:?}", log.lock().unwrap()));
+        let sd = seen_at(&log, shutdown, Duration::ZERO)
+            .unwrap_or_else(|| panic!("closes {closes}: no SHUTDOWN: {:?}", log.lock().unwrap()));
+        assert!(sd <= stop, "closes {closes}: SHUTDOWN after the Stop");
+        if closes {
+            assert!(
+                stop.duration_since(t0) < grace / 2,
+                "the closed session's Stop waited {:?}",
+                stop.duration_since(t0)
+            );
+        } else {
+            assert!(
+                stop.duration_since(sd) >= grace.saturating_sub(Duration::from_millis(50)),
+                "the Stop came {:?} after SHUTDOWN, inside the {grace:?} grace",
+                stop.duration_since(sd)
+            );
+            assert!(
+                stop.duration_since(t0) < grace + Duration::from_secs(2),
+                "the Stop came {:?} after the reconcile",
+                stop.duration_since(t0)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        set.reconcile(&journal);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(stops_in(&log), [9], "closes {closes}");
+        assert_eq!(set.pending_revoke("cp-023"), None);
+        set.stop_all();
+        stub.finish();
+    }
+}
+
+/// ALLOW (cancel): the same revoke at seq 9 with mode `cancel` stops at once (well inside a 4 s grace) and the stub
+/// reads no `SHUTDOWN`: the session closes without one. DENY: no second Stop; the mode is spent.
+#[test]
+fn a_cancel_revoke_stops_at_once_without_shutdown() {
+    use nv_stx_config::installation_record::InstallationState::Revoked;
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    let grace = Duration::from_secs(4);
+    let b = bed("cancel");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-023", Revoked, 1));
+    set.note_revoke("cp-023", 9, Teardown::Cancel);
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
+    assert!(
+        stop.duration_since(t0) < Duration::from_secs(1),
+        "the cancel waited {:?}",
+        stop.duration_since(t0)
+    );
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(300));
+    set.reconcile(&journal);
+    assert_eq!(
+        seen_at(&log, Seen::Frame(FrameType::Shutdown as u8), Duration::ZERO),
+        None,
+        "a cancel sends no SHUTDOWN: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(stops_in(&log), [9]);
+    assert_eq!(set.pending_revoke("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+}
+
+/// No mode in this process means cancel (fail closed). The restart case: a fresh set over a journal that already
+/// holds CP-023's revoke (active at seq 4, revoked at seq 9), its socket unit live, and no mode handed over. Nothing
+/// is supervised or dialled (the stub sees no session) and the Stop bound to seq 9 is queued at once (inside a 4 s
+/// grace). The live case: a revoke appended with no mode handed over (a revoke older than this code) is stopped at once
+/// too, never after the grace.
+#[test]
+fn a_revoke_without_an_in_process_mode_is_cancelled() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Revoked};
+    let grace = Duration::from_secs(4);
+    // restart
+    let b = bed("nomode-restart");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let set = provider_set(&b, own_uid(&b), &[]).with_drain_grace(grace);
+    set.set_stopper(seen_stopper(&log));
+    let journal = journal_of(
+        vec![
+            install_frame(4, "cp-023", Active, 1),
+            install_frame(9, "cp-023", Revoked, 1),
+        ],
+        false,
+    );
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
+    assert!(stop.duration_since(t0) < Duration::from_secs(1));
+    let [s23, _, _] = set.statuses();
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .all(|(s, _)| matches!(s, Seen::Stop(_))),
+        "no session was opened: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(set.pending_revoke("cp-023"), None);
+    set.stop_all();
+    stub.finish();
+    // live, no mode handed over
+    let b = bed("nomode-live");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-023", Revoked, 1));
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
+    assert!(
+        stop.duration_since(t0) < Duration::from_secs(2),
+        "the Stop with no mode waited {:?}",
+        stop.duration_since(t0)
+    );
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    assert_eq!(stops_in(&log), [9]);
+    set.stop_all();
+    stub.finish();
+}
+
+/// DENY: a drain pending on CP-023's revoked record (seq 9; the stub never closes, 800 ms grace) while a newer
+/// installation activates at seq 12 (generation 2) is never re-bound to it: the only Stop is bound to seq 9, none to
+/// seq 12, which runs (CP-023 is supervised again). The reconcile at seq 12 returns at once. A mode handed over for a
+/// record that is not the deciding one (seq 20, while seq 12 decides) is dropped unused, and stops nothing.
+#[test]
+fn a_pending_drain_never_rebinds_to_a_newer_record() {
+    use nv_stx_config::installation_record::InstallationState::{Active, Revoked};
+    let grace = Duration::from_millis(800);
+    let b = bed("drain-rebind");
+    let log: SeenLog = Arc::default();
+    let stub = StubSession::start(&b, false, &log);
+    let (set, frames, journal, s23) = running_from_seq_4(&b, grace, &log);
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(install_frame(9, "cp-023", Revoked, 1));
+    set.note_revoke("cp-023", 9, Teardown::Drain);
+    set.reconcile(&journal);
+    assert_eq!(s23.get(), ProviderState::NotInstalled);
+    // the drain is pending: a re-install activates at generation 2
+    assert!(stops_in(&log).is_empty());
+    frames
+        .lock()
+        .unwrap()
+        .0
+        .push(record_frame(12, &install_record(0xb2, 2, "cp-023", Active)));
+    let t0 = Instant::now();
+    set.reconcile(&journal);
+    assert!(t0.elapsed() < Duration::from_millis(250));
+    assert!(seen_at(&log, Seen::Stop(9), grace + Duration::from_secs(5)).is_some());
+    std::thread::sleep(grace);
+    set.reconcile(&journal);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(stops_in(&log), [9], "never re-bound to seq 12");
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    // a mode for a record that does not decide is dropped, and stops nothing
+    set.note_revoke("cp-023", 20, Teardown::Drain);
+    set.reconcile(&journal);
+    assert_eq!(set.pending_revoke("cp-023"), None);
+    // past the grace a drain would have waited: no Stop, and the supervisor of seq 12 keeps its session
+    std::thread::sleep(grace + Duration::from_millis(400));
+    assert_eq!(stops_in(&log), [9]);
+    assert_eq!(s23.get(), ProviderState::Running);
+    set.stop_all();
+    stub.finish();
 }
 
 // S2.2 task 5d-b-1 fix 2 (fsp01, 11 November 2026): a socket file a stopped unit left in /run refused every dial with
@@ -1980,7 +2562,7 @@ fn s22_5db1_a_stale_socket_file_is_missing_and_its_start_is_reissued() {
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20] = set.statuses();
+    let [s23, s20, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2112,7 +2694,7 @@ fn s22_5db1_a_hello_failure_on_a_listening_socket_is_not_missing() {
             true
         }),
     );
-    let [s23, _] = set.statuses();
+    let [s23, _, _] = set.statuses();
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
         assert!(!set.any_missing(), "a HELLO failure was flagged missing");

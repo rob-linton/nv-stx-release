@@ -93,6 +93,7 @@ fn delete_full(
     withdraw: &[(CommitId, InternalGenerationId)],
 ) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let ids = ids_for(withdraw);
     block_on(delete_current(
         md,
         &DeleteRequest {
@@ -105,6 +106,7 @@ fn delete_full(
             removed_event_id: removed,
             now_ns: 1_762_000_000_000_000_000,
             withdraw,
+            withdraw_ids: &ids,
             versioning,
             marker_generation: marker.map(generation),
         },
@@ -205,6 +207,151 @@ fn given_up(c: u8, g: u8) -> (CommitId, InternalGenerationId) {
     (CommitId::from_bytes([c; 16]).unwrap(), generation(g))
 }
 
+/// The audit IDs the tests mint for given-up commit `c` (derived from it, so each commit's are distinct and known).
+fn ids_of(c: CommitId) -> WithdrawalIds {
+    let x = |m: u8| (*c.as_bytes()).map(|b| b ^ m);
+    WithdrawalIds {
+        audit_event_id: AuditEventId::from_bytes(x(0x5A)).unwrap(),
+        outbox_event_id: OutboxEventId::from_bytes(x(0xA5)).unwrap(),
+    }
+}
+
+fn ids_for(withdraw: &[(CommitId, InternalGenerationId)]) -> Vec<WithdrawalIds> {
+    withdraw.iter().map(|&(c, _)| ids_of(c)).collect()
+}
+
+/// The DELETE's commit (as `delete_withdrawing` sets it).
+const DELETE_COMMIT: [u8; 16] = [0xD0; 16];
+
+/// S6.23 D2-2: every committed `io.object.withdrawn` audit event in the key's outbox partition, as `(outbox key, outbox
+/// row, audit event)`, read back through SEAM-03's outbox key range and codec and SEAM-18's audit codec (independent
+/// of the producer's builder).
+fn withdrawn_events(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Vec<(
+    nv_stx_metadata::authority::OutboxEventKey,
+    nv_stx_metadata::records::outbox::OutboxEvent,
+    nv_stx_telemetry::audit::proto::AuditEvent,
+)> {
+    use nv_stx_metadata::authority::{OutboxEventKey, outbox_after_range};
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let p = gc_handoff::partition(bucket_ctx().bucket, &key);
+    let r = outbox_after_range(&scope, p, 0).unwrap();
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for (k, (b, _)) in s.rows.range(r.start..r.end) {
+        let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+        if ev.r#type != "nvstx.audit.required.v1" {
+            continue;
+        }
+        let a = nv_stx_telemetry::audit::decode(&ev.data)
+            .unwrap()
+            .event()
+            .clone();
+        if a.kind_code == nv_stx_telemetry::audit::kinds::IO_OBJECT_WITHDRAWN {
+            out.push((OutboxEventKey::decode_under(&scope, k).unwrap(), ev, a));
+        }
+    }
+    out
+}
+
+/// S6.23 D2-2: asserts `got` is the `io.object.withdrawn` record of `w` in the key's T1 namespace stream, carried by a
+/// transaction committing under `carrier`, naming `by` as `withdrawn_by` (`None`: absent, a blind DELETE), with the
+/// DELETE's request ID and principal from its context.
+fn assert_withdrawn_record(
+    got: &(
+        nv_stx_metadata::authority::OutboxEventKey,
+        nv_stx_metadata::records::outbox::OutboxEvent,
+        nv_stx_telemetry::audit::proto::AuditEvent,
+    ),
+    ctx: &RequestContext,
+    w: &(CommitId, InternalGenerationId),
+    carrier: [u8; 16],
+    by: Option<[u8; 16]>,
+) {
+    use nv_stx_telemetry::audit::proto::{StreamKind, actor::Actor, audit_details::Details};
+    let (k, ev, a) = got;
+    let ids = ids_of(w.0);
+    assert_eq!(k.event, ids.outbox_event_id);
+    assert_eq!(ev.commit_id, carrier.to_vec(), "the carrying commit");
+    assert_eq!(a.event_id, ids.audit_event_id.as_bytes().to_vec());
+    assert_eq!(
+        a.request_id,
+        ctx.request_id().as_bytes().to_vec(),
+        "the DELETE's request"
+    );
+    match a.actor.as_ref().and_then(|x| x.actor.as_ref()) {
+        Some(Actor::Principal(p)) => assert_eq!(
+            p.principal_id,
+            ctx.principal().principal.as_bytes().to_vec(),
+            "the DELETE's principal"
+        ),
+        other => panic!("not a principal actor: {other:?}"),
+    }
+    let stream = a.stream.as_ref().unwrap();
+    assert_eq!(stream.stream_kind, StreamKind::T1 as i32);
+    assert_eq!(stream.partition, k.partition.to_be_bytes().to_vec());
+    match a.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::IoObjectWithdrawn(d)) => {
+            assert_eq!(d.commit_id, w.0.as_bytes().to_vec());
+            assert_eq!(d.internal_generation, w.1.as_bytes().to_vec());
+            assert_eq!(
+                d.withdrawn_by,
+                by.map(|b| b.to_vec()).unwrap_or_default(),
+                "withdrawn_by"
+            );
+        }
+        other => panic!("not io.object.withdrawn details: {other:?}"),
+    }
+}
+
+/// S6.23 D2-2. ALLOW: each withdrawal of a committed DELETE commits with its own `io.object.withdrawn` audit record
+/// (SEAM-05 E11, SEAM-18 T1), in the DELETE's one transaction, beside the DELETE's `gc.handoff`: the three outbox
+/// events take three consecutive orders of the key's partition.
+#[test]
+fn d2_2_allow_each_withdrawal_commits_its_audit_record() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
+    let got = withdrawn_events(&md, &ctx);
+    assert_eq!(got.len(), 2, "one record per withdrawal");
+    for wi in &w {
+        let g = got
+            .iter()
+            .find(|g| g.0.event == ids_of(wi.0).outbox_event_id)
+            .expect("its record");
+        assert_withdrawn_record(g, &ctx, wi, DELETE_COMMIT, Some(DELETE_COMMIT));
+    }
+    // the PUT's io.object.published is order 1; the DELETE's gc.handoff and two records follow it, one order each
+    let mut orders: Vec<u64> = got.iter().map(|g| g.0.commit_order).collect();
+    orders.sort_unstable();
+    assert_eq!(orders, vec![3, 4]);
+}
+
+/// S6.23 D2-2. DENY: a DELETE that does not commit writes no `io.object.withdrawn` record (nothing was withdrawn); a
+/// DELETE that withdraws nothing writes none either.
+#[test]
+fn d2_2_deny_no_record_without_a_committed_withdrawal() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B)];
+    assert_eq!(
+        delete_withdrawing(&md, &ctx, GEN_B, &w).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert!(withdrawn_events(&md, &ctx).is_empty(), "refused DELETE");
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert!(withdrawn_events(&md, &ctx).is_empty(), "nothing withdrawn");
+}
+
 /// S6.23 slice D2-1 (Z′). ALLOW: a DELETE that commits withdraws each given-up PUT of its key in its own transaction:
 /// an `Abandoned` marker under that PUT's CommitId, naming its generation, which a later replay reads and never
 /// publishes over.
@@ -285,6 +432,10 @@ fn d2_an_already_settled_given_up_put_is_skipped_and_the_delete_commits() {
     let m = marker_row(&md, &ctx, w[1].0).expect("the other one withdrawn");
     assert_eq!(m.outcome, MarkerOutcome::Abandoned as i32);
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    // S6.23 D2-2 DENY: the skipped (settled) commit gets no record; the one withdrawn here gets exactly one
+    let got = withdrawn_events(&md, &ctx);
+    assert_eq!(got.len(), 1);
+    assert_withdrawn_record(&got[0], &ctx, &w[1], DELETE_COMMIT, Some(DELETE_COMMIT));
 }
 
 /// S6.23 slice D2-1. DENY (SEAM-03 INV-MD-60): a marker that appears between the DELETE's read and its commit fails
@@ -327,6 +478,7 @@ fn withdraw_only(
     withdraw: &[(CommitId, InternalGenerationId)],
 ) -> Result<Withdrawn, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let ids = ids_for(withdraw);
     block_on(withdraw_given_up_only(
         md,
         &WithdrawRequest {
@@ -334,6 +486,8 @@ fn withdraw_only(
             bucket,
             key: &key,
             withdraw,
+            withdraw_ids: &ids,
+            now_ns: 1_762_000_000_000_000_000,
         },
     ))
 }
@@ -384,7 +538,8 @@ fn d23_many_given_up_puts_are_withdrawn_in_bounded_batches() {
             (CommitId::from_bytes(c).unwrap(), generation(GEN_B))
         })
         .collect();
-    assert!(WITHDRAW_BATCH * 2 < usize::from(nv_stx_metadata::authority::MAX_MUTATIONS));
+    // each commit's marker and audit row, plus the batch's one partition head write (S6.23 D2-2)
+    assert!(WITHDRAW_BATCH * 2 + 1 < usize::from(nv_stx_metadata::authority::MAX_MUTATIONS));
     let commits_before = md.0.lock().unwrap().commits;
     let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
     assert_eq!(done.withdrawn.len(), 300);
@@ -487,6 +642,105 @@ fn d23_a_marker_written_after_the_read_conflicts_and_the_retry_skips_it() {
         Some(&(body, 1)),
         "never rewritten"
     );
+    assert!(marker_row(&md, &ctx, w[0].0).is_some());
+}
+
+/// S6.23 D2-2 on D2-3's path. ALLOW: the blind withdraw-only DELETE writes exactly one `io.object.withdrawn` record
+/// per withdrawn commit, in that commit's batch transaction (its outbox row names the batch's own marker), with no
+/// `withdrawn_by` and the DELETE's request ID and principal (the SEAM-18 owner's rule, 10 November 2026). DENY: a
+/// settled (skipped) commit gets none. Two batches, so each batch carries its own records.
+#[test]
+fn d23_withdraw_only_writes_one_record_per_withdrawn_commit_and_none_for_settled() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w: Vec<(CommitId, InternalGenerationId)> = (0..WITHDRAW_BATCH + 3)
+        .map(|i| {
+            let mut c = [0xB0; 16];
+            c[..2].copy_from_slice(&u16::try_from(i).unwrap().to_be_bytes());
+            (CommitId::from_bytes(c).unwrap(), generation(GEN_B))
+        })
+        .collect();
+    // w[1] was settled by an earlier withdrawal
+    let (k, body) = settled_row(&ctx, w[1]);
+    md.0.lock().unwrap().rows.insert(k, (body, 1));
+    let done = withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert_eq!(done.withdrawn.len(), w.len() - 1);
+    let got = withdrawn_events(&md, &ctx);
+    assert_eq!(got.len(), w.len() - 1, "one record per withdrawn commit");
+    assert!(
+        got.iter()
+            .all(|g| g.0.event != ids_of(w[1].0).outbox_event_id),
+        "none for the settled commit"
+    );
+    for (i, wi) in w.iter().enumerate() {
+        if i == 1 {
+            continue;
+        }
+        // each batch commits under its first still-absent commit's marker
+        let carrier = if i < WITHDRAW_BATCH {
+            w[0].0
+        } else {
+            w[WITHDRAW_BATCH].0
+        };
+        let g = got
+            .iter()
+            .find(|g| g.0.event == ids_of(wi.0).outbox_event_id)
+            .expect("its record");
+        assert_withdrawn_record(g, &ctx, wi, *carrier.as_bytes(), None);
+    }
+}
+
+/// S6.23 D2-2. DENY: audit IDs that do not pair with the withdrawals refuse the call before any transaction, so nothing
+/// is withdrawn without its record (both paths).
+#[test]
+fn d2_2_unpaired_audit_ids_withdraw_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let ids = ids_for(&w[..1]);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let commits_before = md.0.lock().unwrap().commits;
+    let blind = block_on(withdraw_given_up_only(
+        &md,
+        &WithdrawRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            now_ns: 1,
+        },
+    ));
+    assert_eq!(blind.unwrap_err().code(), err::ERR_INTERNAL);
+    let current = block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(GEN_A),
+            commit_id: CommitId::from_bytes(DELETE_COMMIT).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            now_ns: 1,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            versioning: None,
+            marker_generation: None,
+            removed_event_id: None,
+        },
+    ));
+    assert_eq!(current.unwrap_err().code(), err::ERR_INTERNAL);
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits_before,
+        "no transaction"
+    );
+    assert!(marker_row(&md, &ctx, w[0].0).is_none());
+    // PRESERVE: the same calls with paired IDs withdraw
+    delete_withdrawing(&md, &ctx, GEN_A, &w).unwrap();
     assert!(marker_row(&md, &ctx, w[0].0).is_some());
 }
 
@@ -949,6 +1203,7 @@ fn delete_named(
             versioning,
             marker_generation: Some(generation(MARKER)),
             withdraw: &[],
+            withdraw_ids: &[],
         },
     ))
 }
@@ -1153,6 +1408,56 @@ fn a_named_delete_removes_only_the_version_the_selector_names() {
     }
     assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
     assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+}
+
+/// A limited bucket's usage shard holding `committed` bytes, nothing reserved.
+fn seed_shard(md: &Mem, ctx: &RequestContext, committed: u64) {
+    use nv_stx_metadata::records::quota::{SCOPE_KIND_BUCKET, UsageCounterShard};
+    let k = crate::pipeline::quota::shard_key(bucket_ctx().bucket);
+    let rec = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket_ctx().bucket.as_bytes().to_vec(),
+        dimension: u32::from(k.dimension),
+        shard: u32::from(k.shard),
+        allowance: 0,
+        committed: i64::try_from(committed).unwrap(),
+        reserved: 0,
+        fence: 0,
+        constraint_generation: 0,
+        updated_tso_ms: 0,
+    };
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = k.encode(&scope).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+/// SEAM-21 INV-ADM-03 (#1743's quota over #1620's named DELETE): a versioned bucket counts every version, so a DELETE
+/// naming one frees that version's bytes in its own transaction, as a key DELETE frees the current one's. DENY: one the
+/// selector does not name (`IO_NOT_FOUND`) frees nothing. ALLOW: naming B frees B's bytes and leaves A's counted.
+#[test]
+fn a_named_delete_frees_the_removed_versions_bytes_and_a_refused_one_nothing() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    let len = |g| {
+        read::<ObjectVersion>(&md, &ctx, &version_key(g))
+            .unwrap()
+            .record
+            .logical_length
+    };
+    let (a, b) = (len(GEN_A), len(GEN_B));
+    assert!(b > 0, "harness: B holds bytes");
+    seed_shard(&md, &ctx, a + b);
+    let counted = |md: &Mem| crate::pipeline::quota::tests::shard(md, &ctx, bucket_ctx().bucket);
+    let e = delete_named(&md, id_of(GEN_C), GEN_C, Some(&p)).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    assert_eq!(counted(&md), Some((i64::try_from(a + b).unwrap(), 0)));
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert_eq!(counted(&md), Some((i64::try_from(a).unwrap(), 0)));
 }
 
 /// The 3c lock condition, security-relevant. DENY: a version carrying a provider attachment (R5, where Object Lock and

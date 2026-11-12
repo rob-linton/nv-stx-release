@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_errors::{Effect, NvStxError, io};
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
@@ -280,9 +281,43 @@ pub(crate) struct BenchAck {
     /// Option (A): the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
     replayed: std::sync::atomic::AtomicBool,
+    /// S6.20 E3b-3: the T1 audit sealer whose reserve a one-sync PUT reads before its place and before its answer
+    /// (`super::audit_reserve`); set once by the exec host (`ExecHost::with_bench`). Unset: no reserve check (tests
+    /// of the bench path alone).
+    sealer: std::sync::OnceLock<Arc<super::audit_sealer::AuditSealer>>,
+    /// SEAM-21 slice 2 R6 (flag F1: per process, so one storage node's in-process admissions are not seen by
+    /// another's W1): each limited bucket's in-process admitted bytes `P`, behind its own gate; every W1 of the bucket
+    /// runs holding it ([`Self::quota_gate`]).
+    quota_pending: Mutex<HashMap<BucketId, Arc<Mutex<u64>>>>,
     /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
     #[cfg(feature = "bed-config-source")]
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+}
+
+/// R6: one in-process admission's bytes, counted in its bucket's pending total until dropped (after its publication
+/// ends, committed or not; with the PUT when it never reached one).
+#[derive(Debug)]
+pub(crate) struct QuotaHold {
+    gate: Arc<Mutex<u64>>,
+    len: u64,
+}
+
+impl QuotaHold {
+    /// Counts `len` in `pending`, the value behind `gate`, whose lock the caller holds.
+    pub(crate) fn take(gate: &Arc<Mutex<u64>>, pending: &mut u64, len: u64) -> Self {
+        *pending = pending.saturating_add(len);
+        Self {
+            gate: Arc::clone(gate),
+            len,
+        }
+    }
+}
+
+impl Drop for QuotaHold {
+    fn drop(&mut self) {
+        let mut p = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        *p = p.saturating_sub(self.len);
+    }
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -524,6 +559,29 @@ thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY (E3b-3 thread-gone test): when set, the next [`Slot::send`] on this thread finds its background
+    /// publication thread gone. The slot's job channel is closed (the thread's `recv` fails and it ends with nothing
+    /// published, as a panicked one has), so the real send fails and the job comes back. Never compiled outside
+    /// `cfg(test)`.
+    pub(crate) static PUBLISHER_THREAD_GONE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// TEST ONLY: [`PUBLISHER_THREAD_GONE`]'s effect on a slot's job channel (cleared once taken).
+#[cfg(test)]
+fn thread_gone(
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
+) -> mpsc::SyncSender<(Instant, Box<Job>, Pending)> {
+    if !PUBLISHER_THREAD_GONE.with(|g| g.replace(false)) {
+        return jobs;
+    }
+    // the thread's only sender: dropping it ends the thread before it takes a job
+    drop(jobs);
+    let (dead, _) = mpsc::sync_channel(1);
+    dead
+}
+
 /// TEST ONLY: runs and clears this thread's [`AFTER_PERMIT_VIEW`] hook, if one is set.
 #[cfg(test)]
 pub(crate) fn after_permit_view() {
@@ -541,6 +599,15 @@ pub(crate) struct Ticket {
 }
 
 impl BenchAck {
+    /// R6: `bucket`'s quota gate, holding its in-process admitted bytes.
+    pub(crate) fn quota_gate(&self, bucket: BucketId) -> Arc<Mutex<u64>> {
+        let mut gates = self
+            .quota_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(gates.entry(bucket).or_default())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -730,6 +797,33 @@ impl BenchAck {
         self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
     }
 
+    /// S6.20 E3b-3 (nv-stx5, exact pending): [`Self::pending`] summed over EVERY bucket this process holds places
+    /// for, in one pass under one lock. Not restricted to the buckets a namespace's reading has seen, so a place of a
+    /// bucket the reserve never noted counts at once (other namespaces' places count too: an overcount, the safe
+    /// direction).
+    pub(crate) fn pending_all(&self) -> u64 {
+        self.lock().buckets.values().fold(0u64, |n, q| {
+            n.saturating_add(u64::try_from(q.len()).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// S6.20 E3b-3: sets the T1 audit sealer whose reserve one-sync PUTs read (once; a second call is ignored).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_sealer(&self, sealer: Arc<super::audit_sealer::AuditSealer>) {
+        let _ = self.sealer.set(sealer);
+    }
+
+    /// S6.20 E3b-3: the T1 audit sealer, when the host set one.
+    pub(crate) fn sealer(&self) -> Option<&Arc<super::audit_sealer::AuditSealer>> {
+        self.sealer.get()
+    }
+
+    /// Review M1, S6.20 E3b-3: the eligible PUTs that took no early place (a full window, a fence, an Unknown reserve,
+    /// or a refusal at a reserve floor).
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks.load(Ordering::Relaxed)
+    }
+
     /// (published, lost): the background publications that committed, and those that did not after their answer.
     pub(crate) fn counts(&self) -> (u64, u64) {
         (
@@ -738,7 +832,8 @@ impl BenchAck {
         )
     }
 
-    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path.
+    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path. S6.20
+    /// E3b-3: also an eligible PUT refused at a T1 reserve floor, or sent to two-sync by an Unknown reserve.
     pub(crate) fn fell_back(&self) {
         let n = self
             .fallbacks
@@ -1511,6 +1606,10 @@ pub(crate) struct Job {
     /// carrier, whose stamp may predate A2 (lifted), so its head reads pre-TSO and the key's next PUT takes two-sync.
     pub(crate) tso_ordered: bool,
     pub(crate) placement_generation: u64,
+    /// SEAM-21 slice 2: the W1 decision (an in-process admission, or none) its publication carries to E8.
+    pub(crate) quota: Option<QuotaCommit>,
+    /// R6: the bytes the PUT holds in its bucket's pending total, released when the job is dropped.
+    pub(crate) hold: Option<QuotaHold>,
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
@@ -2242,6 +2341,12 @@ fn complete_job(
         handoff_event_id: job.handoff_event_id,
         // the publication port draws the object.committed event's ID when a feed or an index is on (as a PUT's)
         committed_event_id: None,
+        // S6.25: the T1 record's IDs are the ones the acked answer's carrier named (a replay re-run settles through the
+        // marker as Repeated and writes no second record)
+        audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id: job.audit_event_id,
+            outbox_event_id: job.outbox_event_id,
+        },
     };
     let (fate, overrode) = publisher.complete_upload_ordered_on(rt, &req)?;
     tracing::debug!(
@@ -2272,6 +2377,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         committed_at_ns: job.committed_at_ns,
         tso_ordered: job.tso_ordered,
         placement_generation: job.placement_generation,
+        // R6: an in-process admission commits as AdmittedLocal (never refused: the PUT was answered)
+        quota: job.quota,
         chunks: &[],
         audit_event_id: job.audit_event_id,
         outbox_event_id: job.outbox_event_id,
@@ -2279,6 +2386,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         staged_event_id: None,
         // the publisher with an object.committed feed names it (`MdPublisher`)
         committed_event_id: None,
+        // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`, which `MdBackground` is)
+        metering_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
         // a client PUT, never a derived output (WP-D2-05)
@@ -2335,9 +2444,21 @@ impl Slot {
     /// The job back, its place still held, when the thread is gone (it never is unless it panicked); the caller then
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
-        self.jobs
-            .send((Instant::now(), job, self.place))
+        let Self { jobs, place } = self;
+        #[cfg(test)]
+        let jobs = thread_gone(jobs);
+        jobs.send((Instant::now(), job, place))
             .map_err(|mpsc::SendError((_, job, place))| Unsent { job, place })
+    }
+
+    /// S6.20 E3b-3: keeps `job` and the place on the request (the thread ends with nothing published), so the caller
+    /// publishes it before the answer ([`Unsent::publish_inline`]): the T1 reserve turned Unknown between the place
+    /// and the answer, and an Unknown reserve never answers one-sync.
+    pub(crate) fn hold(self, job: Box<Job>) -> Unsent {
+        Unsent {
+            job,
+            place: self.place,
+        }
     }
 }
 

@@ -299,6 +299,7 @@ message AuditDetails {
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
+    IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
     LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
@@ -603,7 +604,7 @@ message ConDeviceUpdated {
 // con.job.created: an administrator created a deployment job (§3.18).
 message ConJobCreated {
   bytes job_id = 1;                             // 16 B, the DeploymentJobId (dj)
-  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade (the job's action; later actions append codes)
+  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade, 3 install, 4 update, 5 set_state (the job's action; later actions append codes)
   uint32 device_count = 3;                      // >= 1, the job's target cards
 }
 
@@ -617,7 +618,7 @@ message ConDevSessionCreated {
 message ConDevSessionOperation {
   bytes session_id = 1;                         // 16 B (ds)
   uint32 op = 2;                                // 1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle,
-                                                // 7 core_bootstrap
+                                                // 7 core_bootstrap, 8 run, 9 run_cancel
   optional uint64 seq = 3;                      // >= 1 when present, the record's seq in the session
   bytes digest = 4;                             // 0 or 32 B, the SHA-256 artifact digest the record names
 }
@@ -734,6 +735,17 @@ message IoPublicationSuperseded {
   bytes commit_id = 1;                          // 16 B, SEAM-02 CommitId of the acknowledged PUT; required
   string refusal_code = 2;                      // the fence refusal's SEAM-20 code name; required
   uint32 unadmitted = 3;                        // SEAM-18 §3.7 visible loss: occurrences not admitted since the last
+}
+
+// io.object.withdrawn (S6.23 D2-2; 0x00020004, field 131076 by the SEAM-18 owner ruling of 11 November 2026): a
+// given-up one-sync PUT withdrawn by a DELETE of its key (its `Abandoned` marker, written in the transaction that
+// carries this record). No object key, as IoObjectPublished.
+message IoObjectWithdrawn {
+  bytes commit_id = 1;                          // 16 B, the withdrawn PUT's CommitId; required
+  bytes internal_generation = 2;                // 16 B, the withdrawn PUT's InternalGenerationId; required
+  bytes withdrawn_by = 3;                       // optional: absent iff a blind withdraw-only DELETE (S6.23 D2-3) made
+                                                // the withdrawal (request_id ties it to that DELETE); present, 16 B,
+                                                // the DELETE's own CommitId, never commit_id
 }
 
 // --- SEAM-16 members ---

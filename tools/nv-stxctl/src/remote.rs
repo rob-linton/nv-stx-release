@@ -40,8 +40,10 @@
 //!   `PUT /v1/system/observability/config` of the file's exact bytes (at most 61440), under the key given (checked by
 //!   the §3.14 validator) or one the OS CSPRNG makes, and `If-Match: "<generation>"` when given (the node needs it
 //!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr;
+//! - `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`, the three built-in alerts with
+//!   their state (`firing`, `ok` or `not_evaluated`), since and detail, printed as the JSON body;
 //! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
-//!   (never an endpoint);
+//!   (never an endpoint), and (S4.22 S2a) `provider`, the CP-006 process's instance and state as `/services` reports it;
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `config export`: the redacted desired document, `POST /v1/system/config/export` with no body (node administrators
@@ -184,6 +186,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system observability validate --file <sinks.json>\n          \
      system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]   (--if-match once a configuration is stored)\n          \
      system observability show\n          \
+     system observability alerts\n          \
      config show\n          \
      config export\n          \
      accounts list\n          \
@@ -278,6 +281,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "system observability show",
         "system.observability.config.get",
+    ),
+    (
+        "system observability alerts",
+        "system.observability.alerts.list",
     ),
     ("config show", "system.config.get"),
     ("config export", "system.config.export"),
@@ -455,6 +462,8 @@ pub(crate) enum Command {
     },
     /// `system observability show` (S4.22 S1): `GET /v1/system/observability/config`.
     ObservabilityShow,
+    /// `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`.
+    ObservabilityAlerts,
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
@@ -1138,6 +1147,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         )),
         Command::SystemMetrics => Some(METRICS_PATH.to_owned()),
         Command::ObservabilityShow => Some(nv_stx_mgmt_api::observability::CONFIG_PATH.to_owned()),
+        Command::ObservabilityAlerts => {
+            Some(nv_stx_mgmt_api::observability::ALERTS_PATH.to_owned())
+        }
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::AccountsList => Some(nv_stx_mgmt_api::accounts::ACCOUNTS_PATH.to_owned()),
@@ -1585,6 +1597,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
         }
         (["system", "observability", "show"], None) => Command::ObservabilityShow,
+        (["system", "observability", "alerts"], None) => Command::ObservabilityAlerts,
         (["trust", "update"], None) => {
             // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
             let (Some(file), Some(g), key) = update else {
@@ -1836,7 +1849,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
                  `system observability validate --file <sinks.json>`, \
                  `system observability apply --file <sinks.json> [--if-match <generation>]`, \
-                 `system observability show`, `config show`, `config export`, `me show`, \
+                 `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \

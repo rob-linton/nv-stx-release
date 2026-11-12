@@ -119,13 +119,14 @@ fn ct_md_65_meter_checkpoint_kind_and_part_bounds() {
 fn ct_md_65_limits_answer_dimensions_are_seam_21_codes() {
     let b = QuotaScopeRef::Bucket(BucketId::from_bytes([0x33; 16]).unwrap());
     let p = QuotaScopeRef::PrincipalInNamespace(PrincipalId::from_bytes([0x0F; 16]).unwrap());
+    // (SEAM-21 slice 1) every term carries 1..=26 bytes of terms, so the third term is no longer empty
     let answer = |d: u16| LimitsAnswer {
         terms: vec![
             (QuotaScopeRef::Namespace, 0x0010, vec![1]),
             (b, d, vec![2]),
-            (p, 0x0011, vec![]),
+            (p, 0x0011, vec![3]),
         ],
-        limits_generation: LimitsGeneration::new(9).unwrap(),
+        limits_generation: LimitsGeneration::new(9),
     };
     for d in [0x0010u16, 0x0011, 0x0012, 0x0013] {
         assert!(answer(d).check_shape().is_ok(), "{d:#06x}");
@@ -133,4 +134,23 @@ fn ct_md_65_limits_answer_dimensions_are_seam_21_codes() {
     for d in [0x000Fu16, 0x0014, 0, 0xFFFF] {
         assert!(answer(d).check_shape().is_err(), "{d:#06x}");
     }
+    // (SEAM-21 slice 1) PRESERVE: no generation (no document) and a 26-byte term. DENY: an empty or 27-byte term, a
+    // scope's dimension twice, five terms
+    let mut a = answer(0x0010);
+    a.limits_generation = None;
+    a.terms[0].2 = vec![2; 26];
+    assert!(a.check_shape().is_ok());
+    for t in [vec![], vec![2; 27]] {
+        let mut a = answer(0x0010);
+        a.terms[0].2 = t;
+        assert!(a.check_shape().is_err());
+    }
+    let mut twice = answer(0x0010);
+    twice.terms[1].0 = QuotaScopeRef::Namespace;
+    assert!(twice.check_shape().is_err());
+    let mut five = answer(0x0012);
+    five.terms.push((b, 0x0013, vec![1]));
+    assert!(five.check_shape().is_ok());
+    five.terms.push((p, 0x0010, vec![1]));
+    assert!(five.check_shape().is_err());
 }

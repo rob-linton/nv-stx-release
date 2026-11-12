@@ -271,6 +271,7 @@ fn pipeline_clocked(
         meta: MetaClient::new(client),
         policy_cache: authz::PolicyCache::default(),
         bucket_hints: authz::BucketHints::default(),
+        holder_hints: super::holder_hint::HolderHints::default(),
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
@@ -2209,6 +2210,8 @@ fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen
                                 } else {
                                     Vec::new()
                                 },
+                                document: Vec::new(),
+                                limits_generation: 0,
                             })),
                         }),
                         audit: Some(px::AuditEvidence {
@@ -2414,6 +2417,379 @@ fn destination_grant_writes_are_the_bucket_owners_and_render_the_minted_grant() 
         assert!(!x.capability.is_empty() && x.capability_id.len() == 16);
     }
     assert_eq!(seen.len(), 4, "no other EXEC request reached storage");
+}
+
+/// The view [`limits_script`]'s storage answers a GetBucketLimits with (opaque to the lb: rendered verbatim).
+const LIMITS_VIEW: &[u8] = br#"{"generation":3,"etag":"\"lim-3\"","dimensions":[]}"#;
+/// A well-formed SEAM-21 change no registry has to enforce (an unset).
+const LIMITS_UNSET: &[u8] = br#"{"unset":["ingress_rate"]}"#;
+/// A well-formed SEAM-21 change setting a ceiling.
+const LIMITS_SET: &[u8] = br#"{"set":[{"dimension":"request_rate","ceiling":{"mode":"max","value":"100"},"guaranteed":"0","burst":{"mode":"none"}}]}"#;
+
+/// A PutBucketLimits or GetBucketLimits of `bucket` signed for `akid`, with `if_match` (`None`: no `If-Match`) and a
+/// `len`-byte body declared (PUT only).
+fn limits_req(
+    method: &'static str,
+    bucket: &str,
+    akid: &str,
+    secret: &str,
+    if_match: Option<&str>,
+    len: usize,
+) -> Vec<u8> {
+    let len = len.to_string();
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if method == "PUT" {
+        extra.push(("content-length", len.as_str()));
+    }
+    if let Some(m) = if_match {
+        extra.push(("if-match", m));
+    }
+    signed_query_at(
+        method,
+        NAME,
+        &format!("/{bucket}"),
+        "x-nv-stx-limits",
+        &extra,
+        akid,
+        secret,
+        0,
+    )
+}
+
+/// SEAM-21 slice 1 (an owner-only bucket-admin op, XO ruling D2): GetBucketLimits and PutBucketLimits through
+/// `Pipeline::answer` with no EXEC client, so an accepted decision is the not-ready 503 at `Stage::Authorized`.
+/// PRESERVE: the owner's GET and the owner's PUT of a well-formed change with `If-Match: "lim-0"` are authorized.
+/// DENY: a member who does not own the bucket and the owner's restricted key are 403 `AUZ_DENIED` at authorization
+/// (GET and PUT); namespace B's bucket is 404 `NoSuchBucket` for GET and PUT, byte for byte as a bucket of no namespace;
+/// a malformed change is 400 `InvalidArgument` (`ADM_LIMIT_ENCODING_INVALID`) after the decision, never dispatched; a
+/// PUT with no `If-Match` is 403 `ERR_PRECONDITION_REQUIRED` and one naming no limits ETag 412 `PreconditionFailed`,
+/// both before any lookup; a body over 4 KiB is 400 before any lookup.
+#[test]
+fn bucket_limits_are_the_owners_and_never_reach_another_namespace() {
+    let mut w = world();
+    w.buckets.push((B, b"theirs-b".to_vec(), OWNER));
+    let bad = br#"{"unset":["no_such_dimension"]}"#.to_vec();
+    let put = |bucket: &str, akid: &str, secret: &str, m: Option<&str>, body: &[u8]| {
+        (
+            limits_req("PUT", bucket, akid, secret, m, body.len()),
+            body.to_vec(),
+        )
+    };
+    let get = |bucket: &str, akid: &str, secret: &str| {
+        (limits_req("GET", bucket, akid, secret, None, 0), Vec::new())
+    };
+    let lim0 = Some("\"lim-0\"");
+    let (a, _, _) = answers_with_bodies(
+        "p-limits",
+        w,
+        vec![
+            get("own", OWNER_KEY, SECRET),
+            put("own", OWNER_KEY, SECRET, lim0, LIMITS_UNSET),
+            put("own", OWNER_KEY, SECRET, lim0, &bad),
+            get("own", OTHER_KEY, OTHER_SECRET),
+            put("own", OTHER_KEY, OTHER_SECRET, lim0, LIMITS_UNSET),
+            get("own", GET_ONLY_KEY, SECRET),
+            get("theirs-b", OWNER_KEY, SECRET),
+            get("nowhere", OWNER_KEY, SECRET),
+            put("theirs-b", OWNER_KEY, SECRET, lim0, LIMITS_UNSET),
+            put("own", OWNER_KEY, SECRET, None, LIMITS_UNSET),
+            put("own", OWNER_KEY, SECRET, Some("\"v1\""), LIMITS_UNSET),
+            (
+                limits_req("PUT", "own", OWNER_KEY, SECRET, lim0, 4097),
+                Vec::new(),
+            ),
+        ],
+    );
+    // PRESERVE: the owner's GET and well-formed PUT pass the decision
+    assert_eq!(a[0].op, Some(S3OperationId::GetBucketLimits));
+    assert_authorized(&a[0], "the owner's GetBucketLimits");
+    assert_eq!(a[1].op, Some(S3OperationId::PutBucketLimits));
+    assert_authorized(&a[1], "the owner's PutBucketLimits of a well-formed change");
+    // DENY: a malformed change, read after the decision and refused before any dispatch
+    assert_refused(&a[2], 400, "InvalidArgument", "an unknown dimension");
+    assert_eq!(a[2].code, nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID);
+    assert_eq!(a[2].stage, Stage::Relay);
+    // DENY: not the bucket's owner, or a key restricted to s3:GetObject
+    for (x, what) in [
+        (&a[3], "a member's GET"),
+        (&a[4], "a member's PUT"),
+        (&a[5], "the owner's restricted key"),
+    ] {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    // DENY: another namespace's bucket is concealed as one that exists nowhere
+    assert_refused(&a[6], 404, "NoSuchBucket", "namespace B's bucket (GET)");
+    assert_refused(&a[7], 404, "NoSuchBucket", "a bucket of no namespace");
+    assert_eq!(
+        masked(&a[6]),
+        masked(&a[7]),
+        "another namespace's bucket renders as one that exists nowhere"
+    );
+    assert_refused(&a[8], 404, "NoSuchBucket", "namespace B's bucket (PUT)");
+    // DENY: the If-Match and the bound, before any lookup
+    assert_refused(&a[9], 403, "AccessDenied", "no If-Match");
+    assert_eq!(a[9].code, err::ERR_PRECONDITION_REQUIRED);
+    assert_refused(
+        &a[10],
+        412,
+        "PreconditionFailed",
+        "an If-Match of no limits ETag",
+    );
+    assert_eq!(a[10].code, err::ERR_REVISION_CONFLICT);
+    assert_refused(&a[11], 400, "InvalidArgument", "a change over 4 KiB");
+    assert_eq!(a[11].code, nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID);
+    for x in &a[9..] {
+        assert_eq!(x.stage, Stage::Parse);
+    }
+}
+
+/// [`grant_script`] for the bucket-limits operations (SEAM-21 slice 1), answering a `Bucket` `Dispatch` the way storage
+/// does (`exec/serve.rs` `get_bucket_limits` / `put_bucket_limits`) over a bucket whose limits document is at
+/// generation 3: a `GET_LIMITS` is `BucketDone` with [`LIMITS_VIEW`] and no commit; a `PUT_LIMITS` naming another
+/// generation is `ERR_REVISION_CONFLICT`; one setting a ceiling is `ADM_DIMENSION_UNSUPPORTED` (the production registry
+/// enforces none); any other is committed at generation 4.
+fn limits_script(s: &StorageId, d: &Arc<Double>, seen: ExecSeen) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            let refuse = |code: ErrorCode| {
+                proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+                    error: Some(NvStxError::builder(code).build().to_status().into()),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec()
+            };
+            let done = |b: &px::BucketTarget, commit: bool, document: &[u8], generation| {
+                proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                    error: None,
+                    required: None,
+                    body: Some(proto::response_envelope::Body::Completed(px::Completed {
+                        outcome: Some(px::Outcome {
+                            kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                                bucket: b.bucket.clone(),
+                                commit_id: if commit { vec![0x7D; 16] } else { Vec::new() },
+                                grant_id: Vec::new(),
+                                document: document.to_vec(),
+                                limits_generation: generation,
+                            })),
+                        }),
+                        audit: Some(px::AuditEvidence {
+                            required: false,
+                            persisted: Vec::new(),
+                        }),
+                    })),
+                }
+                .encode_to_vec()
+            };
+            let bucket_target = match &e.body {
+                Some(proto::envelope::Body::Dispatch(x)) => {
+                    match x.target.as_ref().and_then(|t| t.kind.as_ref()) {
+                        Some(px::target_identity::Kind::Bucket(b)) => Some(b.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let answer = match (&e.body, bucket_target) {
+                (Some(proto::envelope::Body::ReserveCredits(_)), _) => {
+                    crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                }
+                (Some(proto::envelope::Body::Dispatch(_)), Some(b))
+                    if b.op == px::BUCKET_OP_GET_LIMITS =>
+                {
+                    done(&b, false, LIMITS_VIEW, 3)
+                }
+                (Some(proto::envelope::Body::Dispatch(_)), Some(b))
+                    if b.op == px::BUCKET_OP_PUT_LIMITS =>
+                {
+                    if b.expected_generation != 3 {
+                        refuse(err::ERR_REVISION_CONFLICT)
+                    } else if holds(&b.document, b"\"set\"") {
+                        refuse(nv_stx_errors::adm::ADM_DIMENSION_UNSUPPORTED)
+                    } else {
+                        done(&b, true, &[], 4)
+                    }
+                }
+                _ => refuse(err::ERR_UNSUPPORTED),
+            };
+            seen.lock().unwrap().push(e);
+            answer
+        },
+    ));
+    sc
+}
+
+/// SEAM-21 slice 1: GetBucketLimits and PutBucketLimits end to end through `Pipeline::answer` with a real EXEC client
+/// on a real storage session, whose acceptor answers as storage does ([`limits_script`]).
+/// ALLOW: the owner's GET is 200 `application/json` with storage's view verbatim and `ETag: "lim-3"`; the owner's PUT of
+/// an unset at `If-Match: "lim-3"` is 200 with no body and `ETag: "lim-4"`. Each reached storage as `ReserveCredits`
+/// then one `Dispatch` that passes the receiver's `validate_dispatch` as a `Bucket` target with op 63 / 64 big-endian,
+/// the bucket's ID and, for a PUT, the change byte for byte and the generation its `If-Match` named.
+/// DENY: a ceiling the production registry does not enforce is storage's 501 `ADM_DIMENSION_UNSUPPORTED`; a stale
+/// `If-Match` is storage's 412 `PreconditionFailed`; a non-owner's GET is 403 at `Stage::Authz` and never reached
+/// storage.
+#[test]
+fn bucket_limits_render_storages_view_and_generation() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    let d = Arc::new(world());
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-limits-e2e");
+    let sc = limits_script(&storage, &d, Arc::clone(&seen));
+    let rids = [mint(), mint(), mint(), mint(), mint()];
+    let put = |m: &str, body: &[u8]| {
+        (
+            limits_req("PUT", "own", OWNER_KEY, SECRET, Some(m), body.len()),
+            body.to_vec(),
+        )
+    };
+    let reqs = vec![
+        (
+            rids[0],
+            (
+                limits_req("GET", "own", OWNER_KEY, SECRET, None, 0),
+                Vec::new(),
+            ),
+        ),
+        (rids[1], put("\"lim-3\"", LIMITS_SET)),
+        (rids[2], put("\"lim-2\"", LIMITS_UNSET)),
+        (rids[3], put("\"lim-3\"", LIMITS_UNSET)),
+        (
+            rids[4],
+            (
+                limits_req("GET", "own", OTHER_KEY, OTHER_SECRET, None, 0),
+                Vec::new(),
+            ),
+        ),
+    ];
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (rid, (head, body)) in reqs {
+                let mut conn = tokio::io::join(&body[..], Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(rid),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    let header = |x: &Answer, n: &str| {
+        x.response
+            .headers
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.clone())
+    };
+    // ALLOW: the view, verbatim, with its ETag
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].op),
+        (200, Stage::Served, Some(S3OperationId::GetBucketLimits)),
+        "PRESERVE the owner's GET: got {:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    assert_eq!(a[0].response.body, LIMITS_VIEW);
+    assert_eq!(
+        header(&a[0], "content-type").as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(header(&a[0], "etag").as_deref(), Some("\"lim-3\""));
+    // DENY: storage's refusals, rendered
+    assert_eq!(a[1].response.status, 501, "a ceiling no registry enforces");
+    assert_eq!(a[1].code, nv_stx_errors::adm::ADM_DIMENSION_UNSUPPORTED);
+    assert_refused(&a[2], 412, "PreconditionFailed", "a stale If-Match");
+    assert_eq!(a[2].code, err::ERR_REVISION_CONFLICT);
+    // ALLOW: the committed change's new ETag, no body
+    assert_eq!(
+        (a[3].response.status, a[3].stage, a[3].op),
+        (200, Stage::Served, Some(S3OperationId::PutBucketLimits)),
+        "PRESERVE the owner's PUT: got {:?} {}",
+        a[3].code.name(),
+        s3_code(&a[3])
+    );
+    assert!(a[3].response.body.is_empty());
+    assert_eq!(header(&a[3], "etag").as_deref(), Some("\"lim-4\""));
+    // DENY: a non-owner, at authorization
+    assert_refused(&a[4], 403, "AccessDenied", "a non-owner's GET");
+    assert_eq!(a[4].stage, Stage::Authz);
+    // storage saw exactly the owner's four requests, each its reservation and one Dispatch
+    let seen = seen.lock().unwrap();
+    let expected = vec![
+        nv_stx_rpc::exec::method::RESERVE_CREDITS,
+        nv_stx_rpc::exec::method::DISPATCH,
+    ];
+    for (rid, op, target_op, document, generation) in [
+        (&rids[0], 63u16, px::BUCKET_OP_GET_LIMITS, &b""[..], 0u64),
+        (&rids[1], 64u16, px::BUCKET_OP_PUT_LIMITS, LIMITS_SET, 3),
+        (&rids[2], 64u16, px::BUCKET_OP_PUT_LIMITS, LIMITS_UNSET, 2),
+        (&rids[3], 64u16, px::BUCKET_OP_PUT_LIMITS, LIMITS_UNSET, 3),
+    ] {
+        let mine: Vec<_> = seen
+            .iter()
+            .filter(|e| {
+                e.ids
+                    .as_ref()
+                    .is_some_and(|i| i.request_id == rid.as_bytes())
+            })
+            .collect();
+        assert_eq!(
+            mine.iter().map(|e| e.method).collect::<Vec<_>>(),
+            expected,
+            "op {op}: its reservation and one Dispatch"
+        );
+        let dispatch = mine[1];
+        let Some(proto::envelope::Body::Dispatch(x)) = &dispatch.body else {
+            panic!("the last EXEC request is a Dispatch");
+        };
+        assert_eq!(
+            nv_stx_rpc::exec::validate_dispatch(
+                x,
+                dispatch.ids.as_ref().unwrap(),
+                dispatch.scope.as_ref().unwrap()
+            ),
+            Ok(nv_stx_rpc::exec::TargetKind::Bucket),
+            "op {op}: the receiver's structural rules"
+        );
+        assert_eq!(x.op, op.to_be_bytes().to_vec(), "op {op}, big-endian");
+        let Some(px::target_identity::Kind::Bucket(b)) =
+            x.target.as_ref().and_then(|t| t.kind.as_ref())
+        else {
+            panic!("op {op}: a Bucket target");
+        };
+        assert_eq!(b.op, target_op);
+        assert_eq!(b.bucket.len(), 16, "op {op}: the decided bucket");
+        assert_eq!(b.document, document, "op {op}: the change, byte for byte");
+        assert_eq!(b.expected_generation, generation, "op {op}: the If-Match");
+        assert!(b.name.is_empty() && b.release_digest.is_empty() && b.grant_id.is_empty());
+        assert!(!x.capability.is_empty() && x.capability_id.len() == 16);
+    }
+    assert_eq!(seen.len(), 8, "no other EXEC request reached storage");
 }
 
 /// `needle` occurs in `hay` (byte search).
@@ -6680,7 +7056,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("x-nv-stx-lock-expected-counter", "3"),
         ("x-nv-stx-lock-reason", "owner host lost"),
     ];
-    let cases: [Case; 41] = [
+    const LIMITS: Headers = &[("content-length", "64"), ("if-match", "\"lim-0\"")];
+    let cases: [Case; 43] = [
+        (O::GetBucketLimits, "GET", "/own", "x-nv-stx-limits", &[]),
+        (O::PutBucketLimits, "PUT", "/own", "x-nv-stx-limits", LIMITS),
         (
             O::WriterLockReconcile,
             "POST",
@@ -6874,6 +7253,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             ) {
                 // S4.6 writer locks: a WriterLock target, never normalized: CP-021's writer-lock checks
                 nv_stx_cp_021_s3::adapter::writer_lock_args(p).map(|_| ())
+            } else if p.op() == O::GetBucketLimits {
+                // Slice 1 of SEAM-21: a Bucket target, never normalized: CP-021's GetBucketLimits checks
+                nv_stx_cp_021_s3::bucket::get_bucket_limits_args(p)
+            } else if p.op() == O::PutBucketLimits {
+                nv_stx_cp_021_s3::bucket::put_bucket_limits_args(p).map(|_| ())
             } else if p.op() == O::GetObjectTagging {
                 // S4.6: answered from the resolved version, never normalized: CP-021's GetObjectTagging checks
                 nv_stx_cp_021_s3::adapter::get_object_tagging_args(p)
@@ -7291,7 +7675,8 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
             S3OperationId::CompleteMultipartUpload,
             S3OperationId::PutBucketPolicy,
             S3OperationId::PutObjectLegalHold,
-            S3OperationId::PutObjectRetention
+            S3OperationId::PutObjectRetention,
+            S3OperationId::PutBucketLimits
         ]
     );
 }
@@ -8694,7 +9079,7 @@ fn get_bucket_versioning_reads_the_state_and_list_versions_lists_a_versioned_buc
 /// resolves to a released version, and storage answers each key's `Dispatch` after 3 ms, so the batch takes at least
 /// 3 s against a 1 s request deadline.
 /// ALLOW: `200`, a `DeleteResult` of 1,000 `<Deleted>` entries in document order and no `<Error>`, and storage
-/// received exactly one delete `Dispatch` per key, each key once.
+/// received exactly one delete `Dispatch` per key, each key once, on 1,001 `ReadPolicyState` calls (the bucket hint).
 #[test]
 fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     const KEYS: usize = 1000;
@@ -8808,6 +9193,13 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
             .map(|k| k.as_bytes().to_vec())
             .collect::<Vec<_>>(),
         "each key dispatched once"
+    );
+    // nv-stx2's card profile (10 November 2026: two serial policy reads per key): the first entry's reads #1 and #2,
+    // then one read per later entry on the bucket hint
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        KEYS + 1,
+        "ReadPolicyState calls for {KEYS} keys"
     );
     // checked last, so a run of the shared-deadline defect reports its failed keys first
     assert!(
@@ -9859,6 +10251,13 @@ const SERVED_BYTES: &[u8; 5] = b"hello";
 /// target names, or a fixed one for an unresolved read, the plan's length and ETag), one inline window of
 /// [`SERVED_BYTES`] and `StreamEnd`; the RESPONSE is `Completed(ReadDone)`. Everything else goes to `d`.
 fn get_serving_script(s: &StorageId, d: &Arc<Double>) -> Script {
+    get_serving_script_moving(s, d, None)
+}
+
+/// [`get_serving_script`], except that the read `Dispatch` numbered `moved` (0-based), when set, is refused before
+/// `Accepted` as a node holding none of the version's records refuses it: SEAM-08 `SOURCE_MOVED`, `ERR_NOT_AVAILABLE`
+/// (E4 (a), storage's `GetError::NotLocal`).
+fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize>) -> Script {
     use nv_stx_rpc::proto::{self, exec as px};
     use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
     use prost::Message as _;
@@ -9878,10 +10277,16 @@ fn get_serving_script(s: &StorageId, d: &Arc<Double>) -> Script {
         };
         (e, read)
     };
+    let event_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answer_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     sc.events = Some(Arc::new(move |m| {
         let (e, Some(read)) = read_of(m) else {
             return Vec::new();
         };
+        let n = event_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if moved == Some(n) {
+            return Vec::new();
+        }
         let generation = if read.generation.is_empty() {
             vec![0x5A; 16]
         } else {
@@ -9931,6 +10336,21 @@ fn get_serving_script(s: &StorageId, d: &Arc<Double>) -> Script {
                 return d.respond(m.method, &m.namespace, &m.body);
             }
             assert!(read.is_some(), "harness: only a read Dispatch is served");
+            let n = answer_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if moved == Some(n) {
+                return proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::SourceMoved.to_wire(),
+                    error: Some(
+                        NvStxError::builder(err::ERR_NOT_AVAILABLE)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec();
+            }
             proto::ResponseEnvelope {
                 status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
                 error: None,
@@ -10081,6 +10501,292 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
         String::from_utf8_lossy(&written)
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
+/// nv-stx2's card profile (10 November 2026), the DeleteObjects bucket hint: the hint decides nothing.
+/// PRESERVE: the owner's first DeleteObjects is decided on two reads (discovery, decision) and accepted (with no EXEC
+/// client, the not-ready 503 at `Stage::Authorized`), which writes the hint.
+/// DENY: the bucket's owner changes before the owner's second DeleteObjects; its first entry takes the hint (one read,
+/// the 3rd ReadPolicyState), sees the new owner in that read's own answer and the whole request is 403, never accepted
+/// on the first request's facts.
+#[test]
+fn delete_objects_on_a_bucket_hint_is_refused_when_the_owner_changed() {
+    let mut changed = world();
+    // the second request's one hinted read (the 3rd ReadPolicyState) answers the bucket owned by another principal
+    changed.tweaks = vec![(2, double::Tweak::Owner(OTHER))];
+    let req = || {
+        (
+            delete_objects("own", OWNER_KEY, SECRET, DEL_BODY, DEL_MD5),
+            DEL_BODY.to_vec(),
+        )
+    };
+    let (a, d, _) = answers_with_bodies("p-dobj-hint", changed, vec![req(), req()]);
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (503, Stage::Authorized),
+        "PRESERVE the owner's first request: accepted, got {:?}",
+        a[0].code.name()
+    );
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "the DeleteObjects after the owner changed",
+    );
+    assert_eq!(a[1].code, auz::AUZ_DENIED);
+    assert_eq!(a[1].stage, Stage::Authz);
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        3,
+        "2 for the first request, then 1 on the hint"
+    );
+}
+
+/// E4 (a), the lb's per-key holder hint on a multi-target pool (the XO's pick of 10 November 2026). Three GETs of one key,
+/// on a pool whose one session sits at target 1 of 2 (so the lb routes as on a two-node bed), its storage the golden
+/// plan's holder:
+/// - the first GET has no hint: one C2 `ResolveRead`, routed to the plan's holder, served, and the hint written;
+/// - DENY (a stale hint): the second GET goes to the hinted node on the B3 path, which refuses it `SOURCE_MOVED` before
+///   `Accepted` (the key's records moved to another node); the hint is dropped and the GET routed by `ResolveRead`,
+///   and the answer is `200` with the version's bytes, never a 404, a 5xx or another version's bytes;
+/// - PRESERVE: the third GET takes the re-written hint: served with no `ResolveRead` at all.
+#[test]
+fn e4_a_stale_holder_hint_falls_back_to_resolve_read_and_serves_the_right_bytes() {
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-holder-hint");
+    // the second read Dispatch (index 1) is the stale hint's
+    let sc = get_serving_script_moving(&storage, &d, Some(1));
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            assert!(
+                p.exec.as_ref().is_some_and(|x| x.targets() == 2),
+                "harness: two targets"
+            );
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a,
+                    conn.into_inner().1,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                ));
+            }
+            out
+        });
+    for (i, (a, written, _)) in out.iter().enumerate() {
+        assert_eq!(a.response.status, 200, "GET {i}: {:?}", a.code.name());
+        assert!(
+            written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "GET {i}: the version's bytes on the connection"
+        );
+    }
+    let resolves: Vec<usize> = out.iter().map(|(_, _, r)| *r).collect();
+    assert_eq!(
+        resolves,
+        [1, 2, 2],
+        "ResolveRead: the first GET, the stale hint's fallback, none for the re-hinted third"
+    );
+}
+
+/// E4 (a) seeded at the write (run 6): a hint a PutObject seeded is used, and when it is stale it falls back as any hint.
+/// A first GET writes the key's slot; the hint is then re-seeded as a 2xx PutObject on a node with no session here would
+/// seed it (the key "moved" to a node this lb cannot reach), and as a 2xx PutObject on the pool's own node would:
+/// - DENY (stale, unreachable node): the GET drops the seeded hint and is routed by `ResolveRead`, `200` with the
+///   version's bytes, never a 503 or 404;
+/// - DENY (stale, refused): the re-seeded node refuses the read `SOURCE_MOVED` before `Accepted`; the GET falls back to
+///   `ResolveRead` and serves the right bytes;
+/// - PRESERVE: the seed itself is taken (a fresh seed on the holder serves with no `ResolveRead`).
+#[test]
+fn e4_a_a_stale_put_seeded_hint_falls_back_and_serves_the_right_bytes() {
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-seeded-hint");
+    // read Dispatches: 0 the first GET, 1 the unreachable seed's fallback, 2 the refused seed (moved), 3 its fallback,
+    // 4 the fresh seed's GET
+    let sc = get_serving_script_moving(&storage, &d, Some(2));
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let elsewhere = nv_stx_types::topology::InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes([0xE4; 16]).unwrap(),
+        generation: nv_stx_types::generation::InstanceGeneration::new(1).unwrap(),
+    };
+    assert_ne!(elsewhere, holder, "harness: another node");
+    let stored = Ok(super::relay::Relayed::Response(
+        nv_stx_s3::adapter::S3Response {
+            status: 200,
+            headers: Vec::new(),
+            meta_headers: Vec::new(),
+            body: Vec::new(),
+        },
+    ));
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            let mut out = Vec::new();
+            for seed in [None, Some(elsewhere), Some(holder), Some(holder)] {
+                if let Some(node) = seed {
+                    let slots = p.holder_hints.slots();
+                    assert_eq!(slots.len(), 1, "harness: one key's slot");
+                    p.holder_hints.seed_put(slots[0], node, &stored);
+                }
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a,
+                    conn.into_inner().1,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                ));
+            }
+            out
+        });
+    for (i, (a, written, _)) in out.iter().enumerate() {
+        assert_eq!(a.response.status, 200, "GET {i}: {:?}", a.code.name());
+        assert!(
+            written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "GET {i}: the version's bytes on the connection"
+        );
+    }
+    let resolves: Vec<usize> = out.iter().map(|(_, _, r)| *r).collect();
+    assert_eq!(
+        resolves,
+        [1, 2, 3, 3],
+        "ResolveRead: the first GET, both stale seeds' fallbacks, none for the fresh seed"
+    );
+}
+
+/// E4 (a) tenancy (#1957 review M1): a holder hint is keyed by the request's authorized scope (tenant, namespace) and
+/// decided bucket, through the lb's own GET path (`relay_pooled`). Every hint below names the pool's own node, so a hint
+/// that were taken would serve with no `ResolveRead`:
+/// - DENY: hints for the same key under another tenant, another namespace and another bucket are never taken; the GET
+///   pays its `ResolveRead`, and the hint it writes is the request's own scope's slot;
+/// - ALLOW: a hint written under the request's own tenant, namespace and bucket is taken: served with no `ResolveRead`.
+#[test]
+fn e4_a_a_hint_under_another_tenant_namespace_or_bucket_is_never_taken() {
+    use super::holder_hint::slot;
+    use nv_stx_types::scope::NamespaceScope;
+    let scope = |t: [u8; 16], n: [u8; 16]| NamespaceScope {
+        tenant: TenantId::from_bytes(t).unwrap(),
+        namespace: NamespaceId::from_bytes(n).unwrap(),
+    };
+    let bucket = |name: &[u8]| {
+        nv_stx_types::id::BucketId::from_bytes(crate::pipeline::double::bucket_id(&A, name))
+            .unwrap()
+    };
+    let own = slot(&scope(T, A), &bucket(b"own"), b"k");
+    let foreign = [
+        slot(&scope([0x12; 16], A), &bucket(b"own"), b"k"),
+        slot(&scope(T, B), &bucket(b"own"), b"k"),
+        slot(&scope(T, A), &bucket(b"other"), b"k"),
+    ];
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case("e4-hint-scope");
+    let sc = get_serving_script_moving(&storage, &d, None);
+    let golden = nv_stx_metadata::lb_adapter::wire::decode_lb_read_plan(
+        &crate::pipeline::double::md_golden("lb-read-plan"),
+        4,
+    )
+    .expect("harness: the golden plan");
+    let holder =
+        super::relay::plan_holder(&golden).expect("harness: the golden plan names a holder");
+    let (out, _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, mut peer| {
+            peer.storage.instance = holder;
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::with_targets(vec![(
+                1,
+                super::exec::ExecClient::new(client, peer),
+            )]);
+            let mut out = Vec::new();
+            for own_hinted in [false, true] {
+                // the own slot is cleared first, so it cannot drop a foreign hint that were the same slot
+                p.holder_hints.forget(&own);
+                for s in foreign {
+                    p.holder_hints.put(s, holder);
+                }
+                if own_hinted {
+                    p.holder_hints.put(own, holder);
+                }
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let a = Box::pin(p.answer(
+                    &facts(NAME),
+                    &signed("GET", "/own/k", &[]),
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await;
+                out.push((
+                    a.response.status,
+                    d.calls(crate::pipeline::double::RESOLVE_READ),
+                    p.holder_hints.get(&own),
+                ));
+            }
+            out
+        });
+    let (status, resolves, written) = out[0];
+    assert_eq!(status, 200);
+    assert_eq!(
+        resolves, 1,
+        "DENY: no hint of another tenant, namespace or bucket was taken"
+    );
+    assert_eq!(
+        written,
+        Some(holder),
+        "the GET's own hint is its authorized scope's slot"
+    );
+    let (status, resolves, _) = out[1];
+    assert_eq!(status, 200);
+    assert_eq!(
+        resolves, 1,
+        "ALLOW: the own tenant, namespace and bucket's hint was taken"
+    );
 }
 
 /// S2.7 B3 (OD-EXT-04 (a)): the lb's pool is its own slots only. DENY: root, every storage slot and the uids next to

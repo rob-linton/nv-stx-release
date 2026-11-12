@@ -221,6 +221,21 @@ details_schema = "audit-event.v1.proto#IoPublicationSuperseded"
 owner_seam     = "SEAM-05"
 arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.7 Integrity alarms; S6.22 §8"
 
+# S6.23 D2-2: `io.object.withdrawn` is the T1 record of a one-sync withdrawal: an answered PUT whose publication was given
+# up gets its `Abandoned` marker in the transaction of a later committed DELETE of its key (S6.23 D2-1, Z′). One event
+# per withdrawn commit, written with the marker in that DELETE's own transaction and outbox partition, so the
+# withdrawal and its audit record commit together or not at all. Actor and action are the DELETE's. 0x00020004 (SEAM-18
+# owner ruling, 11 November 2026: 0x00020002 is io.replay.record_quarantined, 0x00020003 is claimed by the S1 node spool
+# PR's io.publication.superseded).
+[[kind]]
+code           = 0x00020004
+name           = "io.object.withdrawn"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#IoObjectWithdrawn"
+owner_seam     = "SEAM-05"
+arch_source    = "MVP §20 L1438 (mandatory audit capture for the mutation); SEAM-05 E11"
+
 [[kind]]
 code           = 0x000F0001
 name           = "rpc.request.rejected"
@@ -303,8 +318,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 # Plugin installations (SEAM-18 owner ruling; SEAM-16 owner ruling on the details name): the J1 records of an
 # installation's activation states, written by nv-stx-agent in the same host-journal batch as the 0x8032
 # InstallationRecord of that state (Activating, Active, Failed) of POST /v1/system/plugin-installations, so the state
-# and its audit commit together or not at all. `action` 25 = `system.plugin_installations.create` (SEAM-17's MGT
-# audit_code); the actor is the node.admin principal; the target is the installation (resource_kind
+# and its audit commit together or not at all. `action` 73 = `system.plugin_installations.create` (SEAM-17's MGT
+# audit_code; 25 until the console's administrators.role_change was found holding it); the actor is the node.admin principal; the target is the installation (resource_kind
 # "plugin_installation", resource_id the 16-byte InstallationId); claim class RuntimeObserved. One details shape,
 # ExtInstallationChange: the hosted instance, the artifact digest, the generation, and for `failed` the SEAM-20 code.
 # `activating`: the InstallationRecord entered Activating (SEAM-19 §3.17 step 1).
@@ -1009,9 +1024,10 @@ arch_source    = "PDE §4 L76-L82 (session pin); SEAM-23 §3.20.1"
 
 # One kind for a development session's other writes, one audit code per route: 63 `dev.sessions.stop`, 64
 # `dev.sessions.os_actions.create`, 65 `dev.sessions.builds.create`, 66 `dev.sessions.builds.cancel`, 67
-# `dev.sessions.artifacts.create`, 68 `dev.sessions.bundles.create`, 69 `dev.sessions.core_bootstraps.create`. Details
-# the session, the operation (1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle, 7 core_bootstrap),
-# the record's seq when it has one and the artifact digest when it names one.
+# `dev.sessions.artifacts.create`, 68 `dev.sessions.bundles.create`, 69 `dev.sessions.core_bootstraps.create`, 71
+# `dev.sessions.runs.create`, 72 `dev.sessions.runs.cancel`. Details the session, the operation (1 stop, 2 os_action,
+# 3 build, 4 build_cancel, 5 artifact, 6 bundle, 7 core_bootstrap, 8 run, 9 run_cancel), the record's seq when it has
+# one and the artifact digest when it names one.
 [[kind]]
 code           = 0x000B001E
 name           = "con.dev_session.operation"

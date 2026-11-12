@@ -10,7 +10,8 @@
 //! While a handler runs, it may make host calls (`crate::host`, WP-D2-02 slice 3): `HOST_CALL` on a new even stream,
 //! answered by `HOST_RESULT` on that stream. The session's transport is shared with the handler's host link for that
 //! one invocation; a frame read during a host call that ends the invocation or the session (`CANCEL`, `GOAWAY`,
-//! `SESSION_ERROR`, end of file, a violation) ends it here exactly as it would between invocations.
+//! `SESSION_ERROR`, end of file, a violation) ends it here exactly as it would between invocations. A configuration
+//! callback (`config.options`, `config.validate`; WP-D2-02 task 3) runs with no host link at all (SEAM-16 INV-EXT-47).
 
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -354,34 +355,75 @@ impl<T: Transport + 'static> WorkerSession<T> {
             })
         };
         let entry = hooks.iter().find(|e| u32::from(e.code) == code);
-        // The handler's host link exists exactly while it runs, and names this invocation and its stream.
-        let channel: Rc<dyn Channel> = self.wire.clone();
-        let link = host::Link::new(
-            channel,
-            context.invocation_id,
-            h.stream_id,
-            Arc::clone(&self.settings),
-            context.correlation,
-        );
-        let (outcome, end) = host::with_link(link, || match (entry.map(|e| e.handler), &input) {
-            (Some(Handler::Gate(f)), proto::hook_input::Input::Metadata(m)) => f(m),
-            (Some(Handler::Event(f)), proto::hook_input::Input::Committed(c)) => match f(c) {
-                Ok(()) => proto::hook_result::Result::Ack(proto::Ack {}),
-                Err(e) => proto::hook_result::Result::Error(e),
-            },
-            (Some(Handler::Candidate(f)), proto::hook_input::Input::Candidate(c)) => f(c),
-            (Some(Handler::Inspect(f)), proto::hook_input::Input::Inspect(i)) => match &window {
-                Some((w, bytes)) => proto::hook_result::Result::Decision(f(i, w, bytes)),
-                None => refuse("no window"),
-            },
-            (Some(Handler::Part(f)), proto::hook_input::Input::Part(p)) => {
-                proto::hook_result::Result::Decision(f(p))
+        let (outcome, end) = match &input {
+            // SEAM-16 INV-EXT-47: a configuration callback answers the broker's query alone and is side-effect free:
+            // it runs with NO host link, so a host call made while it runs is `NoInvocation` and sends nothing
+            proto::hook_input::Input::ConfigCallback(r) => {
+                let outcome = match entry.map(|e| e.handler) {
+                    Some(Handler::Options(f)) if r.kind == proto::CallbackKind::Options as i32 => {
+                        f(r)
+                    }
+                    Some(Handler::Options(_)) => {
+                        refuse("the callback query is not of the options kind")
+                    }
+                    // likewise the validation callback, which answers a verdict only
+                    Some(Handler::Validate(f))
+                        if r.kind == proto::CallbackKind::Validate as i32 =>
+                    {
+                        f(r)
+                    }
+                    Some(Handler::Validate(_)) => {
+                        refuse("the callback query is not of the validate kind")
+                    }
+                    None => refuse("no handler registered for this hook"),
+                    // a hook's handler never answers a callback query
+                    Some(
+                        Handler::Gate(_)
+                        | Handler::Event(_)
+                        | Handler::Candidate(_)
+                        | Handler::Inspect(_)
+                        | Handler::Part(_),
+                    ) => refuse("the input does not fit this hook's handler"),
+                };
+                (outcome, None)
             }
-            // A hook this worker did not register, or an input of the other kind: a typed error, which the broker
-            // never treats as success.
-            (None, _) => refuse("no handler registered for this hook"),
-            (Some(_), _) => refuse("the input does not fit this hook's handler"),
-        });
+            _ => {
+                // The handler's host link exists exactly while it runs, and names this invocation and its stream.
+                let channel: Rc<dyn Channel> = self.wire.clone();
+                let link = host::Link::new(
+                    channel,
+                    context.invocation_id,
+                    h.stream_id,
+                    Arc::clone(&self.settings),
+                    context.correlation,
+                );
+                host::with_link(link, || match (entry.map(|e| e.handler), &input) {
+                    (Some(Handler::Gate(f)), proto::hook_input::Input::Metadata(m)) => f(m),
+                    (Some(Handler::Event(f)), proto::hook_input::Input::Committed(c)) => {
+                        match f(c) {
+                            Ok(()) => proto::hook_result::Result::Ack(proto::Ack {}),
+                            Err(e) => proto::hook_result::Result::Error(e),
+                        }
+                    }
+                    (Some(Handler::Candidate(f)), proto::hook_input::Input::Candidate(c)) => f(c),
+                    (Some(Handler::Inspect(f)), proto::hook_input::Input::Inspect(i)) => {
+                        match &window {
+                            Some((w, bytes)) => {
+                                proto::hook_result::Result::Decision(f(i, w, bytes))
+                            }
+                            None => refuse("no window"),
+                        }
+                    }
+                    (Some(Handler::Part(f)), proto::hook_input::Input::Part(p)) => {
+                        proto::hook_result::Result::Decision(f(p))
+                    }
+                    // A hook this worker did not register, or an input of the other kind (a callback's handler
+                    // included): a typed error, which the broker never treats as success.
+                    (None, _) => refuse("no handler registered for this hook"),
+                    (Some(_), _) => refuse("the input does not fit this hook's handler"),
+                })
+            }
+        };
         match end {
             None => {}
             // The broker cancelled this invocation while a host call waited: the stream is closed, so no result is

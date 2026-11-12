@@ -967,7 +967,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 53 = S1.6 task 5's six routes (47 + 6)
     // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
     // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
-    assert_eq!(ops.len(), 57, "the routes this host serves: {ops:?}");
+    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
+    assert_eq!(ops.len(), 58, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
@@ -2504,6 +2505,12 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
                 "nv-stx-provider@cp-020",
                 "nv-stx-provider@cp-020.service",
                 "not_installed"
+            ),
+            // S4.22 S2a: nor CP-006
+            (
+                "nv-stx-provider@cp-006",
+                "nv-stx-provider@cp-006.service",
+                "not_installed"
             )
         ]
     );
@@ -2688,6 +2695,114 @@ fn each_provider_entry_follows_its_own_supervisor() {
                 assert_eq!(status, base_status);
             }
         }
+    }
+}
+
+/// S4.22 S2a: CP-006's state, from its own supervisor, is one word in three places: its `/services` entry, its health
+/// component, and the observability view's `provider` member (`GET /v1/system/observability/config`, before and after a
+/// configuration is stored, and the PUT's answer). For every state of CP-006, with CP-023 and CP-020 held `running`:
+/// the CP-006 entry and `provider.state` are that state's word, every other entry is the host's without a CP-006
+/// supervisor, and the health status fails only while CP-006 is `unavailable`. Not attached at all is `not_installed`
+/// everywhere (the host of `system_observability_config_needs_node_admin`).
+#[test]
+fn the_cp006_state_is_one_word_in_services_health_and_the_observability_view() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    use nv_stx_mgmt_api::discovery::SYSTEM_HEALTH_PATH;
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::node::{NodeServices, services_path};
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let others = |v: &[nv_stx_mgmt_api::node::NodeService]| {
+        v.iter()
+            .filter(|s| s.service != "nv-stx-provider@cp-006")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut base: Option<Vec<nv_stx_mgmt_api::node::NodeService>> = None;
+    for (i, s06) in [
+        None,
+        Some(ProviderState::NotInstalled),
+        Some(ProviderState::Unavailable),
+        Some(ProviderState::Running),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 90 + u8::try_from(i).unwrap();
+        let d = tmp("cp006-state");
+        let j = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(n).as_bytes()).unwrap(),
+        ));
+        let dj: Arc<Mutex<dyn Journal>> = j.clone();
+        let store = super::super::observability_store::ObservabilityHost::open(
+            Arc::clone(&dj),
+            1_762_400_000_000,
+        )
+        .unwrap();
+        let mut h = ClaimHost::open(dj, node(n), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store)))
+            .with_provider(ProviderStatus::fixed(ProviderState::Running))
+            .with_cp020_provider(ProviderStatus::fixed(ProviderState::Running));
+        if let Some(s06) = s06 {
+            h = h.with_cp006_provider(ProviderStatus::fixed(s06));
+        }
+        let h = Arc::new(h);
+        let _restricted = claim(&h, "admin");
+        let token = login(&h, "admin");
+        let word = s06.unwrap_or(ProviderState::NotInstalled).as_str();
+        let what = format!("{s06:?}");
+        // /services: the CP-006 entry is the state's word, the rest is the host's without a CP-006 supervisor
+        let own = node(n).to_text();
+        let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{what}: {body}");
+        let services = serde_json::from_str::<NodeServices>(&body)
+            .unwrap()
+            .services;
+        let cp006: Vec<_> = services
+            .iter()
+            .filter(|s| s.service == "nv-stx-provider@cp-006")
+            .map(|s| (s.unit.as_str(), s.state.as_str()))
+            .collect();
+        assert_eq!(cp006, [("nv-stx-provider@cp-006.service", word)], "{what}");
+        match &base {
+            None => base = Some(others(&services)),
+            Some(b) => assert_eq!(&others(&services), b, "{what}"),
+        }
+        // health: a component only once installed; it fails only while unavailable
+        let (status, _, body) = ask(&h, ctl(SYSTEM_HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{what}: {body}");
+        let health = json(&body);
+        let component: Vec<_> = health["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "nv-stx-provider@cp-006")
+            .map(|c| c["status"].as_str().unwrap().to_owned())
+            .collect();
+        let (want_component, want_status): (&[&str], &str) = match word {
+            "not_installed" => (&[], "pass"),
+            "unavailable" => (&["fail"], "fail"),
+            _ => (&["pass"], "pass"),
+        };
+        assert_eq!(component, want_component, "{what}");
+        assert_eq!(health["status"], want_status, "{what}");
+        // the observability view: provider is {cp-006, the same word}, with and without a stored configuration
+        let want_provider = serde_json::json!({"instance": "cp-006", "state": word});
+        let (status, _, body) = config_get(&h, Some(&token));
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        assert_eq!(json(&body)["generation"], "0", "{what}");
+        let doc = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "none")]);
+        let (status, _, body) = config_put(&h, Some(&token), None, "obs-cp006-state-0001", &doc);
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        let (status, _, body) = config_get(&h, Some(&token));
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        assert_eq!(json(&body)["generation"], "1", "{what}");
     }
 }
 
@@ -6419,11 +6534,14 @@ fn system_observability_config_needs_node_admin() {
     let none_stored = |what: &str| {
         assert!(config_records(&disk_frames(&d.0)).is_empty(), "{what}");
     };
-    // ALLOW: no configuration yet is generation "0" and no sinks, never a 404 or a 503
+    // ALLOW: no configuration yet is generation "0" and no sinks, never a 404 or a 503; CP-006 is not hosted here
     let (status, head, body) = config_get(&h, Some(&admin));
     assert_eq!(
         (status, body.as_str()),
-        (200, r#"{"generation":"0","sinks":[]}"#)
+        (
+            200,
+            r#"{"generation":"0","sinks":[],"provider":{"instance":"cp-006","state":"not_installed"}}"#
+        )
     );
     assert!(head.contains("etag: \"0\"\r\n"), "{head}");
 
@@ -6488,7 +6606,7 @@ fn system_observability_config_needs_node_admin() {
     none_stored("cluster listener");
 
     // ALLOW: node.admin applies, then reads it back
-    let want = r#"{"generation":"1","sinks":[{"name":"worm-a","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics","traces"],"audit_ack":"none","audit_copy":null}]}"#;
+    let want = r#"{"generation":"1","sinks":[{"name":"worm-a","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics","traces"],"audit_ack":"none","audit_copy":null}],"provider":{"instance":"cp-006","state":"not_installed"}}"#;
     let (status, head, body) = config_put(&h, Some(&admin), None, key, &doc);
     assert_eq!((status, body.as_str()), (200, want));
     assert!(head.contains("etag: \"1\"\r\n"), "{head}");
@@ -6497,6 +6615,140 @@ fn system_observability_config_needs_node_admin() {
     assert_eq!((status, body.as_str()), (200, want));
     assert!(head.contains("etag: \"1\"\r\n"), "{head}");
     assert_eq!(config_records(&disk_frames(&d.0)).len(), 1);
+}
+
+/// `GET /v1/system/observability/alerts` as `nv-stxctl system observability alerts` sends it, on `authority`.
+fn alerts_get_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let rq = nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::observability::ALERTS_PATH,
+        "node:7443",
+        t,
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    ask_on(h, authority, rq.as_bytes())
+}
+
+/// S4.22 S6, `GET /v1/system/observability/alerts` (security-relevant: node authority, node.admin only):
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`; the claim's restricted session and an
+///   authenticated node account without node.admin are 403 `AUZ_DENIED`; the node.admin token on the `Cluster` listener
+///   is 503 `AUZ_DEPENDENCY_UNAVAILABLE`. No denied body names an alert. A query is 422 `MGT_FIELD_INVALID`.
+/// - ALLOW: node.admin gets 200 with exactly the three built-in alerts in order: `AuditReserveLow` `ok` over a fresh
+///   journal (tier normal) with a `since`, and `AuditExportLag` and `TelemetryCoverageIncomplete` `not_evaluated` with a
+///   null `since`, never `ok`. A second read keeps the same `since`.
+#[test]
+fn system_observability_alerts_needs_node_admin_and_lists_the_three_builtins() {
+    let d = tmp("obs-alerts-auz");
+    let (h, _, restricted, j) = obs_host(&d.0, 74);
+    let no_alert_echo = |body: &str| {
+        assert!(
+            !body.contains("AuditReserveLow") && !body.contains("not_evaluated"),
+            "no alert in a refusal: {body}"
+        );
+    };
+    // DENY: no session
+    let (status, head, body) = alerts_get_on(&h, Authority::Node, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_alert_echo(&body);
+    // DENY: the claim's restricted session
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: an authenticated node account with no role
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    seed_account(&dj, "viewer", &[], 0x75);
+    drop(h);
+    let h = obs_host_on(&j, 74);
+    let viewer = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&viewer));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let admin2 = login(&h, "admin");
+    let (status, _, body) = alerts_get_on(&h, Authority::Cluster, Some(&admin2));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_alert_echo(&body);
+    // DENY: a query
+    let rq = nv_stx_mgmt_api::health::get_request(
+        &format!(
+            "{}?state=firing",
+            nv_stx_mgmt_api::observability::ALERTS_PATH
+        ),
+        "node:7443",
+        Some(&admin2),
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    let (status, _, body) = ask_on(&h, Authority::Node, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+
+    // ALLOW: node.admin reads the three built-ins
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200, "{body}");
+    let v: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&body).unwrap();
+    let got: Vec<(&str, &str)> = v
+        .alerts
+        .iter()
+        .map(|a| {
+            (
+                a.name.as_str(),
+                match a.state {
+                    nv_stx_mgmt_api::observability::AlertState::Firing => "firing",
+                    nv_stx_mgmt_api::observability::AlertState::Ok => "ok",
+                    nv_stx_mgmt_api::observability::AlertState::NotEvaluated => "not_evaluated",
+                },
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("AuditReserveLow", "ok"),
+            ("AuditExportLag", "not_evaluated"),
+            ("TelemetryCoverageIncomplete", "not_evaluated"),
+        ]
+    );
+    assert!(v.alerts[0].since.is_some(), "{body}");
+    assert!(v.alerts[0].detail.contains("tier normal"), "{body}");
+    assert!(v.alerts[1..].iter().all(|a| a.since.is_none()), "{body}");
+    // the wire words, as a client reads them
+    assert!(
+        body.contains(r#""state":"not_evaluated","since":null"#),
+        "{body}"
+    );
+    let (status, _, again) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200);
+    let again: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&again).unwrap();
+    assert_eq!(again.alerts[0].since, v.alerts[0].since);
 }
 
 /// S4.22 S1 ALLOW, read back by the independent reader: node.admin's first apply (no If-Match) is 200 ETag "1", and the

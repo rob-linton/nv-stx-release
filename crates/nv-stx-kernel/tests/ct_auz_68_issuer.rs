@@ -360,6 +360,8 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::PUT_BUCKET_VERSIONING => "s3:PutBucketVersioning",
         op::CREATE_DESTINATION_GRANT => "nvstx:CreateDestinationGrant",
         op::REVOKE_DESTINATION_GRANT => "nvstx:RevokeDestinationGrant",
+        op::GET_BUCKET_LIMITS => "nvstx:GetBucketLimits",
+        op::PUT_BUCKET_LIMITS => "nvstx:PutBucketLimits",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -3117,6 +3119,9 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         // WP-D2-05 task 2 PR-2: so do the two destination-grant writes, so neither acceptance issues for the other
         (op::CREATE_DESTINATION_GRANT, "nvstx:CreateDestinationGrant"),
         (op::REVOKE_DESTINATION_GRANT, "nvstx:RevokeDestinationGrant"),
+        // Slice 1 of SEAM-21: the limits read and write too, so a read acceptance never issues a write token
+        (op::GET_BUCKET_LIMITS, "nvstx:GetBucketLimits"),
+        (op::PUT_BUCKET_LIMITS, "nvstx:PutBucketLimits"),
     ];
     for (operation, own) in ops {
         let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
@@ -3366,6 +3371,55 @@ fn ct_auz_68_destination_grant_writes_issue_only_on_their_bucket() {
             issue_delete(&write, &accepted_for(&write, &guards()), b""),
             "Write access instead of Admin",
         );
+        // the paired PRESERVE on the same fixture
+        let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
+        assert!(!t.token().is_empty());
+    }
+}
+
+/// SEAM-21 slice 1 (pilot ordinals 63 and 64), CT-AUZ-68: the kernel's bucket-limits codes are SEAM-07's and
+/// nv-stx-metadata's `BucketAdmin` operations. ALLOW: each issues a kind 13 token on the bucket target from a context
+/// naming its bucket, with its own acceptance. DENY, on the same fixtures: a context naming no bucket, a request
+/// carrying a name, Read or Write access instead of Admin.
+#[test]
+fn ct_auz_68_bucket_limits_issue_only_on_their_bucket() {
+    use nv_stx_metadata::authority::{OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS};
+    assert_eq!(
+        op::GET_BUCKET_LIMITS.0,
+        S3OperationId::GetBucketLimits.code()
+    );
+    assert_eq!(
+        op::PUT_BUCKET_LIMITS.0,
+        S3OperationId::PutBucketLimits.code()
+    );
+    assert_eq!(
+        (op::GET_BUCKET_LIMITS, op::PUT_BUCKET_LIMITS),
+        (OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS)
+    );
+    assert_eq!((op::GET_BUCKET_LIMITS.0, op::PUT_BUCKET_LIMITS.0), (63, 64));
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    for operation in [op::GET_BUCKET_LIMITS, op::PUT_BUCKET_LIMITS] {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)));
+        let acc = accepted_for(&ctx, &guards());
+        let unbucketed = create_ctx(NS, operation, AccessClass::Admin, false);
+        refuse(
+            issue_delete(&unbucketed, &accepted_for(&unbucketed, &ns_guards()), b""),
+            "a limits context naming no bucket",
+        );
+        refuse(
+            issue_delete(&ctx, &acc, b"new-bucket"),
+            "a limits request carrying a name",
+        );
+        for access in [AccessClass::Read, AccessClass::Write] {
+            let weaker = create_ctx(NS, operation, access, true);
+            refuse(
+                issue_delete(&weaker, &accepted_for(&weaker, &guards()), b""),
+                "a weaker access class than Admin",
+            );
+        }
         // the paired PRESERVE on the same fixture
         let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
         assert!(!t.token().is_empty());

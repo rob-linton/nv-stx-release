@@ -57,20 +57,27 @@
 //!   updates only an installation its own binding created ([`created_by`], checked before the installation is read):
 //!   any other is the concealed 404 (SEAM-17 INV-MGT-09).
 //! - **The removal** (S2.2 task 5d-a; nv-stx6's SEAM-16 rulings 5d-a-1..4, nv-stx3's SEAM-17/18 rulings):
-//!   `DELETE …/{installation_id}[?teardown=drain|cancel]` ([`remove`]) removes an installation that is not running,
-//!   in group `installations` over the channel (where no query is delegable, so always `drain`). Order: the
+//!   `DELETE …/{installation_id}[?teardown=drain|cancel]` ([`remove`]) removes an installation, in group
+//!   `installations` over the channel (where no query is delegable, so always `drain`). Order: the
 //!   `Idempotency-Key` from the head, the body (none: read and ignored), the query (`teardown` at most once, `drain`
 //!   or `cancel`, default `drain`; anything else is `MGT_FIELD_INVALID` on `teardown`), the ID (malformed is the
 //!   concealed 404); then under one hold of the store and the journal: a replay of the key (journal-backed: the
-//!   removal record holds the principal and the key), ownership before the lookup, an unknown or already removed
-//!   installation the concealed 404; then the removable check (nv-stx6's SEAM-16 rulings): a `failed` or `revoked`
-//!   installation, or one whose desired state is `disabled` (its effective state `active`: the unit edge is not served,
-//!   so `active` + desired `disabled` is the node's "disabled"), with nothing pending and no provider session up from
-//!   its release on its instance. Anything else (active and enabled, `activating` or an install pending, a live
-//!   provider, a revoked installation's included) is `409` `EXT_INSTALLATION_ACTIVE`, with nothing journalled. One
-//!   batch: the `0x8032` version-3 `removed` record (the removal: principal, key, teardown, release files kept; no key
-//!   8, since `removed` implies the desired state: the view derives `desired_state: removed` from the removal and never
-//!   reads a stored one) and `ext.installation.removed` (action 76). The 200 follows its `fdatasync`. The release
+//!   removal record holds the principal and the key), a key this principal used on another operation of the
+//!   installation (its revoke included: #1909 review L3) `ERR_IDEMPOTENCY_KEY_REUSED`, ownership before the lookup,
+//!   an unknown or already removed installation the concealed 404; then the removable check: a `failed` or `revoked`
+//!   installation with no provider session up from its release on its instance (nv-stx6's SEAM-16 rulings), or an
+//!   `active` one, desired enabled or disabled (S2.2 task 5d-b-3, plan A4), with nothing pending. Anything else
+//!   (`activating` or an install pending, a failed or revoked installation's live provider) is `409`
+//!   `EXT_INSTALLATION_ACTIVE`, with nothing journalled. One batch: the `0x8032` version-3 `removed` record (the
+//!   removal: principal, key, teardown, release files kept; no key 8, since `removed` implies the desired state: the
+//!   view derives `desired_state: removed` from the removal and never reads a stored one), for `drain` with a provider
+//!   session up from the release its `plugin_installation` operation (`running`), and `ext.installation.removed`
+//!   (action 76). The 200 follows its `fdatasync`. With a session up, the route then hands the teardown to the provider
+//!   set (S2.2 task 5d-b-3, `ProviderSet::note_removal`): `drain` sends `SHUTDOWN` and waits up to the drain grace
+//!   before the helper's Stop, and the operation ends `succeeded`, or `failed` `EXT_PROVIDER_STOP_FORCED` when the
+//!   provider was stopped without closing its session in time (plan A4: the removal record and its audit are already
+//!   journalled, so the forced stop is recorded in the operation only); `cancel` stops at once, with no operation.
+//!   With no session up, the stop set alone decides (a live socket gets the Stop at once; nothing else). The release
 //!   directory and active link stay (a later slice reclaims them; `state_reason` `release_kept_reclaim_pending` in the
 //!   answer and the view), the artifact stays staged (the staged removal then succeeds), and earlier records are kept.
 //! - **The revoke** (SEAM-16 §3.3 `RevocationFloor`, agreed by the SEAM-16 and SEAM-19 owners and the XO):
@@ -87,10 +94,15 @@
 //!   node-scope floor, key 25 = the reason; version 4 keeps no desired state), the `plugin_installation` operation
 //!   (`succeeded`) and `ext.installation.revoked` (action 77, with the mode; never the reason: free operator text stays
 //!   out of the audit stream); the 202 follows its `fdatasync`. The floor is the release's manifest `security_version`
-//!   plus 1, raised to the highest floor already in its scope ([`scope_floor`]) and never lowered. No provider unit is
-//!   stopped, so the mode has no effect yet beyond being recorded: the agent has no stop path to the hosted
-//!   supervisors (owed). A revoked installation then takes no desired-state change (`DEP_ARTIFACT_REVOKED`): its
-//!   version-4 record has no desired state to change.
+//!   plus 1, raised to the highest floor already in its scope ([`scope_floor`]) and never lowered. After the commit
+//!   the route hands the instance, the `revoked` record's seq and the mode to the provider set in process (S2.2 M3;
+//!   the mode is in the audit details only, never on the record) and asks for a reconcile: while that record decides
+//!   for the instance, `drain` sends `SHUTDOWN` and waits up to the drain grace before the helper's Stop, and `cancel`
+//!   (or no mode in process, after a restart) stops at once. An instance the provider set does not supervise
+//!   (authn-reference) gets its Stop bound to the `revoked` record's seq at once, through the agent-start request
+//!   path (`unit_requests::route`, `run_bound`; [`stop_unsupervised`]; the mode does not apply). A revoked
+//!   installation then takes no desired-state change (`DEP_ARTIFACT_REVOKED`): its version-4 record has no desired
+//!   state to change.
 //! - **The floor at create**: a release whose manifest `security_version` is below the highest floor in scope
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
@@ -140,8 +152,9 @@ use super::package::{InstallTxn, PackageHost, eligible, idempotency_key};
 use super::session::{Answer, Head, read_body};
 use crate::journal::store::{AUDIT_RECORD, PersistPhase};
 
-/// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`).
-pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 25;
+/// SEAM-17's MGT audit_code of `system.plugin_installations.create` (the registry row's `audit_code`): 73, moved from
+/// 25, which the console's `administrators.role_change` already held (SEAM-17 owner ruling, 10 November 2026).
+pub(crate) const ACTION_PLUGIN_INSTALLATION: u32 = 73;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.update` (S2.2 task 5b; the registry row's `audit_code`).
 pub(crate) const ACTION_PLUGIN_INSTALLATION_UPDATE: u32 = 74;
 /// SEAM-17's MGT audit_code of `system.plugin_installations.delete` (S2.2 task 5d-a; the registry row's `audit_code`).
@@ -241,7 +254,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
 ) -> Answer {
     // S2.2 task 5d-a: the removal
     if is_delete_route(&head.method, &head.target) {
-        return remove_route(s, head, owner, admin, p).await;
+        return remove_route(s, head, owner, origin, admin, p).await;
     }
     // the revoke writer
     if is_revoke_route(&head.method, &head.target) {
@@ -282,7 +295,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
             };
             update_installation(p, &ask, &body)
         }
-        _ => create(p, owner, origin, &key, &body),
+        _ => create(p, owner, origin, &key, &body).await,
     }
 }
 
@@ -334,7 +347,7 @@ enum Accepted {
 
 /// `POST /v1/system/plugin-installations` for `owner`, once the caller is authorized (module doc); the operation
 /// records `origin`.
-pub(crate) fn create(
+pub(crate) async fn create(
     p: &Arc<PackageHost>,
     owner: PrincipalId,
     origin: Origin,
@@ -354,6 +367,20 @@ pub(crate) fn create(
     let Ok(instance) = HostedInstance::from_str(&req.target_instance) else {
         return refuse(Refusal::field("target_instance"));
     };
+    // S2.2 M3 (the XO's fail-closed ruling), and S2.2 task 5d-b-3 for a removal's drain: a revoke or removal drain
+    // pending on the instance stops its provider before this installation journals anything, while the revoked or
+    // removed record still decides; otherwise the newer record would make the helper refuse that Stop as superseded and
+    // leave the old binary running. A Stop that does not execute refuses the installation (EXT_REVOKE_STOP_PENDING
+    // either way), nothing journalled; a cut-short removal drain's operation records the stop as forced. Off the async
+    // runtime: the wait is bounded (PREEMPT_WAIT)
+    let host = Arc::clone(p);
+    let preempted = tokio::task::spawn_blocking(move || host.preempt_drain(instance.as_str()))
+        .await
+        .unwrap_or(false);
+    if !preempted {
+        // SEAM-16 INV-EXT-13: the revoked provider is fenced before anything else takes the instance
+        return refuse(Refusal::problem(ext::EXT_REVOKE_STOP_PENDING));
+    }
     let ask = Ask {
         owner,
         origin,
@@ -1205,11 +1232,31 @@ fn teardown_of(query: Option<&str>) -> Result<Teardown, Refusal> {
 /// The checked request of a removal.
 struct RemoveAsk<'a> {
     owner: PrincipalId,
+    /// The drain operation's `origin` (S2.2 task 5d-b-3).
+    origin: Origin,
     /// A node administrator removes any installation; a console delegate only one its own binding created.
     admin: bool,
     key: &'a str,
     id: InstallationId,
     teardown: Teardown,
+}
+
+/// What a committed removal hands the provider set (S2.2 task 5d-b-3): the instance, its `removed` record's seq, the
+/// teardown and, for a drain, the operation the drain's end finishes.
+struct RemovalHandoff {
+    instance: HostedInstance,
+    seq: u64,
+    mode: Teardown,
+    op: Option<OperationId>,
+}
+
+/// What a removal's store step answers.
+struct Removed {
+    /// The same key on the same installation and teardown again: nothing written.
+    replay: bool,
+    body: Vec<u8>,
+    /// Journalled now, with a provider session up from the installation's release.
+    handoff: Option<RemovalHandoff>,
 }
 
 /// `DELETE …/{installation_id}` once the caller is authorized: the head's key, the body (read and ignored), the
@@ -1218,6 +1265,7 @@ async fn remove_route<S: AsyncRead + Unpin>(
     s: &mut S,
     head: Head,
     owner: PrincipalId,
+    origin: Origin,
     admin: bool,
     p: &Arc<PackageHost>,
 ) -> Answer {
@@ -1242,18 +1290,85 @@ async fn remove_route<S: AsyncRead + Unpin>(
     };
     let ask = RemoveAsk {
         owner,
+        origin,
         admin,
         key: &key,
         id,
         teardown,
     };
     match p.install_txn(|t| remove(p, t, &ask)) {
-        Ok((true, body)) => Answer::Replayed(200, body),
-        Ok((false, body)) => {
+        Ok(Removed {
+            replay: true, body, ..
+        }) => Answer::Replayed(200, body),
+        Ok(Removed { body, handoff, .. }) => {
+            // S2.2 task 5d-b-3: the batch has committed; the teardown reaches the provider set in process (never the
+            // record), with the drain's operation end, then the reconcile that drains and stops by it runs at the
+            // ticker's next tick
+            if let Some(h) = handoff {
+                let on_end = h.op.map(|op| removal_end(p, op));
+                p.note_removal(h.instance.as_str(), h.seq, h.mode, on_end);
+            }
             reconcile_after_append(p);
             Answer::Json(200, body)
         }
         Err(code) => Answer::Refused(Refusal::problem(code)),
+    }
+}
+
+/// The end of a removal's drain operation `op` (S2.2 task 5d-b-3, plan A4), told by the provider set once the
+/// drain's Stop returned ([`finish_removal`]). It holds the store weakly (the store holds the set).
+fn removal_end(p: &Arc<PackageHost>, op: OperationId) -> super::providers::OnTeardownEnd {
+    let weak = Arc::downgrade(p);
+    Box::new(move |end| {
+        if let Some(p) = weak.upgrade() {
+            finish_removal(&p, op, end);
+        }
+    })
+}
+
+/// Appends the next rev of removal drain operation `op` (S2.2 task 5d-b-3, plan A4), alone in its batch: `succeeded`
+/// when the provider closed its session after `SHUTDOWN` within the grace (or had none) and the Stop executed; `failed`
+/// with `EXT_PROVIDER_STOP_FORCED` when the Stop executed without that (the grace passed, the send failed, or a
+/// re-install cut the drain short); `awaiting_reconciliation` when the Stop is not known to have executed. The removal
+/// record and its `ext.installation.removed` audit were journalled before the drain and are never rewritten; the
+/// forced stop is recorded only here. Blocking (the store's hold).
+fn finish_removal(p: &PackageHost, op: OperationId, end: super::providers::TeardownEnd) {
+    use super::providers::TeardownEnd;
+    let (state, code) = match end {
+        TeardownEnd::Stopped { forced: false } => (OperationState::Succeeded, None),
+        TeardownEnd::Stopped { forced: true } => (
+            OperationState::Failed,
+            Some(name(ext::EXT_PROVIDER_STOP_FORCED)),
+        ),
+        TeardownEnd::NotStopped => (OperationState::AwaitingReconciliation, None),
+    };
+    let done = p.install_txn(|t| {
+        let prev = t
+            .ops
+            .get(&op)
+            .filter(|r| !r.state.is_terminal())
+            .ok_or(err::ERR_FAILED_PREREQUISITE)?;
+        let next = ops::next(prev, state, code.as_deref(), t.now_unix_ms);
+        // SEAM-17 INV-MGT-07: the operation's terminal rev is durable before it is served
+        t.journal
+            .append_batch(&[op_entry(&next)?])
+            .map_err(|e| e.code(PersistPhase::Append))?;
+        t.ops.apply(next);
+        Ok(())
+    });
+    match done {
+        Ok(()) => tracing::info!(
+            f.operation_id = %op.to_text(),
+            f.state = ?state,
+            f.error_detail_code = code.as_deref().unwrap_or(""),
+            "installations: the removal's drain ended"
+        ),
+        Err(e) => tracing::warn!(
+            f.operation_id = %op.to_text(),
+            f.state = ?state,
+            error = %name(e),
+            "installations: the removal's drain ended, but its operation's next rev was not journalled"
+        ),
     }
 }
 
@@ -1266,13 +1381,86 @@ fn reconcile_after_append(p: &PackageHost) {
     p.request_provider_reconcile();
 }
 
+/// A committed revoke of an instance the provider set does not supervise (authn-reference today; XO ruling of
+/// 11 November 2026, the fail-closed HIGH on S2.2 M3): its `UnitControl Stop` bound to the revoked record's `seq` is
+/// sent now, never left to the next agent start. The request is the agent-start one: [`super::unit_requests::route`]
+/// over the current journal, keeping only this instance's `Stop` bound to `seq`, sent by
+/// [`super::unit_requests::run_bound`] on its own thread. No session, so no mode: it is a cancel, sent at once. A
+/// supervised instance gets nothing here (`route` leaves it to the provider set), nor does one whose deciding record
+/// is no longer `seq`. The request is sent under the helper queue's lock, the one `helper::submit` takes, so it never
+/// sits beside another producer's request. A journal that cannot say which instances it decides, or a queue that does
+/// not lock, sends nothing (fail closed; the next agent start's `route` stops it).
+fn stop_unsupervised(p: &PackageHost, instance: HostedInstance, seq: u64) {
+    let read = p.install_txn(|t| {
+        let (_, bound) = super::unit_requests::route(Vec::new(), &*t.journal).map_err(|why| {
+            tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq, reason = %why,
+                "installations: which providers the host journal decides is unknown; the revoked provider is not stopped now");
+            err::ERR_DEPENDENCY_UNAVAILABLE
+        })?;
+        let node = t
+            .journal
+            .node_id()
+            .and_then(|n| NodeId::from_bytes(n).ok())
+            .ok_or(err::ERR_INTERNAL)?;
+        // SEAM-16 INV-EXT-13: exactly this revoke's Stop, bound to the revoked record while it decides (A2)
+        let bound: Vec<_> = bound
+            .into_iter()
+            .filter(|(row, op, _, s)| {
+                row.instance == instance.as_str() && *op == UnitOp::Stop && *s == seq
+            })
+            .collect();
+        Ok((bound, node, t.mode.epoch))
+    });
+    let (bound, node, epoch) = match read {
+        Ok(r) => r,
+        Err(code) => {
+            tracing::warn!(f.instance = instance.as_str(), f.journal_seq = seq, f.dep_code = %name(code),
+                "installations: the revoked provider's stop was not sent; the next agent start sends it");
+            return;
+        }
+    };
+    if bound.is_empty() {
+        return;
+    }
+    let (queue, results, wait) = p.helper();
+    let producer = super::unit_requests::Producer {
+        queue: queue.to_owned(),
+        results: results.to_owned(),
+        node,
+        wait,
+        retry: super::unit_requests::RETRY_PAUSE,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("revoke-unit-stop".into())
+        .spawn(move || {
+            // the lock `helper::submit` holds: one request in the helper queue at a time, for every producer
+            let lock = std::fs::File::open(&producer.queue).and_then(|f| f.lock().map(|()| f));
+            let Ok(_lock) = lock else {
+                tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq,
+                    "installations: the helper queue does not lock; the revoked provider's stop was not sent");
+                return;
+            };
+            drop(super::unit_requests::run_bound(
+                &producer,
+                &bound,
+                Some(epoch),
+            ));
+        });
+    if let Err(e) = spawned {
+        tracing::error!(f.instance = instance.as_str(), f.journal_seq = seq, error = %e,
+            "installations: the revoked provider's stop thread did not start; the next agent start sends it");
+    }
+}
+
 /// The 200 body of a removal: the record at frame `at` of `records` (the removal record), the state it removed
-/// from (the installation's record before it) and the revision it made.
+/// from (the installation's record before it), the revision it made and its drain operation, if any (S2.2 task
+/// 5d-b-3).
 fn removed_body(
     records: &[(usize, InstallationRecord)],
     at: usize,
     rec: &InstallationRecord,
     teardown: Teardown,
+    op: Option<&OperationRecord>,
 ) -> Result<Vec<u8>, ErrorCode> {
     let prior = records
         .iter()
@@ -1288,9 +1476,29 @@ fn removed_body(
         teardown: teardown.name().to_owned(),
         state_reason: STATE_REASON_RELEASE_KEPT.to_owned(),
         revision: Revision::new(NonZeroU64::new(revision).ok_or(err::ERR_INTERNAL)?),
+        operation: op
+            .map(|o| Operation::from_record(o, true))
+            .transpose()
+            .map_err(|_| err::ERR_INTERNAL)?,
         warnings: vec![plugin_change_warning()],
     })
     .map_err(|_| err::ERR_INTERNAL)
+}
+
+/// The drain operation a removal batch journalled (S2.2 task 5d-b-3): the `0x0040` frame right after the removal
+/// record at frame `at`, in the same batch, as the store holds it now (its latest rev).
+fn removal_op<'o>(
+    frames: &[Frame],
+    at: usize,
+    store: &'o ops::OperationStore,
+) -> Option<&'o OperationRecord> {
+    let rec = frames.get(at)?;
+    let next = at.checked_add(1)?;
+    let (_, op) = op_frames(frames).find(|(i, _)| *i == next)?;
+    if frames.get(next)?.seq != rec.seq.checked_add(1)? {
+        return None;
+    }
+    store.get(&op.operation_id)
 }
 
 /// The store step of a removal (module doc, "The removal"), under the store's and the journal's hold: `(replayed,
@@ -1299,17 +1507,18 @@ fn removed_body(
 ///    (recomputed from the journal, so after a restart too), anything else is `ERR_IDEMPOTENCY_KEY_REUSED`;
 /// 2. SEAM-17 INV-MGT-09: a delegate's ownership before the lookup; an unknown or already removed installation is the
 ///    concealed 404;
-/// 3. nv-stx6's 5d-a-2 and SEAM-16 owner ruling: removable only when `failed`, `revoked`, or desired `disabled`
-///    (effective `active`), with nothing pending and no provider session up from its release on its instance (a
-///    revoked one with a live session included); else `EXT_INSTALLATION_ACTIVE`;
+/// 3. removable: `failed` or `revoked` with no provider session up from its release on its instance (nv-stx6's
+///    5d-a-2 and the SEAM-16 owner's revoked ruling), or `active`, desired enabled or disabled (S2.2 task 5d-b-3, plan
+///    A4: a provider session up from its release is drained or cancelled after the commit), with nothing pending; else
+///    `EXT_INSTALLATION_ACTIVE`;
 /// 4. one batch: the `0x8032` version-3 record (no key 8: removed implies the desired state; key 24 the prior state,
-///    equal to the audit details'; a revoked installation's key 7 floor kept) and `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only
-///    after its `fdatasync`; SEAM-18 INV-TEL-02).
-fn remove(
-    p: &PackageHost,
-    t: InstallTxn<'_>,
-    a: &RemoveAsk<'_>,
-) -> Result<(bool, Vec<u8>), ErrorCode> {
+///    equal to the audit details'; a revoked installation's key 7 floor kept), for a drain of a running provider its
+///    `plugin_installation` operation (`running`, no key: the removal's key is in its record), and
+///    `ext.installation.removed` (SEAM-17 INV-MGT-07: the answer only after its `fdatasync`; SEAM-18 INV-TEL-02).
+///
+/// No provider is stopped here, under the store's hold: with a session up, the route hands the teardown (and the
+/// drain's operation) to the provider set after the commit ([`RemovalHandoff`]).
+fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Removed, ErrorCode> {
     // S6-R18b: an unreadable store is never appended to
     if t.ops.unreadable() {
         return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
@@ -1325,9 +1534,25 @@ fn remove(
         if first.installation_id != a.id || teardown != Some(a.teardown) {
             return Err(err::ERR_IDEMPOTENCY_KEY_REUSED);
         }
-        return removed_body(&records, *at, first, a.teardown).map(|b| (true, b));
+        let op = removal_op(t.journal.frames(), *at, t.ops);
+        return removed_body(&records, *at, first, a.teardown, op).map(|body| Removed {
+            replay: true,
+            body,
+            handoff: None,
+        });
     }
     let frames = t.journal.frames();
+    let target = installation_path(&a.id);
+    // 1b. #1909 review L3 (SEAM-20 §3.17): a key this principal already used on an operation of this installation (its
+    // revoke, a desired-state change, its create) is never a removal's key: refused, nothing written
+    if op_frames(frames).any(|(_, r)| {
+        r.kind == OperationKind::PluginInstallation
+            && r.initiated_by == a.owner
+            && r.target == target
+            && r.idempotency_key.as_deref() == Some(a.key)
+    }) {
+        return Err(err::ERR_IDEMPOTENCY_KEY_REUSED);
+    }
     // 2. SEAM-17 INV-MGT-09: the delegate's ownership is checked before the installation is read
     if !a.admin && !created_by(frames, a.owner, &a.id) {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1342,18 +1567,28 @@ fn remove(
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     }
-    // 3. nv-stx6's 5d-a-2 and the SEAM-16 owner's revoked ruling: nothing pending, and only failed, revoked or
-    // disabled; WaitingForDependencies (desired enabled) never
+    // 3. nothing pending; a provider session up from its release on its instance (the supervisor's state)
     let pending = latest.state == InstallationState::Activating
-        || latest_op(frames, &installation_path(&a.id)).is_some_and(|o| !o.state.is_terminal());
+        || latest_op(frames, &target).is_some_and(|o| !o.state.is_terminal());
+    let up = p.running_release(latest.instance.as_str());
+    let running = up == Some(latest.artifact);
     let removable = match latest.state {
-        InstallationState::Failed | InstallationState::Revoked => true,
-        InstallationState::Active => latest.desired == DesiredState::Disabled,
+        // nv-stx6's 5d-a-2 and the SEAM-16 owner's revoked ruling: never with a provider session up from its release
+        InstallationState::Failed | InstallationState::Revoked => !running,
+        // S2.2 task 5d-b-3 (plan A4): desired enabled or disabled; a running provider is drained (or cancelled), then
+        // stopped, after the commit
+        InstallationState::Active => true,
         InstallationState::Activating | InstallationState::Removed => false,
     };
-    // ... with no unit running: a provider session up from its release on its instance (the supervisor's state)
-    let running = p.running_release(latest.instance.as_str()) == Some(latest.artifact);
-    if pending || !removable || running {
+    // S2.2 task 5d-b-3: the provider to drain is the session up on the instance of an active installation that is its
+    // instance's current one (the supervisor admits only the release the instance's active link names, the current
+    // installation's), or any session up from its own release
+    let current = current_installation(records.iter().map(|(_, r)| r), latest.instance.as_str())
+        .map(|(current, _)| current)
+        == Some(a.id);
+    let drains =
+        latest.state == InstallationState::Active && (running || (up.is_some() && current));
+    if pending || !removable {
         tracing::info!(
             f.installation_id = %a.id.to_text(),
             f.state = latest.state.name(),
@@ -1395,11 +1630,29 @@ fn remove(
         }),
         ..latest.clone()
     };
+    let operation_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| err::ERR_INTERNAL)?;
+    // S2.2 task 5d-b-3 (plan A4): a drain of a running provider is an operation, running until the drain's Stop
+    // returns ([`finish_removal`]); a cancel, or no provider running, changes no runtime state the answer waits on
+    let drain_op = (drains && a.teardown == Teardown::Drain).then(|| OperationRecord {
+        operation_id,
+        kind: OperationKind::PluginInstallation,
+        state: OperationState::Running,
+        target: target.clone(),
+        initiated_by: a.owner,
+        origin: a.origin,
+        // the removal's key is in its record (key 1 of the removal); an operation key would read as a create's
+        idempotency_key: None,
+        development_epoch: t.mode.epoch,
+        accepted_unix_ms: t.now_unix_ms,
+        finished_unix_ms: None,
+        error_detail_code: None,
+        rev: 1,
+    });
     let audited = Started {
         installation_id: a.id,
-        // no operation: the removal changed no runtime state (the audit event carries none)
-        operation_id: OperationId::generate(&mut OsEntropy(SystemRandom::new()))
-            .map_err(|_| err::ERR_INTERNAL)?,
+        // the audit event carries no operation (its details are unchanged by the drain, journalled before it)
+        operation_id,
         owner: a.owner,
         node,
         instance: latest.instance,
@@ -1409,34 +1662,53 @@ fn remove(
         seq: 0,
         action: ACTION_PLUGIN_INSTALLATION_DELETE,
     };
-    let batch = vec![
-        record_entry(&record)?,
-        audit_entry(
-            &audited,
-            t.now_unix_ms,
-            Change::Removed {
-                prior,
-                teardown: a.teardown,
-            },
-        )?,
-    ];
+    let mut batch = vec![record_entry(&record)?];
+    if let Some(op) = &drain_op {
+        batch.push(op_entry(op)?);
+    }
+    batch.push(audit_entry(
+        &audited,
+        t.now_unix_ms,
+        Change::Removed {
+            prior,
+            teardown: a.teardown,
+        },
+    )?);
     // SEAM-17 INV-MGT-07: the 200 is answered only after this batch's fdatasync
-    // SEAM-19 INV-DEP-09: the record and its audit record land together
+    // SEAM-19 INV-DEP-09: the record, its drain operation and its audit record land together
     t.journal.append_batch(&batch).map_err(|e| {
         tracing::warn!(error = %e, "installations: the removal batch was not journalled");
         e.code(PersistPhase::Append)
     })?;
+    if let Some(op) = &drain_op {
+        t.ops.apply(op.clone());
+    }
     tracing::info!(
         f.installation_id = %a.id.to_text(),
         f.instance = latest.instance.as_str(),
         f.generation = latest.generation,
         f.prior_state = latest.state.name(),
         f.teardown = a.teardown.name(),
+        drains,
         "plugin installation removed; its release files are kept, reclaim pending"
     );
     let records = indexed_records(t.journal.frames())?;
     let (at, rec) = records.last().ok_or(err::ERR_INTERNAL)?;
-    removed_body(&records, *at, rec, a.teardown).map(|b| (false, b))
+    let body = removed_body(&records, *at, rec, a.teardown, drain_op.as_ref())?;
+    // the batch's one 0x8032 frame, just committed: the removed record's seq the provider set binds the teardown to
+    let seq = t.journal.frames().get(*at).map(|f| f.seq);
+    // S2.2 task 5d-b-3: only a running provider is handed over; otherwise the stop set alone decides (no drain)
+    let handoff = seq.filter(|_| drains).map(|seq| RemovalHandoff {
+        instance: latest.instance,
+        seq,
+        mode: a.teardown,
+        op: drain_op.as_ref().map(|o| o.operation_id),
+    });
+    Ok(Removed {
+        replay: false,
+        body,
+        handoff,
+    })
 }
 
 /// The checked request of a revoke.
@@ -1449,14 +1721,21 @@ struct RevokeAsk<'a> {
     id: InstallationId,
     /// The checked `reason` (key 25), exactly as received.
     reason: &'a str,
-    /// The checked `mode`: recorded in the audit details only (no stop path exists yet).
+    /// The checked `mode`: recorded in the audit details only, and handed to the provider set in process (S2.2 M3).
+    mode: Teardown,
+}
+
+/// What a committed revoke hands the provider set (S2.2 M3): the instance, its `revoked` record's seq and the mode.
+struct RevokeHandoff {
+    instance: HostedInstance,
+    seq: u64,
     mode: Teardown,
 }
 
 /// What a revoke's store step answers.
 enum Revoked {
-    /// Journalled now: the 202 body and the operation's `Location`.
-    New(Vec<u8>, String),
+    /// Journalled now: the 202 body, the operation's `Location` and the provider set's handoff.
+    New(Vec<u8>, String, Option<RevokeHandoff>),
     /// The same key on the same installation again: the first answer's body, recomputed from the journal.
     Replay(Vec<u8>),
 }
@@ -1505,7 +1784,16 @@ async fn revoke_route<S: AsyncRead + Unpin>(
         mode: asked.mode,
     };
     match p.install_txn(|t| revoke(p, t, &ask)) {
-        Ok(Revoked::New(body, location)) => Answer::Located(202, body, location),
+        Ok(Revoked::New(body, location, h)) => {
+            // S2.2 M3: the batch has committed; the mode reaches the provider set in process (never the record), then
+            // the reconcile that stops the provider by it runs at the ticker's next tick
+            if let Some(h) = h {
+                p.note_revoke(h.instance.as_str(), h.seq, h.mode);
+                stop_unsupervised(p, h.instance, h.seq);
+            }
+            reconcile_after_append(p);
+            Answer::Located(202, body, location)
+        }
         Ok(Revoked::Replay(body)) => Answer::Replayed(202, body),
         Err(code) => Answer::Refused(Refusal::problem(code)),
     }
@@ -1566,8 +1854,8 @@ fn revoke_mode(frames: &[Frame], at: usize) -> Option<Teardown> {
 ///    operation (`succeeded`) and `ext.installation.revoked` with the mode (SEAM-17 INV-MGT-07: the 202 only after
 ///    its `fdatasync`).
 ///
-/// No provider unit is stopped here: the agent has no stop path to the hosted supervisors (owed), so the mode is
-/// recorded and has no other effect yet.
+/// No provider unit is stopped here, under the store's hold: the route hands the mode to the provider set after the
+/// commit ([`RevokeHandoff`]; S2.2 M3).
 fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revoked, ErrorCode> {
     // S6-R18b: an unreadable store is never appended to
     if t.ops.unreadable() {
@@ -1713,6 +2001,15 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         e.code(PersistPhase::Append)
     })?;
     t.ops.apply(op.clone());
+    // the batch's one 0x8032 frame, just committed: the revoked record's seq the provider set binds the mode to (none
+    // found cannot happen after a committed batch; it would leave no mode, so the stop is a cancel: fail closed)
+    let seq = t
+        .journal
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .map(|f| f.seq);
     tracing::info!(
         f.installation_id = %a.id.to_text(),
         f.operation_id = %operation_id.to_text(),
@@ -1721,7 +2018,8 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         f.security_version = sv,
         f.floor = floor,
         f.mode = a.mode.name(),
-        "plugin installation revoked; its provider unit is not stopped (no stop path)"
+        f.journal_seq = seq.unwrap_or(0),
+        "plugin installation revoked; its provider is stopped by the mode while this record decides for the instance"
     );
     // the revision the batch made: the installation's records before it, plus this one
     let revision = revision_before(&records, &a.id, usize::MAX).saturating_add(1);
@@ -1729,6 +2027,11 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
     Ok(Revoked::New(
         body,
         format!("{OPERATIONS_PATH}/{}", operation_id.to_text()),
+        seq.map(|seq| RevokeHandoff {
+            instance: latest.instance,
+            seq,
+            mode: a.mode,
+        }),
     ))
 }
 
