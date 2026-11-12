@@ -1410,6 +1410,56 @@ fn a_named_delete_removes_only_the_version_the_selector_names() {
     assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
 }
 
+/// A limited bucket's usage shard holding `committed` bytes, nothing reserved.
+fn seed_shard(md: &Mem, ctx: &RequestContext, committed: u64) {
+    use nv_stx_metadata::records::quota::{SCOPE_KIND_BUCKET, UsageCounterShard};
+    let k = crate::pipeline::quota::shard_key(bucket_ctx().bucket);
+    let rec = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket_ctx().bucket.as_bytes().to_vec(),
+        dimension: u32::from(k.dimension),
+        shard: u32::from(k.shard),
+        allowance: 0,
+        committed: i64::try_from(committed).unwrap(),
+        reserved: 0,
+        fence: 0,
+        constraint_generation: 0,
+        updated_tso_ms: 0,
+    };
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = k.encode(&scope).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+/// SEAM-21 INV-ADM-03 (#1743's quota over #1620's named DELETE): a versioned bucket counts every version, so a DELETE
+/// naming one frees that version's bytes in its own transaction, as a key DELETE frees the current one's. DENY: one the
+/// selector does not name (`IO_NOT_FOUND`) frees nothing. ALLOW: naming B frees B's bytes and leaves A's counted.
+#[test]
+fn a_named_delete_frees_the_removed_versions_bytes_and_a_refused_one_nothing() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    let len = |g| {
+        read::<ObjectVersion>(&md, &ctx, &version_key(g))
+            .unwrap()
+            .record
+            .logical_length
+    };
+    let (a, b) = (len(GEN_A), len(GEN_B));
+    assert!(b > 0, "harness: B holds bytes");
+    seed_shard(&md, &ctx, a + b);
+    let counted = |md: &Mem| crate::pipeline::quota::tests::shard(md, &ctx, bucket_ctx().bucket);
+    let e = delete_named(&md, id_of(GEN_C), GEN_C, Some(&p)).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    assert_eq!(counted(&md), Some((i64::try_from(a + b).unwrap(), 0)));
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert_eq!(counted(&md), Some((i64::try_from(a).unwrap(), 0)));
+}
+
 /// The 3c lock condition, security-relevant. DENY: a version carrying a provider attachment (R5, where Object Lock and
 /// retention state live) is not removed with no provider bound, with one that declares no attachments, with one that
 /// cannot answer, or with a declaring one (core refuses every declaring provider until R5's provider path exists,

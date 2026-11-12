@@ -124,6 +124,11 @@ pub mod op {
     /// (S4.6 slice 3) `WriterLockBreak` (62): a kind 15 token with no token fingerprint, binding the break's expected
     /// fencing counter.
     pub const WRITER_LOCK_BREAK: OperationCode = OperationCode(62);
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; SEAM-07 row owed in nv-stx's docs PR):
+    /// a kind 13 `BucketAdmin` token naming its bucket. Equal to nv-stx-metadata's `OP_GET_BUCKET_LIMITS`.
+    pub const GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64): likewise.
+    pub const PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the

@@ -521,7 +521,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/adm/codes.v1.json"),
                 "ADM_",
                 0x15,
-                2,
+                // ordinals 6 and 8, (SEAM-21 slice 1, bucket limits) 14, 15 and 19, and (slice 2, quota
+                // enforcement) 1 and 12
+                7,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),

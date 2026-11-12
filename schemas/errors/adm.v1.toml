@@ -44,3 +44,79 @@ status         = "active"
 since          = "0.3"
 http           = 429
 source         = "[PROPOSED]; SEAM-21 §6.1 row 8, §3.16 (pre-authentication budget exhausted; also raised by SEAM-12 PreAuthGate); SEAM-20 §3.6 ADM row; SEAM-20 §3.21 approved http = 429"
+
+# SEAM-21 slice 1 (bucket limits): the three codes a bucket-limits write and read raise, at their §6.1 table positions
+# (recounted against the seam document at 799fdf7f1: the §6.1 table has 19 rows, so the domain's ordinals are 1-19;
+# the "1-5, 7, 9-22" of the header above predates that count). Kinds and retries are SEAM-20 §3.6's ADM rows. No `s3`
+# field: each S3 rendering is its kind's default (SEAM-20 §3.20), which equals the §6.1 S3 column where it has one.
+
+[[code]]
+name           = "ADM_DIMENSION_UNSUPPORTED"
+ordinal        = 14
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "adm.dimension_unsupported"
+message        = "This limit dimension is not enforced here."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (ADMIN §6 L210); SEAM-21 §6.1 row 14, §3.4 (a PATCH on a dimension that is not enforced; INV-ADM-17); SEAM-20 §3.6 ADM row"
+
+[[code]]
+name           = "ADM_DIMENSION_UNKNOWN"
+ordinal        = 15
+kind           = "dependency_unavailable"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "adm.dimension_unknown"
+message        = "A stored limit names a dimension this release does not know."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-21 §6.1 row 15 (a record names a dimension this binary does not know; fails closed until upgrade); SEAM-20 §3.6 ADM row"
+
+[[code]]
+name           = "ADM_LIMIT_ENCODING_INVALID"
+ordinal        = 19
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "adm.limit_encoding_invalid"
+message        = "The limit is not a valid tri-state value."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (ADMIN §6 L210); SEAM-21 §6.1 row 19 (malformed tri-state or sentinel value; INV-ADM-16); SEAM-20 §3.6 ADM row"
+
+# SEAM-21 slice 2 (logical_total_bytes enforced per bucket: W1 reservation, E8 conversion): the two codes the quota path
+# raises, at their §6.1 table positions. Kinds and retries are SEAM-20 §3.6's ADM rows. No `s3` field: the S3 rendering
+# is the kind's default (SEAM-20 §3.20): `quota_exceeded` is 403 QuotaExceeded, the §6.1 S3 column (the
+# `TooManyBuckets` rendering for `bucket_count` waits for that dimension's enforcement). IO_QUOTA (SEAM-05 §6 row 17)
+# stays held: a growth found at commit raises ADM_QUOTA_EXCEEDED, whose kind, retry and S3 rendering are row 17's.
+
+[[code]]
+name           = "ADM_QUOTA_EXCEEDED"
+ordinal        = 1
+kind           = "quota_exceeded"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "adm.quota_exceeded"
+message        = "The request would exceed a configured quota."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (MVP §6 L458); SEAM-21 §6.1 row 1 (a ceiling or grant cannot admit the amount; OD-ADM-01); SEAM-20 §3.6 ADM row"
+
+[[code]]
+name           = "ADM_RESERVATION_FENCED"
+ordinal        = 12
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "adm.reservation_fenced"
+message        = "The quota reservation was released before the commit."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-21 §6.1 row 12 (holder fenced or reservation released before commit; abandon); SEAM-20 §3.6 ADM row"
