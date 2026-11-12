@@ -13,9 +13,9 @@
 use std::sync::Arc;
 
 use nv_stx_errors::{NvStxError, err};
-use nv_stx_object_io::pipeline::ec::ParityCoder;
+use nv_stx_object_io::pipeline::ec::{CoderBufs, ParityCoder};
 
-use super::{EcLayout, at_start, parse_layout};
+use super::{EcLayout, EcProviderConfig, at_start, parse_layout, setup};
 
 /// GF(2^8)/0x11D multiplication, carry-less with reduction (test code only; shares nothing with CP-012's tables).
 fn gmul(mut a: u8, mut b: u8) -> u8 {
@@ -68,12 +68,53 @@ impl TestCauchy {
     }
 }
 
+/// The trait over the borrowed computations below: the lent buffers are borrowed for the call and given back.
 impl ParityCoder for TestCauchy {
     fn scheme(&self) -> (u16, u16) {
         (0x8001, 1)
     }
 
-    fn encode_into(
+    fn encode(&self, k: u8, m: u8, mut bufs: CoderBufs) -> Result<CoderBufs, NvStxError> {
+        {
+            let data: Vec<&[u8]> = bufs.inputs.iter().map(|b| &b[..]).collect();
+            let mut out: Vec<&mut [u8]> = bufs.outputs.iter_mut().map(|b| &mut b[..]).collect();
+            self.encode_into(k, m, &data, &mut out)?;
+        }
+        Ok(bufs)
+    }
+
+    fn reconstruct(
+        &self,
+        k: u8,
+        m: u8,
+        present: u64,
+        mut bufs: CoderBufs,
+    ) -> Result<CoderBufs, NvStxError> {
+        {
+            let n = usize::from(k) + usize::from(m);
+            if n > 64 || (n < 64 && present >> n != 0) {
+                return Err(bad());
+            }
+            let mut given = bufs.inputs.iter();
+            let slots: Vec<Option<&[u8]>> = (0..n)
+                .map(|i| {
+                    (present >> i & 1 == 1)
+                        .then(|| given.next().map(|b| &b[..]))
+                        .flatten()
+                })
+                .collect();
+            if given.next().is_some() {
+                return Err(bad());
+            }
+            let mut out: Vec<&mut [u8]> = bufs.outputs.iter_mut().map(|b| &mut b[..]).collect();
+            self.reconstruct_into(k, m, &slots, &mut out)?;
+        }
+        Ok(bufs)
+    }
+}
+
+impl TestCauchy {
+    pub(crate) fn encode_into(
         &self,
         k: u8,
         m: u8,
@@ -100,7 +141,7 @@ impl ParityCoder for TestCauchy {
         Ok(())
     }
 
-    fn reconstruct_into(
+    pub(crate) fn reconstruct_into(
         &self,
         k: u8,
         m: u8,
@@ -275,44 +316,51 @@ fn ec_layout_rules() {
     assert_eq!(parse_layout("14+2", true, 16), Ok(EcLayout { k: 14, m: 2 }));
 }
 
-/// The injection point. DENY: a layout with no coder injected refuses the start, naming the key; a coder of another
-/// scheme is refused too. ALLOW: no layout needs no coder; a layout with the 0x8001 coder starts. This build injects
-/// none (the zero-plugin core).
+/// The setup of a layout with its coder. DENY: a layout with no coder refuses the start, naming the keys; a coder of
+/// another scheme is refused too. ALLOW: no layout needs no coder; a layout with the 0x8001 coder starts.
 #[test]
-fn a_layout_without_an_injected_coder_refuses_the_start() {
+fn a_layout_without_a_coder_refuses_the_start() {
     let l = EcLayout { k: 4, m: 2 };
-    assert!(super::installed_coder().is_none());
-    let e = at_start(Some(l), None).unwrap_err();
+    let e = setup(Some(l), None).unwrap_err();
     assert!(
-        e.contains("ec_layout") && e.contains("no parity coder"),
+        e.contains("ec_layout") && e.contains("no parity coder") && e.contains("ec_provider"),
         "{e}"
     );
-    assert!(at_start(None, None).unwrap().is_none());
-    let s = at_start(Some(l), Some(test_coder())).unwrap().unwrap();
+    assert!(setup(None, None).unwrap().is_none());
+    let s = setup(Some(l), Some(test_coder())).unwrap().unwrap();
     assert_eq!(s.layout, l);
     struct Other;
     impl ParityCoder for Other {
         fn scheme(&self) -> (u16, u16) {
             (0x8002, 1)
         }
-        fn encode_into(
-            &self,
-            _: u8,
-            _: u8,
-            _: &[&[u8]],
-            _: &mut [&mut [u8]],
-        ) -> Result<(), NvStxError> {
+        fn encode(&self, _: u8, _: u8, _: CoderBufs) -> Result<CoderBufs, NvStxError> {
             Err(bad())
         }
-        fn reconstruct_into(
-            &self,
-            _: u8,
-            _: u8,
-            _: &[Option<&[u8]>],
-            _: &mut [&mut [u8]],
-        ) -> Result<(), NvStxError> {
+        fn reconstruct(&self, _: u8, _: u8, _: u64, _: CoderBufs) -> Result<CoderBufs, NvStxError> {
             Err(bad())
         }
     }
-    assert!(at_start(Some(l), Some(Arc::new(Other))).is_err());
+    assert!(setup(Some(l), Some(Arc::new(Other))).is_err());
+}
+
+/// S4.12 slice 2, XO condition 3: with the key off the loader is never called. `[ec_provider]` naming a library that
+/// does not exist starts fine without `ec_layout` (an open would fail: nothing was opened); the same provider with the
+/// layout set is opened, and its absence refuses the start, naming the key. A layout without a provider is refused.
+#[test]
+fn the_key_off_never_calls_the_loader() {
+    let l = EcLayout { k: 4, m: 2 };
+    let absent = EcProviderConfig {
+        library: std::path::PathBuf::from("/nonexistent/nvstx-s412/libnv_stx_cp_012_ec.so"),
+        sha256: [0x5A; 32],
+    };
+    assert!(at_start(None, Some(&absent)).unwrap().is_none());
+    assert!(at_start(None, None).unwrap().is_none());
+    let e = at_start(Some(l), Some(&absent)).unwrap_err();
+    assert!(
+        e.contains("ec_provider") && e.contains("cannot open"),
+        "{e}"
+    );
+    let e = at_start(Some(l), None).unwrap_err();
+    assert!(e.contains("no parity coder"), "{e}");
 }

@@ -1967,11 +1967,63 @@ impl Conn {
         self.recv_inner(stop, wake, true)
     }
 
+    /// S6.27 (`put_zero_copy`): [`Conn::recv`] that receives a packet of at most `frame_pool::FRAME_LEN` bytes into a
+    /// pooled buffer of its own, handed back in `frame` (header included): its bytes never touch the connection's
+    /// buffer, so a window decoded from it is a slice of the received memory. A larger packet, one whose length cannot
+    /// be peeked, and every packet while a descriptor may ride (`take_fd`) are received into the connection's buffer as
+    /// [`Conn::recv`] receives them (`frame` stays `None`).
+    #[cfg(feature = "data-path")]
+    fn recv_owned(&mut self, stop: &AtomicBool, frame: &mut Option<prost::bytes::Bytes>) -> Recv {
+        self.recv_into(stop, None, false, Some(frame))
+    }
+
+    /// One packet into a pooled buffer ([`Conn::recv_owned`]): `None` when the packet is not for one (too large, or its
+    /// length could not be peeked), and the plain receive then reads it.
+    #[cfg(feature = "data-path")]
+    fn recv_pooled(
+        &self,
+        frame: &mut Option<prost::bytes::Bytes>,
+    ) -> Option<Result<usize, SeqpacketError>> {
+        // MSG_PEEK | MSG_TRUNC: the waiting packet's full length, nothing consumed (one reader per socket)
+        let mut none: [u8; 0] = [];
+        let peeked = rustix::net::recv(
+            self.sock.as_fd(),
+            &mut none[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
+        );
+        let len = match peeked {
+            Ok((_, len)) if len > 0 && len <= frame_pool::FRAME_LEN => len,
+            _ => return None,
+        };
+        let mut buf = frame_pool::take();
+        match self.sock.recv(&mut buf) {
+            Ok(n) => {
+                debug_assert_eq!(n, len);
+                *frame = Some(frame_pool::freeze(buf, n));
+                Some(Ok(n))
+            }
+            Err(e) => {
+                frame_pool::give_back(buf);
+                Some(Err(e))
+            }
+        }
+    }
+
     fn recv_inner(
         &mut self,
         stop: &AtomicBool,
         wake: Option<BorrowedFd<'_>>,
         idle_wait: bool,
+    ) -> Recv {
+        self.recv_into(stop, wake, idle_wait, None)
+    }
+
+    fn recv_into(
+        &mut self,
+        stop: &AtomicBool,
+        wake: Option<BorrowedFd<'_>>,
+        idle_wait: bool,
+        mut frame: Option<&mut Option<prost::bytes::Bytes>>,
     ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -2007,7 +2059,20 @@ impl Conn {
                     Err(_) => return Recv::Closed,
                 }
             }
-            let got = if self.take_fd {
+            // S6.27: a fresh receive; the previous call's pooled frame (if any) was the caller's
+            if let Some(f) = frame.as_deref_mut() {
+                *f = None;
+            }
+            #[cfg(feature = "data-path")]
+            let pooled = match frame.as_deref_mut() {
+                Some(f) if !self.take_fd => self.recv_pooled(f),
+                _ => None,
+            };
+            #[cfg(not(feature = "data-path"))]
+            let pooled: Option<Result<usize, SeqpacketError>> = None;
+            let got = if let Some(got) = pooled {
+                got
+            } else if self.take_fd {
                 // operator q44 R-E: until the bind, a packet may carry the relay pool's descriptor (one, CLOEXEC; a
                 // packet with more, or with other control data, is refused by recv_with_fd)
                 self.sock.recv_with_fd(&mut self.buf).map(|(n, fd)| {
@@ -2038,8 +2103,12 @@ impl Conn {
                 Err(_) => return Recv::Closed,
             };
             let limits = self.session.decode_limits();
-            let decoded = frame::decode_datagram(self.buf.get(..n).unwrap_or_default(), limits)
-                .map(|(h, _)| h);
+            // S6.27: a pooled packet is decoded from its own buffer; every other one from the connection's
+            let packet = match frame.as_deref() {
+                Some(Some(f)) => f.get(..n).unwrap_or_default(),
+                _ => self.buf.get(..n).unwrap_or_default(),
+            };
+            let decoded = frame::decode_datagram(packet, limits).map(|(h, _)| h);
             // Quiet placement (SEAM-19 §3.10): a REQUEST makes this session thread one unit of load until it next waits
             if decoded
                 .as_ref()
@@ -2050,7 +2119,11 @@ impl Conn {
             match decoded {
                 Ok(h) => return Recv::Frame(h, n),
                 Err(e) => {
-                    self.wipe(n);
+                    // a pooled packet is wiped as its buffer goes back (`frame_pool`)
+                    match frame.as_deref_mut() {
+                        Some(f) if f.is_some() => *f = None,
+                        _ => self.wipe(n),
+                    }
                     if let Disposition::SessionError(st) = e.disposition() {
                         self.send_session_error(st, &session_error_for(st));
                     }
@@ -2069,6 +2142,14 @@ impl Conn {
     fn feed(&mut self, h: FrameHeader, n: usize) -> bool {
         let now = self.now();
         let body = self.buf.get(HEADER_LEN..n).unwrap_or_default();
+        let actions = self.session.on_frame(h, body, now);
+        self.exec(actions)
+    }
+
+    /// S6.27: [`Conn::feed`] for a frame received into a pooled buffer ([`Conn::recv_owned`]), `body` its body.
+    #[cfg(feature = "data-path")]
+    fn feed_body(&mut self, h: FrameHeader, body: &[u8]) -> bool {
+        let now = self.now();
         let actions = self.session.on_frame(h, body, now);
         self.exec(actions)
     }
@@ -3003,6 +3084,69 @@ impl Drop for ConnStream<'_> {
     }
 }
 
+/// An event of this stream as [`ConnStream::pump_any`] decoded it: from the connection's buffer (its window a `Vec`
+/// copy), or (S6.27) from a pooled packet of its own (its window a `Bytes` slice of that packet).
+#[cfg(feature = "data-path")]
+enum Held {
+    Plain(nv_stx_rpc::proto::exec::StreamEvent),
+    Shared(nv_stx_rpc::proto::exec::StreamEventShared),
+}
+
+#[cfg(feature = "data-path")]
+impl Held {
+    fn into_plain(self) -> nv_stx_rpc::proto::exec::StreamEvent {
+        match self {
+            Self::Plain(e) => e,
+            Self::Shared(e) => e.into(),
+        }
+    }
+
+    fn into_shared(self) -> nv_stx_rpc::proto::exec::StreamEventShared {
+        match self {
+            Self::Plain(e) => e.into(),
+            Self::Shared(e) => e,
+        }
+    }
+
+    fn is_window(&self) -> bool {
+        match self {
+            Self::Plain(e) => payload_window(e),
+            Self::Shared(e) => matches!(
+                e.event,
+                Some(nv_stx_rpc::proto::exec::stream_event_shared::Event::WindowPosted(_))
+            ),
+        }
+    }
+}
+
+/// Wipes the frame just handled: a pooled packet by dropping it (its buffer is wiped as it goes back, `frame_pool`),
+/// any other in the connection's buffer ([`Conn::wipe`]), as before.
+#[cfg(feature = "data-path")]
+fn wipe_frame(conn: &mut Conn, n: usize, frame: &mut Option<prost::bytes::Bytes>) {
+    if frame.take().is_none() {
+        conn.wipe(n);
+    }
+}
+
+/// The body of the frame just received: the pooled packet's, or the connection buffer's ([`Conn::body`]).
+#[cfg(feature = "data-path")]
+fn frame_body<'a>(conn: &'a Conn, frame: Option<&'a prost::bytes::Bytes>, n: usize) -> &'a [u8] {
+    match frame {
+        Some(f) => f.get(HEADER_LEN..n).unwrap_or_default(),
+        None => conn.body(n),
+    }
+}
+
+/// A pooled packet's body as a `Bytes` slice of it (empty for a packet shorter than its header).
+#[cfg(feature = "data-path")]
+fn frame_body_bytes(f: &prost::bytes::Bytes, n: usize) -> prost::bytes::Bytes {
+    if HEADER_LEN <= n && n <= f.len() {
+        f.slice(HEADER_LEN..n)
+    } else {
+        prost::bytes::Bytes::new()
+    }
+}
+
 #[cfg(feature = "data-path")]
 impl ConnStream<'_> {
     /// Reads one frame and handles it. `Err` when the session ended; `Ok(Some(ev))` for an event of this stream.
@@ -3010,30 +3154,66 @@ impl ConnStream<'_> {
         &mut self,
     ) -> Result<Option<nv_stx_rpc::proto::exec::StreamEvent>, crate::exec::route_put::StreamClosed>
     {
+        self.pump_any(false).map(|e| e.map(Held::into_plain))
+    }
+
+    /// [`Self::pump`]; with `owned` (S6.27, [`StreamIo::recv_event_shared`]) the frame is received into a pooled buffer
+    /// of its own ([`Conn::recv_owned`]) and an event of this stream is decoded from it as a [`Held::Shared`], its
+    /// window a slice of that buffer. Without `owned` (every other read) this is the connection-buffer path as it was.
+    fn pump_any(
+        &mut self,
+        owned: bool,
+    ) -> Result<Option<Held>, crate::exec::route_put::StreamClosed> {
         use crate::exec::route_put::StreamClosed;
+        let mut frame: Option<prost::bytes::Bytes> = None;
         let (h, n) = loop {
-            match self.conn.recv(self.stop) {
+            let got = if owned {
+                self.conn.recv_owned(self.stop, &mut frame)
+            } else {
+                self.conn.recv(self.stop)
+            };
+            match got {
                 Recv::Frame(h, n) => break (h, n),
                 // never without a wake descriptor
                 Recv::Wake => continue,
                 Recv::Closed | Recv::Stop => return Err(StreamClosed),
             }
         };
-        if self.conn.feed(h, n) {
-            self.conn.wipe(n);
+        let closed = match &frame {
+            Some(f) => self
+                .conn
+                .feed_body(h, f.get(HEADER_LEN..n).unwrap_or_default()),
+            None => self.conn.feed(h, n),
+        };
+        if closed {
+            wipe_frame(self.conn, n, &mut frame);
             return Err(StreamClosed);
         }
         let other = h.stream_id();
         let ft = h.frame_type();
         if other == self.id && ft == FrameType::Event {
-            let ev = nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n));
+            let ev = match &frame {
+                // S6.27: decoded from the pooled packet itself, so the window is a slice of it (no copy)
+                Some(f) => {
+                    nv_stx_rpc::proto::exec::StreamEventShared::decode(frame_body_bytes(f, n))
+                        .map(Held::Shared)
+                }
+                None => {
+                    nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n)).map(Held::Plain)
+                }
+            };
             // a PUT window's bytes (object bytes only, already copied out by the decode) stay until the next frame
-            // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped
-            if ev.as_ref().is_ok_and(payload_window) {
-                self.unwiped = self.unwiped.max(n);
-            } else {
-                self.conn.wipe(n);
+            // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped.
+            // S6.27: a pooled packet is never in the connection's buffer: a window's slices keep it, and it is wiped
+            // when the last of them drops (`frame_pool`); any other event's goes back wiped with `frame` here
+            if frame.is_none() {
+                if ev.as_ref().is_ok_and(Held::is_window) {
+                    self.unwiped = self.unwiped.max(n);
+                } else {
+                    self.conn.wipe(n);
+                }
             }
+            drop(frame);
             // the event is consumed: its credit goes back to the lb in batches of half the window
             // (`machine::credit_batch`), so the lb always keeps more than half its allowance and a small PUT's events
             // cost no STREAM_CREDIT (SEAM-08 §3.6 rule 9; the bound is unchanged: one credit per event received)
@@ -3049,16 +3229,16 @@ impl ConnStream<'_> {
             return ev.map(Some).map_err(|_| StreamClosed);
         }
         if other == self.id && ft == FrameType::Cancel {
-            self.conn.wipe(n);
+            wipe_frame(self.conn, n, &mut frame);
             return Err(StreamClosed);
         }
         let opened = ft == FrameType::Request
             && other != self.id
             && self.conn.session.open_streams().contains(&other);
         // as in the Ready loop: a META REQUEST's envelope is decoded before the wipe
-        let env =
-            (opened && self.meta.is_some()).then(|| proto::Envelope::decode(self.conn.body(n)));
-        self.conn.wipe(n);
+        let env = (opened && self.meta.is_some())
+            .then(|| proto::Envelope::decode(frame_body(self.conn, frame.as_ref(), n)));
+        wipe_frame(self.conn, n, &mut frame);
         if !opened {
             return Ok(None);
         }
@@ -3217,6 +3397,22 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
         loop {
             if let Some(ev) = self.pump()? {
                 return Ok(ev);
+            }
+        }
+    }
+
+    // S6.27 (`put_zero_copy`): each frame into a pooled buffer of its own, the window decoded as a slice of it. An event
+    // already held (an early window the session read meanwhile) was decoded as before and is converted, uncopied.
+    fn recv_event_shared(
+        &mut self,
+    ) -> Result<nv_stx_rpc::proto::exec::StreamEventShared, crate::exec::route_put::StreamClosed>
+    {
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(ev.into());
+        }
+        loop {
+            if let Some(ev) = self.pump_any(true)? {
+                return Ok(ev.into_shared());
             }
         }
     }
@@ -3544,6 +3740,10 @@ fn serve(
 // its product admission)
 #[cfg(test)]
 pub(crate) mod product_tests;
+
+// S6.27 (`put_zero_copy`): each shared PUT window's frame in a receive buffer of its own (`StreamIo::recv_event_shared`)
+#[cfg(feature = "data-path")]
+mod frame_pool;
 
 #[cfg(test)]
 mod tests {
@@ -4418,6 +4618,115 @@ mod tests {
         };
         assert_eq!(w.window.len(), 4096);
         assert!(w.window.iter().all(|b| *b == 0), "the held copy reads zero");
+    }
+
+    /// S6.27 (the PUT copy-cut, item a, `put_zero_copy`): a PUT window read with `recv_event_shared` is received into
+    /// a pooled buffer of its own and decoded as a slice of it: the window's bytes are the very memory the packet was
+    /// received into (the `frame_pool` test seam names it), never the connection's buffer, which stays all zero. A copy
+    /// anywhere between the `recv` and the decoded window (a decode into a `Vec`, a staging buffer) moves the window's
+    /// address out of the received packet and fails this. DENY (the oracle discriminates): the same frame read with
+    /// `recv_event` is decoded from the connection's buffer into a `Vec` copy, outside the packet's memory.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn s627_a_shared_window_is_a_slice_of_the_packet_it_was_received_into() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        use px::stream_event_shared::Event as Shared;
+        let (me, peer) = pair("s627-shared");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let bytes: Vec<u8> = (0..61_440u32).map(|i| (i % 251) as u8).collect();
+        let window = |seq: u32| px::StreamEvent {
+            event: Some(Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset: u64::from(seq) * 61_440,
+                len: 61_440,
+                window: bytes.clone(),
+                crc32c: 7,
+            })),
+        };
+        for seq in 0..2 {
+            let body = window(seq).encode_to_vec();
+            let len = u32::try_from(body.len()).expect("len");
+            let eh = FrameHeader::new(FrameType::Event, 0, id, len, DecodeLimits::PRE_HELLO)
+                .expect("hdr");
+            peer.send(&[&eh.encode()[..], &body[..]].concat())
+                .expect("window");
+        }
+        let n = HEADER_LEN + window(0).encode_to_vec().len();
+        let within = |p: &[u8], (at, len): (usize, usize)| {
+            let a = p.as_ptr() as usize;
+            a >= at && a + p.len() <= at + len
+        };
+        let mut io = ConnStream {
+            conn: &mut conn,
+            id,
+            stop: &stop,
+            meta: None,
+            keys: &keys,
+            pending: std::collections::VecDeque::new(),
+            owed: 0,
+            unwiped: 0,
+        };
+        // ALLOW: the shared read
+        let ev = crate::exec::route_put::StreamIo::recv_event_shared(&mut io).expect("window 0");
+        let Some(Shared::WindowPosted(w)) = ev.event else {
+            panic!("a window");
+        };
+        let packet = frame_pool::tests::last_frame().expect("received into a pooled buffer");
+        assert_eq!(packet.1, n, "the whole packet");
+        assert_eq!(&w.window[..], bytes.as_slice(), "the window's bytes");
+        assert_eq!((w.seq, w.len, w.crc32c), (0, 61_440, 7));
+        assert!(
+            within(&w.window, packet),
+            "the window is a slice of the received packet"
+        );
+        let cbuf = (io.conn.buf.as_ptr() as usize, io.conn.buf.len());
+        assert!(!within(&w.window, cbuf));
+        assert!(
+            io.conn.buf.iter().all(|b| *b == 0),
+            "the connection's buffer never held the window"
+        );
+        // DENY: the plain read of the next window decodes a Vec copy out of the connection's buffer
+        let ev = crate::exec::route_put::StreamIo::recv_event(&mut io).expect("window 1");
+        let Some(Event::WindowPosted(p)) = ev.event else {
+            panic!("a window");
+        };
+        assert_eq!(p.window, bytes);
+        assert_eq!(
+            frame_pool::tests::last_frame(),
+            Some(packet),
+            "no pooled receive for the plain read"
+        );
+        assert!(
+            !within(&p.window, packet) && !within(&p.window, cbuf),
+            "a copy"
+        );
     }
 
     /// D36 per-window cost, receive side (the rule agreed with lane nv-stx8). PRESERVE: a received PUT window's frame

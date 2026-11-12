@@ -7,7 +7,8 @@
 //! - [`retire`] (marking, SEAM-05 §3.24 "Live → Retiring"): rechecks that the version is unreachable (the bucket is
 //!   unversioned, the head names another generation, and a DELETE's version row is gone), reads its manifest (root page,
 //!   and the part roots of an assembly), and flips each of its RecordDirectory `0x22` rows from `Protected` to
-//!   `Retiring` with `retiring_since_ts`.
+//!   `Retiring` with `retiring_since_ts`. S4.12 M3 (cargo feature `ec-provisional`): the parity records of an
+//!   erasure-coded version's stripe, which no manifest names, are flipped with it (`stripe_parity`).
 //! - [`plan_sweep`] (SEAM-05 §3.26 MT1-MT4): scans the allocation's segments and proposes each segment whose every
 //!   record is dead: its row `Retiring` for at least the reclamation delay, admitted by the reclaim floor, or (PR-2,
 //!   with [`Orphans`]) no row at all, on a staging lease no live request holds ([`LiveLeases`]), first seen absent at
@@ -20,6 +21,8 @@
 //! (a later full mark, DEV-3); a segment holding one live record keeps its dead neighbours until compaction (SEAM-04
 //! §3.18 [ARCH], DEV-3 full CP-017); an overwritten version's ObjectVersion, order, release and ManifestPage rows, and
 //! the `Retiring` RecordDirectory rows of an unlinked segment, stay (metadata only; nothing reads them for an object).
+//! S4.12 M3: so does a reclaimed erasure-coded version's StripeDescriptor `0x25` row (metadata only, as its ManifestPage
+//! rows).
 //! PR-2: an orphan is a record a PUT or UploadPart wrote and never committed (cancelled, failed, or its process
 //! crashed). Residuals: an aborted multipart upload's committed parts keep `Protected` rows and are not reclaimed; a
 //! commit left ambiguous at its request's end that applies later than the grace would find its records gone (TiKV
@@ -546,6 +549,130 @@ async fn level0_records<T: GuardedTxn>(
     Ok(true)
 }
 
+/// The records [`retire`] flips for the version of `root`: its manifest's ([`manifest_records`]) and, S4.12 M3 (cargo
+/// feature `ec-provisional`), the parity members of its stripes (`stripe_parity`), which no manifest names. `None` as
+/// [`manifest_records`].
+async fn version_records<T: GuardedTxn>(
+    txn: &mut T,
+    obj: Obj<'_>,
+    root: &ManifestRootRef,
+) -> Result<Option<Vec<RecordId>>, NvStxError> {
+    let Some(records) = manifest_records(txn, obj, root).await? else {
+        return Ok(None);
+    };
+    #[cfg(feature = "ec-provisional")]
+    let records = {
+        let mut records = records;
+        let parity = stripe_parity(txn, obj, &records).await?;
+        if !parity.is_empty() {
+            records.extend(parity);
+            records.sort_unstable();
+            records.dedup();
+        }
+        records
+    };
+    Ok(Some(records))
+}
+
+/// S4.12 M3: why a stripe a version's record names keeps its parity (logged at warn; never an error, nothing flipped).
+#[cfg(feature = "ec-provisional")]
+fn parity_kept(stripe: &[u8], why: &'static str) {
+    tracing::warn!(
+        stripe = ?stripe,
+        why,
+        origin = ORIGIN,
+        "io.reclaim: an erasure-coded version's stripe does not check out; its parity records are kept"
+    );
+}
+
+/// S4.12 M3 (cargo feature `ec-provisional`): the parity members of the stripes the version's `records` (its manifest's,
+/// sorted) belong to. An erasure-coded PUT publishes its parity as ordinary records with their own RecordDirectory `0x22`
+/// entries and RecordOwner `0x2B` intents in the object's group, named by no manifest (`publication_ec`); without this,
+/// their entries stay `Protected` and the sweep never frees them. A stripe is a whole-object PUT, so the first record's
+/// entry decides: no stripe there, nothing more (one row read for a plain object). Otherwise every record's entry is
+/// read, and each distinct stripe's StripeDescriptor `0x25` row is decoded (as the GET does, `get_ec`); its parity
+/// (members `k..k + m`) is added only when the descriptor names that stripe and every data member (`0..k`) is one of
+/// `records`. Anything else is warned and its parity left as it is.
+#[cfg(feature = "ec-provisional")]
+async fn stripe_parity<T: GuardedTxn>(
+    txn: &mut T,
+    obj: Obj<'_>,
+    records: &[RecordId],
+) -> Result<Vec<RecordId>, NvStxError> {
+    use nv_stx_format::stripe::decode_stripe_descriptor;
+    use nv_stx_metadata::authority::StripeDescriptorKey;
+    use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
+    use nv_stx_types::id::EcGroupId;
+
+    let Some(first) = records.first() else {
+        return Ok(Vec::new());
+    };
+    let named = |row: Option<Versioned<RecordDirectoryEntry>>| {
+        row.and_then(|r| r.record.stripe.map(|s| s.stripe_id))
+    };
+    let Some(stripe) = named(
+        txn.get::<RecordDirectoryEntry>(&obj.directory(*first))
+            .await?,
+    ) else {
+        return Ok(Vec::new());
+    };
+    let mut stripes = vec![stripe];
+    for r in records.iter().skip(1) {
+        if let Some(s) = named(txn.get::<RecordDirectoryEntry>(&obj.directory(*r)).await?)
+            && !stripes.contains(&s)
+        {
+            stripes.push(s);
+        }
+    }
+    let ours: HashSet<[u8; 16]> = records.iter().map(|r| *r.as_bytes()).collect();
+    let mut parity = Vec::new();
+    for raw in &stripes {
+        let Some(id) = <[u8; 16]>::try_from(raw.as_slice())
+            .ok()
+            .and_then(|b| EcGroupId::from_bytes(b).ok())
+        else {
+            parity_kept(raw, "stripe_id is not an EcGroupId");
+            continue;
+        };
+        let Some(body) = txn
+            .get::<StripeDescriptorBody>(&StripeDescriptorKey { stripe: id })
+            .await?
+        else {
+            parity_kept(raw, "no StripeDescriptor row");
+            continue;
+        };
+        let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
+            parity_kept(raw, "the descriptor does not decode");
+            continue;
+        };
+        if d.stripe_id != *id.as_bytes() {
+            parity_kept(raw, "the descriptor names another stripe");
+            continue;
+        }
+        let k = usize::from(d.k);
+        let (Some(data), Some(members)) = (d.members.get(..k), d.members.get(k..)) else {
+            parity_kept(raw, "the descriptor has fewer than k members");
+            continue;
+        };
+        // SEAM-05 INV-IO-33: a parity record is retired only with the version that provably owns its stripe: every data
+        // member is one of this version's records
+        if !data.iter().all(|m| ours.contains(&m.record_id)) {
+            parity_kept(raw, "a data member is not one of the version's records");
+            continue;
+        }
+        let Ok(ids) = members
+            .iter()
+            .map(|m| RecordId::from_bytes(m.record_id))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            parity_kept(raw, "a parity member is not a RecordId");
+            continue;
+        };
+        parity.extend(ids);
+    }
+    Ok(parity)
+}
+
 /// Marks the records of the superseded version `s` `Retiring` at `now_ms` (module doc), in batches of
 /// [`ROWS_PER_TXN`], each its own transaction that rechecks reachability first and commits under a fresh `CommitId`
 /// from `mint`. Returns the rows flipped. A version still reachable, or one whose manifest this basic reclamation does
@@ -585,7 +712,7 @@ pub async fn retire<M: MetadataAuthority>(
                     bucket: s.bucket,
                     key: &s.key,
                 };
-                manifest_records(&mut txn, obj, &root).await
+                version_records(&mut txn, obj, &root).await
             }
             Ok(None) => Ok(None),
             Err(e) => Err(e),

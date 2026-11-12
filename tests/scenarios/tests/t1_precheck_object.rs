@@ -1065,7 +1065,11 @@ print(json.dumps(res))
         assert!(r[case][1].as_str().unwrap().contains(want), "{case}: {r}");
     }
     for (case, want) in [
-        ("parity", "only EC:0 is qualified"),
+        // S4.12: EC:2 over 6 drives (the EC A/B's MinIO arm) is qualified too; EC:1 over 2 drives still is not
+        (
+            "parity",
+            "MinIO EC:1 over 2 drives: only EC:0 and (drives, parity) [(6, 2)] are qualified",
+        ),
         ("n3", "3 drives: only [1, 2, 4] are qualified"),
         ("n8", "8 drives: only [1, 2, 4] are qualified"),
         ("big", "spans several erasure blocks"),

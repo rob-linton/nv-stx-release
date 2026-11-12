@@ -48,13 +48,17 @@ pub const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 /// The families whose completion record is the 16-byte [`BasicCompletion`], the only record this loader's `poll`
 /// buffer holds. The record is family-defined (§3.19.4 0.19), so a family outside this list could write a larger record
-/// past the host's array; such a library is refused before `init`. Every entry is a test family of this prototype
-/// (the CT-EXT-93/94 fixture, and the CT-EXT-46 measurement providers that S0.15 PR-3 adds in `tests/scenarios`).
+/// past the host's array; such a library is refused before `init`. The test families of this prototype (the
+/// CT-EXT-93/94 fixture, and the CT-EXT-46 measurement providers that S0.15 PR-3 adds in `tests/scenarios`), and the one
+/// product family, `nv-stx.ec.v1` (S4.12; the XO's ruling of 12 November 2026 under OD-EXT-03 interim (b)). This list
+/// says only which record shape the loader can receive; which family a product artifact may load is pinned by its
+/// caller ([`super::ec`]) and by check-layers (CT-EXT-95).
 pub const BASIC_RECORD_FAMILIES: &[&str] = &[
     "nv-stx.test.xor.v1",
     "nv-stx.test.null.v1",
     "nv-stx.test.aes-gcm.v1",
     "nv-stx.test.lz4.v1",
+    abi::EC_FAMILY,
 ];
 
 /// Why a module could not be loaded or used. Every variant is fail-closed: nothing falls back to another provider.

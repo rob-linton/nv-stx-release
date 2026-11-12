@@ -2231,6 +2231,7 @@ name = "nv-stx-cp-012-ec"
 version = "0.1.0"
 dependencies = [
  "nv-stx-nvidia",
+ "nv-stx-provider-abi",
 ]
 
 [[package]]
@@ -2785,6 +2786,7 @@ name = "nv-stx-object-io"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
  "md-5",
  "nv-stx-admission",
  "nv-stx-alloc-count",
@@ -2989,6 +2991,7 @@ dependencies = [
  "nv-stx-mgmt-api",
  "nv-stx-net",
  "nv-stx-object-io",
+ "nv-stx-provider-abi",
  "nv-stx-rpc",
  "nv-stx-runtime",
  "nv-stx-telemetry",
