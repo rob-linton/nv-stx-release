@@ -6379,6 +6379,119 @@ mod bed_rerun {
             }
 
             #[cfg(feature = "bed-config-source")]
+            /// S6.20 E3b-3 (nv-stx6's finding, no undercount): with the built-in index, a committed DELETE writes two
+            /// outbox events in its object's partition (its gc.handoff and the S4.2 (h) `object.version-deleted`), and
+            /// the namespace's T1 reserve reading moves up by at least that many at once, before any sealer pass runs
+            /// (no sealer thread exists here). The store's own outbox rows are the independent count. Falsification:
+            /// `delete_commit` counting one event (main at 0a837c0eb) moves the reading by 1 and fails.
+            #[test]
+            fn e3b3_an_indexed_delete_counts_every_outbox_event_in_the_reserve() {
+                use crate::exec::audit_reserve::ns_key;
+                use crate::exec::audit_sealer::AuditSealer;
+                use crate::exec::bench_ack::publish_job;
+                use crate::exec::serve::delete_commit;
+                use nv_stx_metadata::authority::{
+                    BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
+                    ScopePurpose, TxnOptions, commit_placed,
+                };
+                use nv_stx_metadata::records::policy_state::{
+                    BucketState as RecordState, Versioning,
+                };
+                use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+                use nv_stx_object_io::pipeline::delete::DeleteRequest;
+                let rt = runtime();
+                let md = Arc::new(Outbox::default());
+                let gate = Arc::new(Gate::new(&md));
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let (_c, a) = answered_and_held(&ack, &gate, &rt);
+                let mrt = timed_runtime();
+                let b: BucketId = tid(BUCKET);
+                // harness: the bucket's record (unversioned, Active), as in the DELETE test above
+                {
+                    let sc = MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo).unwrap();
+                    let mut t = mrt
+                        .block_on(md.mem.begin(&sc, TxnOptions::publication(sc.deadline())))
+                        .unwrap();
+                    let mut record =
+                        crate::exec::tests::bed_view::bucket_record(RecordState::Active);
+                    record.versioning = Versioning::Unversioned as i32;
+                    t.put(&BucketRecordKey { bucket: b }, &record).unwrap();
+                    let seed: CommitId = tid(0x67);
+                    mrt.block_on(commit_placed(
+                        t,
+                        MarkerPut::standalone,
+                        PublicationMarker {
+                            commit_id: seed.as_bytes().to_vec(),
+                            outcome: MarkerOutcome::Committed as i32,
+                            bucket_id: b.as_bytes().to_vec(),
+                            key: Vec::new(),
+                            generation: raw(0x67).to_vec(),
+                            expires_after_ns: 0,
+                        },
+                    ))
+                    .unwrap();
+                }
+                // P: the key's current version, the one the DELETE removes
+                let p = a.writer_job(0x63, a.committed_at_ns - 1);
+                publish_job(&*md, mrt.handle(), &p).expect("P commits");
+                let events = || {
+                    md.mem
+                        .rows_of::<nv_stx_metadata::records::outbox::OutboxEvent>()
+                        .len()
+                };
+                let events_before = events();
+                // the reserve: known, with no sealer thread (nothing seals between the two readings)
+                let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+                sealer.reserve().preload(0);
+                sealer.reserve().note(&a.ctx, b);
+                let ns = ns_key(&a.ctx);
+                let before = sealer.reserve().unsealed(ns).expect("harness: known");
+                let key = nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap();
+                let reclaim = Reclaimer::new(Duration::from_secs(60), crate::stamp::tests::ANY);
+                let (deleted, _root, _marker) = delete_commit(
+                    &md.mem,
+                    mrt.handle(),
+                    None,
+                    &reclaim,
+                    &sealer,
+                    [0x5A; 16],
+                    &DeleteRequest {
+                        ctx: &a.ctx,
+                        bucket: b,
+                        key: &key,
+                        generation: p.put.generation,
+                        commit_id: tid(0x65),
+                        handoff_event_id: tid(0x66),
+                        now_ns: 0,
+                        // a node with the built-in index: the DELETE also commits object.version-deleted
+                        removed_event_id: Some(tid(0x68)),
+                        versioning: None,
+                        marker_generation: None,
+                        withdraw: &[],
+                        withdraw_ids: &[],
+                    },
+                )
+                .expect("the DELETE commits");
+                assert_eq!(deleted, p.put.generation);
+                // the independent oracle: the store holds the DELETE's committed outbox events
+                let written = u64::try_from(events() - events_before).unwrap();
+                assert_eq!(
+                    written, 2,
+                    "harness: the DELETE committed its gc.handoff and object.version-deleted"
+                );
+                let after = sealer.reserve().unsealed(ns).expect("still known");
+                assert!(
+                    after >= before + written,
+                    "an indexed DELETE's {written} outbox events moved the reserve reading by only {} before any \
+                     seal (before {before}, after {after})",
+                    after - before
+                );
+                // harness: A's held publication lands before the test ends
+                gate.release();
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+            }
+
+            #[cfg(feature = "bed-config-source")]
             /// S6.20 E3b-3 (review MED-3, no undercount): a committed AbortMultipartUpload's outbox event (its
             /// gc.handoff) moves its namespace's T1 reserve reading up by at least one at once, before any sealer pass
             /// runs (no sealer thread exists here), as a DELETE's. The exec Abort arm's commit and post-commit steps
