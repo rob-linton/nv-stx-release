@@ -124,6 +124,12 @@ pub(crate) trait StreamIo {
             })),
         })
     }
+    /// `true` when this stream's last failed send failed for want of memory (`ENOBUFS`, `ENOMEM`, retried for a bounded
+    /// time first), not because the session is gone: the GET answers a retryable overload instead of a lost transport.
+    /// The default (test doubles): never.
+    fn send_failed_short(&self) -> bool {
+        false
+    }
     /// (D36 (c)) The sequences of the PUT windows this stream has already read and holds for [`StreamIo::recv_event`]:
     /// before `Accepted`, the early windows the session read meanwhile. The default (test doubles) holds none.
     fn held_windows(&self) -> Vec<u32> {

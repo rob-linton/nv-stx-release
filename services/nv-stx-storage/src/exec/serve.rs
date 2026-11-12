@@ -2486,6 +2486,17 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
     failure(status, &NvStxError::builder(c).build())
 }
 
+/// The answer of a GET whose frame could not be sent: a send refused for want of memory and still refused after its
+/// bounded retries ([`StreamIo::send_failed_short`]) is a retryable overload (`DECLINED_OVERLOAD`
+/// `ERR_RESERVE_EXHAUSTED`, the lb's 503 SlowDown when nothing was streamed yet); any other is the lost transport.
+fn send_lost(io: &dyn StreamIo) -> proto::ResponseEnvelope {
+    if io.send_failed_short() {
+        code(RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)
+    } else {
+        code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)
+    }
+}
+
 /// S4.6 (XO ruling, 9 November 2026): with acquire not enabled (`namespace_profiles.writer_lock_acquire`, off by default
 /// until slice 3), an acquire is refused METHOD_UNSUPPORTED `ERR_UNSUPPORTED` (S3 501 NotImplemented) before anything
 /// is read or verified; heartbeat, release, reconcile and break always pass (slice 3: they only reduce a held lock or
@@ -3064,7 +3075,7 @@ impl<S: ExecSource> SessionExec<S> {
                         }
                     } else if !io.send_window(seq, offset, chunk, crc32c) {
                         // sent from the lease's bytes, with no copy (StreamIo::send_window)
-                        return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+                        return send_lost(io);
                     }
                     seq = seq.wrapping_add(1);
                     offset = offset.saturating_add(u64::from(len));
@@ -3076,7 +3087,7 @@ impl<S: ExecSource> SessionExec<S> {
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
         }))) {
-            return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+            return send_lost(io);
         }
         // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its own reads
         if matches!(req.version, VersionSelector::Current) {
@@ -6469,6 +6480,40 @@ mod tests {
         fn max_window(&self) -> usize {
             self.0
         }
+    }
+
+    /// A stream whose every send fails; `.0`: for want of memory (still refused after the retries) or for a lost peer.
+    struct SendFails(bool);
+
+    impl StreamIo for SendFails {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            Err(StreamClosed)
+        }
+        fn send_event(&mut self, _: px::StreamEvent) -> bool {
+            false
+        }
+        fn send_failed_short(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// S6.29 arm B (ENOBUFS under page-cache fragmentation): a GET frame the kernel still refused for want of memory
+    /// after the bounded retries is a retryable overload (DECLINED_OVERLOAD ERR_RESERVE_EXHAUSTED, the lb's 503
+    /// SlowDown), never ERR_TRANSPORT_LOST; a send that failed for a lost peer stays ERR_TRANSPORT_LOST.
+    #[test]
+    fn a_get_send_short_of_memory_is_a_retryable_overload_not_a_lost_transport() {
+        let mut short = SendFails(true);
+        assert!(!short.send_window(0, 0, &[1, 2, 3], 0));
+        assert_eq!(
+            send_lost(&short),
+            code(RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)
+        );
+        let mut lost = SendFails(false);
+        assert!(!lost.send_window(0, 0, &[1, 2, 3], 0));
+        assert_eq!(
+            send_lost(&lost),
+            code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST)
+        );
     }
 
     /// (operator q44 R-E) A stream over a relay pool: the lb's grants are queued, the posts recorded.
