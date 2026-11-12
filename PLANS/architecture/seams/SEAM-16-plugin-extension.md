@@ -331,7 +331,7 @@ Generation semantics owned here (types in SEAM-02 §3.8):
 | `ProviderProfileGeneration` | Change of required provider digests, compatibility/security floor, resource limits or protection/transport profile for a namespace/service role [ARCH] (MVP §6 L486) | Provider-dependent operations, receipts naming the provider |
 | `InstallationGeneration` [PROPOSED name; `ConfigGeneration` type] | Installation pin, configuration, desired state, ceilings, revocation | Bindings under the installation |
 | `LeaseGeneration` (EXT part) | Job lease grant or takeover | Stale worker output and checkpoints [ARCH] (MKT §16 L716) |
-| `RevocationFloor` [PROPOSED] `u64` per `(package, scope)` | Every revoke | Restore and re-enable cannot revive older releases [ARCH] (MVP §14 L999; CONF §14 L567) |
+| `RevocationFloor` [PROPOSED] `u64`, node scope: per package on the node (#1909 4259febd2) | Every revoke (SEAM-17 §3.12's `POST /v1/system/plugin-installations/{installation_id}/revoke`, `system.plugin_installations.revoke`, of an `active` installation): the revoked release's manifest `security_version` + 1, raised to the highest floor already held in its scope and never lowered (a kept manifest with no readable `u32` `security_version` refuses the revoke `DEP_MANIFEST_UNKNOWN_REQUIRED`, nothing written), kept in the revoked `0x8032` `InstallationRecord` as key 7 (SEAM-19 §3.20's `0x8032` row) and copied into that installation's removal record, so the floor survives removal. The scope is a fail-closed union: a floor-carrying record (state `revoked`, or a removal whose prior state is `revoked`) counts when its instance is the new installation's, or when its artifact is still staged under the new release's package name (`services/nv-stx-agent/src/mgmt/installations.rs` `floor_carrying`, `scope_floor` L790-815, the revoke L1941) [PROPOSED] | An installation create of a release in the scope with `security_version` below the floor, or with none readable, is refused (`DEP_ROLLBACK_REFUSED`); equal to the floor is admitted; the revoked digest itself stays refused on every instance (`DEP_ARTIFACT_REVOKED`) (installations.rs L551-564, L529). A revoked current installation never starts at boot and is stopped (`nv_stx_config::provider_run` `runs`/`stops`, L45, L67). Restore and re-enable cannot revive older releases [ARCH] (MVP §14 L999; CONF §14 L567) |
 
 ### 3.4 Package manifest
 
@@ -714,6 +714,15 @@ stateDiagram-v2
 
 [ARCH] Cache eviction cannot free an active executable mapping or an in-flight transfer (DIST §4 L119).
 
+[PROPOSED] As built (S2.2 task 5c, #1908 103face8e): `Staged -> [*]` is SEAM-17's `DELETE
+/v1/system/plugin-packages/staged/{artifact_digest}`. It removes a staged artifact only when nothing references it:
+an installation whose latest `0x8032` record is in any state but `removed` pins the digest (`failed` and `revoked`
+count), an upload of it is `open` or `completing`, a provider session is up from its release (a hosted provider's
+supervisor admitted it, even after its installation is gone), or, for a `core` artifact, it is the running core or
+named by an unsettled core upgrade. Any of these is `409` `EXT_PACKAGE_REFERENCED`, nothing journalled and the tree
+kept. Otherwise one batch journals the `0x8030` payload-version-2 `removed` record and `ext.package.staged_removed`,
+and the tree is removed after it (`services/nv-stx-agent/src/mgmt/package/staged_remove.rs` L18-30, L252).
+
 #### 3.7.2 Installation (system, tenant, node-local)
 
 Installation status distinguishes staged, waiting-for-dependencies, active, failed and removed [ARCH]
@@ -761,6 +770,42 @@ stateDiagram-v2
 | Disable, revoke, remove and drain/cancel are core-authorized and independent of validators, choice callbacks, worker health, stored-settings validity or a present release | [ARCH] (PCFG §3 L79; MKT §9 L324; CPD §4 L169) |
 | Core artifacts never use the plugin-installation routes; core upgrade is its own privileged operation | [ARCH] (ADMIN §1.1 L30; MVP §3 L242) |
 | Package removal/reinstallation retains enrollment and security floors, runtime fencing and the warning-only policy | [ARCH] (MVP §20 L1420) |
+
+[PROPOSED] **As built for system provider installations on the node** (S2.2: tasks 5b, 5c and 5d-a in #1908
+103face8e, 5d-b-1/5d-b in #1931 27f38ecd3, the revoke in #1909 4259febd2, M3 in #1940 9341ef8a0, 5d-b-3 in #1969
+e9839f185; `services/nv-stx-agent/src/mgmt/installations.rs` module doc L1-108). The record's `state` is the
+effective state and the desired state is kept beside it (SEAM-19 §3.20 `0x8032`):
+
+- **Desired vs effective.** `PATCH …/{installation_id}` records the desired state only (`enabled` or `disabled`),
+  in one batch with its audit record. The provider unit follows the journal: an instance runs iff its deciding
+  record (its current installation's latest) is `active` with desired `enabled`, and is stopped when that record is
+  `active` with desired `disabled`, `failed`, `removed` or `revoked` (`crates/nv-stx-config/src/provider_run.rs`
+  L7-20, `runs` L45, `stops` L67). So a disable stops the provider and an enable starts it at the provider set's next
+  reconcile. An enable of a `revoked` installation is `DEP_ARTIFACT_REVOKED`; of a `failed` one `ERR_UNSUPPORTED`
+  (the retry edge is not built) (installations.rs L905-930).
+- **Revoke** (`POST …/{installation_id}/revoke`, body `reason` required, `mode` `drain` (default) or `cancel`): only
+  an `active` installation (desired enabled or disabled) with nothing pending; anything else is `409`
+  `EXT_INSTALLATION_ACTIVE`, nothing journalled. One batch: the `0x8032` version-4 `revoked` record (key 7 the §3.3
+  `RevocationFloor`, key 25 the reason), the operation (`succeeded`) and `ext.installation.revoked`. The mode is held
+  in process only, never on the record, and appears only in the audit details: `drain` sends `nvpv/1` `SHUTDOWN` and
+  waits up to 10 s (`REVOKE_DRAIN_GRACE`, `mgmt/providers.rs` L633) for the session to close, then the helper's
+  Stop; `cancel`, or no mode in process (after a restart), stops at once (providers.rs L11-13).
+- **Removal** (`DELETE …/{installation_id}[?teardown=drain|cancel]`, default `drain`): removable are `failed` or
+  `revoked` with no provider session up from its release, and `active`, desired enabled or disabled, with nothing
+  pending; anything else (`activating`, an install pending, a failed or revoked installation's live provider) is
+  `409` `EXT_INSTALLATION_ACTIVE`, nothing journalled (installations.rs L1570-1600). One batch: the `0x8032`
+  version-3 `removed` record, for a `drain` of a running provider its `plugin_installation` operation (`running`),
+  and `ext.installation.removed`, the request-time event; the `200` follows its `fdatasync`. Then `drain` sends
+  `SHUTDOWN` and waits up to the same 10 s before the Stop, and the operation's terminal rev is `succeeded`, or
+  `failed` with `EXT_PROVIDER_STOP_FORCED` when the provider was stopped without closing its session in time (the
+  grace passed, the send failed, or a re-install cut the drain short); `cancel` stops at once with no operation. The
+  removal record and its audit are never rewritten: the forced stop is recorded in the operation only
+  (`finish_removal`, L1330-1341; XO ruling R1 on #1969, 12 November 2026). The release directory and active link
+  are kept (`state_reason` `release_kept_reclaim_pending`).
+- **A re-install preempts a pending drain.** Before a create journals anything, a revoke or removal drain pending on
+  the instance skips the rest of its grace and its Stop is queued at once, bound to that record's seq; the create
+  waits at most 5 s (`PREEMPT_WAIT`, providers.rs L636) for the Stop to execute, and if it was refused or did not
+  finish it is refused `EXT_REVOKE_STOP_PENDING`, nothing journalled (installations.rs L369-383, INV-EXT-13).
 
 #### 3.7.3 Bucket binding
 
@@ -1301,6 +1346,7 @@ message HookResult {
     PrePublish prepublish = 3;        // bounded checks + proposed custom metadata (namespaced)
     ProposedResult proposed = 4;      // job/derived output: staged result references
     Ack ack = 5;                      // observers and notifications
+    nvstx.mgmt.v1.ConfigCallbackResponse config_callback = 6;  // config.validate / config.options (§3.22.5; #1933)
     WorkerError error = 15;           // typed author error; never success
   }
 }
@@ -2189,6 +2235,15 @@ Dispatch header, carried by `DISPATCH` and `REQUEST` [PROPOSED; field set aligne
 | `body_total` | u64 | Total body length in bytes; equals the length of `body` unless `BODY_FOLLOWS` is set; above the family's `body_bound` (§3.19.2) the receiver answers kind `limit_exceeded` (`ERR_LIMIT_EXCEEDED`) and `CANCEL`s the stream without granting credit. `DISPATCH_RESULT` and `RESPONSE` carry the same field |
 | `body` | bytes ≤ `max_body` | Encoded per the family's `body_encoding` in `ext-contract-families.v1.json` (`protobuf` \| `cbor-deterministic`): SEAM-24 `nv-stx.recovery.v1` uses protobuf, SEAM-26 `nv-stx.platform.*.v1` deterministic CBOR; empty when `BODY_FOLLOWS` is set. Control messages and this header are protobuf (as `nvwk/1`, §3.12.1); bulk object bytes move in SEAM-09 typed buffers, never in bodies or `DATA` frames. **One named exception** (1.0, WP-D2-03 task 3; XO ruling (A) of 9 November 2026, owner nv-stx6's conditions): the development gate family `nv-stx.dev-gate.v1` minor 3, method `0x0002` (`put.inspect`, M1 bounded inspection), carries exactly one window in its `DISPATCH` body (`dev-gate.proto` `InspectRequest`): a whole PUT's first window at offset 0, or a 0-byte PUT's one empty window at its `StreamEnd`. Its length is ≤ min(granted window, `max_body`, 65 536) and is checked on both sides, with the window's `len` and SHA-256 travelling with it; anything over the bound is refused, never truncated, and the receiver refuses a digest that is not the window's. Every other method of the family refuses a body carrying a field it does not define, and a dispatcher without `put.inspect` fails closed, so window bytes ride no other method or family. Local development only (storage's bed feature `dev-gate`), never isolation or performance evidence; the worker leg stays §3.12 `nvwk/1` `INVOKE` + `StreamWindow` + `DATA` (≤ 64 KiB, `END_STREAM` last). No other family or method may carry object bytes |
 
+[PROPOSED] `nv-stx.dev-gate.v1` minor 5 (WP-D2-05, #1763 2833d3c07; development only, storage's bed feature
+`dev-gate`): the acknowledging `object.committed` reply may carry one derived output, which storage publishes
+through its `PublicationSink`. The request's tag 6 `output_allowed` is decoded only at minor ≥ 5; below it tag 6 is an
+unknown field and refused, as older minors refuse later fields. The minor that bounds the channel is the provider's
+offered one, because `HELLO_ACK` names no host minor, so a provider offering minor 4 or lower is never asked for an
+output, and an output it sends anyway, an output the request did not allow, or one out of bounds is
+`EXT_PROVIDER_UNAVAILABLE`, with nothing published (`nv-stx-extension-api` `provider_channel/dev_gate.rs` L24-32,
+L417-422, `decode_committed_reply`; `providers/dev-gate/src/lib.rs` L202).
+
 | Rule | Tag |
 |---|---|
 | Stream methods send `DISPATCH_ITEM` frames of ≤ 256 items under the credit window, end with `DISPATCH_RESULT`, and stop on `CANCEL` or `DRAIN` | [PROPOSED] (SEAM-26 §3.15) |
@@ -2707,6 +2762,31 @@ the card, spawn failure, crash, budget kill or deadline); the route surfaces it 
 with `detail_code = MGT_VALIDATION_UNAVAILABLE` (SEAM-17 §3.8), never as an accepted value. The preview worker runs
 in the storage extension host, or in the CP-023 process when the card has no data service, never in the agent; with
 neither present the route reports pending validation (SEAM-19 OD-DEP-17; ADMIN §1.1 L40).
+
+[PROPOSED] **As built** (WP-D2-02 task 3, #1933 73fb8b65f): the worker and broker halves only.
+- **Codes and wire.** Callback codes `config.validate` `0x0100` and `config.options` `0x0101`
+  (`nv-stx-extension-api` `hooks::callbacks`, `hooks.rs` L328-334), outside the hook catalogue. The broker sends
+  SEAM-17 §3.16.7's `ConfigCallbackRequest` in `INVOKE` as `HookInput.config_callback` (field 6,
+  `schemas/rpc/ext-worker/v1/worker.proto` L160) with `InvocationContext.hook` = the callback code, and the worker
+  answers `HookResult.config_callback` (field 6, `hook.proto` L24), never a decision, grant or receipt. No new frame
+  type.
+- **SDK.** `#[callback("config.options")] fn f(q: &OptionsQuery) -> Result<OptionsPage, Reason>` (`Choice`
+  value/label, optional unavailable reason) and `#[callback("config.validate")] fn f(q: &ValidateQuery) ->
+  Result<ValidateVerdict, Reason>` (`Valid`, or `Invalid` with findings), collected by `plugin!` like hooks; any other
+  name is a compile error. The callback gets the query alone, no host handle (INV-EXT-47)
+  (`nv-stx-plugin-sdk-macros` `lib.rs` L139-146).
+- **Interim bounds** [DESIGN], checked by the SDK before sending and again by the broker
+  (`nv-stx-plugin-sdk` `options.rs` L37-48, `validate.rs` L35-41; `nv-stx-extension` `rpc/callback.rs`): a page holds at
+  most `page_size` ≤ 200 choices; value and label 1-256 bytes, unavailable reason ≤ 256 bytes, all without control
+  characters; cursor ≤ 512 bytes of printable ASCII; the page's strings plus 16 bytes per choice ≤ 60 KiB. An
+  invalid verdict names 1-64 findings: field ID 1-128 bytes, code 1-64 bytes of `[A-Za-z0-9_.-]`, message 1-256
+  bytes, `(field_id, code)` distinct. The broker's wall time per callback is at most 2 s (`CALLBACK_WALL_TIME`,
+  `rpc/callback.rs` L45).
+- **Fail closed.** The broker accepts only a page within the bounds, or `VERDICT_VALID` with no finding, or
+  `VERDICT_INVALID` with in-bounds findings; anything else (no or unknown verdict, valid with findings, an author
+  error, another result kind, a timeout, a crash) is `EXT_HOOK_ERROR` (`ExtError::HookError`), never an empty list
+  or "valid". `EXT_CONFIG_CALLBACK_UNAVAILABLE` is not registered, and no management route calls a callback on main
+  yet; `nv-stx-plugin dev --callback config.options|config.validate` drives one locally (development only).
 
 #### 3.22.6 Descriptor admission lint (SEAM-17 lint run as V9)
 
@@ -3409,6 +3489,10 @@ retry win and this table follows it (SEAM-20 §3.4 registry rules).
 | `EXT_BACKPRESSURE` | Binding backlog over bound under `throttle-source` | `backoff` | `overloaded` | `503 SlowDown` (SEAM-21) |
 | `EXT_RPC_VERSION_UNSUPPORTED` | No common worker RPC version | `no` | `runtime_abi_incompatible` | - |
 | `EXT_MODE_EPOCH_STALE` / `EXT_DEV_MODE_REQUIRED` | Development artifact or session from an old `development_epoch` / outside development mode | `no` | `fenced` / `state_conflict` | - |
+| `EXT_PACKAGE_REFERENCED` | A staged-artifact DELETE while an installation, an open upload, a provider session or (core) the running core or an unsettled upgrade references the digest (§3.7.1); `ext.v1.toml` ordinal 12 (`0x1000000c`), effect `none`, HTTP 409 (#1908 103face8e) [PROPOSED] | `no` | `state_conflict` | - |
+| `EXT_INSTALLATION_ACTIVE` | An installation DELETE or revoke of an installation not in a removable or revocable state (§3.7.2 "As built": `activating`, an install pending, a failed or revoked installation's live provider; for the revoke anything but `active`); ordinal 13 (`0x1000000d`), effect `none`, HTTP 409 (#1908; narrowed by #1969, which made an `active` installation removable) [PROPOSED] | `after_change` | `state_conflict` | - |
+| `EXT_REVOKE_STOP_PENDING` | An installation create for an instance whose pending revoke or removal drain could not first get its provider stopped within 5 s (§3.7.2 "As built"); nothing journalled; ordinal 16 (`0x10000010`), effect `none`, HTTP 409 (#1940 9341ef8a0) [PROPOSED] | `backoff` | `state_conflict` | - |
+| `EXT_PROVIDER_STOP_FORCED` | The terminal result of a removal `drain` operation whose provider did not close its session within the grace and was stopped (§3.7.2 "As built"); carried in the operation's terminal rev, never in the removal record; ordinal 17 (`0x10000011`), effect `committed` (#1969 e9839f185) [PROPOSED] | `no` | `deadline_exceeded` | - |
 
 Generic artifact verification failures (layout, manifest schema, digests, target, ABI, dependencies, signature,
 provenance, revocation, anti-rollback, development-only, source-only content) are reported with SEAM-19's `DEP_*`

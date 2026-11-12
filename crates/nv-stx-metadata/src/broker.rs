@@ -1,19 +1,22 @@
 //! SEAM-03 OD-MD-09: the broker protocol v1 on `storage.broker.local` (SEAM-12 listener 0x0026), the local channel by
 //! which nv-stx-agent's management host reaches the CP-019 broker in nv-stx-storage (never `nvrpc/1`, SEAM-08
-//! OD-RPC-18 (b)). v1 carries one read-only operation, the §3.11 search with a `KeyPrefix` filter over one bucket
-//! (`POST /v1/search`, S4.2 slice c).
+//! OD-RPC-18 (b)). v1 carries two read-only operations: the §3.11 search with a `KeyPrefix` filter over one bucket
+//! (`POST /v1/search`, S4.2 slice c), and the status of one bucket's typed indexes, by bucket ID (ADMIN
+//! `GET B/metadata-indexes`, S4.2 slice g).
 //!
 //! - **Frame:** an 8-byte header, `b"NVMB"` and the body length as a big-endian `u32`, then the prost body. The header
 //!   is checked against the direction's bound ([`REQUEST_MAX`], [`ANSWER_MAX`]) before any body byte is read or
 //!   allocated. One request is in flight per connection.
 //! - **Request:** the session-verified principal, the namespace the caller selected (a selection, never authority:
 //!   CP-019 admits it only through that principal's `Active` membership, INV-MD-02), an optional 32-byte trace and the
-//!   search. A request never carries a role: the broker takes the peer's role from the socket (`SO_PEERCRED`).
-//! - **Answer:** one page, or one registered refusal code. A page carries a count exactly when the request set
-//!   `want_count`, and one facet per requested field in the request's order ([`check_answer_for`]); both are over the
-//!   hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29) in the whole query, on every page. A search with an index filter (S4.2 (d)
-//!   `content_type`, S4.2 (h) `size_range`, never both) is answered through that built-in index, and its page carries
-//!   the index watermark.
+//!   operation (exactly one). A request never carries a role: the broker takes the peer's role from the socket
+//!   (`SO_PEERCRED`).
+//! - **Answer:** one page (a search), one index list (a list of indexes), or one registered refusal code;
+//!   [`decode_answer_for`] also refuses an answer of the other operation's kind. A page carries a count exactly when
+//!   the request set `want_count`, and one facet per requested field in the request's order ([`check_answer_for`]);
+//!   both are over the hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29) in the whole query, on every page. A
+//!   search with an index filter (S4.2 (d) `content_type`, S4.2 (h) `size_range`, never both) is answered through that
+//!   built-in index, and its page carries the index watermark.
 //!
 //! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
 //! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
@@ -24,7 +27,7 @@ use core::num::NonZeroU16;
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::BucketName;
 use prost::Message;
 
@@ -45,6 +48,12 @@ pub const KEY_PREFIX_MAX: usize = 1024;
 pub const CURSOR_MAX: usize = 4096;
 /// The longest stored ETag (§3.6.11 R3).
 pub const ETAG_MAX: usize = 64;
+/// The most indexes one index list answers.
+pub const INDEXES_MAX: usize = 64;
+/// The longest index field name.
+pub const INDEX_FIELD_MAX: usize = 64;
+/// The name of the built-in `content_type` index's field (IndexDefinition `field_id` 1, SystemField `content_type`).
+pub const INDEX_FIELD_CONTENT_TYPE: &str = "content_type";
 /// The most facet fields one search may ask for, and one page may answer (SEAM-03 §3.11: at most 4).
 pub const FACETS_MAX: usize = 4;
 /// The longest facet field name.
@@ -133,6 +142,38 @@ impl core::fmt::Debug for BrokerRequest {
 pub enum BrokerOp {
     /// SEAM-03 §3.11 search, `KeyPrefix` over one bucket.
     Search(SearchKeyPrefix),
+    /// The status of one bucket's typed indexes (§3.11 index state and watermark, INV-MD-28).
+    ListIndexes(ListIndexes),
+}
+
+/// The typed indexes of one bucket, by ID (ADMIN `B/metadata-indexes`): what each is, its state and its watermark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListIndexes {
+    /// The bucket, by ID, resolved under the admitted namespace (a bucket of another namespace is not there).
+    pub bucket: BucketId,
+}
+
+/// The status of one typed index of a bucket (its IndexDefinition `0x51`, never its entries).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexStatus {
+    /// The indexed field, by name (1..=64 bytes; the built-in index is [`INDEX_FIELD_CONTENT_TYPE`]).
+    pub field: String,
+    /// Building, Ready, Failed or Dropping; a search through it is answered only when Ready.
+    pub state: crate::records::index::IndexState,
+    /// The definition's generation (≥ 1); a rebuild advances it.
+    pub definition_generation: core::num::NonZeroU64,
+    /// Whether the publication transaction writes its entries (false: an outbox consumer does).
+    pub required: bool,
+    /// Where the index is complete up to: always present when Ready, optional otherwise.
+    pub watermark: Option<Watermark>,
+}
+
+/// One bucket's typed indexes, in field order; empty when the bucket has none (the namespace has the built-in index
+/// switched off, or no definition was written yet).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IndexList {
+    /// At most [`INDEXES_MAX`], no field twice.
+    pub indexes: Vec<IndexStatus>,
 }
 
 /// A §3.11 search with one `KeyPrefix` filter over one named bucket, newest page first in key order.
@@ -293,6 +334,8 @@ pub struct SearchPage {
 pub enum BrokerAnswer {
     /// The search page.
     Page(SearchPage),
+    /// The index list of a [`BrokerOp::ListIndexes`].
+    Indexes(IndexList),
     /// A registered refusal (SEAM-20 code).
     Refused(ErrorCode),
 }
@@ -312,6 +355,15 @@ pub mod pb {
         pub trace: Vec<u8>,
         #[prost(message, optional, tag = "10")]
         pub search: Option<SearchKeyPrefix>,
+        #[prost(message, optional, tag = "11")]
+        pub list_indexes: Option<ListIndexes>,
+    }
+
+    /// `ListIndexes`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ListIndexes {
+        #[prost(bytes = "vec", tag = "1")]
+        pub bucket_id: Vec<u8>,
     }
 
     /// `SearchKeyPrefix`.
@@ -351,6 +403,30 @@ pub mod pb {
         pub page: Option<SearchPage>,
         #[prost(uint32, tag = "2")]
         pub refused: u32,
+        #[prost(message, optional, tag = "3")]
+        pub indexes: Option<IndexList>,
+    }
+
+    /// `IndexList`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct IndexList {
+        #[prost(message, repeated, tag = "1")]
+        pub indexes: Vec<IndexStatus>,
+    }
+
+    /// `IndexStatus`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct IndexStatus {
+        #[prost(string, tag = "1")]
+        pub field: String,
+        #[prost(uint32, tag = "2")]
+        pub state: u32,
+        #[prost(uint64, tag = "3")]
+        pub definition_generation: u64,
+        #[prost(bool, tag = "4")]
+        pub required: bool,
+        #[prost(message, optional, tag = "5")]
+        pub watermark: Option<IndexWatermark>,
     }
 
     /// `SearchPage`.
@@ -526,15 +602,76 @@ fn check_page(p: &SearchPage) -> Result<(), BrokerReject> {
     Ok(())
 }
 
-/// Whether answer `a` fits the search `s` it answers: an index watermark exactly when `s` names an index filter (a
-/// `content_type` or a `size_range`), a count exactly when `s.want_count`, and one facet per requested field, in the request's order. A
-/// refusal always fits.
+/// An index list's own bounds: at most 64 indexes, each field 1..=64 bytes and named once, a watermark in bounds and
+/// present whenever the index is Ready.
+fn check_index_list(l: &IndexList) -> Result<(), BrokerReject> {
+    if l.indexes.len() > INDEXES_MAX {
+        return Err(reject("more than 64 indexes"));
+    }
+    for (i, s) in l.indexes.iter().enumerate() {
+        if s.field.is_empty() || s.field.len() > INDEX_FIELD_MAX {
+            return Err(reject("index field is not 1..=64 bytes"));
+        }
+        if l.indexes.iter().take(i).any(|o| o.field == s.field) {
+            return Err(reject("index field named twice"));
+        }
+        // SEAM-03 INV-MD-28: a Ready index always says what it is complete up to
+        match &s.watermark {
+            Some(w) => check_watermark(w)?,
+            None if s.state == crate::records::index::IndexState::Ready => {
+                return Err(reject("a ready index without a watermark"));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether answer `a` is of the kind `op` asks for and fits it: for a search, a page that fits it
+/// ([`check_answer_for`]); for a list of indexes, an index list. A refusal always fits.
 ///
 /// # Errors
-/// A [`BrokerReject`] for a page that does not fit the request.
+/// A [`BrokerReject`] for an answer of the other operation's kind, or a page that does not fit the search.
+pub fn check_answer_op(op: &BrokerOp, a: &BrokerAnswer) -> Result<(), BrokerReject> {
+    match (op, a) {
+        (BrokerOp::Search(s), _) => check_answer_for(s, a),
+        (BrokerOp::ListIndexes(_), BrokerAnswer::Refused(_) | BrokerAnswer::Indexes(_)) => Ok(()),
+        (BrokerOp::ListIndexes(_), BrokerAnswer::Page(_)) => Err(reject(
+            "the answer is not of the requested operation's kind",
+        )),
+    }
+}
+
+/// [`decode_answer`], then [`check_answer_op`] for the operation it answers.
+///
+/// # Errors
+/// A [`BrokerReject`] for anything but one well-formed answer to `op`.
+pub fn decode_answer_for_op(bytes: &[u8], op: &BrokerOp) -> Result<BrokerAnswer, BrokerReject> {
+    let a = decode_answer(bytes)?;
+    check_answer_op(op, &a)?;
+    Ok(a)
+}
+
+fn bucket_of(name: &[u8]) -> Result<BucketName, BrokerReject> {
+    let name = core::str::from_utf8(name).map_err(|_| reject("bucket_name is not UTF-8"))?;
+    BucketName::new(name).map_err(|_| reject("bucket_name is not a bucket name"))
+}
+
+/// Whether answer `a` fits the search `s` it answers: a page (an index list never answers a search), an index
+/// watermark exactly when `s` names an index filter (a `content_type` or a `size_range`), a count exactly when
+/// `s.want_count`, and one facet per requested field, in the request's order. A refusal always fits.
+///
+/// # Errors
+/// A [`BrokerReject`] for an index list, or a page that does not fit the request.
 pub fn check_answer_for(s: &SearchKeyPrefix, a: &BrokerAnswer) -> Result<(), BrokerReject> {
-    let BrokerAnswer::Page(p) = a else {
-        return Ok(());
+    let p = match a {
+        BrokerAnswer::Page(p) => p,
+        BrokerAnswer::Refused(_) => return Ok(()),
+        BrokerAnswer::Indexes(_) => {
+            return Err(reject(
+                "the answer is not of the requested operation's kind",
+            ));
+        }
     };
     // SEAM-03 INV-MD-28: an indexed page always says what it reflects; a prefix page never claims an index
     if p.watermark.is_some() != (s.content_type.is_some() || s.size_range.is_some()) {
@@ -568,30 +705,42 @@ pub fn decode_answer_for(bytes: &[u8], s: &SearchKeyPrefix) -> Result<BrokerAnsw
 /// # Errors
 /// A [`BrokerReject`] for a request a reader would refuse.
 pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
-    let BrokerOp::Search(s) = &r.op;
-    check_search(s)?;
+    let (search, list_indexes) = match &r.op {
+        BrokerOp::Search(s) => {
+            check_search(s)?;
+            let w = pb::SearchKeyPrefix {
+                bucket_name: s.bucket.as_str().as_bytes().to_vec(),
+                key_prefix: s.key_prefix.clone(),
+                page_size: u32::from(s.page_size.get()),
+                cursor: s.cursor.clone().unwrap_or_default(),
+                content_type: s
+                    .content_type
+                    .as_ref()
+                    .map(|c| c.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                want_count: s.want_count,
+                facets: s.facets.clone(),
+                size_range: s.size_range.map(|r| pb::SizeRange {
+                    min: r.min,
+                    max: r.max,
+                }),
+            };
+            (Some(w), None)
+        }
+        BrokerOp::ListIndexes(l) => (
+            None,
+            Some(pb::ListIndexes {
+                bucket_id: l.bucket.as_bytes().to_vec(),
+            }),
+        ),
+    };
     let w = pb::BrokerRequest {
         principal: r.principal.as_bytes().to_vec(),
         tenant: r.scope.tenant.as_bytes().to_vec(),
         namespace: r.scope.namespace.as_bytes().to_vec(),
         trace: r.trace.map(|t| t.to_vec()).unwrap_or_default(),
-        search: Some(pb::SearchKeyPrefix {
-            bucket_name: s.bucket.as_str().as_bytes().to_vec(),
-            key_prefix: s.key_prefix.clone(),
-            page_size: u32::from(s.page_size.get()),
-            cursor: s.cursor.clone().unwrap_or_default(),
-            content_type: s
-                .content_type
-                .as_ref()
-                .map(|c| c.as_bytes().to_vec())
-                .unwrap_or_default(),
-            want_count: s.want_count,
-            facets: s.facets.clone(),
-            size_range: s.size_range.map(|r| pb::SizeRange {
-                min: r.min,
-                max: r.max,
-            }),
-        }),
+        search,
+        list_indexes,
     };
     let bytes = w.encode_to_vec();
     if bytes.len() > REQUEST_MAX as usize {
@@ -635,10 +784,27 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
         }
         _ => return Err(reject("trace is not 32 bytes")),
     };
-    let s = w.search.ok_or_else(|| reject("no operation"))?;
-    let name =
-        core::str::from_utf8(&s.bucket_name).map_err(|_| reject("bucket_name is not UTF-8"))?;
-    let bucket = BucketName::new(name).map_err(|_| reject("bucket_name is not a bucket name"))?;
+    // SEAM-03 INV-MD-34: exactly one operation, never a guess between two
+    let s = match (w.search, w.list_indexes) {
+        (Some(s), None) => s,
+        (None, Some(l)) => {
+            return Ok(BrokerRequest {
+                principal,
+                scope,
+                trace,
+                op: BrokerOp::ListIndexes(ListIndexes {
+                    bucket: id(
+                        &l.bucket_id,
+                        BucketId::from_bytes,
+                        "bucket_id is not a 16-byte non-zero id",
+                    )?,
+                }),
+            });
+        }
+        (None, None) => return Err(reject("no operation")),
+        (Some(_), Some(_)) => return Err(reject("more than one operation")),
+    };
+    let bucket = bucket_of(&s.bucket_name)?;
     let page_size = u16::try_from(s.page_size)
         .ok()
         .and_then(NonZeroU16::new)
@@ -723,11 +889,36 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                         .collect(),
                 }),
                 refused: 0,
+                indexes: None,
+            }
+        }
+        BrokerAnswer::Indexes(l) => {
+            check_index_list(l)?;
+            pb::BrokerAnswer {
+                page: None,
+                refused: 0,
+                indexes: Some(pb::IndexList {
+                    indexes: l
+                        .indexes
+                        .iter()
+                        .map(|s| pb::IndexStatus {
+                            field: s.field.clone(),
+                            state: s.state as u32,
+                            definition_generation: s.definition_generation.get(),
+                            required: s.required,
+                            watermark: s.watermark.as_ref().map(|w| pb::IndexWatermark {
+                                snapshot_ts: w.snapshot_ts,
+                                frontier: w.frontier.clone(),
+                            }),
+                        })
+                        .collect(),
+                }),
             }
         }
         BrokerAnswer::Refused(c) => pb::BrokerAnswer {
             page: None,
             refused: c.get(),
+            indexes: None,
         },
     };
     let bytes = w.encode_to_vec();
@@ -737,7 +928,7 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
     Ok(bytes)
 }
 
-/// Decodes an answer: exactly one of a page or a registered refusal code.
+/// Decodes an answer: exactly one of a page, an index list or a registered refusal code.
 ///
 /// # Errors
 /// A [`BrokerReject`] for anything else.
@@ -746,8 +937,8 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
         return Err(reject("answer over its bound"));
     }
     let w = pb::BrokerAnswer::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
-    match (w.page, w.refused) {
-        (Some(p), 0) => {
+    match (w.page, w.indexes, w.refused) {
+        (Some(p), None, 0) => {
             let page = SearchPage {
                 hits: p
                     .hits
@@ -788,10 +979,38 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
             check_page(&page)?;
             Ok(BrokerAnswer::Page(page))
         }
-        (None, c) if c != 0 => ErrorCode::from_wire(c)
+        (None, Some(l), 0) => {
+            // bounded before any entry is converted
+            if l.indexes.len() > INDEXES_MAX {
+                return Err(reject("more than 64 indexes"));
+            }
+            let indexes = l
+                .indexes
+                .into_iter()
+                .map(|s| {
+                    Ok(IndexStatus {
+                        field: s.field,
+                        // SEAM-03 INV-MD-38: a state code is a listed one, never read as a default
+                        state: crate::records::index::IndexState::from_code(s.state)
+                            .ok_or_else(|| reject("index state is not a listed state"))?,
+                        definition_generation: core::num::NonZeroU64::new(s.definition_generation)
+                            .ok_or_else(|| reject("definition_generation is 0"))?,
+                        required: s.required,
+                        watermark: s.watermark.map(|w| Watermark {
+                            snapshot_ts: w.snapshot_ts,
+                            frontier: w.frontier,
+                        }),
+                    })
+                })
+                .collect::<Result<Vec<_>, BrokerReject>>()?;
+            let list = IndexList { indexes };
+            check_index_list(&list)?;
+            Ok(BrokerAnswer::Indexes(list))
+        }
+        (None, None, c) if c != 0 => ErrorCode::from_wire(c)
             .map(BrokerAnswer::Refused)
             .ok_or_else(|| reject("refused is not a registered code")),
-        _ => Err(reject("not exactly one of page and refused")),
+        _ => Err(reject("not exactly one of page, indexes and refused")),
     }
 }
 

@@ -65,6 +65,17 @@ mod node_mode;
 // pool rows are the bed's registration source, the signed catalog's (P7b, loaded at start) the product's
 #[cfg(feature = "provider-cp-014")]
 mod pools;
+// S6.27: the per-drive submission workers (SEAM-04 OD-PF-05, per device) and the node's pool routing: the GET host's
+// store over every open pool, which the exec server's data path writes and reads through
+#[cfg(feature = "provider-cp-014")]
+#[cfg_attr(
+    not(feature = "data-path"),
+    allow(
+        dead_code,
+        reason = "the GET host and the exec server that use it are data-path only"
+    )
+)]
+mod drives;
 // D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
 // session passes it from E4, the production session peer arrives with D9-4, and an admitted Dispatch has no engine
 // yet; unit-tested here

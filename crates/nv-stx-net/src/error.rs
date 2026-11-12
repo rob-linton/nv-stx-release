@@ -79,6 +79,19 @@ pub enum EgressDenial {
     PrivateByName,
 }
 
+impl EgressDenial {
+    /// The reason's name, for the one log line a refusal writes (S4.22 S2b-2: grant identity and reason only).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EgressDenial::Expired => "expired",
+            EgressDenial::Mismatch => "mismatch",
+            EgressDenial::Unresolved => "unresolved",
+            EgressDenial::Forbidden => "forbidden",
+            EgressDenial::PrivateByName => "private_by_name",
+        }
+    }
+}
+
 impl NetError {
     /// The registered SEAM-20 code.
     pub fn code(self) -> ErrorCode {

@@ -76,6 +76,10 @@
 //!
 //! A recorded job (`created` or `failed`) writes its C1 `con.job.created` record (SEAM-17 audit code 61, nv-stx3's
 //! ruling of 9 November 2026) in the batch with the job and its rollout, so an unknown outcome reconciles by request ID.
+//!
+//! WP-D1-02 task 8: the create is split so a profile deployment ([`super::profile`]) builds each step's `install` job
+//! with exactly these checks: [`prepare`] (shapes, rights, then every rule after the replay, nothing recorded) and
+//! [`records`] (the job, its rollout and its C1 record, for the caller's batch).
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -847,8 +851,168 @@ pub(super) async fn create(
         .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
 
+/// Whether `a` is an artifact digest's text form, `sha256:` and 64 lowercase hex digits.
+pub(crate) fn artifact_text_ok(a: &str) -> bool {
+    a.strip_prefix("sha256:").is_some_and(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// A create refused with nothing recorded: its code, and for a 422 `MGT_FIELD_INVALID` the one field it names (field,
+/// pointer, constraint).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) code: ErrorCode,
+    field: Option<(&'static str, &'static str, &'static str)>,
+}
+
+impl Refusal {
+    const fn of(code: ErrorCode) -> Self {
+        Self { code, field: None }
+    }
+
+    const fn field(field: &'static str, pointer: &'static str, constraint: &'static str) -> Self {
+        Self {
+            code: mgt::MGT_FIELD_INVALID,
+            field: Some((field, pointer, constraint)),
+        }
+    }
+
+    /// The problem the refusal answers.
+    pub(crate) fn answer(&self) -> Answer {
+        match self.field {
+            Some((field, pointer, constraint)) => {
+                super::field_invalid(field, pointer.to_owned(), constraint)
+            }
+            None => Answer::Problem(self.code, None),
+        }
+    }
+}
+
+/// A create checked against every rule after the replay and built, ready to record in one batch ([`records`]): the
+/// job, its card's rollout, and rule 2's refusal when the job is recorded `failed`.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    pub(crate) job: DeploymentJob,
+    rollout: DeviceRollout,
+    /// Rule 2's code: the job and its rollout are recorded `failed` with it.
+    pub(crate) refused: Option<ErrorCode>,
+    dj_id: DeploymentJobId,
+    actor: PrincipalId,
+}
+
+/// The create's body parsed and its shapes checked (the artifact digest, each device a canonical `nd_…`, at least one
+/// target), before anything is read: `ERR_MALFORMED_MESSAGE` otherwise.
+fn checked(body: &[u8]) -> Result<CreateBody, ErrorCode> {
+    let req = parse::<CreateBody>(body).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    if !artifact_text_ok(&req.artifact)
+        || req
+            .targets
+            .devices
+            .iter()
+            .any(|d| !NodeId::parse_text(d).is_ok_and(|n| n.to_text() == *d))
+    {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    let targets = &req.targets;
+    if targets.devices.is_empty() && targets.groups.is_empty() && targets.roles.is_empty() {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    Ok(req)
+}
+
+/// Rule 1's administrator half: `principal` holds `console:jobs.run` now (`AUZ_DENIED`, or
+/// `AUZ_DEPENDENCY_UNAVAILABLE` when its role cannot be read).
+pub(crate) fn rights(c: &Console, principal: &str) -> Result<(), ErrorCode> {
+    let need = actions::required("POST", DEPLOYMENT_JOBS_PATH);
+    match PrincipalId::parse_text(principal).map(|p| c.store.admin_role(p)) {
+        Ok(Ok(Some(role))) if actions::holds(role, need) => Ok(()),
+        Ok(Err(_)) => Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        _ => Err(auz::AUZ_DENIED),
+    }
+}
+
+/// The job `principal` created under `key`, if any (SEAM-20 INV-ERR-14): `Ok(Some(dj))` when its body was the one
+/// whose SHA-256 is `request_sha`, `ERR_IDEMPOTENCY_KEY_REUSED` for another body.
+pub(crate) fn replayed(
+    e: &Enrollment,
+    principal: &str,
+    key: &str,
+    request_sha: &str,
+) -> Result<Option<String>, ErrorCode> {
+    match e
+        .jobs
+        .iter()
+        .find(|j| j.created_by == principal && j.idempotency_key == key)
+    {
+        Some(j) if j.request_sha256 == request_sha => Ok(Some(j.id.clone())),
+        Some(_) => Err(err::ERR_IDEMPOTENCY_KEY_REUSED),
+        None => Ok(None),
+    }
+}
+
+/// The job `POST S/deployment-jobs` would record for `body` by `principal` under `key`, nothing recorded: the body's
+/// shapes, the administrator's rights, then every rule after the replay ([`build`]). WP-D1-02 task 8: a profile
+/// deployment's install jobs are built here, so each meets exactly an ordinary create's checks.
+///
+/// # Errors
+/// The refusal an ordinary create would answer with nothing recorded.
+pub(crate) fn prepare(
+    c: &Console,
+    principal: &str,
+    key: &str,
+    body: &[u8],
+) -> Result<Prepared, Refusal> {
+    let req = checked(body).map_err(Refusal::of)?;
+    rights(c, principal).map_err(Refusal::of)?;
+    build(c, principal, key, &req, hex(digest(&SHA256, body).as_ref()))
+}
+
+/// The batch that records `p` (a job's create): its job, its rollout and its C1 `con.job.created` record by
+/// `principal` in its console `session` (`None`: created for a profile deployment's step, by its sequencer). At most
+/// [`MAX_JOBS`] jobs (`ERR_LIMIT_EXCEEDED`).
+pub(crate) fn records(
+    e: &Enrollment,
+    c: &Console,
+    p: &Prepared,
+    session: Option<[u8; 16]>,
+) -> Result<Vec<Rec>, ErrorCode> {
+    if e.jobs.len() >= MAX_JOBS {
+        return Err(err::ERR_LIMIT_EXCEEDED);
+    }
+    // con.job.created (audit code 61), recorded `created` or `failed` (then denied with the artifact's code); target the
+    // console, details the job, its kind (1 stage) and its card count
+    let record = audit::record(
+        e,
+        c.store.console_id_bytes(),
+        p.job.created_unix_ms,
+        &audit::Draft {
+            kind: CON_JOB_CREATED,
+            action: audit::ACTION_DEPLOYMENT_JOBS_CREATE,
+            who: audit::Who::Admin {
+                principal: *p.actor.as_bytes(),
+                session,
+            },
+            what: audit::What::Console,
+            refused: p.refused,
+            details: Some(Details::ConJobCreated(ConJobCreated {
+                job_id: p.dj_id.as_bytes().to_vec(),
+                // SEAM-18 INV-TEL-43: the record names the operation the job runs
+                job_kind: job_kind(&p.job.action),
+                device_count: u32::try_from(p.job.targets.len()).map_err(|_| err::ERR_INTERNAL)?,
+            })),
+        },
+    )?;
+    Ok(vec![
+        Rec::Job(p.job.clone()),
+        Rec::Rollout(p.rollout.clone()),
+        record,
+    ])
+}
+
 /// The create's body; `session` is the administrator's console session, the `con.job.created` actor's `session_id`.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn create_blocking(
     c: &Console,
     principal: &str,
@@ -856,48 +1020,67 @@ pub(crate) fn create_blocking(
     key: &str,
     body: &[u8],
 ) -> Answer {
-    let Some(req) = parse::<CreateBody>(body) else {
-        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    let req = match checked(body) {
+        Ok(r) => r,
+        Err(code) => return Answer::Problem(code, None),
     };
-    let artifact_ok = req.artifact.strip_prefix("sha256:").is_some_and(|h| {
-        h.len() == 64
-            && h.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    });
-    if !artifact_ok
-        || req
-            .targets
-            .devices
-            .iter()
-            .any(|d| !NodeId::parse_text(d).is_ok_and(|n| n.to_text() == *d))
-    {
-        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
-    }
-    let targets = &req.targets;
-    if targets.devices.is_empty() && targets.groups.is_empty() && targets.roles.is_empty() {
-        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
-    }
     let request_sha = hex(digest(&SHA256, body).as_ref());
     // rule 1, the administrator's rights first: a refused caller learns nothing of the jobs or the cache
-    let need = actions::required("POST", DEPLOYMENT_JOBS_PATH);
-    match PrincipalId::parse_text(principal).map(|p| c.store.admin_role(p)) {
-        Ok(Ok(Some(role))) if actions::holds(role, need) => {}
-        Ok(Err(_)) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
-        _ => return Answer::Problem(auz::AUZ_DENIED, None),
+    if let Err(code) = rights(c, principal) {
+        return Refusal::of(code).answer();
     }
     // a replay answers the job its key created (SEAM-20 INV-ERR-14)
-    let replay = c.store.read(|e: &Enrollment| {
-        e.jobs
-            .iter()
-            .find(|j| j.created_by == principal && j.idempotency_key == key)
-            .map(|j| (j.id.clone(), j.request_sha256 == request_sha))
-    });
-    match replay {
-        Ok(Some((dj, true))) => return answer_job(201, c, &dj),
-        Ok(Some((_, false))) => return Answer::Problem(err::ERR_IDEMPOTENCY_KEY_REUSED, None),
-        Ok(None) => {}
+    match c
+        .store
+        .read(|e: &Enrollment| replayed(e, principal, key, &request_sha))
+    {
+        Ok(Ok(Some(dj))) => return answer_job(201, c, &dj),
+        Ok(Err(code)) => return Answer::Problem(code, None),
+        Ok(Ok(None)) => {}
         Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
+    let p = match build(c, principal, key, &req, request_sha) {
+        Ok(p) => p,
+        Err(r) => return r.answer(),
+    };
+    let written = c.store.transact(|e: &Enrollment| {
+        // a concurrent create under the same key won: answer its job
+        if let Some(dj) = replayed(e, principal, key, &p.job.request_sha256)? {
+            return Ok((Vec::new(), dj));
+        }
+        Ok((records(e, c, &p, session)?, p.job.id.clone()))
+    });
+    match written {
+        Ok(id) => {
+            tracing::info!(
+                f.deployment_job_id = %id,
+                f.node_id = %p.rollout.node_id,
+                f.artifact = %p.job.artifact,
+                f.state = %p.job.state,
+                f.code = p.rollout.error_code.as_deref().unwrap_or(""),
+                f.excluded = listed_total(p.job.excluded.len(), p.job.excluded_total).1,
+                f.target_warnings =
+                    listed_total(p.job.target_warnings.len(), p.job.target_warnings_total).1,
+                "console: deployment job recorded"
+            );
+            answer_job(201, c, &id)
+        }
+        Err(e) => store_answer(e, |code| Answer::Problem(code, None)),
+    }
+}
+
+/// Every create rule after the replay (module doc), for the checked `req` by `principal` under `key` whose body's
+/// SHA-256 is `request_sha`: the action, the spec, the rollout policy, the targets and the cards (refused with nothing
+/// recorded), then rule 2 (recorded `failed`). Reads only.
+#[allow(clippy::too_many_lines)]
+fn build(
+    c: &Console,
+    principal: &str,
+    key: &str,
+    req: &CreateBody,
+    request_sha: String,
+) -> Result<Prepared, Refusal> {
+    let targets = &req.targets;
     // the kind (for the card's group) comes from the entry when there is one; no entry is refused below, recorded
     let kind = c
         .store
@@ -920,7 +1103,7 @@ pub(crate) fn create_blocking(
                 f.code = %code_name(code),
                 "console: deployment job refused for its action; nothing recorded"
             );
-            return Answer::Problem(code, None);
+            return Err(Refusal::of(code));
         }
     };
     let one_card =
@@ -932,10 +1115,10 @@ pub(crate) fn create_blocking(
             f.action = action,
             "console: plugin-installation job names more than one device; nothing recorded"
         );
-        return Answer::Problem(err::ERR_UNSUPPORTED, None);
+        return Err(Refusal::of(err::ERR_UNSUPPORTED));
     }
     // what a plugin-installation action freezes for the card's call: refused with nothing recorded and nothing sent
-    let spec = match plugin_spec(&req, action) {
+    let spec = match plugin_spec(req, action) {
         Ok(s) => s,
         Err(code) => {
             tracing::info!(
@@ -943,7 +1126,7 @@ pub(crate) fn create_blocking(
                 f.code = %code_name(code),
                 "console: deployment job refused for its installation spec; nothing recorded"
             );
-            return Answer::Problem(code, None);
+            return Err(Refusal::of(code));
         }
     };
     if let Some(n) = req.rollout.as_ref().and_then(|r| r.group_size) {
@@ -955,15 +1138,15 @@ pub(crate) fn create_blocking(
                 f.action = action,
                 "console: deployment job refused for its rollout group size; nothing recorded"
             );
-            return super::field_invalid(
+            return Err(Refusal::field(
                 "rollout.group_size",
-                "/rollout/group_size".to_owned(),
+                "/rollout/group_size",
                 "at least 1; exactly 1 for an action that affects active roles (core_upgrade)",
-            );
+            ));
         }
         // one card per job: a stage group size above 1 is refused, never accepted and ignored
         if n > 1 {
-            return Answer::Problem(err::ERR_UNSUPPORTED, None);
+            return Err(Refusal::of(err::ERR_UNSUPPORTED));
         }
     }
     // every channel group the job uses on the card; a core upgrade's is the core_upgrade group's, also for a digest the
@@ -980,11 +1163,11 @@ pub(crate) fn create_blocking(
             f.roles = targets.roles.len(),
             "console: deployment job names an unknown role; nothing recorded"
         );
-        return super::field_invalid(
+        return Err(Refusal::field(
             "targets.roles",
-            "/targets/roles".to_owned(),
+            "/targets/roles",
             "SEAM-11 DeploymentRole text forms (ingress, storage, kms, ...)",
-        );
+        ));
     };
     // RE-2: the roles that may execute the artifact; none for a core upgrade, and none checked for a kind the cache
     // does not name (no entry, or an unknown kind: the artifact rule below records that job failed)
@@ -1009,13 +1192,13 @@ pub(crate) fn create_blocking(
                 f.groups = targets.groups.len(),
                 "console: deployment job names an unknown device group; nothing recorded"
             );
-            return super::field_invalid(
+            return Err(Refusal::field(
                 "targets.groups",
-                "/targets/groups".to_owned(),
+                "/targets/groups",
                 "the IDs of live device groups of this console",
-            );
+            ));
         }
-        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        Err(_) => return Err(Refusal::of(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
     };
     let mut eligible: Vec<String> = Vec::new();
     let mut excluded: Vec<ExcludedTarget> = Vec::new();
@@ -1061,7 +1244,7 @@ pub(crate) fn create_blocking(
                     f.code = %code_name(code),
                     "console: deployment job refused; nothing recorded"
                 );
-                return Answer::Problem(code, None);
+                return Err(Refusal::of(code));
             }
         }
     }
@@ -1080,7 +1263,7 @@ pub(crate) fn create_blocking(
                 f.code = %code_name(code),
                 "console: deployment job refused for its resolved targets; nothing recorded"
             );
-            return Answer::Problem(code, None);
+            return Err(Refusal::of(code));
         }
     };
     // rule 2, the artifact: refused and recorded failed, nothing sent (set_state delivers nothing)
@@ -1090,10 +1273,10 @@ pub(crate) fn create_blocking(
         artifact_refusal(c, &req.artifact).map(|_| ())
     };
     let Ok(dj_id) = DeploymentJobId::generate(&mut entropy()) else {
-        return Answer::Problem(err::ERR_INTERNAL, None);
+        return Err(Refusal::of(err::ERR_INTERNAL));
     };
     let Ok(actor) = PrincipalId::parse_text(principal) else {
-        return Answer::Problem(auz::AUZ_DENIED, None);
+        return Err(Refusal::of(auz::AUZ_DENIED));
     };
     let dj = dj_id.to_text();
     let now = now_ms();
@@ -1120,7 +1303,7 @@ pub(crate) fn create_blocking(
         created_by: principal.to_owned(),
         created_unix_ms: now,
         idempotency_key: key.to_owned(),
-        request_sha256: request_sha.clone(),
+        request_sha256: request_sha,
         excluded_total: recorded_total(&excluded, excluded_total),
         target_warnings_total: recorded_total(&target_warnings, target_warnings_total),
         excluded,
@@ -1130,11 +1313,11 @@ pub(crate) fn create_blocking(
         target_warnings,
     };
     let rollout = DeviceRollout {
-        job: dj.clone(),
-        node_id: node.clone(),
+        job: dj,
+        node_id: node,
         state: rollout_state.name().to_owned(),
         wait_reason: None,
-        error_code: code.clone(),
+        error_code: code,
         upload_id: None,
         attempt: 1,
         verified_bytes: 0,
@@ -1149,67 +1332,13 @@ pub(crate) fn create_blocking(
         effective_generation: None,
         warnings: Vec::new(),
     };
-    let written = c.store.transact(|e: &Enrollment| {
-        // a concurrent create under the same key won: answer its job
-        if let Some(j) = e
-            .jobs
-            .iter()
-            .find(|j| j.created_by == principal && j.idempotency_key == key)
-        {
-            return if j.request_sha256 == request_sha {
-                Ok((Vec::new(), j.id.clone()))
-            } else {
-                Err(err::ERR_IDEMPOTENCY_KEY_REUSED)
-            };
-        }
-        if e.jobs.len() >= MAX_JOBS {
-            return Err(err::ERR_LIMIT_EXCEEDED);
-        }
-        // con.job.created (audit code 61), recorded `created` or `failed` (then denied with the artifact's code); target
-        // the console, details the job, its kind (1 stage) and its card count
-        let record = audit::record(
-            e,
-            c.store.console_id_bytes(),
-            now,
-            &audit::Draft {
-                kind: CON_JOB_CREATED,
-                action: audit::ACTION_DEPLOYMENT_JOBS_CREATE,
-                who: audit::Who::Admin {
-                    principal: *actor.as_bytes(),
-                    session,
-                },
-                what: audit::What::Console,
-                refused: verdict.as_ref().err().copied(),
-                details: Some(Details::ConJobCreated(ConJobCreated {
-                    job_id: dj_id.as_bytes().to_vec(),
-                    // SEAM-18 INV-TEL-43: the record names the operation the job runs
-                    job_kind: job_kind(&job.action),
-                    device_count: u32::try_from(job.targets.len())
-                        .map_err(|_| err::ERR_INTERNAL)?,
-                })),
-            },
-        )?;
-        Ok((
-            vec![Rec::Job(job.clone()), Rec::Rollout(rollout.clone()), record],
-            dj.clone(),
-        ))
-    });
-    match written {
-        Ok(id) => {
-            tracing::info!(
-                f.deployment_job_id = %id,
-                f.node_id = %node,
-                f.artifact = %req.artifact,
-                f.state = job_state,
-                f.code = code.as_deref().unwrap_or(""),
-                f.excluded = excluded_total,
-                f.target_warnings = target_warnings_total,
-                "console: deployment job recorded"
-            );
-            answer_job(201, c, &id)
-        }
-        Err(e) => store_answer(e, |code| Answer::Problem(code, None)),
-    }
+    Ok(Prepared {
+        job,
+        rollout,
+        refused: verdict.err(),
+        dj_id,
+        actor,
+    })
 }
 
 /// `GET S/deployment-jobs`.

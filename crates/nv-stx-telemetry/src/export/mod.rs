@@ -8,7 +8,9 @@
 //!   (OTLP export profile v1, `schemas/telemetry/otlp-export-profile.v1.md`; S4.22 S2b).
 //! - [`stage`]: the §3.12.1 stage meters as samples of the registered `nvstx_io_stage_*` rows.
 //! - [`sink`]: the sink-document types and the configuration-time audit-sink gate.
+//! - [`channel`]: the bodies of CP-006's `nvpv/1` family `nv-stx.telemetry-export.v1` (S4.22 S2b-2).
 
+pub mod channel;
 pub mod otlp;
 pub mod prometheus;
 pub mod sink;

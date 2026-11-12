@@ -450,6 +450,20 @@ requested by SEAM-18 0.10 §13).
   the code. No code on main writes 26, 27, 30-33, 35 or 41-54. Codes from 71 up are assigned to open PRs (lanes
   nv-stx3 and nv-stx4) and land here when their code merges.
 
+  [PROPOSED] (#1908 103face8e, S2.2 tasks 5b, 5c and 5d-a; #1909 4259febd2, the revoke; lane nv-stx4 and nv-stx6,
+  nv-stx3's rulings as owner) **The installation codes as built.** Each is the `audit_code` of its
+  `route-registry.v1.json` row and the `action` the agent writes (`mgmt/installations.rs` `ACTION_PLUGIN_INSTALLATION_*`,
+  `mgmt/package/staged_remove.rs` `ACTION_STAGED_DELETE`):
+
+  | `audit_code` | Operation | Route |
+  |---|---|---|
+  | 74 | `system.plugin_installations.update` | `PATCH /v1/system/plugin-installations/{installation_id}` (`ext.installation.disabled` / `ext.installation.enabled`) |
+  | 75 | `system.plugin_packages.staged.delete` | `DELETE /v1/system/plugin-packages/staged/{artifact_digest}` (`ext.package.staged_removed`) |
+  | 76 | `system.plugin_installations.delete` | `DELETE /v1/system/plugin-installations/{installation_id}` (`ext.installation.removed`) |
+  | 77 | `system.plugin_installations.revoke` | `POST /v1/system/plugin-installations/{installation_id}/revoke` (`ext.installation.revoked`) |
+
+  `system.plugin_installations.get` (`GET …/{installation_id}`) is a read and has no `audit_code`.
+
 Reserved prefixes [PROPOSED]: `/v1/auth/`, `/v1/me`, `/v1/recovery`, `/v1/openapi.json`, `/v1/capabilities`,
 `/v1/health`, `/v1/readiness`, `/v1/operations`, `/v1/system/plugin-packages`, `/v1/system/plugin-installations`,
 `/v1/system/upgrades`, `/v1/system/enrollment-claims`, `/v1/system/console-bindings`, `/local/v1/` are
@@ -1884,6 +1898,69 @@ DELETE) carries `PLUGIN_CHANGE_WARNING` (§3.9) and creates an operation when it
 selected provider that is missing makes the dependent operation fail with kind `plugin_missing`
 (`EXT_PROVIDER_MISSING`); it never becomes `none` [ARCH] (ADMIN §5 L180).
 
+[PROPOSED] **As built on main** (#1908 103face8e, S2.2 tasks 5b, 5c, 5d-a; #1909 4259febd2, the revoke; #1940
+9341ef8a0, M3; #1969 e9839f185, 5d-b-3; #1934 c256f0b74, the `teardown` query in OpenAPI). The routes are node
+authority, `Builtin`, role `node.admin`, feature `API-B29`, `channel_delegable`; the mutations are in channel group
+`installations`, and the view and `GET /v1/operations/{operation_id}` in `observe` (`route-registry.v1.json`
+L1437-L1750). Over the channel a binding's delegate reads and changes only an installation its own binding created,
+and reads only operations it initiated; ownership is checked before the installation is read, and any other ID is the
+concealed 404 (INV-MGT-09; `services/nv-stx-agent/src/mgmt/installations.rs` L53-L58). Every mutation answers only
+after its host-journal batch's `fdatasync` (INV-MGT-07). Types: `crates/nv-stx-mgmt-api/src/installation.rs`.
+
+- **PATCH** `…/{installation_id}` (`system.plugin_installations.update`): body `InstallationPatch` ≤ 16 KiB,
+  `desired_state` `enabled` or `disabled` required; `removed`, `release` and `config` are `ERR_UNSUPPORTED`; any other
+  value `MGT_FIELD_INVALID` (installation.rs L183-L199). `Idempotency-Key` and exactly one `If-Match` = the revision
+  ETag `"r<n>"`, `n` the number of the installation's `0x8032` records: none is 428, stale 412. While an install is
+  pending, 409 `DEP_GENERATION_CONFLICT`. An enable is refused on a revoked (`DEP_ARTIFACT_REVOKED`), failed
+  (`ERR_UNSUPPORTED`) or removed or replaced installation (`ERR_FAILED_PREREQUISITE`) and needs its release still
+  staged and eligible; a disable of a revoked installation is `DEP_ARTIFACT_REVOKED`. The state it already has
+  journals nothing. Otherwise one batch: the `0x8032` record with the new desired state (effective state unchanged),
+  the `plugin_installation` operation already `succeeded`, and the audit record (action 74). The 202
+  `InstallationAccepted` carries the new `revision`. The provider set then stops or starts the instance's unit
+  (agent installations.rs L903-L926, L688-L691).
+- **GET** `…/{installation_id}` (`system.plugin_installations.get`): 200 `InstallationView` {`installation_id`,
+  `target_instance`, `artifact_digest`, `generation`, `state` (effective), `desired_state` (`removed` derived from a
+  removal), `revision`, `dep_code?`, `state_reason?`, `revocation_floor?`, `reason?`} with `ETag` `"r<n>"`.
+  `state_reason` is `pending_unit_edge` while desired is disabled and the record still `active`, and
+  `release_kept_reclaim_pending` once removed (installation.rs L366-L400; agent installations.rs L1135-L1180).
+- **Staged DELETE** `/v1/system/plugin-packages/staged/{artifact_digest}` (`system.plugin_packages.staged.delete`):
+  no body, no `If-Match`, `Idempotency-Key` required (same key and digest replays the 204, another digest
+  `ERR_IDEMPOTENCY_KEY_REUSED`). 409 `EXT_PACKAGE_REFERENCED` while an installation in any state but `removed` pins
+  the digest, an upload of it is `open` or `completing`, a provider runs from its release, or (a `core` artifact) it is
+  the running core or named by an unsettled upgrade; the problem's `installations` param names a bounded list, a
+  delegate's only its own. One batch: `0x8030` payload v2 `removed` and `ext.package.staged_removed` (action 75); the
+  204 follows, then the tree is removed (`mgmt/package/staged_remove.rs` L1-L29).
+- **DELETE** `…/{installation_id}[?teardown=drain|cancel]` (`system.plugin_installations.delete`): `teardown` at most
+  once, default `drain`, anything else 422 `MGT_FIELD_INVALID`; over the channel no query is delegable, so always
+  `drain`. `Idempotency-Key` required; a key the principal used on another operation of the installation, its revoke
+  included, is `ERR_IDEMPOTENCY_KEY_REUSED` with nothing written. Removable: `failed` or `revoked` with no provider
+  session up from its release, or `active`, desired enabled or disabled (5d-b-3 reverses 5d-a's 409 for an active
+  installation), with nothing pending; otherwise 409 `EXT_INSTALLATION_ACTIVE`. One batch: the `0x8032` v3 `removed`
+  record, for `drain` with a session up its `plugin_installation` operation (`running`), and `ext.installation.removed`
+  (action 76). The answer is 200 `InstallationRemoved` {`installation_id`, `state` `removed`, `prior_state`,
+  `teardown`, `state_reason` `release_kept_reclaim_pending`, `revision`, `operation?`, `warnings`}; `operation` is
+  present only for a drain. The drain sends `SHUTDOWN`, waits up to 10 s (`REVOKE_DRAIN_GRACE`), then the helper's
+  Stop; the operation's terminal rev, alone in its batch, is `succeeded`, or `failed` with `EXT_PROVIDER_STOP_FORCED`
+  in `error_detail_code` when the provider was stopped without closing its session in time, or
+  `awaiting_reconciliation` when the Stop is not known to have run. The forced stop is recorded only in that rev: the
+  removal record and `ext.installation.removed` are the request-time batch, never rewritten (XO ruling R1, 12 November
+  2026). `cancel` stops at once, with no operation. Release files stay (agent installations.rs L59-L82, L1300-L1312,
+  L1330-L1345; `mgmt/providers.rs` L633; registry L1684-L1687).
+- **Revoke** `POST …/{installation_id}/revoke` (`system.plugin_installations.revoke`): body `RevokeRequest` {`reason`
+  required, 1..256 bytes of UTF-8 without a Unicode Cc or Cf character and not shaped like a token or key; `mode`
+  `drain` (default) or `cancel`}; unknown members, `deadline_s` included, are 422 (installation.rs L276-L330).
+  Only an `active` installation is revoked; anything else is 409 `EXT_INSTALLATION_ACTIVE`, and a kept manifest
+  without a readable `security_version` is `DEP_MANIFEST_UNKNOWN_REQUIRED`, with nothing written. One batch: the
+  `0x8032` v4 `revoked` record (floor, reason), the operation already `succeeded`, and `ext.installation.revoked`
+  (action 77, with the mode, never the reason). The 202 is `InstallationRevoked` {`installation_id`, `state`,
+  `prior_state`, `revocation_floor`, `operation`, `revision`, `warnings`}. The mode is then handed to the provider set
+  in process only: `drain` sends `SHUTDOWN` and waits up to 10 s before the Stop, `cancel` (or no mode after a restart)
+  stops at once (agent installations.rs L83-L104).
+- **A create while a revoke or removal drain is pending** on the instance first stops that provider (waiting up to
+  5 s, `PREEMPT_WAIT`); if the Stop does not execute, the create is refused `EXT_REVOKE_STOP_PENDING` with nothing
+  journalled, and a cut-short removal drain's operation records the stop as forced (agent installations.rs
+  L370-L383; `mgmt/providers.rs` L636).
+
 ### 3.15 Core upgrades
 
 [ARCH] Core upgrade is node-scoped `/v1/system/upgrades` with `artifact_kind=core`, staged artifact digest,
@@ -2355,6 +2432,31 @@ pub struct ConfigCallbackResponse {
 Exceeding a budget returns kind `dependency_unavailable` (`MGT_VALIDATION_UNAVAILABLE`) for that request and is
 counted; repeated budget
 violations by one release are reported in its `/health` [PROPOSED].
+
+[PROPOSED] **As built** (#1933 73fb8b65f, WP-D2-02 task 3, lane nv-stx6): `schemas/rpc/mgmt/v1/config-callback.proto`
+(package `nvstx.mgmt.v1`) is the wire form of the sketch above, carried in `nvwk/1` `INVOKE` /`INVOKE_RESULT`
+(SEAM-16 `HookInput.config_callback` and `HookResult.config_callback`, both field 6) under callback code 0x0100
+`config.validate` or 0x0101 `config.options` (proto L4-L9):
+
+| Message | Fields |
+|---|---|
+| `CallbackKind` | 0 unspecified (refused), 1 `VALIDATE`, 2 `OPTIONS` |
+| `DerivedScope` | 1 `authority` (SEAM-02 `AuthorityScope` ordinal, 0 not stated), 2 `tenant_id`, 3 `namespace_id`, 4 `bucket_id` (16 bytes or empty) |
+| `Dependency` | 1 `field_id`, 2 `value_json` (JSON text) |
+| `ConfigCallbackRequest` | 1 `kind`, 2 `release_digest` (32 B), 3 `schema_digest` (32 B, empty in local development), 4 `scope`, 5 `policy_generation`, 6 `development_epoch` (0 not stated), 7 `field_id` (OPTIONS), 8 `dependencies`, 9 `candidate_json` (not sent yet), 10 `search`, 11 `cursor`, 12 `page_size` (1..200), 13 `candidate_values` (VALIDATE: each field's value as JSON text) |
+| `Verdict` | 0 unspecified (refused, never read as valid), 1 `VERDICT_VALID`, 2 `VERDICT_INVALID` |
+| `FieldError` | 1 `field_id`, 2 `code`, 3 `message` |
+| `OptionItem` | 1 `value`, 2 `label`, 3 `available`, 4 `reason` |
+| `ConfigCallbackResponse` | 1 `field_errors`, 2 `verdict`, 3 `options`, 4 `next_cursor` (empty = last page), 5 `options_revision` (0 not stated) |
+
+Interim bounds (proto L16-L29), checked by the broker on the answer: OPTIONS, `search` ≤ 128 characters, `field_id`
+1..128 bytes, dependencies ≤ 16 KiB, at most `page_size` options with distinct values, `value` and `label` 1..256
+bytes without control characters, `reason` ≤ 256 bytes, `next_cursor` ≤ 512 printable ASCII bytes, the answer ≤ 256
+KiB, no verdict and no `field_errors`. VALIDATE, 1..64 distinct `candidate_values` (≤ 32 KiB in all, none named by a
+dependency); the answer is `VERDICT_VALID` with no `field_errors`, or `VERDICT_INVALID` with 1..64 of them
+(`field_id` 1..128 bytes, `message` 1..256 bytes, `code` 1..64 bytes of `[A-Za-z0-9_.-]`, (`field_id`, `code`)
+distinct), and no options content. Any other answer is refused, never read as valid. Callback `warnings` are not on
+the wire yet (they take a later field number).
 
 #### 3.16.8 Caching and limits
 

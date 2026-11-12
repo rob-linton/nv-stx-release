@@ -733,15 +733,43 @@ Queue protocol as built [PROPOSED] (#1323, WP-D0-02 (B) 2b; #1383, S1.18 slice 2
   (`nv_stx_config::core_update::CoreUpdateRequest`) is the same envelope with the verb `core_update`
   `{upgrade_id, artifact, manifest}`, where `manifest` is the exact manifest the agent verified, as a JSON string.
   `launch_debugger` is a retired verb (operator ruling q78), never reused.
-- **`UnitControl`** (`unit_control.rs`; interim authority for `nv-stx-provider@cp-023` only). `Stop` needs only the
+- **`UnitControl`** (`unit_control.rs`; the units of the compiled table
+  `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS`: `nv-stx-provider@cp-023.socket` and, since WP-D3-07 slice 4c,
+  `authn-reference`'s). `Stop` needs only the
   exact unit and a valid request, never hosted, the release or the epoch, so a provider can always be stopped; it
   stops the socket then the service and writes no drop-in. `Start` also needs: `[providers]` hosting the instance,
   the admitted release (§3.9 R-D rule) equal to `expected_release`, the persisted epoch, and the instance's service
   account (from the compiled table, present in `/etc/passwd` and `/etc/group`, uid and gid not 0). It then writes the
   §3.9 drop-ins, runs `systemctl daemon-reload` and starts the socket. Anything else is `DEP_HELPER_REFUSED` with the
   cause in the result and no `systemctl` call. `systemctl` runs with a fixed argv, a cleared environment and no
-  shell. The production `EpochSource` refuses until a host-journal reader exists in the helper, so no `UnitControl`
-  passes the epoch check on a card yet.
+  shell.
+  [PROPOSED] (#1931 27f38ecd3, S2.2 tasks 5d-b-1 and 5d-b; the merged rule of #1931 and #1808, XO, 11 November 2026)
+  The helper reads the host journal itself, once per run, read-only through `nv-stx-journal`'s recovery scan, never
+  the agent's word; that one read feeds the epoch gate and the binding. The rules above are the binding of an
+  instance the journal holds **no** `0x8032` record of (`journal_seq` then binds nothing). For an instance with **any**
+  `0x8032` record, the frame at the request's `journal_seq` must be a `0x8032` record of that instance and its
+  deciding record (below); `Stop` needs that record not to be active and enabled; `Start` needs it active and enabled,
+  its artifact equal to `expected_release` and to the admitted release, the persisted epoch, the service account and
+  the release's provider entrypoint equal to the row's compiled one, and node.toml is not read. When the journal
+  cannot be read whole, `Stop` still passes on the unit rule (logged at warn) and `Start` fails closed
+  (`bin/nv-stx-helper/unit_control.rs:13-37`).
+- **The run set and the stop set** [PROPOSED] (#1931 27f38ecd3; `nv_stx_config::provider_run`, the one rule the
+  helper and the agent share, `crates/nv-stx-config/src/provider_run.rs:1-24`). An instance's **deciding record** is
+  its current installation's latest `0x8032` record (the current installation is the one with the instance's
+  highest-generation `active` record), or, when none of its installations was ever active, its latest record; a
+  replaced installation's later disable or removal never decides. An instance **runs** iff its deciding record is
+  `active` with desired state enabled (`runs`, `:45`); it is **stopped** iff that record neither runs nor is
+  `activating` (desired disabled, `failed`, `removed` or `revoked`; `stops`, `:67`), or, with no installation ever
+  active, every installation's latest record is `removed` (`Fold::stop_set`). Any `0x8032` record decides for its
+  instance; only an instance with no record ever falls back to node.toml's interim `[providers] hosted`
+  (`Fold::run_set`). A `0x8032` frame that does not decode refuses the whole fold (A1): nothing new starts and the
+  agent's stop path stops nothing. So a revoked installation never starts at boot (#1909 4259febd2). Producers:
+  the agent's `ProviderSet` (`mgmt/providers.rs`, `HOSTED` = CP-023 and CP-020) supervises the run set and queues the
+  Stops of the stop set, each bound to the deciding record's seq; at agent start `unit_requests::route`
+  (`mgmt/unit_requests.rs:226-290`) keeps node.toml's Start or Stop only for rows the journal never recorded, drops
+  journal-decided rows the `ProviderSet` owns, and gives every other journal-decided row of the table (today
+  `authn-reference`) one request bound to its deciding record's seq: `Start` when it runs, else `Stop`. A read-only
+  journal or an undecodable `0x8032` frame sends only node.toml's Stops (`:345-353`).
 - **The core updater** (`core_update.rs`). After consuming the queue, it refuses an `upgrade_id` the updater journal
   already holds a step for (one run per upgrade, the stand-in for the done ring) and binds `manifest` to `artifact` by
   digest. It reads the `.deb` once from the staged tree, checks it (§3.16) and records `accepted`. It writes exactly
@@ -2495,9 +2523,9 @@ Record types (append-only registry; a seam needing a new type requests it throug
 | `0x8021` | `ConsoleBinding` (binding and credential generation, `revoked_credential_floor`) | CON | yes | SEAM-23 §3.5.1 |
 | `0x0022` | `ClusterAssociation` | TOP / CON | no | SEAM-17 `ClusterAssociation` |
 | `0x8023` | `EnrollmentClaim` (pending claims of every kind: kind, secret hash, expiry, state, consumer identity; for console claims the sealed `device_code`, `request_nonce` and request ID; a consumed `node_activation` or `cluster_join` claim stays here with `state = consumed`, a consumed console claim moves to `0x8020`) | MGT / CON | yes | SEAM-17 §3.13.1, §3.17.1; SEAM-23 §3.4.2 pending claim record |
-| `0x8030` | `VerificationRecord` + staged state | DEP | yes | SEAM-17 `StagedArtifact` |
+| `0x8030` | `VerificationRecord` + staged state. [PROPOSED] (#1908 103face8e, S2.2 task 5c; codec `nv_stx_config::staged_artifact`, `crates/nv-stx-config/src/staged_artifact.rs:38-55`) Payload version 1 is a `staged` record (key 16 = 1); payload version 2 is a `removed` record and only that: key 16 = 2 with key 20 `removed_by` (the remover's public 16-byte `PrincipalId`, never all-zero) and key 21 `removal_key` (the `Idempotency-Key` as received, 16..=128 bytes; never truncated). Keys 20 or 21 in a version-1 frame are `UnknownKey`; a version-2 frame without either key, or whose key 16 is not 2, is `RemovalShape`, checked before every field rule; a version-1 frame with key 16 = 2 is a `Rule` refusal. A reader of version 1 only refuses a version-2 frame as `UnknownPayloadVersion(2)` before reading a byte. The agent's fold keeps the last record per digest: a `removed` digest is not served and its tree is removed at start, a later `staged` record serves it again, and a digest with a record that does not decode is never served (`mgmt/package.rs` `fold_staged`) | DEP | yes | SEAM-17 `StagedArtifact` |
 | `0x0031` | `UploadProgress` (verified ranges, expected size/digest, deadline) | DEP / CON | no | SEAM-17 `UploadSession` |
-| `0x8032` | `InstallationRecord` (including `Revoked { floor }`) | DEP / EXT | yes | SEAM-17 `Installation` |
+| `0x8032` | `InstallationRecord` (including `Revoked { floor }`). [PROPOSED] As built (codec `nv_stx_config::installation_record`, `crates/nv-stx-config/src/installation_record.rs:8-86`): an `nvstx-dcbor-v1` map; keys 1 `installation_id`, 2 `instance`, 3 `artifact`, 4 `generation`, 5 `state` (the effective state, 1..5 in every version), 6 `dep_code` (iff `failed`), 7 `floor` (uint ≥ 1, iff `revoked`, or in a removal whose prior state was `revoked`, copied byte for byte). Four payload versions, each record with one encoding: **v1** every record without the keys below; **v2** (#1908 103face8e, S2.2 task 5b) v1 plus key 8 `desired` = 2, written only for desired `disabled` (desired enabled is key 8 absent, always v1); **v3** (#1908, task 5d-a) the removal record only: state 4 `removed` plus keys 20 `removed_by` (`PrincipalId`), 21 `removal_key` (`Idempotency-Key`, 16..=128 bytes), 22 `release_files` = 1 (release directory and active link kept, reclaim pending), 23 `teardown` (1 drain, 2 cancel), 24 `prior_state` (2 active, 3 failed or 5 revoked; equal to the audit details'), key 7 iff key 24 = 5, no key 8; **v4** (#1909 4259febd2) the revoked record only: state 5 with key 7 (the floor, required) and key 25 `reason` (1..=256 bytes of UTF-8 with no Unicode Cc or Cf character, stored as received, never parsed), no key 8 and none of 20-24; every `revoked` record is written as v4 (a v1 `revoked` frame still decodes, reason absent). A key outside a version's table (8 in v1; 20-24 in v1/v2; 25 in v1-v3) is `UnknownKey`; the shape rules are checked right after the key table and before every field rule: `DesiredShape` (v2 without key 8 or with key 8 = 1), `RemovalShape` (any v3 rule above), `RevokedShape` (any v4 rule above); a value outside a field's rule is `Rule`. A reader of versions 1..n refuses a later version as `UnknownPayloadVersion` before reading a byte (`decode_up_to`). On main a refused `0x8032` frame fails the installation routes closed (`ERR_DEPENDENCY_UNAVAILABLE`, `services/nv-stx-agent/src/mgmt/installations.rs:866-875`) and refuses the run fold (§3.6 "The run set and the stop set"); compaction keeps every `0x8032` frame (Keep row below). So a core older than #1908 (or than #1909 for a v4 frame) cannot read the installations of a journal in which any installation was disabled, removed or revoked, and re-enabling does not change that: a downgrade across those changes is unsupported | DEP / EXT | yes | SEAM-17 `Installation` |
 | `0x8033` | `LocalConfigGeneration` (node-local installation configuration) | DEP / MGT | yes | SEAM-17 `InstallationConfig` |
 | `0x0040` | `OperationRecord` | MGT | no | SEAM-17 `Operation` |
 | `0x8041` | `CoreUpgrade` (§3.18; payload v1 §3.18.1, codec `nv_stx_config::upgrade_record`) | DEP | yes | SEAM-17 `CoreUpgrade` |

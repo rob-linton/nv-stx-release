@@ -54,6 +54,10 @@
 //!   ([`sources`]).
 //! - `0xC015` `import_operation` (upsert by `op`, tombstone when the 64-record bound removes it; WP-D3-29 task 2 slice
 //!   3a): a package import operation, JSON ([`import_op`]).
+//! - `0xC01A` `profile_deployment` (upsert by its `dj`; WP-D1-02 task 8): a profile deployment, one card's pinned set of
+//!   provider digests in dependency order, each step's install job (`0xC00E`) once created, its state and how it was
+//!   created, JSON. The code skips `0xC013`, `0xC016`, `0xC018` and `0xC019`, held or named on open branches
+//!   (12 November 2026).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -91,8 +95,9 @@ pub(crate) use enrollment::{
     CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
     DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevRun,
     DevSession, DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant,
-    ExcludedTarget, GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation, Rec,
-    ReceiptState, RegisteredDevice, RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError,
+    ExcludedTarget, GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation,
+    ProfileDeployment, ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice,
+    RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -140,6 +145,8 @@ pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
 pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
 /// A package import operation (SEAM-23 §3.16.2, upsert by `op`; JSON payload, WP-D3-29 task 2 slice 3a).
 pub(crate) const REC_IMPORT_OPERATION: u16 = 0xC015;
+/// A profile deployment (upsert by its `dj`; JSON payload, WP-D1-02 task 8).
+pub(crate) const REC_PROFILE_DEPLOYMENT: u16 = 0xC01A;
 /// The only payload version slice 1 writes or reads.
 use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
 /// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
@@ -826,7 +833,8 @@ impl ConsoleStore {
                             | REC_DEVICE_ROLLOUT
                             | REC_CACHE_EVICTED
                             | REC_PACKAGE_SOURCE
-                            | REC_IMPORT_OPERATION,
+                            | REC_IMPORT_OPERATION
+                            | REC_PROFILE_DEPLOYMENT,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, f.payload_version, &f.payload)
