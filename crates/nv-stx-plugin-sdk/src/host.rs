@@ -173,6 +173,47 @@ impl fmt::Debug for SourceHandle {
     }
 }
 
+/// The handle of the job an `object.committed` delivery runs as (S3.4; SEAM-16 §3.12.4 job context, §3.18): given by
+/// the host when the event is delivered as a job, through [`CommittedEvent::job`](crate::CommittedEvent::job). It means
+/// something only during the invocation that received it; an author cannot build one.
+///
+/// [DESIGN] interim: the M1 subset of SEAM-16 §3.13's `JobContext` (heartbeat and checkpoint only).
+#[derive(Clone, PartialEq, Eq)]
+pub struct JobHandle(Vec<u8>);
+
+/// The largest checkpoint: 4 KiB.
+pub const CHECKPOINT_MAX: usize = rt::CHECKPOINT_MAX;
+
+/// A suggested heartbeat interval: a quarter of the host's 60 s job lease (SEAM-16 §3.12.4: at least every lease/4).
+pub const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl JobHandle {
+    pub(crate) fn from_wire(bytes: &[u8]) -> Option<JobHandle> {
+        (!bytes.is_empty()).then(|| JobHandle(bytes.to_vec()))
+    }
+
+    /// Tells the host the job is still being worked on, which renews its lease (method 0x0009). Call it at least every
+    /// [`HEARTBEAT_INTERVAL`] during long work. `Err` with code `EXT_LEASE_FENCED` means the host no longer holds the
+    /// job for this attempt (it was cancelled, or another worker took it over): stop and return; whatever this attempt
+    /// still answers is refused. `EXT_HANDLE_INVALID` for a handle kept past its invocation; `no_invocation` outside a
+    /// running handler.
+    pub fn heartbeat(&self) -> Result<(), HostError> {
+        rt::heartbeat(&self.0).map_err(HostError::from_rt)
+    }
+
+    /// Records `progress` (at most [`CHECKPOINT_MAX`] bytes, refused before sending otherwise) as the job's checkpoint
+    /// (method 0x0008), replacing the last one. Errors as for [`Self::heartbeat`].
+    pub fn checkpoint(&self, progress: &[u8]) -> Result<(), HostError> {
+        rt::checkpoint(&self.0, progress).map_err(HostError::from_rt)
+    }
+}
+
+impl fmt::Debug for JobHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JobHandle(..)")
+    }
+}
+
 /// What `describe` answers for a [`SourceHandle`] (SEAM-16 §3.12.4 `PermittedMetadata`): the object's bucket, key,
 /// length, content type and user metadata, as the host keeps them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
