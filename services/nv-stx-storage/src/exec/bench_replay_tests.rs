@@ -3008,3 +3008,263 @@ fn mp2b_a_corrupt_complete_carrier_is_never_published_and_its_quarantine_holds_t
     assert_eq!(*md.holds.borrow(), vec![[0x55; 16]]);
     assert_eq!(*md.completes.borrow(), vec![page.to_vec()]);
 }
+
+// ---------------------------------------------------------------- S6.28 L1: the group publication's leader and followers
+
+/// A publication port that records each group it is asked to publish (its member count) and answers `answers` in turn
+/// (then commits every member).
+#[derive(Default)]
+struct Groups {
+    sizes: std::sync::Mutex<Vec<usize>>,
+    answers: std::sync::Mutex<std::collections::VecDeque<GroupAnswer>>,
+}
+
+#[derive(Clone, Copy)]
+enum GroupAnswer {
+    Member(usize),
+    Failed,
+}
+
+impl super::put::Publish for Groups {
+    async fn publish(
+        &self,
+        _: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        Err(NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())
+    }
+
+    async fn publish_group_until(
+        &self,
+        reqs: &[nv_stx_object_io::pipeline::publication::PublishRequest<'_>],
+        _: Deadline,
+    ) -> nv_stx_object_io::pipeline::publication::GroupOutcome {
+        use nv_stx_object_io::pipeline::publication::{GroupOutcome, PublishOutcome};
+        self.sizes.lock().unwrap().push(reqs.len());
+        match self.answers.lock().unwrap().pop_front() {
+            Some(GroupAnswer::Member(k)) => {
+                GroupOutcome::Member(k, NvStxError::builder(io::IO_PRECONDITION_FAILED).build())
+            }
+            Some(GroupAnswer::Failed) => {
+                GroupOutcome::Failed(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build())
+            }
+            None => GroupOutcome::Committed(
+                reqs.iter()
+                    .map(|r| PublishOutcome {
+                        generation: r.put.generation,
+                        version_seq: 1,
+                        commit_id: r.commit_id,
+                        commit_ts: 7,
+                        superseded: None,
+                        audit: None,
+                        outbox_events: 1,
+                        versioned: false,
+                        unversioned: true,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// `n` jobs of distinct keys that may share one group (distinct outbox partitions, one scope).
+fn group_jobs(n: usize) -> Vec<std::sync::Arc<Job>> {
+    let mut out: Vec<std::sync::Arc<Job>> = Vec::new();
+    let mut i = 0u8;
+    while out.len() < n {
+        let g = u8::try_from(out.len()).unwrap() + 1;
+        let j = std::sync::Arc::new(job_of(meta(
+            BUCKET,
+            format!("g{i}").as_bytes(),
+            g,
+            100 + i64::from(g),
+        )));
+        i += 1;
+        if out
+            .iter()
+            .all(|o| super::bench_ack::Grouper::compatible(o, &j))
+        {
+            out.push(j);
+        }
+    }
+    out
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+}
+
+/// ALLOW: jobs queued while no group is in flight are published by the next lead in ONE group: the leading thread's
+/// own job and the three waiting jobs, one group call of four, each decided `true` (its own commit).
+#[test]
+fn queued_publications_share_one_group_transaction() {
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    let rt = rt();
+    let jobs = group_jobs(4);
+    let waiting: Vec<u64> = jobs[..3]
+        .iter()
+        .map(|j| g.queue_for_test(j.clone()))
+        .collect();
+    assert!(
+        g.publish(&port, rt.handle(), &jobs[3]),
+        "the leader's own job committed"
+    );
+    assert_eq!(*port.sizes.lock().unwrap(), vec![4], "one group of four");
+    for id in waiting {
+        assert_eq!(g.decided(id), Some(true));
+    }
+    assert_eq!(g.queued(), 0);
+    assert_eq!(g.grouped.load(std::sync::atomic::Ordering::Relaxed), 4);
+}
+
+/// A group of one makes no group call and is given back (`false`): the single path, unchanged, at low concurrency.
+#[test]
+fn a_lone_publication_takes_the_single_path() {
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    let rt = rt();
+    let jobs = group_jobs(1);
+    assert!(!g.publish(&port, rt.handle(), &jobs[0]));
+    assert!(port.sizes.lock().unwrap().is_empty());
+}
+
+/// DENY: a member refused on its own is given back (`false`, it publishes alone) and the rest are grouped again and
+/// commit; a group that did not commit gives every member back.
+#[test]
+fn a_refused_member_is_given_back_and_a_failed_group_gives_all_back() {
+    let rt = rt();
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    port.answers
+        .lock()
+        .unwrap()
+        .push_back(GroupAnswer::Member(1));
+    let jobs = group_jobs(3);
+    let waiting: Vec<u64> = jobs[..2]
+        .iter()
+        .map(|j| g.queue_for_test(j.clone()))
+        .collect();
+    assert!(g.publish(&port, rt.handle(), &jobs[2]));
+    assert_eq!(
+        *port.sizes.lock().unwrap(),
+        vec![3, 2],
+        "regrouped without the refused one"
+    );
+    assert_eq!(g.decided(waiting[0]), Some(true));
+    assert_eq!(
+        g.decided(waiting[1]),
+        Some(false),
+        "member 1 publishes alone"
+    );
+
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    port.answers.lock().unwrap().push_back(GroupAnswer::Failed);
+    let jobs = group_jobs(3);
+    let waiting: Vec<u64> = jobs[..2]
+        .iter()
+        .map(|j| g.queue_for_test(j.clone()))
+        .collect();
+    assert!(!g.publish(&port, rt.handle(), &jobs[2]));
+    assert_eq!(
+        *port.sizes.lock().unwrap(),
+        vec![3],
+        "never retried as a group"
+    );
+    for id in waiting {
+        assert_eq!(g.decided(id), Some(false));
+    }
+}
+
+/// Two jobs of one key never share a group: the second stays queued for the next lead.
+#[test]
+fn jobs_of_one_key_never_share_a_group() {
+    let rt = rt();
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    let jobs = group_jobs(2);
+    let same_key = std::sync::Arc::new(job_of(meta(BUCKET, b"g0", 9, 300)));
+    assert!(!super::bench_ack::Grouper::compatible(&jobs[0], &same_key));
+    g.queue_for_test(jobs[0].clone());
+    let later = g.queue_for_test(same_key);
+    assert!(g.publish(&port, rt.handle(), &jobs[1]));
+    assert_eq!(
+        port.sizes.lock().unwrap()[0],
+        2,
+        "the same-key job left out"
+    );
+    // the leader returns once its own job is decided; the same-key job stays queued, undecided, for the next lead
+    assert_eq!(g.decided(later), None);
+    assert_eq!(g.queued(), 1);
+}
+
+/// DENY (tenancy, INV-MD-04): a job acting as another principal never shares a group with this one's jobs:
+/// `compatible` refuses it and a lead leaves it queued for a group of its own. ALLOW: the same principal's jobs group
+/// (`queued_publications_share_one_group_transaction`).
+#[test]
+fn jobs_of_another_principal_never_share_a_group() {
+    let jobs = group_jobs(2);
+    let mut m = meta(BUCKET, b"other-principal", 7, 400);
+    let mut p = principal();
+    p.principal = nv_stx_types::id::PrincipalId::from_bytes([0x66; 16]).unwrap();
+    m.0.principal = p.to_cbe_vec();
+    let other = std::sync::Arc::new(job_of(m));
+    assert_ne!(other.ctx.principal(), jobs[0].ctx.principal());
+    assert!(!super::bench_ack::Grouper::compatible(&jobs[0], &other));
+    assert!(!super::bench_ack::Grouper::compatible(&other, &jobs[0]));
+    let rt = rt();
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    g.queue_for_test(jobs[0].clone());
+    let o = g.queue_for_test(other);
+    assert!(g.publish(&port, rt.handle(), &jobs[1]));
+    assert_eq!(
+        *port.sizes.lock().unwrap(),
+        vec![2],
+        "only this principal's two jobs"
+    );
+    assert_eq!(g.decided(o), None, "left for a group of its own");
+}
+
+/// S6.28 L1 (XO, 12 November 2026): group publication is OFF by default: a one-sync `BenchAck` as the start builds it
+/// sends no job to the grouper (every PUT takes the single path). Turning the key on makes the same job eligible, and
+/// eligible jobs waiting together publish in one group.
+#[test]
+fn group_publication_is_off_by_default_and_the_key_turns_it_on() {
+    let ack = super::bench_ack::object_meta_gate(None, true).expect("one-sync on");
+    let jobs = group_jobs(4);
+    assert!(
+        !super::bench_ack::Grouper::eligible(&ack, &jobs[0]),
+        "off by default"
+    );
+    ack.set_group_publication(true);
+    assert!(super::bench_ack::Grouper::eligible(&ack, &jobs[0]));
+    let rt = rt();
+    let g = super::bench_ack::Grouper::default();
+    let port = Groups::default();
+    for j in &jobs[..3] {
+        g.queue_for_test(j.clone());
+    }
+    assert!(g.publish(&port, rt.handle(), &jobs[3]));
+    assert_eq!(
+        *port.sizes.lock().unwrap(),
+        vec![4],
+        "on: one group of four"
+    );
+    ack.set_group_publication(false);
+    assert!(
+        !super::bench_ack::Grouper::eligible(&ack, &jobs[0]),
+        "off again"
+    );
+}

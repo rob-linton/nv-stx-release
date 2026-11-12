@@ -294,6 +294,10 @@ pub(crate) struct BenchAck {
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
     pool: PublisherPool,
+    /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
+    groups: Grouper,
+    /// S6.28 L1: whether [`Grouper`] is used at all (`object_meta_group_publication`; off by default).
+    group_publication: std::sync::atomic::AtomicBool,
 }
 
 /// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
@@ -330,6 +334,225 @@ struct Alive(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for Alive {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// S6.28 L1 (group publication): answered PUTs at the front of their key's queue publish together, several in ONE
+/// metadata transaction (`publication::publish_group_in`: one transaction and one commit for the group; each member still takes its own
+/// lock request inside it). Leader and followers,
+/// with no thread of its own and no wait added: each publication thread queues its job; while no group is in flight,
+/// one of them leads, takes the queued jobs that may share a transaction ([`Grouper::take`]) and publishes them, then
+/// hands the lead on. So jobs group only while an earlier group is committing: at low concurrency every group is one
+/// job, which takes the single path unchanged. A member the group gives back (its own refusal, a group that did not
+/// commit or whose outcome is unknown) also takes the single path, whose own marker read settles it.
+#[derive(Debug, Default)]
+pub(crate) struct Grouper {
+    state: Mutex<GroupState>,
+    changed: Condvar,
+    /// Members published in a group, and the groups that committed.
+    pub(crate) grouped: AtomicU64,
+    pub(crate) groups: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct GroupState {
+    next: u64,
+    queue: VecDeque<(u64, Arc<Job>)>,
+    /// Each decided job: `true` when its group committed it.
+    done: HashMap<u64, bool>,
+    leading: bool,
+}
+
+/// Removes a publication thread's own job from the queue (and any decision for it) when its call ends.
+struct Own<'a> {
+    grouper: &'a Grouper,
+    id: u64,
+}
+
+impl Drop for Own<'_> {
+    fn drop(&mut self) {
+        let mut s = self.grouper.lock();
+        s.queue.retain(|(i, _)| *i != self.id);
+        s.done.remove(&self.id);
+    }
+}
+
+/// Ends a lead, panicking or not: every member still undecided is given back (`false`), and the lead is handed on.
+struct Lead<'a> {
+    grouper: &'a Grouper,
+    ids: Vec<u64>,
+    results: Vec<bool>,
+}
+
+impl Drop for Lead<'_> {
+    fn drop(&mut self) {
+        let mut s = self.grouper.lock();
+        for (i, id) in self.ids.iter().enumerate() {
+            s.done
+                .insert(*id, self.results.get(i).copied().unwrap_or(false));
+        }
+        s.leading = false;
+        drop(s);
+        self.grouper.changed.notify_all();
+    }
+}
+
+impl Grouper {
+    fn lock(&self) -> MutexGuard<'_, GroupState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tests: queues `job` as a publication thread waiting for its group would (its ID).
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&self, job: Arc<Job>) -> u64 {
+        let mut s = self.lock();
+        let id = s.next;
+        s.next = s.next.wrapping_add(1);
+        s.queue.push_back((id, job));
+        id
+    }
+
+    /// Tests: the decision of queued job `id`, once its group decided it.
+    #[cfg(test)]
+    pub(crate) fn decided(&self, id: u64) -> Option<bool> {
+        self.lock().done.get(&id).copied()
+    }
+
+    /// Tests: the jobs still queued.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.lock().queue.len()
+    }
+
+    /// Whether `job` may publish in a group: group publication is on (`object_meta_group_publication`), and `job` is a
+    /// plain answered PUT (no part, no Complete) whose answer settles (C1).
+    pub(crate) fn eligible(ack: &BenchAck, job: &Job) -> bool {
+        ack.group_publication.load(Ordering::Relaxed)
+            && ack.settles().is_some()
+            && job.part.is_none()
+            && job.complete.is_none()
+    }
+
+    /// Whether `a` and `b` may share a group transaction: one scope (INV-MD-04), distinct keys and distinct outbox
+    /// partitions (`publication::may_group`).
+    pub(crate) fn compatible(a: &Job, b: &Job) -> bool {
+        use nv_stx_metadata::authority::MetadataScope;
+        use nv_stx_object_io::pipeline::committed_event::partition_of;
+        let d = super::bench_replay::deadline();
+        (a.put.bucket, &a.put.key) != (b.put.bucket, &b.put.key)
+            && partition_of(a.put.bucket, &a.put.key) != partition_of(b.put.bucket, &b.put.key)
+            && MetadataScope::for_maintenance(&a.ctx, d)
+                .same_authority(&MetadataScope::for_maintenance(&b.ctx, d))
+    }
+
+    /// The group a lead publishes: the front job and, in queue order, every queued job compatible with all taken so
+    /// far, at most `MAX_GROUP`. The others stay queued, in order.
+    fn take(queue: &mut VecDeque<(u64, Arc<Job>)>) -> Vec<(u64, Arc<Job>)> {
+        use nv_stx_object_io::pipeline::publication::MAX_GROUP;
+        let mut taken: Vec<(u64, Arc<Job>)> = Vec::new();
+        let mut left = VecDeque::with_capacity(queue.len());
+        while let Some(e) = queue.pop_front() {
+            if taken.len() < MAX_GROUP && taken.iter().all(|t| Self::compatible(&t.1, &e.1)) {
+                taken.push(e);
+            } else {
+                left.push_back(e);
+            }
+        }
+        *queue = left;
+        taken
+    }
+
+    /// Publishes `job` in a group: `true` when a group transaction committed it (its own CommitId and generation),
+    /// `false` when it was given back (the caller publishes it alone). Blocks until it is decided.
+    pub(crate) fn publish(
+        &self,
+        publisher: &dyn BgPublish,
+        rt: &tokio::runtime::Handle,
+        job: &Arc<Job>,
+    ) -> bool {
+        let id = {
+            let mut s = self.lock();
+            let id = s.next;
+            s.next = s.next.wrapping_add(1);
+            s.queue.push_back((id, Arc::clone(job)));
+            id
+        };
+        // review M3: however this call ends (a panic while leading included), its job leaves the queue with it: no
+        // later lead publishes a job whose thread, read barrier and record hold are gone. Declared before the lock
+        // below, so it drops after it
+        let _own = Own { grouper: self, id };
+        let mut s = self.lock();
+        loop {
+            if let Some(r) = s.done.remove(&id) {
+                return r;
+            }
+            if s.leading {
+                s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            s.leading = true;
+            let group = Self::take(&mut s.queue);
+            drop(s);
+            let mut lead = Lead {
+                grouper: self,
+                ids: group.iter().map(|g| g.0).collect(),
+                results: Vec::new(),
+            };
+            lead.results = self.publish_group(publisher, rt, &group);
+            drop(lead);
+            s = self.lock();
+        }
+    }
+
+    /// One lead's publication of `group`: each member's decision, in order. A group of one is given back (the single
+    /// path, unchanged); a member the group refuses on its own is given back and the rest are grouped again.
+    fn publish_group(
+        &self,
+        publisher: &dyn BgPublish,
+        rt: &tokio::runtime::Handle,
+        group: &[(u64, Arc<Job>)],
+    ) -> Vec<bool> {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        use nv_stx_object_io::pipeline::publication::GroupOutcome;
+        let mut results = vec![false; group.len()];
+        // last writer wins, as `settle_with` publishes each answered PUT: G3 on the locked head
+        let guarded: Vec<PutRequest> = group
+            .iter()
+            .map(|(_, j)| PutRequest {
+                conditional: PutCondition::HeadOlderThan(j.committed_at_ns),
+                ..j.put.clone()
+            })
+            .collect();
+        let mut live: Vec<usize> = (0..group.len()).collect();
+        while live.len() > 1 {
+            let reqs: Vec<PublishRequest<'_>> = live
+                .iter()
+                .map(|&i| publish_request(&group[i].1, &guarded[i]))
+                .collect();
+            match publisher.publish_group_until_on(rt, &reqs, super::bench_replay::deadline()) {
+                GroupOutcome::Committed(outs) => {
+                    let mut n = 0u64;
+                    for (o, &i) in outs.iter().zip(&live) {
+                        let j = &group[i].1;
+                        // only this job's own commit counts as its publication
+                        results[i] = o.commit_id == j.commit_id && o.generation == j.put.generation;
+                        n += u64::from(results[i]);
+                    }
+                    self.grouped.fetch_add(n, Ordering::Relaxed);
+                    self.groups.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                GroupOutcome::Member(k, e) => {
+                    tracing::debug!(code = %e.code(), "S6.28 L1: a group member was refused on its own; it publishes alone");
+                    live.remove(k);
+                }
+                GroupOutcome::Failed(e) => {
+                    tracing::debug!(code = %e.code(), members = live.len(), "S6.28 L1: a group did not commit; each member publishes alone");
+                    break;
+                }
+            }
+        }
+        results
     }
 }
 
@@ -449,6 +672,20 @@ impl super::node_window::PendingPlaces for BenchAck {
             }
         }
         (busy, floor)
+    }
+}
+
+impl BenchAck {
+    /// S6.28 L1: turns group publication on or off (`object_meta_group_publication`, read at start); one WARN when on.
+    pub(crate) fn set_group_publication(&self, on: bool) {
+        self.group_publication.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_GROUP_PUBLICATION_KEY,
+                "S6.28 L1: answered one-sync PUTs that wait while a group commits publish several per metadata \
+                 transaction (up to 8); off by default until the card and arm64 A/Bs"
+            );
+        }
     }
 }
 
@@ -1025,6 +1262,8 @@ impl BenchAck {
                 .answered_publications_lock_refused
                 .load(Ordering::Relaxed),
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
+            grouped = self.groups.grouped.load(Ordering::Relaxed),
+            groups = self.groups.groups.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
     }
@@ -1833,6 +2072,15 @@ pub(crate) trait BgPublish: Send + Sync {
         deadline: nv_stx_errors::Deadline,
     ) -> Result<PublishOutcome, NvStxError>;
 
+    /// S6.28 L1: [`Publish::publish_group_until`], run to its end on `rt`.
+    #[cfg(feature = "data-path")]
+    fn publish_group_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> nv_stx_object_io::pipeline::publication::GroupOutcome;
+
     /// Option (A): [`Publish::marker_until`], run to its end on `rt`.
     ///
     /// # Errors
@@ -1901,6 +2149,16 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         deadline: nv_stx_errors::Deadline,
     ) -> Result<PublishOutcome, NvStxError> {
         rt.block_on(self.publish_until(req, deadline))
+    }
+
+    #[cfg(feature = "data-path")]
+    fn publish_group_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> nv_stx_object_io::pipeline::publication::GroupOutcome {
+        rt.block_on(self.publish_group_until(reqs, deadline))
     }
 
     #[cfg(feature = "data-path")]
@@ -2667,9 +2925,18 @@ impl BenchPut {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
+                let job: Arc<Job> = Arc::from(job);
+                // S6.28 L1: at the front of its key's queue, the job may publish in a group transaction; given back,
+                // it takes the single path below
+                let grouped = Grouper::eligible(&pending.ack, &job)
+                    && pending.ack.groups.publish(&*publisher, &rt, &job);
                 // option (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
                 // withdrawn (an unsettled one is left to the next start's replay); one arm selector (C1)
-                let published = publish_answered(&*publisher, &rt, &job, &pending.ack);
+                let published = if grouped {
+                    Ok(())
+                } else {
+                    publish_answered(&*publisher, &rt, &job, &pending.ack)
+                };
                 match published {
                     Ok(()) => {
                         // S6.23 (q81): visible on every node from now on
