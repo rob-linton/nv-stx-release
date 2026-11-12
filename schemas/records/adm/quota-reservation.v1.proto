@@ -1,0 +1,42 @@
+// x-nv-stx-seam: SEAM-21
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-21 §3.7.3 record body of an open quota reservation (SEAM-21 slice 2, logical_total_bytes per bucket): SEAM-03
+// QuotaReservation `0x60`, keyed `(scope_kind:u8, scope_id:id128, reservation_id:id128)` under its first entry's scope
+// (slice 2: scope_kind 0x04 Bucket), `schema_id` 0x1502 (a pilot allocation in SEAM-21's 0x15xx range),
+// `schema_version` 1. The SEAM-03 §3.6.11 row and the key-layout `schemas` entry are owed in the daily docs PR.
+//
+// The Rust mirror is `nv-stx-metadata::records::quota::QuotaReservation` (hand-written). nv-stx-storage writes it at
+// W1 (one CP-019 namespace transaction with the shard it debits), the publication deletes it at E8 (SEAM-05 G10), a
+// release deletes it after fencing the holder (the candidate's Abandoned marker, SEAM-05 G13).
+//
+// Rules (every violation is MD_VALUE_MALFORMED; a writer never stores what a reader refuses, INV-MD-38):
+// - reservation_id: 16 bytes, not all zero, equal to the key's (SEAM-02 ReservationId 0x00B0).
+// - kind: SEAM-21 ReservationKind 1..=14 (slice 2 writes 1 PutObject).
+// - anchor: 16 bytes, not all zero: the reserving PUT's CommitId.
+// - entries: 1..=16; each scope_kind 0x02..=0x06 with a non-zero 16-byte scope_id, dimension 1..=0xFFFF, shard < 64,
+//   amount > 0 (a net change <= 0 writes no reservation, OD-ADM-06). The first entry's scope is the key's.
+// - state: 1 Reserved (committed and released reservations are deleted).
+// - created_tso_ms, expires_tso_ms: 0 in slice 2 (no expiry or sweeper yet, gap F7).
+// Not carried yet (SEAM-21 §3.7.3): owner, actor, generations, holder, class.
+syntax = "proto3";
+
+package nvstx.adm.v1;
+
+message ReservationEntry {
+  uint32 scope_kind = 1;  // SEAM-21 §3.3
+  bytes scope_id = 2;     // 16 B
+  uint32 dimension = 3;   // SEAM-21 §3.4 DimensionCode
+  uint32 shard = 4;       // < 64
+  uint64 amount = 5;      // > 0
+}
+
+message QuotaReservation {
+  bytes reservation_id = 1;            // ReservationId
+  uint32 kind = 2;                     // ReservationKind
+  bytes anchor = 3;                    // CommitId
+  repeated ReservationEntry entries = 4;
+  uint32 state = 5;                    // 1 Reserved
+  uint64 created_tso_ms = 6;
+  uint64 expires_tso_ms = 7;
+}

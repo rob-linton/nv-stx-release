@@ -1698,7 +1698,7 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
         "nvstx-cp020:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
         "nvstx-cp020:x:988:\n",
     );
-    for instance in ["cp-020", "cp-0230", "CP-023", "cp-023 ", ""] {
+    for instance in ["cp-020", "cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
         let e = service_account(&b.host.root, uid, instance).unwrap_err();
         assert!(
             e.detail
@@ -1713,6 +1713,11 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
     );
     assert_eq!(
         nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
+        None
+    );
+    // S4.22 S2a: cp-006 is hostable but its unit drop-ins are packaging (out of the slice), so it has none either
+    assert_eq!(
+        nv_stx_config::bootstrap::interim_provider_service_account("cp-006"),
         None
     );
 }
