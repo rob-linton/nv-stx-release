@@ -446,6 +446,31 @@
         },
         "additionalProperties": false
       },
+      "ReadinessView": {
+        "description": "D/readiness: the session and each card's readiness projection",
+        "type": "object",
+        "required": ["cards", "session_id"],
+        "properties": {
+          "cards": {"type": "array", "items": {"$ref": "#/components/schemas/CardReadinessView"}},
+          "session_id": {"description": "SEAM-02 DevSessionId `ds_...`", "type": "string"}
+        },
+        "additionalProperties": false
+      },
+      "CardReadinessView": {
+        "description": "One card's five PDE §2 L31 states. card_registered: the console's registry record. development_channel_authenticated: a live nvcc/1 session with channel.dev negotiated (not_ready without a live session). core_installed, development_enabled and data_stack_ready come from that live session's HELLO (unknown without one): a HELLO comes from a running core (loaded_core when it names the digest), mode Development, key 20.2",
+        "type": "object",
+        "required": ["card_registered", "core_installed", "data_stack_ready", "development_channel_authenticated", "development_enabled", "loaded_core", "node_id"],
+        "properties": {
+          "card_registered": {"type": "string", "enum": ["ready", "not_ready"]},
+          "core_installed": {"type": "string", "enum": ["ready", "unknown"]},
+          "data_stack_ready": {"type": "string", "enum": ["ready", "not_ready", "unknown"]},
+          "development_channel_authenticated": {"type": "string", "enum": ["ready", "not_ready"]},
+          "development_enabled": {"type": "string", "enum": ["ready", "not_ready", "unknown"]},
+          "loaded_core": {"description": "ArtifactDigest text form sha256:<hex>; null when the card's HELLO does not name it or no session is live", "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+          "node_id": {"description": "SEAM-02 NodeId text form", "type": "string"}
+        },
+        "additionalProperties": false
+      },
       "NoFields": {
         "description": "An object with no members",
         "type": "object",
@@ -640,6 +665,26 @@
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
+        "x-nv-stx-feature": "API-P06"
+      }
+    },
+    "/dev/v1/sessions/{session_id}/readiness": {
+      "parameters": [{"$ref": "#/components/parameters/session_id"}],
+      "get": {
+        "operationId": "dev.sessions.readiness.get",
+        "summary": "The readiness projection of the caller's session's cards (PDE §2 L31; WP-D1-04 task 3): per card, core installed, card registered, development enabled, development channel authenticated and data stack ready, each ready, not_ready or unknown, from the console's registry and the card's live HELLO (no call to the card). Another principal's session or an unknown one is the concealed 404",
+        "responses": {
+          "200": {
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReadinessView"}}},
+            "description": "One entry per session card, in the session's order"
+          },
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        },
+        "security": [{"consoleSession": []}],
+        "x-nv-stx-action": "dev.session",
         "x-nv-stx-feature": "API-P06"
       }
     },

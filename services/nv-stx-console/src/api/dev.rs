@@ -70,6 +70,9 @@
 //!
 //! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
 //!   in one batch.
+//! - `GET /dev/v1/sessions/{ds}/readiness` ([`readiness`], WP-D1-04 task 3): each session card's five PDE readiness
+//!   states (core installed, card registered, development enabled, development channel authenticated, data stack
+//!   ready) from the registry and the card's live HELLO.
 //! - `POST /dev/v1/sessions/{ds}/reset` and `…/reseed` ([`reset_workspace`], WP-D1-04 task 5): the creator asks for
 //!   a new disposable workspace; the session's workspace generation goes up by one and nothing else changes (pins,
 //!   binding, floors, registry). The card side is `pending` until `dev.workspace.reset|reseed` is carried.
@@ -1103,6 +1106,89 @@ pub(crate) async fn start(ds: &str, session: &VerifiedSession, console: &Arc<Con
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
+}
+
+/// The `D/readiness` suffix.
+pub(crate) const READINESS_SUFFIX: &str = "/readiness";
+const READY: &str = "ready";
+const NOT_READY: &str = "not_ready";
+const UNKNOWN: &str = "unknown";
+
+/// `GET /dev/v1/sessions/{ds}/readiness`.
+#[derive(Debug, Serialize)]
+struct ReadinessView {
+    session_id: String,
+    cards: Vec<CardReadinessView>,
+}
+
+/// One session card's five PDE §2 L31 states, each `ready`, `not_ready` or `unknown`, and the running core's digest
+/// when the card reports one.
+#[derive(Debug, Serialize)]
+struct CardReadinessView {
+    node_id: String,
+    core_installed: &'static str,
+    card_registered: &'static str,
+    development_enabled: &'static str,
+    development_channel_authenticated: &'static str,
+    data_stack_ready: &'static str,
+    loaded_core: Option<String>,
+}
+
+/// `GET /dev/v1/sessions/{ds}/readiness` (WP-D1-04 task 3; PDE §2 L31 and §4 L82): the readiness projection of each
+/// card of the caller's session, from what the console holds now, never a call to the card:
+/// - `card_registered`: the card's registry record on this console (`ready`), or none (`not_ready`);
+/// - `development_channel_authenticated`: a live `nvcc/1` session from the card with `channel.dev` negotiated
+///   (`ready`), a live one without it or none at all (`not_ready`);
+/// - from that live session's HELLO only (`unknown` without one): `core_installed` (a HELLO comes from a running core:
+///   `ready`, with `loaded_core` when key 15 names it), `development_enabled` (mode `Development`, else `not_ready`)
+///   and `data_stack_ready` (key 20.2).
+///
+/// Another principal's session or none is the concealed 404 (the router's owner rule; checked here too). A read: not
+/// audited, nothing written.
+pub(crate) fn readiness(ds: &str, session: &VerifiedSession, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let by = session.principal_id.to_text();
+    let read = console.store.read(|e| {
+        e.session(ds).filter(|x| x.created_by == by).map(|x| {
+            x.cards
+                .iter()
+                .map(|n| (n.clone(), e.device(n).is_some()))
+                .collect::<Vec<_>>()
+        })
+    });
+    let cards = match read {
+        Ok(Some(c)) => c,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let state = |b: bool| if b { READY } else { NOT_READY };
+    let cards = cards
+        .into_iter()
+        .map(|(node_id, registered)| {
+            let o = console.channels.observed(&node_id);
+            let core = o.as_ref().map(|o| o.loaded_core).filter(|d| d.0 != [0; 32]);
+            CardReadinessView {
+                core_installed: if o.is_some() { READY } else { UNKNOWN },
+                card_registered: state(registered),
+                development_enabled: o
+                    .as_ref()
+                    .map_or(UNKNOWN, |o| state(o.mode == ModeCode::Development)),
+                development_channel_authenticated: state(o.as_ref().is_some_and(|o| o.dev)),
+                data_stack_ready: o.as_ref().map_or(UNKNOWN, |o| state(o.data_ready)),
+                loaded_core: core.map(|d| d.to_string()),
+                node_id,
+            }
+        })
+        .collect();
+    json(
+        200,
+        &ReadinessView {
+            session_id: ds.to_owned(),
+            cards,
+        },
+    )
 }
 
 /// A card read of a development session (WP-D1-01 T6c, T6d).

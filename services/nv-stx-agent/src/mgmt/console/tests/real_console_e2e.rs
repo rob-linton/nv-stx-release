@@ -1739,7 +1739,8 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
     );
 }
 
-/// WP-D1-04 task 5 e2e, both ends real (the console process, role `pdk`, and the card's `nvcc/1` channel): a started
+/// WP-D1-04 task 5 e2e, both ends real (the console process, role `pdk`, and the card's `nvcc/1` channel), with
+/// task 3's `D/readiness` over the live session first (all five states read from the card's HELLO). A started
 /// development session's `D/reset` and `D/reseed` reach the card as `dev.workspace.reset|reseed`, which runs its
 /// §3.12 checks against its own binding and mode.
 /// - ALLOW: each answers 200 with the next workspace generation and the card's own answer, `applied` (no failpoint
@@ -1784,6 +1785,42 @@ fn a_workspace_reset_reaches_the_real_card_and_a_narrowed_binding_refuses_it() {
     let ds = json(&body)["session_id"].as_str().unwrap().to_owned();
     let (st, body) = send("POST", &format!("/dev/v1/sessions/{ds}/start"), "");
     assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    // WP-D1-04 task 3: the readiness projection over the live channel. The card's HELLO names no role and reports
+    // its data stack not ready (console_channel.rs: key 20.2 false, no role runs under the agent)
+    let (st, body) = send("GET", &format!("/dev/v1/sessions/{ds}/readiness"), "");
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let r = json(&body);
+    let c = &r["cards"][0];
+    assert_eq!(
+        (
+            r["session_id"].as_str(),
+            r["cards"].as_array().map(Vec::len),
+            c["node_id"].as_str(),
+            c["core_installed"].as_str(),
+            c["card_registered"].as_str(),
+            c["development_enabled"].as_str(),
+            c["development_channel_authenticated"].as_str(),
+            c["data_stack_ready"].as_str(),
+        ),
+        (
+            Some(ds.as_str()),
+            Some(1),
+            Some(nd.as_str()),
+            Some("ready"),
+            Some("ready"),
+            Some("ready"),
+            Some("ready"),
+            Some("not_ready"),
+        ),
+        "{body}"
+    );
+    assert!(
+        c["loaded_core"].is_null()
+            || c["loaded_core"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("sha256:")),
+        "{body}"
+    );
     let state = || {
         let (st, body) = send(
             "GET",

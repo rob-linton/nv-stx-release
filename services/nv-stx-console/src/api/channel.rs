@@ -262,6 +262,8 @@ pub(crate) struct Observed {
     pub(crate) pending_operations: Vec<OperationId>,
     /// `channel.desired-state-receipt` enabled on the session (T5).
     pub(crate) receipts: bool,
+    /// Key 20.2: the card reports its selected data stack ready (the dev readiness projection, WP-D1-04 task 3).
+    pub(crate) data_ready: bool,
 }
 
 /// One node-route call over the channel (the card runs SEAM-23 §3.12 checks 1-9, then step 10 serves the route): its
@@ -1112,6 +1114,7 @@ async fn session(
         core_generation: hello.core_generation,
         pending_operations: hello.pending_operations.iter().map(|p| p.op_id).collect(),
         receipts,
+        data_ready: hello.readiness.data_ready,
     };
     let (mut superseded, mut commands) =
         console

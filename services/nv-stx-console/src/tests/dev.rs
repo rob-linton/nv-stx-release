@@ -2085,3 +2085,144 @@ fn a_planned_d_row_answers_unsupported_feature_to_its_creator_only() {
     });
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// WP-D1-04 task 3, `D/readiness` through the real router, with no card channel live (the live case is the agent's
+/// real-console e2e).
+/// - DENY: no credential is 401; another principal's session and an unknown one are the concealed 404.
+/// - ALLOW: the creator's session lists its card: registered on this console (`ready`), no live development channel
+///   (`not_ready`), and the three HELLO facts `unknown`, with no loaded core; once the card's registry record is gone,
+///   `card_registered` is `not_ready`. A read: nothing is written.
+#[test]
+fn readiness_projects_the_registry_and_the_channel_for_the_creator_only() {
+    let d = scratch("dev-readiness");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card = NodeId::from_bytes([0x44; 16]).unwrap().to_text();
+    let theirs = "ds_".to_owned() + &"f".repeat(26);
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> = s.transact(|_| {
+            Ok((
+                vec![
+                    Rec::Device(device(&card, &["dev"])),
+                    Rec::Session(crate::store::DevSession {
+                        id: theirs.clone(),
+                        cards: vec![card.clone()],
+                        development_epochs: Vec::new(),
+                        workspace: "ws-other".to_owned(),
+                        permitted_operations: vec!["builds".to_owned()],
+                        external_test_endpoints: Vec::new(),
+                        state: DevSessionState::Created,
+                        created_by: "pr_".to_owned() + &"c".repeat(26),
+                        created_unix_ms: 1,
+                        expires_unix_ms: u64::MAX,
+                        workspace_reset: None,
+                    }),
+                ],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({
+                "cards": [card],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ["builds"],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let mine = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let readiness = |ds: &str| format!("/dev/v1/sessions/{ds}/readiness");
+        let before = journal();
+
+        // DENY
+        let (st, body) = ask(get(&readiness(&mine), None)).await.unwrap();
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (401, "AUZ_TOKEN_INVALID"),
+            "{body}"
+        );
+        let unknown = "ds_".to_owned() + &"d".repeat(26);
+        for ds in [&theirs, &unknown] {
+            let (st, body) = ask(get(&readiness(ds), Some(&admin))).await.unwrap();
+            assert_eq!(
+                (st, val(&body)["code"].clone()),
+                (404, serde_json::json!("not_found")),
+                "{ds}: {body}"
+            );
+        }
+
+        // ALLOW
+        let entry = |node: &str, registered: &str| {
+            serde_json::json!({
+                "node_id": node,
+                "core_installed": "unknown",
+                "card_registered": registered,
+                "development_enabled": "unknown",
+                "development_channel_authenticated": "not_ready",
+                "data_stack_ready": "unknown",
+                "loaded_core": null,
+            })
+        };
+        let (st, body) = ask(get(&readiness(&mine), Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)),
+            (
+                200,
+                serde_json::json!({"session_id": mine, "cards": [entry(&card, "ready")]})
+            ),
+            "{body}"
+        );
+        assert_eq!(journal(), before, "a read writes nothing");
+        // a second session card with no registry record on this console: not registered
+        let other = NodeId::from_bytes([0x45; 16]).unwrap().to_text();
+        let pinned: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let x = e.session(&mine).unwrap().clone();
+            Ok((
+                vec![Rec::Session(crate::store::DevSession {
+                    cards: vec![card.clone(), other.clone()],
+                    ..x
+                })],
+                (),
+            ))
+        });
+        assert!(pinned.is_ok());
+        let (st, body) = ask(get(&readiness(&mine), Some(&admin))).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["cards"].clone()),
+            (
+                200,
+                serde_json::json!([entry(&card, "ready"), entry(&other, "not_ready")])
+            ),
+            "{body}"
+        );
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
