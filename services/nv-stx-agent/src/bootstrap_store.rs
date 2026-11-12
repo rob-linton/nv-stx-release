@@ -55,7 +55,8 @@ use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 
 use crate::journal::store::{
-    AUDIT_RECORD, AuditWindow, LocalOnlyMutation, PersistError, Store, Teardown,
+    AUDIT_RECORD, AuditWindow, LocalOnlyMutation, PersistError, RebuildError, RebuildPlan,
+    RebuildRefusal, Rebuilt, Store, Teardown,
 };
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
@@ -115,6 +116,20 @@ pub(crate) trait Journal: Send {
     fn audit_generation(&self) -> u64 {
         0
     }
+    /// Phase A of an in-place rebuild (SEAM-17 §3.19 Journal rebuild row; [`Store::rebuild_plan`]): nothing written. A
+    /// test double has no files to rebuild: `None`.
+    fn rebuild_plan(&self) -> Option<RebuildPlan> {
+        None
+    }
+    /// An in-place rebuild of a journal read-only after an I/O error, `ev` its first append ([`Store::rebuild`]). A test
+    /// double refuses it as unreadable, with nothing done.
+    ///
+    /// # Errors
+    /// [`RebuildError`]; the journal stays read-only after every one.
+    fn rebuild(&mut self, ev: &DecodedAuditEvent) -> Result<Rebuilt, RebuildError> {
+        let _ = ev;
+        Err(RebuildError::Refused(RebuildRefusal::Unreadable))
+    }
 }
 
 impl Journal for Store {
@@ -154,6 +169,12 @@ impl Journal for Store {
     }
     fn audit_generation(&self) -> u64 {
         Store::audit_generation(self)
+    }
+    fn rebuild_plan(&self) -> Option<RebuildPlan> {
+        Some(Store::rebuild_plan(self))
+    }
+    fn rebuild(&mut self, ev: &DecodedAuditEvent) -> Result<Rebuilt, RebuildError> {
+        Store::rebuild(self, ev)
     }
 }
 
@@ -343,6 +364,22 @@ fn append(
     })
 }
 
+/// The fold of `j` for `node_realm` and whether it is damaged, as [`JournalBootstrapStore::open`] decides it.
+fn open_fold(j: &dyn Journal, node_realm: RealmId) -> (Fold, bool) {
+    match Fold::from_frames(j.frames()) {
+        Some(fold) => {
+            // SEAM-14 INV-AUZ-04: the node realm is the one written with the claim; another one is refused, and this
+            // store holds the node realm's accounts only, so an account of any other realm is corruption (no write here
+            // makes one; S4 gate S4-7)
+            let realm_ok = fold.claim.as_ref().is_none_or(|c| c.realm == node_realm)
+                && fold.accounts.iter().all(|a| a.record.realm == node_realm);
+            let damaged = j.read_only() || !realm_ok;
+            (fold, damaged)
+        }
+        None => (Fold::default(), true),
+    }
+}
+
 /// The agent's [`BootstrapStore`] and [`LocalCredentialStore`] over the host journal (module doc). Clones share one
 /// state and one journal.
 #[derive(Clone)]
@@ -373,18 +410,7 @@ impl JournalBootstrapStore {
     ) -> Result<Self, StoreError> {
         let (fold, damaged) = {
             let j = journal.lock().map_err(|_| StoreError::Unavailable)?;
-            match Fold::from_frames(j.frames()) {
-                Some(fold) => {
-                    // SEAM-14 INV-AUZ-04: the node realm is the one written with the claim; another one is refused, and
-                    // this store holds the node realm's accounts only, so an account of any other realm is corruption
-                    // (no write here makes one; S4 gate S4-7)
-                    let realm_ok = fold.claim.as_ref().is_none_or(|c| c.realm == node_realm)
-                        && fold.accounts.iter().all(|a| a.record.realm == node_realm);
-                    let damaged = j.read_only() || !realm_ok;
-                    (fold, damaged)
-                }
-                None => (Fold::default(), true),
-            }
+            open_fold(&*j, node_realm)
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -537,6 +563,23 @@ impl JournalBootstrapStore {
             }
         }
         Err(StoreError::Unavailable)
+    }
+
+    /// Refolds the handle from the journal as [`Self::open`] does, after an in-place rebuild of the journal (SEAM-17
+    /// §3.19 Journal rebuild row): the rebuild proved every frame on disk is one this handle saw acknowledged and cut
+    /// the rest, so an unknown outcome's latch has no batch left to miss. The verdict is the open's on the same frames,
+    /// exactly what a restart refolds; damage stays damage.
+    ///
+    /// # Errors
+    /// `Unavailable` when a lock is poisoned.
+    pub(crate) fn refold_after_rebuild(&self) -> Result<(), StoreError> {
+        let mut inner = self.inner.lock().map_err(|_| StoreError::Unavailable)?;
+        let journal = Arc::clone(&inner.journal);
+        let j = journal.lock().map_err(|_| StoreError::Unavailable)?;
+        let (fold, damaged) = open_fold(&*j, inner.node_realm);
+        inner.fold = fold;
+        inner.damaged = damaged;
+        Ok(())
     }
 
     /// Appends one audit-only J1 event, its exact SEAM-18 bytes, through [`Journal::append_audit_event`].

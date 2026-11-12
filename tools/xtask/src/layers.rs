@@ -1796,7 +1796,8 @@ fn check_core_plugin_boundary(ws: &Workspace, layers: &Layers) -> Findings {
 const CABI_PROTOTYPE: &str = "cabi-prototype";
 
 /// SEAM-16 CT-EXT-95: while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open, the provisional C ABI loader is test
-/// tooling. No `[artifacts]` package enables `nv-stx-extension/cabi-prototype`, neither on its dependency edge nor
+/// tooling. No package in an artifact's release graph (the `[artifacts]` package and every first-party crate it links
+/// over normal edges) enables `nv-stx-extension/cabi-prototype`, neither on its dependency edge nor
 /// through any of its own features (`<dep>/cabi-prototype` or `<dep>?/cabi-prototype`, whatever the dependency key, so
 /// a renamed edge is caught too). And no other feature of `nv-stx-extension` itself chains to `cabi-prototype`: the
 /// services enable `gate` and `full`, so `full = ["gate", "cabi-prototype"]` would put the loader into storage with no
@@ -1818,11 +1819,24 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
             }
         }
     }
-    for p in ws
-        .pkgs
-        .values()
-        .filter(|p| layers.artifacts.contains_key(&p.name))
-    {
+    // Every package in an artifact's release graph (its first-party closure over normal edges, the artifact
+    // included), with the artifact that reaches it: Cargo unifies features, so a library crate an artifact links that
+    // enables the loader puts it into the artifact as surely as the artifact's own manifest would (S4.12 coder review M2)
+    let mut reached: BTreeMap<String, String> = BTreeMap::new();
+    for a in layers.artifacts.keys().filter(|a| ws.pkgs.contains_key(*a)) {
+        for n in ws.fp_closure(a) {
+            reached.entry(n).or_insert_with(|| a.clone());
+        }
+    }
+    for p in ws.pkgs.values().filter(|p| p.name != "nv-stx-extension") {
+        let Some(artifact) = reached.get(&p.name) else {
+            continue;
+        };
+        let via = if *artifact == p.name {
+            String::new()
+        } else {
+            format!(" (linked by the artifact {artifact})")
+        };
         // SEAM-01 INV-WS-60 OD-WS-04: the provider artifact form is undecided, so no release graph presumes cdylib
         if p.deps.iter().any(|d| {
             d.name == "nv-stx-extension"
@@ -1830,7 +1844,7 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
                 && d.features.iter().any(|x| x == CABI_PROTOTYPE)
         }) {
             f.err(format!(
-                "SEAM-16 CT-EXT-95: {} enables nv-stx-extension/{CABI_PROTOTYPE} on its dependency edge; the \
+                "SEAM-16 CT-EXT-95: {} enables nv-stx-extension/{CABI_PROTOTYPE} on its dependency edge{via}; the \
                  provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
                 p.name
             ));
@@ -1838,7 +1852,7 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
         for (feat, vals) in &p.features {
             if vals.iter().any(|v| forwards(v)) {
                 f.err(format!(
-                    "SEAM-16 CT-EXT-95: {} feature `{feat}` enables nv-stx-extension/{CABI_PROTOTYPE}; the \
+                    "SEAM-16 CT-EXT-95: {} feature `{feat}` enables nv-stx-extension/{CABI_PROTOTYPE}{via}; the \
                      provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
                     p.name
                 ));
@@ -10829,6 +10843,66 @@ mod tests {
             let f = check_cabi_prototype_absent(&ws(vec![real]), &l);
             assert!(f.ok(), "{name}: {f:?}");
         }
+    }
+
+    /// SEAM-16 CT-EXT-95 (S4.12 coder review M2): a library crate an artifact links, directly or through another
+    /// library, cannot enable the loader for it either: Cargo unifies features, so the loader would be in the artifact.
+    #[test]
+    fn ct_ext_95_no_library_an_artifact_links_enables_the_cabi_prototype() {
+        let l = layers();
+        let lb = || {
+            test_pkg(
+                "nv-stx-lb",
+                meta(None),
+                &["nv-stx-extension/gate", "nv-stx-libx"],
+            )
+        };
+        // DENY: on the library's edge, one hop and two hops from the lb artifact
+        let lib = test_pkg(
+            "nv-stx-libx",
+            meta(None),
+            &["nv-stx-extension/cabi-prototype"],
+        );
+        let f = check_cabi_prototype_absent(&ws(vec![lb(), lib.clone()]), &l);
+        assert!(
+            f.has(
+                "SEAM-16 CT-EXT-95: nv-stx-libx enables nv-stx-extension/cabi-prototype on its dependency edge \
+                 (linked by the artifact nv-stx-lb)"
+            ),
+            "{f:?}"
+        );
+        let mid = test_pkg("nv-stx-libx", meta(None), &["nv-stx-liby"]);
+        let deep = test_pkg(
+            "nv-stx-liby",
+            meta(None),
+            &["nv-stx-extension/cabi-prototype"],
+        );
+        let f = check_cabi_prototype_absent(&ws(vec![lb(), mid, deep]), &l);
+        assert!(
+            f.has("SEAM-16 CT-EXT-95: nv-stx-liby enables nv-stx-extension/cabi-prototype"),
+            "two hops: {f:?}"
+        );
+        // DENY: through the library's own feature forward
+        let mut fwd = test_pkg("nv-stx-libx", meta(None), &["nv-stx-extension"]);
+        fwd.features.insert(
+            "default".into(),
+            vec!["nv-stx-extension/cabi-prototype".into()],
+        );
+        let f = check_cabi_prototype_absent(&ws(vec![lb(), fwd]), &l);
+        assert!(
+            f.has(
+                "SEAM-16 CT-EXT-95: nv-stx-libx feature `default` enables nv-stx-extension/cabi-prototype \
+                 (linked by the artifact nv-stx-lb)"
+            ),
+            "{f:?}"
+        );
+        // PRESERVE: the same library linked by no artifact, or only on the lb's dev edge (never in a release graph)
+        let alone = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+        assert!(check_cabi_prototype_absent(&ws(vec![alone, lib.clone()]), &l).ok());
+        let mut dev = lb();
+        dev.deps[1].kind = DepKind::Dev;
+        let f = check_cabi_prototype_absent(&ws(vec![dev, lib]), &l);
+        assert!(f.ok(), "dev edge: {f:?}");
     }
 
     /// S0.19 (XO condition, 10 November 2026), DENY: a fixture manifest enabling `nv-stx-identity/mgmt-report` is

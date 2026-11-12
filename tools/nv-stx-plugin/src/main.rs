@@ -47,7 +47,8 @@ nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-m
 nv-stx-plugin test [--dir <project>] [--host-only]\n       \
 nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] \
 [--meta <key>=<value>]... [--content-type <type>] \
-[--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only]\n       \
+[--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only] \
+[--body <file>, object.committed only]\n       \
 nv-stx-plugin dev --callback config.options --field <id> [--dir <project> | --worker <exe>] \
 [--config <file.json>] [--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <1-200>]\n       \
 nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--field <id> --value <json>]... \
@@ -210,6 +211,7 @@ fn declared_platform(m: &nv_stx_package::ArtifactManifest) -> PlatformFacts {
             .map(|(k, v)| (k.to_owned(), vec![v.to_owned()]))
             .collect(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 

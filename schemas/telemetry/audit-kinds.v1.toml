@@ -616,6 +616,39 @@ details_schema = "audit-event.v1.proto#MgtAccountChanged"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.19 node roles (node users are node.admin's)"
 
+# WP-D1-18 slice 3: a recovery session on agent.recovery.local asked the node to re-evaluate readiness and resume
+# (`POST /v1/recovery/resume`, MGT audit_code 83), written before the agent asks its provider ticker to recompute the run
+# set; nothing is requested when this record cannot be written. Actor the recovery principal with its session, target the
+# node, `origin_flags` bit 1 (recovery-role), origin recovery. Details: whether a reconcile was requested and the key_id
+# (`sha256:` and the hex SHA-256 of the public key) of the recovery key whose session asked. Never key bytes, a token or a
+# nonce.
+[[kind]]
+code           = 0x0007000F
+name           = "mgt.recovery.resumed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtRecoveryResumed"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 Resume row (re-evaluates readiness; ordinary APIs resume when their authorities are present)"
+
+# WP-D1-18 S2.18: a recovery session on agent.recovery.local rebuilt a host journal that was read-only after an I/O
+# error, in place (`POST /v1/recovery/journal/rebuild` with apply, MGT audit_code 88): the unacknowledged tail was cut
+# back to the last acknowledged frame boundary, the journal reopened on fresh descriptors and every acknowledged frame,
+# the identity, floors and recovery policy found byte-identical (SEAM-19 owner rulings Q2 (a)-(f), 12 November 2026).
+# Written as the first append on the reopened journal; the rebuild is refused and the journal stays read-only when it
+# cannot be written. The audit-only one-frame event (admitted up to mutation-floor, refused at recovery-floor; XO ruling,
+# 12 November 2026). Actor the recovery principal with its session, target the node, `origin_flags` bit 1
+# (recovery-role), origin recovery. Details: the bytes cut, the frames they held and the session key's key_id. Never key
+# bytes, a token, a nonce or a file path.
+[[kind]]
+code           = 0x00070010
+name           = "mgt.recovery.journal_rebuilt"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtRecoveryJournalRebuilt"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.19 Journal rebuild row (from the last valid snapshot and readable frames; never resets identity or floors)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

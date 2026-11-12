@@ -147,7 +147,27 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
     v.as_object_mut().expect("values").remove("runtime_dir");
     let c = parse_mapped(&file(v, ROLE)).expect("defaults");
     assert_eq!(c.lb_s3.port, Some(443));
+    assert_eq!(c.lb_s3_per_source, None, "the per-source cap's default");
+    // the per-source cap, carried as configured (1 and 8,192 are its bounds)
+    for n in [1u32, 256, 8_192] {
+        let mut v = values("per-source");
+        v["net"]["listeners"]["lb_s3"]["max_connections_per_source"] = json!(n);
+        let c = parse_mapped(&file(v, ROLE)).expect("a per-source cap");
+        assert_eq!(c.lb_s3_per_source, Some(usize::try_from(n).unwrap()));
+    }
     assert_eq!(c.runtime_dir, PathBuf::from("/run/nv-stx"));
+    // S6.27: `md5_workers` absent leaves the pool to size itself; 1 and 16 (the bounds) are carried
+    assert_eq!(c.md5_workers, None);
+    for n in [1_usize, 16] {
+        let mut v = values(&format!("md5-{n}"));
+        v["md5_workers"] = json!(n);
+        assert_eq!(
+            parse_mapped(&file(v, ROLE))
+                .expect("md5_workers")
+                .md5_workers,
+            Some(n)
+        );
+    }
 }
 
 #[test]
@@ -198,7 +218,11 @@ fn every_field_rule_refuses() {
         ("address not an IP", |v| v["net"]["frontend"]["address"] = json!("lb.example"), "net.frontend.address"),
         ("port 0", |v| v["net"]["listeners"]["lb_s3"]["port"] = json!(0), "net.listeners.lb_s3.port"),
         ("port 65536", |v| v["net"]["listeners"]["lb_s3"]["port"] = json!(65_536), "net.listeners.lb_s3.port"),
+        ("per-source 0", |v| v["net"]["listeners"]["lb_s3"]["max_connections_per_source"] = json!(0), "net.listeners.lb_s3.max_connections_per_source"),
+        ("per-source 8193", |v| v["net"]["listeners"]["lb_s3"]["max_connections_per_source"] = json!(8_193), "net.listeners.lb_s3.max_connections_per_source"),
         ("relative runtime_dir", |v| v["runtime_dir"] = json!("run/nv-stx"), "runtime_dir"),
+        ("md5_workers 0", |v| v["md5_workers"] = json!(0), "md5_workers"),
+        ("md5_workers 17", |v| v["md5_workers"] = json!(17), "md5_workers"),
     ];
     for (what, m, key) in deny {
         let mut v = values(what.replace(' ', "-").as_str());
@@ -921,9 +945,9 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
     );
 }
 
-/// E4b (multi-node bed): ALLOW: absent `storage_targets` is the one registry socket; two absolute sockets are both
-/// dialled, in order. DENY: an empty list, five sockets, a relative path, a `..` and a repeated socket.
-#[cfg(feature = "bed-file-identity")]
+/// E4b, S5.6 (every build): ALLOW: absent `storage_targets` is the one registry socket; two absolute sockets are both
+/// dialled, in order (a product build: one set of session inputs per socket, each with the `nvstx-storage` peer rule).
+/// DENY: an empty list, five sockets, a relative path, a `..` and a repeated socket.
 #[test]
 fn e4b_storage_targets_name_each_nodes_socket() {
     let c = parse_mapped(&file(values("targets-none"), ROLE)).expect("absent");
@@ -941,6 +965,27 @@ fn e4b_storage_targets_name_each_nodes_socket() {
             PathBuf::from("/run/b/storage/rpc.sock")
         ]
     );
+    // S5.6: the product start's session inputs, one per target, in order, each dialling its socket as `nvstx-storage`
+    #[cfg(not(feature = "bed-file-identity"))]
+    {
+        let inputs = crate::session::Inputs::product_targets(&c, &[], 4_243);
+        let shown: Vec<String> = inputs.iter().map(|i| format!("{i:?}")).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        for (s, sock) in shown
+            .iter()
+            .zip(["/run/a/storage/rpc.sock", "/run/b/storage/rpc.sock"])
+        {
+            assert!(
+                s.contains(sock) && s.contains("Account { uid: 4243 }"),
+                "{s}"
+            );
+        }
+        let one = parse_mapped(&file(values("targets-none-product"), ROLE)).expect("absent");
+        assert_eq!(
+            crate::session::Inputs::product_targets(&one, &[], 4_243).len(),
+            1
+        );
+    }
     let five: Vec<String> = (0..5).map(|i| format!("/run/{i}/rpc.sock")).collect();
     for (tag, bad) in [
         ("empty", json!([])),

@@ -94,6 +94,14 @@ impl ConnOutcome {
             }),
             // a close the client did not ask for (T1-37 r5: client-side `transport` refusals with a silent lb log); an
             // unsigned client can cause one at connection rate, so its line is rate-limited (SEAM-18, warn_gate)
+            // a client that ended its connection during a streamed GET's body (DLIO drops its prefetched GETs at an
+            // epoch end): the client's choice, not a server fault (XO, 12 November 2026)
+            ConnOutcome::Closed { requests, why } if why == CLIENT_ABORTED => tracing::info!(
+                listener = LB_S3_NAME,
+                outcome = why,
+                requests,
+                "lb.s3 connection aborted: the client ended it during a streamed GET's body"
+            ),
             ConnOutcome::Closed { requests, why } if abnormal(why) => limited(limit, || {
                 tracing::warn!(
                     listener = LB_S3_NAME,
@@ -125,6 +133,19 @@ fn abnormal(why: &str) -> bool {
             | "head_phase_lost"
             | "request_id_unavailable"
     )
+}
+
+/// The outcome of a connection whose client ended it during a streamed GET's body ([`ConnOutcome::log`]: INFO).
+const CLIENT_ABORTED: &str = "client_aborted";
+
+/// The outcome of a streamed GET aborted after its head: `client_aborted` when the client ended the connection, else
+/// `stream_aborted` (storage's side lost, a client stalled past the idle bound: abnormal, a WARN).
+fn aborted_why(client_gone: bool) -> &'static str {
+    if client_gone {
+        CLIENT_ABORTED
+    } else {
+        "stream_aborted"
+    }
 }
 
 /// The client address as CP-021 takes it.
@@ -356,13 +377,13 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         match answer.streamed {
             // a streamed GET stopped after its head: the client must see the body end short of its Content-Length,
             // so the connection is reset (no close_notify that could pass for a clean end) and never reused
-            Some(Streamed::Aborted) => {
+            Some(Streamed::Aborted { client_gone }) => {
                 if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
                     crate::serve::refuse(tcp);
                 }
                 return ConnOutcome::Closed {
                     requests: answered,
-                    why: "stream_aborted",
+                    why: aborted_why(client_gone),
                 };
             }
             // written and flushed by the relay, its head framed with this `closing`
@@ -554,5 +575,38 @@ mod tests {
         assert!(is_get(b"GET /b/k HTTP/1.1\r\n"));
         assert_eq!(GET_BODY_SEND_LIMIT, 1024 * 1024);
         assert_eq!(SEND_BUFFER_LIMIT, 16 * 1024);
+    }
+}
+
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod abort_outcome_tests {
+    use super::*;
+    use crate::log::capture::logged;
+
+    /// ALLOW: a connection whose client ended it during a streamed GET's body closes as `client_aborted`, one INFO
+    /// line. DENY: any other aborted stream (storage's side lost, a client stalled past the idle bound) still closes as
+    /// `stream_aborted`, a WARN.
+    #[test]
+    fn a_client_abort_closes_at_info_and_any_other_aborted_stream_stays_a_warn() {
+        for (client_gone, why, sev) in [
+            (true, "client_aborted", "INFO"),
+            (false, "stream_aborted", "WARN"),
+        ] {
+            assert_eq!(aborted_why(client_gone), why);
+            let ((), lines) = logged(|| {
+                ConnOutcome::Closed {
+                    requests: 3,
+                    why: aborted_why(client_gone),
+                }
+                .log(None);
+            });
+            let r = lines
+                .iter()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("a JSON record"))
+                .find(|r| r["f"]["outcome"] == why)
+                .expect("the connection's close line");
+            assert_eq!(r["sev"], sev, "{r}");
+        }
     }
 }

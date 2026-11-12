@@ -2166,3 +2166,327 @@ mod recycling {
         assert!(!header_of(&pool, &n.locator.segment_id).is_recycled());
     }
 }
+
+/// S6.29 (XO-approved design): the data-file read modes and write `DONTNEED` (`nv_stx_cp_014_xfs_store::data_io`).
+/// Each store takes a 4096-byte threshold so `dontneed` and `direct` really run on these small records. The oracle of
+/// every read is the bytes the test wrote; the store's stats only show which path ran.
+mod data_io_modes {
+    use super::*;
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+
+    const MIN: u64 = 4096;
+    const MARK: u8 = 0xEE;
+
+    fn io(read_mode: ReadMode, write_dontneed: bool) -> DataIo {
+        DataIo {
+            read_mode,
+            write_dontneed,
+            direct_min_bytes: MIN,
+        }
+    }
+
+    fn store_io(pool: &Pool, record_alignment: u32, data_io: DataIo) -> XfsStore {
+        XfsStore::new(
+            pool.root.try_clone().unwrap(),
+            XfsStoreConfig {
+                node: NodeId::from_bytes(NODE).unwrap(),
+                pool_id: OWNER.pool_id,
+                flush_profile: FlushProfile::DevelopmentUnqualified,
+                qualification: Qualification::DevelopmentOnly,
+                provider_digest: ArtifactDigest(DIGEST),
+                record_alignment,
+                check_block_size: CHECK_BLOCK,
+                target_size_bytes: 1 << 30,
+                first_segment_generation: 1,
+            },
+            Arc::new(Counter(AtomicU64::new(0))),
+            Arc::new(RawCodes),
+        )
+        .with_data_io(data_io)
+    }
+
+    /// A range read of `[s, s + n)`: the covering window (the relay slots' `read_window` path) equals the written
+    /// bytes, and nothing past the window is written. Returns the caller's whole buffer.
+    fn check_range(
+        st: &XfsStore,
+        sc: &StoreScope,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+        p: &[u8],
+        s: u64,
+        n: u64,
+    ) -> Vec<u8> {
+        let (ws, we) = window_of(s, n, p.len() as u64);
+        let mut buf = vec![0u8; (we - ws) as usize + 8192];
+        let rec = block_on(st.read_record(sc, range_req(r, s, n), &mut buf)).unwrap();
+        assert!(rec.blocks.is_some(), "[{s}, +{n}) is a window read");
+        assert_eq!(rec.payload, &p[ws as usize..we as usize], "[{s}, +{n})");
+        assert!(
+            buf[(we - ws) as usize..].iter().all(|b| *b == 0),
+            "[{s}, +{n})"
+        );
+        buf
+    }
+
+    fn sealed(
+        st: &XfsStore,
+        sc: &StoreScope,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+        p: &[u8],
+    ) {
+        let mut buf = vec![0u8; p.len() + 4096];
+        let rec = block_on(st.read_record_for_seal(sc, whole_req(r), &mut buf)).unwrap();
+        assert_eq!(rec.payload, p);
+    }
+
+    /// Byte-exact GETs in all three modes: whole and ranged, an unaligned start, an unaligned tail at the end of a
+    /// segment file (a stream segment holds no zero tail), reads below the threshold (they stay buffered: no counter
+    /// moves), a multi-chunk whole read over 1 MiB, and the sealed whole read. In `buffered` and `dontneed` no direct
+    /// descriptor is ever opened; in `direct` each reader opens one, lazily, on its first read over the threshold.
+    #[test]
+    fn every_read_mode_reads_byte_exact_and_only_direct_opens_a_direct_descriptor() {
+        for mode in ReadMode::ALL {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(&pool, ALIGN, io(mode, false));
+            let sc = scope(&OWNER, rw());
+            let tlvs = [profile_context()];
+            let d = OWNER.security_domain_id;
+            let small = pattern(1, 3000);
+            let mid = pattern(2, 10_001);
+            let big = pattern(3, (3 << 20) + 123);
+            let rs = block_on(st.write_records(
+                &sc,
+                batch(&[
+                    record(1, d, &small, &tlvs),
+                    record(2, d, &mid, &tlvs),
+                    record(3, d, &big, &tlvs),
+                ]),
+            ))
+            .unwrap();
+            let last = pattern(4, 9_999);
+            let tail = block_on(st.write_records(&sc, stream_batch(&[record(4, d, &last, &tlvs)])))
+                .unwrap()
+                .remove(0);
+            // harness: the stream record's span ends the segment file, so its tail read reaches the file's end
+            let seg = pool.file(&segment_path(
+                &OWNER.allocation_id,
+                &tail.locator.segment_id,
+            ));
+            assert_eq!(
+                std::fs::metadata(seg).unwrap().len(),
+                tail.locator.offset + u64::from(tail.locator.span_len),
+                "harness: the stream segment ends at its record"
+            );
+
+            // below the threshold: a 3000-byte whole read and a 1809-byte window ([9000, 10001) -> [8192, 10001))
+            assert_eq!(read_all(&st, &sc, &rs[0]), small, "{mode:?}");
+            check_range(&st, &sc, &rs[1], &mid, 9000, 1001);
+            let below = st.data_io_stats();
+            assert_eq!(
+                (below.direct_opens, below.direct_reads, below.dontneed_reads),
+                (0, 0, 0),
+                "{mode:?}: below the threshold every mode reads buffered"
+            );
+
+            // over the threshold: 9 payload reads
+            assert_eq!(read_all(&st, &sc, &rs[1]), mid, "{mode:?}");
+            check_range(&st, &sc, &rs[1], &mid, 1, 5000);
+            check_range(&st, &sc, &rs[1], &mid, 4097, 5904);
+            assert_eq!(read_all(&st, &sc, &rs[2]), big, "{mode:?}");
+            check_range(&st, &sc, &rs[2], &big, 12_345, 1_000_000);
+            check_range(&st, &sc, &tail, &last, 1, 9_998);
+            assert_eq!(read_all(&st, &sc, &tail), last, "{mode:?}");
+            sealed(&st, &sc, &rs[1], &mid);
+            sealed(&st, &sc, &rs[2], &big);
+
+            let s = st.data_io_stats();
+            assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
+            match mode {
+                ReadMode::Buffered => {
+                    assert_eq!(
+                        (s.direct_opens, s.direct_reads, s.dontneed_reads),
+                        (0, 0, 0)
+                    )
+                }
+                ReadMode::DontNeed => {
+                    assert_eq!(
+                        (s.direct_opens, s.direct_reads, s.dontneed_reads),
+                        (0, 0, 9)
+                    )
+                }
+                ReadMode::Direct => {
+                    // one reader per GET, one lazily opened direct descriptor each
+                    assert_eq!(
+                        (s.direct_opens, s.direct_reads, s.dontneed_reads),
+                        (9, 9, 0)
+                    );
+                    assert!(!s.direct_refused, "{s:?}");
+                    assert_eq!(s.dio_align, 4096, "{s:?}");
+                }
+            }
+        }
+    }
+
+    /// Tenancy (XO): with a 512-byte record alignment the middle record's aligned 4 KiB superset holds both
+    /// neighbours' bytes (checked from the segment file). After direct reads of the middle record, whole, as windows
+    /// (the relay slots' `read_window` path) and sealed, the caller's whole buffer, its unused capacity past the
+    /// payload included, holds no neighbour byte, and the payload is the record's.
+    #[test]
+    fn a_direct_read_releases_only_its_own_bytes_never_a_neighbours() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store_io(&pool, 512, io(ReadMode::Direct, false));
+        let sc = scope(&OWNER, rw());
+        let tlvs = [profile_context()];
+        let d = OWNER.security_domain_id;
+        let (n1, n2) = (vec![MARK; 3000], vec![MARK; 3000]);
+        let mid: Vec<u8> = pattern(9, 10_000).iter().map(|b| b % 200).collect();
+        assert!(!mid.contains(&MARK));
+        let rs = block_on(st.write_records(
+            &sc,
+            batch(&[
+                record(1, d, &n1, &tlvs),
+                record(2, d, &mid, &tlvs),
+                record(3, d, &n2, &tlvs),
+            ]),
+        ))
+        .unwrap();
+        let m = &rs[1];
+        // harness, from the segment file: the superset of the middle payload holds marker bytes on both sides
+        let start = m.locator.offset + prefix_len_on_disk(&pool, m);
+        let (lo, hi) = (
+            start & !4095,
+            (start + mid.len() as u64).next_multiple_of(4096),
+        );
+        let file =
+            std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, &m.locator.segment_id)))
+                .unwrap();
+        assert!(
+            file[lo as usize..start as usize].contains(&MARK),
+            "harness: no neighbour bytes before"
+        );
+        let end = (start + mid.len() as u64) as usize;
+        assert!(
+            file[end..hi as usize].contains(&MARK),
+            "harness: no neighbour bytes after"
+        );
+
+        let before = st.data_io_stats().direct_reads;
+        let mut buf = vec![0u8; 64 << 10];
+        let rec = block_on(st.read_record(&sc, whole_req(m), &mut buf)).unwrap();
+        assert_eq!(rec.payload, &mid[..]);
+        assert!(
+            !buf.contains(&MARK),
+            "a whole read released a neighbour's byte"
+        );
+        for (s, n) in [(0u64, 10_000u64), (1, 9_000), (100, 4000), (4097, 5903)] {
+            let buf = check_range(&st, &sc, m, &mid, s, n);
+            assert!(
+                !buf.contains(&MARK),
+                "window [{s}, +{n}) released a neighbour's byte"
+            );
+        }
+        let mut buf = vec![0u8; 64 << 10];
+        let rec = block_on(st.read_record_for_seal(&sc, whole_req(m), &mut buf)).unwrap();
+        assert_eq!(rec.payload, &mid[..]);
+        assert!(
+            !buf.contains(&MARK),
+            "a sealed read released a neighbour's byte"
+        );
+        let s = st.data_io_stats();
+        assert_eq!(s.direct_reads, before + 6, "every read ran direct: {s:?}");
+        // PRESERVE: the neighbours read back as their own bytes
+        assert_eq!(read_all(&st, &sc, &rs[0]), n1);
+        assert_eq!(read_all(&st, &sc, &rs[2]), n2);
+    }
+
+    /// Verify before release is unchanged in `direct` mode: a flipped stored byte fails every read whose window covers
+    /// it (`PF_CHECKSUM_MISMATCH`), after the direct read itself succeeded; a window that misses it still reads.
+    #[test]
+    fn a_crc_mismatch_is_refused_in_direct_mode() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store_io(&pool, ALIGN, io(ReadMode::Direct, false));
+        let sc = scope(&OWNER, rw());
+        let tlvs = [profile_context()];
+        let p = pattern(5, 20_000);
+        let r = block_on(st.write_records(
+            &sc,
+            batch(&[record(1, OWNER.security_domain_id, &p, &tlvs)]),
+        ))
+        .unwrap()
+        .remove(0);
+        flip_payload(&pool, &r, 5000);
+        let mut buf = vec![0u8; 32 << 10];
+        let e = block_on(st.read_record(&sc, whole_req(&r), &mut buf)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH);
+        for (s, n) in [(4096u64, 4096u64), (0, 20_000), (4999, 2)] {
+            let mut buf = vec![0u8; 32 << 10];
+            let e = block_on(st.read_record(&sc, range_req(&r, s, n), &mut buf)).unwrap_err();
+            assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH, "[{s}, +{n})");
+        }
+        assert_eq!(
+            st.data_io_stats().direct_reads,
+            4,
+            "the refused reads ran direct"
+        );
+        check_range(&st, &sc, &r, &p, 8192, 8192);
+    }
+
+    /// Fallback: a filesystem that refuses `O_DIRECT` (injected) latches the pool to buffered reads for its life; the
+    /// read that met the refusal and every later one are byte-exact, never an error, and no direct descriptor stays.
+    #[test]
+    fn a_refused_direct_open_latches_the_pool_to_byte_exact_buffered_reads() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store_io(&pool, ALIGN, io(ReadMode::Direct, false));
+        let sc = scope(&OWNER, rw());
+        let tlvs = [profile_context()];
+        let d = OWNER.security_domain_id;
+        let (mid, big) = (pattern(6, 10_001), pattern(7, (1 << 20) + 4097));
+        let rs = block_on(st.write_records(
+            &sc,
+            batch(&[record(1, d, &mid, &tlvs), record(2, d, &big, &tlvs)]),
+        ))
+        .unwrap();
+        st.refuse_direct_io_for_tests();
+        assert_eq!(read_all(&st, &sc, &rs[0]), mid);
+        let s = st.data_io_stats();
+        assert!(s.direct_refused, "{s:?}");
+        assert_eq!((s.direct_opens, s.direct_reads), (0, 0));
+        // latched: later reads never try O_DIRECT again
+        assert_eq!(read_all(&st, &sc, &rs[1]), big);
+        check_range(&st, &sc, &rs[1], &big, 3, (1 << 20) - 8);
+        sealed(&st, &sc, &rs[0], &mid);
+        let s = st.data_io_stats();
+        assert!(s.direct_refused);
+        assert_eq!((s.direct_opens, s.direct_reads), (0, 0), "{s:?}");
+    }
+
+    /// `data_write_dontneed`: each batch is advised after its covering `fdatasync` returned OK, and its receipts still
+    /// come only from that sync (a post-sync `sync_seq`); the records read back byte-exact. Off, nothing is advised.
+    #[test]
+    fn write_dontneed_advises_each_synced_batch_and_keeps_its_receipts() {
+        for on in [true, false] {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(&pool, ALIGN, io(ReadMode::Buffered, on));
+            let sc = scope(&OWNER, rw());
+            let tlvs = [profile_context()];
+            let d = OWNER.security_domain_id;
+            let (a, b, c) = (pattern(1, 9000), pattern(2, 70_000), pattern(3, 5));
+            let first = block_on(st.write_records(
+                &sc,
+                batch(&[record(1, d, &a, &tlvs), record(2, d, &b, &tlvs)]),
+            ))
+            .unwrap();
+            let second =
+                block_on(st.write_records(&sc, batch(&[record(3, d, &c, &tlvs)]))).unwrap();
+            for r in first.iter().chain(&second) {
+                assert!(r.sync_seq >= 1, "a receipt only after its sync");
+            }
+            assert!(second[0].sync_seq > first[0].sync_seq);
+            assert_eq!(read_all(&st, &sc, &first[0]), a);
+            assert_eq!(read_all(&st, &sc, &first[1]), b);
+            assert_eq!(read_all(&st, &sc, &second[0]), c);
+            let s = st.data_io_stats();
+            assert_eq!(s.write_dontneed_batches, if on { 2 } else { 0 }, "{s:?}");
+            assert_eq!(s.fadvise_errors, 0, "{s:?}");
+        }
+    }
+}

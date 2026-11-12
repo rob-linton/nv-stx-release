@@ -1,0 +1,545 @@
+//! S6.29 (XO-approved design, Captain's order: bypass the page cache for large objects): how CP-014 reads and writes
+//! data files.
+//!
+//! Under rt=4 PUT/GET load the host reclaimed directly (allocstall, pgscan_direct) while every GET read its segment
+//! through the page cache. Three storage keys select the I/O, per pool ([`DataIo`]):
+//! - `data_read_mode` ([`ReadMode`]):
+//!   - `buffered`: the read as before; the segment is opened `O_NOATIME` (without it on `EPERM`).
+//!   - `dontneed`: the same read, then `posix_fadvise(DONTNEED)` over the span just read. The pages are clean: a
+//!     record is readable only after its `fdatasync`. An advice error is ignored and counted.
+//!   - `direct` (the default, [`DataIo::default`]): a second, lazily opened `O_DIRECT` descriptor of the segment; the
+//!     aligned superset of the span is read into a thread-local bounce buffer of 4096-aligned pages, and only the exact
+//!     span is copied out ([`read_direct_exact`]). The CRC checks then run on the caller's bytes exactly as on a buffered read
+//!     (SEAM-04 §3.17: verify before release is unchanged).
+//! - `data_direct_min_bytes`: only a read of at least this many bytes uses `dontneed` or `direct`; smaller reads stay
+//!   buffered in every mode.
+//! - `data_write_dontneed` (on by default): after a batch's covering `fdatasync` returned OK, and before its receipts,
+//!   the batch's span is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
+//!
+//! Direct I/O refusal (MinIO's `checkODirectDiskSupport` idea): an `O_DIRECT` open or read refused with `EINVAL` or
+//! `EOPNOTSUPP`, or a direct I/O alignment above 4096, latches the pool to buffered reads for its life, with one WARN;
+//! the read that met the refusal is served buffered, never an error to the client.
+//!
+//! Tenancy: the aligned superset can hold a neighbouring record's bytes (another tenant's, with a record alignment
+//! below 4096). Only the requested span ever leaves the bounce buffer; nothing returns or logs the rest.
+
+use std::cell::RefCell;
+use std::io::IoSliceMut;
+use std::num::NonZeroU64;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use nv_stx_errors::{NvStxError, pf};
+use nv_stx_format::FormatError;
+use rustix::fs::{Advice, AtFlags, Mode, OFlags, StatxFlags, fadvise, fstat, openat2, statx};
+use rustix::io::{Errno, preadv};
+
+use crate::lane::{err, hex, open_err, resolve};
+
+/// How a pool reads its data files (`data_read_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Through the page cache, as before S6.29.
+    #[default]
+    Buffered,
+    /// Through the page cache, then `DONTNEED` over the span read.
+    DontNeed,
+    /// `O_DIRECT` through an aligned bounce buffer.
+    Direct,
+}
+
+impl ReadMode {
+    /// Every mode, in config-word order.
+    pub const ALL: [ReadMode; 3] = [ReadMode::Buffered, ReadMode::DontNeed, ReadMode::Direct];
+
+    /// The config word.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReadMode::Buffered => "buffered",
+            ReadMode::DontNeed => "dontneed",
+            ReadMode::Direct => "direct",
+        }
+    }
+
+    /// The mode with this exact config word.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<ReadMode> {
+        Self::ALL.into_iter().find(|m| m.as_str() == word)
+    }
+}
+
+/// The smallest `data_direct_min_bytes`: one direct I/O page.
+pub const DIRECT_MIN_BYTES_FLOOR: u64 = 4096;
+/// The largest `data_direct_min_bytes`: 64 MiB.
+pub const DIRECT_MIN_BYTES_CEILING: u64 = 64 << 20;
+/// `data_direct_min_bytes` when absent: 1 MiB.
+pub const DEFAULT_DIRECT_MIN_BYTES: u64 = 1 << 20;
+
+/// A pool's data-file I/O ([`crate::store::XfsStore::with_data_io`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataIo {
+    pub read_mode: ReadMode,
+    pub write_dontneed: bool,
+    /// Only a read of at least this many bytes uses `dontneed` or `direct`.
+    pub direct_min_bytes: u64,
+}
+
+impl Default for DataIo {
+    fn default() -> Self {
+        DataIo {
+            // S6.29 p1ab (12 Nov 2026): direct reads and write-side DONTNEED held AU at rt=4 where buffered failed
+            read_mode: ReadMode::Direct,
+            write_dontneed: true,
+            direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
+        }
+    }
+}
+
+/// What a pool's data I/O did (tests and evidence).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataIoStats {
+    /// `O_DIRECT` descriptors opened (one at most per segment reader, only in `direct` mode).
+    pub direct_opens: u64,
+    /// Reads served by `O_DIRECT`.
+    pub direct_reads: u64,
+    /// Reads followed by a successful `DONTNEED`.
+    pub dontneed_reads: u64,
+    /// Written batches advised `DONTNEED` after their sync.
+    pub write_dontneed_batches: u64,
+    /// Failed advice calls (ignored).
+    pub fadvise_errors: u64,
+    /// The pool is latched to buffered reads.
+    pub direct_refused: bool,
+    /// The direct I/O alignment in use (0 until the first direct open).
+    pub dio_align: u32,
+    /// The kernel reported `STATX_DIOALIGN` for the segment.
+    pub dio_align_reported: bool,
+}
+
+/// One direct I/O page, the bounce buffer's unit: each iovec gets an aligned base and length with no unsafe.
+const PAGE: usize = 4096;
+const PAGE_U64: u64 = 4096;
+const PAGE_MASK: u64 = !4095;
+/// Pages per `preadv`: 1 MiB.
+const CHUNK_PAGES: usize = 256;
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Page([u8; PAGE]);
+
+thread_local! {
+    /// The calling thread's bounce pages, grown to the largest chunk it read and reused.
+    static BOUNCE: RefCell<Vec<Page>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One pool's data I/O state, shared by its store and segment readers.
+pub(crate) struct PoolIo {
+    pub(crate) cfg: DataIo,
+    pool_id: [u8; 16],
+    /// Latched for the pool's life on the first refusal.
+    refused: AtomicBool,
+    /// Test hook ([`crate::store::XfsStore::refuse_direct_io_for_tests`]): the next direct open is refused.
+    inject_refusal: AtomicBool,
+    /// 0 until the first direct open read it.
+    align: AtomicU32,
+    align_reported: AtomicBool,
+    direct_opens: AtomicU64,
+    direct_reads: AtomicU64,
+    dontneed_reads: AtomicU64,
+    write_batches: AtomicU64,
+    fadvise_errors: AtomicU64,
+}
+
+/// A direct read that did not complete: refused by the filesystem (serve it buffered and latch), or failed.
+pub(crate) enum DirectFail {
+    Refused(Errno),
+    Failed(NvStxError),
+}
+
+fn refusal(e: Errno) -> bool {
+    e == Errno::INVAL || e == Errno::OPNOTSUPP
+}
+
+impl PoolIo {
+    pub(crate) fn new(cfg: DataIo, pool_id: [u8; 16]) -> Self {
+        PoolIo {
+            cfg,
+            pool_id,
+            refused: AtomicBool::new(false),
+            inject_refusal: AtomicBool::new(false),
+            align: AtomicU32::new(0),
+            align_reported: AtomicBool::new(false),
+            direct_opens: AtomicU64::new(0),
+            direct_reads: AtomicU64::new(0),
+            dontneed_reads: AtomicU64::new(0),
+            write_batches: AtomicU64::new(0),
+            fadvise_errors: AtomicU64::new(0),
+        }
+    }
+
+    /// The mode a read of `len` bytes takes: below the threshold, or on a latched pool for `direct`, buffered.
+    pub(crate) fn mode_for(&self, len: u64) -> ReadMode {
+        match self.cfg.read_mode {
+            _ if len < self.cfg.direct_min_bytes => ReadMode::Buffered,
+            ReadMode::Direct if self.refused.load(Ordering::Acquire) => ReadMode::Buffered,
+            m => m,
+        }
+    }
+
+    /// Latches the pool to buffered reads; the first latch logs the one WARN.
+    pub(crate) fn refuse(&self, e: Errno, at: &'static str) {
+        if !self.refused.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                pool = %hex(&self.pool_id),
+                errno = e.raw_os_error(),
+                at,
+                "direct I/O refused by the filesystem; this pool reads buffered"
+            );
+        }
+    }
+
+    pub(crate) fn inject_refusal(&self) {
+        self.inject_refusal.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn counted_direct_read(&self) {
+        self.direct_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `DONTNEED` over `[off, off + len)` of a span just read; an error is ignored and counted.
+    pub(crate) fn advise_read(&self, fd: BorrowedFd<'_>, off: u64, len: u64) {
+        match fadvise(fd, off, NonZeroU64::new(len), Advice::DontNeed) {
+            Ok(()) => self.dontneed_reads.fetch_add(1, Ordering::Relaxed),
+            Err(_) => self.fadvise_errors.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    /// `DONTNEED` over `[start, end)` of a batch whose covering `fdatasync` returned OK; an error is ignored and
+    /// counted.
+    pub(crate) fn advise_written(&self, r: Result<(), Errno>) {
+        match r {
+            Ok(()) => self.write_batches.fetch_add(1, Ordering::Relaxed),
+            Err(_) => self.fadvise_errors.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    pub(crate) fn stats(&self) -> DataIoStats {
+        DataIoStats {
+            direct_opens: self.direct_opens.load(Ordering::Relaxed),
+            direct_reads: self.direct_reads.load(Ordering::Relaxed),
+            dontneed_reads: self.dontneed_reads.load(Ordering::Relaxed),
+            write_dontneed_batches: self.write_batches.load(Ordering::Relaxed),
+            fadvise_errors: self.fadvise_errors.load(Ordering::Relaxed),
+            direct_refused: self.refused.load(Ordering::Acquire),
+            dio_align: self.align.load(Ordering::Acquire),
+            dio_align_reported: self.align_reported.load(Ordering::Acquire),
+        }
+    }
+
+    /// The pool's direct I/O alignment, read once from the first direct descriptor: `max(reported, 4096)` of the
+    /// memory and offset alignments of `STATX_DIOALIGN`, 4096 when the kernel does not report them. `Err(EINVAL)` above
+    /// 4096: the bounce pages are 4096-aligned, so such a pool reads buffered (never a 512 assumption either way).
+    fn check_alignment(&self, fd: BorrowedFd<'_>) -> Result<(), Errno> {
+        let mut a = self.align.load(Ordering::Acquire);
+        if a == 0 {
+            let (got, reported) = match statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN) {
+                Ok(st)
+                    if StatxFlags::from_bits_retain(st.stx_mask).contains(StatxFlags::DIOALIGN) =>
+                {
+                    (
+                        st.stx_dio_mem_align.max(st.stx_dio_offset_align).max(4096),
+                        true,
+                    )
+                }
+                _ => (4096, false),
+            };
+            self.align_reported.store(reported, Ordering::Release);
+            self.align.store(got, Ordering::Release);
+            a = got;
+        }
+        if u64::from(a) > PAGE_U64 {
+            return Err(Errno::INVAL);
+        }
+        Ok(())
+    }
+
+    /// Opens segment `path` beneath `root` `O_DIRECT` for a reader whose verified descriptor is `main`. `Ok(None)` when
+    /// the filesystem refuses direct I/O: the pool is latched to buffered reads.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a missing or symlinked path or another file than `main`; `PF_IO`.
+    pub(crate) fn open_direct(
+        &self,
+        root: BorrowedFd<'_>,
+        path: &str,
+        main: BorrowedFd<'_>,
+    ) -> Result<Option<OwnedFd>, NvStxError> {
+        if self.inject_refusal.swap(false, Ordering::AcqRel) {
+            self.refuse(Errno::INVAL, "open (injected)");
+            return Ok(None);
+        }
+        // SEAM-04 INV-PF-10: the same resolution beneath the verified pool root as the reader's own open
+        let open = |noatime: OFlags| {
+            openat2(
+                root,
+                path,
+                OFlags::RDONLY | OFlags::DIRECT | OFlags::CLOEXEC | OFlags::NOFOLLOW | noatime,
+                Mode::empty(),
+                resolve(),
+            )
+        };
+        let fd = match open(OFlags::NOATIME) {
+            Err(Errno::PERM) => open(OFlags::empty()),
+            r => r,
+        };
+        let fd = match fd {
+            Ok(fd) => fd,
+            Err(e) if refusal(e) => {
+                self.refuse(e, "open");
+                return Ok(None);
+            }
+            Err(e) => return Err(open_err(e)),
+        };
+        let (a, b) = (
+            fstat(main).map_err(|e| err(pf::PF_IO, e))?,
+            fstat(&fd).map_err(|e| err(pf::PF_IO, e))?,
+        );
+        // SEAM-04 INV-PF-09: the direct descriptor reads the very file whose header the reader verified
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) {
+            return Err(
+                FormatError::OwnershipMismatch("segment replaced while it was opened").into(),
+            );
+        }
+        if let Err(e) = self.check_alignment(fd.as_fd()) {
+            self.refuse(e, "alignment");
+            return Ok(None);
+        }
+        self.direct_opens.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(fd))
+    }
+}
+
+fn overflow() -> DirectFail {
+    DirectFail::Failed(FormatError::LengthOverflow("offset").into())
+}
+
+/// Reads exactly `dst.len()` bytes at `file_off` from `fd`, an `O_DIRECT` descriptor: the aligned superset
+/// `[floor(file_off, 4096), ceil(file_off + len, 4096))` in `preadv` chunks of up to 1 MiB into the thread's bounce
+/// pages, copying only `[file_off, file_off + len)` out. A short read at the end of the file that still covers the span
+/// is complete; one that does not is torn, as [`crate::lane::read_exact_at`] reports it.
+///
+/// # Errors
+/// [`DirectFail::Refused`] for `EINVAL`/`EOPNOTSUPP` (the caller latches and reads buffered); otherwise `PF_IO`,
+/// `PF_TORN_RECORD` or `PF_LENGTH_OVERFLOW`.
+pub(crate) fn read_direct_exact(
+    fd: BorrowedFd<'_>,
+    dst: &mut [u8],
+    file_off: u64,
+) -> Result<(), DirectFail> {
+    let len = u64::try_from(dst.len()).map_err(|_| overflow())?;
+    if len == 0 {
+        return Ok(());
+    }
+    let end = file_off.checked_add(len).ok_or_else(overflow)?;
+    let aligned_end = end
+        .checked_add(PAGE_U64.saturating_sub(1))
+        .ok_or_else(overflow)?
+        & PAGE_MASK;
+    let chunk = u64::try_from(CHUNK_PAGES.saturating_mul(PAGE)).map_err(|_| overflow())?;
+    BOUNCE.with(|bounce| {
+        let mut bounce = bounce
+            .try_borrow_mut()
+            .map_err(|_| DirectFail::Failed(NvStxError::builder(pf::PF_IO).build()))?;
+        let mut pos = file_off & PAGE_MASK;
+        while pos < aligned_end {
+            let want = aligned_end.saturating_sub(pos).min(chunk);
+            let pages = usize::try_from(want.checked_div(PAGE_U64).ok_or_else(overflow)?)
+                .map_err(|_| overflow())?;
+            if bounce.len() < pages {
+                bounce.resize(pages, Page([0; PAGE]));
+            }
+            let got = {
+                let mut it = bounce.iter_mut().take(pages);
+                let mut iov: [IoSliceMut<'_>; CHUNK_PAGES] = std::array::from_fn(|_| {
+                    IoSliceMut::new(it.next().map(|p| &mut p.0[..]).unwrap_or_default())
+                });
+                let iov = iov.get_mut(..pages).ok_or_else(overflow)?;
+                match preadv(fd, iov, pos) {
+                    Ok(n) => n,
+                    Err(e) if refusal(e) => return Err(DirectFail::Refused(e)),
+                    Err(e) => return Err(DirectFail::Failed(err(pf::PF_IO, e))),
+                }
+            };
+            let got_end = pos
+                .checked_add(u64::try_from(got).map_err(|_| overflow())?)
+                .ok_or_else(overflow)?;
+            copy_span(
+                bounce.get(..pages).unwrap_or(&[]),
+                pos,
+                got_end,
+                file_off,
+                end,
+                dst,
+            )?;
+            if got_end >= end {
+                return Ok(());
+            }
+            if got == 0 || got.checked_rem(PAGE) != Some(0) {
+                // the file ends before the span the locator names: length evidence of an incomplete record
+                return Err(DirectFail::Failed(
+                    FormatError::Torn("segment ends inside the record").into(),
+                ));
+            }
+            pos = got_end;
+        }
+        Ok(())
+    })
+}
+
+/// Copies the part of `[file_off, end)` that bounce pages read from `[pos, got_end)` hold into `dst` (indexed from
+/// `file_off`). Nothing else of the pages leaves them.
+fn copy_span(
+    pages: &[Page],
+    pos: u64,
+    got_end: u64,
+    file_off: u64,
+    end: u64,
+    dst: &mut [u8],
+) -> Result<(), DirectFail> {
+    let mut page_start = pos;
+    for page in pages {
+        let page_end = page_start.saturating_add(PAGE_U64).min(got_end);
+        let (lo, hi) = (page_start.max(file_off), page_end.min(end));
+        if lo < hi {
+            let at =
+                |x: u64, base: u64| usize::try_from(x.saturating_sub(base)).map_err(|_| overflow());
+            let src = page
+                .0
+                .get(at(lo, page_start)?..at(hi, page_start)?)
+                .ok_or_else(overflow)?;
+            dst.get_mut(at(lo, file_off)?..at(hi, file_off)?)
+                .ok_or_else(overflow)?
+                .copy_from_slice(src);
+        }
+        if page_end >= got_end {
+            break;
+        }
+        page_start = page_end;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )]
+    use super::*;
+    use std::io::Write;
+
+    /// Beside the test binary (the build's target dir, a real disk; `/tmp` may be a tmpfs without `O_DIRECT`).
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let d = exe
+            .parent()
+            .unwrap()
+            .join(format!("cp014-dio-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn bytes(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i.wrapping_mul(131) % 251) as u8)
+            .collect()
+    }
+
+    /// A file of `len` bytes and its `O_DIRECT` descriptor. A filesystem that refuses `O_DIRECT` is a harness
+    /// failure here (never a pass): the store's fallback has its own injected-refusal test.
+    fn direct_file(tag: &str, len: usize) -> (std::path::PathBuf, OwnedFd, Vec<u8>) {
+        let d = scratch(tag);
+        let p = d.join("f");
+        let data = bytes(len);
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&data).unwrap();
+        f.sync_all().unwrap();
+        let fd = rustix::fs::open(
+            p.as_path(),
+            OFlags::RDONLY | OFlags::DIRECT | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap_or_else(|e| panic!("harness: no O_DIRECT on {}: {e}", d.display()));
+        (d, fd, data)
+    }
+
+    fn read(fd: &OwnedFd, off: u64, len: usize) -> Result<Vec<u8>, NvStxError> {
+        let mut out = vec![0u8; len];
+        match read_direct_exact(fd.as_fd(), &mut out, off) {
+            Ok(()) => Ok(out),
+            Err(DirectFail::Failed(e)) => Err(e),
+            Err(DirectFail::Refused(e)) => panic!("harness: O_DIRECT read refused here ({e:?})"),
+        }
+    }
+
+    /// Unaligned starts and lengths, a multi-chunk read over 1 MiB, and a superset past an unaligned EOF that still
+    /// covers the span: byte-exact. A span past EOF is torn, as `read_exact_at` reports it.
+    #[test]
+    fn direct_reads_are_byte_exact_and_a_span_past_eof_is_torn() {
+        let len = (3 << 20) + 10_001;
+        let (d, fd, data) = direct_file("exact", len);
+        for (off, n) in [
+            (0usize, 4096usize),
+            (1, 5000),
+            (4095, 70_000),
+            (12_345, (2 << 20) + 777),
+            (0, len),
+            (len - 9_000, 9_000),
+            (len - 1, 1),
+        ] {
+            assert_eq!(
+                read(&fd, off as u64, n).unwrap(),
+                data[off..off + n],
+                "{off}+{n}"
+            );
+        }
+        let torn = read(&fd, (len - 100) as u64, 200).unwrap_err();
+        assert_eq!(torn.code(), pf::PF_TORN_RECORD);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_read_mode_words_round_trip_and_nothing_else_parses() {
+        for m in ReadMode::ALL {
+            assert_eq!(ReadMode::parse(m.as_str()), Some(m));
+        }
+        for w in ["", "Buffered", "DIRECT", "mmap", "dont-need"] {
+            assert_eq!(ReadMode::parse(w), None, "{w}");
+        }
+        assert_eq!(DataIo::default().read_mode, ReadMode::Direct);
+        assert!(DataIo::default().write_dontneed);
+        assert_eq!(DataIo::default().direct_min_bytes, 1 << 20);
+    }
+
+    #[test]
+    fn below_the_threshold_and_on_a_latched_pool_a_read_is_buffered() {
+        let io = PoolIo::new(
+            DataIo {
+                read_mode: ReadMode::Direct,
+                write_dontneed: false,
+                direct_min_bytes: 8192,
+            },
+            [0xD1; 16],
+        );
+        assert_eq!(io.mode_for(8191), ReadMode::Buffered);
+        assert_eq!(io.mode_for(8192), ReadMode::Direct);
+        io.refuse(Errno::INVAL, "test");
+        assert_eq!(io.mode_for(1 << 20), ReadMode::Buffered);
+        assert!(io.stats().direct_refused);
+    }
+}

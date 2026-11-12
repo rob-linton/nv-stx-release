@@ -29,6 +29,7 @@ use crate::rpc::proto;
 use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
+pub use crate::broker::handles::MemorySource;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
 /// The declarations [`LocalDevWorker::set_metrics`] takes (WP-D2-02 slice 7).
 pub use crate::broker::metrics::{DeclaredMetric, DeclaredMetrics, MetricKind, MetricSetError};
@@ -287,6 +288,12 @@ impl LocalDevWorker {
         self.session.set_state_store(Box::new(store));
     }
 
+    /// Gives the worker's session `source` as the bytes `read_range` reads (S3.2): in a `dev` run, the `--body` file of
+    /// the one object an `object.committed` invocation names. Without it `read_range` answers `EXT_UNSUPPORTED`.
+    pub fn set_source_bytes(&mut self, source: MemorySource) {
+        self.session.set_source_bytes(Box::new(source));
+    }
+
     /// Gives the worker's session the package's declared metrics (`nv-stx-plugin.toml`'s `[[metrics]]`, WP-D2-02 slice
     /// 7) as its binding's approved set ([`dev_metrics`]). Each accepted `emit_metric` is then one event with target
     /// `nvstx.plugin.metric` naming [`DEV_BINDING`]. Without this call, or with no declaration, the method answers
@@ -472,9 +479,18 @@ impl LocalDevWorker {
 }
 
 /// The capabilities local development implements and so can grant (WP-D2-02 slice 5): `log.emit` (0x000B, slice 3),
-/// `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`) and `metric.emit` (0x000A, slice 7, against
-/// the package's declared metrics).
-pub const DEV_PLATFORM_CAPABILITIES: [&str; 3] = ["log.emit", "state.private", "metric.emit"];
+/// `state.private` (0x0006/0x0007, against the run's `MemoryStateStore`), `metric.emit` (0x000A, slice 7, against
+/// the package's declared metrics) and `metadata.read` (0x0002 `describe`, S3.2: the Source handle of the object an
+/// `object.pre-publish` or `object.committed` hook is invoked on) and `source.read` (0x0001 `read_range`, S3.2: the
+/// bytes of that object, from what [`LocalDevWorker::set_source_bytes`] holds; the hook mask keeps it to
+/// `object.committed`).
+pub const DEV_PLATFORM_CAPABILITIES: [&str; 5] = [
+    "log.emit",
+    "state.private",
+    "metric.emit",
+    "metadata.read",
+    "source.read",
+];
 
 /// The binding a local-development run's metric events name (WP-D2-02 slice 7). SEAM-02 §3.2 refuses the all-zero
 /// ID, so the dev binding is the smallest valid one, bytes `00…01`, text `bd_00000000000000000000000001`. No card
@@ -669,6 +685,8 @@ fn serve_committed(
         size: req.size,
         content_type: utf8(req.content_type)?,
         user_metadata,
+        // S3.2: the broker session issues the Source handle when the invocation may call describe
+        source_handle: Vec::new(),
     };
     match worker.notify(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),
@@ -704,6 +722,8 @@ fn serve_pre_publish(
         size: req.size,
         content_type: utf8(req.content_type)?,
         user_metadata,
+        // S3.2: the broker session issues the Source handle when the invocation may call describe
+        source_handle: Vec::new(),
     };
     match worker.pre_publish(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(answer) => Ok(dev_gate::encode_prepublish_reply(Ok(&answer))),

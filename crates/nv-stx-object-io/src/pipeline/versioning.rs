@@ -12,6 +12,7 @@
 //! edge to `nv-stx-extension-api`; nv-stx-storage adapts its installed provider.
 
 use nv_stx_errors::{NvStxError, err};
+pub use nv_stx_locks::retention::{Mode as RetentionMode, Retention};
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::{Cbe, ProviderAttachment, ProviderRef};
 
@@ -70,6 +71,52 @@ pub enum LegalHold {
     On,
 }
 
+/// A default retention period (the provider checks the bounds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionPeriod {
+    /// `Days`.
+    Days(u32),
+    /// `Years`.
+    Years(u32),
+}
+
+/// A bucket's default retention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultRetention {
+    /// The mode new versions get.
+    pub mode: RetentionMode,
+    /// How long from their creation.
+    pub period: RetentionPeriod,
+}
+
+/// A bucket's Object Lock configuration; there is no "disabled" value (field 64 present = lock-enabled, for good).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockConfig {
+    /// The default rule, if any.
+    pub default_retention: Option<DefaultRetention>,
+}
+
+/// A qualified time sample (object-io's mirror of the SEAM-16 type): SEAM-06 `QualifiedNow`'s interval, Unix ms. The
+/// caller takes it once per publication, before the transaction (owner ruling nv-stx-8c 7(iii)); `None` everywhere
+/// today, as no build has qualified time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualifiedTime {
+    /// The earliest the true time can be.
+    pub lower_ms: u64,
+    /// The latest the true time can be.
+    pub upper_ms: u64,
+}
+
+/// The retention a new version would take from its bucket's default rule (unlike a version's stored [`Retention`],
+/// computed from a time sample's upper bound).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleRetention {
+    /// The rule's mode.
+    pub mode: RetentionMode,
+    /// The instant it runs to, Unix ms.
+    pub retain_until_ms: u64,
+}
+
 /// The owner of a provider's lock state: the `ProviderAttachment` header core wraps its bytes in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockOwner {
@@ -100,12 +147,14 @@ pub trait VersionPolicy: Send + Sync + core::fmt::Debug {
     fn lock_owner(&self) -> Option<LockOwner> {
         None
     }
-    /// Admits placing a legal hold in a bucket of `state` (never asked to clear one).
+    /// Admits placing a legal hold in a bucket whose Object Lock configuration is `bucket_lock` (the provider's bytes
+    /// of the bucket's field 64; `None`: not lock-enabled). Never asked to clear one.
     ///
     /// # Errors
-    /// The provider's refusal; `ERR_FEATURE_NOT_INSTALLED` for one that keeps no lock state.
-    fn admit_legal_hold(&self, state: Versioning) -> Result<(), NvStxError> {
-        let _ = state;
+    /// The provider's refusal (`LK_OBJECT_LOCK_NOT_ENABLED`); `ERR_FEATURE_NOT_INSTALLED` for one that keeps no lock
+    /// state.
+    fn admit_legal_hold(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        let _ = bucket_lock;
         Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
     }
     /// The legal hold `lock` records.
@@ -130,6 +179,38 @@ pub trait VersionPolicy: Send + Sync + core::fmt::Debug {
         let _ = (lock, hold);
         Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
     }
+    /// Admits setting a retention in a bucket whose Object Lock configuration is `bucket_lock` (as for
+    /// [`Self::admit_legal_hold`]; `None`: not lock-enabled). Never asked to remove one.
+    ///
+    /// # Errors
+    /// The provider's refusal (`LK_OBJECT_LOCK_NOT_ENABLED`); `ERR_FEATURE_NOT_INSTALLED` for one that keeps no lock
+    /// state.
+    fn admit_retention(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        let _ = bucket_lock;
+        Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
+    }
+    /// The retention `lock` records (`None`: none).
+    ///
+    /// # Errors
+    /// Bytes the provider cannot read.
+    fn retention(&self, lock: Option<&[u8]>) -> Result<Option<Retention>, NvStxError> {
+        match lock {
+            None => Ok(None),
+            Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+        }
+    }
+    /// The lock state after setting the retention (`None` removes it), the legal hold kept (`None`: none left).
+    ///
+    /// # Errors
+    /// Bytes the provider cannot read.
+    fn set_retention(
+        &self,
+        lock: Option<&[u8]>,
+        retention: Option<Retention>,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        let _ = (lock, retention);
+        Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
+    }
     /// SEAM-05 `destructive_gate` for one version's removal: `Ok` only if nothing protects it.
     ///
     /// # Errors
@@ -137,6 +218,61 @@ pub trait VersionPolicy: Send + Sync + core::fmt::Debug {
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
         match lock {
             None => Ok(()),
+            Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+        }
+    }
+
+    // S4.6 Object Lock slice 2: the bucket's configuration, the provider's bytes of BucketRecord field 64 (`None`:
+    // absent). The defaults fail closed (SEAM-16 nv-stx6 condition 2): an attachment is never read as "no lock".
+
+    /// The configuration `bucket_lock` records (`None` only for no attachment).
+    ///
+    /// # Errors
+    /// Bytes the provider cannot read; `ERR_FEATURE_NOT_INSTALLED` for one that keeps no lock state.
+    fn lock_config(&self, bucket_lock: Option<&[u8]>) -> Result<Option<LockConfig>, NvStxError> {
+        match bucket_lock {
+            None => Ok(None),
+            Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+        }
+    }
+    /// Admits replacing `bucket_lock` (read in the writing transaction) in a bucket of `state` (monotonic: once
+    /// enabled, enabled).
+    ///
+    /// # Errors
+    /// The provider's refusal (`LK_OBJECT_LOCK_NOT_ENABLED`); `ERR_FEATURE_NOT_INSTALLED` by default.
+    fn admit_lock_config_change(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        state: Versioning,
+    ) -> Result<(), NvStxError> {
+        let _ = (bucket_lock, state);
+        Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
+    }
+    /// The whole new configuration bytes after setting `next` (non-empty, at most 1,024 bytes).
+    ///
+    /// # Errors
+    /// Bytes the provider cannot read, or a `next` it refuses; `ERR_FEATURE_NOT_INSTALLED` by default.
+    fn set_lock_config(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        next: &LockConfig,
+    ) -> Result<Vec<u8>, NvStxError> {
+        let _ = (bucket_lock, next);
+        Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
+    }
+    /// The retention a version published now takes under `bucket_lock`'s default rule, judged with `now` (`None`:
+    /// unqualified): no attachment or no rule `Ok(None)`; a rule without qualified time `LK_TIME_UNQUALIFIED`.
+    ///
+    /// # Errors
+    /// The provider's refusal; `ERR_FEATURE_NOT_INSTALLED` for any attachment by default (fail closed).
+    fn effective_retention(
+        &self,
+        bucket_lock: Option<&[u8]>,
+        now: Option<QualifiedTime>,
+    ) -> Result<Option<RuleRetention>, NvStxError> {
+        let _ = now;
+        match bucket_lock {
+            None => Ok(None),
             Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
         }
     }
@@ -224,7 +360,7 @@ fn lock_keeper(
     }
 }
 
-/// The provider's bytes in a version's field 64 (`None`: absent). SEAM-02 INV-DM-46: core routes the attachment by its
+/// The provider's bytes in a version's or a bucket's field 64 (`None`: absent). SEAM-02 INV-DM-46: core routes the attachment by its
 /// provider alone and never reads the bytes; one another provider (or another schema) owns is never passed to this
 /// one: `ERR_FEATURE_NOT_INSTALLED`, as for state with no provider bound. A malformed field 64 is `ERR_INTERNAL`
 /// (the record codec refuses it before this, R5 condition 4).
@@ -266,32 +402,206 @@ pub fn legal_hold_of(
     p.legal_hold(lock_bytes(&owner, field64)?.as_deref())
 }
 
-/// Field 64 after setting the legal hold of a version in a bucket whose record holds `stored` (R5 condition 4: one
-/// valid `ProviderAttachment` of the provider's, or empty = absent; never zero provider bytes).
+/// Field 64 of a version after setting its legal hold, in a bucket whose field 64 is `bucket_field64` (R5 condition
+/// 4: one valid `ProviderAttachment` of the provider's, or empty = absent; never zero provider bytes).
+///
+/// Placing a hold is admitted only in a lock-enabled bucket (SEAM-16 nv-stx6 condition 4; nv-stx5 condition 2: core
+/// keys on the bucket's field 64 and passes the provider its own bytes). Clearing one is always admitted, so a hold
+/// placed earlier can always be released; a present bucket field 64 is still routed by its owner on both (nv-stx6
+/// condition 2: another provider's or schema's is refused, never treated as "no lock").
 ///
 /// # Errors
-/// As [`legal_hold_of`], and (placing a hold only) the provider's refusal of the bucket (`LK_OBJECT_LOCK_NOT_ENABLED`).
+/// As [`legal_hold_of`] (for either field 64), and (placing a hold only) the provider's refusal of the bucket
+/// (`LK_OBJECT_LOCK_NOT_ENABLED`).
 pub fn with_legal_hold(
     policy: Option<&dyn VersionPolicy>,
-    stored: i32,
+    bucket_field64: &[u8],
     field64: &[u8],
     hold: LegalHold,
 ) -> Result<Vec<u8>, NvStxError> {
-    let s = state(stored)?;
     let (p, owner) = lock_keeper(policy)?;
-    // only placing a hold needs the bucket's admission; clearing one is always admitted, so a hold placed before the
-    // bucket's state changed can still be released
+    let bucket_lock = lock_bytes(&owner, bucket_field64)?;
     if hold == LegalHold::On {
-        p.admit_legal_hold(s)?;
+        // SEAM-06 INV-LK-25: a legal hold is an Object Lock setting, placed only in a lock-enabled bucket
+        p.admit_legal_hold(bucket_lock.as_deref())?;
     }
     match p.set_legal_hold(lock_bytes(&owner, field64)?.as_deref(), hold)? {
         None => Ok(Vec::new()),
-        Some(bytes) => ProviderAttachment::new(owner.provider, owner.schema, bytes)
-            .map(|a| a.to_cbe_vec())
-            .map_err(|_| refuse(err::ERR_INTERNAL)),
+        Some(bytes) => wrap(&owner, bytes),
     }
 }
 
+/// The provider's bytes in its `ProviderAttachment` header, encoded (refused as internal when empty or over the
+/// SEAM-02 §3.13d bound: the provider broke its contract).
+fn wrap(owner: &LockOwner, bytes: Vec<u8>) -> Result<Vec<u8>, NvStxError> {
+    ProviderAttachment::new(owner.provider, owner.schema, bytes)
+        .map(|a| a.to_cbe_vec())
+        .map_err(|_| refuse(err::ERR_INTERNAL))
+}
+
+/// The Object Lock configuration of a bucket whose field 64 is `bucket_field64`: `None` exactly when it is absent (the
+/// bucket is not lock-enabled; no provider is needed to say so). A present field 64 needs its owning provider, and a
+/// provider that reads it as no configuration is refused (fail closed, SEAM-16 nv-stx6 condition 2).
+///
+/// # Errors
+/// `ERR_FEATURE_NOT_INSTALLED`: no provider keeping lock state, or a field 64 another provider or schema owns.
+/// `ERR_PROVIDER_UNAVAILABLE`. `ERR_INTERNAL`: a malformed field 64, or a provider answering `None` for one. The
+/// provider's refusal of bytes it cannot read.
+pub fn lock_config_of(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+) -> Result<Option<LockConfig>, NvStxError> {
+    if bucket_field64.is_empty() {
+        return Ok(None);
+    }
+    let (p, owner) = lock_keeper(policy)?;
+    match p.lock_config(lock_bytes(&owner, bucket_field64)?.as_deref())? {
+        Some(c) => Ok(Some(c)),
+        None => Err(refuse(err::ERR_INTERNAL)),
+    }
+}
+
+/// The bucket's new field 64 after setting its Object Lock configuration to `next`, in a bucket whose record holds
+/// `stored` versioning and `bucket_field64` (both as read in the writing transaction): the provider admits the change
+/// (monotonic), gives its whole new bytes, and core wraps them in the provider's header. Never empty: there is no
+/// "disabled" configuration (owner rulings D2/D3).
+///
+/// # Errors
+/// As [`lock_config_of`]; the provider's refusal (`LK_OBJECT_LOCK_NOT_ENABLED` for a bucket whose versioning is not
+/// Enabled, or a rule it refuses); `ERR_INTERNAL` for a state no record may hold or provider bytes that are empty or
+/// over the bound.
+pub fn with_lock_config(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+    stored: i32,
+    next: &LockConfig,
+) -> Result<Vec<u8>, NvStxError> {
+    let s = state(stored)?;
+    let (p, owner) = lock_keeper(policy)?;
+    let current = lock_bytes(&owner, bucket_field64)?;
+    p.admit_lock_config_change(current.as_deref(), s)?;
+    let bytes = p.set_lock_config(current.as_deref(), next)?;
+    wrap(&owner, bytes)
+}
+
+/// Field 64 of a bucket CreateBucket makes Object Lock enabled (S3 `x-amz-bucket-object-lock-enabled: true`; S4.6
+/// Object Lock slice 2): the provider's configuration with no default rule, for a bucket born versioning Enabled
+/// (nv-stx-8c condition 6), exactly as [`with_lock_config`] gives it. No provider keeping lock state, or one unable to
+/// decide, refuses: a lock-enabled create is never served as a plain bucket.
+///
+/// # Errors
+/// As [`with_lock_config`]: `ERR_FEATURE_NOT_INSTALLED` (no provider, or one keeping no lock state),
+/// `ERR_PROVIDER_UNAVAILABLE`, the provider's refusal.
+pub fn lock_enabled_at_create(policy: Option<&dyn VersionPolicy>) -> Result<Vec<u8>, NvStxError> {
+    with_lock_config(
+        policy,
+        &[],
+        Versioning::Enabled as i32,
+        &LockConfig {
+            default_retention: None,
+        },
+    )
+}
+
+/// SEAM-05 G11 for a publication into a bucket whose field 64 is `bucket_field64` (as read in the publishing
+/// transaction, or in the admitting view), judged with the time sample `now` taken once before the transaction (`None`:
+/// time is not qualified, every build today). S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7):
+///
+/// - An unlocked bucket (no field 64) passes with no provider call: unchanged (7(v)).
+/// - A lock-enabled bucket asks its owning provider, pure over (configuration, sample) (7(iii), SEAM-16 INV-EXT-17):
+///   no default rule passes; a rule with no qualified time is the provider's `LK_TIME_UNQUALIFIED`.
+/// - A provider answering a retention is refused `ERR_FEATURE_NOT_INSTALLED`: per-version retention is deferred, so
+///   core never writes retention state and never publishes the version without the retention it would take.
+///
+/// # Errors
+/// `LK_TIME_UNQUALIFIED`; `ERR_FEATURE_NOT_INSTALLED` (no provider keeping lock state, a field 64 another provider or
+/// schema owns, a provider without the method, or a retention answered); `ERR_PROVIDER_UNAVAILABLE`; `ERR_INTERNAL`
+/// for a malformed field 64; the provider's refusal of bytes it cannot read.
+pub fn default_retention_gate(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+    now: Option<QualifiedTime>,
+) -> Result<(), NvStxError> {
+    if bucket_field64.is_empty() {
+        return Ok(());
+    }
+    // fail closed (SEAM-16 nv-stx6 condition 2): a lock-enabled bucket with no, an unavailable or another provider is
+    // refused for a PUT under a possible default rule, never published as "no lock"
+    let (p, owner) = lock_keeper(policy)?;
+    match p.effective_retention(lock_bytes(&owner, bucket_field64)?.as_deref(), now)? {
+        None => Ok(()),
+        // SEAM-06 INV-LK-22: a retention that cannot be written atomically with the version refuses the version
+        Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+    }
+}
+
+/// Whether a bucket whose field 64 is present (`lock_enabled`, presence only) may have its versioning set to `to`
+/// (S4.6 Object Lock slice 2; owner rulings D3 and nv-stx5 condition 2): a lock-enabled bucket stays Enabled, so only
+/// Enabled → Enabled is admitted there. Storage asks this before the provider's `admit_change` and before any write;
+/// CP-019's R14 rule on the 0x03 rewrite is the store's backstop.
+///
+/// # Errors
+/// `LK_OBJECT_LOCK_IRREVERSIBLE`: any state but Enabled for a lock-enabled bucket.
+pub fn admit_versioning_change(lock_enabled: bool, to: Versioning) -> Result<(), NvStxError> {
+    // SEAM-06 INV-LK-21: enabling Object Lock also enabled versioning, and neither can be reversed (MVP §7 L548)
+    if lock_enabled && to != Versioning::Enabled {
+        return Err(refuse(nv_stx_errors::lk::LK_OBJECT_LOCK_IRREVERSIBLE));
+    }
+    Ok(())
+}
+
+/// The retention of the version whose field 64 is `field64` (`None`: none).
+///
+/// # Errors
+/// As [`legal_hold_of`].
+pub fn retention_of(
+    policy: Option<&dyn VersionPolicy>,
+    field64: &[u8],
+) -> Result<Option<Retention>, NvStxError> {
+    let (p, owner) = lock_keeper(policy)?;
+    p.retention(lock_bytes(&owner, field64)?.as_deref())
+}
+
+/// Whether a retention may be set in a bucket whose field 64 is `bucket_field64`: only a lock-enabled bucket admits one
+/// (as a legal hold). The retention write asks this before it judges the change against time, so a bucket without
+/// Object Lock is refused for good (`LK_OBJECT_LOCK_NOT_ENABLED`, S3 `InvalidRequest`), never with the retryable
+/// `LK_TIME_UNQUALIFIED` (nv-stx7, 12 November 2026).
+///
+/// # Errors
+/// As [`with_retention`]'s admission.
+pub fn admit_retention(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+) -> Result<(), NvStxError> {
+    let (p, owner) = lock_keeper(policy)?;
+    p.admit_retention(lock_bytes(&owner, bucket_field64)?.as_deref())
+}
+
+/// Field 64 after setting the retention of a version whose field 64 is `field64`, in a bucket whose field 64 is
+/// `bucket_field64` (both as read in the writing transaction), to `retention` (`None` removes it), the legal hold
+/// kept. The caller has already decided the change by SEAM-06 §3.14.2. Setting one is admitted only in a lock-enabled
+/// bucket, as placing a legal hold is (S3: retention needs Object Lock enabled on the bucket; XO ruling, 12 November
+/// 2026); removing one is always admitted.
+///
+/// # Errors
+/// As [`with_legal_hold`]; setting a retention also needs the bucket's admission (`LK_OBJECT_LOCK_NOT_ENABLED`).
+pub fn with_retention(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+    field64: &[u8],
+    retention: Option<Retention>,
+) -> Result<Vec<u8>, NvStxError> {
+    let (p, owner) = lock_keeper(policy)?;
+    let bucket_lock = lock_bytes(&owner, bucket_field64)?;
+    if retention.is_some() {
+        // as a legal hold (S3): a retention is an Object Lock setting, set only in a lock-enabled bucket
+        p.admit_retention(bucket_lock.as_deref())?;
+    }
+    match p.set_retention(lock_bytes(&owner, field64)?.as_deref(), retention)? {
+        None => Ok(Vec::new()),
+        Some(bytes) => wrap(&owner, bytes),
+    }
+}
 #[cfg(test)]
 #[path = "versioning_tests.rs"]
 pub(crate) mod tests;

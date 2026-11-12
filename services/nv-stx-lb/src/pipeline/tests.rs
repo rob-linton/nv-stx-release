@@ -47,8 +47,13 @@ use crate::session::tests::{case, with_streams};
 // S4.6 tagging slice 2: its own file, a child of this module so it reuses these helpers
 #[path = "legal_hold_tests.rs"]
 mod legal_hold_tests;
+#[path = "retention_tests.rs"]
+mod retention_tests;
 #[path = "tag_write_tests.rs"]
 mod tag_write_tests;
+// S4.7: the namespace identity mappings, a child of this module so it reuses these helpers
+#[path = "identity_mapping_tests.rs"]
+mod identity_mapping_tests;
 
 // S1.23 P11: the front end over a directory from the signed metadata catalog (nv-stx8's F1-F3), reusing these helpers
 #[path = "catalog_tests.rs"]
@@ -2165,10 +2170,27 @@ fn principal_script(
     sc
 }
 
+/// The configuration [`grant_script`]'s storage answers a `GET_LOCK_CONFIG` with (S4.6 Object Lock slice 2): the SEAM-08
+/// wire form of `GOVERNANCE` for 30 `Days`.
+const STORED_LOCK_CONFIG: [u8; 6] = [1, 1, 0, 0, 0, 30];
+
 /// [`principal_script`] for the destination-grant writes (WP-D2-05 task 2 PR-2), answering a `Bucket` `Dispatch` the
 /// way storage does (`exec/serve.rs` `create_destination_grant` / `revoke_destination_grant`): `Completed` with
 /// `BucketDone` naming the target's bucket and, for a `CREATE_GRANT` only, `minted` as its grant ID.
 fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen) -> Script {
+    grant_script_with(s, d, minted, seen, None)
+}
+
+/// [`grant_script`] whose storage keeps the bucket's lock configuration in `stored` when one is given (S4.6 Object Lock
+/// slice 2): a `PUT_LOCK_CONFIG` writes its document there and a `GET_LOCK_CONFIG` answers what it holds, as storage's
+/// field 64 does; with none, the read answers [`STORED_LOCK_CONFIG`].
+fn grant_script_with(
+    s: &StorageId,
+    d: &Arc<Double>,
+    minted: [u8; 16],
+    seen: ExecSeen,
+    stored: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
+) -> Script {
     use nv_stx_rpc::proto::{self, exec as px};
     use prost::Message as _;
     let d = Arc::clone(d);
@@ -2190,6 +2212,12 @@ fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen
                 }
                 _ => None,
             };
+            // the stateful store: a configuration write lands where the next read finds it
+            if let (Some(st), Some(b)) = (&stored, &bucket_target)
+                && b.op == px::BUCKET_OP_PUT_LOCK_CONFIG
+            {
+                *st.lock().unwrap() = b.document.clone();
+            }
             let answer = match (&e.body, bucket_target) {
                 (Some(proto::envelope::Body::ReserveCredits(_)), _) => {
                     crate::session::tests::acceptor::golden_exec("response-credit-grant")
@@ -2201,7 +2229,12 @@ fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen
                     body: Some(proto::response_envelope::Body::Completed(px::Completed {
                         outcome: Some(px::Outcome {
                             kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
-                                bucket: b.bucket.clone(),
+                                // a create names no bucket: storage answers the one it minted
+                                bucket: if b.op == px::BUCKET_OP_CREATE {
+                                    vec![0x66; 16]
+                                } else {
+                                    b.bucket.clone()
+                                },
                                 commit_id: vec![0x7D; 16],
                                 grant_id: if b.op == px::BUCKET_OP_CREATE_GRANT {
                                     minted.to_vec()
@@ -2210,6 +2243,15 @@ fn grant_script(s: &StorageId, d: &Arc<Double>, minted: [u8; 16], seen: ExecSeen
                                 },
                                 document: Vec::new(),
                                 limits_generation: 0,
+                                // S4.6 Object Lock slice 2: storage's read answers the stored configuration
+                                object_lock: if b.op == px::BUCKET_OP_GET_LOCK_CONFIG {
+                                    stored.as_ref().map_or_else(
+                                        || STORED_LOCK_CONFIG.to_vec(),
+                                        |st| st.lock().unwrap().clone(),
+                                    )
+                                } else {
+                                    Vec::new()
+                                },
                             })),
                         }),
                         audit: Some(px::AuditEvidence {
@@ -2583,6 +2625,7 @@ fn limits_script(s: &StorageId, d: &Arc<Double>, seen: ExecSeen) -> Script {
                                 grant_id: Vec::new(),
                                 document: document.to_vec(),
                                 limits_generation: generation,
+                                object_lock: Vec::new(),
                             })),
                         }),
                         audit: Some(px::AuditEvidence {
@@ -2788,6 +2831,504 @@ fn bucket_limits_render_storages_view_and_generation() {
         assert!(!x.capability.is_empty() && x.capability_id.len() == 16);
     }
     assert_eq!(seen.len(), 8, "no other EXEC request reached storage");
+}
+
+/// S4.6 Object Lock slice 2: PutObjectLockConfiguration, GetObjectLockConfiguration and a lock-enabled CreateBucket end
+/// to end through `Pipeline::answer` with a real EXEC client on a real storage session whose acceptor answers as storage
+/// does ([`grant_script`]: the read answers [`STORED_LOCK_CONFIG`]). The lb only relays: it never reads field 64.
+/// ALLOW: the bucket owner's PUT is 200 with no body, dispatched as a `Bucket` target op 40 whose document is the
+/// configuration's SEAM-08 wire form; its GET is 200 with the `ObjectLockConfiguration` document of the configuration
+/// storage answered, dispatched as op 41; the namespace owner's CreateBucket with `x-amz-bucket-object-lock-enabled: true`
+/// is 200, dispatched with `BucketTarget.object_lock_enabled` set and no document (the session negotiated bit 23), and a
+/// plain create with neither (PRESERVE). Each Dispatch passes the receiver's `validate_dispatch`.
+/// DENY: a member who does not own the bucket is 403 `AccessDenied` at `Stage::Authz` on both, and nothing of theirs
+/// reached storage; a malformed configuration is 400 `MalformedXML` and never dispatched.
+#[test]
+fn object_lock_configuration_is_the_bucket_owners_and_is_relayed_to_storage() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    let config = b"<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>7</Years></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec();
+    let bad = b"<ObjectLockConfiguration><ObjectLockEnabled>Disabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec();
+    let put = |akid: &str, secret: &str, body: &[u8]| {
+        let len = body.len().to_string();
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own",
+            "object-lock",
+            &[("content-length", len.as_str())],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let get = |akid: &str, secret: &str| {
+        signed_query_at("GET", NAME, "/own", "object-lock", &[], akid, secret, 0)
+    };
+    let create = |path: &str, extra: &[(&str, &str)]| {
+        let mut h = vec![("content-length", "0")];
+        h.extend_from_slice(extra);
+        signed_at("PUT", NAME, path, &h, OWNER_KEY, SECRET, 0)
+    };
+    let mut w = world();
+    w.namespace_owner = Some(Some(OWNER));
+    let d = Arc::new(w);
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-olc-e2e");
+    let sc = grant_script(&storage, &d, [0xD8; 16], Arc::clone(&seen));
+    let rids = [mint(), mint(), mint(), mint(), mint(), mint(), mint()];
+    let reqs = vec![
+        (
+            rids[0],
+            put(OTHER_KEY, OTHER_SECRET, &config),
+            config.clone(),
+        ),
+        (rids[1], put(OWNER_KEY, SECRET, &config), config.clone()),
+        (rids[2], get(OWNER_KEY, SECRET), Vec::new()),
+        (rids[3], get(OTHER_KEY, OTHER_SECRET), Vec::new()),
+        (rids[4], put(OWNER_KEY, SECRET, &bad), bad.clone()),
+        (
+            rids[5],
+            create("/newb", &[("x-amz-bucket-object-lock-enabled", "true")]),
+            Vec::new(),
+        ),
+        (rids[6], create("/newc", &[]), Vec::new()),
+    ];
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (rid, head, body) in reqs {
+                let mut conn = tokio::io::join(&body[..], Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(rid),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    // DENY: the non-owner, at authorization, on both
+    for (x, what) in [(&a[0], "a non-owner's PUT"), (&a[3], "a non-owner's GET")] {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    // DENY: a configuration outside the baseline, before any dispatch
+    assert_refused(&a[4], 400, "MalformedXML", "ObjectLockEnabled Disabled");
+    // ALLOW: the owner's PUT is 200 with no body, its GET the stored configuration's document
+    for (x, op) in [
+        (&a[1], S3OperationId::PutObjectLockConfiguration),
+        (&a[2], S3OperationId::GetObjectLockConfiguration),
+        (&a[5], S3OperationId::CreateBucket),
+        (&a[6], S3OperationId::CreateBucket),
+    ] {
+        assert_eq!(
+            (x.response.status, x.stage, x.op),
+            (200, Stage::Served, Some(op)),
+            "PRESERVE {op:?}: got {:?} {}",
+            x.code.name(),
+            s3_code(x)
+        );
+    }
+    assert!(a[1].response.body.is_empty());
+    assert_eq!(
+        core::str::from_utf8(&a[2].response.body).unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>30</Days></DefaultRetention></Rule></ObjectLockConfiguration>"
+    );
+    // storage saw exactly the owner's four requests, each its reservation and one Dispatch
+    let seen = seen.lock().unwrap();
+    let of = |rid: &RequestId| {
+        seen.iter()
+            .filter(|e| {
+                e.ids
+                    .as_ref()
+                    .is_some_and(|i| i.request_id == rid.as_bytes())
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        nv_stx_rpc::exec::method::RESERVE_CREDITS,
+        nv_stx_rpc::exec::method::DISPATCH,
+    ];
+    // COMPLIANCE (2) for 7 Years (2), as the SEAM-08 wire form; the lock-enabled create is the CREATE-only flag
+    // `object_lock_enabled` (tag 7, bit 23) with no document, and the plain create neither
+    for (rid, op, target_op, document, lock_flag) in [
+        (
+            &rids[1],
+            40u16,
+            px::BUCKET_OP_PUT_LOCK_CONFIG,
+            vec![2u8, 2, 0, 0, 0, 7],
+            false,
+        ),
+        (
+            &rids[2],
+            41u16,
+            px::BUCKET_OP_GET_LOCK_CONFIG,
+            Vec::new(),
+            false,
+        ),
+        (
+            &rids[5],
+            nv_stx_rpc::exec::BUCKET_OPERATION_CREATE,
+            px::BUCKET_OP_CREATE,
+            Vec::new(),
+            true,
+        ),
+        (
+            &rids[6],
+            nv_stx_rpc::exec::BUCKET_OPERATION_CREATE,
+            px::BUCKET_OP_CREATE,
+            Vec::new(),
+            false,
+        ),
+    ] {
+        let mine = of(rid);
+        assert_eq!(
+            mine.iter().map(|e| e.method).collect::<Vec<_>>(),
+            expected,
+            "op {op}: its reservation and one Dispatch"
+        );
+        let dispatch = mine[1];
+        let Some(proto::envelope::Body::Dispatch(x)) = &dispatch.body else {
+            panic!("the last EXEC request is a Dispatch");
+        };
+        assert_eq!(
+            nv_stx_rpc::exec::validate_dispatch(
+                x,
+                dispatch.ids.as_ref().unwrap(),
+                dispatch.scope.as_ref().unwrap()
+            ),
+            Ok(nv_stx_rpc::exec::TargetKind::Bucket),
+            "op {op}: the receiver's structural rules"
+        );
+        assert_eq!(x.op, op.to_be_bytes().to_vec(), "op {op}, big-endian");
+        let Some(px::target_identity::Kind::Bucket(b)) =
+            x.target.as_ref().and_then(|t| t.kind.as_ref())
+        else {
+            panic!("op {op}: a Bucket target");
+        };
+        assert_eq!(b.op, target_op);
+        assert_eq!(b.document, document, "op {op}: the document");
+        assert_eq!(b.object_lock_enabled, lock_flag, "op {op}: the lock flag");
+        if target_op == px::BUCKET_OP_CREATE {
+            assert!(b.bucket.is_empty(), "a create names no bucket");
+        } else {
+            assert_eq!(b.bucket.len(), 16, "op {op}: the decided bucket");
+        }
+    }
+    assert_eq!(seen.len(), 8, "no other EXEC request reached storage");
+}
+
+/// The answers of `reqs` (request ID, head, body) through `Pipeline::answer` on one real storage session whose acceptor
+/// runs `sc`, and whether the session stayed up.
+fn lock_answers(
+    c: &crate::session::tests::Case,
+    storage: StorageId,
+    sc: Script,
+    reqs: Vec<(RequestId, Vec<u8>, Vec<u8>)>,
+) -> Vec<Answer> {
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (rid, head, body) in reqs {
+                let mut conn = tokio::io::join(&body[..], Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(rid),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    a
+}
+
+/// The EXEC requests of `rid` that reached storage, by method.
+fn methods_of(seen: &ExecSeen, rid: &RequestId) -> Vec<u32> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e.ids
+                .as_ref()
+                .is_some_and(|i| i.request_id == rid.as_bytes())
+        })
+        .map(|e| e.method)
+        .collect()
+}
+
+/// S4.6 Object Lock slice 2, ops 40/41 authorization (the OL2 step 2d brief, Part A), on a storage that keeps what it is
+/// given ([`grant_script_with`]: a `PUT_LOCK_CONFIG` writes the stored configuration, a `GET_LOCK_CONFIG` answers it).
+/// DENY: a member of the namespace who does not own the bucket is 403 `AccessDenied` (`AUZ_DENIED`, `Stage::Authz`) on
+/// PutObjectLockConfiguration and on GetObjectLockConfiguration; a credential of another namespace (B's key on A's
+/// endpoint) is 403 `InvalidAccessKeyId` on both (SEAM-07 INV-S3-03). None of their requests reached storage, so the
+/// denied PUTs wrote nothing (the owner's GET still reads the owner's configuration, never theirs).
+/// ALLOW: the owner's PUT (COMPLIANCE for 7 Years) is 200, and the owner's GET then answers exactly that configuration.
+#[test]
+fn object_lock_configuration_deny_non_owner_and_foreign_namespace_allow_owner_put_then_get() {
+    let mine = b"<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>7</Years></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec();
+    let theirs = b"<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days></DefaultRetention></Rule></ObjectLockConfiguration>".to_vec();
+    let put = |akid: &str, secret: &str, body: &[u8]| {
+        let len = body.len().to_string();
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own",
+            "object-lock",
+            &[("content-length", len.as_str())],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let get = |akid: &str, secret: &str| {
+        signed_query_at("GET", NAME, "/own", "object-lock", &[], akid, secret, 0)
+    };
+    let d = Arc::new(world());
+    let seen: ExecSeen = Arc::default();
+    let stored = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (c, storage) = case("p-olc-authz");
+    let sc = grant_script_with(
+        &storage,
+        &d,
+        [0xD8; 16],
+        Arc::clone(&seen),
+        Some(Arc::clone(&stored)),
+    );
+    let rids = [mint(), mint(), mint(), mint(), mint(), mint()];
+    let reqs = vec![
+        (
+            rids[0],
+            put(OTHER_KEY, OTHER_SECRET, &theirs),
+            theirs.clone(),
+        ),
+        (rids[1], put(FOREIGN_KEY, SECRET, &theirs), theirs.clone()),
+        (rids[2], put(OWNER_KEY, SECRET, &mine), mine.clone()),
+        (rids[3], get(OTHER_KEY, OTHER_SECRET), Vec::new()),
+        (rids[4], get(FOREIGN_KEY, SECRET), Vec::new()),
+        (rids[5], get(OWNER_KEY, SECRET), Vec::new()),
+    ];
+    let a = lock_answers(&c, storage, sc, reqs);
+    // DENY: a non-owner member of the namespace, at authorization, on both operations
+    for (x, what) in [(&a[0], "a non-owner's PUT"), (&a[3], "a non-owner's GET")] {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    // DENY: another namespace's credential is unknown on this endpoint, on both operations
+    for (x, what) in [(&a[1], "namespace B's PUT"), (&a[4], "namespace B's GET")] {
+        assert_refused(x, 403, "InvalidAccessKeyId", what);
+        assert_eq!(x.code, auz::AUZ_CREDENTIAL_UNKNOWN, "{what}");
+    }
+    for rid in [&rids[0], &rids[1], &rids[3], &rids[4]] {
+        assert!(
+            methods_of(&seen, rid).is_empty(),
+            "a denied request reached storage"
+        );
+    }
+    // ALLOW: the owner's PUT, then the owner's GET answers what was put (COMPLIANCE (2) for 7 Years (2))
+    for (x, op) in [
+        (&a[2], S3OperationId::PutObjectLockConfiguration),
+        (&a[5], S3OperationId::GetObjectLockConfiguration),
+    ] {
+        assert_eq!(
+            (x.response.status, x.stage, x.op),
+            (200, Stage::Served, Some(op)),
+            "PRESERVE {op:?}: got {:?} {}",
+            x.code.name(),
+            s3_code(x)
+        );
+    }
+    assert_eq!(*stored.lock().unwrap(), vec![2u8, 2, 0, 0, 0, 7]);
+    assert_eq!(
+        core::str::from_utf8(&a[5].response.body).unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><Mode>COMPLIANCE</Mode><Years>7</Years></DefaultRetention></Rule></ObjectLockConfiguration>"
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        4,
+        "only the owner's two requests"
+    );
+}
+
+/// S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026): feature bit 23
+/// `exec.object-lock-config` gates the lock-enabled CreateBucket and bucket ops 8/9 on the lb.
+/// DENY: on a session whose storage did not offer bit 23 (an older storage), the namespace owner's lock-enabled
+/// CreateBucket and the bucket owner's PutObjectLockConfiguration and GetObjectLockConfiguration are each 501
+/// `NotImplemented` (`ERR_FEATURE_NOT_INSTALLED`) answered by the lb, and nothing of theirs reached storage: no
+/// `ReserveCredits`, no `Dispatch`.
+/// PRESERVE: on the same session a plain CreateBucket is 200, dispatched with `object_lock_enabled` unset.
+/// ALLOW: on a session whose storage offered bit 23, the same lock-enabled CreateBucket is 200, dispatched as a CREATE
+/// with `object_lock_enabled` set and no document.
+#[test]
+fn without_bit_23_object_lock_requests_are_501_and_nothing_is_dispatched() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    let config = b"<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>".to_vec();
+    let len = config.len().to_string();
+    let put = signed_query_at(
+        "PUT",
+        NAME,
+        "/own",
+        "object-lock",
+        &[("content-length", len.as_str())],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let get = signed_query_at(
+        "GET",
+        NAME,
+        "/own",
+        "object-lock",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let create = |path: &str, extra: &[(&str, &str)]| {
+        let mut h = vec![("content-length", "0")];
+        h.extend_from_slice(extra);
+        signed_at("PUT", NAME, path, &h, OWNER_KEY, SECRET, 0)
+    };
+    let lock_create = create("/newb", &[("x-amz-bucket-object-lock-enabled", "true")]);
+    let mut w = world();
+    w.namespace_owner = Some(Some(OWNER));
+    let d = Arc::new(w);
+    // DENY: an older storage, without bit 23
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-olc-nobit");
+    let mut sc = grant_script(&storage, &d, [0xD8; 16], Arc::clone(&seen));
+    sc.object_lock = false;
+    let rids = [mint(), mint(), mint(), mint()];
+    let reqs = vec![
+        (rids[0], lock_create.clone(), Vec::new()),
+        (rids[1], put, config.clone()),
+        (rids[2], get, Vec::new()),
+        (rids[3], create("/newc", &[]), Vec::new()),
+    ];
+    let a = lock_answers(&c, storage, sc, reqs);
+    for (x, what) in [
+        (&a[0], "a lock-enabled create"),
+        (&a[1], "PutObjectLockConfiguration"),
+        (&a[2], "GetObjectLockConfiguration"),
+    ] {
+        assert_refused(x, 501, "NotImplemented", what);
+        assert_eq!(x.code, err::ERR_FEATURE_NOT_INSTALLED, "{what}");
+    }
+    for rid in &rids[..3] {
+        assert!(
+            methods_of(&seen, rid).is_empty(),
+            "nothing dispatched without bit 23"
+        );
+    }
+    // PRESERVE: a plain create still goes out, without the flag
+    assert_eq!(
+        (a[3].response.status, a[3].stage),
+        (200, Stage::Served),
+        "PRESERVE a plain create: got {:?} {}",
+        a[3].code.name(),
+        s3_code(&a[3])
+    );
+    let flag_of = |seen: &ExecSeen, rid: &RequestId| {
+        seen.lock().unwrap().iter().find_map(|e| {
+            let ours = e
+                .ids
+                .as_ref()
+                .is_some_and(|i| i.request_id == rid.as_bytes());
+            match &e.body {
+                Some(proto::envelope::Body::Dispatch(x)) if ours => {
+                    match x.target.as_ref().and_then(|t| t.kind.as_ref()) {
+                        Some(px::target_identity::Kind::Bucket(b)) => {
+                            Some((b.op, b.object_lock_enabled, b.document.clone()))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        })
+    };
+    assert_eq!(
+        flag_of(&seen, &rids[3]),
+        Some((px::BUCKET_OP_CREATE, false, Vec::new()))
+    );
+    assert_eq!(seen.lock().unwrap().len(), 2, "only the plain create");
+    // ALLOW: a storage offering bit 23 receives the lock-enabled create with the flag
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-olc-bit");
+    let sc = grant_script(&storage, &d, [0xD8; 16], Arc::clone(&seen));
+    assert!(sc.object_lock, "harness: storage offers bit 23");
+    let rid = mint();
+    let a = lock_answers(&c, storage, sc, vec![(rid, lock_create, Vec::new())]);
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].op),
+        (200, Stage::Served, Some(S3OperationId::CreateBucket)),
+        "ALLOW the lock-enabled create: got {:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    assert_eq!(
+        flag_of(&seen, &rid),
+        Some((px::BUCKET_OP_CREATE, true, Vec::new()))
+    );
+}
+
+/// S4.6 Object Lock slice 2: storage's refusals render as SEAM-07 §3.23 and SEAM-20 say. A bucket without a
+/// configuration (storage's concealed not-found on op 41) is 404 `ObjectLockConfigurationNotFoundError`; suspending a
+/// lock-enabled bucket's versioning is 409 `InvalidBucketState`; a configuration on a bucket whose versioning is not
+/// Enabled is the `state_conflict` kind default, 400 `InvalidRequest`.
+#[test]
+fn object_lock_refusals_render_as_s3_answers() {
+    use nv_stx_errors::map::s3::to_s3;
+    let resource = |op| {
+        nv_stx_s3::adapter::ErrorTarget {
+            head_only: false,
+            op: Some(op),
+            version_selected: false,
+        }
+        .resource()
+    };
+    for (op, c, want) in [
+        (
+            S3OperationId::GetObjectLockConfiguration,
+            err::ERR_CONCEALED_NOT_FOUND,
+            ("ObjectLockConfigurationNotFoundError", 404),
+        ),
+        (
+            S3OperationId::PutBucketVersioning,
+            nv_stx_errors::lk::LK_OBJECT_LOCK_IRREVERSIBLE,
+            ("InvalidBucketState", 409),
+        ),
+        (
+            S3OperationId::PutObjectLockConfiguration,
+            nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED,
+            ("InvalidRequest", 400),
+        ),
+    ] {
+        let e = S3Error::code(c);
+        let m = to_s3(e.error(), resource(op));
+        assert_eq!((m.code, m.http), want, "{op:?}");
+    }
 }
 
 /// `needle` occurs in `hay` (byte search).
@@ -3495,7 +4036,9 @@ fn create_bucket_checks_are_refused_before_any_lookup() {
         "/newb",
         &[
             ("content-length", "0"),
-            ("x-amz-bucket-object-lock-enabled", "true"),
+            // S4.6 Object Lock slice 2: `true` is served now (`object_lock_configuration_is_the_bucket_owners_...`);
+            // a value other than `true` or `false` is still refused before any lookup
+            ("x-amz-bucket-object-lock-enabled", "maybe"),
         ],
         OWNER_KEY,
         SECRET,
@@ -7055,9 +7598,53 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("x-nv-stx-lock-reason", "owner host lost"),
     ];
     const LIMITS: Headers = &[("content-length", "64"), ("if-match", "\"lim-0\"")];
-    let cases: [Case; 41] = [
+    let cases: [Case; 49] = [
+        // S4.6 Object Lock slice 2: a configuration document is required on the write; the read has no body
+        (
+            O::PutObjectLockConfiguration,
+            "PUT",
+            "/own",
+            "object-lock",
+            POLICY,
+        ),
+        (
+            O::GetObjectLockConfiguration,
+            "GET",
+            "/own",
+            "object-lock",
+            &[],
+        ),
         (O::GetBucketLimits, "GET", "/own", "x-nv-stx-limits", &[]),
         (O::PutBucketLimits, "PUT", "/own", "x-nv-stx-limits", LIMITS),
+        // S4.7: the identity mappings (service path; a subject's `:` percent-encoded as an SDK sends it)
+        (
+            O::PutIdentityMapping,
+            "PUT",
+            "/",
+            "x-nv-stx-identity-mapping=principal%3Apr_0123456789abcdefghjkmnpqrs&x-nv-stx-sid=S-1-5-32-544",
+            CL,
+        ),
+        (
+            O::GetIdentityMapping,
+            "GET",
+            "/",
+            "x-nv-stx-identity-mapping=group%3Agr_0123456789abcdefghjkmnpqrs",
+            &[],
+        ),
+        (
+            O::DeleteIdentityMapping,
+            "DELETE",
+            "/",
+            "x-nv-stx-identity-mapping=principal%3Apr_0123456789abcdefghjkmnpqrs",
+            &[],
+        ),
+        (
+            O::ListIdentityMappings,
+            "GET",
+            "/",
+            "x-nv-stx-identity-mappings&max-keys=10",
+            &[],
+        ),
         (
             O::WriterLockReconcile,
             "POST",
@@ -7152,6 +7739,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             TAG_DOC,
         ),
         (O::GetObjectLegalHold, "GET", "/own/k", "legal-hold", &[]),
+        // S4.6 Object Lock slice 2: a Retention document is required, a named version allowed
+        (O::PutObjectRetention, "PUT", "/own/k", "retention", TAG_DOC),
+        (O::GetObjectRetention, "GET", "/own/k", "retention", &[]),
         (O::DeleteObject, "DELETE", "/own/k", "", &[]),
         (O::CreateMultipartUpload, "POST", "/own/k", "uploads", &[]),
         (
@@ -7206,6 +7796,15 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::CreateTenantPrincipal {
                 // S1.14 task 3: dispatched as a Principal target, never normalized: CP-021's CreateTenantPrincipal checks
                 nv_stx_cp_021_s3::bucket::create_principal_args(p)
+            } else if matches!(
+                p.op(),
+                O::PutIdentityMapping
+                    | O::GetIdentityMapping
+                    | O::DeleteIdentityMapping
+                    | O::ListIdentityMappings
+            ) {
+                // S4.7: dispatched as an IdentityMapping target, never normalized: CP-021's identity-mapping checks
+                nv_stx_cp_021_s3::identity::identity_mapping_args(p).map(|_| ())
             } else if p.op() == O::CreateBucket {
                 // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
                 nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())
@@ -7232,6 +7831,12 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 // S4.6 slice 1: a Bucket target, never normalized: CP-021's PutBucketVersioning checks
                 nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(p).map(|_| ())
             } else if matches!(p.op(), O::GetBucketPolicy | O::DeleteBucketPolicy) {
+                nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
+            } else if p.op() == O::PutObjectLockConfiguration {
+                // S4.6 Object Lock slice 2: a Bucket target, never normalized: CP-021's PutObjectLockConfiguration checks
+                nv_stx_cp_021_s3::bucket::put_object_lock_configuration_args(p).map(|_| ())
+            } else if p.op() == O::GetObjectLockConfiguration {
+                // GetBucketPolicy's head checks: a name, no body, no refused header
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
             } else if p.op() == O::CreateDestinationGrant {
                 // WP-D2-05 task 2 PR-2: a Bucket target, never normalized: CP-021's CreateDestinationGrant checks
@@ -7266,6 +7871,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::adapter::put_object_legal_hold_args(p).map(|_| ())
             } else if p.op() == O::GetObjectLegalHold {
                 nv_stx_cp_021_s3::adapter::get_object_legal_hold_args(p).map(|_| ())
+            } else if p.op() == O::PutObjectRetention {
+                // S4.6 Object Lock slice 2: a Metadata target, never normalized: CP-021's retention checks
+                nv_stx_cp_021_s3::adapter::put_object_retention_args(p).map(|_| ())
+            } else if p.op() == O::GetObjectRetention {
+                nv_stx_cp_021_s3::adapter::get_object_retention_args(p).map(|_| ())
             } else if p.op() == O::UploadPartCopy {
                 // S4.6: relayed as a ranged GET of the source and an UploadPart, never normalized: CP-021's checks
                 nv_stx_cp_021_s3::adapter::upload_part_copy_args(p).map(|_| ())
@@ -7665,7 +8275,10 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
             S3OperationId::CompleteMultipartUpload,
             S3OperationId::PutBucketPolicy,
             S3OperationId::PutObjectLegalHold,
-            S3OperationId::PutBucketLimits
+            S3OperationId::PutObjectRetention,
+            S3OperationId::PutBucketLimits,
+            // S4.6 Object Lock slice 2: its configuration document is read by the body validator too
+            S3OperationId::PutObjectLockConfiguration
         ]
     );
 }
@@ -10284,6 +10897,13 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
         let namespace = e.scope.map(|s| s.namespace).unwrap_or_default();
         let ev = |event| px::StreamEvent { event: Some(event) }.encode_to_vec();
         let len = SERVED_BYTES.len() as u64;
+        // S5.13: an unresolved read's range is served as the worker serves it, its bytes only
+        let (first, end) = served_of(&read);
+        let bytes = &SERVED_BYTES[first as usize..end as usize];
+        let served = read.range_spec.as_ref().map(|_| px::ByteRange {
+            start: first,
+            end_exclusive: end,
+        });
         vec![
             ev(px::stream_event::Event::Accepted(px::Accepted {
                 exec: Some(px::ExecutionRef {
@@ -10296,6 +10916,7 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
                     length: len,
                     etag: crate::pipeline::double::PLAN_ETAG.as_bytes().to_vec(),
                     last_modified_ms: 1_700_000_000_000,
+                    served,
                     ..px::HeadConfirm::default()
                 }),
                 payload_bind: Some(px::PayloadChannelToken {
@@ -10307,13 +10928,14 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
             })),
             ev(px::stream_event::Event::WindowPosted(px::WindowPosted {
                 seq: 0,
-                logical_offset: 0,
-                len: SERVED_BYTES.len() as u32,
-                window: SERVED_BYTES.to_vec(),
-                crc32c: Crc32c.crc32c(SERVED_BYTES),
+                // the object offset of the window's first byte (a range's `first`)
+                logical_offset: first,
+                len: bytes.len() as u32,
+                window: bytes.to_vec(),
+                crc32c: Crc32c.crc32c(bytes),
             })),
             ev(px::stream_event::Event::StreamEnd(px::StreamEnd {
-                total_len: len,
+                total_len: end - first,
             })),
         ]
     }));
@@ -10324,7 +10946,10 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
                 d.record_envelope(&m.request_id, &m.trace);
                 return d.respond(m.method, &m.namespace, &m.body);
             }
-            assert!(read.is_some(), "harness: only a read Dispatch is served");
+            let Some(read) = read else {
+                panic!("harness: only a read Dispatch is served");
+            };
+            let (first, end) = served_of(&read);
             let n = answer_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if moved == Some(n) {
                 return proto::ResponseEnvelope {
@@ -10347,7 +10972,7 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
                 body: Some(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::ReadDone(px::ReadDone {
-                            bytes_sent: SERVED_BYTES.len() as u64,
+                            bytes_sent: end - first,
                             checksum_verified: true,
                         })),
                     }),
@@ -10363,11 +10988,50 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
     sc
 }
 
+/// S5.13: the bytes `[first, end)` of [`SERVED_BYTES`] the scripted worker serves for `read`: an unresolved read's
+/// `range_spec` resolved as the worker resolves it (`last` inclusive and clipped to the length; a suffix), else all.
+fn served_of(read: &nv_stx_rpc::proto::exec::ReadTarget) -> (u64, u64) {
+    let len = SERVED_BYTES.len() as u64;
+    match read.range_spec {
+        Some(nv_stx_rpc::proto::exec::RangeSpec {
+            first: Some(first),
+            last,
+            ..
+        }) => (first, last.map_or(len, |l| (l + 1).min(len))),
+        Some(nv_stx_rpc::proto::exec::RangeSpec {
+            suffix_len: Some(n),
+            ..
+        }) => (len.saturating_sub(n), len),
+        _ => (0, len),
+    }
+}
+
+/// S5.13: a direct writer that lands each write's bytes at its offset, so a test reads back exactly what the client's
+/// region received.
+struct DirectLanded(std::sync::Mutex<Vec<u8>>);
+
+impl nv_stx_transport::cuobject::DirectClientWriter for DirectLanded {
+    fn write(
+        &self,
+        _: &nv_stx_transport::cuobject::Descriptor,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> nv_stx_transport::cuobject::WriteFuture {
+        let mut region = self.0.lock().unwrap();
+        let at = offset as usize;
+        if region.len() < at + bytes.len() {
+            region.resize(at + bytes.len(), 0);
+        }
+        region[at..at + bytes.len()].copy_from_slice(&bytes);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// One GET `head` on a pipeline whose storage serves it end to end ([`get_serving_script`]), holding the direct writer
 /// `w` and a CP-021 that admits a signed cuObject GET: the answer, the double, and the bytes written on the connection.
 fn one_served_get(
     tag: &str,
-    w: Arc<DirectRecorder>,
+    w: Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
     head: Vec<u8>,
 ) -> (Answer, Arc<Double>, Vec<u8>) {
     let d = Arc::new(world().serving_plan());
@@ -10436,8 +11100,9 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
     // cuObject GET was served inline over the connection, a transport its client did not ask for (SEAM-07 §3.20)
     const TOKEN: &str =
         "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
-    // ALLOW: the signed cuObject GET resolves (one C2 ResolveRead), its bytes go into the client's region through the
-    // provider, and the reply is the head with `x-amz-rdma-reply` and no body on the connection
+    // ALLOW: the signed cuObject GET takes the unresolved read (S5.13: no C2 ResolveRead, the worker resolves it), its
+    // bytes go into the client's region through the provider, and the reply is the head with `x-amz-rdma-reply` and no
+    // body on the connection
     let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
     let (a, d, written) = one_served_get(
         "rdma-served",
@@ -10472,7 +11137,12 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
             .any(|x| x == SERVED_BYTES),
         "no object byte on the connection"
     );
-    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 1);
+    // S5.13: the RDMA path never resolves first (r4b block A: the lb's ResolveRead was 5.87 ms of an 11 ms c1 GET)
+    assert_eq!(
+        d.calls(crate::pipeline::double::RESOLVE_READ),
+        0,
+        "a cuObject GET of the current version pays no C2 ResolveRead"
+    );
     // PRESERVE: a GET with no token takes the unresolved read (no ResolveRead), no RDMA write, its body inline
     let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
     let (a, d, written) = one_served_get("rdma-plain", w.clone(), get_own());
@@ -10490,6 +11160,78 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
         String::from_utf8_lossy(&written)
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
+/// S5.13 (XO GO, 12 November 2026): a cuObject GET takes the unresolved read, and the client's region is checked against
+/// the length the worker confirms (the scripted worker serves [`SERVED_BYTES`], a range as the worker resolves it):
+/// - ALLOW: the whole object lands byte-exact in a region that holds it exactly; a range the region holds lands as the
+///   range's bytes at the region's start (206); neither pays a C2 `ResolveRead`.
+/// - DENY: the whole object into a region one byte short, and a range longer than the region, are `416` with no byte
+///   posted to the region and no object byte on the connection.
+#[test]
+fn s513_a_cuobject_get_lands_byte_exact_unresolved_and_a_region_too_small_is_416_before_any_byte() {
+    // a well-formed P-5 descriptor whose region is `size` bytes (8 hex digits)
+    let get = |size: &str, range: Option<&str>| {
+        let token = format!(
+            "00007f0000001000:{size}:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201"
+        );
+        let mut extra = vec![("x-amz-rdma-token", token.as_str())];
+        extra.extend(range.map(|r| ("range", r)));
+        signed("GET", "/own/k", &extra)
+    };
+    let header = |a: &Answer, name: &str| {
+        a.response
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    // ALLOW: the whole object, byte-exact, into a region of exactly its length
+    let w = Arc::new(DirectLanded(std::sync::Mutex::new(Vec::new())));
+    let (a, d, written) = one_served_get("s513-whole", w.clone(), get("00000005", None));
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert_eq!(w.0.lock().unwrap().as_slice(), SERVED_BYTES, "byte-exact");
+    assert_eq!(header(&a, "x-amz-rdma-reply").as_deref(), Some("5"));
+    assert_eq!(header(&a, "Content-Length").as_deref(), Some("0"));
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|x| x == SERVED_BYTES),
+        "no object byte on the connection"
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+    // ALLOW: a range the region holds: its bytes only, at the region's start
+    let w = Arc::new(DirectLanded(std::sync::Mutex::new(Vec::new())));
+    let (a, d, _) = one_served_get("s513-range", w.clone(), get("00000003", Some("bytes=1-3")));
+    assert_eq!(a.response.status, 206, "{:?}", a.code.name());
+    assert_eq!(
+        w.0.lock().unwrap().as_slice(),
+        &SERVED_BYTES[1..4],
+        "the range's bytes"
+    );
+    assert_eq!(header(&a, "x-amz-rdma-reply").as_deref(), Some("3"));
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+    // DENY: the whole object into a region one byte short; a range longer than the region
+    for (tag, size, range) in [
+        ("s513-short", "00000004", None),
+        ("s513-range-short", "00000002", Some("bytes=0-3")),
+    ] {
+        let w = Arc::new(DirectLanded(std::sync::Mutex::new(Vec::new())));
+        let (a, _, written) = one_served_get(tag, w.clone(), get(size, range));
+        assert_eq!(a.response.status, 416, "{tag}: {:?}", a.code.name());
+        assert_eq!(a.code, dm::DM_RANGE_INVALID, "{tag}");
+        assert!(
+            w.0.lock().unwrap().is_empty(),
+            "{tag}: no byte posted to the region"
+        );
+        assert!(header(&a, "x-amz-rdma-reply").is_none(), "{tag}");
+        assert!(
+            !written
+                .windows(SERVED_BYTES.len())
+                .any(|x| x == SERVED_BYTES),
+            "{tag}: no object byte on the connection"
+        );
+    }
 }
 
 /// nv-stx2's card profile (10 November 2026), the DeleteObjects bucket hint: the hint decides nothing.

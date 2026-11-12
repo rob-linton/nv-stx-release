@@ -122,6 +122,50 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): ObjectHead rows stored in their object group (metadata layout
+    /// 4) instead of the head family (layout 3). OFF when absent. It picks the layout an empty store records at this
+    /// start; a store of the other layout refuses the start (never converted). CP-019 builds only.
+    #[cfg(feature = "provider-cp-019")]
+    #[serde(default)]
+    object_meta_head_in_group: bool,
+    /// S6.27 ([`DRIVE_WRITERS_KEY`]; XO, 12 November 2026): PUT records written on the per-drive writer threads and
+    /// striped over the node's pools. Only a `data-path` build accepts it (every other build: unknown key, exit 78).
+    /// ON when absent (since the measured win at N=4 with no loss at N=1); `false` writes every PUT inline as before and
+    /// refuses more than one pool at load.
+    #[cfg(feature = "data-path")]
+    #[serde(default = "drive_writers_default")]
+    drive_writers: bool,
+    /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
+    /// `dontneed` or `direct` (absent: CP-014's default, `direct`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
+    /// word refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_read_mode: Option<String>,
+    /// S6.29 (`data_write_dontneed`): a synced batch's span is advised `DONTNEED` before its receipts. Absent:
+    /// CP-014's default, ON. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_write_dontneed: Option<bool>,
+    /// S6.29 ([`DATA_DIRECT_MIN_BYTES_KEY`]): the read length from which `dontneed` and `direct` apply, 4096 to 64 MiB;
+    /// 1 MiB when absent. `data-path` builds only (every other build: unknown key, exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    data_direct_min_bytes: Option<u64>,
+    /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
+    /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
+    /// a product key (every `data-path` build, so the A/B runs the shipped build with it on). Every other build: unknown
+    /// key, exit 78. Without one-sync it does nothing.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    object_meta_group_publication: bool,
+    /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
+    /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
+    /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
+    /// erasure-coded only when its body is at most k x 4 MiB (the engine record size; 16 MiB at 4+2) and cuts into
+    /// exactly k records; larger bodies, multipart parts and early-answered PUTs are written plain.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    ec_layout: Option<String>,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -202,6 +246,13 @@ fn object_meta_one_sync_default() -> bool {
     true
 }
 
+/// S6.27 (XO, 12 November 2026): the per-drive writer path is on unless the values say `false`, after the i4i re-run
+/// showed a win at four drives and no loss at one.
+#[cfg(feature = "data-path")]
+fn drive_writers_default() -> bool {
+    true
+}
+
 /// S6.20 E3b-3: 65,536 events (256 × `MAX_OUTBOX_READ`; nv-stx5's default, to be confirmed by a c32 reading).
 #[cfg(feature = "bed-config-source")]
 fn one_sync_audit_reserve_default() -> u64 {
@@ -226,6 +277,67 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// the unpublished ones before serving.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
+
+/// The key of S6.28 step 2 (region locality): each ObjectHead row is stored in its object's group, so a PUT's permit
+/// view (head and NoWriterLock key) and its publication's head write share the object's key range. Default off.
+#[cfg(feature = "provider-cp-019")]
+pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_group";
+
+/// S6.27: the key of the per-drive writer path and striping (on by default).
+#[cfg(feature = "data-path")]
+pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
+
+/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `direct` when absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_READ_MODE_KEY: &str = "data_read_mode";
+
+/// S6.29: the key of the after-sync `DONTNEED` of written batches (on when absent). A boolean has no field rule, so
+/// only the tests name it.
+#[cfg(all(feature = "data-path", test))]
+pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
+
+/// S6.29: the key of the read length from which `dontneed` and `direct` apply (CP-014's bounds, 1 MiB when absent).
+#[cfg(feature = "data-path")]
+pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
+
+/// S6.29: the data I/O the values name, each key refused at start (exit 78) outside its words or bounds, never
+/// clamped or defaulted silently.
+#[cfg(feature = "data-path")]
+fn data_io(
+    read_mode: Option<&str>,
+    write_dontneed: Option<bool>,
+    direct_min_bytes: Option<u64>,
+) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
+    use nv_stx_cp_014_xfs_store::data_io::{
+        DIRECT_MIN_BYTES_CEILING, DIRECT_MIN_BYTES_FLOOR, DataIo, ReadMode,
+    };
+    let d = DataIo::default();
+    let read_mode = match read_mode {
+        None => d.read_mode,
+        Some(w) => {
+            ReadMode::parse(w).ok_or(field(DATA_READ_MODE_KEY, "buffered, dontneed or direct"))?
+        }
+    };
+    let direct_min_bytes = match direct_min_bytes {
+        None => d.direct_min_bytes,
+        Some(n) if (DIRECT_MIN_BYTES_FLOOR..=DIRECT_MIN_BYTES_CEILING).contains(&n) => n,
+        Some(_) => {
+            return Err(field(
+                DATA_DIRECT_MIN_BYTES_KEY,
+                "4096 to 67108864 (64 MiB)",
+            ));
+        }
+    };
+    Ok(DataIo {
+        read_mode,
+        write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
+        direct_min_bytes,
+    })
+}
+
+/// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
+#[cfg(feature = "data-path")]
+pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_publication";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -566,6 +678,10 @@ const MAX_TIKV_CONNECTIONS: u32 = 16;
 /// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
 pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 
+/// S6.27: the key path of the bed's drive write variant, `record` or `batch` (bed builds only).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -599,6 +715,12 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_plain_pools: bool,
+    /// S6.27 bed A/B: [`BED_STRIPE_KEY`], how a PUT's records go to the drives, `record` (one job per record) or
+    /// `batch` (one job per batch, the product's way); absent is `batch`. Accepted only in a `bed-config-source`
+    /// build; every other build refuses it as an unknown key (exit 78), so the product default never depends on it.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bed_stripe: Option<String>,
     /// D36 lane fan-out: CP-014 lanes per key for small-record batches ([`SMALL_RECORD_LANES_KEY`]), every build;
     /// absent, each pool takes CP-014's default for its media class (`default_small_record_lanes`: NVMe/SSD
     /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
@@ -1024,6 +1146,9 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
+    /// S6.27: `[metadata] bed_stripe` ([`BED_STRIPE_KEY`]); `Batch` when absent, as every product build.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bed_stripe: nv_stx_object_io::pipeline::put::StripeMode,
     /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
     /// default.
     pub(crate) small_record_lanes: Option<u8>,
@@ -1060,6 +1185,23 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): the metadata layout this start asks for, 4 when on; off by
+    /// default.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) object_meta_head_in_group: bool,
+    /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) drive_writers: bool,
+    /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`]); direct, write advice on, 1 MiB by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
+    /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
+    #[cfg(feature = "data-path")]
+    pub(crate) object_meta_group_publication: bool,
+    /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
+    #[cfg(feature = "data-path")]
+    pub(crate) ec_layout: Option<crate::ec::EcLayout>,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1399,6 +1541,13 @@ fn parse_inner(
         }
         Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
     };
+    // S6.27: the bed's record-vs-batch A/B; an unknown word is refused, never read as the default
+    #[cfg(feature = "bed-config-source")]
+    let bed_stripe = match v.metadata.bed_stripe.as_deref() {
+        None | Some("batch") => nv_stx_object_io::pipeline::put::StripeMode::Batch,
+        Some("record") => nv_stx_object_io::pipeline::put::StripeMode::Record,
+        Some(_) => return Err(field(BED_STRIPE_KEY, "must be record or batch")),
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -1552,6 +1701,15 @@ fn parse_inner(
             "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
         ))?),
     };
+    // S4.12 slice 1: refused at load when malformed or inconsistent with the rest of the file, never clamped
+    #[cfg(feature = "data-path")]
+    let ec_layout = match &v.ec_layout {
+        None => None,
+        Some(raw) => Some(
+            crate::ec::parse_layout(raw, v.drive_writers, pools.len())
+                .map_err(|rule| field(crate::ec::EC_LAYOUT_KEY, rule))?,
+        ),
+    };
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
@@ -1572,6 +1730,8 @@ fn parse_inner(
         bed_source,
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
+        #[cfg(feature = "bed-config-source")]
+        bed_stripe,
         small_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
@@ -1593,6 +1753,20 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "provider-cp-019")]
+        object_meta_head_in_group: v.object_meta_head_in_group,
+        #[cfg(feature = "data-path")]
+        drive_writers: v.drive_writers,
+        #[cfg(feature = "data-path")]
+        data_io: data_io(
+            v.data_read_mode.as_deref(),
+            v.data_write_dontneed,
+            v.data_direct_min_bytes,
+        )?,
+        #[cfg(feature = "data-path")]
+        object_meta_group_publication: v.object_meta_group_publication,
+        #[cfg(feature = "data-path")]
+        ec_layout,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]

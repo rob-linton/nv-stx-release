@@ -542,7 +542,9 @@ fn publish_req<'a>(
         gate: None,
         job: None,
         versioning: None,
+        retention: Default::default(),
         writer: None,
+        ec: None,
     }
 }
 
@@ -1215,6 +1217,8 @@ async fn preserve_complete_then_get_round_trip() {
             placement_generation: 7,
             checksum_alg: 0,
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
+            versioning: None,
+            retention_time: None,
         },
     )
     .await
@@ -1262,7 +1266,9 @@ async fn preserve_complete_then_get_round_trip() {
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         };
         commit_part(
             &md,
@@ -1309,6 +1315,8 @@ async fn preserve_complete_then_get_round_trip() {
             metadata: None,
             gated: None,
             gate: None,
+            versioning: None,
+            retention_time: None,
         },
     )
     .await
@@ -1498,7 +1506,9 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         },
     )
     .await
@@ -1669,7 +1679,9 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         gate: None,
         job: None,
         versioning: None,
+        retention: Default::default(),
         writer: None,
+        ec: None,
     };
     // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
@@ -1793,7 +1805,9 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         },
     ))
     .unwrap();
@@ -1910,7 +1924,9 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         },
     )
     .await
@@ -2161,7 +2177,9 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         gate: None,
         job: None,
         versioning: None,
+        retention: Default::default(),
         writer: None,
+        ec: None,
     };
     // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {
@@ -2438,4 +2456,622 @@ fn a_complete_over_an_inline_object_frees_its_value() {
         read::<ObjectVersion>(&md, &ctx, &cur).is_some(),
         "the completed object is untouched"
     );
+}
+
+// ---- S6.27: striping over a two-pool DriveIo double ------------------------------------------------------------
+
+const POOL_A: DriveId = [0xA1; 16];
+const POOL_B: DriveId = [0xB2; 16];
+
+/// What the drive double saw.
+#[derive(Default)]
+struct DriveLog {
+    /// Every job in submission order: its pool and its records' ID bytes.
+    jobs: Vec<(DriveId, Vec<u8>)>,
+    /// Whether each job (same order) names a stream.
+    streams: Vec<bool>,
+    /// Every record's payload by its ID byte.
+    payloads: Vec<(u8, Vec<u8>)>,
+    /// The records submitted so far.
+    records: usize,
+    /// The jobs submitted and not yet answered, now and at most.
+    live: usize,
+    most: usize,
+    /// The order jobs were answered in (indices into `jobs`).
+    answered: Vec<usize>,
+    /// A job held past its gate this many polls was released anyway (the test would otherwise hang).
+    forced: bool,
+}
+
+/// A node's drives, one pool each. A job is submitted at its first poll and answered at a later one; `gate` holds a job
+/// until a later job is submitted or every record is, `slow` holds one pool's jobs for a few extra polls, `fail` refuses
+/// one pool's jobs and `liar` answers with receipts naming the other pool.
+struct FakeDrives {
+    pools: Vec<DriveId>,
+    log: Arc<Mutex<DriveLog>>,
+    planned: usize,
+    gate: bool,
+    slow: Option<DriveId>,
+    fail: Option<DriveId>,
+    liar: bool,
+}
+
+impl FakeDrives {
+    fn new(planned: usize) -> Self {
+        Self {
+            pools: vec![POOL_A, POOL_B],
+            log: Arc::default(),
+            planned,
+            gate: false,
+            slow: None,
+            fail: None,
+            liar: false,
+        }
+    }
+    fn log(&self) -> std::sync::MutexGuard<'_, DriveLog> {
+        self.log.lock().unwrap()
+    }
+}
+
+fn drive_receipt(scope: &StoreScope, r: &OwnedRecord, pool: DriveId) -> DurabilityReceipt {
+    DurabilityReceipt {
+        receipt_version: 1,
+        record_id: r.record_id,
+        tenant: scope.tenant,
+        namespace: scope.namespace,
+        security_domain: r.security_domain,
+        node: NodeId::from_bytes([8; 16]).unwrap(),
+        locator: RecordLocatorV1 {
+            span_len: 8192,
+            offset: 8192,
+            segment_generation: 1,
+            pool_id: pool,
+            allocation_id: *scope.allocation.as_bytes(),
+            segment_id: [0x33; 16],
+            prefix_crc: 7,
+        },
+        allocation_generation: scope.allocation_generation,
+        logical_length: r.logical_length,
+        stored_length: r.logical_length,
+        prefix_crc32c: 1,
+        payload_crc32c: 2,
+        representation: r.representation,
+        flush_profile: FlushProfile::XfsBufferedFdatasync,
+        qualification: Qualification::DevelopmentOnly,
+        sync_seq: 1,
+        writer_epoch: scope.writer_epoch.unwrap(),
+        staging_lease_id: r.staging_lease,
+        provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+        scope_capability: scope.capability,
+    }
+}
+
+impl crate::pipeline::drive_io::DriveIo for FakeDrives {
+    fn pools(&self) -> &[DriveId] {
+        &self.pools
+    }
+
+    async fn write(&self, pool: DriveId, job: WriteJob) -> WriteDone {
+        let index = {
+            let mut l = self.log();
+            l.jobs.push((
+                pool,
+                job.records
+                    .iter()
+                    .map(|r| r.record_id.as_bytes()[0])
+                    .collect(),
+            ));
+            l.streams.push(job.stream.is_some());
+            l.records += job.records.len();
+            l.live += 1;
+            l.most = l.most.max(l.live);
+            l.jobs.len() - 1
+        };
+        let mut polls = 0u32;
+        core::future::poll_fn(|cx| {
+            let mut l = self.log();
+            let gated = self.gate && l.jobs.len() <= index + 1 && l.records < self.planned;
+            let slow = self.slow == Some(pool) && polls < 3;
+            // a job is never answered at the poll that submits it, as a drive's worker never is
+            if (gated || slow || polls == 0) && polls < 10_000 {
+                polls += 1;
+                cx.waker().wake_by_ref();
+                return core::task::Poll::Pending;
+            }
+            l.forced |= gated;
+            l.live -= 1;
+            l.answered.push(index);
+            core::task::Poll::Ready(())
+        })
+        .await;
+        if self.fail == Some(pool) {
+            return WriteDone {
+                receipts: Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE)),
+                payloads: job.records.into_iter().map(|r| r.payload).collect(),
+            };
+        }
+        let named = if self.liar {
+            *self.pools.iter().find(|p| **p != pool).unwrap()
+        } else {
+            pool
+        };
+        let receipts = job
+            .records
+            .iter()
+            .map(|r| drive_receipt(&job.scope, r, named))
+            .collect();
+        let mut l = self.log();
+        for r in &job.records {
+            l.payloads
+                .push((r.record_id.as_bytes()[0], r.payload.clone()));
+        }
+        WriteDone {
+            receipts: Ok(receipts),
+            payloads: job.records.into_iter().map(|r| r.payload).collect(),
+        }
+    }
+}
+
+/// The session's scope (`scope(2)`, allocation 21) and the same namespace's allocation on the other pool (22).
+fn other_pool_scope() -> StoreScope {
+    StoreScope {
+        allocation: AllocationId::from_bytes([22; 16]).unwrap(),
+        ..scope(2)
+    }
+}
+
+/// A plan over [`POOL_A`] and [`POOL_B`] whose home (the session's scope) is index `start`.
+fn plan(drives: &FakeDrives, start: usize, mode: StripeMode) -> StripePlan<'_> {
+    let mut scopes = vec![(POOL_A, other_pool_scope()), (POOL_B, other_pool_scope())];
+    scopes[start].1 = scope(2);
+    StripePlan {
+        drives,
+        scopes,
+        start,
+        mode,
+    }
+}
+
+/// Writes `b` in windows of `window` through a session on `budget` striped by `plan`; whether the stripe applied, the
+/// first write error, and `finish`.
+fn striped_over(
+    st: &MemStore,
+    b: &[u8],
+    window: usize,
+    budget: &'static GatherBudget,
+    plan: StripePlan<'_>,
+) -> (bool, Option<NvStxError>, Result<PutReady, NvStxError>) {
+    let ctx = context();
+    let mut s = PutSession::begin_with(
+        &ctx,
+        st,
+        scope(2),
+        &put_req(b.len() as u64),
+        &LIMITS,
+        lease(),
+        budget,
+    )
+    .unwrap();
+    let on = s.set_stripe(&ctx, plan).unwrap();
+    assert_eq!(on, s.on_drives());
+    let mut ids = Counter(0);
+    let mut first_err = None;
+    for w in b.chunks(window) {
+        if let Err(e) = block_on(s.write(w, &mut ids)) {
+            first_err = Some(e);
+            break;
+        }
+    }
+    (on, first_err, s.finish())
+}
+
+/// The pools each record went to, by record ID byte (1-based, as `Counter` mints them).
+fn record_pools(log: &DriveLog) -> Vec<DriveId> {
+    let mut by_record: Vec<(u8, DriveId)> = log
+        .jobs
+        .iter()
+        .flat_map(|(p, rs)| rs.iter().map(move |r| (*r, *p)))
+        .collect();
+    by_record.sort_unstable();
+    by_record.into_iter().map(|(_, p)| p).collect()
+}
+
+/// PRESERVE, variant (i) (S6.27 design §3, record-level): record k of a ten-record PUT goes alone to pool
+/// `(h + k) mod 2`, for h = 0 and h = 1; nothing reaches the session's own store; the stored bytes in record order are
+/// the body; the receipts are one per record in object order, each naming its pool; the four jobs of a gathered batch
+/// are in flight at once.
+#[test]
+fn stripe_record_places_record_k_on_pool_h_plus_k() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    for start in [0usize, 1] {
+        let st = MemStore::default();
+        let drives = FakeDrives::new(10);
+        let b = body(9 * 4096 + 7);
+        let (on, err, r) = striped_over(
+            &st,
+            &b,
+            5000,
+            &BUDGET,
+            plan(&drives, start, StripeMode::Record),
+        );
+        assert!(on && err.is_none(), "h={start}: {err:?}");
+        let r = r.unwrap();
+        let pools = [POOL_A, POOL_B];
+        let want: Vec<DriveId> = (0..10).map(|k| pools[(start + k) % 2]).collect();
+        let log = drives.log();
+        assert_eq!(record_pools(&log), want, "h={start}");
+        assert!(
+            log.jobs.iter().all(|(_, rs)| rs.len() == 1),
+            "one record per job"
+        );
+        assert_eq!(log.most, 4, "a gathered batch's jobs run at once");
+        let mut stored = log.payloads.clone();
+        stored.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            stored.into_iter().flat_map(|(_, p)| p).collect::<Vec<u8>>(),
+            b
+        );
+        assert!(
+            st.0.lock().unwrap().payloads.is_empty(),
+            "the store wrote nothing"
+        );
+        assert_eq!(
+            r.receipts()
+                .iter()
+                .map(|x| x.record_id.as_bytes()[0])
+                .collect::<Vec<u8>>(),
+            (1..=10).collect::<Vec<u8>>(),
+            "receipts in object order"
+        );
+        assert_eq!(
+            r.receipts()
+                .iter()
+                .map(|x| x.locator.pool_id)
+                .collect::<Vec<_>>(),
+            want,
+            "each receipt names its record's pool"
+        );
+    }
+}
+
+/// PRESERVE, variant (ii) (whole batches): batch b of a ten-record PUT (4, 4 and 2 records) goes to pool
+/// `(h + b) mod 2`, for h = 0 and h = 1; two batches are in flight at once (the double holds each job until a later one
+/// is submitted, so a session that awaited every batch alone would never see two), all answered before the last write
+/// returns; the receipts are in object order and the gather budget is whole again after the session.
+#[test]
+fn stripe_batch_places_batch_b_on_pool_h_plus_b_with_two_in_flight() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    for start in [0usize, 1] {
+        let st = MemStore::default();
+        let mut drives = FakeDrives::new(10);
+        drives.gate = true;
+        let b = body(9 * 4096 + 7);
+        let (on, err, r) = striped_over(
+            &st,
+            &b,
+            5000,
+            &BUDGET,
+            plan(&drives, start, StripeMode::Batch),
+        );
+        assert!(on && err.is_none(), "h={start}: {err:?}");
+        let r = r.unwrap();
+        let pools = [POOL_A, POOL_B];
+        let log = drives.log();
+        assert_eq!(
+            log.jobs,
+            vec![
+                (pools[start % 2], vec![1, 2, 3, 4]),
+                (pools[(start + 1) % 2], vec![5, 6, 7, 8]),
+                (pools[start % 2], vec![9, 10]),
+            ],
+            "h={start}"
+        );
+        assert_eq!(log.most, 2, "two batches in flight");
+        assert!(!log.forced, "no job was released by the harness");
+        assert_eq!(log.live, 0, "every job answered before finish");
+        assert_eq!(
+            r.receipts()
+                .iter()
+                .map(|x| x.record_id.as_bytes()[0])
+                .collect::<Vec<u8>>(),
+            (1..=10).collect::<Vec<u8>>()
+        );
+    }
+    assert_eq!(
+        BUDGET.left.load(core::sync::atomic::Ordering::Acquire),
+        1 << 20,
+        "the holds are returned"
+    );
+}
+
+/// PRESERVE (base batch): a process session pipelines on its own in-flight budget, never on the gather budget that
+/// pays every later PUT's 4-record batch (review MED: at c32 pipelining on GATHER left later PUTs at batch 1, 16 syncs
+/// per 64 MiB instead of 4).
+#[test]
+fn a_process_session_pipelines_on_the_inflight_budget_not_the_gather_budget() {
+    let st = MemStore::default();
+    let s = PutSession::begin(
+        &context(),
+        &st,
+        scope(2),
+        &put_req(9 * 4096 + 7),
+        &LIMITS,
+        lease(),
+    )
+    .unwrap();
+    assert!(core::ptr::eq(s.budget, &INFLIGHT));
+    assert!(!core::ptr::eq(s.budget, &GATHER));
+}
+
+/// PRESERVE (ii) without budget for a second batch: the stripe still rotates pools, one batch in flight at a time.
+#[test]
+fn stripe_batch_without_budget_keeps_one_batch_in_flight() {
+    // exactly the session's own gather hold (3 extra records), nothing for the stripe's second batch
+    static BUDGET: GatherBudget = GatherBudget::new(3 * 4096);
+    let st = MemStore::default();
+    let drives = FakeDrives::new(10);
+    let b = body(9 * 4096 + 7);
+    let (on, err, r) = striped_over(&st, &b, 5000, &BUDGET, plan(&drives, 0, StripeMode::Batch));
+    assert!(on && err.is_none());
+    assert_eq!(r.unwrap().receipts().len(), 10);
+    let log = drives.log();
+    assert_eq!(log.most, 1);
+    assert_eq!(
+        log.jobs.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        vec![POOL_A, POOL_B, POOL_A]
+    );
+}
+
+/// PRESERVE (receipt order): with pool B's jobs answered last, the jobs complete out of record order, yet the receipts
+/// are in object order under both variants.
+#[test]
+fn stripe_receipts_stay_in_object_order_when_jobs_answer_out_of_order() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    for mode in [StripeMode::Record, StripeMode::Batch] {
+        let st = MemStore::default();
+        let mut drives = FakeDrives::new(10);
+        drives.slow = Some(POOL_A);
+        let b = body(9 * 4096 + 7);
+        let (_, err, r) = striped_over(&st, &b, 5000, &BUDGET, plan(&drives, 0, mode));
+        assert!(err.is_none(), "{mode:?}");
+        let log = drives.log();
+        assert_ne!(
+            log.answered,
+            (0..log.jobs.len()).collect::<Vec<_>>(),
+            "{mode:?}: the harness answered out of order"
+        );
+        assert_eq!(
+            r.unwrap()
+                .receipts()
+                .iter()
+                .map(|x| x.record_id.as_bytes()[0])
+                .collect::<Vec<u8>>(),
+            (1..=10).collect::<Vec<u8>>(),
+            "{mode:?}"
+        );
+    }
+}
+
+/// DENY (SEAM-05 INV-IO-01; S6.27 R2): a refused job on one pool fails the PUT under both variants: the window's write
+/// returns the drive's error, every later write is refused, and `finish` gives no `PutReady`, so nothing is published.
+#[test]
+fn stripe_a_failed_pool_fails_the_put_with_nothing_to_publish() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    for mode in [StripeMode::Record, StripeMode::Batch] {
+        let st = MemStore::default();
+        let mut drives = FakeDrives::new(10);
+        drives.fail = Some(POOL_B);
+        let ctx = context();
+        let b = body(9 * 4096 + 7);
+        let mut s = PutSession::begin_with(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            &BUDGET,
+        )
+        .unwrap();
+        assert!(s.set_stripe(&ctx, plan(&drives, 0, mode)).unwrap());
+        let mut ids = Counter(0);
+        let mut first = None;
+        for w in b.chunks(5000) {
+            if let Err(e) = block_on(s.write(w, &mut ids)) {
+                first = Some(e);
+                break;
+            }
+        }
+        assert_eq!(
+            first.map(|e| e.code()),
+            Some(err::ERR_DEPENDENCY_UNAVAILABLE),
+            "{mode:?}"
+        );
+        assert_eq!(
+            block_on(s.write(b"", &mut ids)).unwrap_err().code(),
+            err::ERR_INTERNAL,
+            "{mode:?}"
+        );
+        assert_eq!(
+            s.finish().unwrap_err().code(),
+            err::ERR_INTERNAL,
+            "{mode:?}"
+        );
+    }
+}
+
+/// DENY (SEAM-04 INV-PF-11): a job answered with receipts that name another pool than the one it was sent to is not
+/// durable where the body says: the PUT fails.
+#[test]
+fn stripe_a_receipt_naming_another_pool_fails_the_put() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    for mode in [StripeMode::Record, StripeMode::Batch] {
+        let st = MemStore::default();
+        let mut drives = FakeDrives::new(10);
+        drives.liar = true;
+        let b = body(9 * 4096 + 7);
+        let (_, err, r) = striped_over(&st, &b, 5000, &BUDGET, plan(&drives, 0, mode));
+        assert_eq!(err.map(|e| e.code()), Some(err::ERR_INTERNAL), "{mode:?}");
+        assert_eq!(r.unwrap_err().code(), err::ERR_INTERNAL, "{mode:?}");
+    }
+}
+
+/// PRESERVE (the XO's default write path, 12 November 2026): with ONE pool every record still goes through the drives,
+/// never the session's own store, and variant (ii) keeps two batches in flight (`max(N, 2)`); the receipts are in
+/// object order. A one-record PUT goes whole to the home pool.
+#[test]
+fn drives_carry_every_write_at_one_pool_with_two_batches_in_flight() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    let st = MemStore::default();
+    let mut drives = FakeDrives::new(10);
+    drives.gate = true;
+    let b = body(9 * 4096 + 7);
+    let one = StripePlan {
+        drives: &drives,
+        scopes: vec![(POOL_A, scope(2))],
+        start: 0,
+        mode: StripeMode::Batch,
+    };
+    let (on, err, r) = striped_over(&st, &b, 5000, &BUDGET, one);
+    assert!(on && err.is_none(), "{err:?}");
+    assert_eq!(
+        r.unwrap()
+            .receipts()
+            .iter()
+            .map(|x| x.record_id.as_bytes()[0])
+            .collect::<Vec<u8>>(),
+        (1..=10).collect::<Vec<u8>>()
+    );
+    assert!(st.0.lock().unwrap().payloads.is_empty(), "nothing inline");
+    {
+        let log = drives.log();
+        assert_eq!(
+            log.jobs,
+            vec![
+                (POOL_A, vec![1, 2, 3, 4]),
+                (POOL_A, vec![5, 6, 7, 8]),
+                (POOL_A, vec![9, 10]),
+            ]
+        );
+        assert_eq!(log.most, 2, "two batches in flight on one pool");
+        assert!(!log.forced);
+    }
+    // one record, on the home pool (h = 1: pool B)
+    let st = MemStore::default();
+    let drives = FakeDrives::new(1);
+    let (on, err, r) = striped_over(
+        &st,
+        &body(4000),
+        5000,
+        &BUDGET,
+        plan(&drives, 1, StripeMode::Record),
+    );
+    assert!(on && err.is_none());
+    assert_eq!(r.unwrap().receipts().len(), 1);
+    assert_eq!(drives.log().jobs, vec![(POOL_B, vec![1])]);
+    assert!(st.0.lock().unwrap().payloads.is_empty());
+}
+
+/// PRESERVE: a stream-lane PUT (more records than one page) goes through the drives too, but wholly on its home pool
+/// (its stream segments on one pool), one job at a time in order on its stream, whatever the variant; it does not
+/// spread. An inline body writes no record, so it never takes the drives.
+#[test]
+fn drives_take_a_stream_put_whole_on_its_home_pool_and_no_inline_body() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    let ctx = context();
+    for mode in [StripeMode::Record, StripeMode::Batch] {
+        let st = MemStore::default();
+        let records = LIMITS.max_inline_records as usize + 1;
+        let drives = FakeDrives::new(records);
+        let (on, err, r) = striped_over(
+            &st,
+            &body(records * 4096),
+            5000,
+            &BUDGET,
+            plan(&drives, 1, mode),
+        );
+        assert!(on && err.is_none(), "{mode:?}: {err:?}");
+        assert_eq!(r.unwrap().receipts().len(), records, "{mode:?}");
+        let log = drives.log();
+        assert!(
+            log.jobs.iter().all(|(p, _)| *p == POOL_B),
+            "{mode:?}: the home pool"
+        );
+        assert_eq!(
+            log.jobs.iter().map(|(_, rs)| rs.len()).collect::<Vec<_>>(),
+            vec![4, 4, 4, 4, 1],
+            "{mode:?}: whole batches"
+        );
+        assert!(log.streams.iter().all(|s| *s), "{mode:?}: on its stream");
+        assert_eq!(log.most, 1, "{mode:?}: one job at a time");
+    }
+    let st = MemStore::default();
+    let drives = FakeDrives::new(1);
+    let mut s =
+        PutSession::begin_object(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease()).unwrap();
+    assert!(
+        !s.set_stripe(&ctx, plan(&drives, 0, StripeMode::Batch))
+            .unwrap()
+    );
+    assert!(drives.log().jobs.is_empty());
+}
+
+/// DENY: a plan with another namespace's scope, a scope without WRITE, a pool not open on the node, the same pool
+/// twice, or a home scope that is not the session's is refused before any write, and the session stays unstriped.
+#[test]
+fn stripe_refuses_a_plan_that_is_not_the_requests_own() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    let ctx = context();
+    let drives = FakeDrives::new(10);
+    let read_only = StoreScope {
+        ops: StoreOps::READ,
+        writer_epoch: None,
+        ..other_pool_scope()
+    };
+    type Case = (&'static str, Vec<(DriveId, StoreScope)>, usize);
+    let cases: Vec<Case> = vec![
+        (
+            "another namespace",
+            vec![(POOL_A, scope(2)), (POOL_B, scope(9))],
+            0,
+        ),
+        ("no WRITE", vec![(POOL_A, scope(2)), (POOL_B, read_only)], 0),
+        (
+            "pool not open",
+            vec![(POOL_A, scope(2)), ([0xEE; 16], other_pool_scope())],
+            0,
+        ),
+        (
+            "same pool twice",
+            vec![(POOL_A, scope(2)), (POOL_A, other_pool_scope())],
+            0,
+        ),
+        (
+            "home not the session's",
+            vec![(POOL_A, scope(2)), (POOL_B, other_pool_scope())],
+            1,
+        ),
+    ];
+    for (name, scopes, start) in cases {
+        let st = MemStore::default();
+        let mut s = PutSession::begin_with(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(9 * 4096 + 7),
+            &LIMITS,
+            lease(),
+            &BUDGET,
+        )
+        .unwrap();
+        let p = StripePlan {
+            drives: &drives,
+            scopes,
+            start,
+            mode: StripeMode::Record,
+        };
+        assert!(s.set_stripe(&ctx, p).is_err(), "{name}");
+        assert!(!s.striped(), "{name}");
+    }
+    assert!(drives.log().jobs.is_empty());
 }

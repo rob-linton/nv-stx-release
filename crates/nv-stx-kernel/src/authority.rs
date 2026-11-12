@@ -82,6 +82,11 @@ pub mod op {
     /// SEAM-07 §3.9 `GetObjectLegalHold` (S4.6 Object Lock slice 1): an `ObjectRead` token, the read authority, never
     /// a `LEGAL_HOLD` one (the SEAM-14 owner's condition 3).
     pub const GET_OBJECT_LEGAL_HOLD: OperationCode = OperationCode(45);
+    /// SEAM-07 §3.9 `PutObjectRetention` (S4.6 Object Lock slice 2, route A): a kind 14 `ObjectMetadata` token of
+    /// `RETENTION`, plus `RETENTION_BYPASS` only for an authorized GOVERNANCE bypass; it may name a version.
+    pub const PUT_OBJECT_RETENTION: OperationCode = OperationCode(42);
+    /// SEAM-07 §3.9 `GetObjectRetention` (S4.6 Object Lock slice 2): an `ObjectRead` token, never a `RETENTION` one.
+    pub const GET_OBJECT_RETENTION: OperationCode = OperationCode(43);
     /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
     pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
     /// SEAM-07 §3.9 `UploadPart`.
@@ -101,6 +106,13 @@ pub mod op {
     /// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1: a kind 13 `BucketAdmin` token naming its bucket; the change
     /// is the versioning provider's to admit).
     pub const PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
+    /// SEAM-07 §3.9 `PutObjectLockConfiguration` (S4.6 Object Lock slice 2): a kind 13 `BucketAdmin` token naming its
+    /// bucket; the version-lifecycle provider admits and encodes the configuration. Equal to nv-stx-metadata's
+    /// `OP_PUT_OBJECT_LOCK_CONFIGURATION`.
+    pub const PUT_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(40);
+    /// SEAM-07 §3.9 `GetObjectLockConfiguration` (S4.6 Object Lock slice 2): a kind 13 `BucketAdmin` token naming its
+    /// bucket, as the write's (storage reads BucketRecord field 64, which the lb never sees; nv-stx-8c condition 3).
+    pub const GET_OBJECT_LOCK_CONFIGURATION: OperationCode = OperationCode(41);
     /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `CreateTenantPrincipal` (55; SEAM-07 row owed in nv-stx's docs
     /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
     /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.
@@ -129,6 +141,16 @@ pub mod op {
     pub const GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
     /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64): likewise.
     pub const PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
+    /// (S4.7, WP-D3-07 task 2, pilot allocation; SEAM-07 row owed in the docs PR) `PutIdentityMapping` (65): a kind 13
+    /// `BucketAdmin` token whose target is `IdentityAdmin`. Each identity-mapping code equals nv-stx-metadata's
+    /// `OP_*_IDENTITY_MAPPING(S)`, the operation an `IdentityAdmin` scope carries.
+    pub const PUT_IDENTITY_MAPPING: OperationCode = OperationCode(65);
+    /// (S4.7) `GetIdentityMapping` (66): likewise.
+    pub const GET_IDENTITY_MAPPING: OperationCode = OperationCode(66);
+    /// (S4.7) `DeleteIdentityMapping` (67): likewise.
+    pub const DELETE_IDENTITY_MAPPING: OperationCode = OperationCode(67);
+    /// (S4.7) `ListIdentityMappings` (68): likewise.
+    pub const LIST_IDENTITY_MAPPINGS: OperationCode = OperationCode(68);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -1911,6 +1933,48 @@ mod tests {
         assert_eq!(s.operation(), Some(op::CREATE_PRINCIPAL));
         for other in [op::CREATE_BUCKET, OperationCode(0x8001)] {
             let e = MetadataScope::for_principal_admin(&with_op(other)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION, "{other:?}");
+        }
+    }
+
+    /// S4.7: the kernel's four identity-mapping codes are nv-stx-metadata's, 65-68 (literals as the independent
+    /// oracle). PRESERVE: a kernel-minted context of each opens an `IdentityAdmin` scope carrying it. DENY: the
+    /// principal create's and CreateBucket's contexts never open one, and an identity-mapping context never opens a
+    /// `PrincipalAdmin` scope.
+    #[test]
+    fn md_scope_for_identity_admin_takes_the_kernels_identity_mapping_codes() {
+        use nv_stx_metadata::authority::{
+            MetadataScope, OP_DELETE_IDENTITY_MAPPING, OP_GET_IDENTITY_MAPPING,
+            OP_LIST_IDENTITY_MAPPINGS, OP_PUT_IDENTITY_MAPPING, ScopePurpose,
+        };
+        let pairs = [
+            (op::PUT_IDENTITY_MAPPING, OP_PUT_IDENTITY_MAPPING, 65),
+            (op::GET_IDENTITY_MAPPING, OP_GET_IDENTITY_MAPPING, 66),
+            (op::DELETE_IDENTITY_MAPPING, OP_DELETE_IDENTITY_MAPPING, 67),
+            (op::LIST_IDENTITY_MAPPINGS, OP_LIST_IDENTITY_MAPPINGS, 68),
+        ];
+        let a = authority(2, 7);
+        let with_op = |op: OperationCode| {
+            let mut p = parts(2);
+            p.operation = op;
+            p.access = AccessClass::Admin;
+            mint_request_context(&a, &local(), p).unwrap()
+        };
+        for (kernel, md, code) in pairs {
+            assert_eq!(kernel, md);
+            assert_eq!(kernel, OperationCode(code));
+            let s = MetadataScope::for_identity_admin(&with_op(kernel)).unwrap();
+            assert_eq!(s.purpose(), ScopePurpose::IdentityAdmin);
+            assert_eq!(s.operation(), Some(kernel));
+            let e = MetadataScope::for_principal_admin(&with_op(kernel)).unwrap_err();
+            assert_eq!(
+                e.code(),
+                nv_stx_errors::md::MD_SCOPE_VIOLATION,
+                "{kernel:?}"
+            );
+        }
+        for other in [op::CREATE_PRINCIPAL, op::CREATE_BUCKET] {
+            let e = MetadataScope::for_identity_admin(&with_op(other)).unwrap_err();
             assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION, "{other:?}");
         }
     }

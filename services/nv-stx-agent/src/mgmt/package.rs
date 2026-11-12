@@ -75,7 +75,7 @@ use nv_stx_config::upload_progress::{self as progress, ProgressState, UploadProg
 use nv_stx_errors::{ErrorCode, auz, dep, err, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_mgmt_api::operation::{OperationRecord, OperationState};
+use nv_stx_mgmt_api::operation::{OperationKind, OperationRecord, OperationState};
 use nv_stx_mgmt_api::package::{
     ByteRange, CHUNK_SHA256_HEADER, DEFAULT_EXPIRES_IN_S, MAX_EXPIRES_IN_S, MAX_TOTAL_SIZE,
     ReleaseIdentity, UPLOADS_PATH, UploadFailure, UploadReservation, UploadSession, UploadState,
@@ -98,7 +98,7 @@ use crate::lifecycle::facts::platform_release_abis;
 use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
-use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
+use super::local::{ClaimHost, Headers, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
 use super::operations::{self as ops, OperationStore};
 use super::session::{Answer, Head, read_body};
 use super::trust_record::{JournalTrust, fold_trust};
@@ -906,7 +906,10 @@ impl PackageHost {
             store.newest()
         };
         for rec in reconcile {
-            if rec.state.is_terminal() {
+            // S2.2 task 7b: a service upgrade is `service_upgrades::resume`'s alone. A planned one stays planned
+            // until its /start, and a running one is re-asked there; reconciling it here would make resume install
+            // an upgrade that was never started
+            if rec.state.is_terminal() || rec.kind == OperationKind::ServiceUpgrade {
                 continue;
             }
             let outcome = ops::upload_of_target(&rec.target)
@@ -997,6 +1000,27 @@ impl PackageHost {
             .take(ops::MAX_LISTED)
             .cloned()
             .collect())
+    }
+
+    /// Every non-terminal operation the store keeps in memory, newest first, and the ids of the operations marked
+    /// corrupt (S6-R18), for `GET /v1/recovery/evidence` (the folded store only; no journal read). `Err` while the
+    /// store is unreadable (S6-R18b).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pending_operations(
+        &self,
+    ) -> Result<(Vec<OperationRecord>, Vec<OperationId>), ()> {
+        let inner = self.lock();
+        if inner.ops.unreadable() {
+            return Err(());
+        }
+        let pending = inner
+            .ops
+            .newest()
+            .into_iter()
+            .filter(|r| !r.state.is_terminal())
+            .cloned()
+            .collect();
+        Ok((pending, inner.ops.corrupt_ids()))
     }
 
     /// Whether the operations store is unreadable (S6-R18b): every operations GET is then a 500 to any session.
@@ -1491,6 +1515,40 @@ impl PackageHost {
         Ok(rec.clone())
     }
 
+    /// The served `0x8030` record of `digest` whatever its eligibility, with whether it is eligible under the node's
+    /// mode now (ruling R2): for the recovery import's re-verification (`crate::recovery::bundles`), which names the
+    /// record it finds ineligible. Anything that installs reads [`Self::staged_record`] instead.
+    pub(crate) fn served_record(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<(StagedArtifactRecord, bool)> {
+        let inner = self.lock();
+        let rec = inner.staged.get(&digest.0)?;
+        Some((
+            rec.clone(),
+            eligible(rec.mode, rec.development_epoch, self.mode_now()),
+        ))
+    }
+
+    /// The `dependencies[]` of the staged `digest`'s kept manifest ([`staged_manifest::read`]: its bytes re-checked
+    /// against the digest, so they are the bytes the verifier admitted); `None` when the manifest is missing, does not
+    /// hash to the digest, or its `dependencies` (absent: none) do not parse. A `profile`'s pins (SEAM-19 #1613).
+    pub(crate) fn kept_dependencies(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<Vec<nv_stx_package::manifest::Dependency>> {
+        /// Only the member this reader needs: the verifier already checked the whole manifest at staging.
+        #[derive(serde::Deserialize)]
+        struct Pins {
+            #[serde(default)]
+            dependencies: Vec<nv_stx_package::manifest::Dependency>,
+        }
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        serde_json::from_slice::<Pins>(&bytes)
+            .ok()
+            .map(|p| p.dependencies)
+    }
+
     /// `core update` (WP-D1-03; `crate::upgrade::start`): plans the upgrade to the staged core `digest`, journals its
     /// `0x8041` record, and only when every check passes queues the updater's request in `queue` naming that record.
     /// Plan and start are one call, so the one record is `started` (never a separate `planned`), and it is journalled
@@ -1856,6 +1914,72 @@ impl PackageHost {
         out
     }
 
+    /// SEAM-19 §3.28.2 step 7's vendor-linked set for one verification: the digests among `candidates` (the installed
+    /// and supplied dependencies) that are vendor-linked, computed on demand from what is staged under each digest,
+    /// never recorded: its kept manifest (`staged/<digest>.manifest.json`, re-checked against the digest) and its
+    /// tree (`staged/<digest>/`), read by [`nv_stx_package::files_vendor_linked`] (the verifier's own step-7 ELF
+    /// reader), then each of its own dependencies the same way, transitively. Unknown counts as linked (fail closed): a
+    /// missing, unreadable or mismatched manifest or file, a dependency nothing stages here, a cycle, or a chain deeper
+    /// than [`VENDOR_LINK_DEPTH`]. Content-addressed, so a status never changes; runs without the lock, and a tree
+    /// removed meanwhile reads as unknown.
+    fn vendor_linked_set(&self, candidates: &[ArtifactDigest]) -> Vec<ArtifactDigest> {
+        let mut memo = HashMap::new();
+        candidates
+            .iter()
+            .copied()
+            .filter(|d| self.vendor_linked(d, &mut memo, 0))
+            .collect()
+    }
+
+    /// Whether the staged artifact `d` is vendor-linked ([`Self::vendor_linked_set`]), memoized in `memo`.
+    fn vendor_linked(
+        &self,
+        d: &ArtifactDigest,
+        memo: &mut HashMap<[u8; 32], bool>,
+        depth: usize,
+    ) -> bool {
+        if let Some(v) = memo.get(&d.0) {
+            return *v;
+        }
+        // linked until shown otherwise: a cycle meets this entry and stays linked
+        memo.insert(d.0, true);
+        let known = (depth < VENDOR_LINK_DEPTH)
+            .then(|| self.staged_vendor_link(d, memo, depth))
+            .flatten();
+        if known.is_none() {
+            tracing::warn!(
+                f.artifact_digest = %d,
+                "package staging: a dependency's vendor-linked status is unknown; it counts as linked (SEAM-19 §3.28.2 step 7)"
+            );
+        }
+        let linked = known.unwrap_or(true);
+        memo.insert(d.0, linked);
+        linked
+    }
+
+    /// `d`'s status from its kept manifest and tree; `None` when either cannot be read (unknown).
+    fn staged_vendor_link(
+        &self,
+        d: &ArtifactDigest,
+        memo: &mut HashMap<[u8; 32], bool>,
+        depth: usize,
+    ) -> Option<bool> {
+        let bytes = staged_manifest::read(&self.staged, d).ok()?;
+        let m: nv_stx_package::ArtifactManifest = serde_json::from_slice(&bytes).ok()?;
+        let tree = self.staged.join(d.to_string());
+        if !fs::symlink_metadata(&tree).is_ok_and(|t| t.is_dir()) {
+            return None;
+        }
+        let own = nv_stx_package::files_vendor_linked(&m, |p| open_staged_file(&tree, p));
+        Some(
+            own || m.dependencies.iter().any(|x| {
+                ArtifactDigest::from_str(&x.artifact_digest)
+                    .ok()
+                    .is_none_or(|x| self.vendor_linked(&x, memo, depth.saturating_add(1)))
+            }),
+        )
+    }
+
     /// Re-checks a staged outcome's dependencies under `inner`, just before its verified outcome is journalled: the
     /// verifier ran without the lock, so a supplying session may have been deleted, aborted or expired meanwhile. Each
     /// declared dependency must still be installed or in `supplied` (computed under this lock); otherwise the outcome
@@ -2025,6 +2149,12 @@ impl PackageHost {
         if let Some(set) = self.providers.get() {
             set.request_reconcile();
         }
+    }
+
+    /// Whether a provider set is attached, so [`Self::request_provider_reconcile`] asks one (set once at start, never
+    /// unset; `POST /v1/recovery/resume` reports it before it asks).
+    pub(crate) fn has_provider_set(&self) -> bool {
+        self.providers.get().is_some()
     }
 
     /// Hands the provider set a committed revoke's `mode` for `instance`'s `revoked` record at `seq` (S2.2 M3,
@@ -3388,6 +3518,13 @@ impl PackageHost {
                 platform.installed_dependencies.push(*d);
             }
         }
+        // SEAM-19 INV-DEP-58: step 7 refuses a generic-host core artifact pinning a vendor-linked dependency, whatever
+        // its kind or name, transitively (the XO's ruling, 12 November 2026); the verifier reads the set only then
+        if nv_stx_package::vendor_pins_apply(reservation.artifact_kind, platform.deployment_profile)
+        {
+            platform.vendor_linked_dependencies =
+                self.vendor_linked_set(&platform.installed_dependencies);
+        }
         let policy = VerificationPolicy {
             mode,
             trust: trust.as_ref(),
@@ -3894,6 +4031,24 @@ fn exhausted(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::StorageFull, what.to_owned())
 }
 
+/// How many dependency hops [`PackageHost::vendor_linked_set`] follows; a deeper chain counts as linked (fail closed).
+const VENDOR_LINK_DEPTH: usize = 16;
+
+/// The staged file `path` of the tree `root`, for [`nv_stx_package::files_vendor_linked`]: a plain relative path,
+/// opened without following a symlink at its last component (the tree is the agent's own, 0750).
+fn open_staged_file(root: &Path, path: &str) -> io::Result<File> {
+    if !plain_relative(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain relative path",
+        ));
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(root.join(path))
+}
+
 fn plain_relative(p: &str) -> bool {
     !p.is_empty()
         && !p.starts_with('/')
@@ -4028,13 +4183,20 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
 /// The request's one `Idempotency-Key` (SEAM-20 §3.17): required, 16-128 bytes of `[A-Za-z0-9._~-]`. Read from the head,
 /// so a route checks it before a byte of the body (the upload routes and `POST /v1/system/console-bindings`).
 pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
-    match head.headers.all("idempotency-key").as_slice() {
+    idempotency_key_of(&head.headers)
+}
+
+/// [`idempotency_key`] of a parsed head's `headers` (the recovery socket's `POST /v1/recovery/providers`).
+pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
+    match headers.all("idempotency-key").as_slice() {
         [] => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
         [k] if valid_idempotency_key(k) => Ok((*k).to_owned()),
         _ => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID)),
     }
 }
 
+/// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
+pub(crate) mod service_upgrades;
 pub(crate) mod staged_manifest;
 pub(crate) mod staged_remove;
 

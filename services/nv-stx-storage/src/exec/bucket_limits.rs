@@ -58,6 +58,7 @@ pub(crate) fn view_completed(
     let document = bucket_view(registry, generation, configured)
         .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
     Ok(completed(px::BucketDone {
+        object_lock: Vec::new(),
         bucket: bucket.as_bytes().to_vec(),
         commit_id: Vec::new(),
         grant_id: Vec::new(),
@@ -73,6 +74,7 @@ pub(crate) fn written_completed(
     generation: u64,
 ) -> px::Completed {
     completed(px::BucketDone {
+        object_lock: Vec::new(),
         bucket: bucket.as_bytes().to_vec(),
         commit_id: commit_id.as_bytes().to_vec(),
         grant_id: Vec::new(),
@@ -89,6 +91,7 @@ mod tests {
 
     fn target(doc: &[u8]) -> px::BucketTarget {
         px::BucketTarget {
+            object_lock_enabled: false,
             op: px::BUCKET_OP_PUT_LIMITS,
             name: Vec::new(),
             bucket: vec![0x66; 16],

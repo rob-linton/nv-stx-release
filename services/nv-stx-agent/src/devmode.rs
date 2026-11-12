@@ -656,6 +656,24 @@ impl DevMode {
         *self.read()
     }
 
+    /// The node's current identity floors, through the floor store's own `load` (its sync and checks; no other read),
+    /// for `GET /v1/recovery/evidence`. Takes the floor store's locks only, never the state's.
+    ///
+    /// # Errors
+    /// The floor store's refusal (not activated, latched, unavailable).
+    pub(crate) fn floors(&self) -> Result<nv_stx_identity::floors::IdentityFloors, FloorError> {
+        self.floors.load()
+    }
+
+    /// Refolds the floor store after an in-place journal rebuild (`POST /v1/recovery/journal/rebuild`), as a restart
+    /// would ([`JournalFloorStore::refold_after_rebuild`]). Takes the floor store's locks only, never the state's.
+    ///
+    /// # Errors
+    /// The floor store's refusal (a poisoned lock).
+    pub(crate) fn refold_floors_after_rebuild(&self) -> Result<(), FloorError> {
+        self.floors.refold_after_rebuild()
+    }
+
     /// The armed failpoints (WP-D1-11): `dev.faults.arm` arms into it holding [`Self::read`].
     #[cfg(any(test, feature = "dev-failpoints"))]
     pub(crate) fn faults(&self) -> &FaultRegistry {

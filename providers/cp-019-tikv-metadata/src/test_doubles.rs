@@ -326,16 +326,33 @@ pub struct MemPolicyStore {
     /// Snapshots take no TSO of their own ([`PolicySnapshot::read_ts`] answers `None`), as a pinned or leased one.
     no_tso: bool,
     trips: std::sync::Arc<AtomicUsize>,
+    /// (S6.28 step 2) Where heads are stored: keys go in and come out logical, as through `PlacedTxn`/`PlacedSnap`.
+    place: crate::head_place::Placement,
 }
 
 impl MemPolicyStore {
-    /// Stores the encoded `value` at `key` as is (a test may plant a misplaced or malformed value).
+    /// Stores the encoded `value` at `key` as is (a test may plant a misplaced or malformed value); a complete head
+    /// key is stored where the store's [`Placement`](crate::head_place::Placement) puts it.
     pub fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        self.map.insert(key, value);
+        self.map.insert(self.place.store_key(key), value);
     }
     /// Removes `key`.
     pub fn remove(&mut self, key: &[u8]) {
-        self.map.remove(key);
+        self.map.remove(&self.place.store_key(key.to_vec()));
+    }
+    /// (S6.28 step 2) Stores heads under `place` from now on, and moves the heads already stored. Snapshots read through
+    /// the same placement code as TiKV's (`walk_placed`, `scan_placed`).
+    pub fn set_placement(&mut self, place: crate::head_place::Placement) {
+        let old = self.place;
+        self.map = std::mem::take(&mut self.map)
+            .into_iter()
+            .map(|(k, v)| (place.store_key(old.logical_key(k)), v))
+            .collect();
+        self.place = place;
+    }
+    /// The stored rows, keys as stored (heads in their group under a grouped placement).
+    pub fn stored_keys(&self) -> Vec<Vec<u8>> {
+        self.map.keys().cloned().collect()
     }
     /// Every later snapshot reads but takes no TSO of its own (`read_ts` is `None`).
     pub fn set_no_tso(&mut self, no_tso: bool) {
@@ -361,7 +378,30 @@ pub struct MemSnapshot(
     BTreeMap<Vec<u8>, Vec<u8>>,
     std::sync::Arc<AtomicUsize>,
     Option<u64>,
+    crate::head_place::Placement,
 );
+
+/// A map read as TiKV's ordered key space, for the placement code.
+struct MapScan<'a>(&'a BTreeMap<Vec<u8>, Vec<u8>>);
+
+impl crate::head_place::RawScan for MapScan<'_> {
+    async fn raw_scan(
+        &mut self,
+        range: core::ops::Range<Vec<u8>>,
+        limit: u32,
+    ) -> tikv_client::Result<Vec<tikv_client::KvPair>> {
+        Ok(mem_scan(self.0, range.start, range.end, limit)
+            .into_iter()
+            .map(|(k, v)| tikv_client::KvPair(k.into(), v))
+            .collect())
+    }
+}
+
+fn kv_pairs(rows: Vec<tikv_client::KvPair>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    rows.into_iter()
+        .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+        .collect()
+}
 
 /// A test TSO: PD's shape (physical milliseconds above 18 logical bits), from a fixed physical time (9 November 2026;
 /// no host clock is read) and strictly increasing in this process, as PD's is across its clients.
@@ -380,7 +420,7 @@ impl PolicySnapshot for MemSnapshot {
 
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         self.1.fetch_add(1, Ordering::SeqCst);
-        Ok(self.0.get(&key).cloned())
+        Ok(self.0.get(&self.3.store_key(key)).cloned())
     }
 
     async fn get_many(
@@ -390,7 +430,10 @@ impl PolicySnapshot for MemSnapshot {
     ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
         let batches = crate::authority::batch_lens(&keys, max_value_len).len();
         self.1.fetch_add(batches, Ordering::SeqCst);
-        Ok(keys.iter().map(|k| self.0.get(k).cloned()).collect())
+        Ok(keys
+            .into_iter()
+            .map(|k| self.0.get(&self.3.store_key(k)).cloned())
+            .collect())
     }
 
     async fn scan(
@@ -400,7 +443,40 @@ impl PolicySnapshot for MemSnapshot {
         limit: u32,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
         self.1.fetch_add(1, Ordering::SeqCst);
-        Ok(mem_scan(&self.0, start, end, limit))
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let rows = crate::head_place::scan_placed(&mut MapScan(&self.0), self.3, start..end, limit)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))?;
+        Ok(kv_pairs(rows))
+    }
+
+    async fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<crate::lb_adapter::HeadBatch, MdError> {
+        // the same bounded walk as `TikvPolicySnapshot::scan_heads` (LIST_WALK_BUDGET stored rows per read)
+        self.1.fetch_add(1, Ordering::SeqCst);
+        if start >= end {
+            return Ok(crate::lb_adapter::HeadBatch::default());
+        }
+        let w = crate::head_place::walk_placed(
+            &mut MapScan(&self.0),
+            self.3,
+            start..end,
+            limit,
+            crate::head_place::LIST_WALK_BUDGET,
+        )
+        .await
+        .map_err(|e| crate::authority::map_client_error(&e, None))?;
+        Ok(crate::lb_adapter::HeadBatch {
+            rows: kv_pairs(w.rows),
+            walked: w.walked,
+            resume: w.resume,
+        })
     }
 }
 
@@ -434,6 +510,7 @@ impl PolicyStateStore for MemPolicyStore {
             self.map.clone(),
             std::sync::Arc::clone(&self.trips),
             (!self.no_tso).then(mem_tso),
+            self.place,
         ))
     }
 }

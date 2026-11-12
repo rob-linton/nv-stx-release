@@ -18,7 +18,9 @@ use prost::Message;
 pub use nv_stx_errors::ReconcileRef;
 
 use super::frame::{self, FrameType};
-use super::proto::{self, Dispatch, DispatchResult, Hello, HelloAck, SessionError, Shutdown};
+use super::proto::{
+    self, ConfigApply, Dispatch, DispatchResult, Hello, HelloAck, SessionError, Shutdown,
+};
 use super::{ReadError, read_frame, write_frame};
 use crate::errors::ExtError;
 
@@ -28,6 +30,11 @@ pub const ABI: u32 = 1;
 pub const KNOWN_FEATURES: u64 = 0;
 /// At most this many family offers in a `HELLO`.
 pub const MAX_FAMILIES: usize = 64;
+/// The `RESPONSE` status of a `REQUEST` for a method outside the family's `host_methods` (SEAM-20 `ERR_UNSUPPORTED`;
+/// §3.19.5 names `EXT_UNSUPPORTED`, which `ext.v1.toml` does not register).
+pub const STATUS_UNSUPPORTED: &str = "ERR_UNSUPPORTED";
+/// The `RESPONSE` status of an answer that does not fit `max_body` (SEAM-20 `ERR_LIMIT_EXCEEDED`).
+pub const STATUS_LIMIT_EXCEEDED: &str = "ERR_LIMIT_EXCEEDED";
 
 /// A contract family the host expects, matched by id and major version.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,12 +310,42 @@ fn sanitize(text: &str, max: usize) -> String {
         .collect()
 }
 
+/// A provider's `REQUEST` that passed the session checks, to be answered once with [`HostSession::respond`].
+#[derive(Debug)]
+pub struct HostRequest {
+    stream_id: u64,
+    /// The negotiated family index.
+    pub family: u16,
+    /// The host method, one of the caller's `host_methods`.
+    pub method: u16,
+    /// The family body.
+    pub body: Vec<u8>,
+}
+
+/// What [`HostSession::next_request`] read.
+#[derive(Debug)]
+pub enum Incoming {
+    /// Nothing arrived within the wait.
+    Idle,
+    /// A request for one of the caller's host methods.
+    Request(HostRequest),
+    /// A request for another method of a negotiated family; it was answered `ERR_UNSUPPORTED`.
+    Unsupported {
+        /// The family index.
+        family: u16,
+        /// The method asked for.
+        method: u16,
+    },
+}
+
 /// An open, negotiated session.
 #[derive(Debug)]
 pub struct HostSession {
     stream: UnixStream,
     /// For each offered family index: whether the host accepted it.
     accepted: Vec<bool>,
+    /// For each offered family index: its `(id, major)`.
+    offered: Vec<(String, u32)>,
     /// For each offered family index: the minor version the provider offered.
     minors: Vec<u32>,
     max_body: u32,
@@ -725,6 +762,11 @@ impl HostSession {
         Ok(HostSession {
             stream,
             accepted,
+            offered: hello
+                .families
+                .iter()
+                .map(|f| (f.id.clone(), f.major))
+                .collect(),
             minors,
             max_body: frame::DEFAULT_MAX_BODY,
             next_stream: 1,
@@ -967,6 +1009,215 @@ impl HostSession {
         Ok(DispatchReply {
             status: r.status,
             body: r.body,
+        })
+    }
+
+    /// The `HELLO` index of the accepted family `(id, major)`, if the session negotiated it.
+    pub fn family_index(&self, id: &str, major: u32) -> Option<u16> {
+        self.offered
+            .iter()
+            .enumerate()
+            .find(|(i, (fid, m))| fid == id && *m == major && self.accepted.get(*i) == Some(&true))
+            .and_then(|(i, _)| u16::try_from(i).ok())
+    }
+
+    /// Sends `CONFIG_APPLY` (S4.22 S2b-2): `body`, the family's validated configuration, pinned to `generation` (at
+    /// least 1), on stream 0. There is no answer frame; the provider reports what it applied in its family's own bodies.
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`] on a closed session, a zero generation or a failed write (the session is then
+    /// closed); [`ChannelError::UnknownFamily`]; [`ChannelError::TooLarge`] over `max_body` (nothing sent).
+    pub fn config_apply(
+        &mut self,
+        family: u16,
+        generation: u64,
+        body: &[u8],
+    ) -> Result<(), ChannelError> {
+        if self.closed {
+            return Err(unavailable("session closed"));
+        }
+        if !self.accepts(family) {
+            return Err(ChannelError::UnknownFamily(format!(
+                "family {family} was not negotiated"
+            )));
+        }
+        // configuration crosses the channel only pinned to a generation, and generation 0 names none (SEAM-16 §3.19.5)
+        if generation == 0 {
+            return Err(unavailable("CONFIG_APPLY needs a generation of at least 1"));
+        }
+        let msg = ConfigApply {
+            family: u32::from(family),
+            generation,
+            body: body.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        if msg.len() > self.max_body as usize {
+            return Err(ChannelError::TooLarge(format!(
+                "CONFIG_APPLY of {} bytes is over max_body {}",
+                msg.len(),
+                self.max_body
+            )));
+        }
+        write_frame(&mut self.stream, FrameType::ConfigApply, 0, 0, &msg).map_err(|e| {
+            self.closed = true;
+            unavailable(format!("CONFIG_APPLY: {e}"))
+        })
+    }
+
+    /// Waits up to `wait` for the provider's next frame, which must be a `REQUEST` (S4.22 S2b-2; OD-EXT-29 (a)), and
+    /// reads it whole within `frame_within`. A `REQUEST` for a `(family, method)` in `host_methods` is handed back
+    /// for [`HostSession::respond`]; one for any other method of a negotiated family is answered `ERR_UNSUPPORTED`
+    /// here and reported as [`Incoming::Unsupported`]. Nothing arriving within `wait` is [`Incoming::Idle`].
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`], and the session is closed, when the provider closed or sent `SESSION_ERROR`,
+    /// a frame started but did not finish within `frame_within`, or anything but a valid `REQUEST` arrived (a
+    /// protocol violation, answered with `SESSION_ERROR`).
+    pub fn next_request(
+        &mut self,
+        wait: Duration,
+        frame_within: Duration,
+        host_methods: &[(u16, u16)],
+    ) -> Result<Incoming, ChannelError> {
+        if self.closed {
+            return Err(unavailable("session closed"));
+        }
+        self.stream
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+            .map_err(|e| unavailable(format!("read timeout: {e}")))?;
+        let mut first = [0u8; 1];
+        // wait for a frame's first byte without consuming it (the socket's receive timeout bounds the wait)
+        let peeked = rustix::net::recv(&self.stream, &mut first[..], rustix::net::RecvFlags::PEEK)
+            .map(|(n, _)| n)
+            .map_err(io::Error::from);
+        match peeked {
+            Ok(0) => {
+                self.closed = true;
+                return Err(unavailable("the provider closed the session"));
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(Incoming::Idle);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(Incoming::Idle),
+            Err(e) => {
+                self.closed = true;
+                return Err(unavailable(format!("session read failed: {e}")));
+            }
+        }
+        let (h, body) = match read_frame_within(&self.stream, self.max_body, frame_within) {
+            Ok(x) => x,
+            Err(e) => {
+                self.closed = true;
+                return Err(unavailable(format!("provider frame: {e:?}")));
+            }
+        };
+        if h.frame_type == FrameType::SessionError {
+            self.closed = true;
+            let e = SessionError::decode(body.as_slice()).unwrap_or_default();
+            return Err(unavailable(format!(
+                "provider ended the session: {} {}",
+                sanitize(&e.status, 64),
+                sanitize(&e.detail, 256)
+            )));
+        }
+        // provider-opened streams are even and never 0; BODY_FOLLOWS and the other flags are not in this subset
+        let is_request = h.frame_type == FrameType::Request
+            && h.stream_id != 0
+            && h.stream_id % 2 == 0
+            && h.flags == 0;
+        let req = if is_request {
+            Dispatch::decode(body.as_slice()).ok().filter(|d| {
+                d.body_total == d.body.len() as u64 && !proto::has_critical(&d.extensions)
+            })
+        } else {
+            None
+        };
+        let Some(d) = req else {
+            self.closed = true;
+            send_session_error(&mut self.stream, "protocol_violation", "unexpected frame");
+            return Err(unavailable(format!(
+                "unexpected {:?} on stream {} (flags {:#x})",
+                h.frame_type, h.stream_id, h.flags
+            )));
+        };
+        let family = u16::try_from(d.family).ok().filter(|f| self.accepts(*f));
+        let (Some(family), Ok(method)) = (family, u16::try_from(d.method)) else {
+            // an unknown family index is a protocol violation, never a silent drop (SEAM-16 §3.19.5)
+            self.closed = true;
+            send_session_error(
+                &mut self.stream,
+                "protocol_violation",
+                "REQUEST family or method",
+            );
+            return Err(unavailable(
+                "REQUEST for a family the session did not negotiate",
+            ));
+        };
+        let req = HostRequest {
+            stream_id: h.stream_id,
+            family,
+            method,
+            body: d.body,
+        };
+        // SEAM-16 INV-EXT-80: a provider calls only the host methods its family declares, on the session that negotiated
+        // it; anything else is answered ERR_UNSUPPORTED and never reaches a handler (OD-EXT-29 (a))
+        if !host_methods.contains(&(family, method)) {
+            self.respond(req, Err(STATUS_UNSUPPORTED))?;
+            return Ok(Incoming::Unsupported { family, method });
+        }
+        Ok(Incoming::Request(req))
+    }
+
+    /// Answers `req` with `RESPONSE` on its stream: the body on `Ok`, or the registered code name on `Err`. An answer
+    /// that does not fit `max_body` is sent as `ERR_LIMIT_EXCEEDED`, never truncated.
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`] on a closed session or a failed write (the session is then closed).
+    pub fn respond(
+        &mut self,
+        req: HostRequest,
+        result: Result<Vec<u8>, &str>,
+    ) -> Result<(), ChannelError> {
+        if self.closed {
+            return Err(unavailable("session closed"));
+        }
+        let (status, out) = match result {
+            Ok(b) => (String::new(), b),
+            Err(code) => (code.to_owned(), Vec::new()),
+        };
+        let mut msg = DispatchResult {
+            status,
+            body_total: out.len() as u64,
+            body: out,
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        if msg.len() > self.max_body as usize {
+            msg = DispatchResult {
+                status: STATUS_LIMIT_EXCEEDED.to_owned(),
+                body_total: 0,
+                body: Vec::new(),
+                extensions: Default::default(),
+            }
+            .encode_to_vec();
+        }
+        write_frame(
+            &mut self.stream,
+            FrameType::Response,
+            0,
+            req.stream_id,
+            &msg,
+        )
+        .map_err(|e| {
+            self.closed = true;
+            unavailable(format!("RESPONSE: {e}"))
         })
     }
 

@@ -218,6 +218,17 @@ fn meta_chain(path: &Path) -> Result<Vec<Vec<u8>>, HostRefused> {
 }
 
 /// The META host of this configuration (see the module note): `None` when `[metadata] bed_source` is absent.
+/// S6.28 step 2: the head placement (metadata layout) a start asks for: heads in their object group with
+/// `object_meta_head_in_group` (layout 4), else layout 3.
+fn head_placement(cfg: &StorageConfig) -> nv_stx_cp_019_tikv_metadata::head_place::Placement {
+    use nv_stx_cp_019_tikv_metadata::head_place::Placement;
+    if cfg.object_meta_head_in_group {
+        Placement::HEADS_GROUPED
+    } else {
+        Placement::PLAIN
+    }
+}
+
 pub(crate) async fn build(
     cfg: &StorageConfig,
     ident: &Identity,
@@ -301,13 +312,11 @@ pub(crate) async fn build(
         }
     };
     // D37 key layout K-1: never serve a store of another metadata layout (no converter, no legacy reader); an empty
-    // store records the served layout here (3 since D37 K2; a K1 store's 2 is refused)
-    match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.check_metadata_layout()).await {
-        Ok(Ok(g)) => tracing::info!(
-            ?g,
-            "storage: metadata layout {}",
-            nv_stx_metadata::records::deployment_gc::METADATA_LAYOUT_GROUPED
-        ),
+    // store records the served layout here (3 since D37 K2; a K1 store's 2 is refused). S6.28 step 2: 4 (heads in their
+    // object group) with `object_meta_head_in_group`; a store of the other one refuses the start
+    let want = head_placement(cfg);
+    match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.check_metadata_layout_as(want)).await {
+        Ok(Ok(g)) => tracing::info!(?g, "storage: metadata layout {}", want.layout()),
         Ok(Err(r)) => return Err(HostRefused::Internal(r.to_string())),
         Err(_) => {
             return Err(HostRefused::Internal(format!(
@@ -321,6 +330,11 @@ pub(crate) async fn build(
     let gc_lease = BrokerLease::new(GcConfig::default())
         .map_err(|e| HostRefused::Internal(format!("MVCC lease: no instance id ({})", e.code())))?;
     let store = store.with_gc_lease(gc_lease);
+    // nv-stx's SEAM-03 ruling (b) condition 3: this authority certifies TimeFrontier writes as the node of storage's
+    // verified identity, set once here and never per call
+    let time_writer = nv_stx_types::id::NodeId::from_bytes(ident.node_id())
+        .map_err(|_| HostRefused::Internal("time writer: no node identity".to_owned()))?;
+    let store = store.with_time_writer(&time_writer);
     match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.renew_gc_lease()).await {
         Ok(Some(Ok(r))) => tracing::info!(?r, "storage: MVCC broker lease registered"),
         Ok(Some(Err(e))) => tracing::error!(

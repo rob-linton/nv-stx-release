@@ -105,6 +105,7 @@ use nv_stx_types::id::{CommitId, RecordId, SecurityDomainId, StagingLeaseId};
 use nv_stx_types::profile::{Selection, TrustClass};
 use nv_stx_types::repr::ReprTag;
 
+use super::drive_io::{DriveFuture, DriveId, DynDriveIo, OwnedRecord, WriteDone, WriteJob};
 use super::engine::{EngineLimits, PutRequest, RecordCutter, admit_put, bind_store_scope};
 
 /// The records a PUT gathers into one `EncodedStore::write_records` batch, so one `fdatasync`. Each sync pays a fixed
@@ -145,6 +146,14 @@ impl GatherBudget {
 
 /// The process's budget (every [`PutSession::begin`]).
 static GATHER: GatherBudget = GatherBudget::new(GATHER_BUDGET_BYTES);
+
+/// S6.27: the bytes all PUT sessions of this process may hold in a stripe's extra batches in flight (variant (ii),
+/// beyond the one batch [`GATHER_BUDGET_BYTES`] pays for). A budget of its own, so pipelining never takes the base
+/// batch's budget from a later PUT (which would then write record by record: 16 syncs per 64 MiB instead of 4).
+pub const INFLIGHT_BUDGET_BYTES: u64 = 384 << 20;
+
+/// The process's in-flight budget (every [`PutSession::begin`] that draws on [`GATHER`]).
+static INFLIGHT: GatherBudget = GatherBudget::new(INFLIGHT_BUDGET_BYTES);
 
 /// Bytes taken from a [`GatherBudget`], returned on drop.
 #[derive(Debug)]
@@ -187,6 +196,16 @@ pub trait RecordIds {
     /// # Errors
     /// The minter's entropy error, unchanged; never a fallback.
     fn record_id(&mut self) -> Result<RecordId, NvStxError>;
+
+    /// S4.12 slice 1: a fresh stripe ID (SEAM-02 `EcGroupId`, from the OS CSPRNG through the kernel's mint, SEAM-04
+    /// INV-PF-34) for an erasure-coded PUT. A minter that draws none refuses (`ERR_INTERNAL`), and the PUT fails before
+    /// any record of its stripe is written.
+    ///
+    /// # Errors
+    /// The minter's entropy error, unchanged; `ERR_INTERNAL` from a minter that draws no stripe ID.
+    fn ec_group_id(&mut self) -> Result<nv_stx_types::id::EcGroupId, NvStxError> {
+        Err(refuse(err::ERR_INTERNAL))
+    }
 }
 
 /// What a finished body hands to permit matching and publication. Built only by [`PutSession::finish`]; its fields are
@@ -197,6 +216,8 @@ pub struct PutReady {
     sha256: [u8; 32],
     receipts: Vec<DurabilityReceipt>,
     inline: Option<InlineBody>,
+    /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity records); `None` for every other body.
+    ec: Option<super::ec::EcRows>,
 }
 
 /// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
@@ -305,6 +326,11 @@ impl PutReady {
     pub fn receipts(&self) -> &[DurabilityReceipt] {
         &self.receipts
     }
+    /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity receipts), which its publication
+    /// writes beside the data records' rows ([`super::publication::PublishRequest::ec`]); `None` for every other body.
+    pub fn ec(&self) -> Option<&super::ec::EcRows> {
+        self.ec.as_ref()
+    }
     /// B4: the body when it is carried inline (then there are no receipts).
     pub fn inline(&self) -> Option<&InlineBody> {
         self.inline.as_ref()
@@ -390,10 +416,169 @@ impl PutReady {
     }
 }
 
+/// S6.27 (bed knob `bed_stripe`): how a striped PUT spreads its records over the node's pools. Record `k` of the object,
+/// or batch `b`, goes to pool `(h + k) mod N`, or `(h + b) mod N`, where `h` is the PUT's home index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripeMode {
+    /// Variant (i): every record is its own one-record job, so its own `fdatasync` on its own pool; the jobs of one
+    /// gathered batch run at the same time and are all answered before the next batch is taken.
+    Record,
+    /// Variant (ii): every gathered batch is one job on one pool; up to N batches are in flight at once.
+    Batch,
+}
+
+/// S6.27: what a PUT stripes through ([`PutSession::set_stripe`]): the node's drives, one kernel-minted WRITE scope per
+/// pool (each the same namespace's allocation on that pool), the home index `h` into `scopes`, and the variant.
+pub struct StripePlan<'s> {
+    pub drives: &'s dyn DynDriveIo,
+    /// `(pool, scope)` in stripe order: index `i` is pool `i` of the `(h + k) mod N` rule.
+    pub scopes: Vec<(DriveId, StoreScope)>,
+    /// `h`: the home pool's index into `scopes`, whose scope is the session's own.
+    pub start: usize,
+    pub mode: StripeMode,
+}
+
+impl core::fmt::Debug for StripePlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StripePlan")
+            .field("pools", &self.scopes.len())
+            .field("start", &self.start)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One write job on its way: its future until answered, then its answer; the pool, allocation and record IDs its
+/// receipts must name.
+struct InFlight<'s> {
+    fut: Option<DriveFuture<'s>>,
+    done: Option<WriteDone>,
+    pool: DriveId,
+    allocation: [u8; 16],
+    ids: Vec<RecordId>,
+}
+
+impl<'s> InFlight<'s> {
+    fn issue(drives: &'s dyn DynDriveIo, pool: DriveId, job: WriteJob) -> Self {
+        let allocation = *job.scope.allocation.as_bytes();
+        let ids = job.records.iter().map(|r| r.record_id).collect();
+        Self {
+            fut: Some(drives.write_job(pool, job)),
+            done: None,
+            pool,
+            allocation,
+            ids,
+        }
+    }
+
+    /// Polls the job once; whether it is answered.
+    fn step(&mut self, cx: &mut core::task::Context<'_>) -> bool {
+        if self.done.is_none()
+            && let Some(f) = self.fut.as_mut()
+            && let core::task::Poll::Ready(d) = f.as_mut().poll(cx)
+        {
+            self.done = Some(d);
+            self.fut = None;
+        }
+        self.done.is_some()
+    }
+
+    /// The answered job's receipts: the store's refusal unchanged, else exactly one receipt per record, in order, each
+    /// naming the record, the pool and the allocation the job was sent to.
+    fn receipts(self) -> Result<Vec<DurabilityReceipt>, NvStxError> {
+        let done = self.done.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let receipts = done.receipts?;
+        // SEAM-04 INV-PF-11: exactly one receipt per written record, in order, or the job is not durable
+        if receipts.len() != self.ids.len()
+            || receipts.iter().zip(&self.ids).any(|(r, id)| {
+                r.record_id != *id
+                    || r.locator.pool_id != self.pool
+                    || r.locator.allocation_id != self.allocation
+            })
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        Ok(receipts)
+    }
+}
+
+/// Polls every job of `jobs` until all are answered.
+async fn answered_all(jobs: &mut [InFlight<'_>]) {
+    core::future::poll_fn(|cx| {
+        let mut all = true;
+        for j in jobs.iter_mut() {
+            all &= j.step(cx);
+        }
+        if all {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Polls every job of `jobs` once (a first poll enqueues the job on its pool), and waits until the first is answered.
+async fn answered_front(jobs: &mut std::collections::VecDeque<InFlight<'_>>, wait: bool) {
+    core::future::poll_fn(|cx| {
+        let mut front = !wait;
+        for (i, j) in jobs.iter_mut().enumerate() {
+            let ready = j.step(cx);
+            if i == 0 {
+                front |= ready;
+            }
+        }
+        if front || jobs.is_empty() {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// An active stripe (S6.27): the plan and, for variant (ii), the batches in flight in record order.
+struct Stripe<'s> {
+    drives: &'s dyn DynDriveIo,
+    scopes: Vec<(DriveId, StoreScope)>,
+    start: usize,
+    mode: StripeMode,
+    /// Whether records spread over the pools; otherwise every job goes to the home pool `scopes[start]`.
+    spread: bool,
+    inflight: std::collections::VecDeque<InFlight<'s>>,
+    /// Variant (ii): the batches allowed in flight at once (`max(N, 2)`, or fewer, down to 1 without gather budget).
+    depth: usize,
+    /// Variant (ii): the batches issued so far (the `b` of `(h + b) mod N`).
+    batches: usize,
+    /// Variant (ii): the gather budget the extra batches in flight hold.
+    _hold: Option<GatherHold>,
+}
+
+impl Stripe<'_> {
+    /// The records issued and not yet answered.
+    fn in_flight(&self) -> usize {
+        self.inflight.iter().map(|j| j.ids.len()).sum()
+    }
+
+    /// The pool and scope of record or batch `i`: `(h + i) mod N` when spreading, else the home pool.
+    fn at(&self, i: usize) -> Option<&(DriveId, StoreScope)> {
+        if !self.spread {
+            return self.scopes.get(self.start);
+        }
+        let n = self.scopes.len();
+        self.scopes.get(self.start.checked_add(i)? % n)
+    }
+}
+
 /// One PUT's ingest. Not `Clone`; dropped on any error.
 pub struct PutSession<'s, St: EncodedStore> {
     store: &'s St,
     scope: StoreScope,
+    /// S6.27: the stripe over the node's pools, when [`Self::set_stripe`] made one; `None` writes through `store`.
+    stripe: Option<Stripe<'s>>,
+    /// The budget a stripe's extra batches in flight draw on: [`INFLIGHT`] beside the process's [`GATHER`], or the
+    /// test's own budget, so the base batch's budget is never spent on pipelining.
+    budget: &'static GatherBudget,
     cutter: RecordCutter,
     sha: Context,
     receipts: Vec<DurabilityReceipt>,
@@ -403,6 +588,8 @@ pub struct PutSession<'s, St: EncodedStore> {
     batch: usize,
     /// The plan's record count.
     planned: usize,
+    /// The plan's record size.
+    record_size: u64,
     _gather: Option<GatherHold>,
     profile_context: Tlv,
     security_domain: SecurityDomainId,
@@ -417,7 +604,15 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// written here; [`PutSession::finish_deferred`] hands it to the caller, which writes it after the verdict.
     #[cfg(feature = "object-meta")]
     defer: bool,
+    /// S4.12 slice 1: the stripe of an erasure-coded PUT, when [`Self::set_ec`] made one.
+    #[cfg(feature = "ec-provisional")]
+    ec: Option<ec_session::EcState<'s>>,
 }
+
+/// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
+#[cfg(feature = "ec-provisional")]
+#[path = "put_ec.rs"]
+mod ec_session;
 
 impl<St: EncodedStore> core::fmt::Debug for PutSession<'_, St> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -545,9 +740,18 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .filter(|&bytes| bytes > 0)
             .and_then(|bytes| budget.take(bytes));
         let batch = if gather.is_some() { extra + 1 } else { 1 };
+        let record_size = plan.record_size;
+        // S6.27: the process's sessions pipeline on INFLIGHT, never on GATHER (a test's own budget serves both)
+        let budget = if core::ptr::eq(budget, &GATHER) {
+            &INFLIGHT
+        } else {
+            budget
+        };
         Ok(Self {
             store,
             scope,
+            stripe: None,
+            budget,
             stream,
             cutter: RecordCutter::new(plan),
             sha: Context::new(&SHA256),
@@ -555,6 +759,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             pending: Vec::new(),
             batch,
             planned,
+            record_size,
             _gather: gather,
             profile_context: profile_context(ctx)?,
             security_domain: bucket.encryption.security_domain,
@@ -563,6 +768,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             failed: false,
             #[cfg(feature = "object-meta")]
             defer: false,
+            #[cfg(feature = "ec-provisional")]
+            ec: None,
         })
     }
 
@@ -617,7 +824,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         }
         for payload in done {
             self.pending.push(payload);
-            let cut = self.receipts.len().saturating_add(self.pending.len());
+            let cut = self.issued().saturating_add(self.pending.len());
             // SEAM-05 INV-IO-01: the body's last record is never left gathered (no StreamEnd finds it undurable),
             // except under the 1-sync bench arm, whose caller writes it after the verdict (`finish_deferred`)
             if (self.pending.len() >= self.batch || cut >= self.planned)
@@ -639,8 +846,210 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         false
     }
 
-    /// Writes every gathered record in one `write_records` call (one `fdatasync`).
+    /// The records written or in flight: every record cut so far that is no longer gathered.
+    fn issued(&self) -> usize {
+        self.receipts
+            .len()
+            .saturating_add(self.stripe.as_ref().map_or(0, Stripe::in_flight))
+    }
+
+    /// S6.27: writes this PUT's records through `plan`'s drives ([`DynDriveIo`]: each pool's own worker threads, never
+    /// inline on the caller's task), the XO's default write path at any pool count, N = 1 included. It applies to a
+    /// body written as records (no inline body, no held record, at least one record) before any record is cut;
+    /// otherwise the session stays as it is and this returns `Ok(false)`. Every scope must be bound to `ctx` for
+    /// WRITE, the pools distinct and open in `plan.drives`, and the home scope (`scopes[start]`) the session's own;
+    /// anything else refuses (`ERR_INTERNAL`) and the session is unchanged.
+    ///
+    /// Only a multi-record PUT on the shared lane spreads over more than one pool (record `k` or batch `b` on pool
+    /// `(h + k)` or `(h + b) mod N`); a one-record PUT and a stream-lane PUT write wholly on the home pool (its stream
+    /// segments stay on one pool, reclaimed under its RECLAIM scope). Variant (ii) holds up to `max(N, 2)` batches in
+    /// flight (a stream-lane PUT one, in order on its stream); the batches beyond the first take `(depth - 1) × batch ×
+    /// record_size` of the gather budget, and without it the PUT keeps one batch in flight. A stream-lane PUT always
+    /// runs as (ii), never as concurrent per-record jobs on its one stream.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a plan that is not as above; `bind_store_scope`'s refusal of a scope.
+    pub fn set_stripe(
+        &mut self,
+        ctx: &RequestContext,
+        plan: StripePlan<'s>,
+    ) -> Result<bool, NvStxError> {
+        let n = plan.scopes.len();
+        if self.stripe.is_some()
+            || self.inline.is_some()
+            || self.holds_record()
+            || self.planned == 0
+            || n == 0
+            || self.cutter.received() > 0
+        {
+            return Ok(false);
+        }
+        let open = plan.drives.pool_ids();
+        for (i, (pool, scope)) in plan.scopes.iter().enumerate() {
+            // SEAM-05 INV-IO-14: every pool's scope is this request's own namespace, under WRITE with its epoch
+            bind_store_scope(ctx, scope, StoreOps::WRITE)?;
+            if !open.contains(pool) || plan.scopes[..i].iter().any(|(p, _)| p == pool) {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+        }
+        if plan.scopes.get(plan.start).map(|(_, s)| s) != Some(&self.scope) {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        // a stream-lane PUT writes its stream one job at a time, in order, on its home pool
+        let mode = if self.stream.is_some() {
+            StripeMode::Batch
+        } else {
+            plan.mode
+        };
+        let spread = self.stream.is_none() && self.planned > 1 && n > 1;
+        let (depth, hold) = match mode {
+            StripeMode::Record => (1, None),
+            StripeMode::Batch if self.stream.is_some() => (1, None),
+            StripeMode::Batch => {
+                let batches = self.planned.div_ceil(self.batch.max(1));
+                let depth = n.max(2).min(batches).max(1);
+                let extra = u64::try_from(depth - 1)
+                    .ok()
+                    .and_then(|d| d.checked_mul(u64::try_from(self.batch).ok()?))
+                    .and_then(|r| r.checked_mul(self.record_size))
+                    .filter(|&bytes| bytes > 0);
+                match extra.map(|bytes| self.budget.take(bytes)) {
+                    None => (depth, None),
+                    Some(Some(h)) => (depth, Some(h)),
+                    Some(None) => {
+                        tracing::debug!(
+                            depth,
+                            "io.put: no gather budget for the stripe's batches in flight; one at a time"
+                        );
+                        (1, None)
+                    }
+                }
+            }
+        };
+        self.stripe = Some(Stripe {
+            drives: plan.drives,
+            scopes: plan.scopes,
+            start: plan.start,
+            mode,
+            spread,
+            inflight: std::collections::VecDeque::new(),
+            depth,
+            batches: 0,
+            _hold: hold,
+        });
+        Ok(true)
+    }
+
+    /// Whether this session writes through the drives (S6.27, [`Self::set_stripe`]).
+    pub fn on_drives(&self) -> bool {
+        self.stripe.is_some()
+    }
+
+    /// Whether this session spreads its records over more than one pool (S6.27).
+    pub fn striped(&self) -> bool {
+        self.stripe.as_ref().is_some_and(|s| s.spread)
+    }
+
+    /// The gathered records as owned job records, each with a fresh ID, in object order.
+    fn owned_records(&mut self, ids: &mut impl RecordIds) -> Result<Vec<OwnedRecord>, NvStxError> {
+        let payloads = core::mem::take(&mut self.pending);
+        let mut records = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            records.push(OwnedRecord {
+                record_id: ids.record_id()?,
+                kind: RecordKind::DataChunk,
+                security_domain: self.security_domain,
+                representation: RAW,
+                logical_length: u64::try_from(payload.len())
+                    .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                payload,
+                tlvs: vec![self.profile_context.clone()],
+                staging_lease: self.staging_lease,
+            });
+        }
+        Ok(records)
+    }
+
+    /// S6.27: writes the gathered records through the drives, on their workers' threads. Variant (i): one job per
+    /// record on pool `(h + k) mod N`, all of them answered before this returns. Variant (ii): one job for the batch
+    /// on pool `(h + b) mod N`, left in flight while fewer than `depth` are. (Without spreading, every job is on the
+    /// home pool.) Either way the receipts join the body's in record order, each job's checked on its own (SEAM-04
+    /// INV-PF-11: each from the `fdatasync` of its own file), and the write that cuts the last planned record returns
+    /// only once every job is answered (SEAM-05 INV-IO-01). A failed job fails the PUT; the jobs still in flight are
+    /// dropped (their workers finish them, and their records are orphans for the reclaimer, as an abandoned PUT's are).
+    async fn write_striped(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let records = self.owned_records(ids)?;
+        let planned = self.planned;
+        let stream = self.stream;
+        let Self {
+            stripe, receipts, ..
+        } = self;
+        let Some(s) = stripe.as_mut() else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        let job = |scope: &StoreScope, records: Vec<OwnedRecord>| WriteJob {
+            scope: scope.clone(),
+            lane: LaneClass::LargeSequential,
+            media: MediaClass::Nvme,
+            records,
+            stream,
+        };
+        let out: Result<(), NvStxError> = async {
+            match s.mode {
+                StripeMode::Record => {
+                    // nothing is left in flight between calls under (i), so record k's index is the receipts so far
+                    let base = receipts.len();
+                    let mut jobs = Vec::with_capacity(records.len());
+                    for (j, r) in records.into_iter().enumerate() {
+                        let (pool, scope) = s
+                            .at(base.saturating_add(j))
+                            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+                        jobs.push(InFlight::issue(s.drives, *pool, job(scope, vec![r])));
+                    }
+                    answered_all(&mut jobs).await;
+                    for j in jobs {
+                        receipts.extend(j.receipts()?);
+                    }
+                }
+                StripeMode::Batch => {
+                    let (pool, scope) = s.at(s.batches).ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+                    let next = InFlight::issue(s.drives, *pool, job(scope, records));
+                    s.batches = s.batches.saturating_add(1);
+                    s.inflight.push_back(next);
+                    // the first poll enqueues the new job (and any earlier one still waiting for its drive's admission)
+                    answered_front(&mut s.inflight, false).await;
+                    loop {
+                        let last = receipts.len().saturating_add(s.in_flight()) >= planned;
+                        if s.inflight.is_empty() || (s.inflight.len() < s.depth && !last) {
+                            break;
+                        }
+                        answered_front(&mut s.inflight, true).await;
+                        let front = s
+                            .inflight
+                            .pop_front()
+                            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+                        receipts.extend(front.receipts()?);
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if out.is_err() {
+            s.inflight.clear();
+        }
+        out
+    }
+
+    /// Writes every gathered record in one `write_records` call (one `fdatasync`), or over the stripe (S6.27).
     async fn write_pending(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        #[cfg(feature = "ec-provisional")]
+        if self.ec.is_some() {
+            return self.write_ec(ids).await;
+        }
+        if self.stripe.is_some() {
+            return self.write_striped(ids).await;
+        }
         let payloads = core::mem::take(&mut self.pending);
         let tlvs = [self.profile_context.clone()];
         let mut records = Vec::with_capacity(payloads.len());
@@ -709,17 +1118,34 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 sha256,
                 receipts: Vec::new(),
                 inline: Some(InlineBody { bytes, sha256 }),
+                ec: None,
             });
         }
-        // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt
-        if !self.pending.is_empty() || self.receipts.len() != self.planned {
+        // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt (a stripe's job in flight included)
+        if !self.pending.is_empty()
+            || self.receipts.len() != self.planned
+            || self.stripe.as_ref().is_some_and(|s| !s.inflight.is_empty())
+        {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        // S4.12 slice 1: an erasure-coded PUT's stripe rows, from the stripe it wrote and the engine's own digest
+        #[cfg(feature = "ec-provisional")]
+        let ec = ec_session::rows(
+            self.ec.as_ref(),
+            &self.scope,
+            self.security_domain,
+            self.record_size,
+            &sha256,
+            logical_length,
+        )?;
+        #[cfg(not(feature = "ec-provisional"))]
+        let ec = None;
         Ok(PutReady {
             logical_length,
             sha256,
             receipts: self.receipts,
             inline: None,
+            ec,
         })
     }
 }
@@ -822,6 +1248,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         bytes: bytes.clone(),
                         sha256,
                     }),
+                    ec: None,
                 },
                 Some(DeferredRecord {
                     lane,
@@ -845,6 +1272,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 sha256,
                 receipts: Vec::new(),
                 inline: None,
+                ec: None,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -984,6 +1412,7 @@ impl PutReady {
                 sha256,
                 receipts: vec![receipt],
                 inline: None,
+                ec: None,
             },
             PermitVerdict {
                 commit_id,

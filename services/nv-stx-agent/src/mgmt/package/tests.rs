@@ -74,6 +74,7 @@ fn card_facts() -> PlatformFacts {
         // as the agent builds them (facts::admit): the installed host only, so no worker_rpc (EX-D0-07's card)
         installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
@@ -93,6 +94,7 @@ fn generic_facts() -> PlatformFacts {
         card: String::new(),
         installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
@@ -647,6 +649,9 @@ mod upgrades;
 
 /// WP-D0-07 S1.7 PR-2: `POST /v1/system/plugin-installations` against a fake helper.
 mod installs;
+
+/// WP-D1-18 slice 2: the recovery evidence's providers section over this store's installation records.
+mod recovery_evidence;
 
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
@@ -2054,6 +2059,55 @@ fn a_corrupt_operation_is_an_error_never_an_older_rev() {
     let admin = login(&h);
     assert_eq!(op_get(&h, Some(&admin), &a_id.to_text()).0, 500);
     assert_eq!((op_records_of(&h, &a_id), op_records_of(&h, &b_id)), (2, 2));
+}
+
+/// WP-D1-18 slice 2 (XO-raised HIGH): `GET /v1/recovery/evidence` never hides a corrupt operation behind
+/// `available: true`. On the bed of `a_corrupt_operation_is_an_error_never_an_older_rev` (A corrupt, B valid), the
+/// pending-operations section is available and lists A in `corrupt_operations` by id with `corrupt: true` and
+/// `corrupt_count` "1", with nothing of A's record (no kind, state or target); A is not among the pending operations
+/// and the valid B is.
+#[test]
+fn recovery_evidence_lists_a_corrupt_operation_by_id_only() {
+    use nv_stx_mgmt_api::recovery::EvidenceSection;
+    let d = tmp("evidence-corrupt");
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let epoch = nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap();
+    let mint = |b: u8| {
+        ops::mint(
+            &PackageUploadId::from_bytes([b; 16]).unwrap(),
+            initiator,
+            None,
+            epoch,
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    let (a, b) = (mint(0x31), mint(0x32));
+    {
+        let h = host(&d.0, card_facts());
+        let _ = tokens(&h);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        let (ty, _, payload) = ops::entry(&a).unwrap();
+        journal.append_batch(&[(ty, 1, payload.clone())]).unwrap();
+        journal.append_batch(&[ops::entry(&b).unwrap()]).unwrap();
+        // A's rev 2: undecodable (payload_version 2), but key 1 still names A
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let (a_id, b_id) = (a.operation_id.to_text(), b.operation_id.to_text());
+    let EvidenceSection::Available(p) = crate::recovery::evidence::pending_operations(&h) else {
+        panic!("the pending operations section is not available");
+    };
+    assert_eq!(p.corrupt_count, "1");
+    assert_eq!(p.corrupt_operations.len(), 1);
+    assert_eq!(p.corrupt_operations[0].id, a_id);
+    assert!(p.corrupt_operations[0].corrupt);
+    assert!(p.operations.iter().all(|o| o.id != a_id));
+    assert!(p.operations.iter().any(|o| o.id == b_id));
+    // by id only: the serialized corrupt entry is exactly {id, corrupt}
+    let v = serde_json::to_value(&p.corrupt_operations[0]).unwrap();
+    assert_eq!(v, serde_json::json!({ "id": a_id, "corrupt": true }));
 }
 
 /// Every `0x0040` record in the journal, decodable or not.
@@ -5085,3 +5139,6 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
 
 /// SEAM-19 §3.15 step 7's "or supplied" on the staging path (rulings R1, R2), over the reference's v13 goldens.
 mod supplied;
+
+/// SEAM-19 §3.28.2 step 7 through the dependencies (the XO's ruling, 12 Nov 2026), over the reference's v15 goldens.
+mod vendor_linked;

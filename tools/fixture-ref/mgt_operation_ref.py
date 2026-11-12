@@ -5,8 +5,8 @@ schemas/records/mgmt/host-journal-mgt.v1.cddl (SEAM-17 operations; S1.6 task 3 r
 hand-encoder (RFC 8949 §4.2.1, the same rules as dcbor_ref.py), never from the Rust codec.
 
 One map with uint keys:
-  1 operation_id (bstr 16, never all-zero), 2 kind (1 upload_complete, 2 plugin_installation; any other value, 0 included, is
-  refused as UnknownKind), 3 state (1 queued, 2 running, 3 cancelling, 4 awaiting_reconciliation, 5 succeeded, 6 failed,
+  1 operation_id (bstr 16, never all-zero), 2 kind (1 upload_complete, 2 plugin_installation, 3 service_upgrade; any
+  other value, 0 included, is refused as UnknownKind), 3 state (1 queued, 2 running, 3 cancelling, 4 awaiting_reconciliation, 5 succeeded, 6 failed,
   7 cancelled), 4 target (tstr of 1..512 bytes), 5 initiated_by (tstr: "pr_" and 26 lowercase Crockford base32
   digits, the first 0-7, never the all-zero value), 6 origin (1 http_node, 2 http_cluster, 3 local_socket,
   4 console_channel, 5 recovery), ? 7 idempotency_key (tstr of 16..128 bytes), 8 development_epoch (uint >= 1),
@@ -136,7 +136,7 @@ def valid(r) -> str:
         return "Rule"
     if not isinstance(r[2], int) or isinstance(r[2], bool):
         return "Rule"
-    if r[2] not in (1, 2):
+    if r[2] not in (1, 2, 3):
         return "UnknownKind"
     if not isinstance(r[3], int) or not 1 <= r[3] <= 7:
         return "Rule"
@@ -176,6 +176,8 @@ ACCEPT = [
     ("cancelled-console-key-128", rec({1: OP_ID2, 3: 7, 6: 4, 7: "k" * 128, 8: 7, 10: FINISHED, 12: 3})),
     # S1.7 PR-2: kind 2 plugin_installation, the 202 operation of POST /v1/system/plugin-installations
     ("plugin-installation-running", rec({2: 2, 4: "/v1/system/plugin-installations/in_1", 7: IKEY})),
+    # S2.2 task 7b: kind 3 service_upgrade, a planned native-dependency upgrade (queued) naming its staged artifact
+    ("service-upgrade-queued", rec({2: 3, 3: 1, 4: "/v1/system/plugin-packages/staged/sha256:" + "ab" * 32, 7: IKEY})),
     ("queued-target-512-epoch-max", rec({3: 1, 4: "/" + "t" * 511, 6: 5, 8: 2**64 - 1, 12: 2**64 - 1})),
 ]
 
@@ -192,7 +194,7 @@ REFUSE = [
     ("failed-without-error", "Rule", rec({3: 6, 10: FINISHED, 12: 2})),
     ("failed-unregistered-code", "Rule", rec({3: 6, 10: FINISHED, 11: "MGT_NOT_A_REGISTERED_CODE", 12: 2})),
     ("kind-0", "UnknownKind", rec({2: 0})),
-    ("kind-3", "UnknownKind", rec({2: 3})),
+    ("kind-4", "UnknownKind", rec({2: 4})),
     ("state-0", "Rule", rec({3: 0})),
     ("state-8", "Rule", rec({3: 8})),
     ("origin-0", "Rule", rec({6: 0})),

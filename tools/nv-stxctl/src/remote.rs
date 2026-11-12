@@ -60,9 +60,10 @@
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
-//! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> --idempotency-key <k>` and
-//!   `accounts disable <principal_id> --idempotency-key <k>` (S0.7 WP-M0-07 task 7): the node's local accounts
-//!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv;
+//! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> [--idempotency-key <k>]` and
+//!   `accounts disable <principal_id> [--idempotency-key <k>]` (S0.7 WP-M0-07 task 7): the node's local accounts
+//!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv. Without
+//!   `--idempotency-key` a key is generated (WP-D1-14 task 3), and a failure ends with the key and its replay command;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only);
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
@@ -98,6 +99,11 @@
 //!   `HOSTABLE_PROVIDERS` entry. As for `trust update` (SEAM-17 §3.24.1), the key is the one given, else one from the
 //!   OS CSPRNG ([`idem`]); every failure after the request was built ends with one stderr line naming the key and the
 //!   replay command. The 202 names the operation to follow with `operations show <op_id> --wait`.
+//! - `service-upgrades plan <sha256:…> [--idempotency-key <key>]` and `service-upgrades start <upgrade_id>
+//!   [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades` with the body
+//!   `{"artifact_kind":"native-dependency","staged_artifact_digest":…}` (the only kind the route serves), and `POST
+//!   /v1/system/service-upgrades/{upgrade_id}/start` with no body. The key is handled as for `plugins install`; the
+//!   upgrade's state is read with `api get /v1/system/service-upgrades/<upgrade_id>`.
 //! - `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26; WP-D1-14):
 //!   `PUT /v1/system/trust`. Per SEAM-17 §3.24.1 it sends the key given (checked by the §3.14 validator), else one the
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
@@ -155,7 +161,10 @@ use nv_stx_mgmt_api::reservations::{NodeReservationsView, reservations_path};
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
-use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId, PrincipalId};
+use nv_stx_types::id::{
+    BucketId, ConsoleBindingId, NamespaceId, NodeId, OperationId, PackageUploadId, PrincipalId,
+    TenantId,
+};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -192,10 +201,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      accounts list\n          \
-     accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
-     accounts disable <principal_id> --idempotency-key <key>\n          \
+     accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent)\n          \
+     accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
+     index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -206,6 +216,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
+     service-upgrades plan <sha256:…> [--idempotency-key <key>]   (a staged native-dependency; key generated when absent)\n          \
+     service-upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      console bindings show <binding_id>\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      console devices show <node_id>   (--authority console)\n          \
@@ -296,6 +308,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("accounts disable", "system.accounts.disable"),
     ("me show", "me.get"),
     ("search", "search.query"),
+    ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -326,6 +339,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.plugin_packages.uploads.delete",
     ),
     ("plugins install", "system.plugin_installations.create"),
+    ("service-upgrades plan", "system.service_upgrades.create"),
+    ("service-upgrades start", "system.service_upgrades.start"),
     ("console bindings show", "system.console_bindings.get"),
     ("login", "auth.sessions.create"),
     ("logout", "auth.sessions.delete_current"),
@@ -372,6 +387,22 @@ pub(crate) enum Command {
         instance: String,
         /// The generation the caller expects current (default 0).
         expected_generation: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `service-upgrades plan <sha256:…> [--idempotency-key <key>]` (S2.2 task 7b): `POST /v1/system/service-upgrades`
+    /// for a staged native dependency.
+    ServiceUpgradePlan {
+        /// The staged artifact, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `service-upgrades start <upgrade_id> [--idempotency-key <key>]` (S2.2 task 7b): `POST
+    /// /v1/system/service-upgrades/{upgrade_id}/start`, no body.
+    ServiceUpgradeStart {
+        /// The canonical `op_…` text.
+        upgrade_id: String,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
@@ -481,10 +512,15 @@ pub(crate) enum Command {
         login: String,
         roles: Vec<String>,
         password_file: PathBuf,
-        key: String,
+        /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
+        key: Option<String>,
     },
     /// `accounts disable <principal_id>` (S0.7 WP-M0-07 task 7): `POST /v1/system/accounts/{principal_id}/disable`.
-    AccountDisable { principal: String, key: String },
+    AccountDisable {
+        principal: String,
+        /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
+        key: Option<String>,
+    },
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
@@ -494,6 +530,15 @@ pub(crate) enum Command {
     /// size index, hits in (size, key) order, never with `--content-type`): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
     /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
+    /// `index list --tenant <id> --namespace <id> --bucket-id <id>` (S4.2 g; ADMIN `GET B/metadata-indexes`):
+    /// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, each a checked SEAM-02
+    /// ID text, so no argument can reshape the target. The table is FIELD STATE GENERATION REQUIRED WATERMARK-TS
+    /// FRONTIER.
+    IndexList {
+        tenant: String,
+        namespace: String,
+        bucket_id: String,
+    },
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
     /// `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26): `PUT
@@ -1163,6 +1208,13 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::MeShow => Some(ME_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
+        Command::IndexList {
+            tenant,
+            namespace,
+            bucket_id,
+        } => Some(nv_stx_mgmt_api::indexes::indexes_target(
+            namespace, bucket_id, tenant,
+        )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -1179,6 +1231,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
         | Command::Install { .. }
+        | Command::ServiceUpgradePlan { .. }
+        | Command::ServiceUpgradeStart { .. }
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ObservabilityValidate { .. }
@@ -1250,6 +1304,47 @@ fn columns<const N: usize>(header: [String; N], rows: impl Iterator<Item = [Stri
     s
 }
 
+/// The `index list` table: FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER, one row per index (`-` for no
+/// watermark); `None` when the body is not an index list, and the raw body is printed instead.
+pub(crate) fn index_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::indexes::IndexListView = serde_json::from_slice(body).ok()?;
+    let mut rows = vec![[
+        "FIELD".to_owned(),
+        "STATE".to_owned(),
+        "GENERATION".to_owned(),
+        "REQUIRED".to_owned(),
+        "WATERMARK-TS".to_owned(),
+        "FRONTIER".to_owned(),
+    ]];
+    for i in v.indexes {
+        let (ts, frontier) = i.watermark.map_or_else(
+            || ("-".to_owned(), "-".to_owned()),
+            |w| (w.snapshot_ts, w.frontier.join(",")),
+        );
+        rows.push([
+            i.field,
+            i.state.as_str().to_owned(),
+            i.definition_generation,
+            i.required.to_string(),
+            ts,
+            frontier,
+        ]);
+    }
+    let mut w = [0usize; 6];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// One remote command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Remote {
@@ -1265,7 +1360,7 @@ pub(crate) struct Remote {
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
-    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only: how long [`wait_operation`] polls for a terminal state.
+    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only (the console's `console deploy` takes it too): how long [`wait_operation`] polls for a terminal state.
     pub(crate) wait: Option<Duration>,
 }
 
@@ -1284,7 +1379,7 @@ pub(crate) fn is_wait_flag(a: &str) -> bool {
 ///
 /// # Errors
 /// A usage message.
-fn wait_limit(a: &str) -> Result<Duration, String> {
+pub(crate) fn wait_limit(a: &str) -> Result<Duration, String> {
     let Some(n) = a.strip_prefix("--wait=") else {
         return Ok(WAIT_DEFAULT);
     };
@@ -1428,6 +1523,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D1-14: `operations show`'s `--wait[=<seconds>]`, one token
     let mut wait_flag = None;
     let mut content_type = None;
+    // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
+    let mut bucket_id = None;
     // S4.2 h: `search`'s size range
     let (mut size_min, mut size_max) = (None, None);
     // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
@@ -1500,6 +1597,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--tenant" => &mut tenant,
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
+            "--bucket-id" => &mut bucket_id,
             "--prefix" => &mut prefix,
             "--login" => &mut login,
             "--roles" => &mut roles,
@@ -1543,10 +1641,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
     // S4.22 S1: `system observability apply` takes all three
     let apply = matches!(words.as_slice(), ["system", "observability", "apply"]);
+    // S2.2 task 7b: both service-upgrade verbs take the key
     let keyed_verb = installing
         || matches!(
             words.as_slice(),
-            ["accounts", "create"] | ["accounts", "disable", _]
+            ["accounts", "create"]
+                | ["accounts", "disable", _]
+                | ["service-upgrades", "plan" | "start", _]
         );
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
@@ -1555,7 +1656,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--if-match belongs to `trust update` and `system observability apply` only, --file to those and \
              `system observability validate`, and --idempotency-key to `trust update`, `system observability apply`, \
-             `plugins install`, `accounts create` and `accounts disable`"
+             `plugins install`, `service-upgrades plan|start`, `accounts create` and `accounts disable`"
                 .to_owned(),
         );
     }
@@ -1574,15 +1675,6 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if !matches!(words.as_slice(), ["accounts", "create"]) && (login, roles) != (None, None) {
         return Err("--login and --roles belong to `accounts create` only".to_owned());
     }
-    // S0.7 WP-M0-07 task 7: the account verbs require the key (the same validator)
-    let account_key = |k: &str| {
-        nv_stx_mgmt_api::package::idempotency(k)
-            .map(|_| k.to_owned())
-            .map_err(|_| {
-                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
-                    .to_owned()
-            })
-    };
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
@@ -1743,17 +1835,32 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 size,
             })
         }
+        (["index", "list"], None) => {
+            // no route lists a namespace's buckets yet, so the bucket is named by its ID, never resolved here
+            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket_id) else {
+                return Err("index list needs --tenant, --namespace and --bucket-id".to_owned());
+            };
+            // each value goes into the request target: only checked text, never percent-encoded
+            TenantId::parse_text(t)
+                .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            BucketId::parse_text(b)
+                .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
+            Command::IndexList {
+                tenant: t.to_owned(),
+                namespace: n.to_owned(),
+                bucket_id: b.to_owned(),
+            }
+        }
         (["system", "metrics"], None) => Command::SystemMetrics,
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["config", "export"], None) => Command::ConfigExport,
         (["accounts", "list"], None) => Command::AccountsList,
         (["accounts", "create"], None) => {
-            let (Some(l), Some(r), Some(f), Some(k)) = (login, roles, password_file, key) else {
-                return Err(
-                    "accounts create needs --login, --roles, --password-file and --idempotency-key"
-                        .to_owned(),
-                );
+            let (Some(l), Some(r), Some(f)) = (login, roles, password_file) else {
+                return Err("accounts create needs --login, --roles and --password-file".to_owned());
             };
             // the node decides which roles are grantable; the CLI only splits the list
             let roles: Vec<String> = r.split(',').map(str::to_owned).collect();
@@ -1764,18 +1871,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 login: l.to_owned(),
                 roles,
                 password_file: PathBuf::from(f),
-                key: account_key(k)?,
+                key: valid_key(key)?,
             }
         }
-        (["accounts", "disable", id], None) => {
-            let Some(k) = key else {
-                return Err("accounts disable needs --idempotency-key".to_owned());
-            };
-            Command::AccountDisable {
-                principal: principal_id(id)?,
-                key: account_key(k)?,
-            }
-        }
+        (["accounts", "disable", id], None) => Command::AccountDisable {
+            principal: principal_id(id)?,
+            key: valid_key(key)?,
+        },
         (["me", "show"], None) => Command::MeShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
@@ -1833,6 +1935,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key,
             }
         }
+        // S2.2 task 7b: the native-dependency service upgrade
+        (["service-upgrades", "plan", artifact], None) => Command::ServiceUpgradePlan {
+            artifact: nv_stx_types::ArtifactDigest::from_str(artifact)
+                .map_err(|_| {
+                    format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                })?
+                .to_string(),
+            key: valid_key(key)?,
+        },
+        (["service-upgrades", "start", id], None) => Command::ServiceUpgradeStart {
+            upgrade_id: op_id(id)?,
+            key: valid_key(key)?,
+        },
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
@@ -1889,10 +2004,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `system observability apply --file <sinks.json> [--if-match <generation>]`, \
                  `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
                  `accounts list|create|disable`, \
-                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
+                 `index list --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
-                 `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]` and `console bindings show <binding_id>`"
+                 `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
+                 `service-upgrades plan <sha256:…>`, `service-upgrades start <upgrade_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
@@ -1916,9 +2033,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err("--last-event-id and --max-seconds belong to `events watch` only".to_owned());
     }
-    if (tenant.is_some()
-        || namespace.is_some()
-        || bucket.is_some()
+    if (tenant.is_some() || namespace.is_some())
+        && !matches!(command, Command::Search(_) | Command::IndexList { .. })
+    {
+        return Err("--tenant and --namespace belong to `search` and `index list` only".to_owned());
+    }
+    if (bucket.is_some()
         || prefix.is_some()
         || content_type.is_some()
         || size_min.is_some()
@@ -1928,9 +2048,12 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         && !matches!(command, Command::Search(_))
     {
         return Err(
-            "--tenant, --namespace, --bucket, --prefix, --content-type, --size-min, --size-max, --count and --facet belong to `search` only"
+            "--bucket, --prefix, --content-type, --size-min, --size-max, --count and --facet belong to `search` only"
                 .to_owned(),
         );
+    }
+    if bucket_id.is_some() && !matches!(command, Command::IndexList { .. }) {
+        return Err("--bucket-id belongs to `index list` only".to_owned());
     }
     if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
         return Err("--subject and --key-file belong to `login` only".to_owned());
@@ -2703,8 +2826,10 @@ pub(crate) fn run_paced(
             );
         }
         Command::KeyLogin { subject, key_file } => {
+            // the audience the node pins into the login, from the MK pin (never from the answer)
+            let audience = format!("{}{}", login::NODE_AUDIENCE_PREFIX, pin.node_id.to_text());
             let w = login::NodeWire { r, pin };
-            return login::run_key_login(&w, subject, key_file, owned, out, err);
+            return login::run_key_login(&w, &audience, subject, key_file, owned, out, err);
         }
         Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}
@@ -2858,6 +2983,14 @@ pub(crate) fn run_paced(
             password_file,
             key,
         } => {
+            // WP-D1-14 task 3: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
             let password = match load_password(password_file, owned) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2873,10 +3006,21 @@ pub(crate) fn run_paced(
                 Ok(b) => b,
                 Err(_) => return EXIT_INTERNAL,
             };
-            (client.account_create_head(key, payload.len()), true)
+            replay = Some(account_create_replay_line(&key, login, roles));
+            (client.account_create_head(&key, payload.len()), true)
         }
         Command::AccountDisable { principal, key } => {
-            (client.account_disable(principal, key), true)
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... accounts disable {principal} --idempotency-key {key})"
+            ));
+            (client.account_disable(principal, &key), true)
         }
         // S4.2 c: the search body is the request's JSON
         Command::Search(q) => {
@@ -2930,6 +3074,37 @@ pub(crate) fn run_paced(
                 *expected_generation,
             ));
             (client.install_head(&key, payload.len()), true)
+        }
+        // S2.2 task 7b: the plan's body names the one served kind; the start has none
+        Command::ServiceUpgradePlan { artifact, key } => {
+            payload = match service_upgrade_plan_body(artifact) {
+                Some(b) => b,
+                None => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades plan {artifact} --idempotency-key {key})"
+            ));
+            (client.service_upgrade_plan_head(&key, payload.len()), true)
+        }
+        Command::ServiceUpgradeStart { upgrade_id, key } => {
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... service-upgrades start {upgrade_id} --idempotency-key {key})"
+            ));
+            (client.service_upgrade_start(upgrade_id, &key), true)
         }
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
@@ -2990,6 +3165,7 @@ pub(crate) fn run_paced(
                     Command::AccountsList => accounts_table(&body),
                     Command::MeShow => me_table(&body),
                     Command::Search(_) => search_table(&body),
+                    Command::IndexList { .. } => index_table(&body),
                     _ => None,
                 })
                 .flatten();
@@ -3101,6 +3277,15 @@ pub(crate) fn install_body(
     .ok()
 }
 
+/// The `service-upgrades plan` body (S2.2 task 7b): a `ServiceUpgradePlanRequest` for a staged native dependency.
+pub(crate) fn service_upgrade_plan_body(artifact: &str) -> Option<Vec<u8>> {
+    serde_json::to_vec(&serde_json::json!({
+        "artifact_kind": "native-dependency",
+        "staged_artifact_digest": artifact,
+    }))
+    .ok()
+}
+
 /// The stderr line a failed `plugins install` ends with: the key and the command that replays it (SEAM-20 §3.26).
 pub(crate) fn install_replay_line(
     key: &str,
@@ -3111,6 +3296,16 @@ pub(crate) fn install_replay_line(
     format!(
         "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
          --expected-generation {expected_generation} --idempotency-key {key})"
+    )
+}
+
+/// The stderr line a failed `accounts create` ends with (WP-D1-14 task 3): the key and the command that replays it. A
+/// fixed form: the password file's path is never echoed, and the password never leaves its file.
+pub(crate) fn account_create_replay_line(key: &str, login: &str, roles: &[String]) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... accounts create --login {login} --roles {} \
+         --password-file <same file> --idempotency-key {key})",
+        roles.join(",")
     )
 }
 

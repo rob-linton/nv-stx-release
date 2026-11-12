@@ -19,9 +19,14 @@
 //! `StateStore` given by `set_state_store`; without one they answer `EXT_UNSUPPORTED`) and 0x000A `emit_metric` (slice
 //! 7, against the binding's approved set given by `set_metrics`; without one it answers `EXT_UNSUPPORTED`; a name
 //! outside the set is a counted denial) are implemented; an allowed
-//! method without an implementation answers `EXT_UNSUPPORTED`, never a fake success. The invocation's deadline keeps
-//! running through its host calls. A `HOST_RESULT` that would not fit the worker's `max_control_body` answers
-//! `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
+//! method without an implementation answers `EXT_UNSUPPORTED`, never a fake success. S3.2 adds 0x0002 `describe`
+//! (`metadata.read`): an `object.pre-publish` or `object.committed` invocation whose allowlist holds it gets one Source
+//! handle (a `HandleRef` bound to this session and invocation, `broker::handles`) for the object it is invoked on, and
+//! `describe` answers that object's metadata for that handle only; any other handle is `EXT_HANDLE_INVALID`. 0x0001
+//! `read_range` (`source.read`, which only a source-read hook such as `object.committed` keeps) reads that object's
+//! bytes sequentially from the host's `set_source_bytes`, as a `HOST_RESULT` then `DATA` on the call's stream. The
+//! invocation's deadline keeps running through its host calls. A `HOST_RESULT` that would not fit the worker's
+//! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
 //!
 //! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
 //! `notify` refuse any other value before anything is sent.
@@ -41,6 +46,7 @@
 
 use std::io;
 use std::os::unix::net::UnixDatagram;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::capability::CapabilitySet;
@@ -58,6 +64,7 @@ use super::hello::{Agreed, BrokerOffer, ConfigRefusal, HelloOffer, HelloRefusal,
 use super::proto;
 use super::recv::{self, ReadError};
 use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
+use crate::broker::handles::{self, Handle, HandleKind, HandleTable, SourceBytes};
 use crate::broker::metrics::{
     DeclaredMetrics, METRIC_CALLS_PER_INVOCATION, METRIC_MAX_ARGS, METRIC_TARGET, MetricRate,
 };
@@ -68,6 +75,8 @@ use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_c
 pub const DEFAULT_MAX_CONTROL_BODY: u32 = 64 * 1024;
 /// Deadline for the worker's `HELLO` (§3.12.3 step 1).
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(2);
+/// How long the best-effort `CANCEL` after a timed-out invocation may wait for room in the worker's socket.
+const CANCEL_SEND_BOUND: Duration = Duration::from_millis(50);
 
 /// A message-oriented, connected socket: one frame per message, with the sender's kernel-attached credentials.
 pub trait Transport {
@@ -77,6 +86,12 @@ pub trait Transport {
     fn recv_msg(&self, buf: &mut [u8]) -> io::Result<(usize, Option<PeerCreds>)>;
     /// Bounds the next receive (`None`: block).
     fn set_recv_timeout(&self, d: Option<Duration>) -> io::Result<()>;
+    /// Bounds the next send (`None`: block). A send that cannot complete in time fails with `WouldBlock` or
+    /// `TimedOut`. The default does nothing, for in-memory transports whose sends never block.
+    fn set_send_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        let _ = d;
+        Ok(())
+    }
     /// Makes the kernel attach the sender's credentials to every received message (`SO_PASSCRED`).
     fn enable_passcred(&self) -> io::Result<()>;
 }
@@ -97,6 +112,10 @@ impl Transport for UnixDatagram {
 
     fn set_recv_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.set_read_timeout(d)
+    }
+
+    fn set_send_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.set_write_timeout(d)
     }
 
     fn enable_passcred(&self) -> io::Result<()> {
@@ -164,7 +183,28 @@ pub struct BrokerSession<T: Transport> {
     metric_calls: u32,
     /// The session's (one binding's) rate bound on emitted metric events, and the counts the next event carries.
     metric_rate: MetricRate,
+    /// This session's handle table (SEAM-16 §3.14.3; S3.2: the Source handle `describe` takes).
+    handles: HandleTable,
+    /// This session's tag in every `HandleRef` it issues: unique per session in this process, so a handle of another
+    /// session never resolves here.
+    session_tag: u64,
+    /// Exchanges started so far; the current one is the handle table's invocation number.
+    exchanges: u64,
+    /// `describe` calls in the invocation in flight (S3.2).
+    describe_calls: u32,
+    /// Where `read_range` reads object bytes (S3.2); `None`: it answers `EXT_UNSUPPORTED`.
+    source_bytes: Option<Box<dyn SourceBytes>>,
+    /// `read_range` calls in the invocation in flight.
+    read_calls: u32,
+    /// The bytes the invocation in flight has read of its object: the only offset its next `read_range` may name.
+    read_offset: u64,
+    /// The deadline of the invocation in flight, which bounds every send of it (`None`: between invocations). A worker
+    /// that stops reading fills its socket; the broker's send then fails at this deadline instead of blocking.
+    send_until: Option<Instant>,
 }
+
+/// The next session's `HandleRef` tag (never 0).
+static SESSION_TAGS: AtomicU64 = AtomicU64::new(1);
 
 /// Where an exchange's host-call allowlist comes from.
 #[derive(Clone, Debug)]
@@ -215,16 +255,41 @@ struct InFlight {
     binding_set_generation: u64,
     /// The methods this invocation's host calls may use, computed when it started.
     allow: Allowlist,
+    /// The handle table's number for this invocation.
+    invocation: u64,
+    /// S3.2: the Source handle issued for the object this hook is invoked on, and that object's metadata: the only
+    /// object `describe` can answer for.
+    source: Option<(Handle, proto::PermittedMetadata)>,
 }
 
 /// How a host call that passed the stream and invocation checks is answered.
 enum Answer {
     /// `HOST_RESULT` with this outcome: `Ok` is its value, `Err` its status.
     Reply(Result<Vec<u8>, ExtError>),
+    /// `read_range`'s answer: `Ok` is its value, then these bytes as `DATA` on the call's stream; `Err` its status alone.
+    ReplyData(Result<(Vec<u8>, Vec<u8>), ExtError>),
     /// `HOST_RESULT` with this status, then the session ends (the third denial).
     Terminate(ExtError),
 }
 
+/// Host method 0x0001 `read_range` (SEAM-16 §3.12.4; S3.2).
+const METHOD_READ_RANGE: u16 = 0x0001;
+/// The most bytes `read_range`'s args may have, checked before they are read.
+const READ_MAX_ARGS: usize = 64;
+/// The most bytes one `read_range` may ask for (§3.12.4: `len ≤ max_data_frame`, 1 MiB).
+pub const READ_MAX_LEN: u32 = HARD_MAX_BODY;
+/// The most `read_range` calls served per invocation.
+pub const READ_CALLS_PER_INVOCATION: u32 = 4096;
+/// Host method 0x0002 `describe` (SEAM-16 §3.12.4; S3.2).
+const METHOD_DESCRIBE: u16 = 0x0002;
+/// The most bytes `describe`'s args may have, checked before they are read (a 17-byte `HandleRef` and its tag).
+const DESCRIBE_MAX_ARGS: usize = 64;
+/// The most bytes `describe`'s value may have (§3.12.4: ≤ 8 KiB).
+pub const DESCRIBE_MAX_VALUE: usize = 8 * 1024;
+/// The most `describe` calls served per invocation.
+pub const DESCRIBE_CALLS_PER_INVOCATION: u32 = 64;
+/// Handle-table slots per session: one invocation is in flight at a time, and it holds at most one Source handle.
+const HANDLE_SLOTS: usize = 16;
 /// Host method 0x000B `log` (SEAM-16 §3.12.4).
 const METHOD_LOG: u16 = 0x000B;
 /// Host method 0x0006 `state_get` (SEAM-16 §3.12.4).
@@ -295,6 +360,14 @@ impl<T: Transport> BrokerSession<T> {
             metrics: None,
             metric_calls: 0,
             metric_rate: MetricRate::default(),
+            handles: HandleTable::new(HANDLE_SLOTS),
+            session_tag: SESSION_TAGS.fetch_add(1, Ordering::Relaxed),
+            exchanges: 0,
+            describe_calls: 0,
+            source_bytes: None,
+            read_calls: 0,
+            read_offset: 0,
+            send_until: None,
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -395,6 +468,13 @@ impl<T: Transport> BrokerSession<T> {
     /// capability `state.private` is checked first either way.
     pub fn set_state_store(&mut self, store: Box<dyn StateStore>) {
         self.state = Some(store);
+    }
+
+    /// Sets where `read_range` (S3.2) reads object bytes: the host's view of the objects it grants Source handles for.
+    /// It is asked only for the object the invocation's own handle names, within its length. Without it `read_range`
+    /// answers `EXT_UNSUPPORTED`, never a fake read; the capability `source.read` and the handle are checked first.
+    pub fn set_source_bytes(&mut self, source: Box<dyn SourceBytes>) {
+        self.source_bytes = Some(source);
     }
 
     /// Sets the codes the worker's package declares in its manifest `errors[]` (SEAM-16 §3.4.2, checked by V12 when the
@@ -580,8 +660,28 @@ impl<T: Transport> BrokerSession<T> {
     fn exchange<O>(
         &mut self,
         invoked: Invoked,
-        mut context: proto::InvocationContext,
+        context: proto::InvocationContext,
         input: proto::hook_input::Input,
+        window: Option<(proto::StreamWindow, &[u8])>,
+        deadline: Duration,
+        map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8], &[String]) -> Result<O, ExtError>,
+    ) -> Result<O, ExtError> {
+        self.exchanges = self.exchanges.saturating_add(1);
+        let invocation = self.exchanges;
+        let r = self.exchange_in(invocation, invoked, context, input, window, deadline, map);
+        self.send_until = None;
+        // SEAM-16 INV-EXT-32: an invocation's handles are revoked when it ends, however it ends (§3.14.3)
+        self.handles.end_invocation(invocation);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_in<O>(
+        &mut self,
+        invocation: u64,
+        invoked: Invoked,
+        mut context: proto::InvocationContext,
+        mut input: proto::hook_input::Input,
         window: Option<(proto::StreamWindow, &[u8])>,
         deadline: Duration,
         map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8], &[String]) -> Result<O, ExtError>,
@@ -603,32 +703,57 @@ impl<T: Transport> BrokerSession<T> {
         context.hook = u32::from(invoked.code());
         context.deadline_ms = u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX);
         // SEAM-16 INV-EXT-47: a configuration callback has no host handle, so it has nothing a host call could act for
-        let inflight = match invoked {
+        let mut inflight = match invoked {
             Invoked::Hook(hook) => Some(InFlight {
                 hook,
                 invocation_id: context.invocation_id.clone(),
                 binding_set_generation: context.binding_set_generation,
                 allow: self.host_policy.for_hook(hook),
+                invocation,
+                source: None,
             }),
             Invoked::Callback(_) => None,
         };
+        // S3.2: the Source handle of the object the hook is invoked on, only when the invocation may call `describe`;
+        // a handle the caller put in the input is never forwarded
+        if let Some(granted) = source_of(&mut input) {
+            *granted.0 = Vec::new();
+            if let Some(inv) = inflight
+                .as_mut()
+                .filter(|i| i.allow.allows(METHOD_DESCRIBE) || i.allow.allows(METHOD_READ_RANGE))
+            {
+                let now = Instant::now();
+                let h = self
+                    .handles
+                    .issue(HandleKind::Source, invocation, now + deadline, now)?;
+                *granted.0 = handles::handle_ref(h, self.session_tag).to_vec();
+                inv.source = Some((h, granted.1));
+            }
+        }
         self.host_logs = 0;
         self.state_calls = 0;
         self.metric_calls = 0;
+        self.describe_calls = 0;
+        self.read_calls = 0;
+        self.read_offset = 0;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
             extensions: Default::default(),
         };
-        if self
-            .send(FrameType::Invoke, stream, &inv.encode_to_vec())
-            .is_err()
-            || window.is_some_and(|(w, bytes)| self.send_window(stream, &w, bytes).is_err())
-        {
-            self.closed = true;
-            return Err(ExtError::WorkerCrashed);
-        }
+        // the invocation's deadline bounds its sends as well as its receives: an untrusted worker that stops reading
+        // never holds this thread past it
         let until = Instant::now() + deadline;
+        self.send_until = Some(until);
+        let sent = self
+            .send(FrameType::Invoke, stream, &inv.encode_to_vec())
+            .and_then(|()| match window {
+                Some((w, bytes)) => self.send_window(stream, &w, bytes),
+                None => Ok(()),
+            });
+        if let Err(e) = sent {
+            return Err(self.send_failed(e));
+        }
         loop {
             let (h, n) = match self.recv_until(until) {
                 Ok(Recv::Frame(h, n)) => (h, n),
@@ -757,6 +882,28 @@ impl<T: Transport> BrokerSession<T> {
                     // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched
                     Ok(m) => Ok(match self.gate.check(&inv.allow, m, None) {
                         // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
+                        CallDecision::Allow if m == METHOD_READ_RANGE => {
+                            Answer::ReplyData(host_read_range(
+                                c.args,
+                                inv,
+                                &self.handles,
+                                self.session_tag,
+                                &mut self.read_calls,
+                                &mut self.read_offset,
+                                self.source_bytes.as_deref(),
+                                Instant::now(),
+                            ))
+                        }
+                        CallDecision::Allow if m == METHOD_DESCRIBE => {
+                            Answer::Reply(host_describe(
+                                c.args,
+                                inv,
+                                &self.handles,
+                                self.session_tag,
+                                &mut self.describe_calls,
+                                Instant::now(),
+                            ))
+                        }
                         CallDecision::Allow if m == METHOD_EMIT_METRIC => host_emit_metric(
                             c.args,
                             self.metrics.as_ref(),
@@ -784,12 +931,22 @@ impl<T: Transport> BrokerSession<T> {
                 self.violation(why);
                 Err(ExtError::WorkerCrashed)
             }
-            Ok(Answer::Reply(r)) => {
-                if self.host_result(h.stream_id, r).is_err() {
-                    self.closed = true;
-                    return Err(ExtError::WorkerCrashed);
+            Ok(Answer::Reply(r)) => match self.host_result(h.stream_id, r) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(self.send_failed(e)),
+            },
+            // S3.2 read_range: the value, then the bytes as DATA on the call's stream (a refusal sends no DATA)
+            Ok(Answer::ReplyData(r)) => {
+                let sent = match r {
+                    Ok((value, bytes)) => self
+                        .host_result(h.stream_id, Ok(value))
+                        .and_then(|()| self.send_data(h.stream_id, &bytes)),
+                    Err(e) => self.host_result(h.stream_id, Err(e)),
+                };
+                match sent {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(self.send_failed(e)),
                 }
-                Ok(())
             }
             Ok(Answer::Terminate(e)) => {
                 // §3.12.4: the third call outside the allowlist in one session terminates the worker; the gate
@@ -840,7 +997,8 @@ impl<T: Transport> BrokerSession<T> {
             extensions: Default::default(),
         };
         // Best effort: the session closes after a timeout whether or not the worker hears it. CANCEL travels on
-        // the stream it cancels (§3.12.2).
+        // the stream it cancels (§3.12.2). It is sent past the invocation's deadline, so it has its own short bound.
+        self.send_until = Some(Instant::now() + CANCEL_SEND_BOUND);
         let _ = self.send(FrameType::Cancel, stream, &c.encode_to_vec());
     }
 
@@ -914,6 +1072,12 @@ impl<T: Transport> BrokerSession<T> {
         bytes: &[u8],
     ) -> Result<(), io::ErrorKind> {
         self.send(FrameType::InvokeEvent, stream, &w.encode_to_vec())?;
+        self.send_data(stream, bytes)
+    }
+
+    /// `bytes` as `DATA` frames on `stream`, each at most `max_control_body`, `END_STREAM` on the last (one empty frame
+    /// for no bytes).
+    fn send_data(&self, stream: u64, bytes: &[u8]) -> Result<(), io::ErrorKind> {
         let chunk = usize::try_from(self.max_body.max(1)).unwrap_or(usize::MAX);
         let mut parts = bytes.chunks(chunk).peekable();
         if parts.peek().is_none() {
@@ -953,7 +1117,33 @@ impl<T: Transport> BrokerSession<T> {
             body_len,
         }));
         msg.extend_from_slice(body);
+        // during an invocation each send gets what is left of its deadline (re-armed per frame, so a worker that drains
+        // slowly cannot stretch a multi-frame send past it); between invocations sends are not bounded here
+        if let Some(until) = self.send_until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut);
+            }
+            self.t
+                .set_send_timeout(Some(left.max(Duration::from_millis(1))))
+                .map_err(|e| e.kind())?;
+        }
         self.t.send_msg(&msg).map_err(|e| e.kind())
+    }
+
+    /// A send of the invocation in flight failed: the session ends. One that ran out of the invocation's deadline (the
+    /// worker stopped reading) is `EXT_HOOK_TIMEOUT`, as a late answer is; any other failure is `EXT_WORKER_CRASHED`.
+    /// Either way the gate fails closed and the worker is replaced (SEAM-16 INV-EXT-18).
+    fn send_failed(&mut self, e: io::ErrorKind) -> ExtError {
+        self.closed = true;
+        if matches!(e, io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+            tracing::warn!(
+                "nvwk/1: a send to the worker ran out of the invocation's deadline (the worker stopped reading); the session ends"
+            );
+            ExtError::HookTimeout
+        } else {
+            ExtError::WorkerCrashed
+        }
     }
 
     fn session_error(&mut self, status: &str, detail: &str) {
@@ -1028,6 +1218,137 @@ fn read_checked<V>(
 /// 0.23 refuses an all-zero ID the same way for `nvpv/1`).
 fn correlation_ok(c: &[u8]) -> bool {
     c.is_empty() || (c.len() == CORRELATION_LEN && c.iter().any(|b| *b != 0))
+}
+
+/// The handle field of an input that names one object (`object.pre-publish`'s candidate, `object.committed`'s object),
+/// and that object's metadata as `describe` answers it (S3.2).
+fn source_of(
+    input: &mut proto::hook_input::Input,
+) -> Option<(&mut Vec<u8>, proto::PermittedMetadata)> {
+    let (handle, bucket, key, size, content_type, user_metadata) = match input {
+        proto::hook_input::Input::Candidate(c) => (
+            &mut c.source_handle,
+            &c.bucket,
+            &c.key,
+            c.size,
+            &c.content_type,
+            &c.user_metadata,
+        ),
+        proto::hook_input::Input::Committed(c) => (
+            &mut c.source_handle,
+            &c.bucket,
+            &c.key,
+            c.size,
+            &c.content_type,
+            &c.user_metadata,
+        ),
+        _ => return None,
+    };
+    let meta = proto::PermittedMetadata {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        size,
+        content_type: content_type.clone(),
+        user_metadata: user_metadata.clone(),
+        extensions: Default::default(),
+    };
+    Some((handle, meta))
+}
+
+/// Host method 0x0001 `read_range` (S3.2): the next bytes of the object the invocation's Source handle was issued for,
+/// as the value (`ReadRangeValue`) and the bytes the `DATA` frames carry. Over [`READ_CALLS_PER_INVOCATION`] calls,
+/// args over [`READ_MAX_ARGS`] or that do not read or carry an unknown critical extension, or `len` over
+/// [`READ_MAX_LEN`]: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the invocation's own: `EXT_HANDLE_INVALID`. An offset
+/// other than the bytes already read: `EXT_CAPABILITY_DENIED` (random access is `source.range`, not offered). No host
+/// bytes: `EXT_UNSUPPORTED`. A host that answers other than the asked length: `EXT_DEPENDENCY_UNAVAILABLE`.
+#[allow(clippy::too_many_arguments)]
+fn host_read_range(
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    calls: &mut u32,
+    offset_read: &mut u64,
+    source: Option<&dyn SourceBytes>,
+    now: Instant,
+) -> Result<(Vec<u8>, Vec<u8>), ExtError> {
+    *calls = calls.saturating_add(1);
+    if *calls > READ_CALLS_PER_INVOCATION || args.len() > READ_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_read_range_args(args) {
+        Ok(a) if !a.unknown_critical && a.len <= READ_MAX_LEN => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-32: only the invocation's own handle reads, and only its object's bytes (§3.14.3); every other
+    // handle is refused before anything about the object is consulted
+    let h =
+        handles::parse_handle_ref(a.source_handle, session_tag).ok_or(ExtError::HandleInvalid)?;
+    table.resolve(h, HandleKind::Source, inv.invocation, now)?;
+    let object = match &inv.source {
+        Some((issued, meta)) if *issued == h => meta,
+        _ => return Err(ExtError::HandleInvalid),
+    };
+    // SEAM-16 INV-EXT-32: source.read is sequential; a random offset needs source.range, which is not offered
+    if a.offset != *offset_read {
+        return Err(ExtError::CapabilityDenied);
+    }
+    let source = source.ok_or(ExtError::Unsupported)?;
+    let left = object.size.saturating_sub(a.offset);
+    let len = u32::try_from(left.min(u64::from(a.len))).unwrap_or(a.len);
+    let bytes = if len == 0 {
+        Vec::new()
+    } else {
+        source.read(object, a.offset, len)?
+    };
+    if usize::try_from(len).ok() != Some(bytes.len()) {
+        return Err(ExtError::DependencyUnavailable);
+    }
+    *offset_read = offset_read.saturating_add(u64::from(len));
+    let value = proto::ReadRangeValue {
+        len,
+        eof: *offset_read >= object.size,
+        extensions: Default::default(),
+    };
+    Ok((value.encode_to_vec(), bytes))
+}
+
+/// Host method 0x0002 `describe` (S3.2): the metadata of the object the invocation's Source handle was issued for.
+/// Over [`DESCRIBE_CALLS_PER_INVOCATION`] calls, args over [`DESCRIBE_MAX_ARGS`], args that do not read or carry an
+/// unknown critical extension, or a value over [`DESCRIBE_MAX_VALUE`]: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but
+/// the one issued for this invocation in this session: `EXT_HANDLE_INVALID`, with no value.
+fn host_describe(
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    calls: &mut u32,
+    now: Instant,
+) -> Result<Vec<u8>, ExtError> {
+    *calls = calls.saturating_add(1);
+    if *calls > DESCRIBE_CALLS_PER_INVOCATION || args.len() > DESCRIBE_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_describe_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-32: a handle grants only its operation, scope and lifetime (§3.14.3): one issued by another
+    // session (another binding: another bucket or namespace), for an earlier invocation, or forged, never resolves,
+    // and the refusal carries nothing of any object
+    let h =
+        handles::parse_handle_ref(a.source_handle, session_tag).ok_or(ExtError::HandleInvalid)?;
+    table.resolve(h, HandleKind::Source, inv.invocation, now)?;
+    match &inv.source {
+        Some((issued, meta)) if *issued == h => {
+            let v = meta.encode_to_vec();
+            if v.len() > DESCRIBE_MAX_VALUE {
+                return Err(ExtError::WorkerResourceExceeded);
+            }
+            Ok(v)
+        }
+        _ => Err(ExtError::HandleInvalid),
+    }
 }
 
 /// Dispatches an allowed host call: `log` (slice 3), `state_get` and `state_compare_exchange` (slice 5). `Ok` is the
@@ -1416,6 +1737,8 @@ mod state_tests {
             invocation_id: vec![1],
             binding_set_generation: 1,
             allow: Allowlist::default(),
+            invocation: 1,
+            source: None,
         }
     }
 
@@ -1595,6 +1918,7 @@ mod metric_tests {
             }
             Answer::Reply(Err(e)) => Err((e, false)),
             Answer::Terminate(e) => Err((e, true)),
+            Answer::ReplyData(_) => panic!("emit_metric never answers with DATA"),
         }
     }
 

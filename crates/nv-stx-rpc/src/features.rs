@@ -61,11 +61,16 @@ impl Feature {
     /// storage without it would run the DELETE as a key DELETE (a marker, or a conflict), so the lb sends one only when
     /// it is negotiated.
     pub const EXEC_DELETE_VERSION: Feature = Feature(22);
+    /// (S4.6 Object Lock slice 2; SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026) The storage serves a
+    /// lock-enabled CreateBucket (`BucketTarget.object_lock_enabled`) and bucket ops 8/9 (`PUT_LOCK_CONFIG`,
+    /// `GET_LOCK_CONFIG`). A storage without it would refuse the field as unknown or create a plain bucket, so the lb
+    /// sends either only when it is negotiated, and answers 501 itself otherwise.
+    pub const EXEC_OBJECT_LOCK_CONFIG: Feature = Feature(23);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 24] = [
+    pub const ALL: [Feature; 25] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -89,6 +94,7 @@ impl Feature {
         Feature::EXEC_EARLY_WINDOWS,
         Feature::META_LIST_VERSIONS,
         Feature::EXEC_DELETE_VERSION,
+        Feature::EXEC_OBJECT_LOCK_CONFIG,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -128,6 +134,7 @@ impl Feature {
             20 => "exec.early-windows",
             21 => "meta.list-versions",
             22 => "exec.delete-version",
+            23 => "exec.object-lock-config",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -147,7 +154,7 @@ impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
     /// Every registered bit (bits 0-22 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_007F_FFFF);
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_00FF_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -311,7 +318,7 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 24);
+        assert_eq!(all.unregistered().bits().count(), 128 - 25);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
@@ -319,6 +326,7 @@ mod tests {
             || b == 19
             || b == 21
             || b == 22
+            || b == 23
             || b == 64));
         assert_eq!(
             FeatureSet::from_bits(1 << 30 | 1 << 127)

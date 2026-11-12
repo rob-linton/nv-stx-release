@@ -1,0 +1,533 @@
+//! S4.12 slice 1 (cargo feature `ec-provisional`): the degraded GET of an erasure-coded record.
+//!
+//! Planning reads, in the GET's one snapshot (SEAM-05 INV-IO-28), the StripeDescriptor `0x25` of every stripe a read
+//! record names and every member's RecordDirectory `0x22` entry, and checks them against each other; only then, and
+//! only with an injected [`ParityCoder`] of the descriptor's scheme, does a read carry its stripe. A healthy read is
+//! unchanged (the code is systematic). A read whose record fails (a store refusal, a CRC or window mismatch) or whose
+//! pool is not open here is rebuilt: any `k` other members are read whole under this GET's own kernel READ scopes, each
+//! checked against its descriptor CRC32C (written at PUT time from the bytes as written), the missing data fragments
+//! are reconstructed, each checked against its descriptor CRC32C, and the record goes out only through the sealed
+//! record verifier against its directory entry's `payload_crc32c` (SEAM-05 INV-IO-12). Fewer than `k` usable members is
+//! `IO_INTEGRITY_FAILURE` (HTTP 500 InternalError; its registered meaning is "failed its integrity check on every
+//! usable source; no bytes were released"), raised before any byte of the failed window; when the loss is known at open
+//! (pools not open on this node), before any byte of the GET. (A record read in S6.9 pieces may have released earlier
+//! pieces, each verified against its own table CRCs, before a later piece's read fails, as for a plain record.)
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, StoreScope};
+use nv_stx_format::crc32c::crc32c;
+use nv_stx_format::locator::decode_locator;
+use nv_stx_format::stripe::decode_stripe_descriptor;
+use nv_stx_kernel::resources::buffers::HostPool;
+use nv_stx_metadata::authority::{ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey};
+use nv_stx_metadata::records::record_directory::{
+    RecordDirectoryEntry, StripeDescriptorBody, StripeRef,
+};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomainId};
+
+use super::super::ec::ParityCoder;
+use super::super::engine::GetRequest;
+use super::{
+    GetError, Integrity, PlannedRead, Served, Unsupported, Window, expected_from_directory, fetch,
+    md, record_check, reported, verify_now,
+};
+
+/// One member of a stripe: how to read it and what it must be.
+struct Member {
+    req: ReadRequest,
+    /// The record's stored length (its descriptor span).
+    span: usize,
+    /// The descriptor's CRC32C of the fragment as written.
+    crc: u32,
+    allocation: [u8; 16],
+    pool: [u8; 16],
+}
+
+/// A stripe a GET reads, as its snapshot names it: its descriptor's shape and members, the coder, the members' READ
+/// scopes under this GET (set at open), and the data fragments once rebuilt (shared by every window of the stripe).
+pub(super) struct EcStripe {
+    stripe_id: EcGroupId,
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    k: u8,
+    m: u8,
+    fragment_length: usize,
+    members: Vec<Member>,
+    coder: Arc<dyn ParityCoder>,
+    scopes: OnceLock<Vec<Option<Arc<StoreScope>>>>,
+    rebuilt: Mutex<Option<Arc<Vec<Vec<u8>>>>>,
+}
+
+/// Why a stripe a record names is not used for this GET (logged at warn; the record is then read as a plain one).
+fn unusable(stripe: &[u8], why: &'static str) {
+    tracing::warn!(
+        stripe = ?stripe,
+        why,
+        "io.get: an erasure-coded record's stripe does not check out; it is read without its stripe"
+    );
+}
+
+/// The stripes one plan has read, so the records of one stripe share it.
+#[derive(Default)]
+pub(super) struct StripeCache(Vec<Arc<EcStripe>>);
+
+impl StripeCache {
+    /// The stripe `sref` names, for the record of `entry`, read once per plan from `snap`, and that record's member
+    /// index; `None` when the stripe does not check out (warned), so the record is read without it.
+    ///
+    /// # Errors
+    /// A metadata failure of the snapshot ([`md`]).
+    pub(super) async fn stripe_of<Sn: ReadSnapshot>(
+        &mut self,
+        snap: &mut Sn,
+        req: &GetRequest,
+        coder: &Arc<dyn ParityCoder>,
+        sref: &StripeRef,
+        entry: &RecordDirectoryEntry,
+    ) -> Result<Option<(Arc<EcStripe>, usize)>, GetError> {
+        let Ok(raw) = <[u8; 16]>::try_from(sref.stripe_id.as_slice()) else {
+            unusable(&sref.stripe_id, "stripe_id is not 16 bytes");
+            return Ok(None);
+        };
+        let index = usize::try_from(sref.member_index).map_err(|_| GetError::Internal)?;
+        let stripe = match self.0.iter().find(|s| *s.stripe_id.as_bytes() == raw) {
+            Some(s) => Some(Arc::clone(s)),
+            None => {
+                let s = read_stripe(snap, req, coder, raw).await?;
+                if let Some(s) = &s {
+                    self.0.push(Arc::clone(s));
+                }
+                s
+            }
+        };
+        let Some(stripe) = stripe else {
+            return Ok(None);
+        };
+        // the record is a data member of the stripe, at the index its entry names
+        let ok = index < usize::from(stripe.k)
+            && stripe.members.get(index).is_some_and(|m| {
+                m.req.record_id.as_bytes().as_slice() == entry.record_id.as_slice()
+            });
+        if !ok {
+            unusable(&raw, "the record is not the data member its entry names");
+            return Ok(None);
+        }
+        Ok(Some((stripe, index)))
+    }
+}
+
+/// Reads and cross-checks one stripe: its descriptor and every member's directory entry, in the GET's snapshot.
+async fn read_stripe<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    req: &GetRequest,
+    coder: &Arc<dyn ParityCoder>,
+    raw: [u8; 16],
+) -> Result<Option<Arc<EcStripe>>, GetError> {
+    let Ok(stripe_id) = EcGroupId::from_bytes(raw) else {
+        unusable(&raw, "stripe_id is not an EcGroupId");
+        return Ok(None);
+    };
+    let Some(body) = snap
+        .get::<StripeDescriptorBody>(&StripeDescriptorKey { stripe: stripe_id })
+        .await
+        .map_err(md)?
+    else {
+        unusable(&raw, "no StripeDescriptor row");
+        return Ok(None);
+    };
+    let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
+        unusable(&raw, "the descriptor does not decode");
+        return Ok(None);
+    };
+    if d.stripe_id != raw {
+        unusable(&raw, "the descriptor names another stripe");
+        return Ok(None);
+    }
+    if coder.scheme() != (d.coding_scheme, d.coding_matrix_version) {
+        unusable(&raw, "the injected coder computes another scheme");
+        return Ok(None);
+    }
+    let mut keys = Vec::with_capacity(d.members.len());
+    for m in &d.members {
+        let Ok(record) = RecordId::from_bytes(m.record_id) else {
+            unusable(&raw, "a member is not a RecordId");
+            return Ok(None);
+        };
+        keys.push(RecordDirectoryKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            record,
+        });
+    }
+    // SEAM-05 INV-IO-14: the members' entries are read under the request's own scope, in this GET's snapshot
+    let entries = snap
+        .get_many::<RecordDirectoryEntry>(&keys)
+        .await
+        .map_err(md)?;
+    if entries.len() != keys.len() {
+        return Err(GetError::Internal);
+    }
+    let mut members = Vec::with_capacity(keys.len());
+    for (i, ((m, f), (key, e))) in d
+        .members
+        .iter()
+        .zip(&d.fragments)
+        .zip(keys.iter().zip(entries))
+        .enumerate()
+    {
+        let Some(e) = e.map(|v| v.record) else {
+            unusable(&raw, "a member has no directory entry");
+            return Ok(None);
+        };
+        let names_it = e.stripe.as_ref().is_some_and(|s| {
+            s.stripe_id.as_slice() == raw.as_slice()
+                && usize::try_from(s.member_index).ok() == Some(i)
+        });
+        let Ok(expected) = expected_from_directory(&e) else {
+            unusable(&raw, "a member's directory entry is unusable");
+            return Ok(None);
+        };
+        let span = u64::from(m.span);
+        let placement = e.placements.first();
+        let locator = placement.and_then(|p| decode_locator(&p.locator).ok());
+        let security_domain = SecurityDomainId::from_bytes(expected.facts().security_domain).ok();
+        let (Some(locator), Some(security_domain), true) = (
+            locator,
+            security_domain,
+            names_it
+                && e.stored_length == span
+                && e.logical_length == span
+                && e.payload_crc32c == f.fragment_crc32c
+                && expected.facts().security_domain == d.security_domain_id,
+        ) else {
+            unusable(
+                &raw,
+                "a member's directory entry disagrees with the descriptor",
+            );
+            return Ok(None);
+        };
+        let (allocation, pool) = (locator.allocation_id, locator.pool_id);
+        members.push(Member {
+            req: ReadRequest {
+                record_id: key.record,
+                security_domain,
+                locator,
+                range: None,
+            },
+            span: usize::try_from(span).map_err(|_| GetError::Internal)?,
+            crc: f.fragment_crc32c,
+            allocation,
+            pool,
+        });
+    }
+    Ok(Some(Arc::new(EcStripe {
+        stripe_id,
+        tenant: d.tenant_id,
+        namespace: d.namespace_id,
+        k: d.k,
+        m: d.m,
+        fragment_length: usize::try_from(d.fragment_length).map_err(|_| GetError::Internal)?,
+        members,
+        coder: Arc::clone(coder),
+        scopes: OnceLock::new(),
+        rebuilt: Mutex::new(None),
+    })))
+}
+
+/// At open: each stripe's members under this GET's own kernel READ scopes (a member with none, or on a pool not open
+/// here, is unavailable), the descriptor's owner checked against the request, and a record whose pool is not open here
+/// refused before any byte when fewer than `k` other members are available.
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace, or one that cannot
+/// rebuild a record this GET must rebuild.
+pub(super) fn bind_stripes(
+    ctx: &RequestContext,
+    scopes: &[Arc<StoreScope>],
+    local_pools: &[[u8; 16]],
+    reads: &[PlannedRead],
+    degraded: &[bool],
+    generation: &InternalGenerationId,
+) -> Result<(), GetError> {
+    let own = ctx.scope();
+    for (r, lost) in reads.iter().zip(degraded) {
+        let Some((stripe, index)) = &r.ec else {
+            continue;
+        };
+        // SEAM-04 INV-PF-06: a stripe is one namespace's; another's is an isolation alarm, never read
+        if stripe.tenant != *own.tenant.as_bytes() || stripe.namespace != *own.namespace.as_bytes()
+        {
+            return Err(reported(
+                GetError::Integrity(Integrity::Stripe),
+                generation,
+                Some(
+                    &stripe
+                        .members
+                        .get(*index)
+                        .map_or([0; 16], |m| *m.req.record_id.as_bytes()),
+                ),
+            ));
+        }
+        let bound = stripe.scopes.get_or_init(|| {
+            stripe
+                .members
+                .iter()
+                .map(|m| {
+                    scopes
+                        .iter()
+                        .find(|s| *s.allocation.as_bytes() == m.allocation)
+                        .filter(|_| local_pools.is_empty() || local_pools.contains(&m.pool))
+                        .map(Arc::clone)
+                })
+                .collect()
+        });
+        if *lost {
+            let usable = bound
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| *i != *index && s.is_some())
+                .count();
+            if usable < usize::from(stripe.k) {
+                let missing: Vec<usize> = bound
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, s)| *i == *index || s.is_none())
+                    .map(|(i, _)| i)
+                    .collect();
+                tracing::warn!(
+                    stripe = ?stripe.stripe_id,
+                    missing = ?missing,
+                    k = stripe.k,
+                    m = stripe.m,
+                    "io.get: more members of an erasure-coded stripe are unavailable than it can lose; refused before any byte"
+                );
+                return Err(reported(
+                    GetError::Integrity(Integrity::Stripe),
+                    generation,
+                    Some(r.req.record_id.as_bytes()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a failed read of a stripe member is worth a rebuild: the store refused it or its bytes failed their check.
+fn recoverable(e: &GetError) -> bool {
+    matches!(
+        e,
+        GetError::Store(_) | GetError::Integrity(Integrity::Record(_) | Integrity::WindowMismatch)
+    )
+}
+
+/// The read of an erasure-coded record's window: the record's own read, as any record's; when that fails recoverably,
+/// or its pool is not open here, the record rebuilt from its stripe.
+pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
+    store: &S,
+    pool: &HostPool,
+    win: Window,
+) -> Result<Served, GetError> {
+    let Some((stripe, index)) = win.ec.clone() else {
+        return fetch(store, pool, win).await.and_then(verify_now);
+    };
+    if !win.degraded {
+        match fetch(store, pool, win.clone()).await.and_then(verify_now) {
+            Ok(s) => return Ok(s),
+            Err(e) if recoverable(&e) => tracing::warn!(
+                stripe = ?stripe.stripe_id,
+                member = index,
+                "io.get: an erasure-coded record's read failed; it is rebuilt from its stripe"
+            ),
+            Err(e) => return Err(e),
+        }
+    }
+    let data = stripe.data(store, index, &win.generation).await?;
+    let bytes = data.get(index).ok_or(GetError::Internal)?;
+    serve_rebuilt(pool, win, bytes)
+}
+
+impl EcStripe {
+    /// The stripe's `k` data fragments (unpadded): rebuilt once, from any `k` usable members other than `lost`, and
+    /// shared by every window of the stripe.
+    async fn data<S: EncodedStore>(
+        &self,
+        store: &S,
+        lost: usize,
+        generation: &InternalGenerationId,
+    ) -> Result<Arc<Vec<Vec<u8>>>, GetError> {
+        if let Some(d) = self.rebuilt.lock().map_err(|_| GetError::Internal)?.clone() {
+            return Ok(d);
+        }
+        let fail = |missing: &[usize]| {
+            tracing::warn!(
+                stripe = ?self.stripe_id,
+                missing = ?missing,
+                k = self.k,
+                m = self.m,
+                "io.get: an erasure-coded stripe has fewer than k usable members; nothing of the record is released"
+            );
+            reported(
+                GetError::Integrity(Integrity::Stripe),
+                generation,
+                self.members.get(lost).map(|m| m.req.record_id.as_bytes()),
+            )
+        };
+        let scopes = self.scopes.get().ok_or(GetError::Internal)?;
+        let (k, n) = (usize::from(self.k), self.members.len());
+        let mut frags: Vec<Option<Vec<u8>>> = vec![None; n];
+        let mut missing = vec![lost];
+        let mut have = 0usize;
+        for (i, (member, scope)) in self.members.iter().zip(scopes).enumerate() {
+            if have == k {
+                break;
+            }
+            if i == lost {
+                continue;
+            }
+            let Some(scope) = scope else {
+                missing.push(i);
+                continue;
+            };
+            match read_member(store, scope, member).await {
+                Some(mut b) => {
+                    // a data fragment is zero-padded to the fragment length for the computation (SEAM-04 §3.12)
+                    b.resize(self.fragment_length, 0);
+                    if let Some(slot) = frags.get_mut(i) {
+                        *slot = Some(b);
+                    }
+                    have = have.saturating_add(1);
+                }
+                None => missing.push(i),
+            }
+        }
+        if have < k {
+            return Err(fail(&missing));
+        }
+        let mut out = vec![vec![0u8; self.fragment_length]; k];
+        {
+            let slots: Vec<Option<&[u8]>> = frags.iter().map(|f| f.as_deref()).collect();
+            let mut outs: Vec<&mut [u8]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            // SEAM-16 INV-EXT-39: a coder refusal is an explicit failure, never guessed bytes
+            if self
+                .coder
+                .reconstruct_into(self.k, self.m, &slots, &mut outs)
+                .is_err()
+            {
+                return Err(fail(&missing));
+            }
+        }
+        // every rebuilt data fragment is checked against the CRC32C its PUT recorded from the bytes it wrote
+        for (frag, member) in out.iter_mut().zip(&self.members) {
+            frag.truncate(member.span);
+            if crc32c(frag) != member.crc {
+                return Err(fail(&missing));
+            }
+        }
+        // every reconstruction is visible: a warn with the stripe and the members it did without
+        tracing::warn!(
+            stripe = ?self.stripe_id,
+            missing = ?missing,
+            k = self.k,
+            m = self.m,
+            "io.get: an erasure-coded record rebuilt from its stripe"
+        );
+        let out = Arc::new(out);
+        *self.rebuilt.lock().map_err(|_| GetError::Internal)? = Some(Arc::clone(&out));
+        Ok(out)
+    }
+}
+
+/// One member read whole under its own scope, checked against its identity, span and descriptor CRC32C; `None`
+/// (logged) when it is unusable.
+async fn read_member<S: EncodedStore>(
+    store: &S,
+    scope: &StoreScope,
+    member: &Member,
+) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; member.span];
+    match store.read_record(scope, member.req, &mut buf).await {
+        Ok(rec) => {
+            if rec.header.record_id != *member.req.record_id.as_bytes()
+                || rec.payload.len() != member.span
+                || crc32c(rec.payload) != member.crc
+            {
+                tracing::warn!(
+                    record = ?member.req.record_id,
+                    "io.get: a stripe member failed its descriptor check; it is not used"
+                );
+                return None;
+            }
+            Some(rec.payload.to_vec())
+        }
+        Err(e) => {
+            tracing::warn!(
+                record = ?member.req.record_id,
+                store.code = %e.code(),
+                "io.get: a stripe member could not be read; it is not used"
+            );
+            None
+        }
+    }
+}
+
+/// A rebuilt record's window: the whole record into a lease of the window's own request, through the sealed record
+/// verifier against the directory's `payload_crc32c` (SEAM-05 INV-IO-12), then narrowed to the window's part.
+fn serve_rebuilt(pool: &HostPool, win: Window, bytes: &[u8]) -> Result<Served, GetError> {
+    if !win.live.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(GetError::Backpressure);
+    }
+    let stored = win.expected.facts().stored_length;
+    let report = |k: Integrity| {
+        reported(
+            GetError::Integrity(k),
+            &win.generation,
+            Some(&win.expected.facts().record_id),
+        )
+    };
+    if u64::try_from(bytes.len()).ok() != Some(stored) {
+        return Err(report(Integrity::Stripe));
+    }
+    // SEAM-09 INV-TR-01: the lease's owner scope is this window's request
+    let mut lease = match &win.slot {
+        Some((slots, index)) => slots
+            .grant_slot(*index, &win.ctx, win.exec)
+            .map_err(|_| GetError::Internal)?,
+        None => pool
+            .grant(&win.ctx, win.exec)
+            .map_err(|_| GetError::Backpressure)?,
+    };
+    lease
+        .write(bytes)
+        .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
+    let check = record_check(&win.expected, None);
+    // SEAM-05 INV-IO-12: a rebuilt record's bytes go on only as the verifier's output, against the directory's CRC
+    let verified = lease
+        .into_verified(win.expected.facts(), &check)
+        .map_err(|(_refused, e)| report(Integrity::Record(e)))?;
+    let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
+    let end = start
+        .checked_add(usize::try_from(win.len).map_err(|_| GetError::Internal)?)
+        .ok_or(GetError::Internal)?;
+    // S6.9: a piece of a whole record counts toward the record's whole check as a read piece does
+    if let Some((pieces, i)) = win.whole.as_ref() {
+        let piece = bytes.get(start..end).ok_or(GetError::Internal)?;
+        let failed = match pieces.record(*i, crc32c(piece)) {
+            Some(None) => Some(report(Integrity::WindowMismatch)),
+            Some(Some(actual)) if actual != win.expected.payload_crc32c() => {
+                Some(report(Integrity::WindowMismatch))
+            }
+            _ => None,
+        };
+        if let Some(e) = failed {
+            verified.discard();
+            return Err(e);
+        }
+    }
+    let lease = verified.narrow(win.start, win.len).map_err(|(lease, _)| {
+        lease.discard();
+        GetError::Internal
+    })?;
+    Ok(Served { lease, wire: None })
+}

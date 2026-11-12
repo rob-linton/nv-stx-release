@@ -2983,6 +2983,7 @@ fn tagging_with(n: u8, token: &str, op: u32, operation: u16, grant: u64) -> prot
             generation: raw(GEN).to_vec(),
             tags,
             legal_hold: 0,
+            ..Default::default()
         }),
         operation,
     );
@@ -3115,6 +3116,7 @@ fn hold_with(token: &str, op: u32, operation: u16, grant: u64) -> proto::Envelop
             generation: raw(GEN).to_vec(),
             tags: Vec::new(),
             legal_hold: if put { px::LEGAL_HOLD_ON } else { 0 },
+            ..Default::default()
         }),
         operation,
     );
@@ -3165,6 +3167,137 @@ fn legal_hold_admitted_only_with_its_own_token_and_grant() {
     let r = fx.reserve(A, 1, fx.t0);
     let a = admitted(fx.admit(&hold_with("token-hold-get-a", get, 45, r), fx.at(1)));
     assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
+}
+
+// =====================================================================================================================
+// S4.6 Object Lock slice 2: PutObjectRetention (kind 14 RETENTION [| RETENTION_BYPASS], 42) and GetObjectRetention
+// (ObjectRead, 43)
+// =====================================================================================================================
+
+/// A retention write (`op` PUT_RETENTION, GOVERNANCE until 5,000 ms, asking for the bypass when `bypass`) or read
+/// (GET_RETENTION) of `raw(GEN)`, the claim naming `operation`.
+fn retention_with(
+    token: &str,
+    op: u32,
+    operation: u16,
+    grant: u64,
+    bypass: bool,
+) -> proto::Envelope {
+    let put = op == px::METADATA_OP_PUT_RETENTION;
+    let mut env = multipart_dispatch_as(
+        A,
+        token,
+        grant,
+        px::target_identity::Kind::Metadata(px::MetadataTarget {
+            op,
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            generation: raw(GEN).to_vec(),
+            retention_mode: if put {
+                px::RETENTION_MODE_GOVERNANCE
+            } else {
+                0
+            },
+            retain_until_ms: if put { 5_000 } else { 0 },
+            bypass_governance: bypass,
+            ..Default::default()
+        }),
+        operation,
+    );
+    let wire_op: u16 = if put { 42 } else { 43 };
+    match env.body.as_mut() {
+        Some(Body::Dispatch(d)) => d.op = wire_op.to_be_bytes().to_vec(),
+        _ => panic!("a Dispatch"),
+    }
+    env
+}
+
+/// ALLOW: a PutObjectRetention with its kind 14 `RETENTION` token, a bypass write with its `RETENTION | RETENTION_BYPASS`
+/// token, a plain write with the bypass token (the bypass is only what the target asks for), each on a Write grant, and a
+/// GetObjectRetention with its `ObjectRead` token on a Read grant, are admitted as `Metadata` of that generation. DENY,
+/// each spending no grant: a bypass write with the plain `RETENTION` token (SEAM-06 §3.14.2: storage never takes the
+/// bypass from the target alone), a `LEGAL_HOLD` or `TAG` token on the retention write, the retention token on a
+/// legal-hold write and on the retention read, a GetObject token on the read, the claim of the other retention
+/// operation, a Read grant for the write and a Write grant for the read.
+#[test]
+fn retention_admitted_only_with_its_own_token_grant_and_bypass_bit() {
+    let put = px::METADATA_OP_PUT_RETENTION;
+    let get = px::METADATA_OP_GET_RETENTION;
+    let mut fx = Fx::std();
+    let w = reserve_write(&mut fx, A, 1);
+    let r = fx.reserve(A, 2, fx.t0);
+    let bound = InternalGenerationId::from_bytes(raw(GEN)).unwrap();
+    for (i, env) in [
+        retention_with("token-ret-put-a", put, 42, w, true),
+        retention_with("token-hold-put-a", put, 42, w, false),
+        retention_with("token-tag-put-a", put, 42, w, false),
+        hold_with("token-ret-put-a", px::METADATA_OP_PUT_LEGAL_HOLD, 44, w),
+        retention_with("token-ret-put-a", get, 43, r, false),
+        retention_with("token-get-a", get, 43, r, false),
+        retention_with("token-ret-put-a", put, 43, w, false),
+        retention_with("token-ret-get-a", get, 42, r, false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match fx.admit(env, fx.at(u64::try_from(i).unwrap() + 1)) {
+            Err(e) => assert_eq!(e.status, RpcStatus::CapabilityInvalid, "case {i}"),
+            Ok(_) => panic!("DENY case {i}: admitted"),
+        }
+    }
+    deny_credit(fx.admit(
+        &retention_with("token-ret-put-a", put, 42, r, false),
+        fx.at(10),
+    ));
+    deny_credit(fx.admit(
+        &retention_with("token-ret-get-a", get, 43, w, false),
+        fx.at(11),
+    ));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let a = admitted(fx.admit(
+        &retention_with("token-ret-put-a", put, 42, w, false),
+        fx.at(12),
+    ));
+    assert_eq!(a.target, AdmittedTarget::Metadata { generation: bound });
+    // each further admission on a session of its own (one request ID per admitted dispatch)
+    for (token, op, operation, bypass, write) in [
+        ("token-ret-bypass-a", put, 42, true, true),
+        ("token-ret-bypass-a", put, 42, false, true),
+        ("token-ret-get-a", get, 43, false, false),
+    ] {
+        let mut fx = Fx::std();
+        let g = if write {
+            reserve_write(&mut fx, A, 1)
+        } else {
+            fx.reserve(A, 1, fx.t0)
+        };
+        let a = admitted(fx.admit(&retention_with(token, op, operation, g, bypass), fx.at(1)));
+        assert_eq!(
+            a.target,
+            AdmittedTarget::Metadata { generation: bound },
+            "{token}"
+        );
+    }
+}
+
+/// S4.6 Object Lock slice 2 (the XO's route A condition): the product wiring has no qualified time, so a retention
+/// change that needs it is refused `LK_TIME_UNQUALIFIED`, carried as FAILED (23) with that code, which the S3 front
+/// renders 503; a test build's injected time is the only qualified one (`ExecHost::test_now`, `cfg(test)` only).
+// `exec::serve` exists only with the data path (the zero-provider build checks without it)
+#[cfg(feature = "data-path")]
+#[test]
+fn product_retention_time_is_unqualified_and_answers_503() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    let now = super::serve::product_retention_now();
+    assert_eq!(
+        now,
+        Err(nv_stx_locks::time::TimeUnavailable {
+            state: nv_stx_locks::time::TimeState::Unqualified,
+        })
+    );
+    let e = NvStxError::builder(nv_stx_errors::lk::LK_TIME_UNQUALIFIED).build();
+    assert_eq!(super::put::engine_status(&e), RpcStatus::Failed);
+    assert_eq!(to_s3(&e, S3Resource::Object).http, 503);
 }
 
 // =====================================================================================================================
@@ -3311,6 +3444,7 @@ mod bed_view {
             bucket_policy_generation: 1,
             state: state as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         }
     }
 
@@ -3332,6 +3466,87 @@ mod bed_view {
             storage_format: StorageFormatVersion(1),
             namespace_epoch: NamespaceEpoch::new(1).unwrap(),
         }
+    }
+
+    /// [`store`] with A's bucket's field 64 set to `field64`.
+    fn store_with_lock(field64: Vec<u8>) -> MemPolicyStore {
+        let mut m = store(BucketState::Active);
+        let key = BucketRecordKey {
+            bucket: tid(BUCKET),
+        }
+        .encode_in(&ns(A))
+        .unwrap();
+        let record = BucketRecord {
+            provider_attachment: field64,
+            ..bucket_record(BucketState::Active)
+        };
+        m.insert(key.clone(), encode_owned(&ns(A), &key, &record).unwrap());
+        m
+    }
+
+    /// S4.6 Object Lock slice 2 step 2d, W1 (owner ruling nv-stx-8c 7(i) and 8), over real CP-019 reads of 0x03 in the
+    /// Dispatch's view (storage's own read; the lb never sees field 64). The view carries the bucket's field 64 exactly.
+    /// DENY: a lock-enabled bucket with a default rule refuses the PUT at admission, before `Accepted` (so nothing is
+    /// staged): `LK_TIME_UNQUALIFIED` with the reference provider installed (no build has qualified time); with no
+    /// provider (or one not owning the attachment) fail closed, `ERR_FEATURE_NOT_INSTALLED`, never "no lock". ALLOW
+    /// (7(v)): an unlocked bucket is admitted with or without a provider; with the provider, a lock-enabled bucket with
+    /// no rule is admitted.
+    #[test]
+    fn put_admission_refuses_a_default_rule_without_qualified_time() {
+        use crate::exec::versioning::{admit_put_retention, object_policy};
+        use nv_stx_object_io::pipeline::versioning::{
+            DefaultRetention, LockConfig, RetentionMode, RetentionPeriod, with_lock_config,
+        };
+        let fx = fixture();
+        // PRESERVE: unlocked, with and without a provider
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert!(v.bucket_lock().is_empty());
+        assert!(admit_put_retention(None, Some(&v)).is_ok());
+        assert!(admit_put_retention(object_policy(), Some(&v)).is_ok());
+        // DENY, no provider owning it: a foreign attachment present is refused, never read as "no lock"
+        let o = nv_stx_types::ProviderRef {
+            package: nv_stx_types::id::PackageId::from_bytes([0x4C; 16]).unwrap(),
+            release: nv_stx_types::id::ReleaseId::from_bytes([0x4D; 16]).unwrap(),
+            release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x4E; 32]),
+        };
+        let foreign = nv_stx_types::ProviderAttachment::new(o, 1, vec![0xB1, 0, 0, 0, 0, 0, 0])
+            .unwrap()
+            .to_cbe_vec();
+        let reads = ExecReads::new(store_with_lock(foreign.clone()), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert_eq!(v.bucket_lock(), foreign.as_slice(), "the view's field 64");
+        for p in [None, object_policy()] {
+            assert_eq!(
+                admit_put_retention(p, Some(&v)).unwrap_err().code(),
+                err::ERR_FEATURE_NOT_INSTALLED
+            );
+        }
+        // with the reference provider installed: its own attachment, with and without a rule
+        let Some(p) = object_policy() else {
+            return;
+        };
+        let rule = LockConfig {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Compliance,
+                period: RetentionPeriod::Years(7),
+            }),
+        };
+        let none = LockConfig {
+            default_retention: None,
+        };
+        let enabled = Versioning::Enabled as i32;
+        let with_rule = with_lock_config(Some(p), &[], enabled, &rule).unwrap();
+        let reads = ExecReads::new(store_with_lock(with_rule), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert_eq!(
+            admit_put_retention(Some(p), Some(&v)).unwrap_err().code(),
+            nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+        );
+        let no_rule = with_lock_config(Some(p), &[], enabled, &none).unwrap();
+        let reads = ExecReads::new(store_with_lock(no_rule), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert!(admit_put_retention(Some(p), Some(&v)).is_ok());
     }
 
     /// D9-4 pilot (the GET audit fix's review HIGH). PRESERVE: a namespace whose policy is `NotRequired` may be served a
@@ -3472,6 +3687,7 @@ mod bed_view {
             bucket_policy_generation: 1,
             state: BucketState::Active as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         };
         let b_value = encode_owned(&ns(B), &key_of(B), &record).unwrap();
         m.insert(key_of(A), b_value);
@@ -3714,6 +3930,10 @@ mod audit_s1_tests;
 #[cfg(test)]
 #[path = "principal_tests.rs"]
 mod principal_tests;
+
+// S4.7: admission of an IdentityMapping Dispatch and the operations after it
+#[path = "identity_mapping_tests.rs"]
+mod identity_mapping_tests;
 
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
@@ -4141,6 +4361,8 @@ mod put_admit_gate {
         let key = ObjectKey::from_wire_bytes(KEY).unwrap();
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
+            versioning: None,
+            retention_time: None,
             ctx: &ctx,
             bucket: tid(BUCKET),
             key: &key,
@@ -4448,6 +4670,7 @@ mod put_admit_gate {
                 bucket_policy_generation: 1,
                 state: BucketState::Active as i32,
                 context: bucket_ctx(BUCKET).to_cbe_vec(),
+                provider_attachment: Vec::new(),
             };
             let mut body = Vec::new();
             record.encode_body(&mut body).unwrap();

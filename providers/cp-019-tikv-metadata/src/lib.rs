@@ -40,6 +40,8 @@ pub mod client;
 pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
+/// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
+pub mod identity_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
@@ -62,6 +64,9 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+
+/// S6.28 step 2: where ObjectHead rows are stored (in their object group under metadata layout 4).
+pub mod head_place;
 
 /// Vendored tikv-client patch 0007: no product code calls `cleanup_locks` (GC semantics) outside the GC or bed-only
 /// code.

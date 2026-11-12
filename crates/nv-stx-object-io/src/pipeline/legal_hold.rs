@@ -68,14 +68,14 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
 
-/// The checks both halves share, in `txn`: the bucket (fenced, Active, its stored versioning), the head (for update
-/// when `lock`), and the bound version, still the one the request named. Returns the bucket's stored versioning and
-/// the version row.
-async fn bound_version<T: GuardedTxn + Send>(
+/// The checks both halves share, in `txn`: the bucket (fenced, Active, its field 64), the head (for update when
+/// `lock`), and the bound version, still the one the request named. Returns the bucket's field 64 (its Object Lock
+/// configuration; empty: not lock-enabled, S4.6 slice 2) and the version row.
+pub(super) async fn bound_version<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &LegalHoldRequest<'_>,
     lock: bool,
-) -> Result<(i32, Versioned<ObjectVersion>), NvStxError> {
+) -> Result<(Vec<u8>, Versioned<ObjectVersion>), NvStxError> {
     let bucket = fenced_bucket(txn, req.ctx.fencing().namespace_epoch, req.bucket, req.key)
         .await?
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
@@ -134,11 +134,11 @@ async fn bound_version<T: GuardedTxn + Send>(
     if version.record.kind != EntryKind::Object as i32 {
         return Err(refuse(io::IO_NOT_FOUND));
     }
-    Ok((bucket.record.versioning, version))
+    Ok((bucket.record.provider_attachment, version))
 }
 
 /// The scope, after the context's bucket check (SEAM-05 INV-IO-14, SEAM-03 INV-MD-02).
-fn scope_of(req: &LegalHoldRequest<'_>) -> Result<MetadataScope, NvStxError> {
+pub(super) fn scope_of(req: &LegalHoldRequest<'_>) -> Result<MetadataScope, NvStxError> {
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}
         _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
@@ -151,7 +151,8 @@ fn scope_of(req: &LegalHoldRequest<'_>) -> Result<MetadataScope, NvStxError> {
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record or is not Active.
 /// - `ERR_FEATURE_NOT_INSTALLED`: no provider keeping lock state is bound; `ERR_PROVIDER_UNAVAILABLE`: it cannot
-///   decide now; `LK_OBJECT_LOCK_NOT_ENABLED`: the provider refuses the bucket.
+///   decide now (or owns neither field 64); `LK_OBJECT_LOCK_NOT_ENABLED`: placing a hold in a bucket that is not
+///   lock-enabled (no field 64, S4.6 slice 2).
 /// - `IO_NOT_FOUND`: no head, no current version (at `Current`), a named version that is not live, or a marker.
 /// - `IO_PUBLISH_CONFLICT`: another generation is current, or still conflicting after the retries.
 /// - Any other store error, unchanged.
@@ -185,10 +186,10 @@ pub async fn put_legal_hold<Md: MetadataAuthority>(
             .begin(&scope, TxnOptions::publication(req.ctx.deadline()))
             .await?;
         let attempt = async {
-            let (stored, version) = bound_version(&mut txn, req, true).await?;
+            let (bucket_field64, version) = bound_version(&mut txn, req, true).await?;
             let field64 = with_legal_hold(
                 req.versioning,
-                stored,
+                &bucket_field64,
                 &version.record.provider_attachment,
                 hold,
             )?;

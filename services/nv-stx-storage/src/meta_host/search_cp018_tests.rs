@@ -305,6 +305,7 @@ fn store() -> MemPolicyStore {
             bucket_policy_generation: 9,
             state: BucketState::Active as i32,
             context: context.to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     );
     put(
@@ -402,6 +403,7 @@ fn page(a: BrokerAnswer) -> SearchPage {
     match a {
         BrokerAnswer::Page(p) => p,
         BrokerAnswer::Refused(c) => panic!("refused {c:?}"),
+        BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
     }
 }
 
@@ -409,6 +411,7 @@ fn refused(a: BrokerAnswer) -> ErrorCode {
     match a {
         BrokerAnswer::Refused(c) => c,
         BrokerAnswer::Page(p) => panic!("answered {} hits", p.hits.len()),
+        BrokerAnswer::Indexes(_) => panic!("an index list answered a search"),
     }
 }
 

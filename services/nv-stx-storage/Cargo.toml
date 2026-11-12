@@ -28,7 +28,10 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # those are P7 and P2. S1.23 P3b-2 S4: it also names CP-014 and CP-019 (both already in `default` and `generic`), so
 # `cfg(feature = "data-path")` is the one condition the exec server compiles under (its pool store and its metadata
 # reads); a product build compiles the exec server, and the start wires it from S5.
-data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
+# S4.12 slice 1 (XO approval, 12 November 2026): it also enables object-io's `ec-provisional` (one-stripe erasure coding
+# behind the `ec_layout` key, off when absent; coding scheme 0x8001 is SEAM-04 OD-PF-14 provisional). No EC provider is
+# linked: the parity coder is injected (`src/ec.rs`), and with `ec_layout` set and none injected the start is refused.
+data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -52,7 +55,8 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # keeps only the pool spool its lines move to.
 # WP-D0-15 task 5 (SEAM-11 §3.20): it also names CP-013, whose `local-dev` proposal the kernel placement guard
 # validates before the data path uses a pool's allocation (in `default` too; named for the same reason as CP-014)
-bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "data-path", "nv-stx-kernel/outbox-scan-mint"]
+# TrustedTime T2b-3 (SEAM-06 §3.15.4): it also enables nv-stx-net's `nts`, the NTS-KE client the time sampler dials
+bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "data-path", "nv-stx-kernel/outbox-scan-mint", "nv-stx-net/nts"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.

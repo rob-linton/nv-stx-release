@@ -332,6 +332,23 @@ impl JournalFloorStore {
         })
     }
 
+    /// Refolds the handle from the journal as [`Self::open`] does, after an in-place rebuild of the journal (SEAM-17
+    /// §3.19 Journal rebuild row): the rebuild proved the floors' frames byte-identical and every frame on disk one that
+    /// was acknowledged, so an outcome-unknown latch has no batch left to miss. The state is the open's on the same
+    /// frames, exactly what a restart refolds; a rollback or damage latches again.
+    ///
+    /// # Errors
+    /// [`FloorError::Unavailable`] when a lock is poisoned.
+    pub(crate) fn refold_after_rebuild(&self) -> Result<(), FloorError> {
+        let mut inner = self.inner.lock().map_err(|_| FloorError::Unavailable)?;
+        let journal = Arc::clone(&inner.journal);
+        let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
+        // SEAM-13 INV-ID-12: the open's checks, never "latest wins"
+        inner.state = fold(j.frames(), j.read_only(), &inner.keys);
+        inner.seen = last_folded_seq(j.frames());
+        Ok(())
+    }
+
     /// Writes the first floors of a card `node::activate` just activated (SEAM-13 §3.5 step 3): key epoch 1,
     /// `Production` at development epoch 1. Only on a handle whose journal holds no floors record, and only for the
     /// `MK` now in the key store. Floors another handle wrote since open are folded first (module doc).

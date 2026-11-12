@@ -229,6 +229,90 @@ impl core::fmt::Debug for CreatedPrincipalCredential {
     }
 }
 
+/// (S4.7, WP-D3-07 task 2) The subject of a namespace identity mapping (SEAM-14 §3.14): a principal or a group of the
+/// endpoint's namespace. Its text form on the wire is `principal:<PrincipalId text>` or `group:<GroupId text>`, the
+/// SEAM-02 canonical text after a fixed kind prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IdentitySubject {
+    /// A principal.
+    Principal(nv_stx_types::id::PrincipalId),
+    /// A group.
+    Group(nv_stx_types::id::GroupId),
+}
+
+impl IdentitySubject {
+    /// The kind prefix of a principal subject's text.
+    pub const PRINCIPAL_PREFIX: &'static str = "principal:";
+    /// The kind prefix of a group subject's text.
+    pub const GROUP_PREFIX: &'static str = "group:";
+
+    /// The subject's text form: the kind prefix and the ID's canonical SEAM-02 text.
+    pub fn to_text(&self) -> String {
+        match self {
+            Self::Principal(p) => format!("{}{}", Self::PRINCIPAL_PREFIX, p.to_text()),
+            Self::Group(g) => format!("{}{}", Self::GROUP_PREFIX, g.to_text()),
+        }
+    }
+
+    /// The subject a text form names; `None` for anything but a kind prefix and the canonical text of that kind's ID
+    /// (another kind's prefix, an upper-case or padded ID, and an all-zero ID included).
+    pub fn parse_text(text: &str) -> Option<Self> {
+        if let Some(id) = text.strip_prefix(Self::PRINCIPAL_PREFIX) {
+            return nv_stx_types::id::PrincipalId::parse_text(id)
+                .ok()
+                .map(Self::Principal);
+        }
+        let id = text.strip_prefix(Self::GROUP_PREFIX)?;
+        nv_stx_types::id::GroupId::parse_text(id)
+            .ok()
+            .map(Self::Group)
+    }
+
+    /// The subject's 16 ID bytes.
+    pub fn id_bytes(&self) -> [u8; 16] {
+        match self {
+            Self::Principal(p) => *p.as_bytes(),
+            Self::Group(g) => *g.as_bytes(),
+        }
+    }
+}
+
+/// (S4.7, WP-D3-07 task 2) One namespace identity mapping as a client sees it: the subject, the SID's `S-1-...` text
+/// (the lb renders it from the stored MS-DTYP form), its validity, the administrator who wrote it and its generation.
+/// Subjects and SIDs are tenant data: `Debug` shows the subject's kind and the SID's length only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IdentityMappingView {
+    /// The mapped principal or group.
+    pub subject: IdentitySubject,
+    /// The SID's text form, `S-1-` and its authority and sub-authorities.
+    pub sid: String,
+    /// The start of validity, Unix milliseconds.
+    pub valid_from_ms: u64,
+    /// The end of validity, Unix milliseconds; 0 = no end.
+    pub valid_until_ms: u64,
+    /// The principal who wrote the mapping.
+    pub admin: nv_stx_types::id::PrincipalId,
+    /// 1 on create, +1 on every change.
+    pub generation: u64,
+}
+
+impl core::fmt::Debug for IdentityMappingView {
+    // SEAM-18 INV-TEL-10: subjects and SIDs are tenant data; only the kind and the SID's length show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = match self.subject {
+            IdentitySubject::Principal(_) => "principal",
+            IdentitySubject::Group(_) => "group",
+        };
+        f.debug_struct("IdentityMappingView")
+            .field("subject_kind", &kind)
+            .field("sid_len", &self.sid.len())
+            .field("valid_from_ms", &self.valid_from_ms)
+            .field("valid_until_ms", &self.valid_until_ms)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What one committed writer-lock operation hands its caller (S4.6, SEAM-06 §3.13's response fields): the lock's
 /// state, fencing counter, namespace epoch and heartbeat sequence, and, on acquire and reconcile only, the token's
 /// 280-character text form. The token is held zeroizing and `Debug` never shows it (SEAM-06 INV-LK-40).
@@ -357,6 +441,27 @@ pub enum SuccessOutcome<'a> {
         /// The new generation.
         generation: u64,
     },
+    /// `PutIdentityMapping` and `GetIdentityMapping` (S4.7, operations 65 and 66; pilot, SEAM-07 text owed in the docs
+    /// PR): `200` with the `IdentityMapping` document of the stored mapping and `Cache-Control: no-store`. A put only
+    /// after storage committed it (or found it already stored).
+    IdentityMapping {
+        /// The stored mapping.
+        mapping: &'a IdentityMappingView,
+    },
+    /// `DeleteIdentityMapping` (S4.7, operation 67): `204` with no body, once the removal committed.
+    DeleteIdentityMapping,
+    /// `ListIdentityMappings` (S4.7, operation 68): `200` with the `ListIdentityMappingsResult` document, the page in
+    /// subject order, and `Cache-Control: no-store`.
+    ListIdentityMappings {
+        /// The page, at most `max_keys` mappings.
+        mappings: &'a [IdentityMappingView],
+        /// The page size the request asked for (1..=256).
+        max_keys: u16,
+        /// The subject the request listed after, if any.
+        start_after: Option<&'a IdentitySubject>,
+        /// More mappings may follow the page's last subject.
+        truncated: bool,
+    },
     /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
     GetBucketPolicy {
         /// The stored document, rendered verbatim.
@@ -442,6 +547,26 @@ pub enum SuccessOutcome<'a> {
     GetObjectLegalHold {
         /// The hold is `ON`.
         on: bool,
+    },
+    /// `PutObjectRetention` (S4.6 Object Lock slice 2): `200` with no body, once the version's retention is committed.
+    PutObjectRetention,
+    /// `GetObjectRetention` (S4.6 Object Lock slice 2): `200` with the version's `Retention` document. A version with
+    /// no retention is the handler's refusal, never this outcome.
+    GetObjectRetention {
+        /// COMPLIANCE (else GOVERNANCE).
+        compliance: bool,
+        /// The RetainUntilDate, Unix milliseconds (at or after the epoch).
+        retain_until_ms: i64,
+    },
+    /// `PutObjectLockConfiguration` (§3.8 row 7, S4.6 Object Lock slice 2): `200` with no body, as S3 answers, once
+    /// the version-lifecycle provider admitted the configuration and storage committed it.
+    PutObjectLockConfiguration,
+    /// `GetObjectLockConfiguration` (§3.8 row 7, S4.6 Object Lock slice 2): `200` with the `ObjectLockConfiguration`
+    /// document CP-021 built from the stored configuration (`bucket::render_object_lock_configuration`), so this arm
+    /// only frames it, `application/xml`.
+    GetObjectLockConfiguration {
+        /// The XML document.
+        document: Vec<u8>,
     },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
@@ -833,9 +958,15 @@ impl ErrorTarget {
         // `#[non_exhaustive]` enum, so the compiler enforces it).
         match op {
             // S1.14 task 3: CreateTenantPrincipal acts on the service path (the endpoint's namespace), never a bucket
-            S3OperationId::ListBuckets | S3OperationId::CreateTenantPrincipal => {
-                S3Resource::Service
-            }
+            // S4.7: so does a mapping listing (no subject is named, so no not_found is about one)
+            S3OperationId::ListBuckets
+            | S3OperationId::CreateTenantPrincipal
+            | S3OperationId::ListIdentityMappings => S3Resource::Service,
+            // S4.7: a mapping operation names one subject, so an absent mapping (or another namespace's, which is
+            // simply absent here) is the concealed `NoSuchKey`, as a revoked grant's is
+            S3OperationId::PutIdentityMapping
+            | S3OperationId::GetIdentityMapping
+            | S3OperationId::DeleteIdentityMapping => S3Resource::Object,
             S3OperationId::CreateBucket
             | S3OperationId::DeleteBucket
             | S3OperationId::HeadBucket

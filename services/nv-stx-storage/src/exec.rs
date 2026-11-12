@@ -157,6 +157,10 @@ pub(crate) mod destination_grant;
 // Slice 1 of SEAM-21: the bucket-limits read and write's change and answers (owner-only bucket-admin ops 63/64)
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod bucket_limits;
+// S4.7 (WP-D3-07 task 2): the namespace identity-mapping operations after admission (SEAM-08 tag 12, CP-019's
+// identity_admin)
+#[cfg(feature = "data-path")]
+pub(crate) mod identity_mapping;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool (the spool and the span clock are bed-only)
 #[cfg(feature = "data-path")]
 pub(crate) mod spans;
@@ -184,6 +188,9 @@ pub(crate) mod part_ready;
 pub(crate) mod reclaim;
 #[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// S4.12 slice 1: a PUT's EC plan (`ec_layout`) over the node's pools, and its stripe sizing
+#[cfg(feature = "data-path")]
+pub(crate) mod ec;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;
@@ -1191,6 +1198,13 @@ pub(crate) fn admit(
         Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_GET_LEGAL_HOLD => {
             Some(authority::op::GET_OBJECT_LEGAL_HOLD)
         }
+        // S4.6 Object Lock slice 2: PutObjectRetention 42, GetObjectRetention 43
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_PUT_RETENTION => {
+            Some(authority::op::PUT_OBJECT_RETENTION)
+        }
+        Some(px::target_identity::Kind::Metadata(t)) if t.op == px::METADATA_OP_GET_RETENTION => {
+            Some(authority::op::GET_OBJECT_RETENTION)
+        }
         Some(px::target_identity::Kind::Metadata(_)) => return Err(structure()),
         _ => None,
     };
@@ -1245,15 +1259,27 @@ pub(crate) fn admit(
     // Write grant
     // S4.6 Object Lock slice 1: a legal-hold write carries an ObjectMetadata token of exactly LEGAL_HOLD (Write grant),
     // its read an ObjectRead token of READ (Read grant; the SEAM-14 owner's condition 3)
-    let meta_op = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
-        Some(px::target_identity::Kind::Metadata(t)) => t.op,
-        _ => 0,
+    // S4.6 Object Lock slice 2: a retention write carries an ObjectMetadata token holding RETENTION, and RETENTION_BYPASS
+    // too when the target asks for the GOVERNANCE bypass (verify checks containment, so a plain token never admits a
+    // bypass request); its read an ObjectRead token of READ
+    let (meta_op, bypass) = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Metadata(t)) => (t.op, t.bypass_governance),
+        _ => (0, false),
     };
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
     } else if metadata && meta_op == px::METADATA_OP_PUT_LEGAL_HOLD {
         (CapOps::LEGAL_HOLD, CreditClass::Write)
-    } else if metadata && meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
+    } else if metadata && meta_op == px::METADATA_OP_PUT_RETENTION && bypass {
+        (
+            CapOps::RETENTION.with(CapOps::RETENTION_BYPASS),
+            CreditClass::Write,
+        )
+    } else if metadata && meta_op == px::METADATA_OP_PUT_RETENTION {
+        (CapOps::RETENTION, CreditClass::Write)
+    } else if metadata
+        && (meta_op == px::METADATA_OP_GET_LEGAL_HOLD || meta_op == px::METADATA_OP_GET_RETENTION)
+    {
         (CapOps::READ, CreditClass::Read)
     } else if metadata {
         (CapOps::TAG, CreditClass::Write)
@@ -1294,11 +1320,12 @@ pub(crate) fn admit(
     }
     // S4.6: only an ObjectMetadata token writes a tag set (TAG is that kind's only op; the kind is named all the same)
     // S4.6 Object Lock slice 1: a legal-hold read only with an ObjectRead token, never a LEGAL_HOLD (or TAG) one
-    let metadata_kind = if meta_op == px::METADATA_OP_GET_LEGAL_HOLD {
-        CapKind::ObjectRead
-    } else {
-        CapKind::ObjectMetadata
-    };
+    let metadata_kind =
+        if meta_op == px::METADATA_OP_GET_LEGAL_HOLD || meta_op == px::METADATA_OP_GET_RETENTION {
+            CapKind::ObjectRead
+        } else {
+            CapKind::ObjectMetadata
+        };
     if metadata && cap.header().kind != metadata_kind {
         return Err(capability_invalid(AdmitCheck::Capability));
     }

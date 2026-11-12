@@ -1178,7 +1178,7 @@ fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<S
 /// The generators the stamp re-runs on its view, as `(name, output directory, source)`: every entry of
 /// `codegen::GENERATORS`, since each output's line 1 names its source's digest and a stamped schema header changes that
 /// digest (`the_stamp_reruns_every_codegen_generator` holds the two lists equal).
-const VIEW_GENERATORS: [(&str, &str, &str); 6] = [
+const VIEW_GENERATORS: [(&str, &str, &str); 7] = [
     (
         crate::errors_registry::NAME,
         crate::errors_registry::OUT_DIR,
@@ -1209,7 +1209,17 @@ const VIEW_GENERATORS: [(&str, &str, &str); 6] = [
         crate::metrics_registry::OUT_DIR,
         crate::metrics_registry::SOURCE,
     ),
+    (
+        crate::vendor_pins::NAME,
+        crate::vendor_pins::OUT_DIR,
+        crate::vendor_pins::SOURCE,
+    ),
 ];
+
+/// The `VIEW_GENERATORS` whose source carries no seam-version header (no `seam-derived.toml` region), so a stamp
+/// changes neither the source nor the output: `vendor-pins` reads SEAM-10's `vendor-pins.toml` and the shim's CMake file.
+#[cfg(test)]
+const UNSTAMPED_SOURCE_GENERATORS: [&str; 1] = [crate::vendor_pins::NAME];
 
 /// Runs every `VIEW_GENERATORS` entry whose source exists on a view, one hand-written branch per generator
 /// (`the_stamp_reruns_every_codegen_generator` holds each branch's output equal to codegen's on the real tree).
@@ -1282,6 +1292,20 @@ fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
             Err(e) => errs.push(format!(
                 "INV-WS-63: metrics-registry on the stamped view: {e:#}"
             )),
+        }
+    }
+    // vendor-pins also reads the shim's CMake target; a view without it is an error of this branch
+    if let Some(src) = view.read_opt(crate::vendor_pins::SOURCE) {
+        let r = match view.read_opt(crate::vendor_pins::SHIM_CMAKE) {
+            Some(cmake) => crate::vendor_pins::generate_from(&src, &cmake),
+            None => Err(anyhow::anyhow!(
+                "{} is absent",
+                crate::vendor_pins::SHIM_CMAKE
+            )),
+        };
+        match r {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!("INV-WS-63: vendor-pins on the stamped view: {e:#}")),
         }
     }
     outputs
@@ -3981,8 +4005,18 @@ mod tests {
             p.changes
                 .contains_key("crates/nv-stx-types/src/generated/id_kinds.rs")
         );
-        // Every generator's line 1 follows its stamped source header (audit-kinds was missed once).
-        for (name, dir, _) in VIEW_GENERATORS {
+        // Every generator's line 1 follows its stamped source header (audit-kinds was missed once). A generator in
+        // UNSTAMPED_SOURCE_GENERATORS reads a source with no seam-version header: the stamp changes neither the source
+        // nor the output, and a stamp that ever does means the exemption is stale.
+        for (name, dir, src) in VIEW_GENERATORS {
+            if UNSTAMPED_SOURCE_GENERATORS.contains(&name) {
+                assert!(
+                    !p.changes.contains_key(src)
+                        && !p.changes.keys().any(|k| k.starts_with(&format!("{dir}/"))),
+                    "{name}: the stamp changed {src} or its output; drop it from UNSTAMPED_SOURCE_GENERATORS"
+                );
+                continue;
+            }
             assert!(
                 p.changes.keys().any(|k| k.starts_with(&format!("{dir}/"))),
                 "codegen-hash of {name}"

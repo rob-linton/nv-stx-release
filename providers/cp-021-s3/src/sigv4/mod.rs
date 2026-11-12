@@ -13,7 +13,7 @@
 
 mod canonical;
 mod chunk;
-mod time;
+pub(crate) mod time;
 
 pub use canonical::{
     EMPTY_SHA256_HEX, Scratch, canonical_request, push_hex_lower, signature, string_to_sign,

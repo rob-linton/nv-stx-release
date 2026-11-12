@@ -313,6 +313,14 @@ impl Qualifier {
         self.frontier_written_at = Some(now_ns);
     }
 
+    /// Records the frontier read from the store this tick (any node's write, §3.15.4 step 9). The step-5 rollback check
+    /// then holds every later sample to it, and [`Self::frontier_due`] offers no write that would not advance it. Like
+    /// [`Self::frontier_written`], it never moves the frontier down; unlike it, it does not reset the write spacing,
+    /// which counts this node's own writes.
+    pub fn observe_frontier(&mut self, hwm_lower: UnixMillis) {
+        self.frontier = Some(self.frontier.map_or(hwm_lower, |f| f.max(hwm_lower)));
+    }
+
     /// The frontier this qualifier holds.
     #[must_use]
     pub fn frontier(&self) -> Option<UnixMillis> {
@@ -448,6 +456,42 @@ mod tests {
             q2.evaluate(20 * S).unwrap_err().state,
             TimeState::Blocked(BlockReason::Rollback)
         );
+    }
+
+    /// T2b-3 review M1: a frontier another node writes after this qualifier was built reaches the rollback check. A node
+    /// started with no frontier qualifies on its own sources. Another node then advances the stored frontier 10 s beyond
+    /// them, and the sources' next answer is `Blocked(Rollback)`. A lower stored value never lowers the held frontier,
+    /// and no write is offered while the stored one is ahead.
+    #[test]
+    fn deny_rollback_below_a_frontier_another_node_wrote_after_start() {
+        let mut q = q(2, None);
+        q.observe(0, sample(10, T0, 5));
+        q.observe(1, sample(10, T0, 5));
+        q.evaluate(10 * S).unwrap();
+        let ahead = UnixMillis::from_millis(T0 / NS_PER_MS + 30_000);
+        q.observe_frontier(ahead);
+        q.observe_frontier(UnixMillis::from_millis(T0 / NS_PER_MS));
+        assert_eq!(q.frontier(), Some(ahead));
+        assert_eq!(
+            q.frontier_due(10 * S),
+            None,
+            "no write behind the stored frontier"
+        );
+        q.observe(0, sample(20, T0 + 10 * S as i64, 5));
+        q.observe(1, sample(20, T0 + 10 * S as i64, 5));
+        assert_eq!(
+            q.evaluate(20 * S).unwrap_err().state,
+            TimeState::Blocked(BlockReason::Rollback)
+        );
+        // ALLOW: the same sources with a stored frontier inside the tolerance still qualify
+        let mut ok = self::q(2, None);
+        ok.observe(0, sample(10, T0, 5));
+        ok.observe(1, sample(10, T0, 5));
+        ok.evaluate(10 * S).unwrap();
+        ok.observe_frontier(UnixMillis::from_millis(T0 / NS_PER_MS + 10_000 + 1_000));
+        ok.observe(0, sample(20, T0 + 10 * S as i64, 5));
+        ok.observe(1, sample(20, T0 + 10 * S as i64, 5));
+        ok.evaluate(20 * S).unwrap();
     }
 
     /// XO ruling M2: the frontier check reads the upper bound; exactly at hwm_lower − tolerance is allowed, 1 ns

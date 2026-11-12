@@ -235,6 +235,28 @@ impl GuardedTxn for MemTxn<'_> {
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k)
     }
+    // (S4.7) the identity-mapping listing's range read: the range's bounds under this scope, in key order
+    async fn scan<R: Record>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> Result<nv_stx_metadata::authority::ScanRows<R>, MdError>
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        let b = r.bounds(&self.scope)?;
+        let rows = self.mem.rows.lock().unwrap().clone();
+        rows.range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, v)| {
+                Ok((
+                    R::Key::decode_under(&self.scope, k)?,
+                    crate::authority::decode_record::<R>(k, v)?,
+                ))
+            })
+            .collect()
+    }
     async fn get_for_update<R: Record>(
         &mut self,
         k: &R::Key,
@@ -411,6 +433,7 @@ pub(crate) fn create<'a>(
         security_domain: SecurityDomainId::from_bytes([0x41; 16]).unwrap(),
         created_at_ns: 1_700_000_000_000_000_000,
         commit_id: commit(c),
+        object_lock: None,
     }
 }
 
@@ -1121,7 +1144,8 @@ fn put_bucket_versioning_stores_the_state_the_provider_admitted() {
     block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
     let put = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
     let seen = std::sync::Mutex::new(Vec::new());
-    let admit = |from, to| {
+    let admit = |from, to, locked: bool| {
+        assert!(!locked, "a plain bucket is not lock-enabled");
         seen.lock().unwrap().push((from, to));
         Ok(())
     };
@@ -1184,7 +1208,7 @@ fn put_bucket_versioning_writes_nothing_the_provider_or_the_scope_refuses() {
     block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
     let before = mem.snapshot();
     let put = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
-    let refuse_all = |_, _| Err(refuse(err::ERR_UNSUPPORTED));
+    let refuse_all = |_, _, _| Err(refuse(err::ERR_UNSUPPORTED));
     assert_eq!(
         code(block_on(put_bucket_versioning(
             &mem,
@@ -1194,7 +1218,7 @@ fn put_bucket_versioning_writes_nothing_the_provider_or_the_scope_refuses() {
         err::ERR_UNSUPPORTED
     );
     let asked = std::sync::atomic::AtomicUsize::new(0);
-    let counting = |_, _| {
+    let counting = |_, _, _| {
         asked.fetch_add(1, Ordering::SeqCst);
         Ok(())
     };
@@ -1526,3 +1550,391 @@ mod principal_admin;
 #[cfg(test)]
 #[path = "first_tenant_tests.rs"]
 mod first_tenant;
+
+/// S4.6 Object Lock slice 2 (owner ruling D3 (ii)): the store's backstop on a BucketRecord rewrite. DENY: a lock-enabled
+/// record (field 64 present) rewritten without it is MD_VALUE_MALFORMED. ALLOW: the same attachment rewritten, a new
+/// one in its place (a new default rule), and an unlocked record made lock-enabled.
+#[test]
+fn a_bucket_record_rewrite_never_drops_its_lock_attachment() {
+    let unlocked = BucketRecord::default();
+    let locked = BucketRecord {
+        provider_attachment: vec![0x01],
+        ..BucketRecord::default()
+    };
+    let relocked = BucketRecord {
+        provider_attachment: vec![0x02],
+        ..BucketRecord::default()
+    };
+    let e = keeps_lock(&locked, &unlocked).expect_err("dropping field 64");
+    assert_eq!(e.code(), md::MD_VALUE_MALFORMED);
+    keeps_lock(&locked, &locked).expect("the same attachment");
+    keeps_lock(&locked, &relocked).expect("a new configuration");
+    keeps_lock(&unlocked, &locked).expect("enabling the lock");
+    keeps_lock(&unlocked, &unlocked).expect("an unlocked bucket stays unlocked");
+}
+
+// ---- S4.6 Object Lock slice 2 step 2c: the bucket Object Lock configuration (field 64) served ----
+
+/// A field 64 as a version-lifecycle provider's bytes `tag` in its SEAM-02 `ProviderAttachment` (CP-019 never reads
+/// them; any valid attachment does).
+fn lock_attachment(tag: u8) -> Vec<u8> {
+    nv_stx_types::ProviderAttachment::new(
+        nv_stx_types::ProviderRef {
+            package: nv_stx_types::id::PackageId::from_bytes([0x4C; 16]).unwrap(),
+            release: nv_stx_types::id::ReleaseId::from_bytes([0x4D; 16]).unwrap(),
+            release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x4E; 32]),
+        },
+        1,
+        vec![0xB1, tag, 0, 0],
+    )
+    .unwrap()
+    .to_cbe_vec()
+}
+
+fn event_id(e: u8) -> OutboxEventId {
+    OutboxEventId::from_bytes([e; 16]).unwrap()
+}
+
+/// The `bucket.config-changed` event at partition 0, order `order`, if any.
+fn config_event(
+    mem: &Mem,
+    s: &MetadataScope,
+    order: u64,
+    e: u8,
+) -> Option<nv_stx_metadata::records::outbox::OutboxEvent> {
+    mem.get::<nv_stx_metadata::records::outbox::OutboxEvent>(
+        s,
+        &nv_stx_metadata::authority::OutboxEventKey {
+            partition: 0,
+            commit_order: order,
+            event: event_id(e),
+        },
+    )
+    .map(|v| v.record)
+}
+
+fn record_of(mem: &Mem, s: &MetadataScope, b: u8) -> BucketRecord {
+    mem.get::<BucketRecord>(s, &BucketRecordKey { bucket: bucket(b) })
+        .unwrap()
+        .record
+}
+
+fn lock_write<'a>(attachment: &'a [u8], payload: &'a [u8], e: u8) -> LockConfigWrite<'a> {
+    LockConfigWrite {
+        attachment,
+        payload,
+        event_id: event_id(e),
+        time_ns: 1_700_000_000_000_000_001,
+        trace_id: Some([0x7E; 16]),
+    }
+}
+
+fn lock_put(s: &MetadataScope, b: u8, c: u8, e: u8) -> PutLockConfigRequest<'_> {
+    PutLockConfigRequest {
+        scope: s,
+        bucket: bucket(b),
+        commit_id: commit(c),
+        event_id: event_id(e),
+        time_ns: 1_700_000_000_000_000_002,
+        trace_id: None,
+    }
+}
+
+/// nv-stx-8c conditions 2 and 6. ALLOW: a lock-enabled CreateBucket writes the record versioning Enabled with its field
+/// 64 on the create's own 0x03 put, and its `bucket.config-changed` event (partition 0, the payload as given, the
+/// create's `CommitId`) in the same commit: the plain create's 20 rows plus the event and its partition head. DENY on
+/// the same name: an empty attachment and bytes that are not one attachment write nothing (`MD_VALUE_MALFORMED`); the
+/// plain create (the existing `create_bucket_writes_the_bucket_rows`) stays Unversioned with no field 64 and no event.
+#[test]
+fn a_lock_enabled_create_writes_enabled_and_field_64_with_its_event_in_the_create_commit() {
+    let mem = Mem::default();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let att = lock_attachment(0);
+    for bad in [Vec::new(), vec![0xB1, 0, 0, 0]] {
+        let mut req = create(&s, 0x30, b"vault", 0x50);
+        req.object_lock = Some(lock_write(&bad, b"payload", 0xE1));
+        assert_eq!(
+            code(block_on(create_bucket(&mem, &req))),
+            md::MD_VALUE_MALFORMED,
+            "{bad:?}"
+        );
+        assert!(mem.snapshot().is_empty(), "a refused create wrote rows");
+    }
+    let mut req = create(&s, 0x30, b"vault", 0x50);
+    req.object_lock = Some(lock_write(&att, b"payload", 0xE1));
+    block_on(create_bucket(&mem, &req)).unwrap();
+    let rec = record_of(&mem, &s, 0x30);
+    assert_eq!(rec.versioning, Versioning::Enabled as i32);
+    assert_eq!(rec.provider_attachment, att);
+    assert!(rec.lock_enabled());
+    assert_eq!(rec.bucket_context().unwrap().bucket_generation.get(), 1);
+    let ev = config_event(&mem, &s, 1, 0xE1).expect("the config event");
+    assert_eq!(ev.r#type, "nvstx.bucket.config-changed.v1");
+    assert_eq!(ev.data, b"payload".to_vec());
+    assert_eq!(ev.commit_id, commit(0x50).as_bytes().to_vec());
+    assert_eq!(ev.trace_id, vec![0x7E; 16]);
+    assert_eq!(ev.policy_generation, 4);
+    // the plain create's 20 rows, the event and its partition head
+    assert_eq!(mem.snapshot().len(), 22);
+}
+
+/// S4.6 Object Lock slice 2, PutObjectLockConfiguration. ALLOW: on an Enabled bucket the decision sees the record's
+/// field 64 (absent) and versioning as read for update; field 64 is rewritten with the decided bytes and the event
+/// commits with it; a second write (a new default rule) sees the first's bytes and replaces them, its event next in
+/// the partition; the bucket's versioning, policy generation, BucketContext (bucket generation) and stripes never
+/// move (owner ruling D1); GetObjectLockConfiguration reads the latest bytes.
+#[test]
+fn put_bucket_lock_config_rewrites_field_64_with_its_event_and_nothing_else() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let v = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&v, 0x30, Versioning::Enabled, 0x51),
+        &|_, _, _| Ok(()),
+    ))
+    .unwrap();
+    let put = scope(A, OWNER, Some(OP_PUT_OBJECT_LOCK_CONFIGURATION));
+    let get = scope(A, OWNER, Some(OP_GET_OBJECT_LOCK_CONFIGURATION));
+    assert_eq!(
+        block_on(get_bucket_lock_config(&mem, &get, bucket(0x30))).unwrap(),
+        Vec::<u8>::new(),
+        "no configuration yet"
+    );
+    let before = record_of(&mem, &put, 0x30);
+    let stripes = |m: &Mem| {
+        (0..STRIPES)
+            .map(|stripe| {
+                m.get::<PolicyStripe>(
+                    &put,
+                    &PolicyStripeKey {
+                        scope: StripeScope::Bucket(bucket(0x30)),
+                        stripe,
+                    },
+                )
+                .unwrap()
+                .record
+                .policy_generation
+            })
+            .collect::<Vec<_>>()
+    };
+    let stripes_before = stripes(&mem);
+    let seen = Mutex::new(Vec::new());
+    let (first, second) = (lock_attachment(0), lock_attachment(7));
+    let decide = |field64: &[u8], v: Versioning| {
+        seen.lock().unwrap().push((field64.to_vec(), v));
+        if field64.is_empty() {
+            Ok((first.clone(), vec![1]))
+        } else {
+            Ok((second.clone(), vec![2]))
+        }
+    };
+    block_on(put_bucket_lock_config(
+        &mem,
+        &lock_put(&put, 0x30, 0x60, 0xE1),
+        &decide,
+    ))
+    .unwrap();
+    let after = record_of(&mem, &put, 0x30);
+    assert_eq!(after.provider_attachment, first);
+    assert_eq!(
+        config_event(&mem, &put, 1, 0xE1).unwrap().commit_id,
+        commit(0x60).as_bytes().to_vec()
+    );
+    block_on(put_bucket_lock_config(
+        &mem,
+        &lock_put(&put, 0x30, 0x61, 0xE2),
+        &decide,
+    ))
+    .unwrap();
+    let after = record_of(&mem, &put, 0x30);
+    assert_eq!(after.provider_attachment, second, "the attachment replaced");
+    let ev = config_event(&mem, &put, 2, 0xE2).expect("the second event");
+    assert_eq!(ev.data, vec![2]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (Vec::new(), Versioning::Enabled),
+            (first.clone(), Versioning::Enabled)
+        ]
+    );
+    // owner ruling D1: only field 64 changed
+    let mut unchanged = after.clone();
+    unchanged.provider_attachment.clear();
+    assert_eq!(unchanged, before);
+    assert_eq!(stripes(&mem), stripes_before);
+    assert_eq!(
+        block_on(get_bucket_lock_config(&mem, &get, bucket(0x30))).unwrap(),
+        second
+    );
+}
+
+/// S4.6 Object Lock slice 2, DENY with nothing written and no event: the decision's refusal (as the provider refuses
+/// an Unversioned bucket, `LK_OBJECT_LOCK_NOT_ENABLED`); a decision with no attachment; a Suspended bucket given an
+/// attachment by a faulty decision (R14, the store's backstop: `MD_VALUE_MALFORMED`); another namespace's bucket
+/// (concealed, the decision never asked); a scope of another operation (`MD_SCOPE_VIOLATION` before anything is read).
+/// The read: another namespace and another operation's scope are refused alike. PRESERVE pair: the owner's write after.
+#[test]
+fn put_bucket_lock_config_writes_nothing_a_refusal_or_the_store_rules_refuse() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let put = scope(A, OWNER, Some(OP_PUT_OBJECT_LOCK_CONFIGURATION));
+    let att = lock_attachment(0);
+    let before = mem.snapshot();
+    let not_enabled = |_: &[u8], _| {
+        Err(NvStxError::builder(nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED).build())
+    };
+    assert_eq!(
+        code(block_on(put_bucket_lock_config(
+            &mem,
+            &lock_put(&put, 0x30, 0x60, 0xE1),
+            &not_enabled
+        ))),
+        nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED
+    );
+    let empty = |_: &[u8], _| Ok((Vec::new(), b"p".to_vec()));
+    assert_eq!(
+        code(block_on(put_bucket_lock_config(
+            &mem,
+            &lock_put(&put, 0x30, 0x61, 0xE1),
+            &empty
+        ))),
+        md::MD_VALUE_MALFORMED
+    );
+    // an Unversioned record given field 64 breaks R14 (field 64 present => Enabled)
+    let faulty = |_: &[u8], _| Ok((att.clone(), b"p".to_vec()));
+    assert_eq!(
+        code(block_on(put_bucket_lock_config(
+            &mem,
+            &lock_put(&put, 0x30, 0x62, 0xE1),
+            &faulty
+        ))),
+        md::MD_VALUE_MALFORMED
+    );
+    let asked = AtomicUsize::new(0);
+    let counting = |_: &[u8], _| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Ok((att.clone(), b"p".to_vec()))
+    };
+    let foreign = scope(B, OWNER, Some(OP_PUT_OBJECT_LOCK_CONFIGURATION));
+    assert_eq!(
+        code(block_on(put_bucket_lock_config(
+            &mem,
+            &lock_put(&foreign, 0x30, 0x63, 0xE1),
+            &counting
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    for s in [
+        scope(A, OWNER, None),
+        scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING)),
+        scope(A, OWNER, Some(OP_GET_OBJECT_LOCK_CONFIGURATION)),
+    ] {
+        assert_eq!(
+            code(block_on(put_bucket_lock_config(
+                &mem,
+                &lock_put(&s, 0x30, 0x64, 0xE1),
+                &counting
+            ))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the decision was asked");
+    assert_eq!(mem.snapshot(), before, "a refused write touched the store");
+    for (s, want) in [
+        (
+            scope(B, OWNER, Some(OP_GET_OBJECT_LOCK_CONFIGURATION)),
+            err::ERR_CONCEALED_NOT_FOUND,
+        ),
+        (
+            scope(A, OWNER, Some(OP_PUT_OBJECT_LOCK_CONFIGURATION)),
+            md::MD_SCOPE_VIOLATION,
+        ),
+    ] {
+        assert_eq!(
+            code(block_on(get_bucket_lock_config(&mem, &s, bucket(0x30)))),
+            want
+        );
+    }
+    // PRESERVE: once Enabled, the owner's write commits
+    let v = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&v, 0x30, Versioning::Enabled, 0x65),
+        &|_, _, _| Ok(()),
+    ))
+    .unwrap();
+    block_on(put_bucket_lock_config(
+        &mem,
+        &lock_put(&put, 0x30, 0x66, 0xE1),
+        &counting,
+    ))
+    .unwrap();
+    assert!(record_of(&mem, &put, 0x30).lock_enabled());
+}
+
+/// S4.6 Object Lock slice 2 (owner ruling D3): PutBucketVersioning of a lock-enabled bucket. The admission sees
+/// `lock_enabled`, so storage refuses a Suspend first (`LK_OBJECT_LOCK_IRREVERSIBLE`, nothing written); Enabled →
+/// Enabled stays allowed. Backstop: an admission that lets the Suspend through is still refused by the record's R14
+/// rule on the raw 0x03 rewrite (`MD_VALUE_MALFORMED`), and the record keeps Enabled and its field 64.
+#[test]
+fn a_lock_enabled_bucket_is_never_suspended() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let att = lock_attachment(0);
+    let mut req = create(&c, 0x30, b"vault", 0x50);
+    req.object_lock = Some(lock_write(&att, b"p", 0xE1));
+    block_on(create_bucket(&mem, &req)).unwrap();
+    let v = scope(A, OWNER, Some(OP_PUT_BUCKET_VERSIONING));
+    let before = mem.snapshot();
+    let storage_rule = |_: Versioning, to: Versioning, locked: bool| {
+        if locked && to != Versioning::Enabled {
+            return Err(
+                NvStxError::builder(nv_stx_errors::lk::LK_OBJECT_LOCK_IRREVERSIBLE).build(),
+            );
+        }
+        Ok(())
+    };
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&v, 0x30, Versioning::Suspended, 0x60),
+            &storage_rule,
+        ))),
+        nv_stx_errors::lk::LK_OBJECT_LOCK_IRREVERSIBLE
+    );
+    assert_eq!(
+        mem.snapshot(),
+        before,
+        "a refused suspend touched the store"
+    );
+    let admit_all = |_, _, _| Ok(());
+    assert_eq!(
+        code(block_on(put_bucket_versioning(
+            &mem,
+            &versioning(&v, 0x30, Versioning::Suspended, 0x61),
+            &admit_all,
+        ))),
+        md::MD_VALUE_MALFORMED
+    );
+    assert_eq!(mem.snapshot(), before, "the backstop let a write through");
+    // ALLOW: Enabled -> Enabled on the lock bucket
+    block_on(put_bucket_versioning(
+        &mem,
+        &versioning(&v, 0x30, Versioning::Enabled, 0x62),
+        &storage_rule,
+    ))
+    .unwrap();
+    let rec = record_of(&mem, &v, 0x30);
+    assert_eq!(
+        (rec.versioning, rec.provider_attachment),
+        (Versioning::Enabled as i32, att)
+    );
+}
+
+// The identity-mapping unit half reuses it too (S4.7, WP-D3-07 task 2)
+#[cfg(test)]
+#[path = "identity_admin_tests.rs"]
+mod identity_admin;

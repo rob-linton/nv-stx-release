@@ -523,7 +523,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
 /// `tools/fixture-ref/nvx.py` reads). Unknown keys are refused; `note` is ignored.
 pub fn platform_from_json(v: &Value) -> Result<(PlatformFacts, u64)> {
     let o = v.as_object().context("platform: not an object")?;
-    const KEYS: [&str; 14] = [
+    const KEYS: [&str; 15] = [
         "deployment_profile",
         "host_class",
         "triple",
@@ -536,6 +536,7 @@ pub fn platform_from_json(v: &Value) -> Result<(PlatformFacts, u64)> {
         "card",
         "installed_abis",
         "installed_dependencies",
+        "vendor_linked_dependencies",
         "staging_budget_bytes",
         "note",
     ];
@@ -573,13 +574,22 @@ pub fn platform_from_json(v: &Value) -> Result<(PlatformFacts, u64)> {
     {
         installed_abis.insert(k.clone(), strs(Some(vs), k)?);
     }
-    let installed_dependencies = strs(o.get("installed_dependencies"), "installed_dependencies")?
-        .iter()
-        .map(|d| {
-            d.parse::<ArtifactDigest>()
-                .map_err(|e| anyhow::anyhow!("platform: {d}: {e:?}"))
-        })
-        .collect::<Result<_>>()?;
+    let digests = |k: &str| -> Result<Vec<ArtifactDigest>> {
+        strs(o.get(k), k)?
+            .iter()
+            .map(|d| {
+                d.parse::<ArtifactDigest>()
+                    .map_err(|e| anyhow::anyhow!("platform: {d}: {e:?}"))
+            })
+            .collect()
+    };
+    let installed_dependencies = digests("installed_dependencies")?;
+    // reference v15 (SEAM-19 §3.28.2 step 7): optional, absent is none
+    let vendor_linked_dependencies = if o.contains_key("vendor_linked_dependencies") {
+        digests("vendor_linked_dependencies")?
+    } else {
+        Vec::new()
+    };
     let budget = o
         .get("staging_budget_bytes")
         .and_then(Value::as_u64)
@@ -598,6 +608,7 @@ pub fn platform_from_json(v: &Value) -> Result<(PlatformFacts, u64)> {
             card: opt("card").unwrap_or_default(),
             installed_abis,
             installed_dependencies,
+            vendor_linked_dependencies,
         },
         budget,
     ))
@@ -674,7 +685,7 @@ pub fn run_verify(o: &VerifyOpts) -> Result<bool> {
                 Some(r) => println!(
                     "verify-nvx: refused {} (step {}): {}",
                     r.code.as_str(),
-                    r.code.step(),
+                    r.step(),
                     r.detail
                 ),
                 None => println!("verify-nvx: NO DATA (not a verdict): {e:?}"),

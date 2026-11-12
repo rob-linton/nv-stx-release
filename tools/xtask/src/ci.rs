@@ -206,6 +206,33 @@ pub(crate) const AGENT_CARD_BED_TEST_ARGS: &[&str] = &[
     "bed-probe-root",
 ];
 
+/// The bed builds' own tests (XO directive 3, 12 November 2026: a verification covers every feature-gated component).
+/// Each invocation is one data service with the bed features its bed build ships (`tools/bench/s120/build-x86-kit.sh`:
+/// storage `bed-config-source,bed-file-identity`, lb `bed-file-identity`) on top of its default features, so no other
+/// package's features unify in. The feature-package step's `--all-features` masks a bed-only failure: main c256f0b74
+/// merged a storage test that passes there and in the default `test` step but fails under `bed-config-source`
+/// (`exec::bench_replay_tests::metering`, `ERR_FEATURE_NOT_INSTALLED`).
+pub(crate) const BED_BUILD_TEST_ARGS: &[&[&str]] = &[
+    &[
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "-p",
+        "nv-stx-storage",
+        "--features",
+        "bed-config-source,bed-file-identity",
+    ],
+    &[
+        "test",
+        "--locked",
+        "--no-fail-fast",
+        "-p",
+        "nv-stx-lb",
+        "--features",
+        "bed-file-identity",
+    ],
+];
+
 /// CP-019's `tikv-pd-fit` example tests, once per branch of its `scenarios::not_built()` cfg: default features, then
 /// `bed-config-source` (the storage bed's CP-019 graph), then `--all-features` (`test-doubles` on). Each is its own
 /// invocation of CP-019 alone, so no other package's features unify in. The `test` and feature-package steps run these
@@ -297,6 +324,7 @@ pub const STEPS: &[&str] = &[
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
     "test (cp-019 tikv-pd-fit example, three feature sets)",
+    "test (bed builds, bed features)",
     "zero-provider build",
     "plugins (build)",
     "fuzz (build)",
@@ -331,6 +359,7 @@ pub const PILOT_STEPS: &[&str] = &[
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
     "test (cp-019 tikv-pd-fit example, three feature sets)",
+    "test (bed builds, bed features)",
     "zero-provider build",
     "plugins (build)",
     "fuzz (build)",
@@ -1018,6 +1047,26 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(ok)
     })?;
+    // the bed builds' tests (BED_BUILD_TEST_ARGS), one invocation per service; a scoped run skips a service it does not
+    // affect
+    r.step("test (bed builds, bed features)", || {
+        let mut ok = true;
+        for base in BED_BUILD_TEST_ARGS {
+            let pkg = base[4];
+            if scope.as_ref().is_some_and(|s| !s.contains(pkg)) {
+                println!(
+                    "ci-scope: {pkg} is not affected; its bed build tests have nothing to run"
+                );
+                continue;
+            }
+            let base: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+            for args in test_cmds(&base) {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                ok &= run_status(&mut cargo(root, &args, j))?;
+            }
+        }
+        Ok(ok)
+    })?;
     // CT-WS-60 R4 (SEAM-01 0.44; the verifier since 0.50): every data service and the verifier build with no
     // provider, one invocation each so no other package's features unify in; the core-only artifacts link none at all
     // (INV-WS-09)
@@ -1257,6 +1306,7 @@ mod tests {
         "test (feature packages, all features)",
         "test (agent card bed, bed-probe-root)",
         "test (cp-019 tikv-pd-fit example, three feature sets)",
+        "test (bed builds, bed features)",
         "zero-provider build",
         "plugins (build)",
         "fuzz (build)",
@@ -1429,6 +1479,80 @@ mod tests {
         ));
     }
 
+    /// The bed build step tests each data service alone with exactly the bed features its bed build ships. The oracle
+    /// is the kit script that builds the bed (`dist "$K/kit" <pkg> <bin> <features>` in
+    /// `tools/bench/s120/build-x86-kit.sh`), not this file's list. Never `--workspace`, `--all-features` or a second
+    /// package, so nothing unifies in; under `--nextest` each keeps its package and features. The train runs it.
+    #[test]
+    fn the_bed_build_step_tests_each_service_with_its_kit_features() {
+        let kit = std::fs::read_to_string(crate::root().join("tools/bench/s120/build-x86-kit.sh"))
+            .expect("the bed kit script (harness)");
+        let shipped: std::collections::BTreeMap<String, String> = kit
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("dist \"$K/kit\" "))
+            .filter_map(|r| {
+                let w: Vec<&str> = r.split_whitespace().collect();
+                (w.len() == 3).then(|| (w[0].to_owned(), w[2].to_owned()))
+            })
+            .collect();
+        let tested: std::collections::BTreeMap<String, String> = BED_BUILD_TEST_ARGS
+            .iter()
+            .map(|a| {
+                assert_eq!(
+                    a[..4],
+                    ["test", "--locked", "--no-fail-fast", "-p"],
+                    "{a:?}"
+                );
+                assert_eq!(a.len(), 7, "{a:?}");
+                assert_eq!(a[5], "--features", "{a:?}");
+                let n = nextest_args(&s(a), None);
+                assert!(n.windows(2).any(|w| w == ["-p", a[4]]), "{n:?}");
+                assert!(n.windows(2).any(|w| w == ["--features", a[6]]), "{n:?}");
+                (a[4].to_owned(), a[6].to_owned())
+            })
+            .collect();
+        assert_eq!(
+            tested.len(),
+            BED_BUILD_TEST_ARGS.len(),
+            "one invocation per service"
+        );
+        assert!(!shipped.is_empty(), "the kit script names its bed builds");
+        assert_eq!(tested, shipped);
+        assert!(PILOT_STEPS.contains(&"test (bed builds, bed features)"));
+    }
+
+    /// cargo's own feature resolver is the oracle that the bed build step reaches the bed-only code: under the storage
+    /// invocation storage resolves `bed-config-source` and `bed-file-identity`. Falsification: the default `test`
+    /// step's form (`--workspace`) never resolves `bed-config-source`, so without this step no default-feature test of
+    /// the bed build runs (the feature-package step runs it only under `--all-features`, which masked main c256f0b74's
+    /// red).
+    #[test]
+    fn the_bed_build_step_resolves_the_bed_features() {
+        let root = crate::root();
+        let features = |pkg: &str, args: &[&str]| -> std::collections::BTreeSet<String> {
+            let mut c = Command::new("cargo");
+            c.current_dir(&root)
+                .args(["tree", "--locked", "-e", "features", "-i", pkg])
+                .args(args);
+            let tag = format!("{pkg} feature \"");
+            run_capture(&mut c)
+                .expect("cargo tree runs (harness)")
+                .lines()
+                .filter_map(|l| l.split_once(tag.as_str()))
+                .filter_map(|(_, r)| r.split_once('"').map(|(f, _)| f.to_owned()))
+                .collect()
+        };
+        let storage = BED_BUILD_TEST_ARGS
+            .iter()
+            .find(|a| a[4] == "nv-stx-storage")
+            .expect("storage's bed build is tested");
+        let got = features("nv-stx-storage", &storage[3..]);
+        assert!(got.contains("bed-config-source"), "{got:?}");
+        assert!(got.contains("bed-file-identity"), "{got:?}");
+        let workspace = features("nv-stx-storage", &["--workspace"]);
+        assert!(!workspace.contains("bed-config-source"), "{workspace:?}");
+    }
+
     /// §7d item 1: under `--nextest` a test step keeps cargo test's packages, features and flags; only the runner
     /// changes, plus the doctests nextest does not run, for the packages that have a library.
     #[test]
@@ -1537,6 +1661,8 @@ mod tests {
             at + 2,
             "test (cp-019 tikv-pd-fit example, three feature sets)",
         );
+        // and the bed builds' tests (XO directive 3, 12 November 2026), just after the tikv-pd-fit tests
+        want.insert(at + 3, "test (bed builds, bed features)");
         let at = want
             .iter()
             .position(|n| *n == "check-unsafe")
@@ -1548,7 +1674,7 @@ mod tests {
         want.push("test (xtask)");
         want.extend(compile);
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 28);
+        assert_eq!(STEPS.len(), 29);
         let r = Runner::new(&None);
         assert!(STEPS.iter().all(|n| r.selected(n)));
     }
@@ -1968,7 +2094,7 @@ mod tests {
 
     /// XO GO, 10 November 2026: #1655's INV-WS-40 layering break merged green because the train's default `xtask ci`
     /// ran no check-layers. The default selection now gates the four fast static checks and (XO GO, 10 November 2026)
-    /// the xtask unit tests, 25 of the 28 steps.
+    /// the xtask unit tests, 26 of the 29 steps (the bed builds' tests since XO directive 3, 12 November 2026).
     #[test]
     fn pilot_selection_gates_the_fast_static_checks() {
         let got = resolve(&[], false, false)
@@ -1984,8 +2110,8 @@ mod tests {
             assert!(STEPS.contains(&gate), "{gate} is a ci step");
             assert!(got.contains(&gate), "{gate} is a pilot merge gate");
         }
-        assert_eq!(got.len(), 25, "{got:?}");
-        assert_eq!(STEPS.len(), 28);
+        assert_eq!(got.len(), 26, "{got:?}");
+        assert_eq!(STEPS.len(), 29);
     }
 
     /// XO GO, 10 November 2026 (batches 32 and 33 went red about 38 minutes into the union on check-seams and an xtask
