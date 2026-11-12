@@ -2192,6 +2192,44 @@ pub(crate) enum Early {
     Locked(nv_stx_errors::ErrorCode),
 }
 
+/// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync PUT's permit view, read on its own thread while the PUT's body streamed
+/// (`route_put::serve_put`), after the PUT's early place was taken (the E3b-2 HIGH-2 order: place, view, issue).
+#[cfg(feature = "data-path")]
+pub(crate) struct EarlyView {
+    /// Taken before the view's snapshot asked for its TSO, so the age measured from it is never less than the view's.
+    pub(crate) read_at: Instant,
+    /// What `ExecReads::view_for_put` answered.
+    pub(crate) view: Result<
+        (
+            super::bed_authority::ExecView,
+            Option<u64>,
+            nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeadOrder,
+            nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::KeyLock,
+        ),
+        super::ReadFailed,
+    >,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: this thread's [`early_view_bound`], in place of the read lease's.
+    pub(crate) static EARLY_VIEW_BOUND: core::cell::Cell<Option<core::time::Duration>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// The oldest an [`EarlyView`] may be when the permit uses it: the read lease's own bound
+/// (`read_lease::LEASE_TTL`), within which a Dispatch view answered from a lease entry may already show a decision a
+/// revoke has moved (a writer of a leased record waits `WRITER_WAIT` after its commit before it answers). So the early
+/// view's guard decision is never older than what the Dispatch view already accepts at admit.
+#[cfg(feature = "data-path")]
+pub(crate) fn early_view_bound() -> core::time::Duration {
+    #[cfg(test)]
+    if let Some(b) = EARLY_VIEW_BOUND.with(core::cell::Cell::get) {
+        return b;
+    }
+    nv_stx_cp_019_tikv_metadata::read_lease::LEASE_TTL
+}
+
 #[cfg(feature = "data-path")]
 impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// q87 MP1: whether this stream is an UploadPart.
@@ -2207,6 +2245,33 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// The request's deadline (its context's), which bounds a key writer's wait (`bench_ack::fence_key_writer`).
     pub(crate) fn deadline(&self) -> nv_stx_errors::Deadline {
         self.ctx.deadline()
+    }
+
+    /// S6.28 A′: whether this stream may still be [`Self::early_eligible`] once its body is in: a PutObject (not a part),
+    /// unconditional, with no writer-lock token, into a raw bucket, whose outcome is open. The body-dependent half (one
+    /// held record, no chunks, quota and gates) is checked by `early_eligible` after the body, which discards the early
+    /// view and place of a stream that turned out ineligible.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn early_candidate(&self) -> bool {
+        let raw = self.ctx.bucket().is_some_and(|b| {
+            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
+                && matches!(b.compression, nv_stx_types::profile::Selection::None)
+                && matches!(
+                    b.encryption.mode,
+                    nv_stx_types::context::EncryptionSummary::None
+                )
+        });
+        self.outcome == Outcome::Pending
+            && self.part.is_none()
+            && self.writer.is_none()
+            && matches!(self.req.conditional, PutCondition::None)
+            && raw
+    }
+
+    /// The PUT's object key, as its permit view reads it.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn object_key(&self) -> &nv_stx_types::name::ObjectKey {
+        &self.req.key
     }
 
     /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
@@ -2598,6 +2663,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             p,
             audit,
             at,
+            None,
             super::route_put::ordered_at_ns,
         )
         .await
@@ -2609,6 +2675,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// the BenchAck lock. The caller took the PUT's early place BEFORE this call (`BenchPut::start`, the place a drain
     /// or gate checks), and `issue` is that place's `Slot::issue`; every exit after this returns without an answer
     /// releases the place when the caller drops its slot.
+    ///
+    /// S6.28 A′: `early` is this PUT's permit view read while its body streamed (`route_put::serve_put`, after the place
+    /// was taken); it is used only while younger than [`early_view_bound`], else the view is read here as before.
     #[cfg(feature = "data-path")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_early_with<S, G>(
@@ -2619,6 +2688,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         p: &px::FinalValidationPermit,
         audit: px::AuditEvidence,
         at: Instant,
+        early: Option<EarlyView>,
         issue: impl FnOnce(u64) -> i64,
     ) -> Early
     where
@@ -2659,10 +2729,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 .permit_early_over(session, view, order_ts, p, audit, at, issue)
                 .await;
         }
-        let view = reads
-            .view_for_put(&session.peer, peer_admission, scope, bucket, &self.req.key)
-            .await;
-        t.end("cp019.permit_view", view.is_ok());
+        // S6.28 A′ (XO ruling (a), 12 Nov 2026): the view read while the body streamed answers only while its decision is
+        // no older than a Dispatch view's lease answer may be (`read_lease::LEASE_TTL`, timed from before its TSO was
+        // asked for); a large or slow body discards it and the view is read now, after the body, as before
+        let early = early.filter(|e| e.read_at.elapsed() <= early_view_bound());
+        let view = match early {
+            Some(e) => e.view,
+            None => {
+                let view = reads
+                    .view_for_put(&session.peer, peer_admission, scope, bucket, &self.req.key)
+                    .await;
+                t.end("cp019.permit_view", view.is_ok());
+                view
+            }
+        };
         let (view, order_ts) = match view {
             // SEAM-06 INV-LK-04: S6.25 slice 1 item 1, the key's writer lock read at this PUT's T (the snapshot its
             // guards and order stamp are decided at): a record the publication guard refuses, or one that does not
