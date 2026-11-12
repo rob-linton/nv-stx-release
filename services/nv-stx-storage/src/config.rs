@@ -135,17 +135,17 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "drive_writers_default")]
     drive_writers: bool,
-    /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered` (absent),
-    /// `dontneed` or `direct`. Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
+    /// S6.29 ([`DATA_READ_MODE_KEY`]; XO-approved design): how GETs read the data files, `buffered`,
+    /// `dontneed` or `direct` (absent: CP-014's default, `direct`). Only a `data-path` build accepts it (every other build: unknown key, exit 78); any other
     /// word refuses the start (exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
     data_read_mode: Option<String>,
-    /// S6.29 (`data_write_dontneed`): a synced batch's span is advised `DONTNEED` before its receipts. OFF when
-    /// absent. `data-path` builds only (every other build: unknown key, exit 78).
+    /// S6.29 (`data_write_dontneed`): a synced batch's span is advised `DONTNEED` before its receipts. Absent:
+    /// CP-014's default, ON. `data-path` builds only (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
     #[serde(default)]
-    data_write_dontneed: bool,
+    data_write_dontneed: Option<bool>,
     /// S6.29 ([`DATA_DIRECT_MIN_BYTES_KEY`]): the read length from which `dontneed` and `direct` apply, 4096 to 64 MiB;
     /// 1 MiB when absent. `data-path` builds only (every other build: unknown key, exit 78).
     #[cfg(feature = "data-path")]
@@ -158,6 +158,14 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     object_meta_group_publication: bool,
+    /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
+    /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
+    /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
+    /// erasure-coded only when its body is at most k x 4 MiB (the engine record size; 16 MiB at 4+2) and cuts into
+    /// exactly k records; larger bodies, multipart parts and early-answered PUTs are written plain.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    ec_layout: Option<String>,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -279,11 +287,11 @@ pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_grou
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 
-/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `buffered` when absent).
+/// S6.29: the key of the data-file read mode (`buffered`, `dontneed` or `direct`; `direct` when absent).
 #[cfg(feature = "data-path")]
 pub(crate) const DATA_READ_MODE_KEY: &str = "data_read_mode";
 
-/// S6.29: the key of the after-sync `DONTNEED` of written batches (off when absent). A boolean has no field rule, so
+/// S6.29: the key of the after-sync `DONTNEED` of written batches (on when absent). A boolean has no field rule, so
 /// only the tests name it.
 #[cfg(all(feature = "data-path", test))]
 pub(crate) const DATA_WRITE_DONTNEED_KEY: &str = "data_write_dontneed";
@@ -297,7 +305,7 @@ pub(crate) const DATA_DIRECT_MIN_BYTES_KEY: &str = "data_direct_min_bytes";
 #[cfg(feature = "data-path")]
 fn data_io(
     read_mode: Option<&str>,
-    write_dontneed: bool,
+    write_dontneed: Option<bool>,
     direct_min_bytes: Option<u64>,
 ) -> Result<nv_stx_cp_014_xfs_store::data_io::DataIo, StorageConfigError> {
     use nv_stx_cp_014_xfs_store::data_io::{
@@ -322,7 +330,7 @@ fn data_io(
     };
     Ok(DataIo {
         read_mode,
-        write_dontneed,
+        write_dontneed: write_dontneed.unwrap_or(d.write_dontneed),
         direct_min_bytes,
     })
 }
@@ -1185,12 +1193,15 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
     /// S6.29: every pool's data-file I/O ([`DATA_READ_MODE_KEY`], `data_write_dontneed`,
-    /// [`DATA_DIRECT_MIN_BYTES_KEY`]); buffered, no write advice, 1 MiB by default.
+    /// [`DATA_DIRECT_MIN_BYTES_KEY`]); direct, write advice on, 1 MiB by default.
     #[cfg(feature = "data-path")]
     pub(crate) data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
+    /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
+    #[cfg(feature = "data-path")]
+    pub(crate) ec_layout: Option<crate::ec::EcLayout>,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1690,6 +1701,15 @@ fn parse_inner(
             "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
         ))?),
     };
+    // S4.12 slice 1: refused at load when malformed or inconsistent with the rest of the file, never clamped
+    #[cfg(feature = "data-path")]
+    let ec_layout = match &v.ec_layout {
+        None => None,
+        Some(raw) => Some(
+            crate::ec::parse_layout(raw, v.drive_writers, pools.len())
+                .map_err(|rule| field(crate::ec::EC_LAYOUT_KEY, rule))?,
+        ),
+    };
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
@@ -1745,6 +1765,8 @@ fn parse_inner(
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
+        #[cfg(feature = "data-path")]
+        ec_layout,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]

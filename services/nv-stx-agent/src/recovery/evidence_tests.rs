@@ -147,7 +147,7 @@ pub(super) fn claimed_token(h: &Arc<ClaimHost>) -> String {
 }
 
 /// A claim host over an activated development card's journal (its `MK`, identity floors and mode state machine).
-fn card_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
+pub(super) fn card_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
     let c = crate::devmode::tests::dev_card(d, true);
     let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
     let (h, _) = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000).unwrap();
@@ -159,8 +159,8 @@ fn card_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
 /// so `providers` and `pending_operations` are `available: false` `ERR_DEPENDENCY_UNAVAILABLE` (a source that cannot be read,
 /// and the answer is still 200); `last_admission` is `ERR_FEATURE_PLANNED`. The read writes no frame. `GET
 /// /v1/recovery` now lists `recovery.evidence.get` possible (with `recovery.resume`, live since slice 3, and
-/// `recovery.providers.create`, live since slice 4, and `recovery.bundles.create`, live since slice 5) and the two other
-/// §3.19 rows planned.
+/// `recovery.providers.create`, live since slice 4, `recovery.bundles.create`, live since slice 5, and
+/// `recovery.journal.rebuild`, live since S2.18) and the one other §3.19 row planned.
 /// E7: the body holds none of the bed's secrets (the recovery public key, the session token, every token prefix, the
 /// challenge nonce, the `MK` public key and every byte run of the key store's files, the bed's paths); positive
 /// control: it holds the key_id and the node_id.
@@ -232,8 +232,8 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
         v["last_admission"],
         serde_json::json!({"available": false, "reason": "ERR_FEATURE_PLANNED"})
     );
-    // E6: the status lists the evidence row possible (and resume, live since slice 3, providers, since slice 4, and
-    // bundles, since slice 5), the two others planned
+    // E6: the status lists the evidence row possible (and resume, live since slice 3, providers, since slice 4,
+    // bundles, since slice 5, and journal rebuild, since S2.18), control-state planned
     let (s, _, st) = rec(&h, 1000, &get(rp::RECOVERY_PATH, Some(&tok)));
     assert_eq!(s, 200, "{st}");
     let ops = json(&st)["operations"].as_array().unwrap().clone();
@@ -250,6 +250,7 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
             "recovery.evidence.get",
             "recovery.bundles.create",
             "recovery.providers.create",
+            "recovery.journal.rebuild",
             "recovery.resume"
         ]
     );
@@ -257,7 +258,7 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
         .iter()
         .filter(|o| o["possible"] == false && o["reason"] == "ERR_FEATURE_PLANNED")
         .count();
-    assert_eq!(planned, 2, "{ops:?}");
+    assert_eq!(planned, 1, "{ops:?}");
     // E7: the positive control first, so the absence checks below can fail
     assert!(body.contains(&a.key_id()) && body.contains(&node));
     assert_no_material(&body, &a.pk(), "the recovery public key");

@@ -240,10 +240,64 @@ impl Body for RecordDirectoryEntry {
                 "retiring_since_ts present exactly for Retiring or Retired",
             ));
         }
-        if self.stripe.is_some() {
-            return Err(bad("stripe is not part of v1 (EC is M2)"));
+        if let Some(s) = &self.stripe {
+            check_stripe(s)?;
         }
         Ok(())
+    }
+}
+
+/// R11's stripe rule without `ec-provisional`: a stripe reference is not part of v1 (EC is M2).
+#[cfg(not(feature = "ec-provisional"))]
+fn check_stripe(_s: &StripeRef) -> Result<(), MdCodecError> {
+    Err(bad("stripe is not part of v1 (EC is M2)"))
+}
+
+/// R11's stripe rule under `ec-provisional` (S4.12 slice 1, XO approval of 12 November 2026; OD-PF-14 provisional): a
+/// SEAM-02 `EcGroupId` (16 bytes, non-zero) and a member index of a GF(2^8) stripe (below 255). The layout itself is the
+/// StripeDescriptor `0x25` row.
+#[cfg(feature = "ec-provisional")]
+fn check_stripe(s: &StripeRef) -> Result<(), MdCodecError> {
+    id(&s.stripe_id, "stripe_id is not a 16-byte non-zero id")?;
+    in_range(s.member_index, 0, 254, "stripe member_index")
+}
+
+/// `schema_id` of the StripeDescriptor `0x25` body: the SEAM-04 §3.12 descriptor bytes verbatim (S4.12 slice 1, in
+/// SEAM-04's `0x04xx` range beside the manifest page's 0x0401; `schema_version` = the descriptor's format version).
+#[cfg(feature = "ec-provisional")]
+pub const STRIPE_DESCRIPTOR_SCHEMA_ID: u16 = 0x0402;
+/// The descriptor format version this subset stores (SEAM-04 §3.12 v1).
+#[cfg(feature = "ec-provisional")]
+pub const STRIPE_DESCRIPTOR_FORMAT_V1: u16 = 1;
+/// The largest descriptor of 255 members: 120 + 255 × 40 + 36 bytes (SEAM-04 §3.12).
+#[cfg(feature = "ec-provisional")]
+pub const MAX_STRIPE_DESCRIPTOR_BYTES: usize = 120 + 255 * 40 + 36;
+
+/// The StripeDescriptor `0x25` body (S4.12 slice 1): the SEAM-04 §3.12 descriptor bytes, stored and returned verbatim,
+/// as ManifestPage's page bytes are. MD checks only the bound and the magic; the reader decodes the descriptor with
+/// SEAM-04 and checks it against the directory rows that name it.
+#[cfg(feature = "ec-provisional")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StripeDescriptorBody(Vec<u8>);
+
+#[cfg(feature = "ec-provisional")]
+impl StripeDescriptorBody {
+    /// Wraps descriptor bytes after the bound and magic check.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for an empty or over-long value, or one that does not start with `b"NVSTXSTR"`.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, MdCodecError> {
+        if bytes.len() > MAX_STRIPE_DESCRIPTOR_BYTES || !bytes.starts_with(b"NVSTXSTR") {
+            return Err(bad(
+                "stripe descriptor is not a SEAM-04 descriptor within its bound",
+            ));
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The descriptor bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 

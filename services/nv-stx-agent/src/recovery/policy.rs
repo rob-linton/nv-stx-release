@@ -30,12 +30,13 @@ use nv_stx_types::id::{AuditEventId, NodeId, PrincipalId, RequestId};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bootstrap_store::Journal;
-use crate::journal::store::{AUDIT_RECORD, PersistPhase};
+use crate::journal::store::{AUDIT_RECORD, PersistPhase, RebuildError, RebuildPlan};
 use crate::mgmt::claim_audit::ACTION_LOCAL_RECOVERY_POLICY_UPDATE;
 use crate::mgmt::listener::OsEntropy;
 use crate::mgmt::local::{
     Headers, MAX_BODY_BYTES, Refusal, request_reconcile, valid_idempotency_key,
 };
+use crate::recovery::journal_rebuild::JournalRebuild;
 
 /// The update route's operation name (`details.common.operation_name`).
 const OPERATION: &str = "local.recovery.policy.update";
@@ -183,6 +184,32 @@ impl RecoveryHost {
             last_seq: frames.last().map_or(0, |f| f.seq),
             live_records: frames.len(),
             state_share: j.state_share(),
+        })
+    }
+
+    /// `POST /v1/recovery/journal/rebuild` under the journal's lock, held throughout so nothing appends between the plan
+    /// and the rebuild's own audit record: the plan (Phase A, nothing written) and, when `apply` and the plan allows it,
+    /// the rebuild with the event `make` builds from that plan as its first append (SEAM-19 owner rulings Q2 (a)-(f)).
+    /// `None` when the journal cannot rebuild (a test double) or its lock is poisoned.
+    pub(crate) fn rebuild_journal(
+        &self,
+        apply: bool,
+        make: impl FnOnce(&RebuildPlan) -> Option<nv_stx_telemetry::audit::DecodedAuditEvent>,
+    ) -> Option<JournalRebuild> {
+        let mut j = self.journal.lock().ok()?;
+        let plan = j.rebuild_plan()?;
+        if !apply || plan.refusal.is_some() {
+            return Some(JournalRebuild::Planned(plan));
+        }
+        let Some(ev) = make(&plan) else {
+            return Some(JournalRebuild::Failed(
+                plan,
+                RebuildError::Verify("the audit record could not be built"),
+            ));
+        };
+        Some(match j.rebuild(&ev) {
+            Ok(r) => JournalRebuild::Rebuilt(r),
+            Err(e) => JournalRebuild::Failed(plan, e),
         })
     }
 

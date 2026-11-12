@@ -25,6 +25,17 @@
 
 use std::fmt;
 
+/// S4.12 slice 1 (XO approval, 12 November 2026, option (a)): the provisional SEAM-04 `coding_scheme` of a stripe this
+/// engine codes: software Cauchy over GF(2^8)/0x11D, the matrix [`ParityMatrix::cauchy`] builds. `OD-PF-14
+/// provisional`: generic-host only, written and read only with the storage `ec_layout` key on, and replaceable at M2
+/// when OD-PF-14 registers the qualified DOCA scheme. Golden-pinned by the Cauchy cases of
+/// `schemas/records/fixtures/ext/cp-012/gf256-rs-records.v1.txt` (`tests/cp012_cauchy.rs`).
+pub const CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL: u16 = 0x8001;
+
+/// The `coding_matrix_version` of [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`]: 1, the construction of
+/// [`ParityMatrix::cauchy`] (OD-PF-14 provisional, replaceable at M2).
+pub const CODING_MATRIX_VERSION_CAUCHY_PROVISIONAL: u16 = 1;
+
 /// Largest fragment this engine accepts, in bytes: a software buffer bound, not a SEAM-04 format limit (SEAM-04
 /// `fragment_length` is a u64). Checked before any allocation.
 pub const MAX_FRAGMENT_LEN: usize = 16 << 20;
@@ -192,6 +203,30 @@ impl ParityMatrix {
             m,
             coefficients,
         })
+    }
+
+    /// The Cauchy parity matrix of the provisional scheme [`CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL`] (OD-PF-14
+    /// provisional, generic-host only, replaceable at M2): `c_ij = 1 / (x_i + y_j)` with `x_i = k + i` (parity row `i`)
+    /// and `y_j = j` (data column `j`), `+` being GF(2^8) addition (XOR). Every `x_i` and `y_j` is a distinct element, so
+    /// no denominator is zero and every square submatrix is invertible (the code is MDS for any `m` erasures). The same
+    /// construction as `tools/fixture-ref/cp012_ref.py`'s `cauchy_example`, which wrote the fixture's Cauchy cases.
+    ///
+    /// # Errors
+    /// [`EcError::Shape`] for `k` or `m` of 0 or `k + m` above [`MAX_FRAGMENTS`].
+    pub fn cauchy(field: Field, k: u8, m: u8) -> Result<Self, EcError> {
+        if k == 0 || m == 0 || usize::from(k) + usize::from(m) > MAX_FRAGMENTS {
+            return Err(EcError::Shape);
+        }
+        let mut coefficients = Vec::with_capacity(usize::from(k) * usize::from(m));
+        for i in 0..m {
+            // k + i <= 254 here (k + m <= 255), so the sum cannot overflow
+            let x = k.checked_add(i).ok_or(EcError::Shape)?;
+            for y in 0..k {
+                // x >= k > y, so x ^ y is never 0
+                coefficients.push(inv(x ^ y));
+            }
+        }
+        Self::new(field, k, m, coefficients)
     }
 
     /// The field.

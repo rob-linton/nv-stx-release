@@ -1122,10 +1122,10 @@
       "method": "POST",
       "path_template": "/v1/recovery/journal/rebuild",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.journal.rebuild" },
       "roles": [],
-      "body": { "kind": "none" },
+      "body": { "kind": "json", "max_bytes": 1024 },
       "idempotency": "not_applicable",
       "revision": "none",
       "async_kind": null,
@@ -1134,10 +1134,13 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 88,
+      "request_schema": "RecoveryJournalRebuild",
+      "response_schema": "RecoveryJournalRebuildReport",
       "openapi": {
-        "summary": "Rebuild the host journal (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 202, "description": "Accepted" },
-        "problems": [401, 501]
+        "summary": "Rebuild in place a host journal that is read-only after an I/O error, for a recovery session on agent.recovery.local (SEAM-17 §3.19 Journal rebuild: from the last valid snapshot and readable frames; never resets identity or floors). A restart of nv-stx-agent is the documented first remedy; this is the in-place alternative. apply false is Phase A only: it reports what would be kept and cut and writes nothing. apply true cuts the unacknowledged tail back to the last acknowledged frame boundary (ftruncate, fdatasync, directory fsync), reopens the journal on fresh descriptors, refuses unless every acknowledged frame's seq and CRC and the identity, floors and recovery policy are byte-identical and nothing complete lies past the acknowledged boundary, then writes its audit record (mgt.recovery.journal_rebuilt, action 88, the recovery-role origin flag) as the first append; on any refusal the journal stays read-only with nothing appended. A journal damaged at open is refused. Works without quorum, CP-019, CP-023 or TiKV",
+        "success": { "status": 200, "description": "What the rebuild found or did, with what it keeps, cuts and preserves" },
+        "problems": [400, 401, 403, 413, 421, 500, 503]
       }
     },
     {

@@ -188,6 +188,9 @@ pub(crate) mod part_ready;
 pub(crate) mod reclaim;
 #[cfg(feature = "data-path")]
 pub(crate) mod route_put;
+// S4.12 slice 1: a PUT's EC plan (`ec_layout`) over the node's pools, and its stripe sizing
+#[cfg(feature = "data-path")]
+pub(crate) mod ec;
 // P3b-2 S4: where the exec server's metadata, stand-ins and rings come from (the bed file, or the product start)
 #[cfg(feature = "data-path")]
 pub(crate) mod source;

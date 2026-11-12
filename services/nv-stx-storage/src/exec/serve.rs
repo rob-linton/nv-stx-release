@@ -107,9 +107,10 @@ use nv_stx_types::guard::PolicyGuardSet;
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
 
-// S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools
+// S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
+// six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
-mod drive_tests;
+pub(in crate::exec) mod drive_tests;
 
 /// The inline window that fits a 64 KiB frame body: 60 KiB, so an encoded `StreamEvent` fits (nv-stx8's pilot framing,
 /// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
@@ -603,6 +604,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     stripe: StripeMode,
     /// S6.27: the per-drive writer path and striping (`drive_writers`); on by default.
     drive_writers: bool,
+    /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
+    ec: Option<crate::ec::EcSetup>,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
@@ -882,6 +885,7 @@ impl<S: ExecSource> ExecHost<S> {
             pools,
             stripe: DEFAULT_STRIPE,
             drive_writers: false,
+            ec: None,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1596,6 +1600,21 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S4.12 slice 1 (`ec_layout`): one-stripe PUTs are erasure coded over the node's pools with the injected coder,
+    /// and the GET engine rebuilds a lost record with it. `None` changes nothing.
+    pub(crate) fn with_ec(mut self, ec: Option<crate::ec::EcSetup>) -> Self {
+        if let Some(e) = &ec {
+            tracing::warn!(
+                key = crate::ec::EC_LAYOUT_KEY,
+                k = e.layout.k,
+                m = e.layout.m,
+                "exec: one-stripe PUTs are erasure coded (S4.12 slice 1; coding scheme 0x8001, OD-PF-14 provisional)"
+            );
+        }
+        self.ec = ec;
+        self
+    }
+
     /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.
     pub(crate) fn with_whole_digest_on(
         mut self,
@@ -1793,6 +1812,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         );
         // option (A), E5: the replay floor follows the segments this process closes (only after the replay succeeded)
         spawn_replay_floor(drives.clone(), per_pool, self.bench.clone());
+        // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
+        if let Some(ec) = &self.ec {
+            engine.set_parity_coder(Arc::clone(&ec.coder));
+        }
         let _ = self.data.set(DataPath {
             engine,
             drives,
@@ -3135,6 +3158,12 @@ impl<S: ExecSource> SessionExec<S> {
         // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
         // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
         // `drive_writers = false`: no plan, so the PUT writes inline through its home pool
+        // S4.12 slice 1: with `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation
+        let ec = self
+            .host
+            .ec
+            .as_ref()
+            .and_then(|e| super::ec::plan(e, &*data.drives, &scopes, h, a.placement));
         let stripe = data
             .drive_writers
             .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
@@ -3159,6 +3188,7 @@ impl<S: ExecSource> SessionExec<S> {
             scope: store_scope,
             reclaim,
             stripe,
+            ec,
             publisher: &publisher,
             rt: &self.host.rt,
             keys: &self.host.keys,

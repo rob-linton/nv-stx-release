@@ -31,7 +31,9 @@ use nv_stx_types::generation::DevelopmentEpoch;
 
 use super::*;
 use crate::identity_floors::Keys;
-use crate::journal::store::{AUDIT_RECORD, LocalOnlyMutation, PersistError, Store};
+use crate::journal::store::{
+    AUDIT_RECORD, LocalOnlyMutation, PersistError, RebuildError, RebuildPlan, Rebuilt, Store,
+};
 
 /// The journal's node.
 pub(crate) const NODE: [u8; 16] = [9; 16];
@@ -109,6 +111,12 @@ impl Journal for TestJournal {
             return Err(PersistError::AuditReserveFull);
         }
         self.store.append::<LocalOnlyMutation>(records)
+    }
+    fn rebuild_plan(&self) -> Option<RebuildPlan> {
+        Journal::rebuild_plan(&self.store)
+    }
+    fn rebuild(&mut self, ev: &DecodedAuditEvent) -> Result<Rebuilt, RebuildError> {
+        Journal::rebuild(&mut self.store, ev)
     }
 }
 

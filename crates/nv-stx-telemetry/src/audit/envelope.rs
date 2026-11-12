@@ -325,6 +325,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_ACCOUNT_CREATED, &MGT_MEMBER),
         (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_RESUMED, &MGT_MEMBER),
+        (kinds::MGT_RECOVERY_JOURNAL_REBUILT, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -426,6 +427,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtAccountCreated(_) => kinds::MGT_ACCOUNT_CREATED,
         Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
         Details::MgtRecoveryResumed(_) => kinds::MGT_RECOVERY_RESUMED,
+        Details::MgtRecoveryJournalRebuilt(_) => kinds::MGT_RECOVERY_JOURNAL_REBUILT,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -542,6 +544,15 @@ fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
 
 fn id16(b: &[u8]) -> bool {
     b.len() == 16 && b.iter().any(|x| *x != 0)
+}
+
+/// A recovery key's `key_id` text: `sha256:` and 64 lowercase hex.
+fn key_id_text(k: &str) -> bool {
+    k.strip_prefix("sha256:").is_some_and(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn opt_len(b: &[u8], n: usize) -> bool {
@@ -1019,14 +1030,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtRecoveryResumed(m) => {
             common_ok(m.common.as_ref())?;
             // SEAM-18 INV-TEL-07: the key's digest in its key_id text form only, never key bytes
-            ensure(
-                m.key_id.strip_prefix("sha256:").is_some_and(|h| {
-                    h.len() == 64
-                        && h.bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                }),
-                "details.key_id",
-            )
+            ensure(key_id_text(&m.key_id), "details.key_id")
+        }
+        Details::MgtRecoveryJournalRebuilt(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-07: the key's digest in its key_id text form only, never key bytes; the counts are any
+            // value (an I/O error may have left nothing to cut)
+            ensure(key_id_text(&m.key_id), "details.key_id")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;
