@@ -33,8 +33,8 @@ use std::thread::JoinHandle;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, PfError, ReadRequest, RecordWrite, ScannedSegment, SegmentRef,
-    StoreScope, WriteBatch,
+    EncodedRecord, EncodedStore, GatherBatch, GatherWrite, PfError, ReadRequest, RecordWrite,
+    ScannedSegment, SegmentRef, StoreScope, WriteBatch,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, err, pf};
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DriveIo, WriteDone, WriteJob};
@@ -315,6 +315,10 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
             return refused(job, pf::PF_POOL_READ_ONLY);
         }
         let out = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            // S6.27 (the PUT copy-cut): records held as parts are written from their parts, never joined
+            if job.records.iter().any(|r| !r.parts.is_empty()) {
+                return Self::run_gathered(&self.store, &job);
+            }
             let records: Vec<RecordWrite<'_>> = job
                 .records
                 .iter()
@@ -354,6 +358,47 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
             receipts,
             payloads: payloads(job),
         }
+    }
+}
+
+impl<P: EncodedStore + PoolIdOf> Drive<P> {
+    /// S6.27 (the PUT copy-cut): a job whose records hold their bytes as parts (`OwnedRecord::parts`, the received
+    /// windows), written through `write_records_gathered`: the parts are borrowed as they are, never joined. A record
+    /// without parts is its one `payload` part.
+    fn run_gathered(store: &P, job: &WriteJob) -> Result<Vec<DurabilityReceipt>, PfError> {
+        let parts: Vec<Vec<&[u8]>> = job
+            .records
+            .iter()
+            .map(|r| {
+                if r.parts.is_empty() {
+                    vec![r.payload.as_slice()]
+                } else {
+                    r.parts.iter().map(|b| &b[..]).collect()
+                }
+            })
+            .collect();
+        let records: Vec<GatherWrite<'_>> = job
+            .records
+            .iter()
+            .zip(&parts)
+            .map(|(r, p)| GatherWrite {
+                record_id: r.record_id,
+                kind: r.kind,
+                security_domain: r.security_domain,
+                representation: r.representation,
+                logical_length: r.logical_length,
+                parts: p,
+                tlvs: &r.tlvs,
+                staging_lease: r.staging_lease,
+            })
+            .collect();
+        let batch = GatherBatch {
+            lane: job.lane,
+            media: job.media,
+            records: &records,
+            stream: job.stream,
+        };
+        block_on(store.write_records_gathered(&job.scope, batch))
     }
 }
 
@@ -459,6 +504,24 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
             return Err(refusal(pf::PF_POOL_READ_ONLY));
         }
         let out = d.store.write_records(scope, batch).await;
+        if let Err(e) = &out {
+            self.note(d, e);
+        }
+        out
+    }
+
+    // S6.27: forwarded like `write_records`, so a payload in parts reaches the pool's store as parts (the trait's
+    // default would join them)
+    async fn write_records_gathered(
+        &self,
+        scope: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        let d = self.by_allocation(scope)?;
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let out = d.store.write_records_gathered(scope, batch).await;
         if let Err(e) = &out {
             self.note(d, e);
         }

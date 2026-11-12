@@ -53,13 +53,18 @@ pub(in crate::exec) struct Bed {
 }
 
 pub(in crate::exec) fn bed(tag: &str) -> Bed {
+    bed_sized(tag, 1 << 26)
+}
+
+/// [`bed`] whose segments roll over past `target` bytes.
+fn bed_sized(tag: &str, target: u64) -> Bed {
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let mut roots = Vec::new();
     let mut stores = Vec::new();
     let mut pools = Vec::new();
     for i in 0..6u8 {
         let (p, a) = ([0x90 + i; 16], [0xA0 + i; 16]);
-        let (root, store) = real_pool(&format!("{tag}-{i}"), p, a, &ids);
+        let (root, store) = real_pool_sized(&format!("{tag}-{i}"), p, a, &ids, target);
         roots.push(root);
         stores.push(store);
         pools.push(PoolData {
@@ -141,6 +146,17 @@ async fn put_with(
     body: &[u8],
     coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
 ) -> (Mem, PutRequest) {
+    put_fed(bed, key, body, coder, false).await
+}
+
+/// [`put_with`], with the body fed as shared windows (`write_shared`, the S6.27 copy-cut) when `shared`.
+async fn put_fed(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    shared: bool,
+) -> (Mem, PutRequest) {
     let ec = coder.is_some();
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -171,7 +187,13 @@ async fn put_with(
     assert_eq!(s.erasure_coded(), ec);
     let mut rids = EcIds(Ids(if ec { 0xE0 } else { 0xF0 }, 0));
     for w in body.chunks(1 << 20) {
-        s.write(w, &mut rids).await.unwrap();
+        if shared {
+            s.write_shared(prost::bytes::Bytes::copy_from_slice(w), &mut rids)
+                .await
+                .unwrap();
+        } else {
+            s.write(w, &mut rids).await.unwrap();
+        }
     }
     let ready = s.finish().unwrap();
     let on = |rs: &[DurabilityReceipt]| -> Vec<DriveId> {
@@ -502,6 +524,30 @@ async fn s412_the_key_off_writes_plain_on_the_same_pools() {
     assert!(matches!(e, Some(GetError::NotLocal)), "{e:?}");
 }
 
+/// S6.27 with S4.12: an erasure-coded PUT fed shared windows (the copy-cut's `write_shared`; its data fragments are
+/// joined for the parity computation) stores the same stripe as a copied PUT. ALLOW: it reads back exact, whole and
+/// with any two pools lost. DENY: a third loss releases no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s627_an_erasure_coded_put_fed_shared_windows_reads_back_with_two_pools_lost() {
+    let bed = bed("ec-shared");
+    let body = body();
+    let (md, req) = put_fed(
+        &bed,
+        b"ec-shared",
+        &body,
+        Some(crate::ec::tests::test_coder()),
+        true,
+    )
+    .await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [&[0][..], &[3], &[5], &[0, 1], &[3, 5]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 4])).await;
+    refused("[0, 1, 4]", &got, e);
+}
+
 /// S4.12 review M2. DENY: a GET of an erasure-coded object on a node that holds none of its stripe's pools (only another
 /// pool of the namespace) is `NotLocal`, so the lb routes it to the records' holder (E4), never `IO_INTEGRITY_FAILURE`;
 /// whole and by range, with no byte. PRESERVE: a node holding one member of the stripe (fewer than k) is still the
@@ -632,4 +678,342 @@ async fn s412_the_cp012_library_codes_and_rebuilds_a_stripe_through_the_c_abi() 
     }
     let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 4])).await;
     refused("cabi [0, 1, 4]", &got, e);
+}
+
+// ---- S4.12 M3: deleting or overwriting an erasure-coded object frees its parity records ------------------------
+
+/// Segments that hold one fragment record each (a fragment is `RS`, about 2.5 MiB; two pass 3 MiB, and so does a
+/// fragment beside the plain record), so a dead record's segment holds no live neighbour: a segment shared with a live
+/// record keeps its bytes until compaction (SEAM-04 §3.18), whatever the record.
+const M3_SEGMENT: u64 = 3 << 20;
+/// The plain object's length: one record.
+const M3_PLAIN: usize = 1_500_000;
+
+fn id16(fill: u8, tag: u8) -> [u8; 16] {
+    let mut b = [fill; 16];
+    b[0] = tag;
+    b
+}
+
+/// The context's bucket record, unversioned and Active, as CreateBucket writes it: a DELETE refuses without one, and a
+/// publication hands its superseded version to CP-017 only with one.
+fn seed_unversioned_bucket(md: &Mem) {
+    use nv_stx_metadata::authority::{BucketRecordKey, Record, RecordKey, ScopePurpose};
+    use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+    use nv_stx_types::Cbe;
+    let c = ctx();
+    let b = c.bucket().unwrap();
+    let rec = BucketRecord {
+        bucket_id: b.bucket.as_bytes().to_vec(),
+        name: b"photos".to_vec(),
+        owner_principal: vec![6; 16],
+        created_at_ns: 1,
+        versioning: Versioning::Unversioned as i32,
+        encryption_profile: b.encryption.id.as_bytes().to_vec(),
+        pipeline_generation: b.pipeline_generation.get(),
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: b.to_cbe_vec(),
+        provider_attachment: Vec::new(),
+    };
+    let scope = MetadataScope::from_verified(&c, ScopePurpose::ObjectIo).unwrap();
+    let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    md.rows.lock().unwrap().insert(key, (1, body));
+}
+
+/// A PUT of `body` at `key` published into `md` beside the PUTs before it, built as [`put_with`] builds it (4+2 with the
+/// test coder and home pool 0, so member `i` is on pool `i`, when `ec`; else plain on the home pool), at generation
+/// `[generation; 16]`, with record, stripe, lease, commit and event IDs tagged `tag`. Returns the request and the record
+/// IDs the PUT's own receipts name (the oracle): its data records in order, then its parity records.
+async fn put_into(
+    bed: &Bed,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+    ec: bool,
+    tag: u8,
+    generation: u8,
+) -> (PutRequest, Vec<RecordId>) {
+    let ctx = ctx();
+    let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
+    let mut req = put_req(body.len() as u64, key);
+    req.generation = InternalGenerationId::from_bytes([generation; 16]).unwrap();
+    let limits = if ec {
+        ec_limits(body.len() as u64, 4, &EngineLimits::DEFAULT).unwrap()
+    } else {
+        EngineLimits::DEFAULT
+    };
+    let mut s = PutSession::begin(
+        &ctx,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes(id16(0x41, tag)).unwrap(),
+    )
+    .unwrap();
+    if ec {
+        let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+        let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
+            .unwrap()
+            .unwrap();
+        let plan = crate::exec::ec::plan(&setup, &*bed.set, &scopes, 0, 1).unwrap();
+        assert!(s.set_ec(&ctx, plan).unwrap());
+    }
+    assert_eq!(s.erasure_coded(), ec);
+    let mut rids = EcIds(Ids(tag, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let mut records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+    if let Some(rows) = ready.ec() {
+        records.extend(rows.parity().iter().map(|r| r.record_id));
+    }
+    assert_eq!(
+        records.len(),
+        if ec { 6 } else { 1 },
+        "harness: the PUT's records"
+    );
+    let sha = *ready.sha256();
+    let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
+    let verdict = ready
+        .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
+        .unwrap();
+    publish(
+        md,
+        &PublishRequest {
+            tso_ordered: false,
+            ctx: &ctx,
+            put: &req,
+            verdict: &verdict,
+            commit_id: commit,
+            manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
+            receipts: ready.receipts(),
+            inline: ready.inline(),
+            etag: b"\"e\"".to_vec(),
+            committed_at_ns: i64::from(tag),
+            placement_generation: 1,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            writer: None,
+            quota: None,
+            retention: Default::default(),
+            ec: ready.ec(),
+        },
+    )
+    .await
+    .unwrap();
+    (req, records)
+}
+
+/// Every record each of `bed`'s pools holds, by pool, from CP-014's own segment scan (no metadata row is read).
+async fn on_pools(bed: &Bed) -> Vec<Vec<RecordId>> {
+    let ctx = ctx();
+    let mut out = Vec::new();
+    for p in &bed.pools {
+        let segments = bed
+            .set
+            .scan_segments(&store_scope_only(p, &ctx))
+            .await
+            .unwrap();
+        out.push(
+            segments
+                .iter()
+                .flat_map(|s| s.records.iter().map(|r| r.record_id))
+                .collect(),
+        );
+    }
+    out
+}
+
+/// The product reclaimer's passes over `bed` (`Reclaimer::run_once`, each pool swept under its own READ and RECLAIM
+/// scopes as `spawn_reclaimer` builds them) until a pass retires and unlinks nothing; the segments unlinked.
+async fn reclaim_passes(bed: &Bed, md: &Mem, r: &crate::exec::reclaim::Reclaimer) -> usize {
+    let mut unlinked = 0;
+    for _ in 0..4 {
+        let run = r
+            .run_once(md, &*bed.set, |ctx, cap| {
+                bed.pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .await;
+        unlinked += run.unlinked_segments;
+        if run.retired_rows == 0 && run.unlinked_segments == 0 {
+            break;
+        }
+    }
+    unlinked
+}
+
+/// Member `i` of a 4+2 stripe's record list (data `0..4`, parity `4..6`), or the plain object's record.
+fn role(records: &[RecordId], i: usize) -> &'static str {
+    match (records.len(), i) {
+        (6, 0..4) => "data",
+        (6, _) => "parity",
+        _ => "plain",
+    }
+}
+
+/// Every one of `records` is on no pool.
+fn gone(pools: &[Vec<RecordId>], records: &[RecordId], what: &str) {
+    for (i, r) in records.iter().enumerate() {
+        assert!(
+            pools.iter().all(|p| !p.contains(r)),
+            "{what}: its {} record {i} is still on its pool",
+            role(records, i)
+        );
+    }
+}
+
+/// Every one of `records` is still on a pool (a 4+2 member `i` on pool `i`).
+fn kept(pools: &[Vec<RecordId>], records: &[RecordId], what: &str) {
+    for (i, r) in records.iter().enumerate() {
+        let on = if records.len() == 6 {
+            pools[i].contains(r)
+        } else {
+            pools.iter().any(|p| p.contains(r))
+        };
+        assert!(on, "{what}: its {} record {i} is gone", role(records, i));
+    }
+}
+
+/// The whole object of `req` reads back as `want` through the GET engine, every pool open.
+async fn reads_back(
+    bed: &Bed,
+    engine: &GetEngine<Snaps>,
+    req: &PutRequest,
+    want: &[u8],
+    what: &str,
+) {
+    let (got, e) = read(engine, req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(e.is_none(), "{what}: {e:?}");
+    assert!(
+        got == want,
+        "{what}: {} bytes back, not the PUT's",
+        got.len()
+    );
+}
+
+/// S4.12 M3 (XO): deleting an erasure-coded object frees its parity records. ALLOW: a 4+2 PUT, deleted through the exec
+/// DELETE arm's commit (`serve::delete_commit`, which commits the gc.handoff and notes the namespace for CP-017), then
+/// the product reclaimer's passes: every one of the stripe's six records (their IDs from the PUT's own receipts), the
+/// four data and the two parity, is gone from its pool by CP-014's own scan, six segments unlinked. PRESERVE, in the
+/// same passes: a live 4+2 object's six records and a plain object's record stay, and both read back exact.
+/// Falsification: without `reclaim::stripe_parity` the parity rows stay `Protected` and their two segments are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    let bed = bed_sized("ec-m3-del", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body();
+    let live_body: Vec<u8> = body.iter().rev().copied().collect();
+    let plain_body = &body[..M3_PLAIN];
+    let (gone_req, deleted) = put_into(&bed, &md, b"m3-gone", &body, true, 0xE1, 0x21).await;
+    let (live_req, live) = put_into(&bed, &md, b"m3-live", &live_body, true, 0xE2, 0x22).await;
+    let (plain_req, plain) = put_into(&bed, &md, b"m3-plain", plain_body, false, 0xF1, 0x23).await;
+    let before = on_pools(&bed).await;
+    kept(&before, &deleted, "harness: the 4+2 object to delete");
+    kept(&before, &live, "harness: the live 4+2 object");
+    kept(&before, &plain, "harness: the plain object");
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let c = ctx();
+    let (generation, _, _) = tokio::task::block_in_place(|| {
+        super::super::delete_commit(
+            &md,
+            &tokio::runtime::Handle::current(),
+            None,
+            &reclaim,
+            &sealer,
+            CAP,
+            &DeleteRequest {
+                ctx: &c,
+                bucket: gone_req.bucket,
+                key: &gone_req.key,
+                generation: gone_req.generation,
+                commit_id: CommitId::from_bytes(id16(0x65, 0xD1)).unwrap(),
+                handoff_event_id: OutboxEventId::from_bytes(id16(0x66, 0xD1)).unwrap(),
+                now_ns: 0,
+                removed_event_id: None,
+                versioning: None,
+                marker_generation: None,
+                withdraw: &[],
+                withdraw_ids: &[],
+            },
+        )
+    })
+    .expect("the DELETE commits");
+    assert_eq!(generation, gone_req.generation);
+    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    let after = on_pools(&bed).await;
+    gone(&after, &deleted, "the deleted 4+2 object");
+    kept(&after, &live, "the live 4+2 object");
+    kept(&after, &plain, "the plain object");
+    assert_eq!(
+        unlinked, 6,
+        "one segment per record of the deleted stripe, and no other"
+    );
+    let engine = engine(&bed, md);
+    reads_back(&bed, &engine, &live_req, &live_body, "the live 4+2 object").await;
+    reads_back(&bed, &engine, &plain_req, plain_body, "the plain object").await;
+}
+
+/// S4.12 M3 (XO): overwriting an erasure-coded object frees the old version's parity records. ALLOW: a 4+2 PUT, then a
+/// second 4+2 PUT over the same key (its publication commits the old version's gc.handoff; the PUT arm notes the
+/// namespace for CP-017), then the product reclaimer's passes: every one of the old stripe's six records (IDs from that
+/// PUT's own receipts), parity included, is gone from its pool by CP-014's own scan, six segments unlinked. PRESERVE, in
+/// the same passes: the new version's six records and a plain object's record stay, and both read back exact.
+/// Falsification: without `reclaim::stripe_parity` the old parity's two segments are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_m3_overwriting_an_erasure_coded_object_frees_the_old_parity_records() {
+    use crate::exec::reclaim::Reclaimer;
+    let bed = bed_sized("ec-m3-over", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body();
+    let new_body: Vec<u8> = body.iter().rev().copied().collect();
+    let plain_body = &body[..M3_PLAIN];
+    let (_, old) = put_into(&bed, &md, b"m3-key", &body, true, 0xE3, 0x31).await;
+    let (plain_req, plain) = put_into(&bed, &md, b"m3-plain", plain_body, false, 0xF3, 0x33).await;
+    let (new_req, new) = put_into(&bed, &md, b"m3-key", &new_body, true, 0xE4, 0x32).await;
+    let before = on_pools(&bed).await;
+    kept(&before, &old, "harness: the overwritten version");
+    kept(&before, &new, "harness: the new version");
+    kept(&before, &plain, "harness: the plain object");
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    // as the PUT arm does after its commit (serve.rs `put`)
+    reclaim.note(&ctx(), CAP);
+    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    let after = on_pools(&bed).await;
+    gone(&after, &old, "the overwritten 4+2 version");
+    kept(&after, &new, "the new 4+2 version");
+    kept(&after, &plain, "the plain object");
+    assert_eq!(
+        unlinked, 6,
+        "one segment per record of the overwritten stripe, and no other"
+    );
+    let engine = engine(&bed, md);
+    reads_back(&bed, &engine, &new_req, &new_body, "the new 4+2 version").await;
+    reads_back(&bed, &engine, &plain_req, plain_body, "the plain object").await;
 }

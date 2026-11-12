@@ -375,6 +375,145 @@ impl SessionError {
     }
 }
 
+/// The start's log line when storage ends a session before it is Ready with no SESSION_ERROR ([`StartError`]).
+pub(crate) const SESSION_LIMIT_HINT: &str = "storage closed a new session before it was ready: storage's session limit (40) may be exhausted by other lbs on the same storage; set lbs_per_storage to the number of lbs that dial each storage process";
+
+/// A storage session at start (the first, an exec-pool one or a META-only one) that did not form, with where it was
+/// going: the start ends with its [`SessionError`]'s exit code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartError {
+    /// The start's step (`"start"`, `"start (exec pool)"`, `"start (META sessions)"`).
+    pub(crate) phase: &'static str,
+    /// The storage target's index in `storage_targets` (0: the one registry socket).
+    pub(crate) target: usize,
+    /// Its socket.
+    pub(crate) socket: PathBuf,
+    /// The sessions this lb already held on that target.
+    pub(crate) opened: u32,
+    /// The configured `lbs_per_storage`.
+    pub(crate) lbs_per_storage: u32,
+    /// Why the session did not form.
+    pub(crate) error: SessionError,
+}
+
+impl StartError {
+    /// Whether storage ended the connection before the session was Ready without a SESSION_ERROR (an EOF, or a send
+    /// or receive failure on its close): what storage does to a connection over its session limit, so that limit may
+    /// be the cause (other lbs may hold the sessions), but it is not proven.
+    pub(crate) fn session_limit_suspected(&self) -> bool {
+        matches!(
+            self.error,
+            SessionError::Closed | SessionError::Transport(_)
+        )
+    }
+
+    /// The exit code: the session error's own (75, or 70 for a local failure).
+    pub(crate) fn exit_code(&self) -> u8 {
+        self.error.exit_code()
+    }
+
+    /// Logs the refusal: a suspected session limit by name ([`SESSION_LIMIT_HINT`]), anything else as the session
+    /// error logs itself.
+    pub(crate) fn log(&self) {
+        if !self.session_limit_suspected() {
+            self.error.log(self.phase);
+            return;
+        }
+        let why = match self.error {
+            SessionError::Transport(w) => w,
+            _ => "eof",
+        };
+        tracing::error!(
+            phase = self.phase,
+            class = self.error.class(),
+            why,
+            target = self.target,
+            socket = %self.socket.display(),
+            opened = self.opened,
+            lbs_per_storage = self.lbs_per_storage,
+            storage_max_sessions = crate::config::STORAGE_MAX_SESSIONS,
+            "{SESSION_LIMIT_HINT}"
+        );
+    }
+}
+
+/// The sessions a start forms beside the first (`targets[0]`'s, already Ready): `exec` exec sessions on every target in
+/// turn (target 0's first is that one), then `meta` META-only sessions spread over the targets. All before READY.
+///
+/// # Errors
+/// The first session that did not form, as a [`StartError`].
+#[cfg(feature = "provider-cp-021")]
+pub(crate) async fn establish_pool(
+    me: &Identity,
+    targets: &[Inputs],
+    p: &StartParams,
+    exec: u32,
+    meta: u32,
+    lbs_per_storage: u32,
+) -> Result<(Vec<(usize, Ready)>, Vec<(usize, Ready)>), StartError> {
+    let mut opened = vec![0u32; targets.len()];
+    if let Some(o) = opened.first_mut() {
+        *o = 1;
+    }
+    let refused = |phase, t: usize, ins: &Inputs, opened: &[u32], error| StartError {
+        phase,
+        target: t,
+        socket: ins.path.clone(),
+        opened: opened.get(t).copied().unwrap_or(0),
+        lbs_per_storage,
+        error,
+    };
+    let mut more = Vec::new();
+    // E4b: `exec` sessions on every target (target 0's first is the Ready one)
+    for (t, ins) in targets.iter().enumerate() {
+        let n = if t == 0 { 1 } else { 0 };
+        for _ in n..exec {
+            match establish(me, ins, p).await {
+                Ok(r) => {
+                    more.push((t, r));
+                    if let Some(o) = opened.get_mut(t) {
+                        *o = o.saturating_add(1);
+                    }
+                }
+                Err(e) => return Err(refused("start (exec pool)", t, ins, &opened, e)),
+            }
+        }
+    }
+    let mut meta_only = Vec::new();
+    // E4b: the META-only sessions spread over every target in turn (any node serves META once E4c lets a pool-less
+    // node do so), so one node down leaves META on the others
+    for m in 0..meta as usize {
+        let t = m % targets.len().max(1);
+        let Some(ins) = targets.get(t) else {
+            break;
+        };
+        match establish_as(me, ins, p, SessionKind::Meta).await {
+            Ok(r) => {
+                meta_only.push((t, r));
+                if let Some(o) = opened.get_mut(t) {
+                    *o = o.saturating_add(1);
+                }
+            }
+            Err(e) => return Err(refused("start (META sessions)", t, ins, &opened, e)),
+        }
+    }
+    Ok((more, meta_only))
+}
+
+impl Inputs {
+    /// A [`StartError`] for the first session on this target (`targets[0]`), which [`establish_pool`] does not open.
+    pub(crate) fn first_refused(&self, lbs_per_storage: u32, error: SessionError) -> StartError {
+        StartError {
+            phase: "start",
+            target: 0,
+            socket: self.path.clone(),
+            opened: 0,
+            lbs_per_storage,
+            error,
+        }
+    }
+}
+
 /// One packet the lb sends. Every frame's packet is wiped once sent (SEAM-08 INV-RPC-19), except the EVENT of a PUT
 /// window ([`streams::EventBody::payload`], lane nv-stx's ruling): object bytes in a plain allocation, freed once sent,
 /// never pooled or reused.

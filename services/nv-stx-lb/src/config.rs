@@ -71,11 +71,23 @@ pub(crate) struct Values {
     /// few cores with storage (a BlueField-3's eight).
     #[serde(default)]
     md5_workers: Option<u32>,
+    /// Every build: how many lbs dial each storage process, 1..=[`MAX_LBS_PER_STORAGE`]; absent means 1. Storage holds
+    /// at most [`STORAGE_MAX_SESSIONS`] sessions, so each lb's sessions per storage target are sized to its share
+    /// ([`exec_sessions_for`]): 1 keeps [`MAX_EXEC_SESSIONS`], 2 gives 15 (19 with the META-only ones), 7 gives 1. For a
+    /// host where two or more lbs share one storage.
+    #[serde(default)]
+    lbs_per_storage: Option<u32>,
     /// D9-4c PILOT (bed only): how many storage sessions the exec path holds, 1..=[`MAX_EXEC_SESSIONS`]; absent means
     /// [`MAX_EXEC_SESSIONS`].
     #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     exec_sessions: Option<u32>,
+    /// S6.29-AIS-L1 option C (every build): whether a single-shot PutObject prefers a storage worker on the lb's own
+    /// node (`pipeline::exec::place`); absent means off. The locality preference is an unmeasured performance lever, so
+    /// it stays off until measured (the operator's "always measure first"); the namespace-eligibility handling (a
+    /// reserve-time decline cached, then one alternate) works either way.
+    #[serde(default)]
+    put_local_preference: Option<bool>,
     /// E4b, S5.6 (every build since S5.6): the storage nodes' 0x0021 sockets, absolute, one per node; absent means the
     /// one registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
     #[serde(default)]
@@ -221,6 +233,41 @@ struct Authz {
 /// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`). A product build always opens this many (S1.23: the
 /// `exec_sessions` key is a bed tunable, not a SEAM-19 key).
 pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
+
+// SEAM-08 INV-RPC-16: storage holds at most this many sessions (nv-stx-storage `acceptor::MAX_SESSIONS`) and closes a
+// further connection at once, with no wire signal; every lb that dials it shares them
+pub(crate) const STORAGE_MAX_SESSIONS: u32 = 40;
+
+/// The storage sessions beside an exec pool of more than one session that carry META only. Storage answers META on a
+/// session's own thread, so on a session shared with exec work a lookup waited behind that work (b1, c32 1 MiB PUT:
+/// `ReadPolicyState` 26 ms p50 / 109 ms p90 at the lb against a 5.7 ms serve, authorization 92 / 180 ms; with these,
+/// 6.3 / 8.6 ms and 13 / 16 ms). Four keep the 32-session pool and these under storage's 40 sessions, with room left
+/// for a re-established one.
+pub(crate) const META_SESSIONS: u32 = 4;
+
+/// The highest `lbs_per_storage`: the most lbs whose sessions ([`exec_sessions_for`]) fit one storage.
+pub(crate) const MAX_LBS_PER_STORAGE: u32 = 7;
+
+/// The exec sessions per storage target of an lb that shares each storage with `lbs_per_storage - 1` others, or `None`
+/// when no exec session fits that share. Each lb takes an equal part of storage's [`STORAGE_MAX_SESSIONS`] less one
+/// (the slot a re-established session takes while its lost one still holds its own), and [`META_SESSIONS`] of that
+/// part go to the META-only sessions; the rest, at most [`MAX_EXEC_SESSIONS`], is the exec pool. 1 → 32, 2 → 15, 3 → 9,
+/// 7 → 1 (which then carries META too), 0 or 8 and more → `None`.
+pub(crate) const fn exec_sessions_for(lbs_per_storage: u32) -> Option<u32> {
+    if lbs_per_storage == 0 {
+        return None;
+    }
+    let part = (STORAGE_MAX_SESSIONS - 1) / lbs_per_storage;
+    match part.saturating_sub(META_SESSIONS) {
+        0 => None,
+        n if n > MAX_EXEC_SESSIONS => Some(MAX_EXEC_SESSIONS),
+        n => Some(n),
+    }
+}
+
+// the key's range is exactly the shares `exec_sessions_for` sizes
+const _: () = assert!(exec_sessions_for(MAX_LBS_PER_STORAGE).is_some());
+const _: () = assert!(exec_sessions_for(MAX_LBS_PER_STORAGE + 1).is_none());
 
 /// S6.27: the most PUT-ETag MD5 workers the lb starts, and the `md5_workers` key's upper bound.
 pub(crate) const MAX_MD5_WORKERS: usize = 16;
@@ -558,9 +605,14 @@ pub(crate) struct LbConfig {
     pub(crate) catalog: Option<CatalogConfig>,
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
     pub(crate) topology: Topology,
-    /// D9-4c PILOT: the exec path's storage sessions (the bed's `exec_sessions`, 1..=32, default 32; a product build's
-    /// is always [`MAX_EXEC_SESSIONS`]).
+    /// D9-4c PILOT: the exec path's storage sessions per target (the bed's `exec_sessions`, 1..=32, default 32; a
+    /// product build's is [`MAX_EXEC_SESSIONS`]), at most [`exec_sessions_for`] `lbs_per_storage`: the smaller wins.
     pub(crate) exec_sessions: u32,
+    /// S6.29-AIS-L1 option C: whether a single-shot PutObject prefers the lb's own node (the `put_local_preference`
+    /// key, every build, default off).
+    pub(crate) put_local_preference: bool,
+    /// The `lbs_per_storage` key, 1..=[`MAX_LBS_PER_STORAGE`] (default 1).
+    pub(crate) lbs_per_storage: u32,
     /// S6.27: the `md5_workers` key, 1..=16; `None`: the pool sizes itself from the CPUs (`pipeline::md5x::workers_for`).
     pub(crate) md5_workers: Option<usize>,
     /// E4b, S5.6: the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
@@ -920,6 +972,18 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(not(feature = "bed-file-identity"))]
     let exec_sessions = MAX_EXEC_SESSIONS;
+    // S6.29-AIS-L1 option C: off unless the file turns it on (measure first)
+    let put_local_preference = v.put_local_preference.unwrap_or(false);
+    // SEAM-08 INV-RPC-16: every lb on one storage within its share of storage's sessions, or the last to start is
+    // closed at once (no wire signal) and cannot form its pool
+    let lbs_per_storage = v.lbs_per_storage.unwrap_or(1);
+    let Some(share) = exec_sessions_for(lbs_per_storage) else {
+        return Err(field(
+            "lbs_per_storage",
+            "must be 1-7 (the lbs that dial each storage process share its 40 sessions)",
+        ));
+    };
+    let exec_sessions = exec_sessions.min(share);
     let md5_workers = match v.md5_workers.map(usize::try_from) {
         None => None,
         Some(Ok(n)) if (1..=MAX_MD5_WORKERS).contains(&n) => Some(n),
@@ -996,6 +1060,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         catalog,
         topology,
         exec_sessions,
+        put_local_preference,
+        lbs_per_storage,
         md5_workers,
         storage_targets,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]

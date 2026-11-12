@@ -6383,6 +6383,97 @@ fn put_through_gated_storage(
     (a, seen, written, d)
 }
 
+/// S6.29-AIS-L1 option C on the wire (the SEAM-08 owner's ruling of 13 November 2026, conditions 1, 3 and 5). On a
+/// session that negotiated bit 12 (which would reserve inline with the `Dispatch` and its early windows), the own-node
+/// probe is an explicit `ReserveCredits` at `route_attempt` 1, and storage's `DECLINED_INELIGIBLE` with
+/// `RPC_DECLINED_INELIGIBLE` is `Probe::Ineligible`. The PUT placed as the single alternate sends its own explicit
+/// `ReserveCredits` at `route_attempt` 2, and a decline there ends it as a retryable overload (`ERR_RESERVE_EXHAUSTED`,
+/// 503) with nothing else sent: no `Dispatch`, so no body byte or early window, and no third attempt.
+#[test]
+fn ais_l1_the_probe_and_the_alternate_reserve_explicitly_and_a_second_decline_is_an_overload() {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let seen: Arc<std::sync::Mutex<Vec<(u32, u32)>>> = Arc::default();
+    let (c, storage) = case("ais-l1-wire");
+    let mut sc = Script::meta(&storage, Vec::new());
+    sc.reserve_inline = true;
+    let log = Arc::clone(&seen);
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            let attempt = e.ids.as_ref().map_or(0, |i| i.route_attempt);
+            log.lock().unwrap().push((e.method, attempt));
+            let declined = matches!(&e.body, Some(proto::envelope::Body::ReserveCredits(_)));
+            let (status, code) = if declined {
+                (
+                    nv_stx_rpc::status::RpcStatus::DeclinedIneligible,
+                    nv_stx_errors::rpc::RPC_DECLINED_INELIGIBLE,
+                )
+            } else {
+                (nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED)
+            };
+            proto::ResponseEnvelope {
+                status: status.to_wire(),
+                error: Some(NvStxError::builder(code).build().to_status().into()),
+                required: None,
+                body: None,
+            }
+            .encode_to_vec()
+        },
+    ));
+    let ((probe, fail), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let exec = super::exec::ExecClient::new(client, peer);
+            let header = || crate::meta::MetaHeader {
+                request_id: mint(),
+                scope: crate::meta::tests::scope([0x22; 16]),
+                deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+                trace: [0xAA; 32],
+                config_generation: std::num::NonZeroU64::new(7).expect("generation"),
+            };
+            let probe = exec.probe_put(&header()).await;
+            let h = header();
+            exec.place_next(&h.request_id, super::exec::place::RouteTry::ALTERNATE);
+            let fail = {
+                let parts = super::exec::DispatchParts {
+                    op: Vec::new(),
+                    context: Vec::new(),
+                    capability: zeroize::Zeroizing::new(Vec::new()),
+                    capability_id: [0x5C; 16],
+                    evidence: px::OriginalRequestEvidence::default(),
+                    pins: px::PinnedGenerations::default(),
+                    policy_guards: Vec::new(),
+                    digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
+                };
+                let begun = exec
+                    .begin_put(
+                        &h,
+                        parts,
+                        b"bkt".to_vec(),
+                        b"k".to_vec(),
+                        5,
+                        [0x11; 16],
+                        super::exec::PutMetadata::default(),
+                    )
+                    .await;
+                begun.err()
+            };
+            (probe, fail)
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    assert_eq!(probe, super::exec::place::Probe::Ineligible);
+    let fail = fail.expect("the alternate ends at its reservation");
+    assert_eq!(fail.code, err::ERR_RESERVE_EXHAUSTED, "{fail:?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (nv_stx_rpc::exec::method::RESERVE_CREDITS, 1),
+            (nv_stx_rpc::exec::method::RESERVE_CREDITS, 2),
+        ],
+        "an explicit reservation per try, at its route_attempt, and no Dispatch"
+    );
+}
+
 /// A PutObject with `Expect: 100-continue` and a 5-byte body (never read: every answer here comes before `Accepted`).
 fn expect_put(key: &str) -> Vec<u8> {
     signed(

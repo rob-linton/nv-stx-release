@@ -42,7 +42,7 @@ use nv_stx_types::id::{
 use nv_stx_types::name::ObjectKey;
 
 use super::{
-    Allocation, DEFAULT_STRIPE, PoolData, drive_plan, placement, read_scopes, scope_of,
+    Allocation, DEFAULT_STRIPE, PoolData, allocated, drive_plan, placement, read_scopes, scope_of,
     write_scopes,
 };
 use crate::drives::{DriveConfig, DriveSet, PoolIdOf};
@@ -327,6 +327,18 @@ impl PoolIdOf for XfsStore {
 /// A real CP-014 store over a fresh plain directory (what `bed_plain_dir` opens) holding the context's namespace
 /// allocation `alloc`, granted under [`CAP`].
 fn real_pool(tag: &str, pool_id: DriveId, alloc: [u8; 16], ids: &Arc<SegIds>) -> (Root, XfsStore) {
+    real_pool_sized(tag, pool_id, alloc, ids, 1 << 26)
+}
+
+/// [`real_pool`] whose segments roll over past `target` bytes (S4.12 M3: a target that holds one fragment record gives
+/// each fragment a segment of its own).
+fn real_pool_sized(
+    tag: &str,
+    pool_id: DriveId,
+    alloc: [u8; 16],
+    ids: &Arc<SegIds>,
+    target: u64,
+) -> (Root, XfsStore) {
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
     use nv_stx_format::desc::{
         AllocationDescriptorV1, AllocationState, encode_allocation_descriptor,
@@ -367,13 +379,45 @@ fn real_pool(tag: &str, pool_id: DriveId, alloc: [u8; 16], ids: &Arc<SegIds>) ->
             provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
             record_alignment: 4096,
             check_block_size: 4096,
-            target_size_bytes: 1 << 26,
+            target_size_bytes: target,
             first_segment_generation: 1,
         },
         Arc::clone(ids) as Arc<dyn SegmentIdSource>,
         Arc::new(BaselineRepr),
     );
     (Root(path), store)
+}
+
+/// S6.29-AIS-L1 option C, the input of the reserve-time decline. ALLOW: a node with two pools, the namespace allocated
+/// on the second only, holds it (a reservation is granted). DENY: a node whose pools hold another namespace only, or
+/// that has no open pool, does not (a Write reservation is declined `DECLINED_INELIGIBLE`). Read from the allocation
+/// tables alone: no placement verdict is consulted.
+#[test]
+fn ais_l1_allocated_reads_the_open_pools_allocation_tables() {
+    let c = ctx();
+    let scope = c.scope();
+    let mut other = allocation([0xB1; 16]);
+    other.namespace = [0xEE; 16];
+    let pools = vec![
+        PoolData {
+            id: [0x90; 16],
+            allocations: vec![other.clone()],
+            placement: None,
+        },
+        PoolData {
+            id: [0x91; 16],
+            allocations: vec![allocation([0xA1; 16])],
+            placement: None,
+        },
+    ];
+    assert!(allocated(&pools, scope), "allocated on pool b");
+    let foreign = vec![PoolData {
+        id: [0x90; 16],
+        allocations: vec![other],
+        placement: None,
+    }];
+    assert!(!allocated(&foreign, scope), "another namespace only");
+    assert!(!allocated(&[], scope), "no open pool");
 }
 
 /// Design §3 item 8, ALLOW: a 64 MiB PUT (16 records of 4 MiB) on a node with two real CP-014 pools lands on both,

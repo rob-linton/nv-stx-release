@@ -346,6 +346,10 @@ pub struct RecordCutter {
     next: u32,
     buf: Vec<u8>,
     received: u64,
+    /// S6.27 ([`Self::feed_shared`]): the current record's parts so far, slices of the received windows (never copied),
+    /// and their length.
+    parts: Vec<bytes::Bytes>,
+    held: usize,
 }
 
 impl RecordCutter {
@@ -356,7 +360,54 @@ impl RecordCutter {
             next: 0,
             buf: Vec::new(),
             received: 0,
+            parts: Vec::new(),
+            held: 0,
         }
+    }
+
+    /// S6.27: whether a record is partly cut from shared windows ([`Self::feed_shared`]).
+    pub fn holds_parts(&self) -> bool {
+        !self.parts.is_empty()
+    }
+
+    /// S6.27 (the PUT copy-cut): [`Self::feed`] for a window held as `Bytes`. The same records at the same cuts, but
+    /// each record is passed to `emit` as its parts: slices of the windows (`Bytes::split_to`, which copies nothing),
+    /// in order. The cutter holds the current record's parts, never a buffer of its bytes. A session feeds one way only:
+    /// a window fed here while [`Self::feed`] holds part of a record (or the reverse) is refused.
+    ///
+    /// # Errors
+    /// As [`Self::feed`]; `ERR_INTERNAL` for mixed feeding.
+    pub fn feed_shared<F>(&mut self, mut data: bytes::Bytes, mut emit: F) -> Result<(), NvStxError>
+    where
+        F: FnMut(u32, Vec<bytes::Bytes>) -> Result<(), NvStxError>,
+    {
+        if !self.buf.is_empty() {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        while !data.is_empty() {
+            // SEAM-05 INV-IO-40: bytes beyond the declared length are refused, never written or truncated
+            let want = self
+                .plan
+                .record_len(self.next)
+                .ok_or_else(|| refuse(err::ERR_MALFORMED_MESSAGE))?;
+            let want = usize::try_from(want).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            let take = want.saturating_sub(self.held).min(data.len());
+            let head = data.split_to(take);
+            self.held = self.held.saturating_add(take);
+            self.received = self
+                .received
+                .checked_add(u64::try_from(take).map_err(|_| refuse(err::ERR_INTERNAL))?)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            if !head.is_empty() {
+                self.parts.push(head);
+            }
+            if self.held == want {
+                emit(self.next, core::mem::take(&mut self.parts))?;
+                self.next += 1;
+                self.held = 0;
+            }
+        }
+        Ok(())
     }
 
     /// The bytes received so far.
@@ -375,6 +426,10 @@ impl RecordCutter {
     where
         F: FnMut(u32, &[u8]) -> Result<(), NvStxError>,
     {
+        // S6.27: one way of feeding per session ([`Self::feed_shared`] holds part of a record)
+        if !self.parts.is_empty() {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
         while !data.is_empty() {
             // SEAM-05 INV-IO-40: bytes beyond the declared length are refused, never written or truncated
             let want = self
@@ -409,7 +464,7 @@ impl RecordCutter {
     /// # Errors
     /// `ERR_MALFORMED_MESSAGE`: fewer bytes arrived than the declared length.
     pub fn finish(self) -> Result<u64, NvStxError> {
-        if self.next == self.plan.count && self.buf.is_empty() {
+        if self.next == self.plan.count && self.buf.is_empty() && self.parts.is_empty() {
             Ok(self.received)
         } else {
             Err(refuse(err::ERR_MALFORMED_MESSAGE))

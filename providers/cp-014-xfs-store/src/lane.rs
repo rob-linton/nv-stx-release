@@ -59,7 +59,9 @@ use rustix::fs::{
 };
 use rustix::io::{Errno, pread, pwritev};
 
-use crate::data_io::{DirectFail, PoolIo, ReadMode, read_direct_exact};
+use crate::data_io::{
+    DirectFail, PoolIo, ReadMode, direct_aligned, read_direct_exact, refusal, write_direct_at,
+};
 use crate::zero_ahead::{WriteLoad, ZeroAhead, ZeroProgress, wants_zeros};
 
 /// The segment header block (§3.7).
@@ -176,6 +178,56 @@ pub(crate) fn write_all_at(fd: BorrowedFd<'_>, mut buf: &[u8], mut off: u64) -> 
     Ok(())
 }
 
+/// The slices one [`write_gather_at`] call hands `pwritev` (a 4 MiB record of 60 KiB windows is about 70 parts plus
+/// prefix, padding and trailer: one call; the kernel's `IOV_MAX` is 1,024).
+const GATHER_IOV: usize = 128;
+
+/// S6.27: [`write_parts_at`] for a payload in parts: `[prefix, parts.., padding, trailer]` back to back at `off`, at most
+/// [`GATHER_IOV`] slices a call, looping on short `pwritev` returns. No allocation: the slices live on the stack.
+fn write_gather_at(
+    fd: BorrowedFd<'_>,
+    prefix: &[u8],
+    parts: &[&[u8]],
+    tail: [&[u8]; 2],
+    mut off: u64,
+) -> Result<(), Errno> {
+    let all = || {
+        core::iter::once(prefix)
+            .chain(parts.iter().copied())
+            .chain(tail)
+    };
+    let total = all().map(<[u8]>::len).fold(0usize, usize::saturating_add);
+    let mut done = 0usize;
+    while done < total {
+        let mut slices: [IoSlice<'_>; GATHER_IOV] = core::array::from_fn(|_| IoSlice::new(&[]));
+        let mut k = 0usize;
+        let mut skip = done;
+        for p in all() {
+            if k >= GATHER_IOV {
+                break;
+            }
+            if skip >= p.len() {
+                skip = skip.saturating_sub(p.len());
+                continue;
+            }
+            if let Some(slot) = slices.get_mut(k) {
+                *slot = IoSlice::new(p.get(skip..).unwrap_or(&[]));
+            }
+            skip = 0;
+            k = k.saturating_add(1);
+        }
+        let n = pwritev(fd, slices.get(..k).unwrap_or(&[]), off)?;
+        if n == 0 {
+            return Err(Errno::IO);
+        }
+        done = done.saturating_add(n);
+        off = off
+            .checked_add(u64::try_from(n).map_err(|_| Errno::OVERFLOW)?)
+            .ok_or(Errno::OVERFLOW)?;
+    }
+    Ok(())
+}
+
 /// Writes the parts back to back at `off`, looping on short `pwritev` returns. No allocation: the slices live on the
 /// stack.
 fn write_parts_at(fd: BorrowedFd<'_>, parts: &[&[u8]; 4], mut off: u64) -> Result<(), Errno> {
@@ -249,6 +301,84 @@ fn mismatch(why: &'static str) -> NvStxError {
 pub struct RecordWrite<'a> {
     pub header: RecordHeaderV1,
     pub payload: &'a [u8],
+}
+
+/// S6.27 (the PUT copy-cut): one record of a [`Lane::write_gathered`] batch, its stored payload in `parts` (the
+/// concatenation, in order). The same span as a [`RecordWrite`] of the joined payload: the same prefix, block table,
+/// padding and trailer, written with one `pwritev` over the parts as they are, never joined.
+pub struct GatherRecord<'a> {
+    pub header: RecordHeaderV1,
+    pub parts: &'a [&'a [u8]],
+}
+
+/// A batch record of either form: its header, mutable for the lane's physical fields, and its payload in parts (one
+/// part for a [`RecordWrite`]).
+trait LaneRecord {
+    fn split(&mut self) -> (&mut RecordHeaderV1, &[&[u8]]);
+    fn parts(&self) -> &[&[u8]];
+}
+
+impl LaneRecord for RecordWrite<'_> {
+    fn split(&mut self) -> (&mut RecordHeaderV1, &[&[u8]]) {
+        (&mut self.header, core::slice::from_ref(&self.payload))
+    }
+
+    fn parts(&self) -> &[&[u8]] {
+        core::slice::from_ref(&self.payload)
+    }
+}
+
+impl LaneRecord for GatherRecord<'_> {
+    fn split(&mut self) -> (&mut RecordHeaderV1, &[&[u8]]) {
+        (&mut self.header, self.parts)
+    }
+
+    fn parts(&self) -> &[&[u8]] {
+        self.parts
+    }
+}
+
+/// The payload length of `parts`, checked.
+fn parts_len(parts: &[&[u8]]) -> Option<usize> {
+    parts.iter().try_fold(0usize, |n, p| n.checked_add(p.len()))
+}
+
+/// [`block_crcs_into`] over a payload in parts: the CRC-32C of each `check_block_size` block of the joined payload, the
+/// last one possibly short. One part is exactly `block_crcs_into`; a block that spans parts is continued across them
+/// ([`crc32c_append`]), so the table equals the joined payload's.
+fn block_crcs_parts_into(
+    parts: &[&[u8]],
+    check_block_size: u32,
+    out: &mut Vec<u32>,
+) -> Result<(), FormatError> {
+    if let [one] = parts {
+        return block_crcs_into(one, check_block_size, out);
+    }
+    let b = usize::try_from(check_block_size).map_err(|_| FormatError::LengthOverflow("block"))?;
+    if b == 0 {
+        // the same refusal as the one-part form
+        return block_crcs_into(&[], check_block_size, out);
+    }
+    out.clear();
+    let (mut crc, mut fill) = (0u32, 0usize);
+    for part in parts {
+        let mut p: &[u8] = part;
+        while !p.is_empty() {
+            let take = b.saturating_sub(fill).min(p.len());
+            let (head, rest) = p.split_at(take);
+            crc = crc32c_append(crc, head);
+            fill = fill.saturating_add(take);
+            p = rest;
+            if fill == b {
+                out.push(crc);
+                (crc, fill) = (0, 0);
+            }
+        }
+    }
+    if fill > 0 {
+        out.push(crc);
+    }
+    Ok(())
 }
 
 /// What CP-014 knows when a record is durable: the PF-local fields of SEAM-04 §3.16. The SEAM-04 `DurabilityReceipt`
@@ -452,6 +582,17 @@ pub struct Lane {
     /// each lane write and its sync ([`Lane::set_write_load`]). A lane outside a store keeps a load nobody enters, so it
     /// is never single-flight: a larger batch there never zeros ahead, small batches do.
     load: Arc<WriteLoad>,
+    /// S6.27 c): the pool's `data_write_direct` ([`Lane::with_io`]); `None` writes every record buffered.
+    io: Option<WriterIo>,
+}
+
+/// S6.27 c): a lane's share of its pool's data I/O ([`crate::data_io`]).
+struct WriterIo {
+    pool: Arc<PoolIo>,
+    /// The verified pool root, for the direct descriptor's open beneath it.
+    root: Arc<OwnedFd>,
+    /// The `O_DIRECT` descriptor, opened before the first batch with a record that writes direct.
+    direct: Option<OwnedFd>,
 }
 
 impl Lane {
@@ -583,7 +724,20 @@ impl Lane {
             pending: Vec::new(),
             zero,
             load: Arc::new(WriteLoad::default()),
+            io: None,
         })
+    }
+
+    /// S6.27 c): this lane takes `pool`'s `data_write_direct`; `root` is the pool root its segment lies beneath. With
+    /// the key off the lane keeps writing every record buffered.
+    pub(crate) fn with_io(&mut self, pool: Arc<PoolIo>, root: Arc<OwnedFd>) {
+        if pool.cfg.write_direct {
+            self.io = Some(WriterIo {
+                pool,
+                root,
+                direct: None,
+            });
+        }
     }
 
     /// Makes the lane read `load` (its store's, shared by every lane of the pool) when it decides whether a batch
@@ -677,6 +831,30 @@ impl Lane {
         reg: &dyn ReprRegistry,
         out: &mut Vec<LaneReceipt>,
     ) -> Result<u64, NvStxError> {
+        self.write_any(batch, reg, out)
+    }
+
+    /// S6.27 (the PUT copy-cut): [`Lane::write`] for records whose payload is in parts ([`GatherRecord`]). The same
+    /// checks, spans, receipts and bytes as `write` of the joined payloads; each span is one `pwritev` over the prefix,
+    /// the parts as they are, the padding and the trailer.
+    ///
+    /// # Errors
+    /// As [`Lane::write`].
+    pub fn write_gathered(
+        &mut self,
+        batch: &mut [GatherRecord<'_>],
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<u64, NvStxError> {
+        self.write_any(batch, reg, out)
+    }
+
+    fn write_any<W: LaneRecord>(
+        &mut self,
+        batch: &mut [W],
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<u64, NvStxError> {
         out.clear();
         // SEAM-04 INV-PF-12: a lane whose write or sync failed is sealed, never resumed
         if self.poisoned || self.sync.failed() {
@@ -691,6 +869,19 @@ impl Lane {
             return Ok(0);
         }
         self.prepare(batch, reg)?;
+        // S6.27 c): the direct descriptor, opened by the first batch with a record that writes direct; before any I/O
+        // and before zero-ahead's reservation, so an open error leaves the lane usable
+        if let Some(io) = self.io.as_mut()
+            && io.direct.is_none()
+            && self.pending.iter().any(|p| {
+                io.pool.writes_direct(p.receipt.stored_length) && direct_aligned(p.offset, p.span)
+            })
+        {
+            let path = segment_path(&self.header.allocation_id, &self.header.segment_id);
+            io.direct = io
+                .pool
+                .open_direct_write(io.root.as_fd(), &path, self.seg.as_fd())?;
+        }
         // zero-ahead: wait out a zeroer claim on these spans, reserve them, and wake the zeroer when the policy wants
         // zeros for this batch (small, or larger while the store's writes run one at a time); before any I/O, so a
         // refusal leaves the lane usable
@@ -725,9 +916,9 @@ impl Lane {
     }
 
     /// Pass 1, no I/O: owner checks, physical fields, block table, prefix and trailer for every record.
-    fn prepare(
+    fn prepare<W: LaneRecord>(
         &mut self,
-        batch: &mut [RecordWrite<'_>],
+        batch: &mut [W],
         reg: &dyn ReprRegistry,
     ) -> Result<(), NvStxError> {
         self.pending.clear();
@@ -736,7 +927,7 @@ impl Lane {
         let mut off = self.end;
         let mut seq = self.next_sequence;
         for r in batch.iter_mut() {
-            let rh = &mut r.header;
+            let (rh, parts) = r.split();
             // SEAM-04 INV-PF-06: one namespace and one security domain per segment; a record of another owner is
             // refused before anything is written
             if rh.tenant != h.tenant_id
@@ -755,12 +946,14 @@ impl Lane {
             if h.is_recycled() {
                 rh.tlvs.push(h.binding_tlv());
             }
-            let stored = u64::try_from(r.payload.len()).map_err(|_| overflow())?;
+            let stored = parts_len(parts)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(overflow)?;
             rh.stored_length = stored;
             rh.check_block_size = h.check_block_size;
             rh.segment_generation = h.segment_generation;
             rh.record_sequence = seq;
-            block_crcs_into(r.payload, h.check_block_size, &mut self.crcs)?;
+            block_crcs_parts_into(parts, h.check_block_size, &mut self.crcs)?;
             // one CRC pass per record: payload_crc32c (the CRC32C of the whole payload, §3.8) is combined from the
             // block table just computed over the same bytes, not a second pass over a payload gone cold by now (a
             // batch gathers several 4 MiB records); the value is identical, and a full read still checks it with its
@@ -817,7 +1010,7 @@ impl Lane {
     }
 
     /// Pass 2: each span as `[prefix, payload, zero padding, trailer]`.
-    fn write_pending(&self, batch: &[RecordWrite<'_>]) -> Result<(), Errno> {
+    fn write_pending<W: LaneRecord>(&self, batch: &[W]) -> Result<(), Errno> {
         #[cfg(feature = "failpoints")]
         let tear =
             crate::failpoints::hit(&self.header.pool_id, crate::failpoints::Failpoint::TornTail);
@@ -830,7 +1023,9 @@ impl Lane {
                 .prefixes
                 .get(p.prefix_start..p.prefix_start.saturating_add(p.prefix_len))
                 .ok_or(Errno::INVAL)?;
-            let body = u64::try_from(prefix.len().saturating_add(r.payload.len()))
+            let parts = r.parts();
+            let stored = parts_len(parts).ok_or(Errno::OVERFLOW)?;
+            let body = u64::try_from(prefix.len().saturating_add(stored))
                 .map_err(|_| Errno::OVERFLOW)?
                 .saturating_add(u64::try_from(TRAILER_LEN).map_err(|_| Errno::OVERFLOW)?);
             let pad = usize::try_from(p.span.checked_sub(body).ok_or(Errno::INVAL)?)
@@ -839,20 +1034,87 @@ impl Lane {
             // pf.lane.torn_tail: the prefix and half the payload reach the file, the trailer never does
             #[cfg(feature = "failpoints")]
             if tear && i == last {
-                let half = r
-                    .payload
-                    .get(..r.payload.len().checked_div(2).unwrap_or(0))
-                    .unwrap_or(&[]);
-                write_parts_at(self.seg.as_fd(), &[prefix, half, &[], &[]], p.offset)?;
+                if let [payload] = parts {
+                    let half = payload
+                        .get(..payload.len().checked_div(2).unwrap_or(0))
+                        .unwrap_or(&[]);
+                    write_parts_at(self.seg.as_fd(), &[prefix, half, &[], &[]], p.offset)?;
+                } else {
+                    Self::write_half_gathered(self.seg.as_fd(), prefix, parts, stored, p.offset)?;
+                }
                 return Err(Errno::IO);
             }
-            write_parts_at(
-                self.seg.as_fd(),
-                &[prefix, r.payload, zeros, &p.trailer],
-                p.offset,
-            )?;
+            // S6.27 c): a large record whose span is page-aligned goes out O_DIRECT (the same bytes at the same offset);
+            // one that is not stays buffered, never re-laid out
+            if let Some(io) = &self.io
+                && io.pool.writes_direct(p.receipt.stored_length)
+            {
+                if !direct_aligned(p.offset, p.span) {
+                    io.pool.counted_unaligned_write();
+                } else if let Some(fd) = &io.direct {
+                    let wrote = if io.pool.take_injected_write_refusal() {
+                        Err(Errno::INVAL)
+                    } else {
+                        write_direct_at(
+                            fd.as_fd(),
+                            prefix,
+                            parts,
+                            [zeros, &p.trailer],
+                            p.offset,
+                            p.span,
+                        )
+                    };
+                    match wrote {
+                        Ok(()) => {
+                            io.pool.counted_direct_write();
+                            continue;
+                        }
+                        // latched for the pool; this record is written buffered below, over the same span
+                        Err(e) if refusal(e) => io.pool.refuse_write(e, "pwritev"),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if let [payload] = parts {
+                write_parts_at(
+                    self.seg.as_fd(),
+                    &[prefix, payload, zeros, &p.trailer],
+                    p.offset,
+                )?;
+            } else {
+                // S6.27: the parts as they are, in one pwritev
+                write_gather_at(
+                    self.seg.as_fd(),
+                    prefix,
+                    parts,
+                    [zeros, &p.trailer],
+                    p.offset,
+                )?;
+            }
         }
         Ok(())
+    }
+
+    /// pf.lane.torn_tail for a payload in parts: the prefix and the first half of the joined payload.
+    #[cfg(feature = "failpoints")]
+    fn write_half_gathered(
+        fd: BorrowedFd<'_>,
+        prefix: &[u8],
+        parts: &[&[u8]],
+        stored: usize,
+        off: u64,
+    ) -> Result<(), Errno> {
+        let mut left = stored.checked_div(2).unwrap_or(0);
+        let mut kept: Vec<&[u8]> = Vec::new();
+        for &p in parts {
+            if left == 0 {
+                break;
+            }
+            let take = p.len().min(left);
+            kept.push(p.get(..take).unwrap_or(&[]));
+            left = left.saturating_sub(take);
+        }
+        write_gather_at(fd, prefix, &kept, [&[], &[]], off)
     }
 }
 

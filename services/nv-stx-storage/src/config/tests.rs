@@ -1123,6 +1123,27 @@ fn s627_drive_writers_is_on_by_default() {
     }
 }
 
+/// S6.27 (the PUT copy-cut): `put_zero_copy` is OFF when absent, so a start without it runs today's copying PUT path.
+/// ALLOW: `true` and `false` both load as given. DENY: a wrongly typed value refuses the start (exit 78), never read as
+/// either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_put_zero_copy_is_off_by_default() {
+    let d = parse_t(&file(values("pzc-default"), ROLE)).expect("the default config starts");
+    assert!(!d.put_zero_copy, "put_zero_copy must default off");
+    for on in [true, false] {
+        let mut v = values("pzc-set");
+        v[PUT_ZERO_COPY_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("put_zero_copy loads");
+        assert_eq!(c.put_zero_copy, on);
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("pzc-bad");
+        v[PUT_ZERO_COPY_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `direct`, write advice on, 1 MiB (CP-014's default
 /// since the p1ab A/B, 12 November 2026). ALLOW: every read-mode word, both booleans (an explicit `false` turns the
 /// default off) and both threshold bounds load as given. DENY: any other word, a threshold outside 4096..=64 MiB and a
@@ -1211,6 +1232,35 @@ fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
     ] {
         let mut v = values("dio-type-bad");
         v[key] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.27 c): `data_write_direct` is OFF when absent, so a start without it writes every record buffered as today.
+/// ALLOW: `true` and `false` load as given, with the other data I/O keys unchanged. DENY: a wrongly typed value refuses
+/// the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627c_data_write_direct_is_off_by_default() {
+    let d = parse_t(&file(values("wd-default"), ROLE)).expect("the default config starts");
+    assert!(
+        !d.data_io.write_direct,
+        "data_write_direct must default off"
+    );
+    for on in [true, false] {
+        let mut v = values("wd-set");
+        v[DATA_WRITE_DIRECT_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("data_write_direct loads");
+        assert_eq!(c.data_io.write_direct, on);
+        assert_eq!(
+            c.data_io.direct_min_bytes,
+            1 << 20,
+            "the threshold keeps its default"
+        );
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("wd-bad");
+        v[DATA_WRITE_DIRECT_KEY] = bad;
         let _ = refused(v);
     }
 }
