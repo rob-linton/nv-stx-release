@@ -2087,6 +2087,50 @@ fn a_quarantined_record_is_given_up_for_its_keys_delete() {
     assert!(md.given_up.of(b, &key).is_empty());
 }
 
+/// The S6.23 gate in a product build (the XO's HIGH of 12 November 2026; runs in every build, DEFAULT features
+/// included). (1) A one-sync PUT the start replay gave up on is on the DELETE's withdraw list, read through
+/// `serve::withdraw_list`, which both DELETE arms call: the value a build without `bed-config-source` used to zero.
+/// (2) Once that DELETE's withdrawal committed (the record's marker `Abandoned`: object-io's `delete_current` /
+/// `withdraw_given_up_only` with that list, #1983), a later start's replay of the same record never publishes it and no
+/// head comes back: the deleted key stays deleted.
+#[test]
+fn s623_a_product_delete_withdraws_a_given_up_put_and_the_key_stays_deleted() {
+    use super::bench_ack::replay_until_done;
+    use nv_stx_types::id::{CommitId, InternalGenerationId};
+    let md = Md::default();
+    let (mut poison, receipt) = meta(BUCKET, b"b", 2, 101);
+    poison.carrier_is_object = false;
+    let (commit, generation) = (
+        CommitId::from_bytes(poison.commit_id).unwrap(),
+        InternalGenerationId::from_bytes(poison.generation).unwrap(),
+    );
+    let metas = vec![(poison, receipt)];
+    let n = replay_until_done(
+        |q| run_quarantining(&md, metas.clone(), q),
+        |_| Duration::from_micros(50),
+    );
+    assert_eq!(n.quarantined, 1, "harness: the replay gave the PUT up");
+    let b: BucketId = tid(BUCKET);
+    let key = ObjectKey::from_wire_bytes(b"b").unwrap();
+    // (1) the DELETE's list names the given-up PUT
+    assert_eq!(
+        crate::exec::serve::withdraw_list(&md.given_up, b, &key),
+        vec![(commit, generation)],
+        "a DELETE of the key would withdraw nothing: the given-up PUT can come back"
+    );
+    // (2) withdrawn by that DELETE, the same record replayed at a later start (now publishable) stays unpublished
+    let after = Md::default();
+    let (record, r) = meta(BUCKET, b"b", 2, 101);
+    after.abandoned.borrow_mut().insert(record.commit_id);
+    let n = run(&after, vec![(record, r)]).unwrap();
+    assert_eq!((n.published, n.withdrawn), (0, 1));
+    assert!(after.published.borrow().is_empty(), "never published");
+    assert!(
+        after.heads.borrow().is_empty(),
+        "the deleted key stays deleted"
+    );
+}
+
 /// The other half: a record whose step fails only transiently (a metadata blip on its head read, five attempts in a
 /// row) is retried with the backoff and never quarantined; it publishes once the store answers.
 #[test]
