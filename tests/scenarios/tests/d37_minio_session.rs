@@ -3524,11 +3524,12 @@ fn preserve_card_netcpu_samples_every_iperf_reading_and_measured_window() {
         assert_eq!(s["schema"], "nv-stx.d37.netcpu-digest.v1", "{s}");
         assert_eq!(s["device"], "mlx5_core.sf.2", "{s}");
         assert_eq!(s["pci"], "0000:03:00.0", "{s}");
-        // an iperf3 reading: 7 samples, snapshots start, p5, end; a window: 127 samples, start, p5..p125, end
+        // an iperf3 reading: 7 samples, snapshots start, p1..p5, end; a window: 127 samples, start, p1..p125, end
+        // (a 1 s period: the storage spool keeps a c8 window's last ~5 s, XO 12 Nov 2026)
         let window = s["samples"] == 127;
         assert!(window || s["samples"] == 7, "{s}");
-        assert_eq!(s["thread_snapshots"], if window { 27 } else { 3 }, "{s}");
-        assert_eq!(s["thread_period_s"], 5, "{s}");
+        assert_eq!(s["thread_snapshots"], if window { 127 } else { 7 }, "{s}");
+        assert_eq!(s["thread_period_s"], 1, "{s}");
         assert!(
             s["window"].is_null(),
             "the stub warp has no window bounds: {s}"
@@ -3549,7 +3550,7 @@ fn preserve_card_netcpu_samples_every_iperf_reading_and_measured_window() {
         assert_eq!(tikv["runq_ns"], 0, "static schedstat: {s}");
         assert_eq!(
             s["sched_series"].as_array().unwrap().len(),
-            if window { 26 } else { 2 },
+            if window { 126 } else { 6 },
             "{s}"
         );
         assert_eq!(s["cores"].as_object().unwrap().len(), 8, "{s}");
