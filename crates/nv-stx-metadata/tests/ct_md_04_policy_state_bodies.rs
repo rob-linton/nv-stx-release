@@ -120,6 +120,7 @@ fn record() -> BucketRecord {
         bucket_policy_generation: 7,
         state: BucketState::Active as i32,
         context: context(false).to_cbe_vec(),
+        provider_attachment: Vec::new(),
     }
 }
 
@@ -148,7 +149,7 @@ fn check_case<T: Body + Record + Debug + PartialEq>(c: &Case, want: Option<T>) {
 fn ct_md_04_policy_state_bodies_golden() {
     let all = cases();
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
-    assert_eq!((ok.len(), bad.len()), (5, 29), "case set changed");
+    assert_eq!((ok.len(), bad.len()), (6, 35), "case set changed");
     for c in &all {
         match (c.message.as_str(), c.name.as_str()) {
             ("BucketNameEntry", n) => check_case(
@@ -168,6 +169,24 @@ fn ct_md_04_policy_state_bodies_golden() {
                     versioning: Versioning::Suspended as i32,
                     state: BucketState::Deleting as i32,
                     context: context(true).to_cbe_vec(),
+                    ..record()
+                }),
+            ),
+            // S4.6 Object Lock slice 2: field 64 holds one ProviderAttachment, written out byte by byte here (struct
+            // header 0x0203 v1, package 00..01, release 00..02, digest 32 x 0x5A, schema 1, one payload byte 0x01)
+            ("BucketRecord", "record-lock-enabled") => check_case(
+                c,
+                Some(BucketRecord {
+                    provider_attachment: [
+                        &[0x02, 0x03, 0x00, 0x01][..],
+                        &[0; 15],
+                        &[1],
+                        &[0; 15],
+                        &[2],
+                        &[0x5A; 32],
+                        &[0x00, 0x01, 0x00, 0x01, 0x01],
+                    ]
+                    .concat(),
                     ..record()
                 }),
             ),
