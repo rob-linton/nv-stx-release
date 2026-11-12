@@ -431,6 +431,7 @@ pub(crate) mod tests {
             card: "bf3-b3220".to_owned(),
             installed_abis: crate::lifecycle::facts::installed_host_abis(),
             installed_dependencies: Vec::new(),
+            vendor_linked_dependencies: Vec::new(),
         }
     }
 

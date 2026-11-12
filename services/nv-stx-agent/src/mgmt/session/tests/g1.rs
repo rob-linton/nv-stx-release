@@ -81,6 +81,7 @@ fn facts() -> nv_stx_package::PlatformFacts {
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 

@@ -211,6 +211,7 @@ fn declared_platform(m: &nv_stx_package::ArtifactManifest) -> PlatformFacts {
             .map(|(k, v)| (k.to_owned(), vec![v.to_owned()]))
             .collect(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
