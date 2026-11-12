@@ -838,6 +838,7 @@ fn candidate(bucket: &str, key: &str, size: u64, meta: &[(&str, &str)]) -> wp::h
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
+        source_handle: Vec::new(),
     })
 }
 
@@ -1820,8 +1821,8 @@ fn inv_ext_14_out_of_bounds_records_are_refused() {
         .map(|(i, (_, args))| (2 * (i as u64 + 1), host_call(&ID, 0x000B, args.clone())))
         .collect();
     let n = calls.len() as u64;
-    // allowed by the policy (metadata.read), not implemented in this slice
-    calls.push((2 * (n + 1), host_call(&ID, 0x0002, Vec::new())));
+    // allowed by the policy (catalog.list), not implemented yet (0x0002 describe was, until S3.2 implemented it)
+    calls.push((2 * (n + 1), host_call(&ID, 0x000F, Vec::new())));
     // paired positive: a record at every bound is emitted
     let key = format!("a{}", "b".repeat(31));
     calls.push((
@@ -1834,7 +1835,7 @@ fn inv_ext_14_out_of_bounds_records_are_refused() {
     ));
     let (b, fake) = host_call_peer(calls);
     let mut s = BrokerSession::start(b, &offer(), HELLO_DEADLINE, &this_process()).unwrap();
-    s.set_host_policy(grant(&["log.emit", "metadata.read"]));
+    s.set_host_policy(grant(&["log.emit", "catalog.list"]));
     let cap = Capture::default();
     let ctx = bp::InvocationContext {
         invocation_id: ID.to_vec(),

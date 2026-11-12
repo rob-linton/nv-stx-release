@@ -155,6 +155,53 @@ pub(crate) fn log(level: Level, message: &str, fields: &[(&str, &str)]) -> Resul
     rt::log(level.wire(), message, fields).map_err(HostError::from_rt)
 }
 
+/// The opaque handle of the object a hook is invoked on (S3.2; SEAM-16 §3.14.3), given by the host when the binding
+/// holds `metadata.read`. It means something only during the invocation that received it; an author cannot build one,
+/// and a handle kept past its invocation is refused (`EXT_HANDLE_INVALID`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SourceHandle(Vec<u8>);
+
+impl SourceHandle {
+    pub(crate) fn from_wire(bytes: &[u8]) -> Option<SourceHandle> {
+        (!bytes.is_empty()).then(|| SourceHandle(bytes.to_vec()))
+    }
+}
+
+impl fmt::Debug for SourceHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SourceHandle(..)")
+    }
+}
+
+/// What `describe` answers for a [`SourceHandle`] (SEAM-16 §3.12.4 `PermittedMetadata`): the object's bucket, key,
+/// length, content type and user metadata, as the host keeps them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PermittedMetadata {
+    /// The bucket name.
+    pub bucket: String,
+    /// The object key.
+    pub key: String,
+    /// The length in bytes.
+    pub size: u64,
+    /// The content type.
+    pub content_type: String,
+    /// The user metadata.
+    pub user_metadata: std::collections::BTreeMap<String, String>,
+}
+
+/// The metadata of the object `src` names (the contexts' `describe`; S3.2).
+pub(crate) fn describe(src: &SourceHandle) -> Result<PermittedMetadata, HostError> {
+    let m = rt::describe(&src.0).map_err(HostError::from_rt)?;
+    Ok(PermittedMetadata {
+        bucket: m.bucket,
+        key: m.key,
+        size: m.size,
+        content_type: m.content_type,
+        user_metadata: m.user_metadata,
+    })
+}
+
 /// This binding's version and value of `key` (the contexts' `state_get`).
 pub(crate) fn state_get(key: &BindingKey) -> Result<Option<(u64, Vec<u8>)>, HostError> {
     rt::state_get(key.as_bytes()).map_err(HostError::from_rt)

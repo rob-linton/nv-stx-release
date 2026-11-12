@@ -1,0 +1,12 @@
+# HOST_CALL body (S3.2, WP-D2-02): method 0x0002 describe for invocation DE AD BE EF, args a DescribeArgs whose
+# source_handle is the 17-byte HandleRef kind 1 (source) | slot 0 | generation 1 | session tag 7
+# message: HostCall
+# expect: ok
+0A 04 DE AD BE EF        # field 1 invocation_id (4 bytes)
+10 02                    # field 2 method 0x0002 describe
+1A 13                    # field 3 args (DescribeArgs), length 19
+0A 11                    #   field 1 source_handle, length 17
+01                       #     kind 1, source
+00 00 00 00              #     slot 0 (u32 BE)
+00 00 00 01              #     generation 1 (u32 BE)
+00 00 00 00 00 00 00 07  #     session tag 7 (u64 BE)

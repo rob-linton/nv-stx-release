@@ -974,6 +974,8 @@ fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Fa
                     size: *size,
                     content_type: a.content_type.clone(),
                     user_metadata: a.meta.clone(),
+                    // the broker session issues the Source handle (S3.2)
+                    source_handle: Vec::new(),
                 };
                 worker
                     .pre_publish(hook, input, INVOKE_DEADLINE)
@@ -987,6 +989,8 @@ fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Fa
                     size: *size,
                     content_type: a.content_type.clone(),
                     user_metadata: a.meta.clone(),
+                    // the broker session issues the Source handle (S3.2)
+                    source_handle: Vec::new(),
                 };
                 worker
                     .notify(hook, input, INVOKE_DEADLINE)

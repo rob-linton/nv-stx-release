@@ -669,6 +669,8 @@ fn serve_committed(
         size: req.size,
         content_type: utf8(req.content_type)?,
         user_metadata,
+        // S3.2: the broker session issues the Source handle when the invocation may call describe
+        source_handle: Vec::new(),
     };
     match worker.notify(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),
@@ -704,6 +706,8 @@ fn serve_pre_publish(
         size: req.size,
         content_type: utf8(req.content_type)?,
         user_metadata,
+        // S3.2: the broker session issues the Source handle when the invocation may call describe
+        source_handle: Vec::new(),
     };
     match worker.pre_publish(hook, input, SERVE_INVOKE_DEADLINE) {
         Ok(answer) => Ok(dev_gate::encode_prepublish_reply(Ok(&answer))),
