@@ -46,9 +46,12 @@ derive (no protoc, no prost-build, no build script) and carry only the fields th
 | `3xx` | Refused, never followed (SEAM-12: the egress grant's redirect policy is deny); counted as a rejected batch |
 | Any other status, a non-200 `2xx` included | Rejected: the batch is dropped and counted; not retried (owner ruling, 10 November 2026) |
 
-A batch waits at most 60 s in total across its retries: a delay that would take it past that ends the batch, counted
-as failed. The DEV-3 exporter keeps no spool: a failed batch is dropped and counted, and because every series is
-cumulative the next batch carries the totals again. The bounded spool of §3.29 "Spool" is a later slice.
+A retried batch stays queued (S4.22 S3): every batch waits in the exporter's per-node spool (64 MiB over all sinks,
+metrics only, in memory) until it is accepted or rejected. While a retry is pending the sink is `backing_off` and
+nothing else is sent to it; the next attempt is due at the delay above, and a success resets the delay to 1 s. When a
+new batch does not fit, the oldest batches of the whole spool are dropped first and counted on their sinks. A new
+configuration generation starts with an empty spool. Because every series is cumulative, a later batch still
+carries the totals.
 
 The counters behind "counted" are the S4.22 Q2 export rows owned by SEAM-18 (sink, plane and outcome labels); they are
 registered with the exporter (S2b-2), not by this file.

@@ -24,8 +24,8 @@ use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_mgmt_api::observability::{
-    AuditCopy, ObservabilityConfigView, ProviderView, SinkConfigView, SinkExportView,
-    UPDATE_OPERATION,
+    AuditCopy, EXPORT_STATE_BACKING_OFF, EXPORT_STATE_OK, ObservabilityConfigView, ProviderView,
+    SinkConfigView, SinkExportView, UPDATE_OPERATION,
 };
 use nv_stx_telemetry::export::channel::{self as export_channel, SinkStatus};
 use nv_stx_telemetry::export::sink::{Plane, SinkSet};
@@ -133,23 +133,46 @@ fn view_with_export(
         && r.generation == s.generation
     {
         for v in &mut sinks {
-            v.export = r
-                .sinks
-                .iter()
-                .find(|x| x.name == v.name)
-                .map(|x| SinkExportView {
-                    exported_batches: x.exported_batches.to_string(),
-                    failed_batches: x.failed_batches.to_string(),
-                    last_success: (x.last_success_unix_ms > 0)
-                        .then(|| Rfc3339Millis::from_unix_millis(x.last_success_unix_ms))
-                        .flatten(),
-                });
+            v.export = r.sinks.iter().find(|x| x.name == v.name).map(export_view);
         }
     }
     ObservabilityConfigView {
         generation,
         sinks,
         provider,
+    }
+}
+
+/// One sink's `export` member from the provider's status (S4.22 S2b-2, S3): counts as decimal strings, times as
+/// RFC 3339 (`null` when 0), and a `state` other than `backing_off` shown as `ok` (an empty state is an older provider's).
+fn export_view(x: &SinkStatus) -> SinkExportView {
+    let at = |ms: u64| {
+        (ms > 0)
+            .then(|| Rfc3339Millis::from_unix_millis(ms))
+            .flatten()
+    };
+    let backing_off = x.state == export_channel::STATE_BACKING_OFF;
+    SinkExportView {
+        exported_batches: x.exported_batches.to_string(),
+        failed_batches: x.failed_batches.to_string(),
+        last_success: at(x.last_success_unix_ms),
+        state: if backing_off {
+            EXPORT_STATE_BACKING_OFF
+        } else {
+            EXPORT_STATE_OK
+        }
+        .to_owned(),
+        backlog_bytes: x.backlog_bytes.to_string(),
+        // the provider's spool holds only the metrics plane (S4.22 S3)
+        dropped: std::collections::BTreeMap::from([(
+            Plane::Metrics.as_str().to_owned(),
+            x.dropped_batches.to_string(),
+        )]),
+        next_retry: if backing_off {
+            at(x.next_retry_unix_ms)
+        } else {
+            None
+        },
     }
 }
 

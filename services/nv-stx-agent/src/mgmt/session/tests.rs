@@ -6639,6 +6639,7 @@ fn system_observability_config_shows_the_export_report_on_get_only() {
             exported_batches: exported,
             last_success_unix_ms: last_ms,
             failed_batches: failed,
+            ..Default::default()
         }
     };
     // a failing export is already reported before the PUT
@@ -6673,7 +6674,11 @@ fn system_observability_config_shows_the_export_report_on_get_only() {
         serde_json::json!({
             "exported_batches": "12",
             "failed_batches": "1",
-            "last_success": "2025-11-06T03:33:20.123Z"
+            "last_success": "2025-11-06T03:33:20.123Z",
+            "state": "ok",
+            "backlog_bytes": "0",
+            "dropped": {"metrics": "0"},
+            "next_retry": null
         })
     );
     assert!(v["sinks"][1].get("export").is_none(), "{body}");
@@ -6693,6 +6698,148 @@ fn system_observability_config_shows_the_export_report_on_get_only() {
     assert_eq!(status, 200, "{body}");
     assert!(head.contains("etag: \"1\"\r\n"), "{head}");
     assert!(!body.contains("\"export\""), "{body}");
+}
+
+/// S4.22 S3 through `session::respond`, `show` (GET /v1/system/observability/config) and `GET /v1/system/metrics`, with
+/// the CP-006 supervisor's report slot wired as the service main wires it:
+/// - collector down: the sink's `export` is `backing_off` with its `backlog_bytes`, `dropped.metrics` and an RFC 3339
+///   `next_retry`; the metrics carry the four `nvstx_tel_export_*` rows of ruling Q2 for the sink, in the exposition
+///   grammar and only as registered system rows.
+/// - collector back: `ok`, no backlog, `next_retry` null (a stale next-retry time is never shown outside
+///   `backing_off`), and the counters moved on.
+/// - DENY: with no report, the metrics have no export row (unknown is never 0) and still serve the agent's own rows.
+#[test]
+fn system_observability_show_reports_backing_off_then_ok_and_metrics_carry_the_export_rows() {
+    use nv_stx_telemetry::export::channel::SinkStatus;
+    let d = tmp("obs-cfg-backoff");
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(75).as_bytes()).unwrap(),
+    ));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let store = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&dj),
+        1_762_400_000_000,
+    )
+    .unwrap();
+    let report = super::super::observability_store::ExportStatus::default();
+    let h = Arc::new(
+        ClaimHost::open(dj, node(75), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store)))
+            .with_metrics(Some(agent_metrics(SMAPS_BOTH)))
+            .with_cp006_export(report.clone()),
+    );
+    let _restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let doc = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "none")]);
+    let (status, _, put) = config_put(&h, Some(&admin), None, "obs-config-backoff-01", &doc);
+    assert_eq!(status, 200, "{put}");
+    let export_lines = |h: &Arc<ClaimHost>| {
+        let (status, head, body) = metrics_get(h, "", Some(&admin));
+        assert_eq!(status, 200, "{body}");
+        assert!(head.contains(TEXT_0_0_4), "{head}");
+        let lines = system_exposition_lines(&body);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("nvstx_core_memory_bytes")),
+            "the agent's own rows stay: {body}"
+        );
+        lines
+            .into_iter()
+            .filter(|l| l.starts_with("nvstx_tel_export_"))
+            .collect::<Vec<_>>()
+    };
+
+    // DENY: no report yet, no export row
+    assert!(export_lines(&h).is_empty());
+
+    // the collector is down: CP-006 reports the sink backing off with a backlog
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![SinkStatus {
+            name: "otel".to_owned(),
+            exported_batches: 5,
+            last_success_unix_ms: 1_762_400_000_123,
+            failed_batches: 1,
+            state: "backing_off".to_owned(),
+            backlog_bytes: 4096,
+            dropped_batches: 2,
+            next_retry_unix_ms: 1_762_400_060_000,
+            retried_batches: 3,
+            reconnects: 2,
+        }],
+    });
+    let (status, _, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json(&body)["sinks"][0]["export"],
+        serde_json::json!({
+            "exported_batches": "5",
+            "failed_batches": "1",
+            "last_success": "2025-11-06T03:33:20.123Z",
+            "state": "backing_off",
+            "backlog_bytes": "4096",
+            "dropped": {"metrics": "2"},
+            "next_retry": "2025-11-06T03:34:20.000Z"
+        }),
+        "DOWN: {body}"
+    );
+    no_sink_echo(&body);
+    assert_eq!(
+        export_lines(&h),
+        [
+            "nvstx_tel_export_spool_bytes{sink=\"otel\"} 4096",
+            "nvstx_tel_export_dropped_total{sink=\"otel\",plane=\"metrics\"} 2",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"ok\"} 5",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"retried\"} 3",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"rejected\"} 1",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"dropped\"} 2",
+            "nvstx_tel_export_reconnects_total{sink=\"otel\"} 2",
+        ]
+    );
+
+    // the collector is back: ok, no backlog; a stale next-retry time is not shown
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![SinkStatus {
+            name: "otel".to_owned(),
+            exported_batches: 8,
+            last_success_unix_ms: 1_762_400_061_000,
+            failed_batches: 1,
+            state: "ok".to_owned(),
+            backlog_bytes: 0,
+            dropped_batches: 2,
+            next_retry_unix_ms: 1_762_400_060_000,
+            retried_batches: 3,
+            reconnects: 3,
+        }],
+    });
+    let (status, _, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let e = &json(&body)["sinks"][0]["export"];
+    assert_eq!(
+        (
+            &e["state"],
+            &e["backlog_bytes"],
+            &e["next_retry"],
+            &e["exported_batches"]
+        ),
+        (
+            &serde_json::json!("ok"),
+            &serde_json::json!("0"),
+            &serde_json::Value::Null,
+            &serde_json::json!("8")
+        ),
+        "RECOVERED: {body}"
+    );
+    let lines = export_lines(&h);
+    assert!(lines.contains(&"nvstx_tel_export_spool_bytes{sink=\"otel\"} 0".to_owned()));
+    assert!(
+        lines.contains(&"nvstx_tel_export_batches_total{sink=\"otel\",result=\"ok\"} 8".to_owned())
+    );
+    assert!(lines.contains(&"nvstx_tel_export_reconnects_total{sink=\"otel\"} 3".to_owned()));
 }
 
 /// `PUT /v1/system/observability/config` as `nv-stxctl system observability apply` sends it

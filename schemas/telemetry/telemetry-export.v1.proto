@@ -34,7 +34,14 @@ message SinkStatus {
   string name = 1;
   uint64 exported_batches = 2;       // accepted by the collector (200, profile-v1 body)
   uint64 last_success_unix_ms = 3;   // 0 = never
-  uint64 failed_batches = 4;         // rejected, refused by the egress grant, or failing after the retries
+  uint64 failed_batches = 4;         // rejected or refused by the egress grant
+  // S4.22 S3: the outage and backlog members.
+  string state = 5;                  // "ok" | "backing_off"; empty reads as "ok"
+  uint64 backlog_bytes = 6;          // this sink's batches waiting in the provider's spool
+  uint64 dropped_batches = 7;        // metrics-plane batches the full spool dropped, oldest first
+  uint64 next_retry_unix_ms = 8;     // while backing off, the next attempt (display only); 0 otherwise
+  uint64 retried_batches = 9;        // attempts that failed retryably (the batch stayed queued)
+  uint64 reconnects = 10;            // dials made after a failed attempt, while backing off
 }
 
 // The metrics_snapshot REQUEST body: the generation applied (0 = none) and its sinks' status.

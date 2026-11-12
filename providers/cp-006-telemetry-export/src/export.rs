@@ -17,10 +17,15 @@
 //! - **Delivery.** One HTTP/1.1 `POST` per sink over TLS 1.3 (`tls.external`, the grant's server identity, the
 //!   provider's trust anchors only), after `egress::connect` authorized every resolved address. A redirect is never
 //!   followed (`NET_EGRESS_REDIRECT_DENIED`); a refused dial is `NET_EGRESS_DENIED`, logged with the grant's identity
-//!   and the reason only. 429, 502, 503, 504 and connection, TLS or timeout failures are retried with exponential
-//!   backoff and jitter from 1 s, at most 5 min a wait, `Retry-After` honoured within those bounds, until the batch's
-//!   retry budget is spent (profile v1 §3, S2b-1 review MED-1). A `200` is read as a profile-v1 response only when its
-//!   `Content-Type` says so. Every other answer rejects the batch.
+//!   and the reason only. A `200` is read as a profile-v1 response only when its `Content-Type` says so. Every other
+//!   answer but the retryable ones rejects the batch.
+//! - **Outage and backlog (S4.22 S3).** Each round's batch is queued for every sink in the node's [`Spool`] (64 MiB,
+//!   metrics plane only, the oldest batch dropped and counted when full). Each sink sends its backlog oldest first.
+//!   429, 502, 503, 504 and connection, TLS or timeout failures keep the batch queued and put the sink in
+//!   `backing_off` ([`RetrySchedule`]): exponential from 1 s, jittered, at most 5 min a wait, `Retry-After` honoured
+//!   within those bounds (profile v1 §3, SEAM-18 §3.29). Nothing sleeps on a failure: the export thread ticks every
+//!   second and only tries a sink again when its next retry is due, so one down collector never holds up the others
+//!   or the status report. The status carries `state`, `backlog_bytes`, `dropped_batches` and `next_retry_unix_ms`.
 //!
 //! The exporter runs on its own thread, off every request path: an export failure is counted on its sink and changes
 //! nothing else (SEAM-18 INV-TEL-36).
@@ -38,7 +43,9 @@ use nv_stx_net::error::NetError;
 use nv_stx_net::plane::NetworkPlane;
 use nv_stx_net::tls::{ClientTlsPolicy, client_config};
 use nv_stx_provider_sdk::nvpv::{RequestError, Requester};
-use nv_stx_telemetry::export::channel::{self, SinkStatus, SnapshotRequest};
+use nv_stx_telemetry::export::channel::{
+    self, STATE_BACKING_OFF, STATE_OK, SinkStatus, SnapshotRequest,
+};
 use nv_stx_telemetry::export::otlp::{self, SystemSnapshot};
 use nv_stx_telemetry::export::sink::{Plane, SinkKind};
 use nv_stx_types::generation::ConfigGeneration;
@@ -47,6 +54,7 @@ use rustls::pki_types::CertificateDer;
 
 use crate::http;
 use crate::provider::EnvError;
+use crate::spool::Spool;
 
 /// The grant owner of every CP-006 dial (SEAM-12 §3.5, nv-stx8's Q13).
 pub const OWNER: EgressOwner = EgressOwner::Provider("cp-006");
@@ -65,25 +73,79 @@ pub const INTERVAL: Duration = Duration::from_secs(15);
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// The read and write timeout of one exchange with a collector.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the export thread wakes to send what is due (S4.22 S3): the resolution of the retry schedule.
+pub const TICK: Duration = Duration::from_secs(1);
 
-/// The retry schedule of one batch (profile v1 §3; SEAM-18 §3.29 reconnect backoff).
+/// The bounds of a sink's retry schedule (profile v1 §3; SEAM-18 §3.29 reconnect backoff).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Backoff {
-    /// The first wait.
+    /// The first wait, and the shortest.
     pub initial: Duration,
     /// The longest wait.
     pub cap: Duration,
-    /// The most waiting one batch may do before it is given up (and counted failed).
-    pub budget: Duration,
 }
 
 impl Backoff {
-    /// 1 s doubling to 5 min, at most 60 s of waiting per batch in this slice (the spool and its long backoff are S3).
+    /// 1 s doubling to 5 min, with jitter (SEAM-18 §3.29).
     pub const PROFILE_V1: Self = Self {
         initial: Duration::from_secs(1),
         cap: Duration::from_secs(300),
-        budget: Duration::from_secs(60),
     };
+}
+
+/// One sink's retry schedule (S4.22 S3; SEAM-18 §3.29): after a retryable failure the next attempt waits a jittered
+/// delay that doubles per failure, never below [`Backoff::initial`] nor above [`Backoff::cap`]; a success resets it.
+/// Times are the monotonic clock's ([`ExportEnv::mono`]), so a wall-clock step never moves a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetrySchedule {
+    delay: Duration,
+    next: Option<Duration>,
+}
+
+impl RetrySchedule {
+    /// A schedule with no failure yet.
+    #[must_use]
+    pub const fn new(b: &Backoff) -> Self {
+        Self {
+            delay: b.initial,
+            next: None,
+        }
+    }
+
+    /// Whether the last attempt failed retryably.
+    #[must_use]
+    pub const fn backing_off(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Whether an attempt may be made at `now`.
+    #[must_use]
+    pub fn due(&self, now: Duration) -> bool {
+        self.next.is_none_or(|n| now >= n)
+    }
+
+    /// A retryable failure at `now`, with the server's `Retry-After` if any: returns the wait before the next attempt,
+    /// always within `[b.initial, b.cap]`.
+    pub fn fail(
+        &mut self,
+        b: &Backoff,
+        now: Duration,
+        seed: u64,
+        after: Option<Duration>,
+    ) -> Duration {
+        // Retry-After is honoured within the bounds (SEAM-18 §3.29); otherwise the jittered exponential delay
+        let wait = after
+            .unwrap_or_else(|| jitter(seed, self.delay))
+            .clamp(b.initial, b.cap);
+        self.next = Some(now.saturating_add(wait));
+        self.delay = self.delay.saturating_mul(2).clamp(b.initial, b.cap);
+        wait
+    }
+
+    /// The collector answered: no backoff.
+    pub fn reset(&mut self, b: &Backoff) {
+        *self = Self::new(b);
+    }
 }
 
 /// What the exporter dials with and how it waits: the production values, or a test's.
@@ -97,9 +159,11 @@ pub struct ExportEnv {
     pub tls: Option<Arc<rustls::ClientConfig>>,
     /// The wall clock, Unix nanoseconds: the one source of both OTLP timestamps.
     pub wall_ns: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// How a retry waits.
+    /// The monotonic clock (time since an arbitrary origin): the retry schedule's.
+    pub mono: Arc<dyn Fn() -> Duration + Send + Sync>,
+    /// How the export thread waits between ticks.
     pub sleep: Arc<dyn Fn(Duration) + Send + Sync>,
-    /// The retry schedule.
+    /// The retry schedule's bounds.
     pub backoff: Backoff,
     /// Read and write timeout of one exchange.
     pub io_timeout: Duration,
@@ -129,7 +193,9 @@ impl ExportEnv {
     /// [`Backoff::PROFILE_V1`] and [`IO_TIMEOUT`].
     #[must_use]
     pub fn production(anchors: &[CertificateDer<'static>]) -> Self {
+        let origin = std::time::Instant::now();
         Self {
+            mono: Arc::new(move || origin.elapsed()),
             policy: Arc::new(egress::ProductionPolicy),
             resolver: Arc::new(egress::SystemResolver),
             tls: client_config(ClientTlsPolicy::External, anchors)
@@ -188,6 +254,9 @@ struct SinkRt {
     /// The request target: the endpoint's path with `v1/metrics` appended.
     path: String,
     status: SinkStatus,
+    retry: RetrySchedule,
+    /// Batches queued for this sink since its generation was applied: acknowledged + given up + dropped + queued.
+    enqueued: u64,
 }
 
 /// What [`Exporter::apply`] did.
@@ -216,6 +285,8 @@ pub struct Exporter {
     sinks: Vec<SinkRt>,
     /// `(producer_instance, epoch_ns)`: the producer epoch and the producer it belongs to.
     epoch: Option<(u64, u64)>,
+    /// The batches waiting for their sinks (S4.22 S3).
+    spool: Spool,
 }
 
 impl std::fmt::Debug for Exporter {
@@ -337,13 +408,17 @@ impl Exporter {
                 path: p.path,
                 status: SinkStatus {
                     name: s.name().to_owned(),
+                    state: STATE_OK.to_owned(),
                     ..SinkStatus::default()
                 },
+                retry: RetrySchedule::new(&Backoff::PROFILE_V1),
+                enqueued: 0,
             });
         }
-        // the previous generation's grants are dropped here: nothing dials under them again
+        // the previous generation's grants are dropped here: nothing dials under them again, and its backlog with them
         self.generation = generation;
         self.sinks = sinks;
+        self.spool.clear();
         ApplyOutcome::Applied {
             sinks: self.sinks.len(),
         }
@@ -356,6 +431,7 @@ impl Exporter {
         let dropped = self.sinks.len();
         self.generation = generation;
         self.sinks.clear();
+        self.spool.clear();
         tracing::warn!(
             generation,
             dropped,
@@ -369,10 +445,17 @@ impl Exporter {
         self.sinks.iter().any(|s| s.grant == *grant)
     }
 
-    /// What one round sends: each sink of the generation applied now, with its grant.
+    /// Each sink of the generation applied now, with its grant.
+    #[cfg(test)]
     fn jobs(&self) -> Vec<Job> {
+        self.due_jobs(None)
+    }
+
+    /// The sinks with a backlog whose retry is due at `now` (every sink when `now` is `None`).
+    fn due_jobs(&self, now: Option<Duration>) -> Vec<Job> {
         self.sinks
             .iter()
+            .filter(|s| now.is_none_or(|n| s.retry.due(n) && self.spool.len_of(&s.name) > 0))
             .map(|s| Job {
                 name: s.name.clone(),
                 grant: s.grant.clone(),
@@ -395,10 +478,37 @@ impl Exporter {
         !self.sinks.is_empty()
     }
 
-    /// The status of every sink, in configuration order.
+    /// The status of every sink, in configuration order, with its backlog in the spool now.
     #[must_use]
     pub fn status(&self) -> Vec<SinkStatus> {
-        self.sinks.iter().map(|s| s.status.clone()).collect()
+        self.sinks
+            .iter()
+            .map(|s| SinkStatus {
+                backlog_bytes: self.spool.bytes_of(&s.name),
+                ..s.status.clone()
+            })
+            .collect()
+    }
+
+    /// Queues `batch` for every sink of the generation applied now; each batch the full spool drops is counted on its
+    /// sink (`dropped_batches`).
+    fn enqueue(&mut self, batch: &Arc<[u8]>) {
+        let mut dropped = Vec::new();
+        for s in &mut self.sinks {
+            s.enqueued = s.enqueued.saturating_add(1);
+            match self.spool.push(&s.name, Plane::Metrics, Arc::clone(batch)) {
+                Ok(d) => dropped.extend(d),
+                // only metrics batches are made here; the spool refuses every other plane (SEAM-18 INV-TEL-06)
+                Err(_) => dropped.push(s.name.clone()),
+            }
+        }
+        for name in dropped {
+            if let Some(s) = self.sinks.iter_mut().find(|s| s.name == name) {
+                // SEAM-18 INV-TEL-36: a dropped batch is counted, never silent
+                s.status.dropped_batches = s.status.dropped_batches.saturating_add(1);
+                tracing::warn!(sink = %name, "otlp export: spool full; the oldest batch was dropped");
+            }
+        }
     }
 
     /// The `metrics_snapshot` request body: the generation and its sinks' status.
@@ -435,6 +545,7 @@ struct Job {
 }
 
 /// What one attempt got.
+#[derive(Debug, PartialEq, Eq)]
 enum Attempt {
     /// A `200` the profile accepts, with the data points the collector rejected.
     Accepted(u64),
@@ -561,34 +672,79 @@ fn jitter(seed: u64, d: Duration) -> Duration {
     Duration::from_millis(half.saturating_add(x % half.saturating_add(1)))
 }
 
-/// Sends `body` to `job`'s sink with the profile's retries.
+/// Sends the backlog of every sink whose retry is due, each oldest first, one attempt per batch (S4.22 S3).
 ///
-/// # Errors
-/// Why the batch was given up.
-fn send(
-    state: &Mutex<Exporter>,
-    job: &Job,
-    env: &ExportEnv,
-    body: &[u8],
-) -> Result<u64, &'static str> {
-    let mut delay = env.backoff.initial;
-    let mut spent = Duration::ZERO;
-    loop {
-        match attempt(state, job, env, body) {
-            Attempt::Accepted(n) => return Ok(n),
-            Attempt::Failed(why) => return Err(why),
-            Attempt::Retry(after) => {
-                // Retry-After is honoured within the backoff bounds; otherwise the jittered exponential delay
-                let wait = after.map_or_else(
-                    || jitter((env.wall_ns)(), delay),
-                    |a| a.clamp(env.backoff.initial, env.backoff.cap),
-                );
-                if spent.saturating_add(wait) > env.backoff.budget {
-                    return Err("retries_exhausted");
+/// - An accepted batch leaves the spool and the sink is `ok`.
+/// - A rejected or refused batch leaves the spool, counted failed; the collector (or the grant) answered, so the sink
+///   is not backing off.
+/// - A retryable failure keeps the batch queued, puts the sink in `backing_off` until its next retry, and ends that
+///   sink's turn; the other sinks still send.
+///
+/// Nothing sleeps here. A newer generation applied meanwhile ends the pass: its sinks own the status from then on.
+pub fn drain(state: &Mutex<Exporter>, env: &ExportEnv) {
+    let (generation, jobs) = {
+        let st = lock(state);
+        (st.generation, st.due_jobs(Some((env.mono)())))
+    };
+    for job in jobs {
+        loop {
+            let batch = {
+                let st = lock(state);
+                if st.generation != generation {
+                    return;
                 }
-                (env.sleep)(wait);
-                spent = spent.saturating_add(wait);
-                delay = delay.saturating_mul(2).min(env.backoff.cap);
+                st.spool.front(&job.name)
+            };
+            let Some(batch) = batch else {
+                break;
+            };
+            let outcome = attempt(state, &job, env, &batch);
+            let done_ms = (env.wall_ns)() / 1_000_000;
+            let now = (env.mono)();
+            let mut st = lock(state);
+            if st.generation != generation {
+                return;
+            }
+            let Exporter { sinks, spool, .. } = &mut *st;
+            let Some(s) = sinks.iter_mut().find(|s| s.name == job.name) else {
+                break;
+            };
+            if s.retry.backing_off() {
+                s.status.reconnects = s.status.reconnects.saturating_add(1);
+            }
+            match outcome {
+                Attempt::Accepted(rejected) => {
+                    spool.pop(&job.name);
+                    s.status.exported_batches = s.status.exported_batches.saturating_add(1);
+                    s.status.last_success_unix_ms = done_ms;
+                    s.retry.reset(&env.backoff);
+                    STATE_OK.clone_into(&mut s.status.state);
+                    s.status.next_retry_unix_ms = 0;
+                    if rejected > 0 {
+                        tracing::info!(sink = %job.name, rejected, "otlp export: the collector rejected data points");
+                    }
+                }
+                Attempt::Failed(why) => {
+                    spool.pop(&job.name);
+                    s.status.failed_batches = s.status.failed_batches.saturating_add(1);
+                    s.retry.reset(&env.backoff);
+                    STATE_OK.clone_into(&mut s.status.state);
+                    s.status.next_retry_unix_ms = 0;
+                    tracing::warn!(grant = %job.grant.log_id(), reason = why, "otlp export: batch not delivered");
+                }
+                Attempt::Retry(after) => {
+                    s.status.retried_batches = s.status.retried_batches.saturating_add(1);
+                    let wait = s.retry.fail(&env.backoff, now, (env.wall_ns)(), after);
+                    STATE_BACKING_OFF.clone_into(&mut s.status.state);
+                    s.status.next_retry_unix_ms =
+                        done_ms.saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+                    tracing::warn!(
+                        grant = %job.grant.log_id(),
+                        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                        "otlp export: collector unavailable; backing off"
+                    );
+                    break;
+                }
             }
         }
     }
@@ -616,10 +772,10 @@ pub fn export_snapshot(state: &Mutex<Exporter>, env: &ExportEnv, body: &[u8]) ->
     };
     // one clock read gives both timestamps (S2b-1 review LOW-3)
     let now = (env.wall_ns)();
-    let (generation, jobs, start) = {
+    let (generation, start) = {
         let mut st = lock(state);
         let start = st.anchor(snap.producer_instance, now);
-        (st.generation, st.jobs(), start)
+        (st.generation, start)
     };
     let request = otlp::encode(&SystemSnapshot {
         service_name: &snap.service_name,
@@ -632,31 +788,14 @@ pub fn export_snapshot(state: &Mutex<Exporter>, env: &ExportEnv, body: &[u8]) ->
         tracing::warn!("otlp export: the snapshot does not encode under profile v1");
         return Round::NotEncoded;
     };
-    for job in jobs {
-        let outcome = send(state, &job, env, &request);
-        let done_ms = (env.wall_ns)() / 1_000_000;
+    {
         let mut st = lock(state);
-        // a newer generation applied meanwhile owns the status from now on
-        if st.generation != generation {
-            break;
-        }
-        let Some(s) = st.sinks.iter_mut().find(|s| s.name == job.name) else {
-            continue;
-        };
-        match outcome {
-            Ok(rejected) => {
-                s.status.exported_batches = s.status.exported_batches.saturating_add(1);
-                s.status.last_success_unix_ms = done_ms;
-                if rejected > 0 {
-                    tracing::info!(sink = %job.name, rejected, "otlp export: the collector rejected data points");
-                }
-            }
-            Err(why) => {
-                s.status.failed_batches = s.status.failed_batches.saturating_add(1);
-                tracing::warn!(grant = %job.grant.log_id(), reason = why, "otlp export: batch not delivered");
-            }
+        // a newer generation applied meanwhile: this snapshot was asked for under another configuration
+        if st.generation == generation {
+            st.enqueue(&Arc::from(request));
         }
     }
+    drain(state, env);
     Round::Exported
 }
 
@@ -681,7 +820,8 @@ pub fn round(state: &Mutex<Exporter>, requester: &Requester, env: &ExportEnv) ->
     }
 }
 
-/// The export thread: a round every `interval` until `stop` is set.
+/// The export thread until `stop` is set: it wakes every [`TICK`], runs a round every `interval` and, between rounds,
+/// sends whatever backlog has a retry due ([`drain`]).
 pub fn run(
     state: &Mutex<Exporter>,
     requester: &Requester,
@@ -689,8 +829,15 @@ pub fn run(
     interval: Duration,
     stop: &AtomicBool,
 ) {
+    let mut last_round: Option<Duration> = None;
     while !stop.load(Ordering::SeqCst) {
-        std::thread::sleep(interval);
+        (env.sleep)(TICK);
+        let now = (env.mono)();
+        if last_round.is_some_and(|t| now.saturating_sub(t) < interval) {
+            drain(state, env);
+            continue;
+        }
+        last_round = Some(now);
         match round(state, requester, env) {
             Round::Idle | Round::Exported | Round::NoAnswer(RequestError::NoSession) => {}
             other => tracing::warn!(outcome = ?other, "otlp export: round did not export"),

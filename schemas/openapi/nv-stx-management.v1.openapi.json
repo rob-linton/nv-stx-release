@@ -1108,11 +1108,40 @@
                 "export": {
                   "description": "S4.22 S2b-2, GET only: what the export provider last reported for this sink at the stored generation (absent while it reported nothing for it). Display data: it never changes the configuration, its revision or PUT's answer",
                   "properties": {
+                    "backlog_bytes": {
+                      "description": "S4.22 S3: this sink's batches waiting in the provider's spool (64 MiB per node, metrics only)",
+                      "pattern": "^(0|[1-9][0-9]{0,19})$",
+                      "type": "string"
+                    },
+                    "dropped": {
+                      "additionalProperties": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                      "description": "S4.22 S3: batches the full spool dropped, oldest first, per plane (only metrics is spooled)",
+                      "propertyNames": { "enum": ["logs", "metrics", "traces"] },
+                      "type": "object"
+                    },
                     "exported_batches": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
                     "failed_batches": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
-                    "last_success": { "format": "date-time", "type": ["string", "null"] }
+                    "last_success": { "format": "date-time", "type": ["string", "null"] },
+                    "next_retry": {
+                      "description": "S4.22 S3: while backing off, when the next attempt is due; null otherwise",
+                      "format": "date-time",
+                      "type": ["string", "null"]
+                    },
+                    "state": {
+                      "description": "S4.22 S3: backing_off while the last attempt failed retryably (SEAM-18 §3.29: 1 s to 5 min, jittered)",
+                      "enum": ["ok", "backing_off"],
+                      "type": "string"
+                    }
                   },
-                  "required": ["exported_batches", "failed_batches", "last_success"],
+                  "required": [
+                    "exported_batches",
+                    "failed_batches",
+                    "last_success",
+                    "state",
+                    "backlog_bytes",
+                    "dropped",
+                    "next_retry"
+                  ],
                   "type": "object"
                 },
                 "kind": {
