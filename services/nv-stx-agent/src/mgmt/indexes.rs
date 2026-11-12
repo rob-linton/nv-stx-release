@@ -119,7 +119,7 @@ pub(crate) async fn list(
     let Ok(Ok(answer)) = called else {
         return unavailable();
     };
-    match broker::decode_answer_for(&answer, &request.op) {
+    match broker::decode_answer_for_op(&answer, &request.op) {
         Ok(BrokerAnswer::Indexes(l)) => serde_json::to_vec(&view_of(l)).map_or_else(
             |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
             |b| Answer::Json(200, b),

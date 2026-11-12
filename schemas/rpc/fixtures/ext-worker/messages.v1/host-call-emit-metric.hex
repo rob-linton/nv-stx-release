@@ -1,0 +1,10 @@
+# HOST_CALL body (WP-D2-02 slice 7): method 0x000A emit_metric for invocation DE AD BE EF, args an EmitMetricArgs for
+# the declared gauge "queue_depth" with value -5 (sint64, zigzag: -5 -> 9) and kind 2 (gauge)
+# message: HostCall
+# expect: ok
+0A 04 DE AD BE EF        # field 1 invocation_id (4 bytes)
+10 0A                    # field 2 method 0x000A emit_metric
+1A 11                    # field 3 args (EmitMetricArgs), length 17
+0A 0B 71 75 65 75 65 5F 64 65 70 74 68  # field 1 name "queue_depth" (11 bytes)
+10 09                    # field 2 value, sint64 zigzag 9 = -5
+18 02                    # field 3 kind 2 (gauge)

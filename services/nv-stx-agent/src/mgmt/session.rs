@@ -577,6 +577,17 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return super::observability::route(s, head, &session, host).await;
     }
+    // S4.22 S1: the configuration PUT checks node.admin and Idempotency-Key before it reads a body that may exceed
+    // 16 KiB; a target with a query is refused there, never routed elsewhere
+    if head.method == "PUT"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::observability::CONFIG_PATH
+    {
+        return super::observability::update_route(s, head, &session, host, request).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -725,6 +736,14 @@ async fn route<S: AsyncRead + Unpin>(
         }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
+        // S4.22 S1: the stored export-sink configuration, for node.admin only
+        "system.observability.config.get" => {
+            super::observability::get_route(&rq.target, &session, host)
+        }
+        // served above, before the body is read (S4.22 S1)
+        "system.observability.config.update" => concealed(),
+        // S4.22 S6: the built-in alerts, for node.admin only
+        "system.observability.alerts.list" => super::alerts::list_route(&rq.target, &session, host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),

@@ -88,3 +88,69 @@ fn the_pdk_probe_acknowledges_object_committed_only_with_probe_id() {
     assert_ne!(code, 0, "an author error is no ack: {j}");
     assert!(err.contains("EXT_HOOK_ERROR"), "{err}");
 }
+
+/// The built `nv-stx-pdk-probe` executable under the shared target directory (built by `dev`).
+fn probe_binary() -> PathBuf {
+    fn walk(d: &Path, depth: u8) -> Option<PathBuf> {
+        for e in std::fs::read_dir(d).ok()?.flatten() {
+            let p = e.path();
+            if p.file_name().is_some_and(|n| n == "nv-stx-pdk-probe") && p.is_file() {
+                return Some(p);
+            }
+            if depth > 0
+                && p.is_dir()
+                && let Some(f) = walk(&p, depth - 1)
+            {
+                return Some(f);
+            }
+        }
+        None
+    }
+    walk(&shared_target(), 3).expect("harness: dev built no nv-stx-pdk-probe (NO DATA)")
+}
+
+/// WP-D1-08 task 2 (C1): the real pdk-probe worker, built by `dev`, carries exactly one `#[config]` schema after its
+/// marker, equal to the probe's settings, and the agent's own V9 lint (`nv_stx_mgmt_api::pcfg`) admits the packed
+/// descriptor that wraps it. The marker and the expected schema are spelled here, independently of the macro and of
+/// `pack`. DENY control: the same lint refuses the descriptor once the schema carries a keyword outside the subset.
+#[test]
+fn the_pdk_probe_worker_carries_its_settings_schema() {
+    let (code, j, err) = dev(&["--invoke", "put.admit", "--meta", "probe-id=p-1"]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    let bin = std::fs::read(probe_binary()).unwrap();
+    let magic: &[u8] = b"\0nv-stx-plugin-config-schema/v1\0";
+    let hits: Vec<usize> = bin
+        .windows(magic.len())
+        .enumerate()
+        .filter(|(_, w)| *w == magic)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(hits.len(), 1, "exactly one embedded schema");
+    let at = hits[0] + magic.len();
+    let len = u32::from_le_bytes(bin[at..at + 4].try_into().unwrap()) as usize;
+    let schema = &bin[at + 4..at + 4 + len];
+    let expected = concat!(
+        r#"{"additionalProperties":false,"properties":{"#,
+        r#""max_id_len":{"maximum":256,"minimum":1,"type":"integer"},"#,
+        r#""mode":{"enum":["enforce","observe"],"maxLength":7,"type":"string"},"#,
+        r#""probe_key":{"maxLength":64,"type":"string"}},"#,
+        r#""required":["max_id_len","mode"],"type":"object"}"#
+    );
+    assert_eq!(std::str::from_utf8(schema).unwrap(), expected);
+    let descriptor = |schema: Value| {
+        serde_json::json!({
+            "descriptor_version": "1", "schema_version": "1",
+            "schema_digest": format!("sha256:{}", "0".repeat(64)), "package_id": "pdk-probe",
+            "required_features": [], "scopes": [{"scope": "bucket_binding", "schema": schema}],
+            "fields": [], "callbacks": [], "configless": false,
+        })
+    };
+    let mut s: Value = serde_json::from_slice(schema).unwrap();
+    let lint = |d: &Value| nv_stx_mgmt_api::pcfg::lint_packed_descriptor(1024, d, "pdk-probe");
+    assert_eq!(lint(&descriptor(s.clone())), Ok(()));
+    s["properties"]["probe_key"]["pattern"] = Value::from("^p-");
+    assert!(
+        lint(&descriptor(s)).is_err(),
+        "a keyword outside the subset"
+    );
+}

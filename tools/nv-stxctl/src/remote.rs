@@ -36,6 +36,14 @@
 //!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
 //!   credentials in an endpoint), so any readable regular file of at most 65536 bytes is sent; the answer prints as
 //!   any JSON body, and a refusal exits by its problem;
+//! - `system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]` (S4.22 S1):
+//!   `PUT /v1/system/observability/config` of the file's exact bytes (at most 61440), under the key given (checked by
+//!   the §3.14 validator) or one the OS CSPRNG makes, and `If-Match: "<generation>"` when given (the node needs it
+//!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr;
+//! - `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`, the three built-in alerts with
+//!   their state (`firing`, `ok` or `not_evaluated`), since and detail, printed as the JSON body;
+//! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
+//!   (never an endpoint);
 //! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `config export`: the redacted desired document, `POST /v1/system/config/export` with no body (node administrators
@@ -179,13 +187,16 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      events watch [--last-event-id <n>] [--max-seconds <s>]   (one line per event; 1..=300 s, default 300)\n          \
      system metrics\n          \
      system observability validate --file <sinks.json>\n          \
+     system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]   (--if-match once a configuration is stored)\n          \
+     system observability show\n          \
+     system observability alerts\n          \
      config show\n          \
      config export\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
      accounts disable <principal_id> --idempotency-key <key>\n          \
      me show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
@@ -266,6 +277,18 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "system observability validate",
         "system.observability.config.validate",
+    ),
+    (
+        "system observability apply",
+        "system.observability.config.update",
+    ),
+    (
+        "system observability show",
+        "system.observability.config.get",
+    ),
+    (
+        "system observability alerts",
+        "system.observability.alerts.list",
     ),
     ("config show", "system.config.get"),
     ("config export", "system.config.export"),
@@ -432,6 +455,20 @@ pub(crate) enum Command {
         /// The candidate `nv-stx.telemetry-sinks.v1` document.
         file: PathBuf,
     },
+    /// `system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]` (S4.22 S1):
+    /// `PUT /v1/system/observability/config` of the file's exact bytes.
+    ObservabilityApply {
+        /// The `nv-stx.telemetry-sinks.v1` document to store.
+        file: PathBuf,
+        /// `If-Match: "<generation>"`, or none (accepted by the node only while no configuration is stored).
+        if_match: Option<u64>,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `system observability show` (S4.22 S1): `GET /v1/system/observability/config`.
+    ObservabilityShow,
+    /// `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`.
+    ObservabilityAlerts,
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
@@ -454,9 +491,10 @@ pub(crate) enum Command {
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
     /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>]
-    /// [--cursor <cursor>]` (S4.2 c; `--content-type` S4.2 (d), through the bucket's Ready content-type index): `POST
-    /// /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
-    /// goes to stderr.
+    /// [--cursor <cursor>] [--count] [--facet <field>]...` (S4.2 c, f; `--content-type` S4.2 (d), through the
+    /// bucket's Ready content-type index; `--size-min`/`--size-max` S4.2 (h), inclusive byte bounds through the Ready
+    /// size index, hits in (size, key) order, never with `--content-type`): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
+    /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `index list --tenant <id> --namespace <id> --bucket-id <id>` (S4.2 g; ADMIN `GET B/metadata-indexes`):
     /// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, each a checked SEAM-02
@@ -1122,6 +1160,10 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             ],
         )),
         Command::SystemMetrics => Some(METRICS_PATH.to_owned()),
+        Command::ObservabilityShow => Some(nv_stx_mgmt_api::observability::CONFIG_PATH.to_owned()),
+        Command::ObservabilityAlerts => {
+            Some(nv_stx_mgmt_api::observability::ALERTS_PATH.to_owned())
+        }
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::AccountsList => Some(nv_stx_mgmt_api::accounts::ACCOUNTS_PATH.to_owned()),
@@ -1154,6 +1196,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ObservabilityValidate { .. }
+        | Command::ObservabilityApply { .. }
         | Command::Login { .. }
         | Command::Logout
         | Command::TrustUpdate { .. }
@@ -1162,20 +1205,50 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
     }
 }
 
-/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; `None` when the body is not a
-/// page, and the raw body is printed instead.
+/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; then, when the page carries
+/// them (S4.2 f), a `COUNT` line and, per facet, a `FACET <field>` line with its VALUE COUNT rows. An inexact count
+/// or facet says `(at least: the search budget ended early)` or `(top 100)`. `None` when the body is not a page, and
+/// the raw body is printed instead.
 pub(crate) fn search_table(body: &[u8]) -> Option<String> {
     let v: nv_stx_mgmt_api::search::SearchPageView = serde_json::from_slice(body).ok()?;
-    let mut rows = vec![[
-        "KEY".to_owned(),
-        "SIZE".to_owned(),
-        "ETAG".to_owned(),
-        "LAST-MODIFIED-MS".to_owned(),
-    ]];
-    for h in v.hits {
-        rows.push([h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]);
+    let mut s = columns(
+        [
+            "KEY".to_owned(),
+            "SIZE".to_owned(),
+            "ETAG".to_owned(),
+            "LAST-MODIFIED-MS".to_owned(),
+        ],
+        v.hits
+            .into_iter()
+            .map(|h| [h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]),
+    );
+    if let Some(c) = v.count {
+        let note = if c.exact {
+            ""
+        } else {
+            " (at least: the search budget ended early)"
+        };
+        s.push_str(&format!("COUNT {}{note}\n", c.value));
     }
-    let mut w = [0usize; 4];
+    for f in v.facets {
+        let note = if f.exact {
+            ""
+        } else {
+            " (inexact: the budget ended early or top 100 shown)"
+        };
+        s.push_str(&format!("FACET {}{note}\n", f.field));
+        s.push_str(&columns(
+            ["VALUE".to_owned(), "COUNT".to_owned()],
+            f.values.into_iter().map(|x| [x.value, x.count.to_string()]),
+        ));
+    }
+    Some(s)
+}
+
+/// Rows under a header, each column as wide as its widest cell, two spaces apart.
+fn columns<const N: usize>(header: [String; N], rows: impl Iterator<Item = [String; N]>) -> String {
+    let rows: Vec<[String; N]> = core::iter::once(header).chain(rows).collect();
+    let mut w = [0usize; N];
     for r in &rows {
         for (wi, c) in w.iter_mut().zip(r) {
             *wi = (*wi).max(c.chars().count());
@@ -1187,7 +1260,7 @@ pub(crate) fn search_table(body: &[u8]) -> Option<String> {
         s.push_str(line.join("  ").trim_end());
         s.push('\n');
     }
-    Some(s)
+    s
 }
 
 /// The `index list` table: FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER, one row per index (`-` for no
@@ -1409,6 +1482,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut content_type = None;
     // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
     let mut bucket_id = None;
+    // S4.2 h: `search`'s size range
+    let (mut size_min, mut size_max) = (None, None);
+    // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
+    let (mut count, mut facets) = (false, Vec::new());
     // G2-R4: `system support-bundle create`'s file
     let mut output_file = None;
     // S1.7 PR-2: `plugins install`'s own options (with --idempotency-key)
@@ -1416,6 +1493,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if a == "--count" {
+            if count {
+                return Err("--count given twice".to_owned());
+            }
+            count = true;
+            continue;
+        }
+        if a == "--facet" {
+            let v = it
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "--facet needs a value".to_owned())?;
+            facets.push((*v).to_owned());
+            continue;
+        }
         if is_wait_flag(a) {
             if wait_flag.replace(a).is_some() {
                 return Err("--wait given twice".to_owned());
@@ -1466,6 +1558,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 continue;
             }
             "--content-type" => &mut content_type,
+            "--size-min" => &mut size_min,
+            "--size-max" => &mut size_max,
             "--output-file" => &mut output_file,
             "--instance" => &mut instance,
             "--expected-generation" => &mut expected_generation,
@@ -1493,24 +1587,41 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
     // account verbs take the key
     let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
+    // S4.22 S1: `system observability apply` takes all three
+    let apply = matches!(words.as_slice(), ["system", "observability", "apply"]);
     let keyed_verb = installing
         || matches!(
             words.as_slice(),
             ["accounts", "create"] | ["accounts", "disable", _]
         );
     if !matches!(words.as_slice(), ["trust", "update"])
+        && !apply
         && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--if-match belongs to `trust update` only, --file to `trust update` and `system observability validate`, \
-             and --idempotency-key to `trust update`, `plugins install`, `accounts create` and `accounts disable`"
+            "--if-match belongs to `trust update` and `system observability apply` only, --file to those and \
+             `system observability validate`, and --idempotency-key to `trust update`, `system observability apply`, \
+             `plugins install`, `accounts create` and `accounts disable`"
                 .to_owned(),
         );
     }
+    // the SEAM-20 §3.14 validator, for `trust update` and `system observability apply` alike
+    let valid_key = |k: Option<&str>| {
+        k.map(|k| {
+            nv_stx_mgmt_api::package::idempotency(k)
+                .map(str::to_owned)
+                .map_err(|_| {
+                    "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                        .to_owned()
+                })
+        })
+        .transpose()
+    };
     if !matches!(words.as_slice(), ["accounts", "create"]) && (login, roles) != (None, None) {
         return Err("--login and --roles belong to `accounts create` only".to_owned());
     }
-    let valid_key = |k: &str| {
+    // S0.7 WP-M0-07 task 7: the account verbs require the key (the same validator)
+    let account_key = |k: &str| {
         nv_stx_mgmt_api::package::idempotency(k)
             .map(|_| k.to_owned())
             .map_err(|_| {
@@ -1531,6 +1642,27 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 file: PathBuf::from(file),
             }
         }
+        // S4.22 S1: the document is sent as the file's exact bytes; --if-match is the generation `show` reports
+        (["system", "observability", "apply"], None) => {
+            let (Some(file), g, key) = update else {
+                return Err("system observability apply needs --file <sinks.json>".to_owned());
+            };
+            let if_match = g
+                .map(|g| {
+                    g.parse::<u64>()
+                        .ok()
+                        .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))
+                })
+                .transpose()?;
+            Command::ObservabilityApply {
+                file: PathBuf::from(file),
+                if_match,
+                key: valid_key(key)?,
+            }
+        }
+        (["system", "observability", "show"], None) => Command::ObservabilityShow,
+        (["system", "observability", "alerts"], None) => Command::ObservabilityAlerts,
         (["trust", "update"], None) => {
             // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
             let (Some(file), Some(g), key) = update else {
@@ -1542,16 +1674,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .ok()
                 .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))?;
-            let key = key
-                .map(|k| {
-                    nv_stx_mgmt_api::package::idempotency(k)
-                        .map(str::to_owned)
-                        .map_err(|_| {
-                            "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
-                                .to_owned()
-                        })
-                })
-                .transpose()?;
+            let key = valid_key(key)?;
             Command::TrustUpdate {
                 file: PathBuf::from(file),
                 if_match,
@@ -1638,6 +1761,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .ok_or_else(|| format!("--page-size {p} is not a decimal"))
                 })
                 .transpose()?;
+            // S4.2 h: each bound a canonical decimal u64 (the server refuses min above max)
+            let bound = |flag: &str, v: Option<&str>| {
+                v.map(|t| {
+                    nv_stx_mgmt_api::search::size_bound(t)
+                        .map(|_| t.to_owned())
+                        .ok_or_else(|| format!("{flag} {t} is not a decimal byte count"))
+                })
+                .transpose()
+            };
+            let (min, max) = (
+                bound("--size-min", size_min)?,
+                bound("--size-max", size_max)?,
+            );
+            let size = (min.is_some() || max.is_some())
+                .then_some(nv_stx_mgmt_api::search::SizeFilter { min, max });
             Command::Search(nv_stx_mgmt_api::search::SearchRequest {
                 tenant_id: t.to_owned(),
                 namespace_id: n.to_owned(),
@@ -1646,6 +1784,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 page_size,
                 cursor: cursor.map(str::to_owned),
                 content_type: content_type.map(str::to_owned),
+                want_count: count,
+                facets: facets.clone(),
+                size,
             })
         }
         (["index", "list"], None) => {
@@ -1687,7 +1828,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 login: l.to_owned(),
                 roles,
                 password_file: PathBuf::from(f),
-                key: valid_key(k)?,
+                key: account_key(k)?,
             }
         }
         (["accounts", "disable", id], None) => {
@@ -1696,7 +1837,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             };
             Command::AccountDisable {
                 principal: principal_id(id)?,
-                key: valid_key(k)?,
+                key: account_key(k)?,
             }
         }
         (["me", "show"], None) => Command::MeShow,
@@ -1789,9 +1930,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `system health show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
-                 `system observability validate --file <sinks.json>`, `config show`, `config export`, `me show`, \
+                 `system observability validate --file <sinks.json>`, \
+                 `system observability apply --file <sinks.json> [--if-match <generation>]`, \
+                 `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
                  `accounts list|create|disable`, \
-                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
@@ -1819,16 +1962,24 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err("--last-event-id and --max-seconds belong to `events watch` only".to_owned());
     }
-    if (prefix.is_some() || content_type.is_some()) && !matches!(command, Command::Search(_)) {
-        return Err("--prefix and --content-type belong to `search` only".to_owned());
-    }
     if (tenant.is_some() || namespace.is_some())
         && !matches!(command, Command::Search(_) | Command::IndexList { .. })
     {
         return Err("--tenant and --namespace belong to `search` and `index list` only".to_owned());
     }
-    if bucket.is_some() && !matches!(command, Command::Search(_)) {
-        return Err("--bucket belongs to `search` only".to_owned());
+    if (bucket.is_some()
+        || prefix.is_some()
+        || content_type.is_some()
+        || size_min.is_some()
+        || size_max.is_some()
+        || count
+        || !facets.is_empty())
+        && !matches!(command, Command::Search(_))
+    {
+        return Err(
+            "--bucket, --prefix, --content-type, --size-min, --size-max, --count and --facet belong to `search` only"
+                .to_owned(),
+        );
     }
     if bucket_id.is_some() && !matches!(command, Command::IndexList { .. }) {
         return Err("--bucket-id belongs to `index list` only".to_owned());
@@ -2709,6 +2860,42 @@ pub(crate) fn run_paced(
             }
             (client.observability_validate_head(payload.len()), false)
         }
+        // S4.22 S1: the document's exact bytes, within the record's ceiling, under one key for the whole run
+        Command::ObservabilityApply {
+            file,
+            if_match,
+            key,
+        } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            let bound = nv_stx_mgmt_api::observability::MAX_CONFIG_BYTES;
+            if payload.len() > bound {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {bound} bytes",
+                    file.display()
+                );
+                return EXIT_USAGE;
+            }
+            // per SEAM-17 §3.24.1: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(apply_replay_line(&key, *if_match));
+            (
+                client.observability_apply_head(*if_match, &key, payload.len()),
+                true,
+            )
+        }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {
             login,
@@ -2978,6 +3165,17 @@ pub(crate) fn install_replay_line(
 pub(crate) fn replay_line(key: &str, if_match: u64) -> String {
     format!(
         "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match} \
+         --idempotency-key {key})"
+    )
+}
+
+/// The stderr line a failed `system observability apply` ends with (S4.22 S1): per SEAM-20 §3.26, how to reconcile,
+/// by replaying the same file and generation under the same `key`. A fixed form: the file's path and bytes are never
+/// echoed.
+pub(crate) fn apply_replay_line(key: &str, if_match: Option<u64>) -> String {
+    let tag = if_match.map_or_else(String::new, |g| format!(" --if-match {g}"));
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... system observability apply --file <same sinks.json>{tag} \
          --idempotency-key {key})"
     )
 }
