@@ -22,23 +22,53 @@
 //! marker rows are passed over by key, and their bodies are never decoded. A foreign or non-existent bucket ID has no
 //! rows in the scope's namespace and answers zero counts. The deadline is checked before every read: `MD_DEADLINE`,
 //! never a partial count.
+//!
+//! **Layout 4** (`object_meta_head_in_group`, `head_place.rs`). A head row is stored inside its group, at
+//! `ns ‖ 0xE7 ‖ bucket_id ‖ esc(key) ‖ 0x10`, but every read answers it under its logical key `ns ‖ 0x10 ‖ bucket_id ‖
+//! esc(key)`. Each answered key is therefore mapped back through layout 4's own bijection
+//! (`Placement::store_key`, which is the identity for every key that is not a complete head key) before the range
+//! check and before the next read's start. A head is not counted, and the next read never restarts outside the group
+//! range.
+//!
+//! **Read size** (the tikv-client response cap). A read answers whole values, and a group holds ObjectVersion rows of
+//! up to `MAX_STORED_VALUE_LEN` bytes (an inline payload). So each read asks for at most [`COUNT_SCAN_BATCH`] rows:
+//! the most rows of the largest key and value that fit `BATCH_ANSWER_BUDGET`, CP-019's one bound below the client's
+//! 4 MiB decoding cap. This is far below §3.23's 10,000 examined keys, so it conforms. A key-only read would be
+//! faster; it is not built.
 
 use nv_stx_errors::{NvStxError, err, md};
 use nv_stx_metadata::authority::{
     FAMILY_OBJECT_VERSION_ORDER, MdError, MetadataScope, ScopePurpose,
 };
-use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf, read_header, strinc};
+use nv_stx_metadata::key::{FAMILY_OBJECT_GROUP, KeyBuf, MAX_KEY_LEN, read_header, strinc};
 use nv_stx_metadata::records::deployment_gc::{self as dg, LeaseState, OwnerScopeKind, SafePoint};
 use nv_stx_metadata::records::publication::{EntryKind, ObjectVersionOrder};
+use nv_stx_metadata::value::MAX_STORED_VALUE_LEN;
 use nv_stx_types::id::{BucketId, MvccLeaseId, NamespaceId, TenantId};
 use std::time::Instant;
 
-use crate::authority::{TikvAuthority, decode_record};
+use crate::authority::{BATCH_ANSWER_BUDGET, TikvAuthority, decode_record};
+use crate::head_place::Placement;
 use crate::lb_adapter::PolicySnapshot;
 use crate::read_snapshot::SnapshotSource;
 
-/// At most this many keys examined per read (SEAM-03 §3.23, the `count_bucket_versions` row).
-pub const COUNT_SCAN_BATCH: u32 = 10_000;
+/// SEAM-03 §3.23's bound: at most this many keys examined per read (the `count_bucket_versions` row).
+pub const COUNT_EXAMINED_MAX: u32 = 10_000;
+
+/// The framing allowance per answered pair (field tags and length prefixes, with margin).
+const PAIR_FRAMING: usize = 64;
+
+/// The rows one read asks for: as many rows of the largest key ([`MAX_KEY_LEN`]) and the largest stored value
+/// ([`MAX_STORED_VALUE_LEN`]) as fit [`BATCH_ANSWER_BUDGET`], and never more than [`COUNT_EXAMINED_MAX`] (module doc).
+pub const COUNT_SCAN_BATCH: u32 = {
+    let row = MAX_KEY_LEN + MAX_STORED_VALUE_LEN + PAIR_FRAMING;
+    let n = BATCH_ANSWER_BUDGET / row;
+    if n > COUNT_EXAMINED_MAX as usize {
+        COUNT_EXAMINED_MAX
+    } else {
+        n as u32
+    }
+};
 
 /// The answer of `count_bucket_versions` (SEAM-03 §3.7): counts only, with no key, version ID, generation or resume
 /// position.
@@ -152,6 +182,8 @@ pub(crate) async fn count<S: SnapshotSource>(
     k.id(bucket.as_bytes())?;
     let prefix = k.as_bytes().to_vec();
     let end = strinc(&prefix)?;
+    // layout 4's head bijection (module doc); the identity for every key that is not a complete head key
+    let grouped = Placement::HEADS_GROUPED;
     let (_, mut snap) = src.raw_snapshot(Some(ts)).await?;
     let (mut versions, mut delete_markers) = (0u64, 0u64);
     let mut start = prefix.clone();
@@ -159,11 +191,14 @@ pub(crate) async fn count<S: SnapshotSource>(
     loop {
         within(scope)?;
         let rows = snap.scan(start.clone(), end.clone(), batch).await?;
+        let mut stored_last = None;
         for (key, value) in &rows {
+            let stored = grouped.store_key(key.clone());
             // SEAM-03 INV-MD-07: a scanned row outside the bucket's group range is a store fault, never counted
-            if !key.starts_with(prefix.as_slice()) || key.as_slice() >= end.as_slice() {
+            if !stored.starts_with(prefix.as_slice()) || stored.as_slice() >= end.as_slice() {
                 return Err(malformed());
             }
+            stored_last = Some(stored);
             let (h, _) = read_header(key)?;
             if h.record_family != FAMILY_OBJECT_VERSION_ORDER {
                 continue;
@@ -180,10 +215,11 @@ pub(crate) async fn count<S: SnapshotSource>(
         if rows.len() < want {
             break;
         }
-        let Some((last, _)) = rows.last() else {
+        // the next read starts after the last row's STORED key (a layout-4 head answers under its logical key)
+        let Some(last) = stored_last else {
             break;
         };
-        start = last.clone();
+        start = last;
         start.push(0x00);
     }
     // the lease still protects `ts` after the scan: a fence mid-scan is MD_LEASE_FENCED, never a short count
