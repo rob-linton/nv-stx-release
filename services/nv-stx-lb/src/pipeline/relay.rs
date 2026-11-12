@@ -151,6 +151,9 @@ pub(crate) enum Relayed {
         head: S3Response,
         /// `Some`: the body stopped short of its `Content-Length`.
         aborted: Option<ErrorCode>,
+        /// The body stopped because the client ended its connection ([`CLIENT_GONE`]): a client abort, which the
+        /// connection logs at INFO, not a server fault.
+        client_gone: bool,
     },
 }
 
@@ -1257,6 +1260,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Ok(Relayed::Streamed {
                             head,
                             aborted: None,
+                            client_gone: false,
                         })
                     }
                     Some(written) if written == len => {
@@ -1278,13 +1282,14 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Err(exec_err(ExecFail { code: c, ..e }))
                 }
                 (Err(e), rendered) => {
-                    log_stopped_after_head(&crate::status_count::COUNTS, &e);
+                    let client_gone = log_stopped_after_head(&crate::status_count::COUNTS, &e);
                     let Some((head, _)) = rendered else {
                         return Err(code(err::ERR_INTERNAL));
                     };
                     Ok(Relayed::Streamed {
                         head,
                         aborted: Some(e.code),
+                        client_gone,
                     })
                 }
             };
@@ -1389,15 +1394,17 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Ok(Relayed::Streamed {
                         head: rendered,
                         aborted: None,
+                        client_gone: false,
                     })
                 }
                 // nothing on the connection yet: the error renders as before streaming
                 Err(e) if !out.started() => Err(exec_err(e)),
                 Err(e) => {
-                    log_stopped_after_head(&crate::status_count::COUNTS, &e);
+                    let client_gone = log_stopped_after_head(&crate::status_count::COUNTS, &e);
                     Ok(Relayed::Streamed {
                         head: rendered,
                         aborted: Some(e.code),
+                        client_gone,
                     })
                 }
             };
@@ -1878,6 +1885,7 @@ async fn direct_reply<W: AsyncWrite + Unpin>(
     Ok(Relayed::Streamed {
         head: rendered,
         aborted: None,
+        client_gone: false,
     })
 }
 
@@ -1989,9 +1997,10 @@ const STOPPED_AFTER_HEAD: &str = "a streamed GET stopped after its head; the con
 /// Logs a streamed GET that stopped after its head. A client that ended its connection during the body
 /// ([`CLIENT_GONE`]: DLIO drops its prefetched GETs at an epoch end) is not a server fault: INFO, counted in `counts`'
 /// `client_aborts` so the status summary line still shows the number (XO, 12 November 2026). Any other stop (storage's
-/// side lost, a client that stalled past the idle bound) stays a WARN.
-fn log_stopped_after_head(counts: &crate::status_count::StatusCounts, e: &ExecFail) {
-    if e.code == err::ERR_TRANSPORT_LOST && e.rule == CLIENT_GONE {
+/// side lost, a client that stalled past the idle bound) stays a WARN. Returns whether it was a client abort.
+fn log_stopped_after_head(counts: &crate::status_count::StatusCounts, e: &ExecFail) -> bool {
+    let client_gone = e.code == err::ERR_TRANSPORT_LOST && e.rule == CLIENT_GONE;
+    if client_gone {
         counts.note_client_abort();
         tracing::info!(
             err.code = e.code.name(),
@@ -2005,6 +2014,7 @@ fn log_stopped_after_head(counts: &crate::status_count::StatusCounts, e: &ExecFa
             "{STOPPED_AFTER_HEAD}"
         );
     }
+    client_gone
 }
 
 #[cfg(all(test, not(feature = "bed-file-identity")))]
@@ -2014,7 +2024,7 @@ mod stopped_after_head_tests {
     use crate::status_count::StatusCounts;
 
     fn level_of(counts: &StatusCounts, e: &ExecFail) -> serde_json::Value {
-        let ((), lines) = logged(|| log_stopped_after_head(counts, e));
+        let (_, lines) = logged(|| log_stopped_after_head(counts, e));
         one_record(&lines, STOPPED_AFTER_HEAD)["sev"].clone()
     }
 
