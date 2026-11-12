@@ -5,8 +5,8 @@
 //! string table) plus the bytes of `PT_DYNAMIC` wherever it lies, at most [`DYN_MAX`]. There is never a second full
 //! copy. A layout the bounded capture cannot see (program headers or the string table outside the prefix) is refused,
 //! never skipped. `tools/fixture-ref/nvx.py` applies the same bounds, so both verifiers give the same verdict.
-//! Since SEAM-19 0.16 the one `PT_INTERP` loader is keyed by the manifest triple (§3.28.2). For a `generic-host`
-//! manifest every shipped file is captured the same way, one at a time, so step 7 can read each ELF's `DT_SONAME` and
+//! Since SEAM-19 0.16 the one `PT_INTERP` loader is keyed by the manifest triple (§3.28.2). For a core artifact
+//! (`core`, `data-service`, `kms-service`, `management-service`) on a `generic-host` target every shipped file is captured the same way, one at a time, so step 7 can read each ELF's `DT_SONAME` and
 //! `DT_NEEDED` names (§3.28.2, D35 item 2; [`ElfCapture::pinned_link`]).
 
 use crate::manifest::TargetTriple;

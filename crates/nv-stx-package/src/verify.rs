@@ -473,7 +473,7 @@ struct FileSeen {
     /// nor a declared `soname` (V8 rules b and c), decided when the file ended.
     undeclared_cxx: Option<String>,
     undeclared_other: Option<String>,
-    /// `generic-host` manifests only, every ELF file (step 7, SEAM-19 §3.28.2): its first vendor-pinned `DT_SONAME` or
+    /// `generic-host` core artifacts only, every ELF file (step 7, SEAM-19 §3.28.2): its first vendor-pinned `DT_SONAME` or
     /// `DT_NEEDED` name, or why its names cannot be read; decided when the file ended.
     pinned_link: Option<Result<Option<&'static str>, &'static str>>,
 }
@@ -593,13 +593,17 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
         .and_then(|t| t.get("triple"))
         .and_then(Value::as_str)
         .and_then(TargetTriple::parse);
-    // step 7 reads every ELF file of a generic-host manifest (SEAM-19 §3.28.2); step 3 has not run yet, so only the
-    // exact text selects it, and a manifest step 3 refuses never reaches step 7
-    let generic = mv
+    // step 7 reads every ELF file of a generic-host core artifact (SEAM-19 §3.28.2); step 3 has not run yet, so only
+    // the exact texts select it, and a manifest step 3 refuses never reaches step 7
+    let generic_core = mv
         .get("target")
         .and_then(|t| t.get("deployment_profile"))
         .and_then(Value::as_str)
-        == Some(DeploymentProfile::GenericHost.as_str());
+        == Some(DeploymentProfile::GenericHost.as_str())
+        && mv
+            .get("artifact_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| STEP7_CORE_KINDS.iter().any(|c| c.as_str() == k));
     // V8 (SEAM-16 §3.6.1) classes each entrypoint's DT_NEEDED names while it streams, against the declared sonames;
     // read before step 3, so a malformed entry here only ever narrows what is declared (V8 runs after step 3)
     let declared: Vec<Vec<u8>> = mv
@@ -648,7 +652,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             sink: &mut *sink,
             decoded: Hasher::new(),
             full: keep_full.then(Vec::new),
-            elf: (generic || ep_paths.contains(&e.path)).then(|| ElfCapture::new(triple)),
+            elf: (generic_core || ep_paths.contains(&e.path)).then(|| ElfCapture::new(triple)),
             magic: Vec::with_capacity(4),
             out: 0,
             limit: shape.size,
@@ -704,13 +708,13 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             ..
         } = col;
         sink.end_file().map_err(VerifyError::Sink)?;
-        // step 7's vendor-pins read of a generic-host ELF file (SEAM-19 §3.28.2), from the same bounded capture
+        // step 7's vendor-pins read of a generic-host core artifact's ELF file (SEAM-19 §3.28.2), from the same capture
         let pinned_link = elf
             .as_ref()
-            .filter(|c| generic && c.prefix.starts_with(b"\x7fELF"))
+            .filter(|c| generic_core && c.prefix.starts_with(b"\x7fELF"))
             .map(|c| c.pinned_link(vendor_pinned));
         // decide the entrypoint's ELF verdict and V8 classes now and drop its capture: one capture at a time (SEAM-19
-        // §3.23); a non-entrypoint capture (generic-host only) is dropped here with nothing else kept
+        // §3.23); a non-entrypoint capture (generic-host core only) is dropped here with nothing else kept
         let is_entrypoint = ep_paths.contains(&e.path);
         let (head, elf_check, glibc_need, undeclared_cxx, undeclared_other) = match elf
             .filter(|_| is_entrypoint)
@@ -1334,9 +1338,12 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
         // ruling R2 (ADMIN §5.2 L196, L200): staging checks the platform release's host ABIs, installation the installed
         // host's; the policy names which, and a key the selected inventory lacks refuses either way
         step6_abis(&m, pf, p.abi_basis)?;
-        // SEAM-19 INV-DEP-58: a generic-host artifact carries no DOCA, cuObject, verbs/UCX stack or NVIDIA shim
+        // SEAM-19 INV-DEP-58: a generic-host core artifact carries no DOCA, cuObject, verbs/UCX stack or NVIDIA shim
         // (§3.28.2 step 7, D35 item 2), checked before any dependency's presence
-        if m.target.deployment_profile.unwrap_or_default() == DeploymentProfile::GenericHost {
+        if step7_applies(
+            m.artifact_kind,
+            m.target.deployment_profile.unwrap_or_default(),
+        ) {
             step7_vendor_pins(&m, &seen)?;
         }
         for d in &m.dependencies {
@@ -1630,12 +1637,27 @@ fn vendor_pinned(name: &[u8]) -> Option<&'static str> {
     VENDOR_PINNED_NAMES.get(i).copied()
 }
 
-/// SEAM-19 §3.28.2 step 7 (D35 item 2) for a `generic-host` manifest: `DEP_PRIVILEGE_EXCEEDED` at step 7 when
-/// (a) a `dependencies[]` entry of kind `native-dependency` names a vendor-pinned library; (b) the artifact is itself a
-/// `native-dependency` whose name, or the base name of any file it ships, is vendor-pinned; (c) any shipped ELF file,
-/// entrypoint or not, has a pinned `DT_SONAME` or `DT_NEEDED`, or names that cannot be read within step 9's bounds
+/// The kinds SEAM-19 §3.28.2 step 7's vendor-pins rule covers on a `generic-host` target: the core (owner ruling nv-stx
+/// with the XO, 12 Nov 2026; the zero-plugin core carries no vendor code, while plugins and providers, generic
+/// EFA/libfabric ones included, may). Selected by the declared kind and target, never by name.
+const STEP7_CORE_KINDS: [ArtifactKind; 4] = [
+    ArtifactKind::Core,
+    ArtifactKind::DataService,
+    ArtifactKind::KmsService,
+    ArtifactKind::ManagementService,
+];
+
+/// Whether step 7's vendor-pins rule applies: a [`STEP7_CORE_KINDS`] artifact on a `generic-host` target.
+fn step7_applies(kind: ArtifactKind, profile: DeploymentProfile) -> bool {
+    profile == DeploymentProfile::GenericHost && STEP7_CORE_KINDS.contains(&kind)
+}
+
+/// SEAM-19 §3.28.2 step 7 (D35 item 2) for a core artifact on a `generic-host` target ([`step7_applies`]):
+/// `DEP_PRIVILEGE_EXCEEDED` at step 7 when (a) any `dependencies[]` entry, whatever its kind, has a vendor-pinned name,
+/// so nothing reaches the core through a non-core kind; or (c) a shipped file, entrypoint or not, has a pinned base
+/// name, or is an ELF with a pinned `DT_SONAME` or `DT_NEEDED` or names that cannot be read within step 9's bounds
 /// (fail closed). Every match is exact. Checked in that order, files in manifest order; `tools/fixture-ref/nvx.py`
-/// applies the same rule. A `bluefield` artifact is not checked here.
+/// applies the same rule. Every other kind and every `bluefield` artifact passes step 7 whatever it carries.
 fn step7_vendor_pins<'a>(
     m: &ArtifactManifest,
     seen: &impl Fn(&str) -> Option<&'a FileSeen>,
@@ -1646,37 +1668,26 @@ fn step7_vendor_pins<'a>(
         Err(r)
     };
     for d in &m.dependencies {
-        if d.artifact_kind == ArtifactKind::NativeDependency
-            && let Some(p) = vendor_pinned(d.name.as_bytes())
-        {
+        if let Some(p) = vendor_pinned(d.name.as_bytes()) {
             return refuse(format!(
-                "dependency {}: native-dependency {p} is vendor-pinned (SEAM-10), not allowed on a generic-host artifact",
-                d.name
+                "dependency {p} ({}) is vendor-pinned (SEAM-10), not allowed on a generic-host core artifact",
+                d.artifact_kind.as_str()
             ));
-        }
-    }
-    if m.artifact_kind == ArtifactKind::NativeDependency {
-        if let Some(p) = vendor_pinned(m.name.as_bytes()) {
-            return refuse(format!(
-                "native-dependency {p} is vendor-pinned (SEAM-10), not allowed on a generic-host artifact"
-            ));
-        }
-        for f in &m.files {
-            let base = f.path.rsplit('/').next().unwrap_or(&f.path);
-            if let Some(p) = vendor_pinned(base.as_bytes()) {
-                return refuse(format!(
-                    "{} ships vendor-pinned {p} (SEAM-10), not allowed on a generic-host artifact",
-                    f.path
-                ));
-            }
         }
     }
     for f in &m.files {
+        let base = f.path.rsplit('/').next().unwrap_or(&f.path);
+        if let Some(p) = vendor_pinned(base.as_bytes()) {
+            return refuse(format!(
+                "{} ships vendor-pinned {p} (SEAM-10), not allowed on a generic-host core artifact",
+                f.path
+            ));
+        }
         match seen(&f.path).and_then(|s| s.pinned_link) {
             None | Some(Ok(None)) => {}
             Some(Ok(Some(p))) => {
                 return refuse(format!(
-                    "{} links vendor-pinned {p} (DT_SONAME or DT_NEEDED; SEAM-10), not allowed on a generic-host artifact",
+                    "{} links vendor-pinned {p} (DT_SONAME or DT_NEEDED; SEAM-10), not allowed on a generic-host core artifact",
                     f.path
                 ));
             }
@@ -2285,12 +2296,42 @@ mod step7_vendor_pins {
         for n in ["libzstd.so.1", "libdoca_common.so.20", "libdoca_common.so"] {
             assert_eq!(super::vendor_pinned(n.as_bytes()), None, "{n}");
         }
+        // the owner ruling of 12 Nov 2026: no form of libnuma, libnl-3 or libnl-route-3 is pinned
+        for n in VENDOR_PINNED_NAMES {
+            assert!(
+                !(n.starts_with("libnuma") || n.starts_with("libnl-")),
+                "{n} is pinned"
+            );
+        }
+        assert_eq!(VENDOR_PINNED_NAMES.len(), 52);
     }
 
-    /// DENY (a): a generic-host provider pinning the native-dependency libdoca-common. PRESERVE: the same provider
-    /// pinning libzstd passes the rule and is refused only for the missing dependency.
+    /// The rule covers exactly the core kinds on a generic-host target.
     #[test]
-    fn step7_deny_generic_provider_pinning_a_doca_native_dependency() {
+    fn step7_applies_to_generic_host_core_kinds_only() {
+        use crate::manifest::ArtifactKind;
+        for k in ArtifactKind::ALL {
+            let core = matches!(
+                k,
+                ArtifactKind::Core
+                    | ArtifactKind::DataService
+                    | ArtifactKind::KmsService
+                    | ArtifactKind::ManagementService
+            );
+            assert_eq!(
+                super::step7_applies(k, DeploymentProfile::GenericHost),
+                core,
+                "{k:?}"
+            );
+            assert!(!super::step7_applies(k, DeploymentProfile::Bluefield));
+        }
+    }
+
+    /// DENY (a): a generic-host data-service pinning the native-dependency libdoca-common, and one pinning a
+    /// third-party-runtime named libibverbs (any dependency kind). PRESERVE: the same data-service pinning libzstd
+    /// passes the rule and is refused only for the missing dependency.
+    #[test]
+    fn step7_deny_generic_core_dependency_with_a_pinned_name() {
         let pf = generic_x86();
         assert_eq!(
             verdict(golden!("generic-step7-dependency-unpinned"), &pf),
@@ -2301,6 +2342,10 @@ mod step7_vendor_pins {
             verdict(golden!("generic-step7-dependency-pinned"), &pf),
             REFUSED
         );
+        assert_eq!(
+            verdict(golden!("generic-step7-dependency-third-party-pinned"), &pf),
+            REFUSED
+        );
         // a soname-shaped dependency name never reaches step 7: it is not an artifact name
         assert_eq!(
             verdict(golden!("generic-step7-dependency-soname-text"), &pf),
@@ -2308,52 +2353,62 @@ mod step7_vendor_pins {
         );
     }
 
-    /// DENY (b): a generic-host native-dependency shipping a file named libcuobjserver.so.2.
+    /// DENY (c): a generic-host data-service shipping a renamed .so (lib/libfoo.so.1) whose DT_SONAME is pinned, one
+    /// shipping a file named libcuobjserver.so.2, and one whose ELF names cannot be read (fail closed).
     #[test]
-    fn step7_deny_generic_native_dependency_shipping_libcuobjserver() {
-        assert_eq!(
-            verdict(
-                golden!("generic-step7-native-dep-ships-cuobjserver"),
-                &generic_x86()
-            ),
-            REFUSED
-        );
+    fn step7_deny_generic_data_service_shipping_a_pinned_library() {
+        let pf = generic_x86();
+        for g in [
+            golden!("generic-step7-data-service-renamed-soname").as_slice(),
+            golden!("generic-step7-data-service-ships-pinned-name"),
+            golden!("generic-step7-data-service-unreadable"),
+        ] {
+            assert_eq!(verdict(g, &pf), REFUSED);
+        }
     }
 
-    /// DENY (c): a renamed shared object (lib/libfoo.so.1) whose DT_SONAME is pinned, and one whose names cannot be
-    /// read (fail closed).
+    /// DENY (c): a generic-host data-service whose entrypoint has DT_NEEDED libibverbs.so.1. PRESERVE: the same with
+    /// libnuma.so.1 (excluded from the set) is admitted.
     #[test]
-    fn step7_deny_generic_native_dependency_with_a_pinned_soname() {
+    fn step7_deny_generic_core_entrypoint_needing_libibverbs() {
         let pf = generic_x86();
         assert_eq!(
-            verdict(golden!("generic-step7-native-dep-renamed-soname"), &pf),
-            REFUSED
+            verdict(golden!("generic-step7-data-service-needs-libnuma"), &pf),
+            Ok(()),
+            "paired control"
         );
         assert_eq!(
-            verdict(golden!("generic-step7-native-dep-unreadable"), &pf),
+            verdict(golden!("generic-step7-entrypoint-needs-pinned"), &pf),
             REFUSED
         );
     }
 
-    /// DENY (c): a generic-host provider whose entrypoint has DT_NEEDED libibverbs.so.1.
+    /// ALLOW: a generic-host provider whose entrypoint links libibverbs.so.1 is not refused at step 7 (not a core
+    /// kind); SEAM-16 V8 then refuses the undeclared library at step 8.
     #[test]
-    fn step7_deny_generic_entrypoint_needing_a_pinned_library() {
+    fn step7_allow_generic_provider_linking_libibverbs() {
         assert_eq!(
             verdict(
-                golden!("generic-step7-entrypoint-needs-pinned"),
+                golden!("generic-step7-provider-needs-libibverbs"),
                 &generic_x86()
             ),
-            REFUSED
+            Err((DepCode::ExtPackageRejected, 8))
         );
     }
 
-    /// ALLOW: a generic-host native-dependency libzstd (unpinned name and soname) is admitted.
+    /// ALLOW: generic-host native-dependencies pass step 7 whatever they ship: a file named libcuobjserver.so.2, a
+    /// renamed .so whose DT_SONAME is pinned, an ELF with unreadable names, and libzstd.
     #[test]
-    fn step7_allow_generic_native_dependency_libzstd() {
-        assert_eq!(
-            verdict(golden!("generic-step7-native-dep-libzstd"), &generic_x86()),
-            Ok(())
-        );
+    fn step7_allow_generic_native_dependencies() {
+        let pf = generic_x86();
+        for g in [
+            golden!("generic-step7-native-dep-ships-cuobjserver").as_slice(),
+            golden!("generic-step7-native-dep-renamed-soname"),
+            golden!("generic-step7-native-dep-unreadable"),
+            golden!("generic-step7-native-dep-libzstd"),
+        ] {
+            assert_eq!(verdict(g, &pf), Ok(()));
+        }
     }
 
     /// ALLOW: a bluefield native-dependency shipping libcuobjserver.so.2 (pinned soname and DT_NEEDED) is admitted on

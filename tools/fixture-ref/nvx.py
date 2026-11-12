@@ -33,12 +33,14 @@ REFERENCE_VERSION = "15"
 # names unique, none starting with nvstx_, and metric.emit requested exactly when metrics is non-empty. V12: help is
 # plain text by the errors[].message rule.
 # reference v15 (PR/dep-step7-vendor-pins; SEAM-19 §3.28.2 step 7, D35 item 2; design agreed by the SEAM-19 owners
-# nv-stx and nv-stx3, XO-approved 12 November 2026): on a generic-host manifest, step 7 refuses with
-# DEP_PRIVILEGE_EXCEEDED, before the dependency-presence check, (a) a native-dependency dependency whose name is
-# vendor-pinned, (b) a native-dependency artifact whose name or any shipped file's base name is vendor-pinned, and (c)
-# any shipped ELF whose DT_SONAME or DT_NEEDED is vendor-pinned or cannot be read within step 9's bounds. The set is
-# derived here from native/nvidia-shim/vendor-pins.toml and the shim's CMake target (test tooling reads them; the Rust
-# verifier compiles the set in) and the selftest holds it equal to the generated Rust constant.
+# nv-stx and nv-stx3, XO-approved 12 November 2026; scoped by the owner rulings of nv-stx with the XO, 12 November
+# 2026): for a core artifact (artifact_kind core, data-service, kms-service or management-service) on a generic-host
+# target, step 7 refuses with DEP_PRIVILEGE_EXCEEDED, before the dependency-presence check, (a) any dependencies[]
+# entry whose name is vendor-pinned, whatever its kind, and (c) any shipped file whose base name is vendor-pinned, or
+# ELF whose DT_SONAME or DT_NEEDED is vendor-pinned or cannot be read within step 9's bounds. Every other kind passes
+# step 7 whatever it carries. The set is derived here from native/nvidia-shim/vendor-pins.toml (less libnuma, libnl-3
+# and libnl-route-3) and the shim's CMake target (test tooling reads them; the Rust verifier compiles the set in) and
+# the selftest holds it equal to the generated Rust constant.
 # The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -202,13 +204,17 @@ def elf_dynamic_refusal(b, triple):
 VENDOR_PINS_TOML = "native/nvidia-shim/vendor-pins.toml"
 SHIM_CMAKE = "native/nvidia-shim/CMakeLists.txt"
 VENDOR_PINS_RS = "crates/nv-stx-package/src/generated/vendor_pins.rs"
+# general Linux libraries pinned only as transitive dependencies of the card build, not the RDMA/cuObject/DOCA stack
+# that SEAM-19 D35.1 bars from generic-host artifacts (owner ruling nv-stx, 12 Nov 2026); every other pin joins the set
+VENDOR_PINS_EXCLUDED = ("libnuma", "libnl-3", "libnl-route-3")
 _VENDOR_PINS = []
 
 
 def vendor_pins():
-    """The vendor-pins name set, written from the step-7 design: for every [profile.*.libs] entry of every profile its
-    key, the key with `_` as `-` (manifest and dependency names are ^[a-z0-9-]{1,64}$), its soname and its file; the
-    same four forms of the shim's CMake target (lib<OUTPUT_NAME>, .so.<SOVERSION>, .so.<VERSION>)."""
+    """The vendor-pins name set, written from the step-7 design: for every [profile.*.libs] entry of every profile but
+    the VENDOR_PINS_EXCLUDED keys, its key, the key with `_` as `-` (manifest and dependency names are
+    ^[a-z0-9-]{1,64}$), its soname and its file; the same four forms of the shim's CMake target (lib<OUTPUT_NAME>,
+    .so.<SOVERSION>, .so.<VERSION>)."""
     if _VENDOR_PINS: return _VENDOR_PINS[0]
     import tomllib
     with open(os.path.join(ROOT, VENDOR_PINS_TOML), "rb") as f:
@@ -217,7 +223,7 @@ def vendor_pins():
     out = set()
     for prof in pins["profile"].values():
         for key, lib in prof.get("libs", {}).items():
-            out |= forms(key, lib["soname"], lib["file"])
+            if key not in VENDOR_PINS_EXCLUDED: out |= forms(key, lib["soname"], lib["file"])
     with open(os.path.join(ROOT, SHIM_CMAKE), encoding="utf-8") as f:
         mt = re.search(r"set_target_properties\(\s*nvstx_nvidia_shim\s+PROPERTIES\s+OUTPUT_NAME\s+([A-Za-z0-9_]+)\s+"
                        r"VERSION\s+([0-9.]+)\s+SOVERSION\s+([0-9]+)\b", f.read())
@@ -289,23 +295,26 @@ def elf_pinned_link(b):
     return None, None
 
 
+# the core kinds step 7's vendor-pins rule covers on a generic-host target (owner ruling nv-stx with the XO, 12 Nov
+# 2026: the zero-plugin core carries no vendor code; plugins and providers, generic EFA/libfabric included, may)
+CORE_KINDS = ("core", "data-service", "kms-service", "management-service")
+
+
 def generic_vendor_pins(m, decoded):
-    """None, or why step 7 refuses a generic-host artifact (v15): (a) dependencies[], (b) a native-dependency's own
-    name and base names, (c) every ELF file's DT_SONAME/DT_NEEDED, in that order, files in files[] order."""
+    """None, or why step 7 refuses a generic-host core artifact (v15; the caller selects by kind and target): (a) any
+    dependencies[] entry with a pinned name, whatever its kind; then per file in files[] order (c) a pinned base name,
+    then, for an ELF, a pinned DT_SONAME/DT_NEEDED or names that cannot be read."""
     for d in m["dependencies"]:
-        hit = pinned(d["name"]) if d["artifact_kind"] == "native-dependency" else None
-        if hit: return f"dependency {d['name']}: native-dependency {hit} is vendor-pinned (SEAM-10), not allowed on a generic-host artifact"
-    if m["artifact_kind"] == "native-dependency":
-        if pinned(m["name"]): return f"native-dependency {m['name']} is vendor-pinned (SEAM-10), not allowed on a generic-host artifact"
-        for f in m["files"]:
-            hit = pinned(f["path"].rsplit("/", 1)[-1])
-            if hit: return f"{f['path']} ships vendor-pinned {hit} (SEAM-10), not allowed on a generic-host artifact"
+        hit = pinned(d["name"])
+        if hit: return f"dependency {d['name']} ({d['artifact_kind']}) is vendor-pinned (SEAM-10), not allowed on a generic-host core artifact"
     for f in m["files"]:
+        hit = pinned(f["path"].rsplit("/", 1)[-1])
+        if hit: return f"{f['path']} ships vendor-pinned {hit} (SEAM-10), not allowed on a generic-host core artifact"
         data = decoded[f["path"]][1]
         if data[:4] != b"\x7fELF": continue
         why, hit = elf_pinned_link(data)
         if why: return f"{f['path']}: its DT_SONAME and DT_NEEDED names cannot be checked against the vendor pins: {why}"
-        if hit: return f"{f['path']} links vendor-pinned {hit} (DT_SONAME or DT_NEEDED; SEAM-10), not allowed on a generic-host artifact"
+        if hit: return f"{f['path']} links vendor-pinned {hit} (DT_SONAME or DT_NEEDED; SEAM-10), not allowed on a generic-host core artifact"
     return None
 
 
@@ -1484,7 +1493,8 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
     abis = pf["installed_abis"] if release_abis is None else release_abis  # v12: the run's ABI basis
     for k, v in m["abi"].items():
         if v not in abis.get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
-    if profile == "generic-host":  # v15: SEAM-19 §3.28.2 step 7, before any dependency's presence
+    # v15: SEAM-19 §3.28.2 step 7, before any dependency's presence; core kinds on a generic-host target only
+    if profile == "generic-host" and m["artifact_kind"] in CORE_KINDS:
         why = generic_vendor_pins(m, decoded)
         if why: raise Reject("DEP_PRIVILEGE_EXCEEDED", 7, why)
     for d in m["dependencies"]:
@@ -2466,15 +2476,18 @@ def cases():
          dict(dev, platform=DEP_PLATFORM_FILE, expect="ok", signature_status="not_required_development",
               provenance_status="unverified")], a[1])
     # v15 (append-only): SEAM-19 §3.28.2 step 7 (D35 item 2), vendor-pinned names on a generic-host x86_64 artifact on
-    # the generic-x86_64-nvme node; each DENY is paired with a PRESERVE differing in the pinned name alone
+    # the generic-x86_64-nvme node. The rule covers the core kinds only (CORE_KINDS; owner ruling nv-stx with the XO,
+    # 12 Nov 2026): each core DENY is paired with a PRESERVE differing in the pinned name alone, and the provider and
+    # native-dependency cases carry pinned names and pass step 7
     P7 = dict(dev, platform=GX86, expect="DEP_PRIVILEGE_EXCEEDED", step=7)
-    # a provider is SEAM-16's own valid product-service provider (its extension and privileges pass step 3); step 7
-    # refuses before step 8 reads them
+    GOK = dict(gok, platform=GX86)
+    DS = {"artifact_kind": "data-service", "execution_class": "data-service"}
+    # a provider is SEAM-16's own valid product-service provider (its extension and privileges pass step 3)
     prov = load_schema("schemas/records/fixtures/ext/package-manifest/valid/product-service-provider-process.json")
     PROV = {k: prov[k] for k in ("artifact_kind", "execution_class", "extension", "privileges")}
     def ndep(name): return {"artifact_kind": "native-dependency", "execution_class": "data-service", "name": name}
-    def dep(name): return {"dependencies": [{"name": name, "artifact_kind": "native-dependency",
-                                             "artifact_digest": "sha256:" + "ab" * 32}]}
+    def dep(name, kind="native-dependency"): return {"dependencies": [{"name": name, "artifact_kind": kind,
+                                                                       "artifact_digest": "sha256:" + "ab" * 32}]}
     def g7(patch, ep=x86_ep, files_extra=()):
         tgt = {"triple": X86_TRIPLE, "deployment_profile": "generic-host", "cpu_features": ["sse4.2"],
                "glibc_max": "2.35", "kernel_min": "5.15", "os": [], "bsp": [], "cards": []}
@@ -2484,33 +2497,54 @@ def cases():
         return elf_stub_dyn(list(needed), interp=None, machine=machine, soname=soname, **kw)
     x86_loader = TRIPLES[X86_TRIPLE][1] + b"\0"
     for name, desc, a, runs in (
-            ("generic-step7-dependency-pinned", "a generic-host provider pinning the native-dependency libdoca-common "
-             "(the artifact-name form of libdoca_common): DEP_PRIVILEGE_EXCEEDED at step 7 (a)",
-             g7(dict(PROV, **dep("libdoca-common"))), [P7]),
-            ("generic-step7-dependency-unpinned", "the same provider pinning libzstd: past the vendor-pins rule, refused "
-             "at step 7 only because the dependency is not installed",
-             g7(dict(PROV, **dep("libzstd"))), [dict(dev, platform=GX86, expect="DEP_DEPENDENCY_MISSING", step=7)]),
+            # core DENY and their PRESERVE pairs
+            ("generic-step7-dependency-pinned", "a generic-host data-service pinning the native-dependency "
+             "libdoca-common (the artifact-name form of libdoca_common): DEP_PRIVILEGE_EXCEEDED at step 7 (a)",
+             g7(dict(DS, **dep("libdoca-common"))), [P7]),
+            ("generic-step7-dependency-third-party-pinned", "a generic-host data-service pinning a third-party-runtime "
+             "named libibverbs: refused at step 7 whatever the dependency's kind (a)",
+             g7(dict(DS, **dep("libibverbs", "third-party-runtime"))), [P7]),
+            ("generic-step7-dependency-unpinned", "the same data-service pinning libzstd: past the vendor-pins rule, "
+             "refused at step 7 only because the dependency is not installed",
+             g7(dict(DS, **dep("libzstd"))), [dict(dev, platform=GX86, expect="DEP_DEPENDENCY_MISSING", step=7)]),
             ("generic-step7-dependency-soname-text", "a dependency named libdoca_common.so.2: not an artifact name "
              "(^[a-z0-9-]{1,64}$), refused at step 3 before any vendor-pins check",
-             g7(dict(PROV, **dep("libdoca_common.so.2"))), [dict(dev, platform=GX86, expect=MANIFEST, step=3)]),
-            ("generic-step7-native-dep-ships-cuobjserver", "a generic-host native-dependency shipping a file named "
-             "libcuobjserver.so.2 (not an ELF): refused at step 7 on the base name (b)",
-             g7(ndep("cuobject-server"), files_extra=[("lib/libcuobjserver.so.2", b"fixture payload, not an ELF\n",
-                                                       "0444", False)]), [P7]),
-            ("generic-step7-native-dep-renamed-soname", "a generic-host native-dependency shipping lib/libfoo.so.1 whose "
+             g7(dict(DS, **dep("libdoca_common.so.2"))), [dict(dev, platform=GX86, expect=MANIFEST, step=3)]),
+            ("generic-step7-data-service-ships-pinned-name", "a generic-host data-service shipping a file named "
+             "libcuobjserver.so.2 (not an ELF): refused at step 7 on the base name (c)",
+             g7(DS, files_extra=[("lib/libcuobjserver.so.2", b"fixture payload, not an ELF\n", "0444", False)]), [P7]),
+            ("generic-step7-data-service-renamed-soname", "a generic-host data-service shipping lib/libfoo.so.1 whose "
              "DT_SONAME is libdoca_dma.so.2: refused at step 7 (c)",
-             g7(ndep("libfoo"), files_extra=[("lib/libfoo.so.1", so("libdoca_dma.so.2"), "0444", False)]), [P7]),
-            ("generic-step7-entrypoint-needs-pinned", "a generic-host provider whose x86-64 entrypoint has DT_NEEDED "
-             "libibverbs.so.1: refused at step 7 (c)",
-             g7(PROV, ep=elf_stub_dyn(["libc.so.6", "libibverbs.so.1"], interp=x86_loader, machine=62)), [P7]),
-            ("generic-step7-native-dep-unreadable", "a generic-host native-dependency shipping an ELF whose DT_STRTAB is "
+             g7(DS, files_extra=[("lib/libfoo.so.1", so("libdoca_dma.so.2"), "0444", False)]), [P7]),
+            ("generic-step7-data-service-unreadable", "a generic-host data-service shipping an ELF whose DT_STRTAB is "
              "outside every PT_LOAD: its names cannot be checked, refused at step 7 (fail closed)",
+             g7(DS, files_extra=[("lib/libbar.so.1", so("libbar.so.1", strtab_vaddr=0x70000000), "0444", False)]),
+             [P7]),
+            ("generic-step7-entrypoint-needs-pinned", "a generic-host data-service whose x86-64 entrypoint has DT_NEEDED "
+             "libibverbs.so.1: refused at step 7 (c)",
+             g7(DS, ep=elf_stub_dyn(["libc.so.6", "libibverbs.so.1"], interp=x86_loader, machine=62)), [P7]),
+            ("generic-step7-data-service-needs-libnuma", "a generic-host data-service whose x86-64 entrypoint has "
+             "DT_NEEDED libnuma.so.1 (excluded from the set by the owner ruling): admitted",
+             g7(DS, ep=elf_stub_dyn(["libc.so.6", "libnuma.so.1"], interp=x86_loader, machine=62)), [GOK]),
+            # ALLOW: the non-core kinds pass step 7 whatever they carry or link
+            ("generic-step7-provider-needs-libibverbs", "a generic-host provider whose x86-64 entrypoint has DT_NEEDED "
+             "libibverbs.so.1: not a core kind, so step 7 passes; V8 then refuses the undeclared library at step 8",
+             g7(PROV, ep=elf_stub_dyn(["libc.so.6", "libibverbs.so.1"], interp=x86_loader, machine=62)),
+             [dict(dev, platform=GX86, expect="EXT_PACKAGE_REJECTED", step=8, subcode="undeclared_native_dependency")]),
+            ("generic-step7-native-dep-ships-cuobjserver", "a generic-host native-dependency shipping a file named "
+             "libcuobjserver.so.2 (not an ELF): not a core kind, admitted",
+             g7(ndep("cuobject-server"), files_extra=[("lib/libcuobjserver.so.2", b"fixture payload, not an ELF\n",
+                                                       "0444", False)]), [GOK]),
+            ("generic-step7-native-dep-renamed-soname", "a generic-host native-dependency shipping lib/libfoo.so.1 whose "
+             "DT_SONAME is libdoca_dma.so.2: not a core kind, admitted",
+             g7(ndep("libfoo"), files_extra=[("lib/libfoo.so.1", so("libdoca_dma.so.2"), "0444", False)]), [GOK]),
+            ("generic-step7-native-dep-unreadable", "a generic-host native-dependency shipping an ELF whose DT_STRTAB is "
+             "outside every PT_LOAD: not a core kind, so step 7 never reads it; admitted",
              g7(ndep("libbar"), files_extra=[("lib/libbar.so.1", so("libbar.so.1", strtab_vaddr=0x70000000), "0444",
-                                              False)]), [P7]),
+                                              False)]), [GOK]),
             ("generic-step7-native-dep-libzstd", "a generic-host native-dependency libzstd shipping lib/libzstd.so.1 "
              "(DT_SONAME libzstd.so.1, DT_NEEDED libc.so.6): admitted",
-             g7(ndep("libzstd"), files_extra=[("lib/libzstd.so.1", so("libzstd.so.1"), "0444", False)]),
-             [dict(gok, platform=GX86)]),
+             g7(ndep("libzstd"), files_extra=[("lib/libzstd.so.1", so("libzstd.so.1"), "0444", False)]), [GOK]),
             ("bluefield-step7-native-dep-pinned", "a bluefield native-dependency shipping lib/libcuobjserver.so.2 "
              "(DT_SONAME libcuobjserver.so.2, DT_NEEDED libibverbs.so.1): admitted on the card, no step-7 refusal",
              Art(manifest_patch=ndep("cuobject-server"),
@@ -2917,6 +2951,9 @@ def selftest():
               "libnvstx_nvidia_shim.so.1"):
         if n not in vendor_pins(): errs.append(f"vendor pins: {n} missing")
     if pinned("libzstd.so.1") or pinned(b"\xff") or pinned("libdoca_common.so.20"): errs.append("vendor pins: a non-pin matched")
+    # the owner ruling's exclusions: no form of libnuma, libnl-3 or libnl-route-3 is pinned; libibverbs stays
+    if any(n.startswith(("libnuma", "libnl-")) for n in vendor_pins()) or len(vendor_pins()) != 52:
+        errs.append(f"vendor pins: exclusions not applied ({len(vendor_pins())} names)")
     for label, b, want in [
             ("soname", elf_stub_dyn(["libc.so.6"], interp=None, soname="libdoca_dma.so.2"), (None, "libdoca_dma.so.2")),
             ("needed after others", elf_stub_dyn(["libc.so.6", "libibverbs.so.1"], soname="libfoo.so.1"),
