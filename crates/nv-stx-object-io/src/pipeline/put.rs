@@ -147,6 +147,14 @@ impl GatherBudget {
 /// The process's budget (every [`PutSession::begin`]).
 static GATHER: GatherBudget = GatherBudget::new(GATHER_BUDGET_BYTES);
 
+/// S6.27: the bytes all PUT sessions of this process may hold in a stripe's extra batches in flight (variant (ii),
+/// beyond the one batch [`GATHER_BUDGET_BYTES`] pays for). A budget of its own, so pipelining never takes the base
+/// batch's budget from a later PUT (which would then write record by record: 16 syncs per 64 MiB instead of 4).
+pub const INFLIGHT_BUDGET_BYTES: u64 = 384 << 20;
+
+/// The process's in-flight budget (every [`PutSession::begin`] that draws on [`GATHER`]).
+static INFLIGHT: GatherBudget = GatherBudget::new(INFLIGHT_BUDGET_BYTES);
+
 /// Bytes taken from a [`GatherBudget`], returned on drop.
 #[derive(Debug)]
 struct GatherHold {
@@ -551,7 +559,8 @@ pub struct PutSession<'s, St: EncodedStore> {
     scope: StoreScope,
     /// S6.27: the stripe over the node's pools, when [`Self::set_stripe`] made one; `None` writes through `store`.
     stripe: Option<Stripe<'s>>,
-    /// The gather budget this session drew from, for a stripe's batches in flight.
+    /// The budget a stripe's extra batches in flight draw on: [`INFLIGHT`] beside the process's [`GATHER`], or the
+    /// test's own budget, so the base batch's budget is never spent on pipelining.
     budget: &'static GatherBudget,
     cutter: RecordCutter,
     sha: Context,
@@ -707,6 +716,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .and_then(|bytes| budget.take(bytes));
         let batch = if gather.is_some() { extra + 1 } else { 1 };
         let record_size = plan.record_size;
+        // S6.27: the process's sessions pipeline on INFLIGHT, never on GATHER (a test's own budget serves both)
+        let budget = if core::ptr::eq(budget, &GATHER) {
+            &INFLIGHT
+        } else {
+            budget
+        };
         Ok(Self {
             store,
             scope,

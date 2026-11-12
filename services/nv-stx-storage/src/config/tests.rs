@@ -1107,6 +1107,22 @@ fn s625_writer_lock_acquire_with_one_sync_on_starts() {
     assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
 }
 
+/// S6.27 (XO, 12 November 2026): `drive_writers` is OFF when absent, so every PUT writes inline and more than one open
+/// pool hosts no engine, as before (`pools::tests::drive_writers_off_keeps_the_one_pool_rule`), until a measured win
+/// flips it. ALLOW: `drive_writers = true` loads; `false` loads as off.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_drive_writers_is_off_by_default() {
+    let d = parse_t(&file(values("dw-default"), ROLE)).expect("the default config starts");
+    assert!(!d.drive_writers, "drive_writers must default off");
+    for on in [true, false] {
+        let mut v = values("dw-set");
+        v[DRIVE_WRITERS_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("drive_writers loads");
+        assert_eq!(c.drive_writers, on);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.

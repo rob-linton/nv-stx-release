@@ -693,6 +693,9 @@ pub(crate) struct GetHost<M> {
     /// WP-D0-11 PR-1: the mount whose spool takes the read path's stage lines (the bed's first pool).
     #[cfg(feature = "bed-config-source")]
     spool_mount: Option<PathBuf>,
+    /// S6.27 (`drive_writers`, off by default): more than one open pool is hosted only with it on; off keeps lane
+    /// nv-stx's Q3 one-pool rule (no engine, `engine_stage_no_worker`), as before.
+    drive_writers: bool,
 }
 
 #[cfg(any(test, feature = "data-path"))]
@@ -706,7 +709,14 @@ impl<M> GetHost<M> {
             sink: None,
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
+            drive_writers: false,
         }
+    }
+
+    /// S6.27 (`drive_writers`): hosts the engine over every open pool, one drive each; off, over exactly one.
+    pub(crate) fn with_drive_writers(mut self, on: bool) -> Self {
+        self.drive_writers = on;
+        self
     }
 
     /// WP-D0-11 PR-1: writes the hosted engine's stage lines to `mount`'s spool.
@@ -734,6 +744,7 @@ impl<M> GetHost<M> {
             sink: None,
             #[cfg(feature = "bed-config-source")]
             spool_mount: None,
+            drive_writers: false,
         }
     }
 }
@@ -754,6 +765,14 @@ impl<
         if pools.is_empty() {
             tracing::warn!(
                 "storage: no open pool to host the GET engine over; the role reads engine_stage_no_worker"
+            );
+            return keep_pools(pools);
+        }
+        // S6.27: `drive_writers` off (the default until measured) keeps the one-pool rule
+        if pools.len() > 1 && !self.drive_writers {
+            tracing::warn!(
+                pools = pools.len(),
+                "storage: more than one open pool needs drive_writers = true; the role reads engine_stage_no_worker"
             );
             return keep_pools(pools);
         }
@@ -877,6 +896,7 @@ pub(crate) fn bed_opening(
     mounts: &[PathBuf],
     plain_pools: bool,
     small_record_lanes: Option<u8>,
+    drive_writers: bool,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
@@ -921,6 +941,7 @@ pub(crate) fn bed_opening(
             read.clone(),
         ),
         host: GetHost::new(bed.meta.clone(), read)
+            .with_drive_writers(drive_writers)
             .with_sink(sink)
             // the first pool's mount takes the spool (S6.27: with several pools, still one spool, the first mount's)
             .with_spool(mounts.first().cloned()),

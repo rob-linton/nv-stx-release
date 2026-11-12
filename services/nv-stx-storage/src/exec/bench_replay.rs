@@ -525,6 +525,22 @@ pub(crate) struct Replayed {
     pub(crate) v1_audit_ids_reminted: u64,
 }
 
+/// S6.27: the segments a start replay holds for carriers it did not publish: each carrier's own segment and the segment
+/// of every record its `records` list names. With more than one pool a carrier's data records sit in segments on other
+/// pools, and the reclaimer's hold is keyed by segment ID alone, so naming them all keeps an answered PUT's bytes from
+/// the orphan sweep until a later start publishes it (review H1 of lane nv-stx on cd3564762).
+pub(crate) fn carrier_segments(
+    metas: &[(ObjectMetaV1, DurabilityReceipt)],
+) -> std::collections::HashSet<[u8; 16]> {
+    metas
+        .iter()
+        .flat_map(|(m, r)| {
+            core::iter::once(r.locator.segment_id)
+                .chain(m.records.iter().map(|x| x.locator.segment_id))
+        })
+        .collect()
+}
+
 /// S6.20 E5 (XO, review M2 raised to HIGH): whether the segments a start's replay read may join the replay floor.
 ///
 /// A refused meta is an answered PUT the replay did not publish: no live namespace view or stand-in for this start,

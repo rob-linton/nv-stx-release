@@ -263,7 +263,9 @@ fn two_sessions(drives: bool) -> (Arc<Blocking>, Vec<Result<usize, NvStxError>>)
 }
 
 /// The XO's requirement 3 (12 November 2026), ALLOW: with ONE pool, two concurrent PUTs on one task both complete,
-/// because the default plan writes each PUT's records on the drive's own worker threads: the pool held each write until
+/// because the drive plan (what every PUT takes with `drive_writers = true`; off by default, see config's
+/// `s627_drive_writers_is_off_by_default`) writes each PUT's records on the drive's own
+/// worker threads: the pool held each write until
 /// both were in it at once, and both ran on `storage-drive-*` threads. The control proves the gate bites: the same two
 /// sessions written inline (no plan: the set's own `write_records` on the calling task) cannot both be in the pool at
 /// once, so the gate times out and a PUT fails.

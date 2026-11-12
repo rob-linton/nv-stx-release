@@ -2758,6 +2758,25 @@ fn stripe_batch_places_batch_b_on_pool_h_plus_b_with_two_in_flight() {
     );
 }
 
+/// PRESERVE (base batch): a process session pipelines on its own in-flight budget, never on the gather budget that
+/// pays every later PUT's 4-record batch (review MED: at c32 pipelining on GATHER left later PUTs at batch 1, 16 syncs
+/// per 64 MiB instead of 4).
+#[test]
+fn a_process_session_pipelines_on_the_inflight_budget_not_the_gather_budget() {
+    let st = MemStore::default();
+    let s = PutSession::begin(
+        &context(),
+        &st,
+        scope(2),
+        &put_req(9 * 4096 + 7),
+        &LIMITS,
+        lease(),
+    )
+    .unwrap();
+    assert!(core::ptr::eq(s.budget, &INFLIGHT));
+    assert!(!core::ptr::eq(s.budget, &GATHER));
+}
+
 /// PRESERVE (ii) without budget for a second batch: the stripe still rotates pools, one batch in flight at a time.
 #[test]
 fn stripe_batch_without_budget_keeps_one_batch_in_flight() {

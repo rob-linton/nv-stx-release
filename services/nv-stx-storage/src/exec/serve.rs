@@ -368,6 +368,9 @@ pub(crate) struct DataPath {
     /// S6.27: the drive write variant every PUT's records take (variant (ii) `Batch` by default; the bed's
     /// `bed_stripe` chooses `Record` for its A/B).
     stripe: StripeMode,
+    /// S6.27 (`drive_writers`, off by default): whether a PUT takes a drive plan at all; off, its records are written
+    /// inline through `drives`' one pool, as before.
+    drive_writers: bool,
 }
 
 impl DataPath {
@@ -594,6 +597,8 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.27: the drive write variant every PUT's records take: (ii) `Batch` in every build, unless the bed's
     /// `bed_stripe` chooses `Record` for its A/B.
     stripe: StripeMode,
+    /// S6.27: the per-drive writer path and striping (`drive_writers`); off by default until measured.
+    drive_writers: bool,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
@@ -840,6 +845,7 @@ impl<S: ExecSource> ExecHost<S> {
             device_context_digest,
             pools,
             stripe: DEFAULT_STRIPE,
+            drive_writers: false,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1383,8 +1389,9 @@ impl<S: ExecSource> ExecHost<S> {
                 given_up: Arc::clone(&self.given_up),
             };
             let found = metas.len();
-            let meta_segments: std::collections::HashSet<[u8; 16]> =
-                metas.iter().map(|(_, r)| r.locator.segment_id).collect();
+            // the carriers' own segments and every segment their `records` name (S6.27: on any pool; review H1 of lane
+            // nv-stx on cd3564762), so a refused carrier's data records are held with it, never swept as orphans
+            let meta_segments = super::bench_replay::carrier_segments(&metas);
             let replay_started = std::time::Instant::now();
             let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
             let n = replay_namespace_quarantining(
@@ -1534,6 +1541,19 @@ impl<S: ExecSource> ExecHost<S> {
             tracing::warn!(stripe = ?stripe, "exec: the drive write variant is set (bed A/B knob)");
         }
         self.stripe = stripe;
+        self
+    }
+
+    /// S6.27 (`drive_writers`): PUT records go through the drives' own writer threads and stripe over the node's pools;
+    /// off (the default) every PUT writes inline as before.
+    pub(crate) fn with_drive_writers(mut self, on: bool) -> Self {
+        if on {
+            tracing::warn!(
+                key = crate::config::DRIVE_WRITERS_KEY,
+                "exec: PUT records are written on the per-drive writer threads (S6.27)"
+            );
+        }
+        self.drive_writers = on;
         self
     }
 
@@ -1740,6 +1760,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             pools,
             next_start: AtomicUsize::new(0),
             stripe: self.stripe,
+            drive_writers: self.drive_writers,
         });
     }
 
@@ -3015,7 +3036,10 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.27 (the XO's default write path, any pool count): every PUT's records go through the drives' own writer
         // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
         // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
-        let stripe = Some(drive_plan(&*data.drives, scopes, h, data.stripe));
+        // `drive_writers` off (the default until measured): no plan, so the PUT writes inline through its home pool
+        let stripe = data
+            .drive_writers
+            .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
         // WP-D0-13 task 6 PR-2: the namespace goes on CP-017's sweep before any record, so its orphans are found
         self.host.reclaim.note(&a.ctx, cap);
         let publisher = MdPublisher(

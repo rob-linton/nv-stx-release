@@ -927,14 +927,14 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     let _ = std::fs::remove_dir_all(&mount);
 }
 
-/// S6.27 (lifts lane nv-stx's Q3 one-pool ruling). ALLOW: with two pools open the GET engine is hosted over both (one
-/// `DriveSet` drive each) and the role is ready.
+/// S6.27 (lifts lane nv-stx's Q3 one-pool ruling under `drive_writers`). ALLOW: with `drive_writers` on and two pools
+/// open the GET engine is hosted over both (one `DriveSet` drive each) and the role is ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_open_pools_host_the_engine_over_both() {
     let mut o = get_opening(
         &[(A, Act::Open), (B, Act::Open)],
         &[A, B],
-        GetHost::new(NoMeta, Handle::current()),
+        GetHost::new(NoMeta, Handle::current()).with_drive_writers(true),
     );
     let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
     assert_eq!(
@@ -950,11 +950,30 @@ async fn two_open_pools_host_the_engine_over_both() {
     );
 }
 
+/// S6.27 (XO, 12 November 2026: off by default until measured). DENY: with `drive_writers` off, the default, two open
+/// pools host no engine (lane nv-stx's Q3 one-pool rule, as before this change). PRESERVE: one pool with it off is hosted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drive_writers_off_keeps_the_one_pool_rule() {
+    let mut h = GetHost::new(NoMeta, Handle::current());
+    let r = h.host(vec![TestPool([0x81; 16]), TestPool([0x82; 16])]);
+    assert!(
+        r.sources.read.is_none(),
+        "no engine health over two pools with drive_writers off"
+    );
+    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    let mut h = GetHost::new(NoMeta, Handle::current());
+    let r = h.host(vec![TestPool([0x81; 16])]);
+    assert!(
+        r.keep.is::<Arc<GetEngine<NoMeta>>>(),
+        "one pool is hosted with drive_writers off"
+    );
+}
+
 /// S6.27 DENY: two open pools with one pool ID are not driven (a locator could not tell them apart): no engine, and the
 /// role reads `engine_stage_no_worker`. Also no engine over an empty set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_pools_with_one_id_or_none_host_no_engine() {
-    let mut h = GetHost::new(NoMeta, Handle::current());
+    let mut h = GetHost::new(NoMeta, Handle::current()).with_drive_writers(true);
     let r = h.host(vec![TestPool([0x81; 16]), TestPool([0x81; 16])]);
     assert!(r.sources.read.is_none(), "no engine health");
     assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
