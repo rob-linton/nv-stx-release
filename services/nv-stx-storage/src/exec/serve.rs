@@ -4117,18 +4117,12 @@ impl<S: ExecSource> SessionExec<S> {
             withdraw_ids: &withdraw_ids,
             now_ns,
         };
-        let meta = self.host.meta.authority();
-        let done = self.host.rt.block_on(async {
-            match withdraw_given_up_only(meta, &req).await {
-                // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
-                // its marker read skips what landed, and a late landing writes the same Abandoned bytes
-                Err(e) if e.effect() == Effect::Unknown => {
-                    tracing::info!("exec: blind DELETE withdrawal undetermined; settling by re-reading its markers");
-                    withdraw_given_up_only(meta, &req).await
-                }
-                done => done,
-            }
-        });
+        let done = withdraw_commit(
+            self.host.meta.authority(),
+            &self.host.rt,
+            &self.host.sealer,
+            &req,
+        );
         match done {
             Ok(w) => {
                 for c in &w.withdrawn {
@@ -4719,6 +4713,44 @@ pub(crate) fn abort_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
             req.bucket,
             nv_stx_object_io::pipeline::committed_event::partition_of(req.bucket, req.key),
         );
+    }
+    done
+}
+
+/// The exec blind DELETE's withdrawal of `req` (`SessionExec::withdraw_only`, S6.23 D2-3) and its T1 reserve step,
+/// generic over the metadata authority so a test runs it over the in-memory store (the arm's `SharedAuthority` is TiKV).
+///
+/// # Errors
+/// The withdrawal's own (`withdraw_given_up_only`), after one settling re-run of an undetermined one.
+pub(crate) fn withdraw_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    sealer: &AuditSealer,
+    req: &WithdrawRequest<'_>,
+) -> Result<nv_stx_object_io::pipeline::delete::Withdrawn, NvStxError> {
+    let done = rt.block_on(async {
+        match withdraw_given_up_only(meta, req).await {
+            // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
+            // its marker read skips what landed, and a late landing writes the same Abandoned bytes
+            Err(e) if e.effect() == Effect::Unknown => {
+                tracing::info!(
+                    "exec: blind DELETE withdrawal undetermined; settling by re-reading its markers"
+                );
+                withdraw_given_up_only(meta, req).await
+            }
+            done => done,
+        }
+    });
+    if done.is_ok() {
+        // S6.20 E3b-3 residual (nv-stx2's L3 on #1972, no undercount): each withdrawal's `io.object.withdrawn` record
+        // (S6.23 D2-2, an `audit.required` outbox event in the object's partition) counts in the namespace's T1 reserve
+        // now, as a key DELETE's do. Every listed commit is counted, withdrawn by this call or by a landed undetermined
+        // first run: an overcount at worst, the safe direction
+        let partition =
+            nv_stx_object_io::pipeline::committed_event::partition_of(req.bucket, req.key);
+        for _ in 0..req.withdraw.len() {
+            sealer.committed(req.ctx, req.bucket, partition);
+        }
     }
     done
 }
