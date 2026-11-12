@@ -22,7 +22,9 @@
 //! method without an implementation answers `EXT_UNSUPPORTED`, never a fake success. S3.2 adds 0x0002 `describe`
 //! (`metadata.read`): an `object.pre-publish` or `object.committed` invocation whose allowlist holds it gets one Source
 //! handle (a `HandleRef` bound to this session and invocation, `broker::handles`) for the object it is invoked on, and
-//! `describe` answers that object's metadata for that handle only; any other handle is `EXT_HANDLE_INVALID`. The
+//! `describe` answers that object's metadata for that handle only; any other handle is `EXT_HANDLE_INVALID`. 0x0001
+//! `read_range` (`source.read`, which only a source-read hook such as `object.committed` keeps) reads that object's
+//! bytes sequentially from the host's `set_source_bytes`, as a `HOST_RESULT` then `DATA` on the call's stream. The
 //! invocation's deadline keeps running through its host calls. A `HOST_RESULT` that would not fit the worker's
 //! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
 //!
@@ -62,7 +64,7 @@ use super::hello::{Agreed, BrokerOffer, ConfigRefusal, HelloOffer, HelloRefusal,
 use super::proto;
 use super::recv::{self, ReadError};
 use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
-use crate::broker::handles::{self, Handle, HandleKind, HandleTable};
+use crate::broker::handles::{self, Handle, HandleKind, HandleTable, SourceBytes};
 use crate::broker::metrics::{
     DeclaredMetrics, METRIC_CALLS_PER_INVOCATION, METRIC_MAX_ARGS, METRIC_TARGET, MetricRate,
 };
@@ -178,6 +180,12 @@ pub struct BrokerSession<T: Transport> {
     exchanges: u64,
     /// `describe` calls in the invocation in flight (S3.2).
     describe_calls: u32,
+    /// Where `read_range` reads object bytes (S3.2); `None`: it answers `EXT_UNSUPPORTED`.
+    source_bytes: Option<Box<dyn SourceBytes>>,
+    /// `read_range` calls in the invocation in flight.
+    read_calls: u32,
+    /// The bytes the invocation in flight has read of its object: the only offset its next `read_range` may name.
+    read_offset: u64,
 }
 
 /// The next session's `HandleRef` tag (never 0).
@@ -243,10 +251,20 @@ struct InFlight {
 enum Answer {
     /// `HOST_RESULT` with this outcome: `Ok` is its value, `Err` its status.
     Reply(Result<Vec<u8>, ExtError>),
+    /// `read_range`'s answer: `Ok` is its value, then these bytes as `DATA` on the call's stream; `Err` its status alone.
+    ReplyData(Result<(Vec<u8>, Vec<u8>), ExtError>),
     /// `HOST_RESULT` with this status, then the session ends (the third denial).
     Terminate(ExtError),
 }
 
+/// Host method 0x0001 `read_range` (SEAM-16 §3.12.4; S3.2).
+const METHOD_READ_RANGE: u16 = 0x0001;
+/// The most bytes `read_range`'s args may have, checked before they are read.
+const READ_MAX_ARGS: usize = 64;
+/// The most bytes one `read_range` may ask for (§3.12.4: `len ≤ max_data_frame`, 1 MiB).
+pub const READ_MAX_LEN: u32 = HARD_MAX_BODY;
+/// The most `read_range` calls served per invocation.
+pub const READ_CALLS_PER_INVOCATION: u32 = 4096;
 /// Host method 0x0002 `describe` (SEAM-16 §3.12.4; S3.2).
 const METHOD_DESCRIBE: u16 = 0x0002;
 /// The most bytes `describe`'s args may have, checked before they are read (a 17-byte `HandleRef` and its tag).
@@ -331,6 +349,9 @@ impl<T: Transport> BrokerSession<T> {
             session_tag: SESSION_TAGS.fetch_add(1, Ordering::Relaxed),
             exchanges: 0,
             describe_calls: 0,
+            source_bytes: None,
+            read_calls: 0,
+            read_offset: 0,
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -431,6 +452,13 @@ impl<T: Transport> BrokerSession<T> {
     /// capability `state.private` is checked first either way.
     pub fn set_state_store(&mut self, store: Box<dyn StateStore>) {
         self.state = Some(store);
+    }
+
+    /// Sets where `read_range` (S3.2) reads object bytes: the host's view of the objects it grants Source handles for.
+    /// It is asked only for the object the invocation's own handle names, within its length. Without it `read_range`
+    /// answers `EXT_UNSUPPORTED`, never a fake read; the capability `source.read` and the handle are checked first.
+    pub fn set_source_bytes(&mut self, source: Box<dyn SourceBytes>) {
+        self.source_bytes = Some(source);
     }
 
     /// Sets the codes the worker's package declares in its manifest `errors[]` (SEAM-16 §3.4.2, checked by V12 when the
@@ -675,7 +703,7 @@ impl<T: Transport> BrokerSession<T> {
             *granted.0 = Vec::new();
             if let Some(inv) = inflight
                 .as_mut()
-                .filter(|i| i.allow.allows(METHOD_DESCRIBE))
+                .filter(|i| i.allow.allows(METHOD_DESCRIBE) || i.allow.allows(METHOD_READ_RANGE))
             {
                 let now = Instant::now();
                 let h = self
@@ -689,6 +717,8 @@ impl<T: Transport> BrokerSession<T> {
         self.state_calls = 0;
         self.metric_calls = 0;
         self.describe_calls = 0;
+        self.read_calls = 0;
+        self.read_offset = 0;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
@@ -831,6 +861,18 @@ impl<T: Transport> BrokerSession<T> {
                     // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched
                     Ok(m) => Ok(match self.gate.check(&inv.allow, m, None) {
                         // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
+                        CallDecision::Allow if m == METHOD_READ_RANGE => {
+                            Answer::ReplyData(host_read_range(
+                                c.args,
+                                inv,
+                                &self.handles,
+                                self.session_tag,
+                                &mut self.read_calls,
+                                &mut self.read_offset,
+                                self.source_bytes.as_deref(),
+                                Instant::now(),
+                            ))
+                        }
                         CallDecision::Allow if m == METHOD_DESCRIBE => {
                             Answer::Reply(host_describe(
                                 c.args,
@@ -870,6 +912,20 @@ impl<T: Transport> BrokerSession<T> {
             }
             Ok(Answer::Reply(r)) => {
                 if self.host_result(h.stream_id, r).is_err() {
+                    self.closed = true;
+                    return Err(ExtError::WorkerCrashed);
+                }
+                Ok(())
+            }
+            // S3.2 read_range: the value, then the bytes as DATA on the call's stream (a refusal sends no DATA)
+            Ok(Answer::ReplyData(r)) => {
+                let sent = match r {
+                    Ok((value, bytes)) => self
+                        .host_result(h.stream_id, Ok(value))
+                        .and_then(|()| self.send_data(h.stream_id, &bytes)),
+                    Err(e) => self.host_result(h.stream_id, Err(e)),
+                };
+                if sent.is_err() {
                     self.closed = true;
                     return Err(ExtError::WorkerCrashed);
                 }
@@ -998,6 +1054,12 @@ impl<T: Transport> BrokerSession<T> {
         bytes: &[u8],
     ) -> Result<(), io::ErrorKind> {
         self.send(FrameType::InvokeEvent, stream, &w.encode_to_vec())?;
+        self.send_data(stream, bytes)
+    }
+
+    /// `bytes` as `DATA` frames on `stream`, each at most `max_control_body`, `END_STREAM` on the last (one empty frame
+    /// for no bytes).
+    fn send_data(&self, stream: u64, bytes: &[u8]) -> Result<(), io::ErrorKind> {
         let chunk = usize::try_from(self.max_body.max(1)).unwrap_or(usize::MAX);
         let mut parts = bytes.chunks(chunk).peekable();
         if parts.peek().is_none() {
@@ -1147,6 +1209,64 @@ fn source_of(
         extensions: Default::default(),
     };
     Some((handle, meta))
+}
+
+/// Host method 0x0001 `read_range` (S3.2): the next bytes of the object the invocation's Source handle was issued for,
+/// as the value (`ReadRangeValue`) and the bytes the `DATA` frames carry. Over [`READ_CALLS_PER_INVOCATION`] calls,
+/// args over [`READ_MAX_ARGS`] or that do not read or carry an unknown critical extension, or `len` over
+/// [`READ_MAX_LEN`]: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the invocation's own: `EXT_HANDLE_INVALID`. An offset
+/// other than the bytes already read: `EXT_CAPABILITY_DENIED` (random access is `source.range`, not offered). No host
+/// bytes: `EXT_UNSUPPORTED`. A host that answers other than the asked length: `EXT_DEPENDENCY_UNAVAILABLE`.
+#[allow(clippy::too_many_arguments)]
+fn host_read_range(
+    args: &[u8],
+    inv: &InFlight,
+    table: &HandleTable,
+    session_tag: u64,
+    calls: &mut u32,
+    offset_read: &mut u64,
+    source: Option<&dyn SourceBytes>,
+    now: Instant,
+) -> Result<(Vec<u8>, Vec<u8>), ExtError> {
+    *calls = calls.saturating_add(1);
+    if *calls > READ_CALLS_PER_INVOCATION || args.len() > READ_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    let a = match recv::read_read_range_args(args) {
+        Ok(a) if !a.unknown_critical && a.len <= READ_MAX_LEN => a,
+        _ => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-32: only the invocation's own handle reads, and only its object's bytes (§3.14.3); every other
+    // handle is refused before anything about the object is consulted
+    let h =
+        handles::parse_handle_ref(a.source_handle, session_tag).ok_or(ExtError::HandleInvalid)?;
+    table.resolve(h, HandleKind::Source, inv.invocation, now)?;
+    let object = match &inv.source {
+        Some((issued, meta)) if *issued == h => meta,
+        _ => return Err(ExtError::HandleInvalid),
+    };
+    // SEAM-16 INV-EXT-32: source.read is sequential; a random offset needs source.range, which is not offered
+    if a.offset != *offset_read {
+        return Err(ExtError::CapabilityDenied);
+    }
+    let source = source.ok_or(ExtError::Unsupported)?;
+    let left = object.size.saturating_sub(a.offset);
+    let len = u32::try_from(left.min(u64::from(a.len))).unwrap_or(a.len);
+    let bytes = if len == 0 {
+        Vec::new()
+    } else {
+        source.read(object, a.offset, len)?
+    };
+    if usize::try_from(len).ok() != Some(bytes.len()) {
+        return Err(ExtError::DependencyUnavailable);
+    }
+    *offset_read = offset_read.saturating_add(u64::from(len));
+    let value = proto::ReadRangeValue {
+        len,
+        eof: *offset_read >= object.size,
+        extensions: Default::default(),
+    };
+    Ok((value.encode_to_vec(), bytes))
 }
 
 /// Host method 0x0002 `describe` (S3.2): the metadata of the object the invocation's Source handle was issued for.
@@ -1754,6 +1874,7 @@ mod metric_tests {
             }
             Answer::Reply(Err(e)) => Err((e, false)),
             Answer::Terminate(e) => Err((e, true)),
+            Answer::ReplyData(_) => panic!("emit_metric never answers with DATA"),
         }
     }
 

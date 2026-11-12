@@ -55,6 +55,9 @@ pub(crate) struct DevArgs {
     pub(crate) content_type: String,
     /// `--invoke object.committed` or `object.pre-publish` only: the object's bucket, key and length.
     pub(crate) object: Option<(String, String, u64)>,
+    /// `--body` (S3.2), `--invoke object.committed` only: a file holding the object's bytes, exactly `--size` of them,
+    /// which `read_range` reads. Without it `read_range` answers `EXT_UNSUPPORTED`.
+    pub(crate) body: Option<PathBuf>,
     /// `--callback config.options` or `config.validate` (WP-D2-02 task 3): the query, exclusive with `--invoke` and
     /// `--serve`.
     pub(crate) callback: Option<CallbackArgs>,
@@ -110,8 +113,8 @@ const PRE_PUBLISH: &str = "object.pre-publish";
 const OBJECT_HOOKS: [&str; 2] = [COMMITTED, PRE_PUBLISH];
 
 /// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] [--meta <key>=<value>]...
-/// [--content-type <type>] [--bucket <b> --key <k> --size <n>]` (the last three with `object.committed` and
-/// `object.pre-publish` only), or
+/// [--content-type <type>] [--bucket <b> --key <k> --size <n>] [--body <file>]` (`--bucket`, `--key` and `--size`
+/// with `object.committed` and `object.pre-publish` only; `--body` with `object.committed` only), or
 /// `dev --callback config.options --field <id> [--dir <project> | --worker <exe>] [--config <file.json>]
 /// [--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <n>]`, or
 /// `dev --callback config.validate --field <id> --value <json> [--field <id> --value <json>]...
@@ -119,7 +122,7 @@ const OBJECT_HOOKS: [&str; 2] = [COMMITTED, PRE_PUBLISH];
 /// `dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]`.
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
-    let (mut worker, mut config) = (None, None);
+    let (mut worker, mut config, mut body) = (None, None, None);
     let (mut bucket, mut key, mut size) = (None, None, None);
     let mut meta = BTreeMap::new();
     let (mut callback, mut search, mut cursor, mut page_size) = (None, None, None, None);
@@ -211,6 +214,11 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             "--config" => {
                 if config.replace(PathBuf::from(value()?)).is_some() {
                     return Err("--config given twice".into());
+                }
+            }
+            "--body" => {
+                if body.replace(PathBuf::from(value()?)).is_some() {
+                    return Err("--body given twice".into());
                 }
             }
             "--bucket" => {
@@ -335,6 +343,10 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             ));
         }
     };
+    // the object's bytes are read through source.read, which only object.committed may hold (§3.9.1 byte access)
+    if body.is_some() && hook.as_deref() != Some(COMMITTED) {
+        return Err(format!("--body goes with --invoke {COMMITTED} only"));
+    }
     Ok(DevArgs {
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
         hook,
@@ -343,6 +355,7 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
         meta,
         content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
         object,
+        body,
         callback,
         config,
     })
@@ -993,6 +1006,17 @@ fn run_invoke(a: &DevArgs, name: &str, binding: &DevBinding) -> Result<Value, Fa
                     // the broker session issues the Source handle (S3.2)
                     source_handle: Vec::new(),
                 };
+                if let Some(path) = &a.body {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| Failure::usage(format!("--body {}: {e}", path.display())))?;
+                    if bytes.len() as u64 != *size {
+                        return Err(Failure::usage(format!(
+                            "--body is {} bytes but --size is {size}",
+                            bytes.len()
+                        )));
+                    }
+                    worker.set_source_bytes(local_dev::MemorySource::new(bucket, key, bytes));
+                }
                 worker
                     .notify(hook, input, INVOKE_DEADLINE)
                     .map(|()| json!({ "outcome": "ack", "reason": null }))
@@ -1065,6 +1089,22 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.object, Some(("b1".into(), "k/1".into(), 65536)));
+        assert_eq!(c.body, None);
+        // S3.2: an observer takes its object's bytes from --body
+        let b = parse_dev(&v(&[
+            "--invoke",
+            "object.committed",
+            "--bucket",
+            "b1",
+            "--key",
+            "k/1",
+            "--size",
+            "3",
+            "--body",
+            "/tmp/o",
+        ]))
+        .unwrap();
+        assert_eq!(b.body, Some(PathBuf::from("/tmp/o")));
         // WP-D2-02: a candidate gate takes the candidate's bucket, key and size too
         let pp = parse_dev(&v(&[
             "--invoke",
@@ -1108,6 +1148,35 @@ mod tests {
                 "-1",
             ][..],
             &["--invoke", "object.committed", "--size", "1", "--size", "2"][..],
+            // S3.2: --body only with object.committed (pre-publish has no byte access), and once
+            &[
+                "--invoke",
+                "object.pre-publish",
+                "--bucket",
+                "b",
+                "--key",
+                "k",
+                "--size",
+                "1",
+                "--body",
+                "/o",
+            ][..],
+            &["--invoke", "put.admit", "--body", "/o"][..],
+            &["--serve", "/s", "--body", "/o"][..],
+            &[
+                "--invoke",
+                "object.committed",
+                "--bucket",
+                "b",
+                "--key",
+                "k",
+                "--size",
+                "1",
+                "--body",
+                "/o",
+                "--body",
+                "/p",
+            ][..],
             &["--serve", "/s", "--key", "k"][..],
             &["--dir", "p"][..],
             &["--invoke"][..],

@@ -7,11 +7,20 @@
 //! `[providers]` names `cp-006`. `main` adopts that one listener through `nv_stx_provider_sdk::activation::listener`
 //! (SEAM-16 OD-EXT-36 (a)) and serves it.
 //!
-//! Not in this slice: the methods (`metrics_snapshot`, `audit_batches`, `audit_ack`; every dispatch is
-//! `ERR_FEATURE_PLANNED`), `CONFIG_APPLY` of the sink configuration (S2b), the OTLP exporter and egress (S2b), the
-//! spool (S3) and R2 audit delivery (S4).
+//! S4.22 S2b-2 adds the OTLP metrics exporter ([`export`]): the agent's `CONFIG_APPLY` sets the sinks, the export
+//! thread calls the host method `metrics_snapshot`, encodes with OTLP export profile v1 and posts each batch over
+//! HTTP/1.1 ([`http`]) and TLS 1.3 under the sink's E-10 egress grant (`nv_stx_net::egress`).
+//!
+//! S4.22 S3 adds outage and backlog: the per-node metrics [`spool`] (64 MiB, oldest batch dropped and counted) and
+//! each sink's retry schedule (1 s to 5 min, jittered), reported as `state`, `backlog_bytes`, `dropped_batches` and
+//! `next_retry_unix_ms` in the sink status.
+//!
+//! Not yet: R2 audit delivery (`audit_batches`, `audit_ack`; S4), and a spool kept across a provider restart.
 #![forbid(unsafe_code)]
 
+pub mod export;
+pub mod http;
 pub mod provider;
+pub mod spool;
 
 pub use provider::serve_listener;

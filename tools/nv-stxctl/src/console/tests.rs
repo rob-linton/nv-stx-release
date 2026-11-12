@@ -1248,6 +1248,7 @@ mod groups;
 mod import;
 mod jobs;
 mod operations;
+mod profiles;
 mod sources;
 
 const EG: &str = "eg_00000000000000000000000001";

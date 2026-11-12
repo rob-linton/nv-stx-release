@@ -1,0 +1,8 @@
+# HOST_RESULT body (S3.2, WP-D2-02): the answer to host-call-read-range.hex on an 8,192-byte object: status "" (OK,
+# field 1 at its default and so absent), value a ReadRangeValue: len 4096 (the rest of the object) and eof. The 4,096
+# bytes follow as DATA frames on the call's stream, the last with END_STREAM.
+# message: HostResult
+# expect: ok
+12 05                    # field 2 value (ReadRangeValue), length 5
+08 80 20                 #   field 1 len 4096
+10 01                    #   field 2 eof true
