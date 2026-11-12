@@ -911,6 +911,7 @@ impl CommittedFeed {
                     return Settled::Retry;
                 };
                 let input = JobInput {
+                    binding: None,
                     hook: HOOK,
                     partition,
                     order,

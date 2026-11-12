@@ -825,6 +825,7 @@ mod jobs {
         let jobs = f.jobs.as_ref().unwrap();
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -898,6 +899,7 @@ mod jobs {
         let dead = Jobs::with_holder(A, now);
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -1129,6 +1131,7 @@ mod jobs {
         let jobs = f.jobs.as_ref().unwrap();
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -1203,6 +1206,7 @@ mod jobs {
         let jobs = f.jobs.as_ref().unwrap();
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
@@ -1291,6 +1295,7 @@ mod jobs {
         let dead = Jobs::with_holder(A, now);
         let sc = scope(&c);
         let input = crate::exec::jobs::JobInput {
+            binding: None,
             hook: "object.committed",
             partition: P,
             order: 1,
