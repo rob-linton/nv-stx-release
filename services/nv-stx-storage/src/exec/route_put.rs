@@ -318,6 +318,102 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
         }
         Ok(out)
     }
+
+    /// S6.28 L1: [`Self::publish_within`] of every request in `reqs` in ONE transaction under the first one's scope,
+    /// within `deadline`: the same outbox events (each member's IDs drawn here), and on a commit the same per-member
+    /// notes (feed, index, sealer, CP-017). Never with W6 failpoints armed (bed evidence publishes each PUT alone), nor
+    /// for members whose contexts give another scope (INV-MD-04): those answer `Failed`, so each publishes alone.
+    #[cfg(feature = "data-path")]
+    async fn publish_group_within(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> publication::GroupOutcome {
+        use nv_stx_metadata::authority::MetadataScope;
+        use publication::GroupOutcome;
+        let disabled =
+            || GroupOutcome::Failed(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
+        let internal = || GroupOutcome::Failed(NvStxError::builder(err::ERR_INTERNAL).build());
+        let Some(first) = reqs.first() else {
+            return internal();
+        };
+        if self.2.is_some() {
+            return disabled();
+        }
+        // SEAM-03 INV-MD-02: the first PUT's kernel-minted scope, only the deadline renewed; INV-MD-04: every member's
+        // context gives the same scope, or the group is not published together
+        let scope = MetadataScope::for_maintenance(first.ctx, deadline);
+        if !reqs
+            .iter()
+            .all(|r| MetadataScope::for_maintenance(r.ctx, deadline).same_authority(&scope))
+        {
+            return disabled();
+        }
+        // as `publish_within`: each member's object.committed and metering.evidence event IDs, drawn before the
+        // transaction; a missing one gives the group back
+        let mut owned = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let mut r = r.clone();
+            if let Some(id) = self
+                .4
+                .map(CommittedFeed::event_id)
+                .or_else(|| self.5.map(IndexFeed::event_id))
+            {
+                let Some(id) = id else {
+                    return internal();
+                };
+                r.committed_event_id = Some(id);
+            }
+            if self.6 == Metering::Enabled {
+                let Ok(id) = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()) else {
+                    return internal();
+                };
+                r.metering_event_id = Some(id);
+            }
+            owned.push(r);
+        }
+        let t = super::spans::Timer::start();
+        let out = publication::publish_group_in(self.0, &scope, &owned, self.6).await;
+        t.end(
+            "cp019.publish_group",
+            matches!(out, GroupOutcome::Committed(_)),
+        );
+        match &out {
+            GroupOutcome::Committed(outs) => {
+                for (r, o) in owned.iter().zip(outs) {
+                    if let (Some(feed), Some(at)) = (self.4, o.audit) {
+                        feed.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let (Some(index), Some(at)) = (self.5, o.audit) {
+                        index.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let (Some(sealer), Some(at)) = (self.3, o.audit) {
+                        sealer.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let Some((reclaimer, cap)) = self.1 {
+                        reclaimer.note(r.ctx, cap);
+                    }
+                }
+            }
+            // an outcome that may have committed: every member's partition is noted as `publish_within` notes one
+            GroupOutcome::Failed(e) => {
+                for r in &owned {
+                    if let Some(sealer) = self.3 {
+                        sealer.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                    if let Some(feed) = self.4 {
+                        feed.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                    if let Some(index) = self.5 {
+                        index.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                }
+            }
+            // nothing committed; the refused member publishes alone, through `publish_within`
+            GroupOutcome::Member(..) => {}
+        }
+        out
+    }
 }
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
@@ -589,6 +685,14 @@ impl<A: BackgroundAuthority> Publish for MdBackground<A> {
         self.port()
             .marker_until(ctx, put, commit_id, deadline)
             .await
+    }
+    #[cfg(feature = "data-path")]
+    async fn publish_group_until(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> publication::GroupOutcome {
+        self.port().publish_group_within(reqs, deadline).await
     }
 }
 

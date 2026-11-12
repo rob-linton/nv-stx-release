@@ -165,6 +165,20 @@ pub(crate) trait Publish {
         let _ = deadline;
         self.marker(ctx, put, commit_id).await
     }
+    /// S6.28 L1: [`Publish::publish_until`] of every request in `reqs` in ONE transaction
+    /// (`nv_stx_object_io::pipeline::publication::publish_group_in`). A port without it answers `Failed`, and its
+    /// caller publishes each request alone.
+    #[cfg(feature = "data-path")]
+    async fn publish_group_until(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> nv_stx_object_io::pipeline::publication::GroupOutcome {
+        let _ = (reqs, deadline);
+        nv_stx_object_io::pipeline::publication::GroupOutcome::Failed(code(
+            err::ERR_FEATURE_DISABLED,
+        ))
+    }
 }
 
 /// What [`Publish::gate_facts`] read: the bucket's record and the namespace's policy stripe 0, each `None` when absent.

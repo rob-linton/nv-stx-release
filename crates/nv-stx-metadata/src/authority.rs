@@ -452,6 +452,24 @@ impl MetadataScope {
         Self::build(parts, ScopePurpose::GcPlanning, Some(ctx.operation()))
     }
 
+    /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,
+    /// operation, generations and epoch: everything but the deadline and the budget), so the publications of both
+    /// may share one transaction under this scope (INV-MD-04: one scope per transaction).
+    #[must_use]
+    pub fn same_authority(&self, other: &Self) -> bool {
+        self.domain == other.domain
+            && self.tenant == other.tenant
+            && self.namespace == other.namespace
+            && self.principal == other.principal
+            && self.delivery_consumer == other.delivery_consumer
+            && self.authority == other.authority
+            && self.purpose == other.purpose
+            && self.policy_generation == other.policy_generation
+            && self.namespace_epoch == other.namespace_epoch
+            && self.operation == other.operation
+            && self.self_marked == other.self_marked
+    }
+
     /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
     /// tenant, namespace, epoch and policy generation, no principal (an event carries its own), the earlier of
     /// `deadline` and the grant's. The store admits under it reads of the namespace's outbox events and cursor rows
@@ -4052,6 +4070,30 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send
     where
         Self: Sized;
+    /// S6.28 L1 (group publication): commits a transaction that carries several publications under its one scope
+    /// (INV-MD-04), writing each one's marker in this same transaction, expected absent (INV-MD-60 holds per member:
+    /// every member's marker is in the write set of its rows). An undetermined outcome is settled per member, by its own
+    /// marker's CommitId. With at most one marker this is [`GuardedTxn::commit`]. An implementor that cannot group
+    /// refuses more than one with `ERR_FEATURE_DISABLED` after rolling back (the default), so its callers publish each
+    /// member on its own.
+    ///
+    /// # Errors
+    /// As [`GuardedTxn::commit`]; `ERR_FEATURE_DISABLED` (the default) for more than one marker.
+    fn commit_many(
+        self,
+        markers: Vec<MarkerPut>,
+    ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            if markers.len() <= 1 {
+                return self.commit(markers.into_iter().next()).await;
+            }
+            let _ = self.rollback().await;
+            Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build())
+        }
+    }
     fn rollback(self) -> impl Future<Output = Result<(), MdError>> + Send
     where
         Self: Sized;
