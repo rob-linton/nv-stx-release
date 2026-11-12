@@ -9068,7 +9068,7 @@ fn get_bucket_versioning_reads_the_state_and_list_versions_lists_a_versioned_buc
 /// resolves to a released version, and storage answers each key's `Dispatch` after 3 ms, so the batch takes at least
 /// 3 s against a 1 s request deadline.
 /// ALLOW: `200`, a `DeleteResult` of 1,000 `<Deleted>` entries in document order and no `<Error>`, and storage
-/// received exactly one delete `Dispatch` per key, each key once.
+/// received exactly one delete `Dispatch` per key, each key once, on 1,001 `ReadPolicyState` calls (the bucket hint).
 #[test]
 fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     const KEYS: usize = 1000;
@@ -9182,6 +9182,13 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
             .map(|k| k.as_bytes().to_vec())
             .collect::<Vec<_>>(),
         "each key dispatched once"
+    );
+    // nv-stx2's card profile (10 November 2026: two serial policy reads per key): the first entry's reads #1 and #2,
+    // then one read per later entry on the bucket hint
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        KEYS + 1,
+        "ReadPolicyState calls for {KEYS} keys"
     );
     // checked last, so a run of the shared-deadline defect reports its failed keys first
     assert!(
@@ -10483,6 +10490,45 @@ fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
         String::from_utf8_lossy(&written)
     );
     assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
+
+/// nv-stx2's card profile (10 November 2026), the DeleteObjects bucket hint: the hint decides nothing.
+/// PRESERVE: the owner's first DeleteObjects is decided on two reads (discovery, decision) and accepted (with no EXEC
+/// client, the not-ready 503 at `Stage::Authorized`), which writes the hint.
+/// DENY: the bucket's owner changes before the owner's second DeleteObjects; its first entry takes the hint (one read,
+/// the 3rd ReadPolicyState), sees the new owner in that read's own answer and the whole request is 403, never accepted
+/// on the first request's facts.
+#[test]
+fn delete_objects_on_a_bucket_hint_is_refused_when_the_owner_changed() {
+    let mut changed = world();
+    // the second request's one hinted read (the 3rd ReadPolicyState) answers the bucket owned by another principal
+    changed.tweaks = vec![(2, double::Tweak::Owner(OTHER))];
+    let req = || {
+        (
+            delete_objects("own", OWNER_KEY, SECRET, DEL_BODY, DEL_MD5),
+            DEL_BODY.to_vec(),
+        )
+    };
+    let (a, d, _) = answers_with_bodies("p-dobj-hint", changed, vec![req(), req()]);
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (503, Stage::Authorized),
+        "PRESERVE the owner's first request: accepted, got {:?}",
+        a[0].code.name()
+    );
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "the DeleteObjects after the owner changed",
+    );
+    assert_eq!(a[1].code, auz::AUZ_DENIED);
+    assert_eq!(a[1].stage, Stage::Authz);
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        3,
+        "2 for the first request, then 1 on the hint"
+    );
 }
 
 /// E4 (a), the lb's per-key holder hint on a multi-target pool (the XO's pick of 10 November 2026). Three GETs of one key,
