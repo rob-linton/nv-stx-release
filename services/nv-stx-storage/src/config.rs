@@ -122,6 +122,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): ObjectHead rows stored in their object group (metadata layout
+    /// 4) instead of the head family (layout 3). OFF when absent. It picks the layout an empty store records at this
+    /// start; a store of the other layout refuses the start (never converted). CP-019 builds only.
+    #[cfg(feature = "provider-cp-019")]
+    #[serde(default)]
+    object_meta_head_in_group: bool,
     /// S6.27 ([`DRIVE_WRITERS_KEY`]; XO, 12 November 2026): PUT records written on the per-drive writer threads and
     /// striped over the node's pools. Only a `data-path` build accepts it (every other build: unknown key, exit 78).
     /// ON when absent (since the measured win at N=4 with no loss at N=1); `false` writes every PUT inline as before and
@@ -263,6 +269,11 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// the unpublished ones before serving.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
+
+/// The key of S6.28 step 2 (region locality): each ObjectHead row is stored in its object's group, so a PUT's permit
+/// view (head and NoWriterLock key) and its publication's head write share the object's key range. Default off.
+#[cfg(feature = "provider-cp-019")]
+pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_group";
 
 /// S6.27: the key of the per-drive writer path and striping (on by default).
 #[cfg(feature = "data-path")]
@@ -1166,6 +1177,10 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): the metadata layout this start asks for, 4 when on; off by
+    /// default.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) object_meta_head_in_group: bool,
     /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
@@ -1718,6 +1733,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "provider-cp-019")]
+        object_meta_head_in_group: v.object_meta_head_in_group,
         #[cfg(feature = "data-path")]
         drive_writers: v.drive_writers,
         #[cfg(feature = "data-path")]

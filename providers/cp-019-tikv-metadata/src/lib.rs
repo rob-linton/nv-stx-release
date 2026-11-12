@@ -65,6 +65,9 @@ mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
 
+/// S6.28 step 2: where ObjectHead rows are stored (in their object group under metadata layout 4).
+pub mod head_place;
+
 /// Vendored tikv-client patch 0007: no product code calls `cleanup_locks` (GC semantics) outside the GC or bed-only
 /// code.
 #[cfg(test)]

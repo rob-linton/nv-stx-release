@@ -280,9 +280,21 @@ pub(crate) async fn connect(
             )));
         }
     };
-    // D37 key layout K-1: never serve a store of another metadata layout
-    match tokio::time::timeout(PD_CONNECT_TIMEOUT, authority.check_metadata_layout()).await {
-        Ok(Ok(_)) => {}
+    // D37 key layout K-1: never serve a store of another metadata layout. S6.28 step 2: layout 4 (heads in their object
+    // group) with `object_meta_head_in_group`, off by default
+    let want = if cfg.object_meta_head_in_group {
+        nv_stx_cp_019_tikv_metadata::head_place::Placement::HEADS_GROUPED
+    } else {
+        nv_stx_cp_019_tikv_metadata::head_place::Placement::PLAIN
+    };
+    match tokio::time::timeout(PD_CONNECT_TIMEOUT, authority.check_metadata_layout_as(want)).await {
+        Ok(Ok(g)) => tracing::info!(
+            ?g,
+            key = crate::config::OBJECT_META_HEAD_IN_GROUP_KEY,
+            on = cfg.object_meta_head_in_group,
+            "storage: metadata layout {}",
+            want.layout()
+        ),
         Ok(Err(r)) => return Err(ProductRefused::Internal(r.to_string())),
         Err(_) => {
             return Err(ProductRefused::Internal(format!(
