@@ -27,37 +27,60 @@ use nv_stx_types::id::EcGroupId;
 use super::drive_io::{DriveId, DynDriveIo};
 use super::engine::EngineLimits;
 
-/// The parity arithmetic of one coding scheme, injected by the host (CP-012's engine in a build that links it; a test's
-/// own coder in tests). Every call is checked by its implementation and fails explicitly, never with guessed bytes
-/// (SEAM-16 INV-EXT-39).
+/// Buffers a PUT or GET lends to one [`ParityCoder`] call and gets back with its result: the fragments the coder reads
+/// (`inputs`) and the ones it writes (`outputs`), each its own allocation. Lent, never borrowed, so a coder behind the
+/// provider C ABI works on them in place with no staging copy (S4.12 slice 2; SEAM-16 0.20 §3.19.4). Its `Debug` shows
+/// counts and byte totals, never a payload byte (SEAM-18 INV-TEL-07).
+#[derive(Default)]
+pub struct CoderBufs {
+    /// The fragments the coder reads.
+    pub inputs: Vec<Box<[u8]>>,
+    /// The fragments the coder writes.
+    pub outputs: Vec<Box<[u8]>>,
+}
+
+impl core::fmt::Debug for CoderBufs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let total = |b: &[Box<[u8]>]| b.iter().map(|x| x.len() as u64).sum::<u64>();
+        write!(
+            f,
+            "CoderBufs {{ inputs: {} / {} bytes, outputs: {} / {} bytes }}",
+            self.inputs.len(),
+            total(&self.inputs),
+            self.outputs.len(),
+            total(&self.outputs)
+        )
+    }
+}
+
+/// The parity arithmetic of one coding scheme, injected by the host (CP-012 loaded through the provider C ABI in a
+/// product build; a test's own coder in tests). Every call is checked by its implementation and fails explicitly, never
+/// with guessed bytes (SEAM-16 INV-EXT-39). The buffers are moved in and come back on success; on a failure they may be
+/// gone (a C ABI provider that fail-stops keeps them, SEAM-16 §3.19.4), and the caller fails the request.
 pub trait ParityCoder: Send + Sync {
     /// `(coding_scheme, coding_matrix_version)` this coder computes, as the SEAM-04 §3.12 descriptor records them.
     fn scheme(&self) -> (u16, u16);
 
-    /// The `m` parity fragments of exactly `k` equal-length data fragments, into `parity` (`m` buffers of that length).
+    /// The `m` parity fragments of exactly `k` equal-length data fragments (`bufs.inputs`), written into
+    /// `bufs.outputs` (`m` buffers of that length).
     ///
     /// # Errors
-    /// The coder's refusal of a shape or length it does not take.
-    fn encode_into(
-        &self,
-        k: u8,
-        m: u8,
-        data: &[&[u8]],
-        parity: &mut [&mut [u8]],
-    ) -> Result<(), NvStxError>;
+    /// The coder's refusal of a shape or length it does not take, or its failure.
+    fn encode(&self, k: u8, m: u8, bufs: CoderBufs) -> Result<CoderBufs, NvStxError>;
 
-    /// The `k` data fragments rebuilt from `k + m` slots of which at least `k` are present, into `out` (`k` buffers of
-    /// the fragment length).
+    /// The `k` data fragments rebuilt from `bufs.inputs`, the members `present` names (bit `i` = member `i`: data
+    /// `0..k`, parity `k..k + m`; ascending, at least `k`), written into `bufs.outputs` (`k` buffers of the fragment
+    /// length).
     ///
     /// # Errors
-    /// The coder's refusal: too few fragments, unequal lengths, a singular system.
-    fn reconstruct_into(
+    /// The coder's refusal: too few fragments, unequal lengths, a singular system; or its failure.
+    fn reconstruct(
         &self,
         k: u8,
         m: u8,
-        fragments: &[Option<&[u8]>],
-        out: &mut [&mut [u8]],
-    ) -> Result<(), NvStxError>;
+        present: u64,
+        bufs: CoderBufs,
+    ) -> Result<CoderBufs, NvStxError>;
 }
 
 /// The node's EC layout for one PUT ([`super::put::PutSession::set_ec`]): `k` data and `m` parity fragments, the

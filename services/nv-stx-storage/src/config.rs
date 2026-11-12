@@ -166,6 +166,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_layout: Option<String>,
+    /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
+    /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
+    /// `ec_layout` (the library is loaded only when the EC profile is selected).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    ec_provider: Option<EcProviderValues>,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -338,6 +344,57 @@ fn data_io(
 /// The key of S6.28 L1's group publication (XO, 12 November 2026): off unless the values say `true`.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_GROUP_PUBLICATION_KEY: &str = "object_meta_group_publication";
+
+/// `[ec_provider]` (S4.12 slice 2; the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): the CP-012
+/// library `ec_layout` codes with, loaded in-process through the provider C ABI, and the sha256 its bytes must have.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EcProviderValues {
+    /// The provider library (`libnv_stx_cp_012_ec.so`); absolute, in a store the service account cannot write.
+    library: String,
+    /// The SHA-256 of the library's bytes: 64 lower-case hex digits.
+    sha256: String,
+}
+
+/// The validated `[ec_provider]` table: absent unless `layout_set`, where it is refused (exit 78), so the library is
+/// named, and loaded, only when the EC profile is selected (S4.12 slice 2, XO condition 3).
+#[cfg(feature = "data-path")]
+fn ec_provider(
+    v: Option<&EcProviderValues>,
+    layout_set: bool,
+) -> Result<Option<crate::ec::EcProviderConfig>, StorageConfigError> {
+    const KEY: &str = crate::ec::EC_PROVIDER_KEY;
+    let Some(v) = v else { return Ok(None) };
+    if !layout_set {
+        return Err(field(
+            KEY,
+            "is only read with ec_layout set: the provider is loaded only for the EC profile",
+        ));
+    }
+    let library = PathBuf::from(&v.library);
+    if !library.is_absolute() {
+        return Err(field(KEY, "library must be an absolute path"));
+    }
+    let hex = v.sha256.as_bytes();
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let rule = "sha256 must be 64 lower-case hex digits";
+    if hex.len() != 64 {
+        return Err(field(KEY, rule));
+    }
+    let mut sha256 = [0u8; 32];
+    for (i, out) in sha256.iter_mut().enumerate() {
+        match (nibble(hex[2 * i]), nibble(hex[2 * i + 1])) {
+            (Some(h), Some(l)) => *out = (h << 4) | l,
+            _ => return Err(field(KEY, rule)),
+        }
+    }
+    Ok(Some(crate::ec::EcProviderConfig { library, sha256 }))
+}
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -1202,6 +1259,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
+    /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
+    #[cfg(feature = "data-path")]
+    pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1710,6 +1770,9 @@ fn parse_inner(
                 .map_err(|rule| field(crate::ec::EC_LAYOUT_KEY, rule))?,
         ),
     };
+    // S4.12 slice 2: the provider library, only beside `ec_layout` (with the key off it is never named, so never loaded)
+    #[cfg(feature = "data-path")]
+    let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
@@ -1766,6 +1829,8 @@ fn parse_inner(
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
         ec_layout,
+        #[cfg(feature = "data-path")]
+        ec_provider,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]

@@ -27,7 +27,7 @@ use nv_stx_metadata::records::record_directory::{
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomainId};
 
-use super::super::ec::ParityCoder;
+use super::super::ec::{CoderBufs, ParityCoder};
 use super::super::engine::GetRequest;
 use super::{
     GetError, Integrity, PlannedRead, Served, Unsupported, Window, expected_from_directory, fetch,
@@ -242,7 +242,8 @@ async fn read_stripe<Sn: ReadSnapshot>(
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace, or one that cannot
-/// rebuild a record this GET must rebuild.
+/// rebuild a record this GET must rebuild; [`GetError::NotLocal`] when a record this GET must rebuild belongs to a stripe
+/// none of whose members is on this node (another node's stripe).
 pub(super) fn bind_stripes(
     ctx: &RequestContext,
     scopes: &[Arc<StoreScope>],
@@ -284,6 +285,12 @@ pub(super) fn bind_stripes(
                 .collect()
         });
         if *lost {
+            // S4.12 review M2: no member of the stripe is on this node, so nothing is lost here: the stripe is another
+            // node's, and the GET goes to the records' holder as a plain record's does (E4, SEAM-08 SOURCE_MOVED),
+            // never IO_INTEGRITY_FAILURE
+            if bound.iter().all(Option::is_none) {
+                return Err(GetError::NotLocal);
+            }
             let usable = bound
                 .iter()
                 .enumerate()
@@ -402,22 +409,31 @@ impl EcStripe {
                 None => missing.push(i),
             }
         }
-        if have < k {
+        if have < k || n > 64 {
             return Err(fail(&missing));
         }
-        let mut out = vec![vec![0u8; self.fragment_length]; k];
-        {
-            let slots: Vec<Option<&[u8]>> = frags.iter().map(|f| f.as_deref()).collect();
-            let mut outs: Vec<&mut [u8]> = out.iter_mut().map(Vec::as_mut_slice).collect();
-            // SEAM-16 INV-EXT-39: a coder refusal is an explicit failure, never guessed bytes
-            if self
-                .coder
-                .reconstruct_into(self.k, self.m, &slots, &mut outs)
-                .is_err()
-            {
-                return Err(fail(&missing));
+        // the members read are lent to the coder (S4.12 slice 2: no staging copy, SEAM-16 §3.19.4), named by `present`
+        let mut present = 0u64;
+        let mut inputs: Vec<Box<[u8]>> = Vec::with_capacity(k);
+        for (i, f) in frags.into_iter().enumerate() {
+            if let Some(b) = f {
+                present |= 1u64 << i;
+                inputs.push(b.into_boxed_slice());
             }
         }
+        let outputs: Vec<Box<[u8]>> = (0..k)
+            .map(|_| vec![0u8; self.fragment_length].into_boxed_slice())
+            .collect();
+        // SEAM-16 INV-EXT-39: a coder refusal is an explicit failure, never guessed bytes
+        let back =
+            match self
+                .coder
+                .reconstruct(self.k, self.m, present, CoderBufs { inputs, outputs })
+            {
+                Ok(b) if b.outputs.len() == k => b,
+                Ok(_) | Err(_) => return Err(fail(&missing)),
+            };
+        let mut out: Vec<Vec<u8>> = back.outputs.into_iter().map(Vec::from).collect();
         // every rebuilt data fragment is checked against the CRC32C its PUT recorded from the bytes it wrote
         for (frag, member) in out.iter_mut().zip(&self.members) {
             frag.truncate(member.span);

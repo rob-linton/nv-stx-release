@@ -98,7 +98,7 @@ pub(in crate::exec) fn route_wiring<'a>(
     let home = scopes[h].1.clone();
     let plan = ec.then(|| {
         let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
-        let setup = crate::ec::at_start(Some(layout), Some(crate::ec::tests::test_coder()))
+        let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
             .unwrap()
             .unwrap();
         crate::exec::ec::plan(&setup, &*bed.set, &scopes, h, placement)
@@ -128,9 +128,20 @@ pub(in crate::exec) async fn read_back(
     .await
 }
 
-/// A PUT of `body` at `key`, published into a fresh [`Mem`]: erasure coded under `ec_layout = "4+2"` (the storage
-/// plan with home `h = 0`, so member `i` is on pool `i`), or plain (the key off).
+/// A PUT of `body` at `key`, published into a fresh [`Mem`]: erasure coded under `ec_layout = "4+2"` with the test
+/// coder (the storage plan with home `h = 0`, so member `i` is on pool `i`), or plain (the key off).
 async fn put(bed: &Bed, key: &[u8], body: &[u8], ec: bool) -> (Mem, PutRequest) {
+    put_with(bed, key, body, ec.then(crate::ec::tests::test_coder)).await
+}
+
+/// [`put`] with `coder` (`None`: the key off).
+async fn put_with(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+) -> (Mem, PutRequest) {
+    let ec = coder.is_some();
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
     assert_eq!(scopes.len(), 6, "every pool takes the namespace's writes");
@@ -149,9 +160,9 @@ async fn put(bed: &Bed, key: &[u8], body: &[u8], ec: bool) -> (Mem, PutRequest) 
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
-    if ec {
+    if let Some(coder) = coder {
         let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
-        let setup = crate::ec::at_start(Some(layout), Some(crate::ec::tests::test_coder()))
+        let setup = crate::ec::setup(Some(layout), Some(coder))
             .unwrap()
             .unwrap();
         let plan = crate::exec::ec::plan(&setup, &*bed.set, &scopes, 0, 1).unwrap();
@@ -259,6 +270,15 @@ async fn put(bed: &Bed, key: &[u8], body: &[u8], ec: bool) -> (Mem, PutRequest) 
 
 /// A GET engine over `md`'s rows and `bed`'s drives, with the test coder injected (as `ExecHost` injects the host's).
 fn engine(bed: &Bed, md: Mem) -> GetEngine<Snaps> {
+    engine_with(bed, md, crate::ec::tests::test_coder())
+}
+
+/// [`engine`] with `coder` injected.
+fn engine_with(
+    bed: &Bed,
+    md: Mem,
+    coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
+) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
             slots: 8,
@@ -281,7 +301,7 @@ fn engine(bed: &Bed, md: Mem) -> GetEngine<Snaps> {
             respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
         },
     );
-    assert!(engine.set_parity_coder(crate::ec::tests::test_coder()));
+    assert!(engine.set_parity_coder(coder));
     engine
 }
 
@@ -479,4 +499,136 @@ async fn s412_the_key_off_writes_plain_on_the_same_pools() {
     let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0])).await;
     assert!(got.is_empty());
     assert!(matches!(e, Some(GetError::NotLocal)), "{e:?}");
+}
+
+/// S4.12 review M2. DENY: a GET of an erasure-coded object on a node that holds none of its stripe's pools (only another
+/// pool of the namespace) is `NotLocal`, so the lb routes it to the records' holder (E4), never `IO_INTEGRITY_FAILURE`;
+/// whole and by range, with no byte. PRESERVE: a node holding one member of the stripe (fewer than k) is still the
+/// stripe refusal, and one holding k members rebuilds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_m2_a_get_on_a_node_without_the_stripes_pools_is_not_local() {
+    let bed = bed("ec-m2");
+    let body = body();
+    let (md, req) = put(&bed, b"ec-m2", &body, true).await;
+    let engine = engine(&bed, md);
+    let other = PoolData {
+        id: [0x9F; 16],
+        allocations: vec![allocation([0xAF; 16])],
+        placement: None,
+    };
+    for range in [None, Some((RS - 3000, RS + 5000))] {
+        let elsewhere =
+            ReadScopes::new(vec![store_scope_only(&other, &ctx())], vec![other.id]).unwrap();
+        let (got, e) = read(&engine, &req, range, elsewhere).await;
+        assert!(got.is_empty(), "{range:?}: {} bytes", got.len());
+        assert!(matches!(e, Some(GetError::NotLocal)), "{range:?}: {e:?}");
+    }
+    let (got, e) = read(
+        &engine,
+        &req,
+        None,
+        scopes_without(&bed.pools, &[0, 1, 2, 3, 4]),
+    )
+    .await;
+    refused("only member 5 here", &got, e);
+    reads_exact(&engine, &req, &body, &bed.pools, &[0, 1]).await;
+}
+
+/// A snapshot held from an earlier read of the request (storage's exec view, `meta_serve::HeldView`), over the rows
+/// published so far; the GET engine scopes it to its own context.
+struct HeldRows(std::collections::BTreeMap<Vec<u8>, (u64, Vec<u8>)>);
+
+impl nv_stx_object_io::pipeline::get::HeldRead for HeldRows {
+    type Snap = Snap;
+    fn scoped(self, scope: &MetadataScope) -> Result<Snap, NvStxError> {
+        snapshot_scope(scope, None, std::time::Instant::now()).map(|scope| Snap {
+            scope,
+            rows: self.0,
+        })
+    }
+}
+
+/// S4.12 review: the held GET with EC on (D37 item 2's `get_held`, the exec view's snapshot; CP-019 leases the
+/// StripeDescriptor `0x25` it reads since this slice). ALLOW: from a held snapshot, an erasure-coded object reads back
+/// exact, healthy and with a data and a parity pool lost (the descriptor and the member entries read at the held
+/// timestamp). DENY: beyond m (three pools lost) it is the stripe refusal with no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_a_held_get_reads_and_rebuilds_an_erasure_coded_object() {
+    let bed = bed("ec-held");
+    let body = body();
+    let (md, req) = put(&bed, b"ec-held", &body, true).await;
+    let rows = md.rows.lock().unwrap().clone();
+    let engine = engine(&bed, md);
+    let get = GetRequest {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version: VersionSelector::Current,
+        range: None.into(),
+    };
+    let held = |lost: &'static [usize]| {
+        let engine = &engine;
+        let get = &get;
+        let rows = rows.clone();
+        let pools = &bed.pools;
+        async move {
+            let exec = ExecutionGeneration::new(1).unwrap();
+            let mut s = match engine
+                .get_held(
+                    ctx(),
+                    get,
+                    scopes_without(pools, lost),
+                    exec,
+                    nv_stx_object_io::pipeline::get::WholeDigest::Verify,
+                    HeldRows(rows),
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => return (Vec::new(), Some(e)),
+            };
+            let mut got = Vec::new();
+            while let Some(item) = s.next().await {
+                match item {
+                    Ok(lease) => got.extend_from_slice(lease.view()),
+                    Err(e) => return (got, Some(e)),
+                }
+            }
+            (got, None)
+        }
+    };
+    for lost in [&[][..], &[1], &[0, 5]] {
+        let (got, e) = held(lost).await;
+        assert!(e.is_none(), "held, lost {lost:?}: {e:?}");
+        assert!(got == body, "held, lost {lost:?}: {} bytes", got.len());
+    }
+    let (got, e) = held(&[0, 1, 4]).await;
+    refused("held, [0, 1, 4]", &got, e);
+}
+
+/// S4.12 slice 2, end to end with the real provider: the 4+2 PUT and GET of this file with CP-012's `nv-stx.ec.v1`
+/// library loaded through the provider C ABI (storage's injection point over the pinned library) instead of the test
+/// coder. ALLOW: the PUT's stripe descriptor is byte-identical to the test coder's for the same body (same parity CRCs,
+/// an independent coder as the oracle), and the GET reads back exact healthy, with any data or parity pool lost and two
+/// lost. DENY: three pools lost is the stripe refusal with no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_the_cp012_library_codes_and_rebuilds_a_stripe_through_the_c_abi() {
+    let coder = crate::ec::installed_coder(&crate::ec::cabi::tests::cp012_provider()).unwrap();
+    let body = body();
+    let reference = bed("ec-cabi-ref");
+    let (md_ref, _) = put(&reference, b"ec-cabi", &body, true).await;
+    let bed = bed("ec-cabi");
+    let (md, req) = put_with(&bed, b"ec-cabi", &body, Some(Arc::clone(&coder))).await;
+    let ours = md.rows_of::<StripeDescriptorBody>();
+    let theirs = md_ref.rows_of::<StripeDescriptorBody>();
+    assert_eq!(ours.len(), 1);
+    assert!(
+        ours[0].as_bytes() == theirs[0].as_bytes(),
+        "the CP-012 stripe descriptor differs from the test coder's"
+    );
+    let engine = engine_with(&bed, md, coder);
+    for lost in [&[][..], &[0], &[3], &[4], &[5], &[1, 2], &[0, 5]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 4])).await;
+    refused("cabi [0, 1, 4]", &got, e);
 }

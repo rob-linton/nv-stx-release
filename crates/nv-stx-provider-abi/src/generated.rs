@@ -209,7 +209,130 @@ pub mod abi {
         }
     }
 
+    /// `NVSTX_PROVIDER_EC_FAMILY`: the contract family of erasure coding over lent buffers (S4.12; the XO's ruling of
+    /// 12 November 2026 under OD-EXT-03 interim (b)). Its completion record is [`BasicCompletion`]; every batch's
+    /// first input is one [`EcReqV1`] (header `ext-provider-abi.v1.h`, "nv-stx.ec.v1").
+    pub const EC_FAMILY: &str = "nv-stx.ec.v1";
+    /// The family's major version.
+    pub const EC_FAMILY_MAJOR: u16 = 1;
+    /// The family's minor version.
+    pub const EC_FAMILY_MINOR: u16 = 0;
+    /// `NVSTX_PROVIDER_EC_OP_QUERY`: the one output receives the provider's `coding_scheme` and
+    /// `coding_matrix_version`, two little-endian u16 (`out_len` 4).
+    pub const EC_OP_QUERY: u32 = 1;
+    /// `NVSTX_PROVIDER_EC_OP_ENCODE`: inputs the `k` data fragments, outputs the `m` parity fragments.
+    pub const EC_OP_ENCODE: u32 = 2;
+    /// `NVSTX_PROVIDER_EC_OP_RECONSTRUCT`: inputs the fragments `present` names (ascending, at least `k`), outputs the
+    /// `k` data fragments.
+    pub const EC_OP_RECONSTRUCT: u32 = 3;
+    /// `sizeof(nvstx_provider_ec_req_v1_t)`.
+    pub const EC_REQ_SIZE: u32 = 48;
+    /// `nvstx_provider_ec_req_v1_t`'s `hdr.struct_version` in v1.0.
+    pub const EC_REQ_STRUCT_VERSION: u32 = 1;
+    /// The most fragments (`k + m`) one request names: the width of `present`.
+    pub const EC_MAX_FRAGMENTS: usize = 64;
+
+    /// `nvstx_provider_ec_req_v1_t`: the request of one `nv-stx.ec.v1` batch, lent as the batch's first input.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct EcReqV1 {
+        /// `hdr`: `struct_size` [`EC_REQ_SIZE`], `struct_version` [`EC_REQ_STRUCT_VERSION`], no required flag.
+        pub hdr: Hdr,
+        /// `op`: one of `EC_OP_*`.
+        pub op: u32,
+        /// `coding_scheme` the caller expects (SEAM-04 §3.12); zero for a query.
+        pub coding_scheme: u16,
+        /// `coding_matrix_version` the caller expects; zero for a query.
+        pub coding_matrix_version: u16,
+        /// `k`: data fragments.
+        pub k: u8,
+        /// `m`: parity fragments.
+        pub m: u8,
+        /// `reserved0`: zero in v1.0.
+        pub reserved0: [u8; 6],
+        /// `present`: bit `i` set when fragment `i` is an input (reconstruct only; zero otherwise).
+        pub present: u64,
+        /// `fragment_len`: the length of every fragment of the batch (zero for a query).
+        pub fragment_len: u64,
+    }
+
+    impl EcReqV1 {
+        /// A request of `op` with the v1.0 header.
+        pub const fn new(op: u32) -> Self {
+            EcReqV1 {
+                hdr: Hdr {
+                    struct_size: EC_REQ_SIZE,
+                    struct_version: EC_REQ_STRUCT_VERSION,
+                    required_flags: 0,
+                },
+                op,
+                coding_scheme: 0,
+                coding_matrix_version: 0,
+                k: 0,
+                m: 0,
+                reserved0: [0; 6],
+                present: 0,
+                fragment_len: 0,
+            }
+        }
+
+        /// The request's bytes, laid out as the header lays the struct out on the LP64 little-endian targets.
+        pub fn to_bytes(&self) -> [u8; EC_REQ_SIZE as usize] {
+            let mut b = [0u8; EC_REQ_SIZE as usize];
+            b[0..4].copy_from_slice(&self.hdr.struct_size.to_le_bytes());
+            b[4..8].copy_from_slice(&self.hdr.struct_version.to_le_bytes());
+            b[8..16].copy_from_slice(&self.hdr.required_flags.to_le_bytes());
+            b[16..20].copy_from_slice(&self.op.to_le_bytes());
+            b[20..22].copy_from_slice(&self.coding_scheme.to_le_bytes());
+            b[22..24].copy_from_slice(&self.coding_matrix_version.to_le_bytes());
+            b[24] = self.k;
+            b[25] = self.m;
+            b[26..32].copy_from_slice(&self.reserved0);
+            b[32..40].copy_from_slice(&self.present.to_le_bytes());
+            b[40..48].copy_from_slice(&self.fragment_len.to_le_bytes());
+            b
+        }
+
+        /// The request in `b`, or `None` unless `b` is exactly one v1.0 request: its size, `struct_size` and
+        /// `struct_version`, no required flag (an unknown one is refused, never stripped) and zero reserved bytes.
+        pub fn from_bytes(b: &[u8]) -> Option<Self> {
+            let b: &[u8; EC_REQ_SIZE as usize] = b.try_into().ok()?;
+            let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+            let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+            let u64_at = |i: usize| {
+                let mut x = [0u8; 8];
+                x.copy_from_slice(&b[i..i + 8]);
+                u64::from_le_bytes(x)
+            };
+            let mut reserved0 = [0u8; 6];
+            reserved0.copy_from_slice(&b[26..32]);
+            let r = EcReqV1 {
+                hdr: Hdr {
+                    struct_size: u32_at(0),
+                    struct_version: u32_at(4),
+                    required_flags: u64_at(8),
+                },
+                op: u32_at(16),
+                coding_scheme: u16_at(20),
+                coding_matrix_version: u16_at(22),
+                k: b[24],
+                m: b[25],
+                reserved0,
+                present: u64_at(32),
+                fragment_len: u64_at(40),
+            };
+            (r.hdr.struct_size == EC_REQ_SIZE
+                && r.hdr.struct_version == EC_REQ_STRUCT_VERSION
+                && r.hdr.required_flags & !KNOWN_REQUIRED_FLAGS == 0
+                && r.reserved0 == [0; 6])
+                .then_some(r)
+        }
+    }
+
     const _: () = assert!(size_of::<Hdr>() == 16);
+    const _: () = assert!(size_of::<EcReqV1>() == EC_REQ_SIZE as usize);
+    const _: () = assert!(offset_of!(EcReqV1, op) == 16);
+    const _: () = assert!(offset_of!(EcReqV1, present) == 32);
     const _: () = assert!(size_of::<ProviderCtx>() == 16);
     const _: () = assert!(size_of::<ProviderBuf>() == 24);
     const _: () = assert!(size_of::<BasicCompletion>() == 16);
@@ -281,6 +404,31 @@ pub mod abi {
             (
                 "nvstx_provider_api_v1_t.fini",
                 offset_of!(ProviderApiV1, fini),
+            ),
+            ("nvstx_provider_ec_req_v1_t.sizeof", size_of::<EcReqV1>()),
+            ("nvstx_provider_ec_req_v1_t.hdr", offset_of!(EcReqV1, hdr)),
+            ("nvstx_provider_ec_req_v1_t.op", offset_of!(EcReqV1, op)),
+            (
+                "nvstx_provider_ec_req_v1_t.coding_scheme",
+                offset_of!(EcReqV1, coding_scheme),
+            ),
+            (
+                "nvstx_provider_ec_req_v1_t.coding_matrix_version",
+                offset_of!(EcReqV1, coding_matrix_version),
+            ),
+            ("nvstx_provider_ec_req_v1_t.k", offset_of!(EcReqV1, k)),
+            ("nvstx_provider_ec_req_v1_t.m", offset_of!(EcReqV1, m)),
+            (
+                "nvstx_provider_ec_req_v1_t.reserved0",
+                offset_of!(EcReqV1, reserved0),
+            ),
+            (
+                "nvstx_provider_ec_req_v1_t.present",
+                offset_of!(EcReqV1, present),
+            ),
+            (
+                "nvstx_provider_ec_req_v1_t.fragment_len",
+                offset_of!(EcReqV1, fragment_len),
             ),
         ]
     }
@@ -774,5 +922,42 @@ mod tests {
         // aliasing: none. lifetime: nothing outlives the call.
         let s = unsafe { query::<Probe>(1, 0, std::ptr::null_mut(), full) };
         assert_eq!(s, NVSTX_E_INVALID_ARGUMENT);
+    }
+
+    /// `nv-stx.ec.v1` (S4.12): the request's bytes are the header's layout, field by field at the golden offsets
+    /// (ALLOW: they decode back to the same request); DENY: a wrong size, `struct_size`, `struct_version`, an unknown
+    /// required flag or a non-zero reserved byte is refused, never stripped.
+    #[test]
+    fn ec_request_bytes_follow_the_header_and_refuse_a_foreign_request() {
+        use abi::{EC_OP_RECONSTRUCT, EC_REQ_SIZE, EcReqV1};
+        let mut r = EcReqV1::new(EC_OP_RECONSTRUCT);
+        r.coding_scheme = 0x8001;
+        r.coding_matrix_version = 1;
+        r.k = 4;
+        r.m = 2;
+        r.present = 0b11_1110;
+        r.fragment_len = 0x0102_0304_0506;
+        let b = r.to_bytes();
+        assert_eq!(&b[0..4], &EC_REQ_SIZE.to_le_bytes());
+        assert_eq!(&b[16..20], &EC_OP_RECONSTRUCT.to_le_bytes());
+        assert_eq!(&b[20..22], &[0x01, 0x80]);
+        assert_eq!((b[24], b[25]), (4, 2));
+        assert_eq!(&b[32..40], &0b11_1110u64.to_le_bytes());
+        assert_eq!(&b[40..48], &0x0102_0304_0506u64.to_le_bytes());
+        assert_eq!(EcReqV1::from_bytes(&b), Some(r));
+        assert_eq!(EcReqV1::from_bytes(&b[..47]), None, "short");
+        let mut long = b.to_vec();
+        long.push(0);
+        assert_eq!(EcReqV1::from_bytes(&long), None, "long");
+        for (at, why) in [
+            (0, "struct_size"),
+            (4, "struct_version"),
+            (15, "an unknown required flag"),
+            (29, "a reserved byte"),
+        ] {
+            let mut x = b;
+            x[at] ^= 0x80;
+            assert_eq!(EcReqV1::from_bytes(&x), None, "{why}");
+        }
     }
 }
