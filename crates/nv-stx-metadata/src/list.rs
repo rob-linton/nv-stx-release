@@ -720,6 +720,19 @@ impl<'a> PageBuilder<'a> {
         self.examined
     }
 
+    /// (S6.28 step 2; the SEAM-03 co-owner's condition 1) `rows` stored rows a read walked past without offering them
+    /// (an object group's other rows under a head-in-group layout) count toward the page's scan budget, and the page
+    /// resumes strictly after page position `raw` (every item up to it was examined). `true` when the budget is spent:
+    /// the caller stops with [`Step::Budget`], which returns a continuation, never an unbounded scan (INV-MD-08).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a position outside the family (never built).
+    pub fn charge(&mut self, rows: u32, raw: &[u8]) -> Result<bool, MdError> {
+        self.examined = self.examined.saturating_add(rows);
+        self.last_examined = Some((self.scan.resume_of(raw)?, EXCLUSIVE));
+        Ok(self.examined >= self.scan_budget)
+    }
+
     fn count(&self) -> usize {
         self.entries.len().saturating_add(self.prefixes.len())
     }

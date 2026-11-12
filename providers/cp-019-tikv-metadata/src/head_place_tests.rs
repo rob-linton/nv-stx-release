@@ -185,6 +185,82 @@ fn a_head_range_walks_past_more_group_rows_than_one_request_reads() {
     assert_eq!(got, want);
 }
 
+/// The SEAM-03 co-owner's condition 1 (INV-MD-08), on a bucket with 300 other rows per object: a LIST read walks at most
+/// [`LIST_WALK_BUDGET`] stored rows per call and names the object to resume after; reading on from each resume returns
+/// every head exactly once, in order (none skipped, none twice), and the walked rows are reported for the page's budget.
+#[test]
+fn a_list_read_walks_a_bounded_number_of_rows_and_resumes_without_skipping_a_head() {
+    use super::{LIST_WALK_BUDGET, walk_placed};
+    let (mut plain, mut placed) = stores(100);
+    let g = Placement::HEADS_GROUPED;
+    let h = h(&B);
+    let end = key::strinc(&h).unwrap();
+    let all = block_on(scan_placed(
+        &mut plain,
+        Placement::PLAIN,
+        h.clone()..end.clone(),
+        256,
+    ))
+    .unwrap();
+    let all: Vec<Vec<u8>> = all
+        .into_iter()
+        .map(|KvPair(k, _)| Vec::<u8>::from(k))
+        .filter(|k| k[34] == 0x10)
+        .collect();
+    let mut got = Vec::new();
+    let mut start = h.clone();
+    let mut resumed = 0;
+    loop {
+        let w = block_on(walk_placed(
+            &mut placed,
+            g,
+            start.clone()..end.clone(),
+            256,
+            LIST_WALK_BUDGET,
+        ))
+        .unwrap();
+        assert!(w.walked <= LIST_WALK_BUDGET, "walked {}", w.walked);
+        assert!(w.walked as usize >= w.rows.len());
+        got.extend(w.rows.into_iter().map(|KvPair(k, _)| Vec::<u8>::from(k)));
+        match w.resume {
+            Some(r) => {
+                resumed += 1;
+                assert_eq!(r[34], 0x10, "a resume position is a logical head key");
+                start = r;
+                start.push(0x00);
+            }
+            None => break,
+        }
+        assert!(resumed < 100, "no progress");
+    }
+    assert!(
+        resumed > 0,
+        "harness: the budget must run out on this bucket"
+    );
+    assert_eq!(got, all);
+}
+
+/// Condition 1 for every other head-range read: past [`HEAD_WALK_CAP`] stored rows it fails closed, never an unbounded
+/// scan; the same read under the cap answers.
+#[test]
+fn a_head_range_read_past_its_row_cap_fails_closed() {
+    use super::HEAD_WALK_CAP;
+    let g = Placement::HEADS_GROUPED;
+    let mut s = Store::default();
+    // one object's head, then more than the cap of its group's other rows, then a second object
+    s.0.insert(g.store_key(head(&B, b"a")), vec![1]);
+    for i in 0..=HEAD_WALK_CAP {
+        s.0.insert(grouped(&B, b"a", 0x11, &i.to_be_bytes()), vec![2]);
+    }
+    s.0.insert(g.store_key(head(&B, b"b")), vec![3]);
+    let h = h(&B);
+    let r = h.clone()..key::strinc(&h).unwrap();
+    assert!(block_on(scan_placed(&mut s, g, r.clone(), 256)).is_err());
+    // ALLOW: a limit met before the cap answers (the first head is the first row walked)
+    let one = block_on(scan_placed(&mut s, g, r, 1)).unwrap();
+    assert_eq!(Vec::<u8>::from(one[0].0.clone()), head(&B, b"a"));
+}
+
 #[test]
 fn the_placement_follows_the_recorded_layout() {
     assert_eq!(Placement::of_layout(3), Some(Placement::PLAIN));

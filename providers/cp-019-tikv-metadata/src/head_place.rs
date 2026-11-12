@@ -136,7 +136,16 @@ impl Placement {
         }
         let mut lo = start[..NS_HEADER].to_vec();
         lo.push(FAMILY_OBJECT_GROUP);
-        lo.extend_from_slice(&start[NS_HEADER + 1..]);
+        let from = &start[NS_HEADER + 1..];
+        match from.get(BUCKET..).and_then(esc_end) {
+            // a start that extends a complete key K (`K ‖ x`, "after K") skips K's whole group, so a read that resumes
+            // after an object never walks that object's rows again
+            Some(n) if BUCKET + n < from.len() => {
+                lo.extend_from_slice(&from[..BUCKET + n]);
+                lo.push(0xFF);
+            }
+            _ => lo.extend_from_slice(from),
+        }
         let mut hi = end[..NS_HEADER].to_vec();
         match end[NS_HEADER] {
             // inside the head family: the same position in group space
@@ -226,24 +235,75 @@ impl RawScan for Snapshot {
     }
 }
 
-/// The logical range `range`, at most `limit` rows, in key order, through `place`.
-pub(crate) async fn scan_placed<S: RawScan>(
+/// The stored rows one LIST head read walks before it stops and names where to resume (S6.28 step 2, SEAM-03 INV-MD-08;
+/// the co-owner's condition 1). The page charges them to its scan budget.
+pub const LIST_WALK_BUDGET: u32 = 4 * SCAN_BATCH;
+
+/// The stored rows any other head-range read may walk (`heads_after`, the DeleteBucket probe, the search's head scan):
+/// past it the read fails closed (`map_client_error`'s class), never an unbounded scan.
+pub const HEAD_WALK_CAP: u32 = 64 * SCAN_BATCH;
+
+/// One bounded walk of a head range.
+pub(crate) struct Walk {
+    /// The heads read, logical keys, in key order.
+    pub(crate) rows: Vec<KvPair>,
+    /// The stored rows walked, heads included.
+    pub(crate) walked: u32,
+    /// `Some(logical head key of the last object walked)` when the row budget ran out before `limit` heads or the
+    /// range's end: every head up to and including that object's was read.
+    pub(crate) resume: Option<Vec<u8>>,
+}
+
+/// The logical range `range`, at most `limit` rows, in key order, through `place`, walking at most `budget` stored
+/// rows. A range that is not a head range under `place` is one read of `limit` rows.
+pub(crate) async fn walk_placed<S: RawScan>(
     s: &mut S,
     place: Placement,
     range: Range<Vec<u8>>,
     limit: u32,
-) -> tikv_client::Result<Vec<KvPair>> {
+    budget: u32,
+) -> tikv_client::Result<Walk> {
     let Some((mut lo, hi)) = place.head_span(&range.start, &range.end) else {
-        let rows = s.raw_scan(range, limit).await?;
-        return Ok(rows.into_iter().map(|p| place.store_pair(p)).collect());
+        let rows: Vec<KvPair> = s
+            .raw_scan(range, limit)
+            .await?
+            .into_iter()
+            .map(|p| place.store_pair(p))
+            .collect();
+        let walked = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        return Ok(Walk {
+            rows,
+            walked,
+            resume: None,
+        });
     };
     let mut out = Vec::new();
+    let mut walked = 0u32;
+    let mut last: Option<Vec<u8>> = None;
     if limit == 0 {
-        return Ok(out);
+        return Ok(Walk {
+            rows: out,
+            walked,
+            resume: None,
+        });
     }
     loop {
-        let rows = s.raw_scan(lo.clone()..hi.clone(), SCAN_BATCH).await?;
+        let ask = SCAN_BATCH.min(budget.saturating_sub(walked));
+        if ask == 0 {
+            // the budget ran out inside the range: resume after the last object walked (its head, the group's first
+            // row, was walked before any of its other rows)
+            let at = last.as_deref().and_then(object_head).ok_or_else(|| {
+                tikv_client::Error::StringError("head walk: no position".to_owned())
+            })?;
+            return Ok(Walk {
+                rows: out,
+                walked,
+                resume: Some(at),
+            });
+        }
+        let rows = s.raw_scan(lo.clone()..hi.clone(), ask).await?;
         let n = rows.len();
+        walked = walked.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
         for KvPair(k, v) in rows {
             let k = Vec::<u8>::from(k);
             if let Some(l) = place.head_of(&k)
@@ -252,16 +312,56 @@ pub(crate) async fn scan_placed<S: RawScan>(
             {
                 out.push(KvPair(l.into(), v));
                 if out.len() >= limit as usize {
-                    return Ok(out);
+                    return Ok(Walk {
+                        rows: out,
+                        walked,
+                        resume: None,
+                    });
                 }
             }
-            lo = k;
+            lo.clone_from(&k);
             lo.push(0x00);
+            last = Some(k);
         }
-        if n < SCAN_BATCH as usize || lo >= hi {
-            return Ok(out);
+        if n < ask as usize || lo >= hi {
+            return Ok(Walk {
+                rows: out,
+                walked,
+                resume: None,
+            });
         }
     }
+}
+
+/// The logical head key of the object whose group holds stored key `k`; `None` for a key outside every group.
+fn object_head(k: &[u8]) -> Option<Vec<u8>> {
+    if !is_ns(k) || k[NS_HEADER] != FAMILY_OBJECT_GROUP {
+        return None;
+    }
+    let tail = NS_HEADER + 1 + BUCKET;
+    let n = esc_end(k.get(tail..)?)?;
+    let mut out = Vec::with_capacity(tail + n);
+    out.extend_from_slice(&k[..NS_HEADER]);
+    out.push(FAMILY_OBJECT_HEAD);
+    out.extend_from_slice(&k[NS_HEADER + 1..tail + n]);
+    Some(out)
+}
+
+/// The logical range `range`, at most `limit` rows, through `place`: a head range walks at most [`HEAD_WALK_CAP`]
+/// stored rows and fails closed past it.
+pub(crate) async fn scan_placed<S: RawScan>(
+    s: &mut S,
+    place: Placement,
+    range: Range<Vec<u8>>,
+    limit: u32,
+) -> tikv_client::Result<Vec<KvPair>> {
+    let w = walk_placed(s, place, range, limit, HEAD_WALK_CAP).await?;
+    if w.resume.is_some() {
+        return Err(tikv_client::Error::StringError(
+            "a head range read walked past its row cap".to_owned(),
+        ));
+    }
+    Ok(w.rows)
 }
 
 /// TiKV's transaction with this deployment's [`Placement`]: logical keys in and out, stored keys on the wire.
@@ -423,6 +523,15 @@ impl PlacedSnap {
         Ok(scan_placed(&mut self.inner, self.place, range, limit)
             .await?
             .into_iter())
+    }
+
+    /// A LIST's head read: at most `limit` heads, walking at most [`LIST_WALK_BUDGET`] stored rows.
+    pub(crate) async fn scan_heads(
+        &mut self,
+        range: Range<Vec<u8>>,
+        limit: u32,
+    ) -> tikv_client::Result<Walk> {
+        walk_placed(&mut self.inner, self.place, range, limit, LIST_WALK_BUDGET).await
     }
 }
 

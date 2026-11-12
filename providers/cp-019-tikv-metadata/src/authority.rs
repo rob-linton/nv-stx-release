@@ -1408,6 +1408,33 @@ impl PolicySnapshot for TikvPolicySnapshot {
             })
             .collect())
     }
+
+    async fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<crate::lb_adapter::HeadBatch, MdError> {
+        let snap = match &mut self.src {
+            SnapSrc::Tikv(s) => s,
+            SnapSrc::Leased { leases, entry, .. } => return Err(lease_gap(leases, entry)),
+        };
+        // S6.28 step 2 (SEAM-03 INV-MD-08, the co-owner's condition 1): a head range walks at most
+        // LIST_WALK_BUDGET stored rows per read and names where to resume; the page charges them to its budget
+        let w = snap
+            .scan_heads(start..end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(crate::lb_adapter::HeadBatch {
+            rows: w
+                .rows
+                .into_iter()
+                .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                .collect(),
+            walked: w.walked,
+            resume: w.resume,
+        })
+    }
 }
 
 impl PolicyStateStore for TikvAuthority {
@@ -1746,10 +1773,14 @@ impl TikvAuthority {
         // final transaction's lock is resolved at once); the heads of the locks still live are not read (answered
         // `None`: the caller's per-object step waits them out); a lock that appears after the scan still fails the read
         // (the slow path)
-        let wanted: std::collections::HashSet<&Vec<u8>> = encoded.iter().collect();
+        // S6.28 step 2: TiKV's locks sit on the stored keys (a head's group key under layout 4), so the lock scan and its
+        // match run on the stored keys and the held ones map back to the logical keys the read uses
+        let place = self.placement();
+        let stored: Vec<Vec<u8>> = encoded.iter().map(|k| place.store_key(k.clone())).collect();
+        let wanted: std::collections::HashSet<&Vec<u8>> = stored.iter().collect();
         let locked: std::collections::HashSet<Vec<u8>> = match (
-            encoded.iter().min(),
-            encoded.iter().max(),
+            stored.iter().min(),
+            stored.iter().max(),
         ) {
             (Some(lo), Some(hi)) => {
                 let mut end = hi.clone();
@@ -1783,8 +1814,10 @@ impl TikvAuthority {
                         .await
                         .map_err(|e| map_client_error(&e, None))?
                 };
-                let held: std::collections::HashSet<Vec<u8>> =
-                    live.iter().map(|l| l.key.clone()).collect();
+                let held: std::collections::HashSet<Vec<u8>> = live
+                    .iter()
+                    .map(|l| place.logical_key(l.key.clone()))
+                    .collect();
                 if !held.is_empty() {
                     let oldest = live.iter().map(|l| l.lock_version).min().unwrap_or(0);
                     let ttl = live.iter().map(|l| l.lock_ttl).max().unwrap_or(0);

@@ -112,7 +112,7 @@ fn a_k1_layout_2_store_is_refused_by_a_k2_broker_and_left_unchanged() {
     let why = refused.unwrap_err().to_string();
     assert!(
         why.contains("layout 2 is recorded")
-            && why.contains("only layout 3")
+            && why.contains("only layouts 3 and 4")
             && why.contains("re-seed"),
         "{why}"
     );
