@@ -633,6 +633,8 @@ pub(crate) struct DciEngine {
     /// The address handle each of those writes uses, by post id: an AH one of them names is never destroyed
     /// ([`evict`]).
     in_flight: Vec<(u64, *mut IbvAh)>,
+    /// The last progress: a post that found nothing posted, or a completion; the completion deadline runs from it.
+    progress: Instant,
     poll_cq: PollCq,
     ahs: Vec<(AhKey, *mut IbvAh)>,
     next_wr: u64,
@@ -662,6 +664,7 @@ impl DciEngine {
             slots,
             posted: 0,
             in_flight: Vec::new(),
+            progress: Instant::now(),
             poll_cq: noop_poll,
             ahs: Vec::new(),
             next_wr: 1,
@@ -1138,6 +1141,9 @@ impl Engine for DciEngine {
         let remote = d.addr + offset;
         let n32 = u32::try_from(bytes.len()).map_err(|_| DirectError::OutOfRegion)?;
         let id = self.post(d, ah, remote, local, n32, false)?;
+        if self.posted == 0 {
+            self.progress = Instant::now();
+        }
         self.posted += 1;
         self.in_flight.push((id, ah));
         Ok(id)
@@ -1147,30 +1153,10 @@ impl Engine for DciEngine {
     /// write is drained first ([`Self::drain`]: its error or flush completion reaped, or the QP and the bounce region
     /// destroyed), so `Err` returns only once no posted write can land; the DCI is then reset and brought up again.
     fn reap_next(&mut self) -> Result<u64, DirectError> {
-        if self.posted == 0 {
-            return Err(DirectError::Failed);
-        }
-        let started = Instant::now();
         let mut spins: u32 = 0;
         loop {
-            if let Some(wc) = self.poll_once() {
-                self.posted = self.posted.saturating_sub(1);
-                self.in_flight.retain(|(id, _)| *id != wc.wr_id);
-                if wc.status == IBV_WC_SUCCESS {
-                    return Ok(wc.wr_id);
-                }
-                tracing::warn!(
-                    status = wc.status,
-                    vendor_err = wc.vendor_err,
-                    opcode = wc.opcode,
-                    byte_len = wc.byte_len,
-                    qp_num = wc.qp_num,
-                    outstanding = self.posted,
-                    elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-                    "cuobject-rdma: a write completed in error; draining every posted write"
-                );
-                self.drain(false);
-                return Err(DirectError::Failed);
+            if let Some(id) = self.try_reap()? {
+                return Ok(id);
             }
             spins = spins.wrapping_add(1);
             if !spins.is_multiple_of(1024) {
@@ -1178,16 +1164,44 @@ impl Engine for DciEngine {
                 continue;
             }
             std::thread::sleep(Duration::from_micros(5));
-            if started.elapsed() < COMPLETION_DEADLINE {
-                continue;
-            }
-            tracing::warn!(
-                outstanding = self.posted,
-                "cuobject-rdma: no completion within the deadline; moving the QP to the error state"
-            );
-            self.drain(true);
+        }
+    }
+
+    /// One look at the CQ. The completion deadline runs from the last progress (the post that found nothing posted,
+    /// or the last completion), so it holds across calls whichever of [`Engine::reap_next`] or this the serve loop
+    /// uses.
+    fn try_reap(&mut self) -> Result<Option<u64>, DirectError> {
+        if self.posted == 0 {
             return Err(DirectError::Failed);
         }
+        if let Some(wc) = self.poll_once() {
+            self.progress = Instant::now();
+            self.posted = self.posted.saturating_sub(1);
+            self.in_flight.retain(|(id, _)| *id != wc.wr_id);
+            if wc.status == IBV_WC_SUCCESS {
+                return Ok(Some(wc.wr_id));
+            }
+            tracing::warn!(
+                status = wc.status,
+                vendor_err = wc.vendor_err,
+                opcode = wc.opcode,
+                byte_len = wc.byte_len,
+                qp_num = wc.qp_num,
+                outstanding = self.posted,
+                "cuobject-rdma: a write completed in error; draining every posted write"
+            );
+            self.drain(false);
+            return Err(DirectError::Failed);
+        }
+        if self.progress.elapsed() < COMPLETION_DEADLINE {
+            return Ok(None);
+        }
+        tracing::warn!(
+            outstanding = self.posted,
+            "cuobject-rdma: no completion within the deadline; moving the QP to the error state"
+        );
+        self.drain(true);
+        Err(DirectError::Failed)
     }
 
     /// RDMA R3: `len` bytes at `offset` of the client's region, read into the bounce buffer one bounce-sized RDMA_READ

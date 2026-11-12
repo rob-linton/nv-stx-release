@@ -136,6 +136,10 @@ pub(crate) trait Engine {
     /// engine failed, and every write still posted completed in error, was flushed or can no longer move a byte (its
     /// QP and registration are gone); none of their ids is returned later.
     fn reap_next(&mut self) -> Result<u64, DirectError>;
+    /// [`Engine::reap_next`] without waiting: `Ok(None)` when no completion is ready yet (and the engine's completion
+    /// deadline has not passed). The serve loop uses it while a slot is free, so a write that arrives meanwhile is
+    /// posted at once instead of waiting behind a completion (#2030 review M2).
+    fn try_reap(&mut self) -> Result<Option<u64>, DirectError>;
     /// Runs alone (no write posted): returns once the bytes are in the engine's own buffer and copied out, or can no
     /// longer arrive.
     fn read(&mut self, region: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError>;
@@ -375,7 +379,20 @@ fn serve<E: Engine>(engine: &mut E, rx: &mpsc::Receiver<Job>) {
             }
             continue;
         }
-        match engine.reap_next() {
+        // a free slot and an open queue: never block on a completion a new write could be posted beside (review M2)
+        let reaped = if !free.is_empty() && open && read.is_none() {
+            match engine.try_reap() {
+                Ok(None) => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Ok(Some(id)) => Ok(id),
+                Err(e) => Err(e),
+            }
+        } else {
+            engine.reap_next()
+        };
+        match reaped {
             Ok(id) => {
                 if let Some(i) = posted.iter().position(|p| p.id == id) {
                     let p = posted.swap_remove(i);
@@ -558,6 +575,33 @@ mod tests {
 
         fn reap_next(&mut self) -> Result<u64, DirectError> {
             self.permit();
+            self.reap_permitted()
+        }
+
+        fn try_reap(&mut self) -> Result<Option<u64>, DirectError> {
+            {
+                let mut n = self.release.0.lock().unwrap();
+                if *n == 0 {
+                    return Ok(None);
+                }
+                *n -= 1;
+            }
+            self.reap_permitted().map(Some)
+        }
+
+        fn read(&mut self, _: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError> {
+            assert!(self.pending.is_empty(), "a read runs alone");
+            let _ = self.started.send(offset);
+            self.permit();
+            let r = self.region.lock().unwrap();
+            let o = usize::try_from(offset).unwrap();
+            Ok(r[o..o + len as usize].to_vec())
+        }
+    }
+
+    impl Fake {
+        /// One reap, its permit already taken.
+        fn reap_permitted(&mut self) -> Result<u64, DirectError> {
             if self.fail.swap(false, Ordering::SeqCst) {
                 let mut busy = self.busy.lock().unwrap();
                 for (_, slot, _, _) in self.pending.drain(..) {
@@ -570,15 +614,6 @@ mod tests {
             self.region.lock().unwrap()[o..o + bytes.len()].copy_from_slice(&bytes);
             self.busy.lock().unwrap()[slot] = false;
             Ok(id)
-        }
-
-        fn read(&mut self, _: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError> {
-            assert!(self.pending.is_empty(), "a read runs alone");
-            let _ = self.started.send(offset);
-            self.permit();
-            let r = self.region.lock().unwrap();
-            let o = usize::try_from(offset).unwrap();
-            Ok(r[o..o + len as usize].to_vec())
         }
     }
 
@@ -686,6 +721,34 @@ mod tests {
             let o = usize::from(k) * 8;
             assert_eq!(&r[o..o + 4], &[k + 1; 4], "write {k} landed");
         }
+    }
+
+    /// #2030 review M2: with a write posted and unreaped and a slot free, a write that arrives later is posted at once,
+    /// not after the first one's completion. DENY (the old blocking reap): the second write's post waits for the gate.
+    /// ALLOW: both land once the gate opens.
+    #[test]
+    fn a_write_arriving_while_a_slot_is_free_is_posted_before_any_reap() {
+        let f = fake_with(2, 8);
+        let d = Descriptor::parse(GOOD.as_bytes()).unwrap();
+        let mut a = f.p.write(&d, 0, vec![1; 4]);
+        assert_eq!(f.started.recv_timeout(Duration::from_secs(5)), Ok(0));
+        // the worker is now waiting for a's completion, with one slot free and nothing reaped
+        std::thread::sleep(Duration::from_millis(50));
+        let mut b = f.p.write(&d, 8, vec![2; 4]);
+        assert_eq!(
+            f.started.recv_timeout(Duration::from_secs(2)),
+            Ok(8),
+            "b is posted while a is still unreaped"
+        );
+        assert!(
+            pending(&mut a) && pending(&mut b),
+            "nothing resolved before a reap"
+        );
+        open_gate(&f.release);
+        assert_eq!(ready(&mut a), Ok(()));
+        assert_eq!(ready(&mut b), Ok(()));
+        let r = f.region.lock().unwrap();
+        assert_eq!((&r[0..4], &r[8..12]), (&[1u8; 4][..], &[2u8; 4][..]));
     }
 
     /// A write larger than a slot goes out in slot-sized chunks, several posted at once, and resolves only once every
