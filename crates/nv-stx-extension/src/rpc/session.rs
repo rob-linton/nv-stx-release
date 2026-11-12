@@ -1,12 +1,38 @@
 //! The broker side of an `nvwk/1` session (SEAM-16 0.3 §3.12.2-§3.12.3).
 //!
 //! `BrokerSession::start` sends `LAUNCH` (in production the supervisor writes it before exec; WP-M0-15 slice 3), reads
-//! the worker's `HELLO` within the §3.12.3 step 1 deadline, negotiates (`hello::negotiate`) and answers `HELLO_ACK`.
+//! the worker's `HELLO` within the §3.12.3 step 1 deadline, negotiates (`hello::negotiate`) and answers `HELLO_ACK`,
+//! which carries the binding's settings and their SHA-256 (WP-D2-02 slice 4; settings outside
+//! `hello::BindingConfigOffer::check` do not start the session, and nothing is sent).
 //! `invoke` runs one metadata gate and returns its outcome. Every worker frame is untrusted input. It is bounded
 //! by `max_control_body`, checked against the §3.12.2 rules before its body is decoded, and any violation
 //! closes the session. Every failure of a gate is an error, never `Continue` (INV-EXT-18). Bodies are read in place
 //! from the receive buffer by `recv` (SEAM-16 0.13): no copy, no `extensions` map, and a body with more than
 //! `recv::MAX_WORKER_EXTENSIONS` entries is a protocol violation (INV-EXT-76).
+//!
+//! While an invocation waits for its result, the worker may make host calls (WP-D2-02 slice 3): `HOST_CALL` on a new
+//! even stream naming the invocation in flight, checked against the invocation's allowlist by a per-session
+//! `CallGate`, and answered with `HOST_RESULT`. The allowlist is computed per exchange for the hook being invoked
+//! from the binding generation's capabilities (`set_host_capabilities`), or is the one fixed list of
+//! `set_host_policy`; the default, an empty allowlist, denies every call. The third denied call in a session ends it.
+//! 0x000B `log` (slice 3) and 0x0006 `state_get` / 0x0007 `state_compare_exchange` (slice 5, against the binding's
+//! `StateStore` given by `set_state_store`; without one they answer `EXT_UNSUPPORTED`) and 0x000A `emit_metric` (slice
+//! 7, against the binding's approved set given by `set_metrics`; without one it answers `EXT_UNSUPPORTED`; a name
+//! outside the set is a counted denial) are implemented; an allowed
+//! method without an implementation answers `EXT_UNSUPPORTED`, never a fake success. The invocation's deadline keeps
+//! running through its host calls. A `HOST_RESULT` that would not fit the worker's `max_control_body` answers
+//! `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
+//!
+//! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
+//! `notify` refuse any other value before anything is sent.
+//!
+//! A configuration callback (`config_options`, `config_validate`; WP-D2-02 task 3) gets no host handle and is side-effect
+//! free (SEAM-16 INV-EXT-47): a `HOST_CALL` during a callback exchange is a protocol violation that ends the session
+//! before anything is served (no log, no state, no metric), and the callback fails `EXT_WORKER_CRASHED`.
+//!
+//! A `DENY` may carry a plugin code (WP-D2-02 slice 6): one of the package's declared codes (`set_declared_codes`)
+//! reaches `GateOutcome::Deny` as `DenyCode::Declared`; any other code is `DenyCode::Undeclared`
+//! (`ERR_PLUGIN_CODE_UNDECLARED`), and the decision stays a `Deny`.
 //!
 //! [DESIGN] After a timeout or a violation the session is closed and every later `invoke` fails with
 //! `EXT_WORKER_CRASHED`. The worker is replaced (supervisor, slice 3), so a late result can never be read as the
@@ -17,18 +43,25 @@ use std::io;
 use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 
+use nv_stx_extension_api::capability::CapabilitySet;
 use nv_stx_extension_api::dispatch::PrePublishOutcome;
 use nv_stx_extension_api::errors::ExtError;
-use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+use nv_stx_extension_api::hooks::{BoundedReason, DenyCode, GateOutcome, HookId, callbacks};
 use prost::Message;
 
+use super::callback;
 use super::frame::{
     END_STREAM, FrameError, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header,
     encode_header,
 };
-use super::hello::{Agreed, BrokerOffer, HelloOffer, HelloRefusal, negotiate};
+use super::hello::{Agreed, BrokerOffer, ConfigRefusal, HelloOffer, HelloRefusal, negotiate};
 use super::proto;
 use super::recv::{self, ReadError};
+use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
+use crate::broker::metrics::{
+    DeclaredMetrics, METRIC_CALLS_PER_INVOCATION, METRIC_MAX_ARGS, METRIC_TARGET, MetricRate,
+};
+use crate::broker::state::{self, CasOutcome, StateStore};
 use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_creds};
 
 /// Default `max_control_body` (SEAM-16 §3.12.3 step 5).
@@ -82,6 +115,9 @@ pub enum StartFailure {
     Protocol(&'static str),
     /// `HELLO` was refused (§3.12.3).
     Refused(HelloRefusal),
+    /// The binding's settings are outside the broker's bounds (WP-D2-02 slice 4): refused before `LAUNCH`, so nothing
+    /// was sent.
+    Config(ConfigRefusal),
 }
 
 impl StartFailure {
@@ -89,6 +125,7 @@ impl StartFailure {
     pub fn ext_error(&self) -> ExtError {
         match self {
             StartFailure::Refused(r) => r.ext_error(),
+            StartFailure::Config(_) => ExtError::BindingInvalid,
             _ => ExtError::WorkerCrashed,
         }
     }
@@ -103,7 +140,116 @@ pub struct BrokerSession<T: Transport> {
     next_stream: u64,
     closed: bool,
     peer: ExpectedPeer,
+    /// Where each exchange's host-call allowlist comes from (SEAM-16 §3.12.4); the default is the empty allowlist: every
+    /// call is denied.
+    host_policy: HostPolicy,
+    /// Counts this session's denied host calls; the third ends the session.
+    gate: CallGate,
+    /// The last even (worker) stream a `HOST_CALL` opened.
+    last_worker_stream: u64,
+    /// `log` calls in the invocation in flight.
+    host_logs: u32,
+    /// `state_get` and `state_compare_exchange` calls in the invocation in flight (WP-D2-02 slice 5).
+    state_calls: u32,
+    /// The state of the binding this session serves (WP-D2-02 slice 5); `None`: the state methods answer
+    /// `EXT_UNSUPPORTED`.
+    state: Option<Box<dyn StateStore>>,
+    /// The codes the package declares in its manifest `errors[]` (WP-D2-02 slice 6); empty by default, so every code a
+    /// `Deny` carries is reported undeclared.
+    declared_codes: Vec<String>,
+    /// The binding's approved metric set and identity (WP-D2-02 slice 7); `None`: `emit_metric` answers
+    /// `EXT_UNSUPPORTED`.
+    metrics: Option<DeclaredMetrics>,
+    /// `emit_metric` calls in the invocation in flight.
+    metric_calls: u32,
+    /// The session's (one binding's) rate bound on emitted metric events, and the counts the next event carries.
+    metric_rate: MetricRate,
 }
+
+/// Where an exchange's host-call allowlist comes from.
+#[derive(Clone, Debug)]
+enum HostPolicy {
+    /// The same allowlist for every exchange, whatever its hook (`set_host_policy`).
+    Fixed(Allowlist),
+    /// The capabilities of the binding generation this session serves, before the hook mask
+    /// (`set_host_capabilities`); each exchange masks them for its own hook.
+    PerHook(CapabilitySet),
+}
+
+impl HostPolicy {
+    /// The allowlist of one exchange of `hook`.
+    fn for_hook(&self, hook: HookId) -> Allowlist {
+        match self {
+            HostPolicy::Fixed(a) => a.clone(),
+            // SEAM-16 INV-EXT-14: the allowlist is per (binding generation, hook): the binding generation's
+            // capabilities, intersected with this hook's mask (INV-EXT-32: a metadata hook gets no body capability)
+            HostPolicy::PerHook(caps) => Allowlist::compute(&hook.descriptor().mask(caps), false),
+        }
+    }
+}
+
+/// What one exchange invokes.
+#[derive(Clone, Copy, Debug)]
+enum Invoked {
+    /// A hook: its handler may make host calls, checked against the hook's allowlist.
+    Hook(HookId),
+    /// A configuration callback (`hooks::callbacks`): it gets no host handle, so it may make no host call (SEAM-16
+    /// INV-EXT-47).
+    Callback(u16),
+}
+
+impl Invoked {
+    /// The code `INVOKE` carries in `InvocationContext.hook`.
+    fn code(self) -> u16 {
+        match self {
+            Invoked::Hook(hook) => hook.code(),
+            Invoked::Callback(code) => code,
+        }
+    }
+}
+
+/// What a host call may know of the invocation in flight.
+struct InFlight {
+    hook: HookId,
+    invocation_id: Vec<u8>,
+    binding_set_generation: u64,
+    /// The methods this invocation's host calls may use, computed when it started.
+    allow: Allowlist,
+}
+
+/// How a host call that passed the stream and invocation checks is answered.
+enum Answer {
+    /// `HOST_RESULT` with this outcome: `Ok` is its value, `Err` its status.
+    Reply(Result<Vec<u8>, ExtError>),
+    /// `HOST_RESULT` with this status, then the session ends (the third denial).
+    Terminate(ExtError),
+}
+
+/// Host method 0x000B `log` (SEAM-16 §3.12.4).
+const METHOD_LOG: u16 = 0x000B;
+/// Host method 0x0006 `state_get` (SEAM-16 §3.12.4).
+const METHOD_STATE_GET: u16 = 0x0006;
+/// Host method 0x0007 `state_compare_exchange` (SEAM-16 §3.12.4).
+const METHOD_STATE_CAS: u16 = 0x0007;
+/// Host method 0x000A `emit_metric` (SEAM-16 §3.12.4; WP-D2-02 slice 7).
+const METHOD_EMIT_METRIC: u16 = 0x000A;
+/// The most bytes a state call's `args` may have, checked before they are read: a key, a value and 64 bytes for the
+/// fields' own tags, lengths and version. (Under the 64 KiB `max_control_body` the frame bound is the tighter one.)
+const STATE_MAX_ARGS: usize = state::MAX_STATE_KEY + state::MAX_STATE_VALUE + 64;
+/// The length of a correlation (a SEAM-20 `ReconcileRef` ID).
+pub const CORRELATION_LEN: usize = 16;
+/// The most an encoded `LogRecord` may be (§3.12.4: record ≤ 4 KiB).
+const LOG_MAX_RECORD: usize = 4096;
+/// The most bytes a log message may have.
+const LOG_MAX_MESSAGE: usize = 1024;
+/// The most fields a log record may carry.
+const LOG_MAX_FIELDS: usize = 16;
+/// The longest field key.
+const LOG_MAX_KEY: usize = 32;
+/// The most bytes a field value may have.
+const LOG_MAX_VALUE: usize = 256;
+/// The most `log` calls served per invocation (§3.12.4 "rate-limited").
+pub const LOG_CALLS_PER_INVOCATION: u32 = 32;
 
 enum Recv {
     /// The header and the message's length; the body is `buf[HEADER_LEN..len]`, read in place (INV-EXT-76).
@@ -123,6 +269,9 @@ impl<T: Transport> BrokerSession<T> {
         hello_deadline: Duration,
         peer: &ExpectedPeer,
     ) -> Result<BrokerSession<T>, StartFailure> {
+        // WP-D2-02 slice 4 (the SEAM-16 owner's ruling, 10 November 2026): settings over 32 KiB, not UTF-8 or not an
+        // object do not start the session, and are never truncated; checked before any frame is sent
+        offer.config.check().map_err(StartFailure::Config)?;
         t.enable_passcred()
             .map_err(|e| StartFailure::Io(e.kind()))?;
         let mut s = BrokerSession {
@@ -136,6 +285,16 @@ impl<T: Transport> BrokerSession<T> {
             next_stream: 1,
             closed: false,
             peer: *peer,
+            host_policy: HostPolicy::Fixed(Allowlist::default()),
+            gate: CallGate::default(),
+            last_worker_stream: 0,
+            host_logs: 0,
+            state_calls: 0,
+            state: None,
+            declared_codes: Vec::new(),
+            metrics: None,
+            metric_calls: 0,
+            metric_rate: MetricRate::default(),
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -189,6 +348,12 @@ impl<T: Transport> BrokerSession<T> {
             }),
             worker_instance: Vec::new(),
             allowlist_digest: Vec::new(),
+            // SEAM-16 INV-EXT-29: the worker serves this one binding generation, so its settings travel once, here
+            config: Some(proto::BindingConfig {
+                settings_json: offer.config.settings_json.clone(),
+                config_digest: offer.config.digest().to_vec(),
+                extensions: Default::default(),
+            }),
             extensions: Default::default(),
         };
         s.send(FrameType::HelloAck, 0, &ack.encode_to_vec())
@@ -206,6 +371,48 @@ impl<T: Transport> BrokerSession<T> {
         self.closed
     }
 
+    /// Sets one fixed allowlist that every later exchange uses, whatever hook it invokes (`Allowlist::compute`, SEAM-16
+    /// §3.12.4). The allowlist is per `(binding generation, hook)`, so a caller that invokes more than one hook must set
+    /// the right one before each exchange, or use [`Self::set_host_capabilities`], which computes it per exchange.
+    /// Until a policy is set the allowlist is empty and every host call is answered `EXT_CAPABILITY_DENIED`. Replaces
+    /// any earlier policy or capabilities; the session's denial count is not reset.
+    pub fn set_host_policy(&mut self, allow: Allowlist) {
+        self.host_policy = HostPolicy::Fixed(allow);
+    }
+
+    /// Sets the capabilities of the binding generation this session serves: SEAM-16 §3.14.2's intersection of
+    /// manifest, platform, tenant ceiling, namespace policy and binding, before the hook mask (a session serves one
+    /// binding generation, INV-EXT-29). Each later `invoke` and `notify` computes its own allowlist from them for the
+    /// hook it invokes, so a capability the hook's mask removes is never callable from that hook. Replaces any earlier
+    /// policy; the session's denial count is not reset.
+    pub fn set_host_capabilities(&mut self, caps: CapabilitySet) {
+        self.host_policy = HostPolicy::PerHook(caps);
+    }
+
+    /// Sets the state of the binding this session serves (WP-D2-02 slice 5), which `state_get` and
+    /// `state_compare_exchange` read and write. The session holds the store of exactly one binding, so a worker can reach
+    /// no other binding's keys. Without a store the state methods answer `EXT_UNSUPPORTED`, never a fake success; the
+    /// capability `state.private` is checked first either way.
+    pub fn set_state_store(&mut self, store: Box<dyn StateStore>) {
+        self.state = Some(store);
+    }
+
+    /// Sets the codes the worker's package declares in its manifest `errors[]` (SEAM-16 §3.4.2, checked by V12 when the
+    /// package was verified; WP-D2-02 slice 6). A `Deny` with one of them carries it as `DenyCode::Declared`; any other
+    /// code, and every code while none is set, is `DenyCode::Undeclared` (SEAM-20 INV-ERR-46). The decision stays
+    /// `Deny` either way.
+    pub fn set_declared_codes(&mut self, codes: Vec<String>) {
+        self.declared_codes = codes;
+    }
+
+    /// Sets the approved metric set of the binding this session serves, with its typed `BindingId` (WP-D2-02 slice 7):
+    /// the package's manifest `extension.metrics[]`, checked by V10 when the package was verified. `emit_metric`
+    /// (0x000A) emits only names in it, under that binding. Without a set, or with an empty one, the method answers
+    /// `EXT_UNSUPPORTED`, never a fake success; the capability `metric.emit` is checked first either way.
+    pub fn set_metrics(&mut self, metrics: DeclaredMetrics) {
+        self.metrics = (!metrics.is_empty()).then_some(metrics);
+    }
+
     /// Runs one metadata gate with `deadline`. `Err` is a gate failure handled by the subscription's failure
     /// policy (fail closed): `EXT_HOOK_TIMEOUT`, `EXT_HOOK_ERROR` or `EXT_WORKER_CRASHED`.
     pub fn invoke(
@@ -216,7 +423,64 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let input = proto::hook_input::Input::Metadata(input);
-        self.exchange(hook, context, input, None, deadline, gate_outcome)
+        self.exchange(
+            Invoked::Hook(hook),
+            context,
+            input,
+            None,
+            deadline,
+            |r, _, declared| gate_outcome(r, declared),
+        )
+    }
+
+    /// Runs the worker's `config.options` callback on `query` (WP-D2-02 task 3; SEAM-16 §3.22.5, SEAM-17 §3.16.7),
+    /// bound to the release the worker was launched from, within `deadline` cut to the 2 s callback wall time. `Ok` is a
+    /// page within the bounds and the query's `page_size`; every other answer is an error the caller reports as an
+    /// unavailable resolver (`EXT_HOOK_ERROR` for an author error, a non-page answer or a page out of bounds;
+    /// `EXT_HOOK_TIMEOUT`; `EXT_WORKER_CRASHED`), never as an empty page.
+    pub fn config_options(
+        &mut self,
+        context: proto::InvocationContext,
+        query: &callback::OptionsQuery,
+        release_digest: [u8; 32],
+        deadline: Duration,
+    ) -> Result<callback::OptionsPage, ExtError> {
+        // SEAM-16 INV-EXT-47: the callback receives the broker's query alone; no host handle travels with it
+        let input = proto::hook_input::Input::ConfigCallback(query.to_wire(release_digest));
+        let page_size = query.page_size();
+        self.exchange(
+            Invoked::Callback(callbacks::CONFIG_OPTIONS),
+            context,
+            input,
+            None,
+            deadline.min(callback::CALLBACK_WALL_TIME),
+            |r, body, _| callback::accept_page(r, body, page_size),
+        )
+    }
+
+    /// Runs the worker's `config.validate` callback on `query` (WP-D2-02 task 3; SEAM-16 §3.22.5, SEAM-17 §3.16.6
+    /// step 8 and §3.16.7), bound to the release the worker was launched from, within `deadline` cut to the 2 s callback
+    /// wall time. `Ok` is a verdict the worker stated explicitly: valid with no finding, or invalid with findings within
+    /// the bounds. Every other answer is an error the caller reports as an unavailable validator (`EXT_HOOK_ERROR` for an
+    /// author error, a missing, unknown or contradictory verdict, an answer of another kind or a finding out of bounds;
+    /// `EXT_HOOK_TIMEOUT`; `EXT_WORKER_CRASHED`), never as valid.
+    pub fn config_validate(
+        &mut self,
+        context: proto::InvocationContext,
+        query: &callback::ValidateQuery,
+        release_digest: [u8; 32],
+        deadline: Duration,
+    ) -> Result<callback::ValidateVerdict, ExtError> {
+        // SEAM-16 INV-EXT-47: the callback receives the broker's query alone; no host handle travels with it
+        let input = proto::hook_input::Input::ConfigCallback(query.to_wire(release_digest));
+        self.exchange(
+            Invoked::Callback(callbacks::CONFIG_VALIDATE),
+            context,
+            input,
+            None,
+            deadline.min(callback::CALLBACK_WALL_TIME),
+            |r, body, _| callback::accept_verdict(r, body),
+        )
     }
 
     /// Runs one `object.pre-publish` gate on the candidate with `deadline` (WP-D2-02 slice 2). `Ok` is the worker's
@@ -231,7 +495,14 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
         let input = proto::hook_input::Input::Candidate(input);
-        self.exchange(hook, context, input, None, deadline, prepublish_outcome)
+        self.exchange(
+            Invoked::Hook(hook),
+            context,
+            input,
+            None,
+            deadline,
+            |r, _, declared| prepublish_outcome(r, declared),
+        )
     }
 
     /// Runs one `put.inspect` gate on one window with `deadline` (WP-D2-03 task 3, M1 bounded inspection): `INVOKE`,
@@ -252,12 +523,12 @@ impl<T: Transport> BrokerSession<T> {
         }
         let input = proto::hook_input::Input::Inspect(input);
         self.exchange(
-            hook,
+            Invoked::Hook(hook),
             context,
             input,
             Some((window, bytes)),
             deadline,
-            gate_outcome,
+            |r, _, declared| gate_outcome(r, declared),
         )
     }
 
@@ -271,7 +542,14 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let input = proto::hook_input::Input::Part(input);
-        self.exchange(hook, context, input, None, deadline, gate_outcome)
+        self.exchange(
+            Invoked::Hook(hook),
+            context,
+            input,
+            None,
+            deadline,
+            |r, _, declared| gate_outcome(r, declared),
+        )
     }
 
     /// Delivers one `object.committed` event with `deadline` (WP-D1-07 task 5). `Ok` is the worker's `Ack`; a typed
@@ -285,27 +563,58 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<(), ExtError> {
         let input = proto::hook_input::Input::Committed(input);
-        self.exchange(hook, context, input, None, deadline, event_outcome)
+        self.exchange(
+            Invoked::Hook(hook),
+            context,
+            input,
+            None,
+            deadline,
+            |r, _, declared| event_outcome(r, declared),
+        )
     }
 
-    /// One `INVOKE` on a new odd stream (followed by `window`'s `INVOKE_EVENT` and `DATA` frames, for an inspector)
-    /// and its `INVOKE_RESULT`, mapped by `map`.
+    /// One `INVOKE` of the hook or callback `invoked` on a new odd stream (followed by `window`'s `INVOKE_EVENT` and
+    /// `DATA` frames, for an inspector) and its `INVOKE_RESULT`, mapped by `map` (which gets the read result, the body
+    /// it was read from and the package's declared error codes). A hook's handler may make host calls meanwhile,
+    /// served against the hook's allowlist; a configuration callback may make none (SEAM-16 INV-EXT-47).
     fn exchange<O>(
         &mut self,
-        hook: HookId,
+        invoked: Invoked,
         mut context: proto::InvocationContext,
         input: proto::hook_input::Input,
         window: Option<(proto::StreamWindow, &[u8])>,
         deadline: Duration,
-        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+        map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8], &[String]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
         if self.closed {
             return Err(ExtError::WorkerCrashed);
         }
+        // WP-D2-02 slice 5: the correlation is a ReconcileRef ID or nothing; any other value is the caller's bug, so the
+        // gate fails (closed), nothing is sent, and the session stays open
+        if !correlation_ok(&context.correlation) {
+            tracing::error!(
+                correlation_len = context.correlation.len(),
+                "nvwk/1: INVOKE refused before sending: the correlation is not empty or 16 non-zero bytes"
+            );
+            return Err(ExtError::HookError);
+        }
         let stream = self.next_stream;
         self.next_stream = self.next_stream.saturating_add(2);
-        context.hook = u32::from(hook.code());
+        context.hook = u32::from(invoked.code());
         context.deadline_ms = u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX);
+        // SEAM-16 INV-EXT-47: a configuration callback has no host handle, so it has nothing a host call could act for
+        let inflight = match invoked {
+            Invoked::Hook(hook) => Some(InFlight {
+                hook,
+                invocation_id: context.invocation_id.clone(),
+                binding_set_generation: context.binding_set_generation,
+                allow: self.host_policy.for_hook(hook),
+            }),
+            Invoked::Callback(_) => None,
+        };
+        self.host_logs = 0;
+        self.state_calls = 0;
+        self.metric_calls = 0;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
@@ -342,6 +651,22 @@ impl<T: Transport> BrokerSession<T> {
                 FrameType::InvokeResult if h.stream_id == stream => {
                     return self.outcome(n, map);
                 }
+                // A host call of the running handler; the invocation's deadline keeps running
+                FrameType::HostCall => match &inflight {
+                    Some(inv) => self.host_call(h, n, inv)?,
+                    // SEAM-16 INV-EXT-47: a configuration callback is side-effect free and holds no host handle; a
+                    // HOST_CALL during one is a protocol violation, refused before its body is read, so nothing is
+                    // served (no log, no binding state, no metric), and the session ends
+                    None => {
+                        tracing::warn!(
+                            callback = invoked.code(),
+                            stream = h.stream_id,
+                            "nvwk/1: HOST_CALL during a configuration callback refused; the session ends"
+                        );
+                        self.violation("HOST_CALL during a configuration callback");
+                        return Err(ExtError::WorkerCrashed);
+                    }
+                },
                 FrameType::Pong | FrameType::Ping => {
                     // An unsolicited PONG (this session sends no PING yet) is harmless but must be well formed; a PING
                     // travels either way (§3.12.2) and is answered with its nonce while the result is awaited.
@@ -394,12 +719,11 @@ impl<T: Transport> BrokerSession<T> {
     fn outcome<O>(
         &mut self,
         n: usize,
-        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+        map: impl FnOnce(&recv::InvokeResultView<'_>, &[u8], &[String]) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
-        let read = read_checked(recv::read_invoke_result(self.body(n)), |r| {
-            r.unknown_critical
-        })
-        .map(|r| map(&r));
+        let body = self.body(n);
+        let read = read_checked(recv::read_invoke_result(body), |r| r.unknown_critical)
+            .map(|r| map(&r, body, &self.declared_codes));
         match read {
             Ok(outcome) => outcome,
             Err(why) => {
@@ -407,6 +731,100 @@ impl<T: Transport> BrokerSession<T> {
                 Err(ExtError::WorkerCrashed)
             }
         }
+    }
+
+    /// Serves one `HOST_CALL` of the invocation in flight: stream and invocation checks, the allowlist, then the
+    /// method. `Err` ends the invocation (the session is closed); a refused call is answered and the invocation goes
+    /// on.
+    fn host_call(&mut self, h: FrameHeader, n: usize, inv: &InFlight) -> Result<(), ExtError> {
+        // §3.12.2: HOST_CALL opens a new even (worker) stream that no earlier frame of the session used
+        if !h.stream_id.is_multiple_of(2) || h.stream_id <= self.last_worker_stream {
+            self.violation("HOST_CALL stream is not a new even stream");
+            return Err(ExtError::WorkerCrashed);
+        }
+        self.last_worker_stream = h.stream_id;
+        let checked = {
+            // SEAM-16 INV-EXT-76: read in place; `args` stays a borrowed slice of the receive buffer
+            let body = self.buf.get(HEADER_LEN..n).unwrap_or(&[]);
+            match read_checked(recv::read_host_call(body), |c| c.unknown_critical) {
+                Err(why) => Err(why),
+                // SEAM-16 INV-EXT-15: a call acts only for the invocation the broker started, never one the worker names
+                Ok(c) if c.invocation_id.is_empty() || c.invocation_id != inv.invocation_id => {
+                    Err("HOST_CALL names no invocation in flight")
+                }
+                Ok(c) => match u16::try_from(c.method) {
+                    Err(_) => Err("HOST_CALL method outside the u16 range"),
+                    // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched
+                    Ok(m) => Ok(match self.gate.check(&inv.allow, m, None) {
+                        // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
+                        CallDecision::Allow if m == METHOD_EMIT_METRIC => host_emit_metric(
+                            c.args,
+                            self.metrics.as_ref(),
+                            &mut self.metric_calls,
+                            &mut self.metric_rate,
+                            &mut self.gate,
+                            Instant::now(),
+                        ),
+                        CallDecision::Allow => Answer::Reply(dispatch_host(
+                            m,
+                            c.args,
+                            inv,
+                            &mut self.host_logs,
+                            &mut self.state_calls,
+                            self.state.as_deref(),
+                        )),
+                        CallDecision::Deny(e) => Answer::Reply(Err(e)),
+                        CallDecision::Terminate(e) => Answer::Terminate(e),
+                    }),
+                },
+            }
+        };
+        match checked {
+            Err(why) => {
+                self.violation(why);
+                Err(ExtError::WorkerCrashed)
+            }
+            Ok(Answer::Reply(r)) => {
+                if self.host_result(h.stream_id, r).is_err() {
+                    self.closed = true;
+                    return Err(ExtError::WorkerCrashed);
+                }
+                Ok(())
+            }
+            Ok(Answer::Terminate(e)) => {
+                // §3.12.4: the third call outside the allowlist in one session terminates the worker; the gate
+                // fails closed and the worker is replaced
+                let _ = self.host_result(h.stream_id, Err(e));
+                self.session_error(e.code_name(), "third host call outside the allowlist");
+                Err(ExtError::WorkerCrashed)
+            }
+        }
+    }
+
+    /// Sends a call's `HOST_RESULT`: `Ok` is its value with status "", `Err` its status with no value. A body that
+    /// would not fit the worker's `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated
+    /// value (only a `state_get` value can be that large, and reading changes nothing).
+    fn host_result(
+        &self,
+        stream: u64,
+        answer: Result<Vec<u8>, ExtError>,
+    ) -> Result<(), io::ErrorKind> {
+        let (status, value) = match answer {
+            Ok(v) => (String::new(), v),
+            Err(e) => (e.code_name().to_owned(), Vec::new()),
+        };
+        let mut r = proto::HostResult {
+            status,
+            value,
+            extensions: Default::default(),
+        };
+        if r.encoded_len() > self.max_body as usize {
+            r = proto::HostResult {
+                status: ExtError::WorkerResourceExceeded.code_name().to_owned(),
+                ..Default::default()
+            };
+        }
+        self.send(FrameType::HostResult, stream, &r.encode_to_vec())
     }
 
     /// The body of a received message of length `n`, in the receive buffer.
@@ -606,17 +1024,284 @@ fn read_checked<V>(
     }
 }
 
-/// The gate outcome of an `INVOKE_RESULT`.
-fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError> {
+/// Whether `c` is a correlation the broker may send: empty, or a `ReconcileRef` ID (16 bytes, not all zero; SEAM-16
+/// 0.23 refuses an all-zero ID the same way for `nvpv/1`).
+fn correlation_ok(c: &[u8]) -> bool {
+    c.is_empty() || (c.len() == CORRELATION_LEN && c.iter().any(|b| *b != 0))
+}
+
+/// Dispatches an allowed host call: `log` (slice 3), `state_get` and `state_compare_exchange` (slice 5). `Ok` is the
+/// encoded result. Any other allowed method answers `EXT_UNSUPPORTED`, never a fake success.
+fn dispatch_host(
+    method: u16,
+    args: &[u8],
+    inv: &InFlight,
+    logs: &mut u32,
+    state_calls: &mut u32,
+    store: Option<&dyn StateStore>,
+) -> Result<Vec<u8>, ExtError> {
+    match method {
+        METHOD_LOG => host_log(args, inv, logs).map(|()| Vec::new()),
+        METHOD_STATE_GET => host_state_get(args, state_calls, store),
+        METHOD_STATE_CAS => host_state_cas(args, state_calls, store),
+        _ => Err(ExtError::Unsupported),
+    }
+}
+
+/// The checks every state call passes before its args are read: a store exists (else `EXT_UNSUPPORTED`), the call is
+/// within [`state::STATE_CALLS_PER_INVOCATION`] for this invocation and its args within [`STATE_MAX_ARGS`] (else
+/// `EXT_WORKER_RESOURCE_EXCEEDED`).
+fn state_call<'s>(
+    args: &[u8],
+    calls: &mut u32,
+    store: Option<&'s dyn StateStore>,
+) -> Result<&'s dyn StateStore, ExtError> {
+    let store = store.ok_or(ExtError::Unsupported)?;
+    *calls = calls.saturating_add(1);
+    if *calls > state::STATE_CALLS_PER_INVOCATION || args.len() > STATE_MAX_ARGS {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    Ok(store)
+}
+
+/// Host method 0x0006 `state_get`: the binding's version and value of a key of 1..=256 bytes. Args that do not read, an
+/// unknown critical extension or a key outside its bound are `EXT_WORKER_RESOURCE_EXCEEDED`.
+fn host_state_get(
+    args: &[u8],
+    calls: &mut u32,
+    store: Option<&dyn StateStore>,
+) -> Result<Vec<u8>, ExtError> {
+    let store = state_call(args, calls, store)?;
+    // SEAM-16 INV-EXT-76: read in place; the key stays a borrowed slice of the receive buffer
+    let a = match recv::read_state_get_args(args) {
+        Ok(a) if !a.unknown_critical && state::key_ok(a.key) => a,
+        Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
+    };
+    // SEAM-16 INV-EXT-29: the session serves one binding generation, so this store is that binding's state
+    let v = match store.get(a.key)? {
+        Some((version, value)) => proto::StateGetValue {
+            found: true,
+            version,
+            value,
+            extensions: Default::default(),
+        },
+        None => proto::StateGetValue::default(),
+    };
+    Ok(v.encode_to_vec())
+}
+
+/// Host method 0x0007 `state_compare_exchange`: stores the value (at most 61,440 bytes) if the key's version is the expected
+/// one (`has_expected = false`: only if the key is absent). A mismatch is a normal answer (`swapped = false` with the
+/// current version, 0 when absent), and nothing changes. Args over a bound, that do not read or with an unknown critical
+/// extension, a store limit or a version overflow are `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is stored.
+fn host_state_cas(
+    args: &[u8],
+    calls: &mut u32,
+    store: Option<&dyn StateStore>,
+) -> Result<Vec<u8>, ExtError> {
+    let store = state_call(args, calls, store)?;
+    // SEAM-16 INV-EXT-76: read in place; key and value stay borrowed until the store copies a value it accepts
+    let a = match recv::read_state_cas_args(args) {
+        Ok(a)
+            if !a.unknown_critical
+                && state::key_ok(a.key)
+                && a.value.len() <= state::MAX_STATE_VALUE =>
+        {
+            a
+        }
+        Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
+    };
+    let expected = a.has_expected.then_some(a.expected_version);
+    // SEAM-16 INV-EXT-62: the value is untrusted plugin data; it is stored and returned as bytes and acts on nothing
+    let v = match store.compare_exchange(a.key, expected, a.value)? {
+        CasOutcome::Swapped(version) => proto::StateCasValue {
+            swapped: true,
+            version,
+            extensions: Default::default(),
+        },
+        CasOutcome::Mismatch(version) => proto::StateCasValue {
+            swapped: false,
+            version,
+            extensions: Default::default(),
+        },
+    };
+    Ok(v.encode_to_vec())
+}
+
+/// A field key: `[a-z][a-z0-9_]{0,31}`.
+fn log_key_ok(k: &str) -> bool {
+    let mut b = k.bytes();
+    b.next().is_some_and(|c| c.is_ascii_lowercase())
+        && k.len() <= LOG_MAX_KEY
+        && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Whether `s` holds a Unicode Cc (control) character.
+fn has_control(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+/// Whether a decoded `LogRecord` keeps every bound of 0x000B (as built in WP-D2-02 slice 3). The worker is untrusted,
+/// so the SDK's own check is never relied on.
+fn log_record_ok(r: &proto::LogRecord) -> bool {
+    (1..=4).contains(&r.level)
+        && r.message.len() <= LOG_MAX_MESSAGE
+        && !has_control(&r.message)
+        && r.fields.len() <= LOG_MAX_FIELDS
+        && r.fields
+            .iter()
+            .all(|(k, v)| log_key_ok(k) && v.len() <= LOG_MAX_VALUE && !has_control(v))
+        && r.extensions.len() <= recv::MAX_WORKER_EXTENSIONS
+        && !proto::has_unknown_critical(&r.extensions)
+}
+
+/// Lower-case hex of `b`.
+fn hex(b: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(char::from(DIGITS[usize::from(x >> 4)]));
+        s.push(char::from(DIGITS[usize::from(x & 0x0F)]));
+    }
+    s
+}
+
+/// Host method 0x000B `log`: at most [`LOG_CALLS_PER_INVOCATION`] calls per invocation, a record of at most 4 KiB
+/// that keeps every bound, emitted as one `tracing` event with target `nvstx_plugin` at the record's level. A refused
+/// record or a call past the rate is `EXT_WORKER_RESOURCE_EXCEEDED`, and nothing is emitted.
+fn host_log(args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError> {
+    *logs = logs.saturating_add(1);
+    if *logs > LOG_CALLS_PER_INVOCATION || args.len() > LOG_MAX_RECORD {
+        return Err(ExtError::WorkerResourceExceeded);
+    }
+    // the record is bounded at 4 KiB above, so decoding it with prost allocates a bounded amount
+    let record = match proto::LogRecord::decode(args) {
+        Ok(r) if log_record_ok(&r) => r,
+        Ok(_) | Err(_) => return Err(ExtError::WorkerResourceExceeded),
+    };
+    let invocation = hex(&inv.invocation_id);
+    let message = record.message.as_str();
+    let fields = &record.fields;
+    // SEAM-16 INV-EXT-62: the record is untrusted plugin data; it is logged as data and acts on nothing.
+    // SEAM-18 INV-TEL-37: plugin text is untrusted and bounded: the message is a field value, never a format string,
+    // and the event is marked `plugin_untrusted`.
+    macro_rules! emit {
+        ($level:ident) => {
+            tracing::$level!(
+                target: "nvstx_plugin",
+                hook = inv.hook.name(),
+                invocation = invocation.as_str(),
+                binding_set_generation = inv.binding_set_generation,
+                plugin_untrusted = true,
+                plugin_fields = ?fields,
+                message = message
+            )
+        };
+    }
+    match record.level {
+        1 => emit!(error),
+        2 => emit!(warn),
+        3 => emit!(info),
+        _ => emit!(debug),
+    }
+    Ok(())
+}
+
+/// Host method 0x000A `emit_metric` (WP-D2-02 slice 7), after the allowlist granted `metric.emit`. In order: no approved
+/// set answers `EXT_UNSUPPORTED`; past [`METRIC_CALLS_PER_INVOCATION`] calls in this invocation or args over
+/// [`METRIC_MAX_ARGS`] bytes (checked before they are read), args that do not read or carry an unknown critical
+/// extension, a kind other than the declared one and a counter delta below 0 are `EXT_WORKER_RESOURCE_EXCEEDED`; a name
+/// outside the set is `EXT_CAPABILITY_DENIED`, a denial `gate` counts (the third ends the session); past the session's
+/// rate bound the event is dropped and the call answered `EXT_WORKER_RESOURCE_EXCEEDED` (not a denial). Every refusal
+/// and drop is counted into the next emitted event, never logged on its own. An accepted call emits one event with the
+/// DECLARED name and kind, the value and the binding, and is answered OK with an empty value.
+fn host_emit_metric(
+    args: &[u8],
+    set: Option<&DeclaredMetrics>,
+    calls: &mut u32,
+    rate: &mut MetricRate,
+    gate: &mut CallGate,
+    now: Instant,
+) -> Answer {
+    let Some(set) = set else {
+        return Answer::Reply(Err(ExtError::Unsupported));
+    };
+    // a bound violation: counted into the next event, never a denial
+    fn bound(rate: &mut MetricRate) -> Answer {
+        rate.refuse();
+        Answer::Reply(Err(ExtError::WorkerResourceExceeded))
+    }
+    *calls = calls.saturating_add(1);
+    if *calls > METRIC_CALLS_PER_INVOCATION || args.len() > METRIC_MAX_ARGS {
+        return bound(rate);
+    }
+    // SEAM-16 INV-EXT-76: read in place; the name stays a borrowed slice of the receive buffer
+    let a = match recv::read_emit_metric_args(args) {
+        Ok(a) if !a.unknown_critical => a,
+        Ok(_) | Err(_) => return bound(rate),
+    };
+    // SEAM-16 INV-EXT-14: only the approved set (the admitted manifest's metrics) is emitted; probing names is denied
+    // and counted toward the session's third denial
+    let Some(decl) = set.lookup(a.name) else {
+        rate.refuse();
+        return match gate.deny() {
+            CallDecision::Terminate(e) => Answer::Terminate(e),
+            CallDecision::Deny(e) => Answer::Reply(Err(e)),
+            CallDecision::Allow => Answer::Reply(Err(ExtError::CapabilityDenied)),
+        };
+    };
+    if a.kind != decl.kind.wire() || !decl.kind.admits(a.value) {
+        return bound(rate);
+    }
+    if !rate.admit(now) {
+        return Answer::Reply(Err(ExtError::WorkerResourceExceeded));
+    }
+    let (dropped, refused) = rate.take_counts();
+    // SEAM-18 INV-TEL-25: observability only, never metering, billing or any decision; the binding's billable usage
+    // comes from the broker's own counters (SEAM-16 INV-EXT-61), never from what a plugin emits.
+    // SEAM-18 INV-TEL-37: the name is the declared string, a field value and never a format string or the worker's
+    // bytes; the event is marked plugin_untrusted, and the help text never appears in it.
+    tracing::info!(
+        target: METRIC_TARGET,
+        name = decl.name.as_str(),
+        kind = decl.kind.name(),
+        value = a.value,
+        binding = %set.binding(),
+        dropped = dropped,
+        refused = refused,
+        plugin_untrusted = true
+    );
+    Answer::Reply(Ok(Vec::new()))
+}
+
+/// The gate outcome of an `INVOKE_RESULT`; `declared` are the package's declared error codes (WP-D2-02 slice 6).
+fn gate_outcome(
+    r: &recv::InvokeResultView<'_>,
+    declared: &[String],
+) -> Result<GateOutcome, ExtError> {
     use proto::decision::Kind;
     match r.outcome.and_then(|o| o.result) {
         Some(recv::ResultView::Decision(d)) => {
             let reason = BoundedReason::new(d.reason);
             // SEAM-16 INV-EXT-18: an unset or unknown kind is Indeterminate, never Continue (nor a grant,
             // INV-EXT-16).
-            Ok(match Kind::try_from(d.kind).unwrap_or(Kind::Unspecified) {
+            let kind = Kind::try_from(d.kind).unwrap_or(Kind::Unspecified);
+            // only a DENY carries a code; on any other kind it changes nothing, and the plugin's string is not logged
+            if kind != Kind::Deny && !d.code.is_empty() {
+                tracing::warn!(
+                    decision_kind = d.kind,
+                    code_len = d.code.len(),
+                    "nvwk/1: a decision code on a decision that is not DENY is ignored"
+                );
+            }
+            Ok(match kind {
                 Kind::Continue => GateOutcome::Continue,
-                Kind::Deny => GateOutcome::Deny { reason },
+                // SEAM-20 INV-ERR-46: an undeclared or malformed code is the undeclared marker, never the plugin's
+                // string; the decision stays Deny (fail closed)
+                Kind::Deny => GateOutcome::Deny {
+                    reason,
+                    code: DenyCode::resolve(d.code, declared),
+                },
                 Kind::Restrict => GateOutcome::Restrict {
                     restriction: reason,
                 },
@@ -632,6 +1317,10 @@ fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError>
         Some(recv::ResultView::PrePublish(_)) => Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("a pre-publish proposal is no gate decision"),
         }),
+        // SEAM-16 INV-EXT-18: nor is a configuration callback's page of choices
+        Some(recv::ResultView::ConfigCallback(_)) => Ok(GateOutcome::Indeterminate {
+            reason: BoundedReason::new("a configuration callback page is no gate decision"),
+        }),
         Some(recv::ResultView::Error(_)) => Err(ExtError::HookError),
         None => Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("empty hook result"),
@@ -641,7 +1330,10 @@ fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError>
 
 /// The answer of an `object.pre-publish` gate: a proposal kept whole, a DENY, or an INDETERMINATE (an unset or unknown
 /// kind too); everything else is `HookError`, never a publish (SEAM-16 INV-EXT-18).
-fn prepublish_outcome(r: &recv::InvokeResultView<'_>) -> Result<PrePublishOutcome, ExtError> {
+fn prepublish_outcome(
+    r: &recv::InvokeResultView<'_>,
+    _declared: &[String],
+) -> Result<PrePublishOutcome, ExtError> {
     use proto::decision::Kind;
     match r.outcome.and_then(|o| o.result) {
         Some(recv::ResultView::PrePublish(p)) if p.entries <= recv::MAX_KEPT_PROPOSALS => {
@@ -664,20 +1356,25 @@ fn prepublish_outcome(r: &recv::InvokeResultView<'_>) -> Result<PrePublishOutcom
                 Kind::Continue | Kind::Restrict | Kind::RequireProfile => Err(ExtError::HookError),
             }
         }
+        // a configuration callback's answer is no pre-publish answer either (SEAM-16 INV-EXT-18)
         Some(
-            recv::ResultView::PrePublish(_) | recv::ResultView::Ack | recv::ResultView::Error(_),
+            recv::ResultView::PrePublish(_)
+            | recv::ResultView::Ack
+            | recv::ResultView::ConfigCallback(_)
+            | recv::ResultView::Error(_),
         )
         | None => Err(ExtError::HookError),
     }
 }
 
 /// The answer to an `object.committed` event: only an `Ack` is success.
-fn event_outcome(r: &recv::InvokeResultView<'_>) -> Result<(), ExtError> {
+fn event_outcome(r: &recv::InvokeResultView<'_>, _declared: &[String]) -> Result<(), ExtError> {
     match r.outcome.and_then(|o| o.result) {
         Some(recv::ResultView::Ack) => Ok(()),
         Some(
             recv::ResultView::Decision(_)
             | recv::ResultView::PrePublish(_)
+            | recv::ResultView::ConfigCallback(_)
             | recv::ResultView::Error(_),
         )
         | None => Err(ExtError::HookError),
@@ -704,4 +1401,335 @@ fn hello_offer(h: &recv::HelloView<'_>) -> Result<HelloOffer, HelloRefusal> {
         release_digest,
         spawn_nonce,
     })
+}
+
+#[cfg(test)]
+mod state_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use super::*;
+    use crate::broker::state::MemoryStateStore;
+
+    fn inv() -> InFlight {
+        InFlight {
+            hook: HookId::from_name("put.admit").unwrap(),
+            invocation_id: vec![1],
+            binding_set_generation: 1,
+            allow: Allowlist::default(),
+        }
+    }
+
+    fn cas(key: &[u8], expected: Option<u64>, value: &[u8]) -> Vec<u8> {
+        proto::StateCasArgs {
+            key: key.to_vec(),
+            has_expected: expected.is_some(),
+            expected_version: expected.unwrap_or(0),
+            value: value.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn call(
+        method: u16,
+        args: &[u8],
+        calls: &mut u32,
+        store: &MemoryStateStore,
+    ) -> Result<Vec<u8>, ExtError> {
+        dispatch_host(method, args, &inv(), &mut 0, calls, Some(store))
+    }
+
+    /// SEAM-16 §3.12.4 (owner's ruling, 10 November 2026: value ≤ 61,440 B). The cap at its worst case, the longest
+    /// key, a 16-byte invocation ID and the largest version varints, fits one default control frame in both
+    /// directions: the `HOST_CALL` carrying the exchange and the `HOST_RESULT` answering a `state_get` of that value.
+    #[test]
+    fn a_state_call_at_the_value_cap_with_the_longest_key_fits_one_control_frame() {
+        let key = vec![b'k'; state::MAX_STATE_KEY];
+        let call = proto::HostCall {
+            invocation_id: vec![0xFF; 16],
+            method: u32::from(METHOD_STATE_CAS),
+            args: cas(&key, Some(u64::MAX), &vec![0xFF; state::MAX_STATE_VALUE]),
+            extensions: Default::default(),
+        };
+        let answer = proto::HostResult {
+            status: String::new(),
+            value: proto::StateGetValue {
+                found: true,
+                version: u64::MAX,
+                value: vec![0xFF; state::MAX_STATE_VALUE],
+                extensions: Default::default(),
+            }
+            .encode_to_vec(),
+            extensions: Default::default(),
+        };
+        for (what, len) in [
+            ("HOST_CALL", call.encoded_len()),
+            ("HOST_RESULT", answer.encoded_len()),
+        ] {
+            assert!(
+                len <= DEFAULT_MAX_CONTROL_BODY as usize,
+                "{what} at the cap is {len} B, over one control frame"
+            );
+        }
+        assert!(
+            call.args.len() <= STATE_MAX_ARGS,
+            "and it is read, not refused on size"
+        );
+    }
+
+    /// DENY: args past `STATE_MAX_ARGS` are refused before they are read, and a 61,441-byte value (the cap + 1) inside
+    /// args under that bound is refused after; nothing is stored. PRESERVE: a value of exactly the cap, 61,440 bytes,
+    /// with a 256-byte key is stored at version 1.
+    #[test]
+    fn args_and_values_over_the_bound_are_refused_before_the_store() {
+        let s = MemoryStateStore::new();
+        let mut n = 0;
+        let over_args = vec![0u8; STATE_MAX_ARGS + 1];
+        assert_eq!(
+            call(METHOD_STATE_GET, &over_args, &mut n, &s),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        assert_eq!(
+            call(METHOD_STATE_CAS, &over_args, &mut n, &s),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        let big = cas(b"k", None, &vec![7; state::MAX_STATE_VALUE + 1]);
+        assert!(
+            big.len() <= STATE_MAX_ARGS,
+            "read, then refused on the value"
+        );
+        assert_eq!(
+            call(METHOD_STATE_CAS, &big, &mut n, &s),
+            Err(ExtError::WorkerResourceExceeded)
+        );
+        assert!(s.is_empty());
+        let key = vec![b'k'; state::MAX_STATE_KEY];
+        let max = cas(&key, None, &vec![7; state::MAX_STATE_VALUE]);
+        let v = proto::StateCasValue::decode(
+            call(METHOD_STATE_CAS, &max, &mut n, &s).unwrap().as_slice(),
+        )
+        .unwrap();
+        assert_eq!((v.swapped, v.version), (true, 1));
+    }
+
+    /// DENY: without a store both methods are `EXT_UNSUPPORTED` (never a fake success) and are not counted.
+    #[test]
+    fn no_store_is_unsupported() {
+        let mut n = 0;
+        for m in [METHOD_STATE_GET, METHOD_STATE_CAS] {
+            assert_eq!(
+                dispatch_host(m, &cas(b"k", None, b"v"), &inv(), &mut 0, &mut n, None),
+                Err(ExtError::Unsupported)
+            );
+        }
+        assert_eq!(n, 0);
+    }
+
+    /// The correlation the broker may send: empty or 16 bytes, not all zero.
+    #[test]
+    fn a_correlation_is_empty_or_sixteen_non_zero_bytes() {
+        assert!(correlation_ok(&[]));
+        assert!(correlation_ok(&[0xAB; 16]));
+        let mut one = [0u8; 16];
+        one[15] = 1;
+        assert!(correlation_ok(&one));
+        for bad in [&[1u8; 1][..], &[1; 15], &[1; 17], &[0; 16]] {
+            assert!(!correlation_ok(bad), "{} bytes", bad.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod metric_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use std::time::{Duration, Instant};
+
+    use nv_stx_types::id::BindingId;
+
+    use super::*;
+    use crate::broker::metrics::{
+        DeclaredMetric, METRIC_EVENTS_PER_WINDOW, METRIC_WINDOW, MetricKind,
+    };
+
+    fn set() -> DeclaredMetrics {
+        DeclaredMetrics::new(
+            BindingId::from_bytes([9; 16]).unwrap(),
+            vec![
+                DeclaredMetric {
+                    name: "rows".to_owned(),
+                    kind: MetricKind::Counter,
+                },
+                DeclaredMetric {
+                    name: "depth".to_owned(),
+                    kind: MetricKind::Gauge,
+                },
+            ],
+        )
+        .unwrap()
+    }
+
+    fn args(name: &str, value: i64, kind: u32) -> Vec<u8> {
+        proto::EmitMetricArgs {
+            name: name.to_owned(),
+            value,
+            kind,
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    /// One call's answer: `Ok` (an empty value), or the status and whether the session ends.
+    fn call(
+        a: &[u8],
+        set: Option<&DeclaredMetrics>,
+        calls: &mut u32,
+        rate: &mut MetricRate,
+        gate: &mut CallGate,
+        now: Instant,
+    ) -> Result<(), (ExtError, bool)> {
+        match host_emit_metric(a, set, calls, rate, gate, now) {
+            Answer::Reply(Ok(v)) => {
+                assert!(v.is_empty(), "the OK answer has no value");
+                Ok(())
+            }
+            Answer::Reply(Err(e)) => Err((e, false)),
+            Answer::Terminate(e) => Err((e, true)),
+        }
+    }
+
+    /// The SEAM-16 owner's clarification (10 November 2026), on a fixed clock: 256 events in a window pass, the 257th
+    /// in the same window is `EXT_WORKER_RESOURCE_EXCEEDED` (not a denial: the gate's count is untouched) and is counted
+    /// as dropped; the first event of the next window passes and carries the drop.
+    #[test]
+    fn the_257th_event_in_a_window_is_refused_not_denied_and_counted() {
+        let (s, mut rate, mut gate) = (set(), MetricRate::default(), CallGate::default());
+        let t0 = Instant::now();
+        let ok = args("rows", 3, 1);
+        for i in 0..METRIC_EVENTS_PER_WINDOW {
+            // a fresh invocation every 64 calls, as the per-invocation cap requires
+            let mut calls = i % METRIC_CALLS_PER_INVOCATION;
+            assert_eq!(
+                call(&ok, Some(&s), &mut calls, &mut rate, &mut gate, t0),
+                Ok(()),
+                "{i}"
+            );
+        }
+        let mut calls = 0;
+        let late = t0 + METRIC_WINDOW - Duration::from_millis(1);
+        assert_eq!(
+            call(&ok, Some(&s), &mut calls, &mut rate, &mut gate, late),
+            Err((ExtError::WorkerResourceExceeded, false))
+        );
+        assert_eq!(rate.pending(), (1, 0));
+        // not a denial: two undeclared names still leave the session open (the third denial would end it)
+        for _ in 0..2 {
+            assert_eq!(
+                call(
+                    &args("nope", 1, 1),
+                    Some(&s),
+                    &mut calls,
+                    &mut rate,
+                    &mut gate,
+                    late
+                ),
+                Err((ExtError::CapabilityDenied, false))
+            );
+        }
+        assert_eq!(rate.pending(), (1, 2));
+        assert_eq!(
+            call(
+                &ok,
+                Some(&s),
+                &mut calls,
+                &mut rate,
+                &mut gate,
+                t0 + METRIC_WINDOW
+            ),
+            Ok(())
+        );
+        assert_eq!(rate.pending(), (0, 0), "the next event carried the counts");
+    }
+
+    /// DENY, each counted as refused and none a denial: a kind that is not the declared one (also 0 and 3), a negative
+    /// counter delta, args over 128 bytes (before they are read), args that do not read, and the 65th call of an
+    /// invocation. ALLOW twins: the declared kinds, a counter delta of 0 and i64::MAX, a gauge of i64::MIN.
+    #[test]
+    fn bounds_are_refused_and_counted_never_denied() {
+        let (s, mut rate, mut gate) = (set(), MetricRate::default(), CallGate::default());
+        let now = Instant::now();
+        let mut calls = 0;
+        let mut go =
+            |a: &[u8], calls: &mut u32| call(a, Some(&s), calls, &mut rate, &mut gate, now);
+        let refused = Err((ExtError::WorkerResourceExceeded, false));
+        for (what, a) in [
+            ("a counter sent as a gauge", args("rows", 1, 2)),
+            ("a gauge sent as a counter", args("depth", 1, 1)),
+            ("kind 0", args("rows", 1, 0)),
+            ("kind 3", args("rows", 1, 3)),
+            ("a negative counter delta", args("rows", -1, 1)),
+            ("i64::MIN as a counter", args("rows", i64::MIN, 1)),
+            ("over 128 bytes", vec![0x0A; METRIC_MAX_ARGS + 1]),
+            ("undecodable", vec![0x0A, 0x7F]),
+        ] {
+            assert_eq!(go(&a, &mut calls), refused, "{what}");
+        }
+        for a in [
+            args("rows", 0, 1),
+            args("rows", i64::MAX, 1),
+            args("depth", i64::MIN, 2),
+            args("depth", -5, 2),
+        ] {
+            assert_eq!(go(&a, &mut calls), Ok(()));
+        }
+        let mut calls = METRIC_CALLS_PER_INVOCATION - 1;
+        assert_eq!(go(&args("rows", 1, 1), &mut calls), Ok(()), "the 64th");
+        assert_eq!(go(&args("rows", 1, 1), &mut calls), refused, "the 65th");
+        assert_eq!(
+            rate.pending(),
+            (0, 1),
+            "the eight above were carried by the first accepted event"
+        );
+        assert_eq!(
+            gate.deny(),
+            CallDecision::Deny(ExtError::CapabilityDenied),
+            "no denial was counted"
+        );
+    }
+
+    /// DENY: an undeclared name is `EXT_CAPABILITY_DENIED` and the third ends the session; without a set the method is
+    /// `EXT_UNSUPPORTED` and nothing is counted.
+    #[test]
+    fn undeclared_names_are_denials_and_no_set_is_unsupported() {
+        let (s, mut rate, mut gate) = (set(), MetricRate::default(), CallGate::default());
+        let now = Instant::now();
+        let mut calls = 0;
+        assert_eq!(
+            call(
+                &args("rows", 1, 1),
+                None,
+                &mut calls,
+                &mut rate,
+                &mut gate,
+                now
+            ),
+            Err((ExtError::Unsupported, false))
+        );
+        assert_eq!((calls, rate.pending()), (0, (0, 0)));
+        for (name, end) in [("Rows", false), ("rows_", false), ("nvstx_rows", true)] {
+            assert_eq!(
+                call(
+                    &args(name, 1, 1),
+                    Some(&s),
+                    &mut calls,
+                    &mut rate,
+                    &mut gate,
+                    now
+                ),
+                Err((ExtError::CapabilityDenied, end)),
+                "{name}"
+            );
+        }
+        assert_eq!(rate.pending(), (0, 3));
+    }
 }

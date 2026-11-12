@@ -11,12 +11,17 @@ syntax = "proto3";
 
 package nvstx.ext.worker.v1;
 
+import "mgmt/v1/config-callback.proto";  // include root: schemas/rpc (SEAM-17 §3.16.7)
+
 // The result of one hook invocation. A worker error is never success.
 message HookResult {
   oneof result {
     Decision decision = 1;   // metadata gates; also object.pre-publish's DENY / INDETERMINATE
     PrePublish prepublish = 3;  // object.pre-publish: publish, proposing custom metadata (WP-D2-02 slice 1)
     Ack ack = 5;             // observers and notifications (object.committed, WP-D1-07 task 5)
+    // a configuration callback's answer (config.validate, config.options; WP-D2-02 task 3); never a decision, a grant
+    // or a receipt
+    nvstx.mgmt.v1.ConfigCallbackResponse config_callback = 6;
     WorkerError error = 15;  // typed author error
   }
 }
@@ -54,6 +59,12 @@ message Decision {
   }
   Kind kind = 1;
   string reason = 2;  // at most 256 bytes, no content excerpts
+  // WP-D2-02 slice 6: a code the package declares in its manifest `errors[]` (SEAM-16 §3.4.2, V12 syntax
+  // `^[a-z][a-z0-9_.-]{1,63}$`, so at most 64 bytes), or empty for none. Read on DENY only; the broker ignores it on
+  // any other kind. A code the package does not declare, or with another syntax, reaches the host as
+  // ERR_PLUGIN_CODE_UNDECLARED (SEAM-20 INV-ERR-46), never as the plugin's string, and the decision stays DENY. S3
+  // clients still see EXT_HOOK_DENIED (OD-ERR-14).
+  string code = 3;
 }
 
 // A typed author error.

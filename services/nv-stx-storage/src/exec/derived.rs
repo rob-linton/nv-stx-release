@@ -499,6 +499,9 @@ impl DerivedSink {
             // S4.6 slice 3: a derived output presents no writer-lock token, so it publishes under NoWriterLock and a
             // client's held lock on the destination key refuses it
             writer: None,
+            // S6.25 item 1(b): the metering of a derived output is not wired (the metered transitions are the PUT's
+            // only, as `metering_at_start` says), so it writes no metering.evidence event, as before the switch
+            metering_event_id: None,
         };
         let publisher = MdPublisher(
             self.meta.authority(),
@@ -507,6 +510,7 @@ impl DerivedSink {
             Some(&*self.sealer),
             None,
             self.index.as_deref(),
+            nv_stx_kernel::resources::metering::Metering::Disabled,
         );
         match publisher.publish(&req).await {
             Ok(out) if out.generation == generation => Ok(PublishedVersion {

@@ -1,0 +1,16 @@
+# INVOKE_RESULT body: a config.validate callback states the candidate invalid (VERDICT_INVALID) with two field-scoped
+# findings in order, level OUT_OF_RANGE "level is 1-9" and mode UNKNOWN_MODE "mode is fast or small" (WP-D2-02 task 3;
+# HookResult field 6 config_callback, SEAM-17 §3.16.7 ConfigCallbackResponse field 1 field_errors, field 2 verdict)
+# message: InvokeResult
+# expect: ok
+0A 56                    # field 1 outcome (HookResult), length 86
+32 54                    #   field 6 config_callback (ConfigCallbackResponse), length 84
+0A 23                    #     field 1 field_errors (FieldError), length 35
+0A 05 6C 65 76 65 6C     #       field 1 field_id "level"
+12 0C 4F 55 54 5F 4F 46 5F 52 41 4E 47 45  # field 2 code "OUT_OF_RANGE" (12 bytes)
+1A 0C 6C 65 76 65 6C 20 69 73 20 31 2D 39  # field 3 message "level is 1-9" (12 bytes)
+0A 2B                    #     field 1 field_errors (FieldError), length 43
+0A 04 6D 6F 64 65        #       field 1 field_id "mode"
+12 0C 55 4E 4B 4E 4F 57 4E 5F 4D 4F 44 45  # field 2 code "UNKNOWN_MODE" (12 bytes)
+1A 15 6D 6F 64 65 20 69 73 20 66 61 73 74 20 6F 72 20 73 6D 61 6C 6C  # field 3 message "mode is fast or small" (21)
+10 02                    #     field 2 verdict VERDICT_INVALID (2)

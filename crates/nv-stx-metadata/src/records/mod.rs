@@ -26,6 +26,8 @@ pub mod audit_batch;
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
 pub mod plugin_binding;
+// A binding's settings values, PluginBinding field 32, and capability `md.binding-settings` (WP-D1-08 task 2, C2).
+pub mod binding_settings;
 // The MVCC GC coordination records: SafePoint 0x02, RegistrationEpoch 0x03, GcCoordinatorLease 0x04 and
 // ProtectedTimestampLease 0x05 of the Deployment domain (SEAM-03 §3.6.9, §3.14; WP-D3-02 task 3).
 pub mod deployment_gc;
@@ -38,8 +40,8 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
-// The infrastructure time state: TimePolicy 0x0F (0x0603) and TimeFrontier 0x16 (0x0604), SEAM-06 §3.15.2 (TrustedTime
-// T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
+// The infrastructure time state: TimePolicy 0x0F (0x0603), TimeFrontier 0x16 (0x0604) and NodeTimeStatus 0x18
+// (0x0605), SEAM-06 §3.15.2 (TrustedTime T2b; CP-019-internal access only, nv-stx's SEAM-03 ruling (b)).
 pub mod time_state;
 // BackupRecord 0xB0 kinds 0x0C BackupCoverage and 0x0B BackupKeyDependency (SEAM-24 §3.12.1; pilot 0x0325/0x0326).
 pub mod backup;
