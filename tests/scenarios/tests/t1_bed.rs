@@ -1747,14 +1747,22 @@ class T:
         return 0, '', ''
     def put(self, *a): pass
     def get(self, *a): pass
-clean = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+# warp_glue's count line for a --debug run (T1-37 plan §2.3): every response 200
+HTTP_OK = 'warp_glue: http {{"codes": {{}}, "status": {{"200": 240}}, "traces": 240}}\n'
+HTTP_503 = 'warp_glue: http {{"codes": {{"IO_PUBLISH_CONFLICT": 3}}, "status": {{"200": 240, "503": 3}}, "traces": 243}}\n'
+bare = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+clean = lambda op: HTTP_OK + bare.format(op=op)
 cases = {{
-    'clean': (clean.format(op='PUT'), clean.format(op='GET')),
+    'clean': (clean('PUT'), clean('GET')),
+    # warp retried 3 SlowDowns silently: its report is clean, the count is not (DENY)
+    'retried 503': (HTTP_503 + bare.format(op='PUT'), clean('GET')),
+    # a figure with no count: the 5xx it may hide are unknown, never 0 (DENY)
+    'no count': (bare.format(op='PUT'), clean('GET')),
     'report errors': ('Report: PUT. Concurrency: 32. Ran: 16s\n * Average: 29.32 MiB/s, 0.77 obj/s, 4 errors\n',
-                      clean.format(op='GET')),
-    'error lines': (clean.format(op='PUT'),
+                      clean('GET')),
+    'error lines': (clean('PUT'),
                     'warp: <ERROR> GET d36/d36-get/x: 503 Service Unavailable\n'
-                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean.format(op='GET')),
+                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean('GET')),
 }}
 out = {{}}
 for case, (put, get) in cases.items():
@@ -1815,6 +1823,25 @@ print(json.dumps(out))
             .contains("<ERROR>"),
         "{r}"
     );
+    // T1-37 plan §2.3: the 503s warp retried silently make the mix NoData (WARP_5XX_MAX 0), and so does a figure whose
+    // count is missing; the other mix still scores (PRESERVE)
+    for (case, why) in [
+        ("retried 503", "3 5xx responses"),
+        ("no count", "no warp_glue http status count"),
+    ] {
+        let c = &r[case];
+        assert_eq!(
+            c["rows"],
+            json!([["get", 0.977]]),
+            "{case}: only GET scored: {r}"
+        );
+        assert_eq!(c["errors"][0]["mix"], "put", "{case}: {r}");
+        assert!(
+            c["errors"][0]["first"].as_str().unwrap().contains(why),
+            "{case}: {r}"
+        );
+        assert_eq!(c["step"][0][0], 3, "{case}: {r}");
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -2179,7 +2206,9 @@ class T:
         if any(x.endswith('warp_glue.py') for x in a): self.warp.append(a)
         if WARPOUT and a[:1] == ['cat'] and '/warp-nvstx-' in a[1]:  # warp 1.3.1's report for this op (the M6 positive)
             op = 'PUT' if a[1].endswith('-put.stdout') else 'GET'
-            return 0, f'Report: {{op}}. Concurrency: 32\n * Average: 931.58 MiB/s, 14.56 obj/s\n', ''
+            # with warp_glue's count line for the --debug run (T1-37 plan §2.3): every response 200
+            return 0, ('warp_glue: http {{"codes": {{}}, "status": {{"200": 240}}, "traces": 240}}\n'
+                       f'Report: {{op}}. Concurrency: 32\n * Average: 931.58 MiB/s, 14.56 obj/s\n'), ''
         return 0, '', ''
     warp = []
     puts = None
