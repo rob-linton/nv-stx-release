@@ -15,16 +15,17 @@ use nv_stx_package::{ArtifactManifest, ArtifactWriter, WriterFile};
 use super::*;
 use crate::mgmt::package::service_upgrades::resume;
 
-const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
+// `pub(super)`: the channel half (`super::channel::service_upgrades`) stages and drives the same fixtures
+pub(super) const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
 const NATIVE2: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libother"}"#;
-const SU_KEY: &str = "ik_service_upgrade_plan_01";
-const START_KEY: &str = "ik_service_upgrade_start_1";
+pub(super) const SU_KEY: &str = "ik_service_upgrade_plan_01";
+pub(super) const START_KEY: &str = "ik_service_upgrade_start_1";
 
-fn native() -> ArtifactDigest {
+pub(super) fn native() -> ArtifactDigest {
     ArtifactDigest(sha256(NATIVE))
 }
 
-fn plan_body(kind: &str, digest: &str) -> Vec<u8> {
+pub(super) fn plan_body(kind: &str, digest: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "artifact_kind": kind,
         "staged_artifact_digest": digest,
@@ -37,7 +38,12 @@ fn key_header(key: Option<&str>) -> String {
 }
 
 /// `POST /v1/system/service-upgrades`.
-fn plan(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, body: &[u8]) -> (u16, String, String) {
+pub(super) fn plan(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    key: &str,
+    body: &[u8],
+) -> (u16, String, String) {
     ask(
         h,
         request(
@@ -51,7 +57,12 @@ fn plan(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, body: &[u8]) -> (u16
 }
 
 /// `POST /v1/system/service-upgrades/{id}/start` with no body.
-fn start(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, id: &str) -> (u16, String, String) {
+pub(super) fn start(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    key: &str,
+    id: &str,
+) -> (u16, String, String) {
     ask(
         h,
         request(
@@ -65,7 +76,7 @@ fn start(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, id: &str) -> (u16, 
 }
 
 /// `GET /v1/system/service-upgrades/{id}`.
-fn show(h: &Arc<ClaimHost>, token: Option<&str>, id: &str) -> (u16, String, String) {
+pub(super) fn show(h: &Arc<ClaimHost>, token: Option<&str>, id: &str) -> (u16, String, String) {
     ask(
         h,
         request(
@@ -79,7 +90,7 @@ fn show(h: &Arc<ClaimHost>, token: Option<&str>, id: &str) -> (u16, String, Stri
 }
 
 /// The view once it has left `installing` (or after 10 s, whatever it is then).
-fn settled_upgrade(h: &Arc<ClaimHost>, token: &str, id: &str) -> serde_json::Value {
+pub(super) fn settled_upgrade(h: &Arc<ClaimHost>, token: &str, id: &str) -> serde_json::Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let (s, _, b) = show(h, Some(token), id);
@@ -93,7 +104,7 @@ fn settled_upgrade(h: &Arc<ClaimHost>, token: &str, id: &str) -> serde_json::Val
 }
 
 /// The journal's service-upgrade `0x0040` records with their seqs, in order.
-fn su_ops(h: &Arc<ClaimHost>) -> Vec<(u64, OperationRecord)> {
+pub(super) fn su_ops(h: &Arc<ClaimHost>) -> Vec<(u64, OperationRecord)> {
     journal_frames(h)
         .iter()
         .filter(|f| f.record_type == mop::RECORD_TYPE)
@@ -139,12 +150,12 @@ fn su_audits(h: &Arc<ClaimHost>) -> Vec<SuAudit> {
 }
 
 /// The upgrade ID of a plan's 201 body.
-fn upgrade_id(body: &str) -> String {
+pub(super) fn upgrade_id(body: &str) -> String {
     json(body)["upgrade_id"].as_str().unwrap().to_owned()
 }
 
 /// The stored records of the upgrade `id`'s operation, by rev.
-fn revs(h: &Arc<ClaimHost>, id: &str) -> Vec<(u64, OperationState)> {
+pub(super) fn revs(h: &Arc<ClaimHost>, id: &str) -> Vec<(u64, OperationState)> {
     let id = OperationId::parse_text(id).unwrap();
     su_ops(h)
         .into_iter()
