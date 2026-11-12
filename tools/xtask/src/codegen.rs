@@ -14,7 +14,8 @@
 //! extra output `schemas/openapi/nv-stx-management.v1.openapi.json`); since S4.22 step 1, `metrics-registry` (SEAM-18
 //! §3.11-§3.12, `schemas/telemetry/metrics.v1.toml` + `histogram-buckets.v1.toml` →
 //! `crates/nv-stx-telemetry/src/metric/generated/`), after which every run also scans the Rust sources for
-//! unregistered metric names (CT-TEL-20).
+//! unregistered metric names (CT-TEL-20); since SEAM-19 §3.28.2 step 7, `vendor-pins` (SEAM-10 §3.13,
+//! `native/nvidia-shim/vendor-pins.toml` and the shim's CMake target → `crates/nv-stx-package/src/generated/`).
 
 use crate::util::{Findings, read, rel, sha256_file, sha256_hex, walk};
 use anyhow::Result;
@@ -83,6 +84,13 @@ pub const GENERATORS: &[Generator] = &[
         out_dir: crate::metrics_registry::OUT_DIR,
         extra_outputs: &[],
         generate: crate::metrics_registry::generate,
+    },
+    Generator {
+        name: crate::vendor_pins::NAME,
+        version: crate::vendor_pins::VERSION,
+        out_dir: crate::vendor_pins::OUT_DIR,
+        extra_outputs: &[],
+        generate: crate::vendor_pins::generate,
     },
 ];
 

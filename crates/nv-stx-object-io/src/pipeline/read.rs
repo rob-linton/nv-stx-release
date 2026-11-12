@@ -957,7 +957,14 @@ impl<P, D, O, E> Drop for ReadStream<P, D, O, E> {
                 && slot.generation == self.generation
             {
                 slot.handle_live = false;
-                slot.rx = self.rx.take();
+                // #1393 review M1: the windows already queued for this stream hold their leases (a relay slot the lb
+                // will grant again among them): they are dropped now, as `open` drains a reused slot's channel, not
+                // parked until the read-path slot is reused. A window that arrives later is discarded by the emitter
+                // (`handle_live` is false), so nothing is parked after this
+                if let Some(mut rx) = self.rx.take() {
+                    while rx.try_recv().is_ok() {}
+                    slot.rx = Some(rx);
+                }
                 for entry in &mut slot.ring {
                     *entry = None;
                 }

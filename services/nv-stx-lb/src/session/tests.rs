@@ -920,7 +920,7 @@ pub(crate) fn with_exec_streams<T>(
 
 /// A structurally valid META `LookupCredential` envelope (SEAM-08 §3.28) around the SEAM-03 golden request body, built
 /// here with nv-stx-rpc's prost mirror (not the lb's META client), for the stream-level tests.
-fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
+pub(crate) fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
     let body = crate::meta::tests::md_golden("lookup-credential");
     let mut request_id = [0x44; 16];
     request_id[15] = request_last;

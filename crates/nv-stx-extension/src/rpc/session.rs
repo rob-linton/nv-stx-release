@@ -75,6 +75,8 @@ use crate::sandbox::peer::{ExpectedPeer, PeerCreds, enable_passcred, recv_with_c
 pub const DEFAULT_MAX_CONTROL_BODY: u32 = 64 * 1024;
 /// Deadline for the worker's `HELLO` (§3.12.3 step 1).
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(2);
+/// How long the best-effort `CANCEL` after a timed-out invocation may wait for room in the worker's socket.
+const CANCEL_SEND_BOUND: Duration = Duration::from_millis(50);
 
 /// A message-oriented, connected socket: one frame per message, with the sender's kernel-attached credentials.
 pub trait Transport {
@@ -84,6 +86,12 @@ pub trait Transport {
     fn recv_msg(&self, buf: &mut [u8]) -> io::Result<(usize, Option<PeerCreds>)>;
     /// Bounds the next receive (`None`: block).
     fn set_recv_timeout(&self, d: Option<Duration>) -> io::Result<()>;
+    /// Bounds the next send (`None`: block). A send that cannot complete in time fails with `WouldBlock` or
+    /// `TimedOut`. The default does nothing, for in-memory transports whose sends never block.
+    fn set_send_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        let _ = d;
+        Ok(())
+    }
     /// Makes the kernel attach the sender's credentials to every received message (`SO_PASSCRED`).
     fn enable_passcred(&self) -> io::Result<()>;
 }
@@ -104,6 +112,10 @@ impl Transport for UnixDatagram {
 
     fn set_recv_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.set_read_timeout(d)
+    }
+
+    fn set_send_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        self.set_write_timeout(d)
     }
 
     fn enable_passcred(&self) -> io::Result<()> {
@@ -186,6 +198,9 @@ pub struct BrokerSession<T: Transport> {
     read_calls: u32,
     /// The bytes the invocation in flight has read of its object: the only offset its next `read_range` may name.
     read_offset: u64,
+    /// The deadline of the invocation in flight, which bounds every send of it (`None`: between invocations). A worker
+    /// that stops reading fills its socket; the broker's send then fails at this deadline instead of blocking.
+    send_until: Option<Instant>,
 }
 
 /// The next session's `HandleRef` tag (never 0).
@@ -352,6 +367,7 @@ impl<T: Transport> BrokerSession<T> {
             source_bytes: None,
             read_calls: 0,
             read_offset: 0,
+            send_until: None,
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -653,6 +669,7 @@ impl<T: Transport> BrokerSession<T> {
         self.exchanges = self.exchanges.saturating_add(1);
         let invocation = self.exchanges;
         let r = self.exchange_in(invocation, invoked, context, input, window, deadline, map);
+        self.send_until = None;
         // SEAM-16 INV-EXT-32: an invocation's handles are revoked when it ends, however it ends (§3.14.3)
         self.handles.end_invocation(invocation);
         r
@@ -724,15 +741,19 @@ impl<T: Transport> BrokerSession<T> {
             input: Some(proto::HookInput { input: Some(input) }),
             extensions: Default::default(),
         };
-        if self
-            .send(FrameType::Invoke, stream, &inv.encode_to_vec())
-            .is_err()
-            || window.is_some_and(|(w, bytes)| self.send_window(stream, &w, bytes).is_err())
-        {
-            self.closed = true;
-            return Err(ExtError::WorkerCrashed);
-        }
+        // the invocation's deadline bounds its sends as well as its receives: an untrusted worker that stops reading
+        // never holds this thread past it
         let until = Instant::now() + deadline;
+        self.send_until = Some(until);
+        let sent = self
+            .send(FrameType::Invoke, stream, &inv.encode_to_vec())
+            .and_then(|()| match window {
+                Some((w, bytes)) => self.send_window(stream, &w, bytes),
+                None => Ok(()),
+            });
+        if let Err(e) = sent {
+            return Err(self.send_failed(e));
+        }
         loop {
             let (h, n) = match self.recv_until(until) {
                 Ok(Recv::Frame(h, n)) => (h, n),
@@ -910,13 +931,10 @@ impl<T: Transport> BrokerSession<T> {
                 self.violation(why);
                 Err(ExtError::WorkerCrashed)
             }
-            Ok(Answer::Reply(r)) => {
-                if self.host_result(h.stream_id, r).is_err() {
-                    self.closed = true;
-                    return Err(ExtError::WorkerCrashed);
-                }
-                Ok(())
-            }
+            Ok(Answer::Reply(r)) => match self.host_result(h.stream_id, r) {
+                Ok(()) => Ok(()),
+                Err(e) => Err(self.send_failed(e)),
+            },
             // S3.2 read_range: the value, then the bytes as DATA on the call's stream (a refusal sends no DATA)
             Ok(Answer::ReplyData(r)) => {
                 let sent = match r {
@@ -925,11 +943,10 @@ impl<T: Transport> BrokerSession<T> {
                         .and_then(|()| self.send_data(h.stream_id, &bytes)),
                     Err(e) => self.host_result(h.stream_id, Err(e)),
                 };
-                if sent.is_err() {
-                    self.closed = true;
-                    return Err(ExtError::WorkerCrashed);
+                match sent {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(self.send_failed(e)),
                 }
-                Ok(())
             }
             Ok(Answer::Terminate(e)) => {
                 // §3.12.4: the third call outside the allowlist in one session terminates the worker; the gate
@@ -980,7 +997,8 @@ impl<T: Transport> BrokerSession<T> {
             extensions: Default::default(),
         };
         // Best effort: the session closes after a timeout whether or not the worker hears it. CANCEL travels on
-        // the stream it cancels (§3.12.2).
+        // the stream it cancels (§3.12.2). It is sent past the invocation's deadline, so it has its own short bound.
+        self.send_until = Some(Instant::now() + CANCEL_SEND_BOUND);
         let _ = self.send(FrameType::Cancel, stream, &c.encode_to_vec());
     }
 
@@ -1099,7 +1117,33 @@ impl<T: Transport> BrokerSession<T> {
             body_len,
         }));
         msg.extend_from_slice(body);
+        // during an invocation each send gets what is left of its deadline (re-armed per frame, so a worker that drains
+        // slowly cannot stretch a multi-frame send past it); between invocations sends are not bounded here
+        if let Some(until) = self.send_until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut);
+            }
+            self.t
+                .set_send_timeout(Some(left.max(Duration::from_millis(1))))
+                .map_err(|e| e.kind())?;
+        }
         self.t.send_msg(&msg).map_err(|e| e.kind())
+    }
+
+    /// A send of the invocation in flight failed: the session ends. One that ran out of the invocation's deadline (the
+    /// worker stopped reading) is `EXT_HOOK_TIMEOUT`, as a late answer is; any other failure is `EXT_WORKER_CRASHED`.
+    /// Either way the gate fails closed and the worker is replaced (SEAM-16 INV-EXT-18).
+    fn send_failed(&mut self, e: io::ErrorKind) -> ExtError {
+        self.closed = true;
+        if matches!(e, io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+            tracing::warn!(
+                "nvwk/1: a send to the worker ran out of the invocation's deadline (the worker stopped reading); the session ends"
+            );
+            ExtError::HookTimeout
+        } else {
+            ExtError::WorkerCrashed
+        }
     }
 
     fn session_error(&mut self, status: &str, detail: &str) {

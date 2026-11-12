@@ -168,6 +168,16 @@ pub(crate) const ACTION_PLUGIN_INSTALLATION_REVOKE: u32 = 77;
 /// The audit target's `resource_kind`.
 const RESOURCE_KIND: &str = "plugin_installation";
 
+/// The audit records' SEAM-18 §3.5 `origin_flags` for a request of `origin`: bit 1, recovery-role, for the recovery
+/// surface (as the recovery login and resume mark theirs), else none.
+fn origin_flags(origin: Origin) -> u32 {
+    if origin == Origin::Recovery {
+        crate::recovery::login::ORIGIN_RECOVERY_ROLE
+    } else {
+        0
+    }
+}
+
 /// Whether `method` and `target` are the create (`POST` on the collection).
 pub(crate) fn is_route(method: &str, target: &str) -> bool {
     method == "POST" && target == INSTALLATIONS_PATH
@@ -298,7 +308,7 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
             };
             update_installation(p, &ask, &body)
         }
-        _ => create(p, owner, origin, &key, &body).await,
+        _ => create(p, owner, origin, ACTION_PLUGIN_INSTALLATION, &key, &body).await,
     }
 }
 
@@ -318,6 +328,9 @@ struct Started {
     seq: u64,
     /// The audit records' `action`: the route's audit_code.
     action: u32,
+    /// The audit records' SEAM-18 §3.5 `origin_flags`: bit 1 (recovery-role) for a create on `/v1/recovery/providers`,
+    /// else 0.
+    origin_flags: u32,
 }
 
 impl Started {
@@ -349,11 +362,14 @@ enum Accepted {
 }
 
 /// `POST /v1/system/plugin-installations` for `owner`, once the caller is authorized (module doc); the operation
-/// records `origin`.
+/// records `origin`, and its audit records carry `action`, the calling route's audit_code. `POST
+/// /v1/recovery/providers` (WP-D1-18 slice 4) is the same create, for the recovery principal with origin
+/// [`Origin::Recovery`] and its own audit_code; its audit records also carry the recovery-role `origin_flags` bit.
 pub(crate) async fn create(
     p: &Arc<PackageHost>,
     owner: PrincipalId,
     origin: Origin,
+    action: u32,
     key: &str,
     body: &[u8],
 ) -> Answer {
@@ -387,6 +403,7 @@ pub(crate) async fn create(
     let ask = Ask {
         owner,
         origin,
+        action,
         key,
         instance,
         artifact: req.release.artifact_digest,
@@ -454,6 +471,8 @@ fn unsupported(field: &'static str) -> Refusal {
 struct Ask<'a> {
     owner: PrincipalId,
     origin: Origin,
+    /// The calling route's audit_code.
+    action: u32,
     key: &'a str,
     instance: HostedInstance,
     artifact: ArtifactDigest,
@@ -645,7 +664,8 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
         from: current,
         epoch: t.mode.epoch,
         seq: 0,
-        action: ACTION_PLUGIN_INSTALLATION,
+        action: a.action,
+        origin_flags: origin_flags(a.origin),
     };
     let batch = vec![
         record_entry(&record)?,
@@ -1100,6 +1120,7 @@ fn accept_update(
         epoch: t.mode.epoch,
         seq: 0,
         action: ACTION_PLUGIN_INSTALLATION_UPDATE,
+        origin_flags: origin_flags(a.origin),
     };
     let batch = vec![
         record_entry(&record)?,
@@ -1694,6 +1715,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         epoch: t.mode.epoch,
         seq: 0,
         action: ACTION_PLUGIN_INSTALLATION_DELETE,
+        origin_flags: origin_flags(a.origin),
     };
     let mut batch = vec![record_entry(&record)?];
     if let Some(op) = &drain_op {
@@ -2013,6 +2035,7 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
         epoch: t.mode.epoch,
         seq: 0,
         action: ACTION_PLUGIN_INSTALLATION_REVOKE,
+        origin_flags: origin_flags(a.origin),
     };
     let batch = vec![
         record_entry(&record)?,
@@ -2245,6 +2268,7 @@ fn audit_event(
             resource_id: s.installation_id.as_bytes().to_vec(),
         }),
         action: s.action,
+        origin_flags: s.origin_flags,
         outcome: Some(proto::AuditOutcome {
             outcome: Some(outcome),
         }),

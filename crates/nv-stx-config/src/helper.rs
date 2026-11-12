@@ -184,8 +184,10 @@ pub enum HelperAction {
         /// for a provider unit.
         instance_token: Option<String>,
     },
-    /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2). No path: the
-    /// helper derives `packages/staged/<artifact>/` and `<artifact>.manifest.json` itself (owner ruling Q1).
+    /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2), or, for a
+    /// `native-dependency`, into `releases/native-deps/<name>/<release_id>/` named by its verified manifest (joint
+    /// ruling, 12 November 2026). No path: the helper derives `packages/staged/<artifact>/` and
+    /// `<artifact>.manifest.json` itself (owner ruling Q1).
     InstallRelease {
         /// The verified artifact.
         artifact: ArtifactDigest,

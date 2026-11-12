@@ -1112,6 +1112,48 @@ pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxEr
         .build()
 }
 
+/// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync candidate's early place, taken at admit so its permit view can be read
+/// while the body streams. Taken only when the audit reserve is below its floor (or not kept), exactly as
+/// [`bench_permit`] takes one; any other verdict, an ineligible stream or a refused place leaves the decision to
+/// [`bench_permit`] at the permit, as before. The place precedes the view (E3b-2 HIGH-2), so a revoke's policy drain,
+/// a DeleteBucket's gate and a key writer's fence see it while the body streams.
+fn early_place<St: EncodedStore, E: IdEntropy + Send>(
+    put: &mut PutExec<'_, St, E>,
+    bench: &super::bench_ack::BenchPut,
+) -> Option<super::bench_ack::Slot> {
+    if !put.early_candidate() {
+        return None;
+    }
+    let (scope, bucket) = put.read_scope();
+    let reserve = super::audit_reserve::ReserveCheck::of(&bench.ack);
+    match reserve
+        .as_ref()
+        .map(|c| c.verdict(put.context(), bucket, 0))
+    {
+        Some(super::audit_reserve::Verdict::Below(_)) | None => {}
+        Some(_) => return None,
+    }
+    let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease())?;
+    put.set_reserve_check(reserve);
+    Some(slot)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: run by [`during_body`] once, on the session's thread, after the early view was asked for and before
+    /// the body is ingested (the S6.28 A′ (d) tests: a slow body, a revoke while it streams).
+    pub(crate) static DURING_BODY: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// TEST ONLY: runs and clears this thread's [`DURING_BODY`] hook, if one is set.
+#[cfg(test)]
+fn during_body() {
+    if let Some(hook) = DURING_BODY.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
 /// eligible PUT takes its key's next place and starts its background publication (which holds the staging lease live),
 /// then reads its permit view (and its TSO), then takes its commit time from that TSO under the BenchAck lock
@@ -1127,6 +1169,7 @@ fn bench_permit<St, S, G, Pb, E>(
     p: &px::FinalValidationPermit,
     audit: px::AuditEvidence,
     io: &mut dyn StreamIo,
+    early: Option<(super::bench_ack::Slot, Option<super::put::EarlyView>)>,
 ) -> BenchStep
 where
     St: EncodedStore,
@@ -1140,11 +1183,25 @@ where
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it; the token is also
     // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)
     put.set_object_meta(bench.ack.settles());
+    // S6.28 A′: the place taken at admit (`early_place`) and the view read while the body streamed serve an eligible
+    // stream; a stream that turned out ineligible releases that place here (the slot drops) and keeps no reserve check
+    let (early_slot, early_view) = match early {
+        Some((slot, view)) if put.early_eligible() => (Some(slot), view),
+        Some((slot, _)) => {
+            // review HIGH-1: drop the place here, before the normal path's key fence waits for this key's places
+            drop(slot);
+            put.set_reserve_check(None);
+            (None, None)
+        }
+        None => (None, None),
+    };
     // E3b-2 HIGH-2 fix: the early place is taken BEFORE the permit view is read (as #1660's `BenchPut::start` was), so a
     // drain or gate that checks this process's places after a change committed at C (DeleteBucket's gate, a key
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
-    let slot = if put.early_eligible() {
+    let slot = if early_slot.is_some() {
+        early_slot
+    } else if put.early_eligible() {
         // S6.20 E3b-3: the namespace's T1 audit reserve before the place. At mutation-floor or worse the PUT takes no
         // early place and is refused (no marker, no version, no E11 row) and the sealer is kicked so the reserve drains;
         // Unknown takes two-sync (the normal path below) and succeeds as before; below the floor nothing changes
@@ -1195,6 +1252,7 @@ where
             p,
             audit,
             Instant::now(),
+            early_view,
             |order_ts| slot.issue(order_ts),
         ));
         drop(waiting);
@@ -1363,11 +1421,43 @@ where
         put.session_lost();
         return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
     }
+    // S6.28 A′ (XO ruling, 12 Nov 2026): under an active bench start a one-sync candidate takes its early place now,
+    // before its permit view (the E3b-2 HIGH-2 order: place, view, issue), and reads that view on a thread of its own
+    // while the body streams; the permit uses it only within `put::early_view_bound`
+    let mut early = a.bench.and_then(|bench| early_place(put, bench));
+    let read = early.as_ref().map(|_| {
+        let (scope, bucket) = put.read_scope();
+        (scope, bucket, put.object_key().clone())
+    });
     // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
     // only after every window before it is written durably
     let t = super::spans::Timer::start();
-    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
-    t.end("exec.body", ingested.is_ok());
+    let (ingested, early_view) = std::thread::scope(|sc| {
+        let view = read.map(|(scope, bucket, key)| {
+            let (reads, rt, peer, admission) = (a.reads, a.rt, &a.session.peer, a.lb_admission);
+            sc.spawn(move || {
+                let mut span = super::spans::Child::new("cp019.permit_view");
+                let read_at = Instant::now();
+                let timer = super::spans::Timer::start();
+                let view = rt.block_on(reads.view_for_put(peer, admission, scope, bucket, &key));
+                span.add(timer, view.is_ok());
+                (super::put::EarlyView { read_at, view }, span)
+            })
+        });
+        // TEST ONLY: the (d) tests hold the body here, with the early view already asked for
+        #[cfg(test)]
+        during_body();
+        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
+        t.end("exec.body", ingested.is_ok());
+        (ingested, view.and_then(|h| h.join().ok()))
+    });
+    let mut early = early.take().map(|slot| {
+        let view = early_view.map(|(view, span)| {
+            super::spans::merge(span);
+            view
+        });
+        (slot, view)
+    });
     let (first, body_bytes) = ingested?;
     // D36: from every window durable (the first other event in hand) to the lb's permit received
     let mut permit_wait = Some(super::spans::Timer::start());
@@ -1421,7 +1511,7 @@ where
                 let mut fence = None;
                 // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
                 if let Some(bench) = a.bench {
-                    match bench_permit(put, a, bench, &p, audit.clone(), io) {
+                    match bench_permit(put, a, bench, &p, audit.clone(), io, early.take()) {
                         BenchStep::Normal(f) => fence = f,
                         BenchStep::Ignored => continue,
                         BenchStep::Done(r) => {

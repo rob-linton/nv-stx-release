@@ -889,13 +889,34 @@ fn with_lanes(
     }
 }
 
+/// S6.29: storage's `data_read_mode`, `data_write_dontneed` and `data_direct_min_bytes`, one INFO line naming them
+/// (the A/B kits match it), and the lifecycle that gives them to every pool's store.
+#[cfg(feature = "provider-cp-014")]
+fn with_data_io(
+    lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
+    io: nv_stx_cp_014_xfs_store::data_io::DataIo,
+) -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle {
+    tracing::info!(
+        read_mode = io.read_mode.as_str(),
+        write_dontneed = io.write_dontneed,
+        direct_min_bytes = io.direct_min_bytes,
+        "storage data I/O mode"
+    );
+    lc.with_data_io(io)
+}
+
 /// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
 /// `TikvAuthority`. Called after `READY=1`: the first pass is spawned on `read` here.
 #[cfg(feature = "bed-config-source")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the bed's opening inputs, each a separate storage config value (S6.29 adds data_io)"
+)]
 pub(crate) fn bed_opening(
     mounts: &[PathBuf],
     plain_pools: bool,
     small_record_lanes: Option<u8>,
+    data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     drive_writers: bool,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
@@ -930,7 +951,7 @@ pub(crate) fn bed_opening(
     } else {
         (XfsLifecycle::new(lcc), None)
     };
-    let lc = with_lanes(lc, small_record_lanes);
+    let lc = with_data_io(with_lanes(lc, small_record_lanes), data_io);
     Opening {
         opener: Opener::start(
             lc,
@@ -981,6 +1002,7 @@ pub(crate) fn product_opening(
     rows: CatalogPoolRows,
     own_node: Option<[u8; 16]>,
     small_record_lanes: Option<u8>,
+    data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     host: ProductHost,
 ) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, ProductHost> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
@@ -1000,7 +1022,10 @@ pub(crate) fn product_opening(
     };
     Opening {
         opener: Opener::start(
-            with_lanes(XfsLifecycle::new(lcc), small_record_lanes),
+            with_data_io(
+                with_lanes(XfsLifecycle::new(lcc), small_record_lanes),
+                data_io,
+            ),
             HostDiscovery { cluster },
             mounts.to_vec(),
             rows,
