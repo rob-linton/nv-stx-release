@@ -11,9 +11,10 @@
 //!
 //! Slice 2 serves calls concurrently (at most 8 in flight; `ping`, `initialize` and `tools/list` never wait behind a
 //! call) and honours MCP `notifications/cancelled`: the call's whole child process group is killed and the call is
-//! never answered. EOF on stdin cancels every call in flight and exits 0.
+//! never answered. EOF on stdin lets the calls already received finish and answer (for at most `--eof-drain` seconds,
+//! default 30; a call still running then is cancelled, unanswered, and named on stderr) and exits 0.
 //!
-//! Usage: `nv-stx-pdk-mcp [--nv-stxctl <path>] [--timeout <seconds>]`. The program is `--nv-stxctl`, else
+//! Usage: `nv-stx-pdk-mcp [--nv-stxctl <path>] [--timeout <seconds>] [--eof-drain <seconds>]`. The program is `--nv-stxctl`, else
 //! `NV_STX_CTL`, else `nv-stxctl` on `PATH`.
 #![forbid(unsafe_code)]
 
@@ -31,8 +32,11 @@ use std::time::Duration;
 const DEFAULT_TIMEOUT_S: u64 = 60;
 /// The longest `--timeout`.
 const MAX_TIMEOUT_S: u64 = 600;
+/// The longest `--eof-drain`.
+const MAX_EOF_DRAIN_S: u64 = 600;
 
-const USAGE: &str = "usage: nv-stx-pdk-mcp [--nv-stxctl <path>] [--timeout <seconds 1..=600>]\n       \
+const USAGE: &str = "usage: nv-stx-pdk-mcp [--nv-stxctl <path>] [--timeout <seconds 1..=600>] \
+                     [--eof-drain <seconds 0..=600>]\n       \
                      speaks MCP (JSON-RPC 2.0, one message per line) on stdin/stdout; the nv-stxctl program is \
                      --nv-stxctl, else $NV_STX_CTL, else nv-stxctl on PATH";
 
@@ -41,6 +45,8 @@ const USAGE: &str = "usage: nv-stx-pdk-mcp [--nv-stxctl <path>] [--timeout <seco
 struct Args {
     program: Option<OsString>,
     timeout: Duration,
+    /// How long EOF on stdin waits for the calls already received.
+    eof_drain: Duration,
 }
 
 /// Parses the command line (after the program name).
@@ -51,8 +57,9 @@ fn parse_args(argv: &[OsString]) -> Result<Option<Args>, String> {
     let mut a = Args {
         program: None,
         timeout: Duration::from_secs(DEFAULT_TIMEOUT_S),
+        eof_drain: protocol::EOF_DRAIN,
     };
-    let (mut seen_prog, mut seen_timeout) = (false, false);
+    let (mut seen_prog, mut seen_timeout, mut seen_drain) = (false, false, false);
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
@@ -78,6 +85,18 @@ fn parse_args(argv: &[OsString]) -> Result<Option<Args>, String> {
                     return Err("--timeout given twice".to_owned());
                 }
                 a.timeout = Duration::from_secs(n);
+            }
+            Some("--eof-drain") => {
+                let n = it
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|n| *n <= MAX_EOF_DRAIN_S)
+                    .ok_or("--eof-drain needs whole seconds from 0 to 600")?;
+                if std::mem::replace(&mut seen_drain, true) {
+                    return Err("--eof-drain given twice".to_owned());
+                }
+                a.eof_drain = Duration::from_secs(n);
             }
             _ => return Err("unknown argument".to_owned()),
         }
@@ -114,8 +133,16 @@ fn main() -> ExitCode {
     };
     let mut stdin = std::io::stdin().lock();
     // `Stdout`, not a lock: workers write responses from their own threads, through the server's one writer lock
-    match protocol::serve(&mut stdin, std::io::stdout(), &cfg) {
-        Ok(()) => ExitCode::SUCCESS,
+    match protocol::serve(&mut stdin, std::io::stdout(), &cfg, args.eof_drain) {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(n) => {
+            let _ = writeln!(
+                stderr,
+                "nv-stx-pdk-mcp: stdin closed; {n} call(s) still running after the {}s drain were cancelled, unanswered",
+                args.eof_drain.as_secs()
+            );
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             let _ = writeln!(stderr, "nv-stx-pdk-mcp: stdio failed: {}", e.kind());
             ExitCode::FAILURE
@@ -137,15 +164,29 @@ mod tests {
             parse_args(&[]).unwrap(),
             Some(Args {
                 program: None,
-                timeout: Duration::from_secs(60)
+                timeout: Duration::from_secs(60),
+                eof_drain: Duration::from_secs(30)
             })
         );
         assert_eq!(
             parse_args(&os(&["--nv-stxctl", "/opt/x", "--timeout", "5"])).unwrap(),
             Some(Args {
                 program: Some("/opt/x".into()),
-                timeout: Duration::from_secs(5)
+                timeout: Duration::from_secs(5),
+                eof_drain: Duration::from_secs(30)
             })
+        );
+        assert_eq!(
+            parse_args(&os(&["--eof-drain", "0"]))
+                .unwrap()
+                .map(|a| a.eof_drain),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_args(&os(&["--eof-drain", "600"]))
+                .unwrap()
+                .map(|a| a.eof_drain),
+            Some(Duration::from_secs(600))
         );
         assert_eq!(parse_args(&os(&["--help"])).unwrap(), None);
         for bad in [
@@ -157,6 +198,10 @@ mod tests {
             &["--nv-stxctl", ""],
             &["--nv-stxctl", "a", "--nv-stxctl", "b"],
             &["--other"],
+            &["--eof-drain", "601"],
+            &["--eof-drain", "-1"],
+            &["--eof-drain"],
+            &["--eof-drain", "1", "--eof-drain", "2"],
         ] {
             assert!(parse_args(&os(bad)).is_err(), "{bad:?}");
         }

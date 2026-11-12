@@ -66,7 +66,7 @@ fn cfg(program: &Path, timeout: Duration) -> ChildConfig {
 }
 
 /// Runs `input` through [`serve`] over real pipes, reads exactly `want` response lines, then closes stdin (EOF
-/// cancels whatever is still in flight, so the input stays open until the answers are in) and asserts that no further
+/// drains what is still in flight, so the input stays open until the answers are in) and asserts that no further
 /// line arrives before the server returns. Each line is returned as JSON, in arrival order.
 fn drive(cfg: &ChildConfig, input: &[u8], want: usize) -> Vec<Value> {
     drive_with(cfg, input, want, &Arc::new(Readers::default()))
@@ -1544,7 +1544,7 @@ fn drive_to_eof(cfg: &ChildConfig, input: &[u8]) -> Vec<Value> {
     in_w.write_all(input).unwrap();
     drop(in_w);
     let mut out = Vec::new();
-    serve(&mut BufReader::new(in_r), &mut out, cfg).unwrap();
+    serve(&mut BufReader::new(in_r), &mut out, cfg, EOF_DRAIN).unwrap();
     String::from_utf8(out)
         .unwrap()
         .lines()
@@ -2526,4 +2526,107 @@ fn nonces_are_128_bit_hex_and_fresh() {
         );
     }
     assert_ne!(a, b);
+}
+
+/// Runs `input` through the server with stdin closed right after it and the given drain bound; returns every output
+/// line, the server's cancelled count and how long it took to return.
+fn drive_to_eof_drain(
+    cfg: &ChildConfig,
+    input: &[u8],
+    drain: Duration,
+) -> (Vec<Value>, usize, Duration) {
+    let (in_r, mut in_w) = std::io::pipe().unwrap();
+    in_w.write_all(input).unwrap();
+    drop(in_w);
+    let mut out = Vec::new();
+    let t0 = Instant::now();
+    let n = serve_drain(
+        &mut BufReader::new(in_r),
+        &mut out,
+        cfg,
+        &Arc::new(Readers::default()),
+        drain,
+    )
+    .unwrap();
+    let took = t0.elapsed();
+    let lines = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    (lines, n, took)
+}
+
+/// XO ruling (12 November 2026; #1974's scripted run lost 2 of 6 answers): a client that pipes N requests, one of them
+/// a slow call, and closes stdin at once gets N answers. EOF drains the calls already received instead of cancelling
+/// them.
+#[test]
+fn eof_answers_every_call_already_received() {
+    let _g = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let d = scratch("eofdrain");
+    let p = fake(&d, "sleep 2\nprintf '{}'\nexit 0");
+    drop(_g);
+    let mut input = String::new();
+    input.push_str(&req(1, "ping", json!({})));
+    for id in 2..=5 {
+        input.push_str(&call_line(id, "capabilities_show", json!({})));
+    }
+    input.push_str(&req(6, "tools/list", json!({})));
+    let (r, cancelled, _) = drive_to_eof_drain(
+        &cfg(&p, Duration::from_secs(30)),
+        input.as_bytes(),
+        EOF_DRAIN,
+    );
+    assert_eq!(cancelled, 0);
+    let mut ids: Vec<u64> = r.iter().map(|v| v["id"].as_u64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=6).collect::<Vec<_>>(), "{r:?}");
+    for v in r
+        .iter()
+        .filter(|v| (2..=5).contains(&v["id"].as_u64().unwrap()))
+    {
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        wrapped(&v["result"]);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The drain is bounded: a call still running at the bound is cancelled (its child killed), never answered, and
+/// counted; the server returns soon after the bound, far inside the child's 30 s sleep. A fast call received with it
+/// still answers.
+#[test]
+fn eof_drain_is_bounded_and_cancels_what_is_still_running() {
+    let _g = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let d = scratch("eofbound");
+    let slow = fake(
+        &d,
+        &format!("echo $$ >> '{}/pids'\nexec sleep 30", d.display()),
+    );
+    drop(_g);
+    let input = format!(
+        "{}{}",
+        call_line(1, "capabilities_show", json!({})),
+        req(2, "ping", json!({}))
+    );
+    let (r, cancelled, took) = drive_to_eof_drain(
+        &cfg(&slow, Duration::from_secs(60)),
+        input.as_bytes(),
+        Duration::from_millis(500),
+    );
+    assert_eq!(cancelled, 1);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["id"], json!(2));
+    assert!(took < Duration::from_secs(10), "took {took:?}");
+    let pid: i32 = std::fs::read_to_string(d.join("pids"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists() || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "))
+        },
+        "child {pid} survived the drain bound"
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }
