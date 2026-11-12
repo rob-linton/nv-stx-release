@@ -1682,8 +1682,12 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                 }
                 control.set_live(None);
                 if control.stopped() {
-                    // agent shutdown: the provider is told, then the session closes (a revoke took it already)
-                    control.shutdown_held();
+                    // agent shutdown: the provider is told, then the session closes. A revoke's drain or cancel
+                    // (detached) is waiting in `quiesce` to take the session itself, and the export loop held it until
+                    // now: it is left there, never shut down here with the drain's grace lost (S2b-2 merge review HIGH-1)
+                    if !control.detached() {
+                        control.shutdown_held();
+                    }
                     break;
                 }
                 drop(control.take_session());
