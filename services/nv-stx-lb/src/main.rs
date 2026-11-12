@@ -236,7 +236,17 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
     if let Some(p) = &cfg.placement {
         nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
     }
-    start_client(&cfg, start)
+    start_client(&cfg, &listener_start(&cfg, start))
+}
+
+/// The start the lb serves with: the configured per-source cap of `lb.s3`
+/// (`net.listeners.lb_s3.max_connections_per_source`) replaces the default in the limits `serve::run` builds its gate
+/// from.
+fn listener_start(cfg: &config::LbConfig, start: &Start) -> Start {
+    Start {
+        serve: start.serve.with_per_source(cfg.lb_s3_per_source),
+        ..*start
+    }
 }
 
 fn config_refused(e: &config::LbConfigError) -> u8 {
