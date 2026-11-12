@@ -33,6 +33,11 @@
 //!   `--expected-generation` the instance's current generation) and an `Idempotency-Key`: the one given, else one from
 //!   the OS CSPRNG. It prints the 202 (`--output table|json`); every failure after the request was built ends with one
 //!   stderr line naming the key and the replay command, and a refusal is handled as for `evidence`.
+//! - **bundles import `<digest>`** (slice 5) sends the same token file's token, on the same socket default, as the bearer
+//!   of `POST /v1/recovery/bundles` with `{"staged_artifact_digest": <digest>}` (a `sha256:<hex>` the uploads staged)
+//!   and prints the verdict (`--output table|json`): the bundle's and each member's. It exits 0 only when the bundle is
+//!   importable; otherwise with the SEAM-20 exit of the first failing verdict's code (nothing was installed). A refusal
+//!   is handled as for `evidence`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -41,9 +46,10 @@ use std::str::FromStr;
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use nv_stx_mgmt_api::recovery::{
-    self as rp, ALG_ED25519, AlgInput, EvidenceSection, LOCAL_RECOVERY_POLICY_PATH, NONCE_LEN,
-    ProvidersEvidence, RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH,
-    RECOVERY_PROVIDERS_PATH, RECOVERY_RESUME_PATH, RECOVERY_SESSIONS_PATH, RecoveryChallenge,
+    self as rp, ALG_ED25519, AlgInput, BundleMember, EvidenceSection, LOCAL_RECOVERY_POLICY_PATH,
+    NONCE_LEN, ProvidersEvidence, RECOVERY_BUNDLES_PATH, RECOVERY_CHALLENGES_PATH,
+    RECOVERY_EVIDENCE_PATH, RECOVERY_PATH, RECOVERY_PROVIDERS_PATH, RECOVERY_RESUME_PATH,
+    RECOVERY_SESSIONS_PATH, RecoveryBundleImport, RecoveryBundleImported, RecoveryChallenge,
     RecoveryChallengeRequest, RecoveryEvidence, RecoveryKeyInput, RecoveryPolicyRequest,
     RecoveryPolicyView, RecoveryResumed, RecoverySessionRequest, RecoveryStatus, b64_std_decode,
     b64url_encode,
@@ -60,7 +66,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl recovery policy set --public-ke
      \n       nv-stxctl recovery evidence [--token-file <path>] [--output table|json] [--socket <path>]\
      \n       nv-stxctl recovery resume [--token-file <path>] [--output table|json] [--socket <path>]\
      \n       nv-stxctl recovery providers install --instance <cp-NNN> --release-digest <sha256:…> \
-     --expected-generation <n> [--idempotency-key <key>] [--token-file <path>] [--output table|json] [--socket <path>]";
+     --expected-generation <n> [--idempotency-key <key>] [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery bundles import <sha256:…> [--token-file <path>] [--output table|json] [--socket <path>]";
 
 /// `agent.recovery.local` (SEAM-12 row 0x0003, SEAM-19 `/run/nv-stx/agent/recovery.sock`).
 pub(crate) const RECOVERY_SOCKET: &str = "/run/nv-stx/agent/recovery.sock";
@@ -125,6 +132,14 @@ pub(crate) enum Cmd {
         output: Output,
         socket: PathBuf,
     },
+    /// `recovery bundles import <digest>` (slice 5).
+    BundlesImport {
+        /// The staged bundle, canonical `sha256:<hex>` text.
+        digest: String,
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
 }
 
 /// Whether `argv` is a `recovery` command.
@@ -161,13 +176,26 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
             rest @ ..,
         ] => (*verb, rest),
         ["recovery", "providers", "install", rest @ ..] => ("install", rest),
+        ["recovery", "bundles", "import", rest @ ..] => ("import", rest),
         _ => {
             return Err(
                 "expected `recovery policy set|show`, `recovery login`, `recovery status`, \
-                 `recovery evidence`, `recovery resume` or `recovery providers install`"
+                 `recovery evidence`, `recovery resume`, `recovery providers install` or \
+                 `recovery bundles import`"
                     .into(),
             );
         }
+    };
+    // slice 5: `bundles import` takes the staged digest as its one positional argument
+    let mut bundle = None;
+    let rest = match (verb, rest) {
+        ("import", [d, tail @ ..]) if !d.starts_with("--") => {
+            let d = nv_stx_types::ArtifactDigest::from_str(d)
+                .map_err(|_| format!("{d} is not a sha256:<64 lowercase hex> artifact digest"))?;
+            bundle = Some(d.to_string());
+            tail
+        }
+        _ => rest,
     };
     let (mut files, mut if_match, mut socket, mut output) = (Vec::new(), None, None, None);
     let (mut key_file, mut token_file) = (None, None);
@@ -196,7 +224,7 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                     return Err("--key-file given twice".into());
                 }
             }
-            ("login" | "status" | "evidence" | "resume" | "install", "--token-file") => {
+            ("login" | "status" | "evidence" | "resume" | "install" | "import", "--token-file") => {
                 if token_file.replace(PathBuf::from(value)).is_some() {
                     return Err("--token-file given twice".into());
                 }
@@ -242,7 +270,7 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                     return Err("--idempotency-key given twice".into());
                 }
             }
-            ("show" | "status" | "evidence" | "resume" | "install", "--output") => {
+            ("show" | "status" | "evidence" | "resume" | "install" | "import", "--output") => {
                 let o = match value {
                     "table" => Output::Table,
                     "json" => Output::Json,
@@ -320,6 +348,12 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                 socket: recovery(),
             })
         }
+        "import" => Ok(Cmd::BundlesImport {
+            digest: bundle.ok_or("bundles import needs the staged bundle's <sha256:…> digest")?,
+            token_file,
+            output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
         _ => Err(format!("unknown verb `recovery {verb}`")),
     }
 }
@@ -1039,6 +1073,122 @@ fn providers_install(
     }
 }
 
+/// One verdict as a table line.
+fn member_line(what: &str, m: &BundleMember) -> String {
+    let verdict = serde_json::to_value(m.verdict)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let kind = serde_json::to_value(m.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let version = if m.version.is_empty() {
+        "-"
+    } else {
+        m.version.as_str()
+    };
+    format!(
+        "{what} {} {kind} {} {version} {verdict}",
+        m.artifact_digest, m.name
+    )
+}
+
+/// The import answer as table lines: the node and time, whether it is importable, the bundle, then each member.
+fn imported_lines(v: &RecoveryBundleImported) -> Vec<String> {
+    let mut l = vec![
+        format!("node {} checked_at {}", v.node_id, v.checked_at.as_str()),
+        format!("importable {}", v.importable),
+        member_line("bundle", &v.bundle),
+    ];
+    l.extend(v.members.iter().map(|m| member_line("member", m)));
+    l
+}
+
+/// `recovery bundles import <digest>` (WP-D1-18 slice 5): `POST /v1/recovery/bundles` with the token file's token. A
+/// non-200 answer prints the problem to stderr and exits with its SEAM-20 code; a bundle that is not importable prints
+/// its verdicts and exits with the SEAM-20 exit of the first failing verdict's code. The token is never printed.
+fn bundles_import(
+    digest: &str,
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let Ok(staged_artifact_digest) = nv_stx_types::ArtifactDigest::from_str(digest) else {
+        return EXIT_USAGE;
+    };
+    let Ok(body) = serde_json::to_vec(&RecoveryBundleImport {
+        staged_artifact_digest,
+    }) else {
+        return EXIT_INTERNAL;
+    };
+    let mut req = format!(
+        "POST {RECOVERY_BUNDLES_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let answer = match exchange(socket, &req) {
+        Ok((200, answer)) => answer,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, problem)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&problem);
+            let _ = writeln!(err);
+            return problem_exit(&problem);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(v) = serde_json::from_slice::<RecoveryBundleImported>(&answer) else {
+        let _ = writeln!(err, "nv-stxctl: the import answer does not decode");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&v) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+            }
+            Err(_) => return EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in imported_lines(&v) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    // the verdict decides the exit: 0 only when importable, never on a verdict that is not
+    let failure = std::iter::once(&v.bundle)
+        .chain(&v.members)
+        .find_map(|m| m.verdict.error_code());
+    match (v.importable, failure) {
+        (true, None) => 0,
+        (_, Some(code)) => {
+            let name = code.name().unwrap_or("");
+            let _ = writeln!(err, "nv-stxctl: the bundle is not importable ({name})");
+            remote::code_exit(name)
+        }
+        // an importable flag that the verdicts contradict
+        (false, None) => EXIT_INTERNAL,
+    }
+}
+
 /// Why a key file is refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeyFileError {
@@ -1240,6 +1390,12 @@ pub(crate) fn run_with(
             };
             providers_install(&ask, token_file.as_ref(), *output, socket, ctx, out, err)
         }
+        Cmd::BundlesImport {
+            digest,
+            token_file,
+            output,
+            socket,
+        } => bundles_import(digest, token_file.as_ref(), *output, socket, ctx, out, err),
         Cmd::Show { output, socket } => send(socket, &show_request(), *output, out, err),
         Cmd::Set {
             files,
@@ -2175,6 +2331,173 @@ mod tests {
         let tf = d.join("rec.token");
         write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
         assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::Resume {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// Slice 5: `bundles import <digest>` parses with the recovery socket default; a missing or malformed digest, another
+    /// verb's option, a token in an argument and `--output yaml` are usage errors. It sends the token file's token as
+    /// the bearer of one `POST /v1/recovery/bundles` with `{"staged_artifact_digest": …}` and prints the verdicts as a
+    /// table or JSON, never the token; an importable bundle exits 0. DENY: a bundle that is not importable prints its
+    /// verdicts and exits with the first failing verdict's code's SEAM-20 exit, never 0; a problem goes to stderr with
+    /// its kind's exit and nothing on stdout; a token file others can read is exit 2 before any connection.
+    #[test]
+    fn recovery_bundles_import_posts_the_digest_with_the_token_file_and_exits_by_the_verdict() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let pin = format!("sha256:{}", "cd".repeat(32));
+        assert_eq!(
+            parse(&["recovery", "bundles", "import", &digest]),
+            Ok(Cmd::BundlesImport {
+                digest: digest.clone(),
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "bundles",
+                "import",
+                &digest,
+                "--output",
+                "json",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::BundlesImport {
+                digest: digest.clone(),
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        let upper = digest.to_uppercase();
+        for bad in [
+            &["recovery", "bundles", "import"][..],
+            &["recovery", "bundles", "import", "--output", "json"],
+            &["recovery", "bundles", "import", "sha256:ab"],
+            &["recovery", "bundles", "import", &upper],
+            &[
+                "recovery",
+                "bundles",
+                "import",
+                &digest,
+                "--instance",
+                "cp-023",
+            ],
+            &["recovery", "bundles", "import", &digest, "--output", "yaml"],
+            &[
+                "recovery",
+                "bundles",
+                "import",
+                &digest,
+                "--token-file",
+                "nvx1v_0123456789",
+            ],
+            &["recovery", "bundles", "import", &digest, &pin],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let answer = |importable: bool, verdict: &str| {
+            format!(
+                r#"{{"node_id":"nd_0123456789abcdefghjkmnpqrs","checked_at":"2026-11-12T01:02:03.004Z","bundle":{{"artifact_digest":"{digest}","kind":"profile","name":"recovery-bundle","version":"1.0.1","verdict":"staged"}},"members":[{{"artifact_digest":"{pin}","kind":"provider","name":"nv-stx-cp-019-tikv","version":"","verdict":"{verdict}"}}],"importable":{importable}}}"#
+            )
+        };
+        let token = "nvx1v_YnVuZGxlc2Vzc2lvbnRva2VubWF0ZXJpYWw";
+        let mine: &OwnerCheck = &remote::process_owns;
+        let run = |reply_bytes: Vec<u8>, output: Output, tag: &str| {
+            let d = dir(tag);
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply_bytes]);
+            let cmd = Cmd::BundlesImport {
+                digest: digest.clone(),
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+            let req = server.join().unwrap().remove(0);
+            let _ = std::fs::remove_dir_all(&d);
+            (
+                code,
+                req,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        // ALLOW: importable, both outputs
+        for output in [Output::Table, Output::Json] {
+            let (code, req, printed, e) =
+                run(reply(200, &answer(true, "staged")), output, "bundles");
+            assert_eq!(code, 0, "{e}");
+            assert!(
+                req.starts_with("POST /v1/recovery/bundles HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(
+                req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{req}"
+            );
+            assert!(
+                req.contains("\r\ncontent-type: application/json\r\n"),
+                "{req}"
+            );
+            let sent = req.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(sent, format!(r#"{{"staged_artifact_digest":"{digest}"}}"#));
+            assert!(!printed.contains(token) && !e.contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "node nd_0123456789abcdefghjkmnpqrs checked_at 2026-11-12T01:02:03.004Z\n",
+                        "importable true\n",
+                        &format!("bundle {digest} profile recovery-bundle 1.0.1 staged\n"),
+                        &format!("member {pin} provider nv-stx-cp-019-tikv - staged\n"),
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["importable"], true);
+                    assert_eq!(v["members"][0]["verdict"], "staged");
+                }
+            }
+        }
+        // DENY: not importable: the verdicts are printed, the exit is the first failing code's
+        let (code, _, printed, e) = run(
+            reply(200, &answer(false, "not_staged")),
+            Output::Table,
+            "bundles-no",
+        );
+        assert_eq!(code, remote::code_exit("DEP_DEPENDENCY_MISSING"));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the code did not resolve");
+        assert!(printed.contains("importable false\n"), "{printed}");
+        assert!(printed.contains("- not_staged\n"), "{printed}");
+        assert!(e.contains("DEP_DEPENDENCY_MISSING"), "{e}");
+        // DENY: a problem (the agent's concealed 404 for an unstaged digest) goes to stderr with its kind's exit code,
+        // stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+        let (code, _, printed, e) = run(reply(404, problem), Output::Table, "bundles-404");
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
+        assert!(printed.is_empty(), "{printed}");
+        assert!(e.contains("HTTP 404") && e.contains("not_found"));
+        assert!(!e.contains(token));
+        // DENY: a loose token file
+        let d = dir("bundles-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::BundlesImport {
+            digest: digest.clone(),
             token_file: Some(tf),
             output: Output::Table,
             socket: sock,
