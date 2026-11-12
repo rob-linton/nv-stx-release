@@ -11,6 +11,7 @@
 //! ([`WriteDone::payloads`]), unchanged and uncopied, for the caller to reuse.
 
 use core::future::Future;
+use core::pin::Pin;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{PfError, Representation, StoreScope};
@@ -65,4 +66,28 @@ pub trait DriveIo: Send + Sync + 'static {
     /// open on this node (`PF_POOL_UNAVAILABLE`) or the node has stopped accepting writes after a drive failed
     /// (`PF_POOL_READ_ONLY`; S6.27 R2).
     fn write(&self, pool: DriveId, job: WriteJob) -> impl Future<Output = WriteDone> + Send;
+}
+
+/// A [`DynDriveIo::write_job`] future: [`DriveIo::write`]'s, boxed.
+pub type DriveFuture<'a> = Pin<Box<dyn Future<Output = WriteDone> + Send + 'a>>;
+
+/// [`DriveIo`] made dyn-compatible (its `write` returns `impl Future`), so a striped PUT holds `&dyn DynDriveIo` and
+/// `PutSession` keeps its one store parameter. Every [`DriveIo`] is one.
+pub trait DynDriveIo: Send + Sync {
+    /// [`DriveIo::pools`].
+    fn pool_ids(&self) -> &[DriveId];
+
+    /// [`DriveIo::write`], boxed. As there, the job is enqueued on `pool`'s workers when the future is first polled
+    /// and runs whether or not the future is polled again; its answer waits in the future.
+    fn write_job(&self, pool: DriveId, job: WriteJob) -> DriveFuture<'_>;
+}
+
+impl<T: DriveIo> DynDriveIo for T {
+    fn pool_ids(&self) -> &[DriveId] {
+        DriveIo::pools(self)
+    }
+
+    fn write_job(&self, pool: DriveId, job: WriteJob) -> DriveFuture<'_> {
+        Box::pin(DriveIo::write(self, pool, job))
+    }
 }
