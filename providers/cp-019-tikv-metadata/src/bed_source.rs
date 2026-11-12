@@ -638,7 +638,7 @@ pub async fn seed_credential(
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
-    if let Err(r) = crate::layout::check_in(&mut txn).await {
+    if let Err(r) = crate::layout::check_in_as(&mut txn, bed_layout_want()).await {
         let _ = txn.rollback().await;
         return Err(r.into_md());
     }
@@ -792,6 +792,20 @@ pub async fn seed_bucket_in<T: SeedTxn>(
     Ok(BucketSeedOutcome::Written)
 }
 
+/// BED ONLY (S6.28 step 2): the layout the seed tools record on an empty store. They write no ObjectHead row, so they
+/// seed either served layout; an empty store gets layout 4 (heads in their object group) only when
+/// `NVSTX_BED_MD_HEAD_IN_GROUP=1`, so the bed's storage can then start with `object_meta_head_in_group = true`.
+fn bed_layout_want() -> crate::layout::Want {
+    let grouped = std::env::var("NVSTX_BED_MD_HEAD_IN_GROUP").is_ok_and(|v| v == "1");
+    crate::layout::Want::Any {
+        fresh: if grouped {
+            crate::head_place::Placement::HEADS_GROUPED
+        } else {
+            crate::head_place::Placement::PLAIN
+        },
+    }
+}
+
 /// Writes one bed bucket in one TiKV transaction (bed tooling only, like [`seed_credential`]).
 ///
 /// # Errors
@@ -806,7 +820,7 @@ pub async fn seed_bucket(
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
-    if let Err(r) = crate::layout::check_in(&mut txn).await {
+    if let Err(r) = crate::layout::check_in_as(&mut txn, bed_layout_want()).await {
         let _ = txn.rollback().await;
         return Err(r.into_md());
     }

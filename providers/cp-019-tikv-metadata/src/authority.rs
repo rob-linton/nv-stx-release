@@ -1260,7 +1260,7 @@ pub struct TikvPolicySnapshot {
 }
 
 enum SnapSrc {
-    Tikv(Box<tikv_client::Snapshot>),
+    Tikv(Box<crate::head_place::PlacedSnap>),
     // built only by storage's held GET (exec_reads)
     Leased {
         values: std::sync::Arc<crate::read_lease::LeasedValues>,
@@ -1453,7 +1453,7 @@ impl TikvAuthority {
         Ok((
             version,
             TikvPolicySnapshot {
-                src: SnapSrc::Tikv(Box::new(self.client.snapshot(ts, Self::snapshot_options()))),
+                src: SnapSrc::Tikv(Box::new(self.placed_snapshot(ts, Self::snapshot_options()))),
                 _active: active,
                 fresh_ts: fresh.then_some(version),
             },
@@ -1671,6 +1671,9 @@ pub struct TikvAuthority {
     /// SEAM-06 §3.15 / nv-stx's SEAM-03 ruling (b) condition 3: the node whose TimeFrontier writes this authority
     /// certifies, set once from the hosting service's verified identity; `None` refuses every frontier write.
     time_writer: Option<[u8; 16]>,
+    /// S6.28 step 2: whether ObjectHead rows are stored in their object group (metadata layout 4), set from the
+    /// recorded layout by [`TikvAuthority::check_metadata_layout`] before anything is served; layout 3 until then.
+    heads_grouped: std::sync::atomic::AtomicBool,
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -2072,7 +2075,34 @@ impl TikvAuthority {
             lease_wait: crate::read_lease::WRITER_WAIT,
             gc: None,
             time_writer: None,
+            heads_grouped: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// S6.28 step 2: where this authority stores ObjectHead rows.
+    #[must_use]
+    pub fn placement(&self) -> crate::head_place::Placement {
+        if self.heads_grouped.load(Ordering::Acquire) {
+            crate::head_place::Placement::HEADS_GROUPED
+        } else {
+            crate::head_place::Placement::PLAIN
+        }
+    }
+
+    /// A snapshot at `ts` that reads through this authority's head placement (S6.28 step 2).
+    pub(crate) fn placed_snapshot(
+        &self,
+        ts: tikv_client::Timestamp,
+        opts: TransactionOptions,
+    ) -> crate::head_place::PlacedSnap {
+        crate::head_place::PlacedSnap::new(self.client.snapshot(ts, opts), self.placement())
+    }
+
+    /// S6.28 step 2: stores ObjectHead rows by `place` from now on. Storage sets it once, from the recorded layout,
+    /// before it serves ([`TikvAuthority::check_metadata_layout`]); the real-TiKV scenarios set it per namespace.
+    pub fn set_placement(&self, place: crate::head_place::Placement) {
+        self.heads_grouped
+            .store(place.heads_grouped(), Ordering::Release);
     }
 
     /// SEAM-06 §3.15 (nv-stx's SEAM-03 ruling (b) condition 3): this authority certifies TimeFrontier writes as
@@ -2330,7 +2360,7 @@ impl TikvAuthority {
 
 /// A §3.7a `GuardedTxn` on one pessimistic TiKV transaction under one scope (INV-MD-04).
 pub struct TikvTxn<'a> {
-    txn: Transaction,
+    txn: crate::head_place::PlacedTxn,
     scope: MetadataScope,
     /// S6.25 (F) D3 (SEAM-03 INV-MD-02): the scope purpose's family gate, asked before every typed get, range read,
     /// put and delete and before the marker; it restricts only the two outbox-grant purposes.
@@ -2484,7 +2514,8 @@ impl MetadataAuthority for TikvAuthority {
             a.started(txn.start_timestamp().version());
         }
         Ok(TikvTxn {
-            txn,
+            // S6.28 step 2: every request of this transaction goes through the deployment's head placement
+            txn: crate::head_place::PlacedTxn::new(txn, self.placement()),
             scope: scope.clone(),
             gate,
             buf: WriteBuffer::new(&opts),
@@ -2513,7 +2544,7 @@ impl MetadataAuthority for TikvAuthority {
         refuse_grant_scope(scope)?;
         let (t, n) = owner(scope)?;
         let (ts, _active) = self.gc_tso().await?;
-        let mut snap = self.client.snapshot(ts, Self::txn_options(true));
+        let mut snap = self.placed_snapshot(ts, Self::txn_options(true));
         let head_key = ObjectHeadKey {
             bucket: sel.bucket,
             key: sel.key.clone(),
@@ -2728,7 +2759,7 @@ impl TikvTxn<'_> {
             let (owner, ts) = (self.owner, self.txn.start_timestamp());
             async move {
                 let t = Instant::now();
-                let mut s = owner.client.snapshot(ts, TikvAuthority::snapshot_options());
+                let mut s = owner.placed_snapshot(ts, TikvAuthority::snapshot_options());
                 let got = s.batch_get(read).await.map(|pairs| {
                     pairs
                         .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))

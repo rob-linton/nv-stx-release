@@ -122,6 +122,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): ObjectHead rows stored in their object group (metadata layout
+    /// 4) instead of the head family (layout 3). OFF when absent. It picks the layout an empty store records at this
+    /// start; a store of the other layout refuses the start (never converted). CP-019 builds only.
+    #[cfg(feature = "provider-cp-019")]
+    #[serde(default)]
+    object_meta_head_in_group: bool,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -226,6 +232,11 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// the unpublished ones before serving.
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
+
+/// The key of S6.28 step 2 (region locality): each ObjectHead row is stored in its object's group, so a PUT's permit
+/// view (head and NoWriterLock key) and its publication's head write share the object's key range. Default off.
+#[cfg(feature = "provider-cp-019")]
+pub(crate) const OBJECT_META_HEAD_IN_GROUP_KEY: &str = "object_meta_head_in_group";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -1060,6 +1071,10 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.28 step 2 ([`OBJECT_META_HEAD_IN_GROUP_KEY`]): the metadata layout this start asks for, 4 when on; off by
+    /// default.
+    #[cfg(feature = "provider-cp-019")]
+    pub(crate) object_meta_head_in_group: bool,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1593,6 +1608,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "provider-cp-019")]
+        object_meta_head_in_group: v.object_meta_head_in_group,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]

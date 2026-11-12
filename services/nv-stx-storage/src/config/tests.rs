@@ -1362,6 +1362,22 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     );
 }
 
+/// S6.28 step 2: `object_meta_head_in_group` is off when absent (metadata layout 3), and `true` turns it on (layout 4,
+/// heads in their object group).
+#[cfg(feature = "provider-cp-019")]
+#[test]
+fn the_head_in_group_key_is_off_by_default_and_true_turns_it_on() {
+    let absent = parse_t(&file(values("head-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_head_in_group);
+    let mut on = values("head-on");
+    on[OBJECT_META_HEAD_IN_GROUP_KEY] = json!(true);
+    assert!(
+        parse_t(&file(on, ROLE))
+            .expect("valid")
+            .object_meta_head_in_group
+    );
+}
+
 /// S6.20 E3b-3: `one_sync_audit_reserve_events` defaults to 65,536 (256 × MAX_OUTBOX_READ), takes 1..=2^24, and
 /// refuses 0 and 2^24 + 1 (never clamped). PRESERVE: a valid value reaches the validated config.
 #[cfg(feature = "bed-config-source")]
