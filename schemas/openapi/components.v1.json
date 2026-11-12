@@ -1312,6 +1312,49 @@
           "readiness": { "type": "object", "description": "The GET /v1/readiness body, re-evaluated after the resume" }
         }
       },
+      "RecoveryBundleImport": {
+        "type": "object",
+        "description": "The bundle to verify: a digest the §3.14.2 uploads staged (a profile, or any other artifact alone).",
+        "additionalProperties": false,
+        "required": ["staged_artifact_digest"],
+        "properties": {
+          "staged_artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      },
+      "RecoveryBundleVerdict": {
+        "type": "object",
+        "description": "One artifact of a bundle. kind, name and version are the staged record's, or the pin's when nothing is staged at the digest.",
+        "additionalProperties": false,
+        "required": ["artifact_digest", "kind", "name", "version", "verdict"],
+        "properties": {
+          "artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "kind": { "type": "string" },
+          "name": { "type": "string" },
+          "version": { "type": "string", "description": "empty when nothing is staged at the digest" },
+          "verdict": {
+            "type": "string",
+            "enum": ["staged", "not_staged", "dev_only_ineligible", "untrusted", "manifest_unreadable", "pin_mismatch"],
+            "description": "staged: served, eligible at the node's mode and epoch now, its kept manifest matching its digest and (when signed) a signer the trust policy in force still admits for its kind, unrevoked; otherwise the first check that failed"
+          }
+        }
+      },
+      "RecoveryBundleImported": {
+        "type": "object",
+        "description": "Written after the verdict's audit record is durable. Nothing is installed, activated, staged or removed.",
+        "additionalProperties": false,
+        "required": ["node_id", "checked_at", "bundle", "members", "importable"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "checked_at": { "type": "string", "format": "date-time" },
+          "bundle": { "$ref": "#/components/schemas/RecoveryBundleVerdict" },
+          "members": {
+            "type": "array",
+            "description": "a profile's pins, in manifest order; empty for any other kind",
+            "items": { "$ref": "#/components/schemas/RecoveryBundleVerdict" }
+          },
+          "importable": { "type": "boolean", "description": "true exactly when the bundle and every member are staged" }
+        }
+      },
       "RecoveryEvidence": {
         "type": "object",
         "description": "Each section is {available: true, value} when its source was read, else {available: false, reason}; never empty or missing, and the route answers 200 when some sources fail. No section carries key bytes, a token, a nonce, a seal or a file path.",

@@ -1512,6 +1512,40 @@ impl PackageHost {
         Ok(rec.clone())
     }
 
+    /// The served `0x8030` record of `digest` whatever its eligibility, with whether it is eligible under the node's
+    /// mode now (ruling R2): for the recovery import's re-verification (`crate::recovery::bundles`), which names the
+    /// record it finds ineligible. Anything that installs reads [`Self::staged_record`] instead.
+    pub(crate) fn served_record(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<(StagedArtifactRecord, bool)> {
+        let inner = self.lock();
+        let rec = inner.staged.get(&digest.0)?;
+        Some((
+            rec.clone(),
+            eligible(rec.mode, rec.development_epoch, self.mode_now()),
+        ))
+    }
+
+    /// The `dependencies[]` of the staged `digest`'s kept manifest ([`staged_manifest::read`]: its bytes re-checked
+    /// against the digest, so they are the bytes the verifier admitted); `None` when the manifest is missing, does not
+    /// hash to the digest, or its `dependencies` (absent: none) do not parse. A `profile`'s pins (SEAM-19 #1613).
+    pub(crate) fn kept_dependencies(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<Vec<nv_stx_package::manifest::Dependency>> {
+        /// Only the member this reader needs: the verifier already checked the whole manifest at staging.
+        #[derive(serde::Deserialize)]
+        struct Pins {
+            #[serde(default)]
+            dependencies: Vec<nv_stx_package::manifest::Dependency>,
+        }
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        serde_json::from_slice::<Pins>(&bytes)
+            .ok()
+            .map(|p| p.dependencies)
+    }
+
     /// `core update` (WP-D1-03; `crate::upgrade::start`): plans the upgrade to the staged core `digest`, journals its
     /// `0x8041` record, and only when every check passes queues the updater's request in `queue` naming that record.
     /// Plan and start are one call, so the one record is `started` (never a separate `planned`), and it is journalled
