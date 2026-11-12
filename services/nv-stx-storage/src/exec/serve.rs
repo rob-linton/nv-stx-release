@@ -4603,14 +4603,15 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
         // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
         // namespace is noted so CP-017's consumer reads it
         reclaim.note(ctx, cap);
-        // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox event (its gc.handoff, in the object's
-        // partition) counts in the namespace's T1 reserve now, not at the next reload (one at most: a DELETE
-        // without a root wrote none and is overcounted, the safe direction)
-        sealer.committed(
-            ctx,
-            bucket,
-            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key),
-        );
+        // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox events, all in the object's partition, count in
+        // the namespace's T1 reserve now, not at the next reload. The upper bound is counted: its gc.handoff, the
+        // built-in index's object.version-deleted (S4.2 (h)) and one io.object.withdrawn per given-up PUT it withdraws
+        // (S6.23 D2-2). A DELETE without a root, or a withdrawal already settled, wrote fewer: an overcount, the safe
+        // direction (nv-stx6's finding of 11 November 2026: counting one undercounted an indexed DELETE)
+        let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
+        for _ in 0..1 + usize::from(req.removed_event_id.is_some()) + req.withdraw.len() {
+            sealer.committed(ctx, bucket, partition);
+        }
     }
     done
 }
