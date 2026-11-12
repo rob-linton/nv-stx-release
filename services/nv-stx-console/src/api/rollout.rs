@@ -27,9 +27,16 @@
 //!   `installing` → `active`, `failed` or `waiting`, through the card's `S/upgrades` routes ([`upgrade`]). Its job is
 //!   `completed` only when the card is `active`, which only the reconnected card's loaded digest gives.
 //!
-//! Owed (later slices): install and activation (task 5), retry with a new `attempt`, pause, resume, cancel, several
-//! cards per job, the `con.*` audit records of each move (the console's SEAM-18 C1 path).
+//! - **Plugin installation** (WP-D1-02 task 5; SEAM-23 §3.18.1 `JobAction::Install`, `Update`, `SetState`): an
+//!   `install` or `update` job stages the release exactly as above, then goes on `staged` → `installing` → `active`,
+//!   `failed` or `waiting` through the card's `S/plugin-installations` route and its operation ([`install`]); a
+//!   `set_state` job delivers nothing and goes `desired` → `installing` directly. `active` comes only from the card's
+//!   own operation record; an accepted call is never activation (PDE §4 L91).
+//!
+//! Owed (later slices): retry with a new `attempt`, pause, resume, cancel, several cards per job, the `con.*` audit
+//! records of each move (the console's SEAM-18 C1 path).
 
+pub(crate) mod install;
 pub(crate) mod upgrade;
 
 use std::fs::File;
@@ -112,24 +119,30 @@ impl RolloutState {
         matches!(self, Self::Staged | Self::Failed | Self::Cancelled)
     }
 
-    /// Terminal for a job of `action`: a `core_upgrade` card is done only at `active`, `failed` or `cancelled`
-    /// (`staged` is a step on its way, SEAM-23 §3.18.2).
+    /// Terminal for a job of `action`: a `core_upgrade`, `install`, `update` or `set_state` card is done only at
+    /// `active`, `failed` or `cancelled` (`staged` is a step on its way, SEAM-23 §3.18.2).
     pub(crate) fn is_done_for(self, action: &str) -> bool {
-        if action == upgrade::ACTION {
+        if activates(action) {
             matches!(self, Self::Active | Self::Failed | Self::Cancelled)
         } else {
             self.is_done()
         }
     }
 
-    /// The terminal success of a job of `action` (§3.18.1): `staged` for `stage`, `active` for `core_upgrade`.
+    /// The terminal success of a job of `action` (§3.18.1): `staged` for `stage`, `active` for the others.
     pub(crate) fn success_for(action: &str) -> Self {
-        if action == upgrade::ACTION {
+        if activates(action) {
             Self::Active
         } else {
             Self::Staged
         }
     }
+}
+
+/// Whether a job of `action` goes on past `staged` to `installing` and `active`: `core_upgrade` and the
+/// plugin-installation actions.
+pub(crate) fn activates(action: &str) -> bool {
+    action == upgrade::ACTION || install::is_action(action)
 }
 
 /// SEAM-23 §3.18.2 `WaitReason`.
@@ -221,9 +234,30 @@ const CORE_EDGES: [(RolloutState, RolloutState); 6] = {
     ]
 };
 
-/// Whether a rollout of a job of `action` may move `from` → `to`: [`is_edge`], plus [`CORE_EDGES`] for `core_upgrade`.
+/// The §3.18.2 edges a plugin-installation job (`install`, `update`, `set_state`; WP-D1-02 task 5) adds: the card's
+/// installation call starts after staging (`staged` → `installing`) or, for `set_state`, which delivers nothing, from
+/// `desired` or a cleared wait (`desired` → `installing`, the docs PR owes its row; `waiting` → `installing`); the
+/// channel drops (`installing` → `waiting`, reconciled by the card's operation); only the card's operation or its
+/// refusal ends it (`installing` → `active` or `failed`). The revalidation before the card's call refuses from
+/// `installing`. `installing` → `cancelled` is never one.
+const PLUGIN_EDGES: [(RolloutState, RolloutState); 6] = {
+    use RolloutState::{Active, Desired, Failed, Installing, Staged, Waiting};
+    [
+        (Staged, Installing),
+        (Desired, Installing),
+        (Waiting, Installing),
+        (Installing, Waiting),
+        (Installing, Active),
+        (Installing, Failed),
+    ]
+};
+
+/// Whether a rollout of a job of `action` may move `from` → `to`: [`is_edge`], plus [`CORE_EDGES`] for `core_upgrade`
+/// and [`PLUGIN_EDGES`] for the plugin-installation actions.
 pub(crate) fn is_edge_for(action: &str, from: RolloutState, to: RolloutState) -> bool {
-    is_edge(from, to) || (action == upgrade::ACTION && CORE_EDGES.contains(&(from, to)))
+    is_edge(from, to)
+        || (action == upgrade::ACTION && CORE_EDGES.contains(&(from, to)))
+        || (install::is_action(action) && PLUGIN_EDGES.contains(&(from, to)))
 }
 
 /// The channel group of an artifact kind's uploads (SEAM-17 §3.14 `ByArtifactKind`, as the card checks it): `core` is
@@ -276,7 +310,8 @@ pub(crate) async fn run(console: Arc<Console>) {
     }
 }
 
-/// One pass: every rollout of a `stage` or `core_upgrade` job that is not terminal, one card after another.
+/// One pass: every rollout of a `stage`, `core_upgrade`, `install`, `update` or `set_state` job that is not terminal,
+/// one card after another.
 pub(crate) async fn step(c: &Arc<Console>, link: &dyn CardLink) {
     let work = c
         .store
@@ -286,7 +321,7 @@ pub(crate) async fn step(c: &Arc<Console>, link: &dyn CardLink) {
                 .filter_map(|r| {
                     let job = e.jobs.iter().find(|j| {
                         j.id == r.job
-                            && (j.action == "stage" || j.action == upgrade::ACTION)
+                            && (j.action == "stage" || activates(&j.action))
                             && matches!(j.state.as_str(), "created" | "running")
                     })?;
                     let s = RolloutState::from_name(&r.state)?;
@@ -297,6 +332,17 @@ pub(crate) async fn step(c: &Arc<Console>, link: &dyn CardLink) {
         .unwrap_or_default();
     for (dj, node) in work {
         drive(c, link, &dj, &node).await;
+    }
+    // WP-D1-02 task 8: each running profile deployment starts its next step's job once the last one completed (a
+    // step's create re-hashes its artifact, so off the runtime's threads)
+    let c2 = Arc::clone(c);
+    if tokio::task::spawn_blocking(move || super::profile::advance(&c2))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "console: the profile deployment pass ended abnormally; the next pass retries"
+        );
     }
 }
 
@@ -415,6 +461,13 @@ struct Move {
     loaded_digest: Option<String>,
     /// `Some(t)` records the disconnect at `t`, `Some(None)` clears it.
     disconnected: Option<Option<u64>>,
+    /// The card's installation (`in_…`) and its operation (`op_…`).
+    installation_id: Option<String>,
+    operation_id: Option<String>,
+    /// The installation generation the card reported active.
+    effective_generation: Option<u64>,
+    /// The warning codes of the card's installation answer.
+    warnings: Option<Vec<String>>,
 }
 
 /// The job state its rollouts give (§3.18.4): `completed` when every card reached the action's terminal success
@@ -446,10 +499,10 @@ fn transition(c: &Console, dj: &str, node: &str, to: RolloutState, mv: Move) -> 
             .find(|r| r.job == dj && r.node_id == node)
             .ok_or(())?;
         let from = RolloutState::from_name(&r.state).ok_or(())?;
-        let core = job.action == upgrade::ACTION;
         let progress = from == to
             && (to == RolloutState::Downloading
-                || (core && matches!(to, RolloutState::Installing | RolloutState::Waiting)));
+                || (activates(&job.action)
+                    && matches!(to, RolloutState::Installing | RolloutState::Waiting)));
         if !progress && !is_edge_for(&job.action, from, to) {
             return Err(());
         }
@@ -472,6 +525,13 @@ fn transition(c: &Console, dj: &str, node: &str, to: RolloutState, mv: Move) -> 
             upgrade_started: mv.upgrade_started.unwrap_or(r.upgrade_started),
             loaded_digest: mv.loaded_digest.clone().or_else(|| r.loaded_digest.clone()),
             disconnected_unix_ms: mv.disconnected.unwrap_or(r.disconnected_unix_ms),
+            installation_id: mv
+                .installation_id
+                .clone()
+                .or_else(|| r.installation_id.clone()),
+            operation_id: mv.operation_id.clone().or_else(|| r.operation_id.clone()),
+            effective_generation: mv.effective_generation.or(r.effective_generation),
+            warnings: mv.warnings.clone().unwrap_or_else(|| r.warnings.clone()),
         };
         let mut recs = vec![Rec::Rollout(next)];
         let states = e
@@ -542,6 +602,16 @@ async fn drive(c: &Arc<Console>, link: &dyn CardLink, dj: &str, node: &str) {
             return upgrade::drive(c, link, &s, node, state).await;
         }
     }
+    if install::is_action(&s.job.action) {
+        // after the card staged the release (set_state delivers nothing), the job's work is the card's installation
+        // call (WP-D1-02 task 5)
+        if !install::stages(&s.job.action)
+            || s.rollout.staged_unix_ms.is_some()
+            || state == RolloutState::Staged
+        {
+            return install::drive(c, link, &s, node, state).await;
+        }
+    }
     match state {
         RolloutState::Desired | RolloutState::Waiting => {
             let reason = s
@@ -579,12 +649,17 @@ async fn drive(c: &Arc<Console>, link: &dyn CardLink, dj: &str, node: &str) {
         }
         _ => {}
     }
-    // a core the card staged in this pass goes on to its upgrade in the same pass
-    if s.job.action == upgrade::ACTION
+    // a core (or a release to install) the card staged in this pass goes on to its upgrade (installation) in the same
+    // pass
+    if activates(&s.job.action)
         && let Some(after) = snapshot(c, dj, node)
         && after.rollout.state == RolloutState::Staged.name()
     {
-        upgrade::drive(c, link, &after, node, RolloutState::Staged).await;
+        if s.job.action == upgrade::ACTION {
+            upgrade::drive(c, link, &after, node, RolloutState::Staged).await;
+        } else {
+            install::drive(c, link, &after, node, RolloutState::Staged).await;
+        }
     }
 }
 
@@ -689,6 +764,7 @@ async fn download(c: &Arc<Console>, link: &dyn CardLink, s: &Snapshot, node: &st
         path,
         group,
         operation_key: step,
+        expected_revision: None,
         headers,
         body,
     };
@@ -884,6 +960,7 @@ async fn settle(
                     path: format!("{UPLOADS_PATH}/{id}"),
                     group: group_of(&job.artifact_kind),
                     operation_key: Some(key(&job.id, node, s.rollout.attempt.max(1), "delete")),
+                    expected_revision: None,
                     headers: Vec::new(),
                     body: Vec::new(),
                 };
@@ -923,6 +1000,7 @@ async fn verify(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, id: 
             path: format!("{UPLOADS_PATH}/{id}"),
             group: group_of(&job.artifact_kind),
             operation_key: None,
+            expected_revision: None,
             headers: Vec::new(),
             body: Vec::new(),
         };

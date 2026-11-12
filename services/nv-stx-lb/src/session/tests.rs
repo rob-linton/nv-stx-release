@@ -833,6 +833,13 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::TRANSPORT_LOCAL_OWNED)
             .with(Feature::PERMIT_SHA256)
             .with(Feature::META_POLICY_STATE)
+            // S4.6 slice 3b: bit 21, so a versions-mode ListObjects can go out on a storage that offers it too
+            .with(Feature::META_LIST_VERSIONS)
+            // S4.6 slice 3c: bit 22, so a DELETE naming a version goes out only to a storage that offers it too
+            .with(Feature::EXEC_DELETE_VERSION)
+            // S4.6 Object Lock slice 2: bit 23, so a lock-enabled create or ops 8/9 go out only to a storage
+            // offering it too
+            .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)
@@ -916,7 +923,7 @@ pub(crate) fn with_exec_streams<T>(
 
 /// A structurally valid META `LookupCredential` envelope (SEAM-08 §3.28) around the SEAM-03 golden request body, built
 /// here with nv-stx-rpc's prost mirror (not the lb's META client), for the stream-level tests.
-fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
+pub(crate) fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
     let body = crate::meta::tests::md_golden("lookup-credential");
     let mut request_id = [0x44; 16];
     request_id[15] = request_last;
@@ -2273,4 +2280,135 @@ fn a_released_buffer_reads_all_zero_through_the_pool_before_reuse() {
         "the same buffer, handed out empty"
     );
     assert!(again.capacity() >= POOL_BUF);
+}
+
+/// The second lb on one storage (bed, 13 November 2026: storage logged 40 sessions ready, then its session limit, and
+/// the second lb died at "start (exec pool)" with "storage session ended", why "send"). Storage here is
+/// [`acceptor::spawn_limited`], storage's limit of 40 with a further connection closed at once. Both lbs are this
+/// test's one bed identity starting twice, which storage does not tell apart: the limit counts sessions, not lbs.
+#[cfg(feature = "provider-cp-021")]
+mod session_share {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::acceptor::{LimitReport, spawn_limited};
+    use super::*;
+    use crate::config::{META_SESSIONS, STORAGE_MAX_SESSIONS, exec_sessions_for};
+
+    /// One lb's start sessions, held: the first, the exec pool and the META-only ones.
+    type Started = (Ready, Vec<(usize, Ready)>, Vec<(usize, Ready)>);
+
+    /// One lb's start at `share` on the case's one target, in `start_client`'s order: the first session, then
+    /// [`establish_pool`] with the configured pool (`exec_sessions_for`) and main's META rule.
+    async fn start(c: &Case, share: u32) -> Result<Started, StartError> {
+        let p = params(20_000);
+        let exec = exec_sessions_for(share).expect("harness: a share 1-7");
+        let meta = if exec > 1 { META_SESSIONS } else { 0 };
+        let first = establish(&c.me, &c.inputs, &p)
+            .await
+            .map_err(|e| c.inputs.first_refused(share, e))?;
+        let (more, meta_only) = establish_pool(
+            &c.me,
+            std::slice::from_ref(&c.inputs),
+            &p,
+            exec,
+            meta,
+            share,
+        )
+        .await?;
+        Ok((first, more, meta_only))
+    }
+
+    fn held((_, more, meta_only): &Started) -> usize {
+        1 + more.len() + meta_only.len()
+    }
+
+    /// Runs `lbs` starts one after another against one storage of `limit` sessions, each holding its sessions.
+    fn run(tag: &str, limit: u32, lbs: &[u32]) -> (Vec<Result<Started, StartError>>, LimitReport) {
+        let (c, storage) = case(tag);
+        let stop = Arc::new(AtomicBool::new(false));
+        let h = spawn_limited(&c.inputs.path, storage, limit as usize, stop.clone());
+        let out = rt().block_on(async {
+            let mut out = Vec::new();
+            for &share in lbs {
+                out.push(start(&c, share).await);
+            }
+            out
+        });
+        stop.store(true, Ordering::Release);
+        (out, h.join().expect("harness: the acceptor thread"))
+    }
+
+    #[test]
+    fn deny_a_second_lb_at_the_default_share_is_refused_by_name_when_storage_is_full() {
+        // DENY: the first lb at the default share holds 36 of storage's 40; the second forms 4 more, then storage
+        // closes the next connection at once. The start ends with a named error: target 0, the 4 opened, the share,
+        // a suspected session limit, and today's exit code (75)
+        let (out, r) = run("share-deny", STORAGE_MAX_SESSIONS, &[1, 1]);
+        let mut out = out.into_iter();
+        let a = out
+            .next()
+            .expect("lb a")
+            .expect("lb a forms its whole pool");
+        assert_eq!(held(&a), 36, "32 exec + 4 META-only");
+        let e = match out.next().expect("lb b") {
+            Ok(b) => panic!("lb b formed {} sessions past storage's limit", held(&b)),
+            Err(e) => e,
+        };
+        assert_eq!(e.phase, "start (exec pool)", "{e:?}");
+        assert_eq!((e.target, e.opened, e.lbs_per_storage), (0, 4, 1), "{e:?}");
+        assert!(e.socket.ends_with("run/storage/rpc.sock"), "{e:?}");
+        assert!(e.session_limit_suspected(), "{e:?}");
+        assert!(
+            matches!(e.error, SessionError::Closed | SessionError::Transport(_)),
+            "storage's close, no SESSION_ERROR: {e:?}"
+        );
+        assert_eq!(e.exit_code(), EXIT_TEMPFAIL);
+        assert!(
+            SESSION_LIMIT_HINT.contains("lbs_per_storage")
+                && SESSION_LIMIT_HINT.contains("(40)")
+                && SESSION_LIMIT_HINT.contains("may be"),
+            "{SESSION_LIMIT_HINT}"
+        );
+        // the oracle, storage's side: 40 sessions ready, at least the next connection closed unserved
+        assert_eq!(r.ready, 40, "{r:?}");
+        assert!(r.refused >= 1, "{r:?}");
+        // PRESERVE: a start that failed another way (no connection, no answer, a local failure) is not called a
+        // session limit, and keeps its own exit code
+        for (error, code) in [
+            (SessionError::Connect, EXIT_TEMPFAIL),
+            (SessionError::Timeout, EXIT_TEMPFAIL),
+            (SessionError::Local("entropy"), EXIT_SOFTWARE),
+        ] {
+            let other = StartError {
+                error: error.clone(),
+                ..e.clone()
+            };
+            assert!(!other.session_limit_suspected(), "{error:?}");
+            assert_eq!(other.exit_code(), code, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn allow_two_lbs_at_share_two_both_form_every_session_on_one_storage() {
+        // ALLOW: at lbs_per_storage 2 each lb holds 15 exec + 4 META-only = 19, so both form their whole pool and
+        // storage holds 38 of its 40, one slot left for a re-established session
+        let (out, r) = run("share-allow", STORAGE_MAX_SESSIONS, &[2, 2]);
+        for (lb, s) in out.iter().enumerate() {
+            let s = s.as_ref().unwrap_or_else(|e| panic!("lb {lb}: {e:?}"));
+            assert_eq!(held(s), 19, "lb {lb}");
+            assert_eq!(
+                (s.1.len(), s.2.len()),
+                (14, 4),
+                "lb {lb}: the pool beside the first, and META"
+            );
+        }
+        assert_eq!(
+            r,
+            LimitReport {
+                ready: 38,
+                refused: 0
+            }
+        );
+    }
 }

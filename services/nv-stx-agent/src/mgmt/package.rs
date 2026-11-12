@@ -75,7 +75,7 @@ use nv_stx_config::upload_progress::{self as progress, ProgressState, UploadProg
 use nv_stx_errors::{ErrorCode, auz, dep, err, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_mgmt_api::operation::{OperationRecord, OperationState};
+use nv_stx_mgmt_api::operation::{OperationKind, OperationRecord, OperationState};
 use nv_stx_mgmt_api::package::{
     ByteRange, CHUNK_SHA256_HEADER, DEFAULT_EXPIRES_IN_S, MAX_EXPIRES_IN_S, MAX_TOTAL_SIZE,
     ReleaseIdentity, UPLOADS_PATH, UploadFailure, UploadReservation, UploadSession, UploadState,
@@ -98,7 +98,7 @@ use crate::lifecycle::facts::platform_release_abis;
 use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
-use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
+use super::local::{ClaimHost, Headers, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
 use super::operations::{self as ops, OperationStore};
 use super::session::{Answer, Head, read_body};
 use super::trust_record::{JournalTrust, fold_trust};
@@ -246,6 +246,11 @@ pub(crate) struct PackageHost {
     /// S1.7 PR-2 (`super::installations`): where an installation queues its helper requests and reads their results
     /// (`HELPER_QUEUE_DIR`, `HELPER_RESULTS_DIR`; a test's own directories), and how long it waits for one result.
     helper: (PathBuf, PathBuf, std::time::Duration),
+    /// S2.2 task 5d-b-1 (`super::installations`): the provider supervisors the run set drives, reconciled after every
+    /// `0x8032` append. Unset (a test's store): no supervisor is started or stopped. Their statuses are also which
+    /// provider process has a session up from which admitted release (S2.2 task 5d-a); unset (a test's store, or
+    /// before they start), no provider process is known to run.
+    providers: std::sync::OnceLock<Arc<super::providers::ProviderSet>>,
     inner: Mutex<Inner>,
 }
 
@@ -300,6 +305,22 @@ impl std::fmt::Debug for PackageHost {
             .field("uploads", &self.uploads)
             .finish_non_exhaustive()
     }
+}
+
+/// The bytes reserved against the staging budget and how many sessions hold them: the sum of `total_size` over the
+/// open and completing sessions. The ONE computation the reserve check enforces and `GET
+/// /v1/system/nodes/{node_id}/reservations` reports (SEAM-17 owner ruling G1-R2), so the two never disagree.
+fn reserved_against_budget(inner: &Inner) -> (u64, usize) {
+    inner
+        .sessions
+        .values()
+        .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
+        .fold((0u64, 0usize), |(bytes, n), u| {
+            (
+                bytes.saturating_add(u.reservation.total_size),
+                n.saturating_add(1),
+            )
+        })
 }
 
 #[derive(Default)]
@@ -380,18 +401,26 @@ pub(crate) struct CoreUpdateStarted {
 
 /// What [`PackageHost::core_upgrade`] is asked for.
 enum CoreAsk<'a> {
-    /// The local `core update` verb (#1473): a fresh upgrade, planned and started at once.
+    /// The local `core update` verb (#1473): a fresh upgrade, planned and started at once, journalled `started` (one
+    /// `0x8041` record, no `planned` one) with node-root `(gid, pid)`'s `dep.upgrade.started` record (action 79).
     Local {
         digest: &'a ArtifactDigest,
         queue: &'a Path,
+        root: (u32, u32),
     },
-    /// `POST /v1/system/upgrades`: a plan for these expected values, journalled `planned`, nothing queued.
+    /// `POST /v1/system/upgrades`: a plan for these expected values, journalled `planned` with `by`'s
+    /// `dep.upgrade.planned` record, nothing queued.
     Plan {
         digest: &'a ArtifactDigest,
         expect: crate::upgrade::start::Planned,
+        by: &'a super::upgrade_audit::UpgradeActor,
     },
-    /// `POST /v1/system/upgrades/{id}/start`.
-    Start { id: OperationId, queue: &'a Path },
+    /// `POST /v1/system/upgrades/{id}/start`: journalled `started` with `by`'s `dep.upgrade.started` record.
+    Start {
+        id: OperationId,
+        queue: &'a Path,
+        by: &'a super::upgrade_audit::UpgradeActor,
+    },
 }
 
 /// Why no core update was queued.
@@ -404,6 +433,34 @@ pub(crate) enum CoreUpdateRefusal {
         code: ErrorCode,
         upgrade_id: OperationId,
     },
+}
+
+/// The seq of an upgrade batch's `0x8041` record, its first frame, from the batch's `last` seq (what `append_batch`
+/// returns) and its `frames`: one batch's frames take consecutive seqs (SEAM-19 §3.20). The updater's request and the
+/// local verb's reply name this record (`CoreUpdateRequest::journal_seq`, "the `0x8041` `Started` record"), never the
+/// audit frame that closes the batch.
+fn record_seq(last: u64, frames: usize) -> u64 {
+    last.saturating_sub(u64::try_from(frames.saturating_sub(1)).unwrap_or(u64::MAX))
+}
+
+/// The refusal of a `0x8041` batch the journal did not take. An audited batch (a route's plan or start, or the local
+/// verb's start) refused at the audit share's floor is `TEL_AUDIT_RESERVE_FULL`, as every audited mutation's; an I/O
+/// error is `ERR_OUTCOME_UNKNOWN`; anything else stays `ERR_PERSISTENCE_FAILED`, #1473's answer.
+fn upgrade_persist_refusal(
+    e: &crate::journal::store::PersistError,
+    audited: bool,
+) -> CoreUpdateRefusal {
+    use crate::journal::store::PersistError;
+    // SEAM-18 INV-TEL-02: the tier is checked before any side effect; the mutation is refused, never done unaudited
+    if audited && matches!(e, PersistError::AuditReserveFull) {
+        return CoreUpdateRefusal::Code(e.code(PersistPhase::Append));
+    }
+    // SEAM-20 INV-ERR-13: a failed write or sync may have left the batch durable, so the answer is unknown, never a
+    // definite failure (a retry would otherwise plan or start twice); the trust and upload paths answer the same
+    if matches!(e, PersistError::Io(_)) {
+        return CoreUpdateRefusal::Code(e.code(PersistPhase::Append));
+    }
+    CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED)
 }
 
 /// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
@@ -806,6 +863,7 @@ impl PackageHost {
                 PathBuf::from(nv_stx_config::helper::HELPER_RESULTS_DIR),
                 HELPER_WAIT,
             ),
+            providers: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -848,7 +906,10 @@ impl PackageHost {
             store.newest()
         };
         for rec in reconcile {
-            if rec.state.is_terminal() {
+            // S2.2 task 7b: a service upgrade is `service_upgrades::resume`'s alone. A planned one stays planned
+            // until its /start, and a running one is re-asked there; reconciling it here would make resume install
+            // an upgrade that was never started
+            if rec.state.is_terminal() || rec.kind == OperationKind::ServiceUpgrade {
                 continue;
             }
             let outcome = ops::upload_of_target(&rec.target)
@@ -939,6 +1000,27 @@ impl PackageHost {
             .take(ops::MAX_LISTED)
             .cloned()
             .collect())
+    }
+
+    /// Every non-terminal operation the store keeps in memory, newest first, and the ids of the operations marked
+    /// corrupt (S6-R18), for `GET /v1/recovery/evidence` (the folded store only; no journal read). `Err` while the
+    /// store is unreadable (S6-R18b).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pending_operations(
+        &self,
+    ) -> Result<(Vec<OperationRecord>, Vec<OperationId>), ()> {
+        let inner = self.lock();
+        if inner.ops.unreadable() {
+            return Err(());
+        }
+        let pending = inner
+            .ops
+            .newest()
+            .into_iter()
+            .filter(|r| !r.state.is_terminal())
+            .cloned()
+            .collect();
+        Ok((pending, inner.ops.corrupt_ids()))
     }
 
     /// Whether the operations store is unreadable (S6-R18b): every operations GET is then a 500 to any session.
@@ -1433,18 +1515,65 @@ impl PackageHost {
         Ok(rec.clone())
     }
 
+    /// The served `0x8030` record of `digest` whatever its eligibility, with whether it is eligible under the node's
+    /// mode now (ruling R2): for the recovery import's re-verification (`crate::recovery::bundles`), which names the
+    /// record it finds ineligible. Anything that installs reads [`Self::staged_record`] instead.
+    pub(crate) fn served_record(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<(StagedArtifactRecord, bool)> {
+        let inner = self.lock();
+        let rec = inner.staged.get(&digest.0)?;
+        Some((
+            rec.clone(),
+            eligible(rec.mode, rec.development_epoch, self.mode_now()),
+        ))
+    }
+
+    /// The `dependencies[]` of the staged `digest`'s kept manifest ([`staged_manifest::read`]: its bytes re-checked
+    /// against the digest, so they are the bytes the verifier admitted); `None` when the manifest is missing, does not
+    /// hash to the digest, or its `dependencies` (absent: none) do not parse. A `profile`'s pins (SEAM-19 #1613).
+    pub(crate) fn kept_dependencies(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<Vec<nv_stx_package::manifest::Dependency>> {
+        /// Only the member this reader needs: the verifier already checked the whole manifest at staging.
+        #[derive(serde::Deserialize)]
+        struct Pins {
+            #[serde(default)]
+            dependencies: Vec<nv_stx_package::manifest::Dependency>,
+        }
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        serde_json::from_slice::<Pins>(&bytes)
+            .ok()
+            .map(|p| p.dependencies)
+    }
+
     /// `core update` (WP-D1-03; `crate::upgrade::start`): plans the upgrade to the staged core `digest`, journals its
     /// `0x8041` record, and only when every check passes queues the updater's request in `queue` naming that record.
+    /// Plan and start are one call, so the one record is `started` (never a separate `planned`), and it is journalled
+    /// in one batch with node-root `root` = `(gid, pid)`'s `dep.upgrade.started` audit record (action 79,
+    /// `local.core.update`; `crate::mgmt::upgrade_audit`), before the caller's 202.
     ///
     /// # Errors
-    /// [`CoreUpdateRefusal`]: nothing is queued in any case; a refused plan is journalled first (`Planned`).
+    /// [`CoreUpdateRefusal`]: nothing is queued in any case; a refused plan is journalled first
+    /// (`failed_before_boundary`), without an audit record; a full audit reserve is `TEL_AUDIT_RESERVE_FULL` with
+    /// nothing journalled.
     pub(crate) fn start_core_update(
         &self,
         digest: &ArtifactDigest,
         queue: &Path,
+        root: (u32, u32),
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Local { digest, queue }, sources)
+        self.core_upgrade(
+            CoreAsk::Local {
+                digest,
+                queue,
+                root,
+            },
+            sources,
+        )
     }
 
     /// `POST /v1/system/upgrades` (WP-D1-03 T6a): #1473's plan over the staged core `digest`, for the plan's own
@@ -1455,9 +1584,10 @@ impl PackageHost {
         &self,
         digest: &ArtifactDigest,
         expect: crate::upgrade::start::Planned,
+        by: &super::upgrade_audit::UpgradeActor,
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Plan { digest, expect }, sources)
+        self.core_upgrade(CoreAsk::Plan { digest, expect, by }, sources)
     }
 
     /// `POST /v1/system/upgrades/{id}/start` (WP-D1-03 T6a): the planned upgrade `id` through #1473's start path, for
@@ -1468,9 +1598,10 @@ impl PackageHost {
         &self,
         id: OperationId,
         queue: &Path,
+        by: &super::upgrade_audit::UpgradeActor,
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
-        self.core_upgrade(CoreAsk::Start { id, queue }, sources)
+        self.core_upgrade(CoreAsk::Start { id, queue, by }, sources)
     }
 
     /// The one plan-and-start path behind [`Self::start_core_update`], [`Self::plan_core_upgrade`] and
@@ -1488,10 +1619,22 @@ impl PackageHost {
         use crate::upgrade::start::{self, Check, HistoryError, PlanTarget};
         use nv_stx_config::upgrade_record as urec;
         // a start reads its plan first (the journal alone, released before the staged record's lock)
+        // who asked: the route's actor or node-root, whose audit record joins the 0x8041 record's batch
+        let by = match &ask {
+            CoreAsk::Local {
+                root: (gid, pid), ..
+            } => super::upgrade_audit::Asker::LocalRoot {
+                gid: *gid,
+                pid: *pid,
+            },
+            CoreAsk::Plan { by, .. } | CoreAsk::Start { by, .. } => {
+                super::upgrade_audit::Asker::Route(by)
+            }
+        };
         let (digest, planned, queue, starting) = match ask {
-            CoreAsk::Local { digest, queue } => (*digest, None, Some(queue), false),
-            CoreAsk::Plan { digest, expect } => (*digest, Some(expect), None, false),
-            CoreAsk::Start { id, queue } => {
+            CoreAsk::Local { digest, queue, .. } => (*digest, None, Some(queue), false),
+            CoreAsk::Plan { digest, expect, .. } => (*digest, Some(expect), None, false),
+            CoreAsk::Start { id, queue, .. } => {
                 let found = {
                     let j = self
                         .journal
@@ -1627,9 +1770,11 @@ impl PackageHost {
             }
             let payload =
                 urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
-            let seq = j
-                .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
-                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+            let batch = self.upgrade_batch(payload, Some(by), node, &record, mode)?;
+            let last = j
+                .append_batch(&batch)
+                .map_err(|e| upgrade_persist_refusal(&e, true))?;
+            let seq = record_seq(last, batch.len());
             self.upgrade_touched(&upgrade_id, true);
             tracing::info!(
                 f.upgrade_id = %upgrade_id.to_text(),
@@ -1645,9 +1790,15 @@ impl PackageHost {
         };
         let payload =
             urec::encode(&record).map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
-        let seq = j
-            .append_batch(&[(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)])
-            .map_err(|_| CoreUpdateRefusal::Code(err::ERR_PERSISTENCE_FAILED))?;
+        // a failing check journals `failed_before_boundary` and is a refusal: no audit record (the trust pattern); a
+        // route's start and the local verb otherwise write their `dep.upgrade.started` record in this batch
+        let audited = failure.is_none().then_some(by);
+        let batch = self.upgrade_batch(payload, audited, node, &record, mode)?;
+        let last = j
+            .append_batch(&batch)
+            .map_err(|e| upgrade_persist_refusal(&e, audited.is_some()))?;
+        // the updater's request names the started record, never the audit frame that closes its batch
+        let seq = record_seq(last, batch.len());
         self.upgrade_touched(&upgrade_id, !starting);
         if let Some(code) = failure {
             tracing::warn!(
@@ -1692,6 +1843,34 @@ impl PackageHost {
         }
     }
 
+    /// The batch of a `0x8041` record `payload`: the record, then, when `by` is audited (a route's caller or the local
+    /// verb's node-root, never a refusal), its `dep.upgrade.*` audit record (WP-D0-10 task 2), so both are durable by
+    /// one `fdatasync` or neither is.
+    fn upgrade_batch(
+        &self,
+        payload: Vec<u8>,
+        by: Option<super::upgrade_audit::Asker<'_>>,
+        node: [u8; 16],
+        record: &nv_stx_config::upgrade_record::CoreUpgradeRecord,
+        mode: ModeState,
+    ) -> Result<Vec<(u16, u16, Vec<u8>)>, CoreUpdateRefusal> {
+        use nv_stx_config::upgrade_record as urec;
+        let mut batch = vec![(urec::RECORD_TYPE, urec::PAYLOAD_VERSION, payload)];
+        if let Some(by) = by {
+            let at = super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+                .ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+            // SEAM-17 INV-MGT-07: the audit record is in the record's own batch, before the 2xx
+            // SEAM-18 INV-TEL-02: no 2xx unless the record's A1 audit event is durable with it
+            let audit =
+                super::upgrade_audit::audit_record(node, at, by, record, mode).map_err(|e| {
+                    tracing::warn!(error = %e, "core upgrade: no audit record; nothing journalled");
+                    CoreUpdateRefusal::Code(err::ERR_INTERNAL)
+                })?;
+            batch.push(audit);
+        }
+        Ok(batch)
+    }
+
     /// The dependency digests `owner`'s own upload sessions supply to a staging verification, the "or supplied" of
     /// SEAM-19 §3.15 step 7 (rulings R1 and R2 of the XO and the seam's co-owner). A session other than `except` counts
     /// only when all of these hold:
@@ -1733,6 +1912,72 @@ impl PackageHost {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// SEAM-19 §3.28.2 step 7's vendor-linked set for one verification: the digests among `candidates` (the installed
+    /// and supplied dependencies) that are vendor-linked, computed on demand from what is staged under each digest,
+    /// never recorded: its kept manifest (`staged/<digest>.manifest.json`, re-checked against the digest) and its
+    /// tree (`staged/<digest>/`), read by [`nv_stx_package::files_vendor_linked`] (the verifier's own step-7 ELF
+    /// reader), then each of its own dependencies the same way, transitively. Unknown counts as linked (fail closed): a
+    /// missing, unreadable or mismatched manifest or file, a dependency nothing stages here, a cycle, or a chain deeper
+    /// than [`VENDOR_LINK_DEPTH`]. Content-addressed, so a status never changes; runs without the lock, and a tree
+    /// removed meanwhile reads as unknown.
+    fn vendor_linked_set(&self, candidates: &[ArtifactDigest]) -> Vec<ArtifactDigest> {
+        let mut memo = HashMap::new();
+        candidates
+            .iter()
+            .copied()
+            .filter(|d| self.vendor_linked(d, &mut memo, 0))
+            .collect()
+    }
+
+    /// Whether the staged artifact `d` is vendor-linked ([`Self::vendor_linked_set`]), memoized in `memo`.
+    fn vendor_linked(
+        &self,
+        d: &ArtifactDigest,
+        memo: &mut HashMap<[u8; 32], bool>,
+        depth: usize,
+    ) -> bool {
+        if let Some(v) = memo.get(&d.0) {
+            return *v;
+        }
+        // linked until shown otherwise: a cycle meets this entry and stays linked
+        memo.insert(d.0, true);
+        let known = (depth < VENDOR_LINK_DEPTH)
+            .then(|| self.staged_vendor_link(d, memo, depth))
+            .flatten();
+        if known.is_none() {
+            tracing::warn!(
+                f.artifact_digest = %d,
+                "package staging: a dependency's vendor-linked status is unknown; it counts as linked (SEAM-19 §3.28.2 step 7)"
+            );
+        }
+        let linked = known.unwrap_or(true);
+        memo.insert(d.0, linked);
+        linked
+    }
+
+    /// `d`'s status from its kept manifest and tree; `None` when either cannot be read (unknown).
+    fn staged_vendor_link(
+        &self,
+        d: &ArtifactDigest,
+        memo: &mut HashMap<[u8; 32], bool>,
+        depth: usize,
+    ) -> Option<bool> {
+        let bytes = staged_manifest::read(&self.staged, d).ok()?;
+        let m: nv_stx_package::ArtifactManifest = serde_json::from_slice(&bytes).ok()?;
+        let tree = self.staged.join(d.to_string());
+        if !fs::symlink_metadata(&tree).is_ok_and(|t| t.is_dir()) {
+            return None;
+        }
+        let own = nv_stx_package::files_vendor_linked(&m, |p| open_staged_file(&tree, p));
+        Some(
+            own || m.dependencies.iter().any(|x| {
+                ArtifactDigest::from_str(&x.artifact_digest)
+                    .ok()
+                    .is_none_or(|x| self.vendor_linked(&x, memo, depth.saturating_add(1)))
+            }),
+        )
     }
 
     /// Re-checks a staged outcome's dependencies under `inner`, just before its verified outcome is journalled: the
@@ -1872,6 +2117,110 @@ impl PackageHost {
     /// The node and footprint host the channel's `GET /v1/system/config` reads (set once, at agent start).
     pub(crate) fn set_channel_config(&self, c: ChannelConfig) {
         let _ = self.channel_config.set(c);
+    }
+
+    /// S2.2 task 5d-b-1: the provider supervisors an installation's `0x8032` appends reconcile (set once at start).
+    pub(crate) fn set_providers(&self, set: Arc<super::providers::ProviderSet>) {
+        let _ = self.providers.set(set);
+    }
+
+    /// See [`Self::set_providers`].
+    #[cfg(test)]
+    pub(crate) fn providers(&self) -> Option<&Arc<super::providers::ProviderSet>> {
+        self.providers.get()
+    }
+
+    /// Recomputes the run set from the host journal and matches the supervisors to it (plan decision 1; A1 on an
+    /// unreadable journal). Takes the journal's lock alone, never under `inner`. Blocking when a supervisor stops.
+    ///
+    /// S2.2 task 5d-a, condition 2 (an instance whose current installation is removed is not supervised, even when
+    /// `[providers]` hosts it) is the run set's own rule: the journal decides for every instance it has a record of,
+    /// through its current installation (`nv_stx_config::provider_run::Fold::deciding`), and node.toml only for one
+    /// with none.
+    pub(crate) fn reconcile_providers(&self) {
+        if let Some(set) = self.providers.get() {
+            set.reconcile(&self.journal);
+        }
+    }
+
+    /// Asks the provider set's ticker to recompute the run set and the stop set at its next tick (S2.2 task 5d-b), for
+    /// an append made on the async runtime; non-blocking. Unset (a test's store): nothing.
+    pub(crate) fn request_provider_reconcile(&self) {
+        if let Some(set) = self.providers.get() {
+            set.request_reconcile();
+        }
+    }
+
+    /// Whether a provider set is attached, so [`Self::request_provider_reconcile`] asks one (set once at start, never
+    /// unset; `POST /v1/recovery/resume` reports it before it asks).
+    pub(crate) fn has_provider_set(&self) -> bool {
+        self.providers.get().is_some()
+    }
+
+    /// Hands the provider set a committed revoke's `mode` for `instance`'s `revoked` record at `seq` (S2.2 M3,
+    /// `ProviderSet::note_revoke`); non-blocking. Unset (a test's store): nothing, so the stop is a cancel.
+    pub(crate) fn note_revoke(
+        &self,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
+    ) {
+        if let Some(set) = self.providers.get() {
+            set.note_revoke(instance, seq, mode);
+        }
+    }
+
+    /// Hands the provider set a committed removal's `teardown` for `instance`'s `removed` record at `seq`, with the
+    /// removal's operation end (S2.2 task 5d-b-3, `ProviderSet::note_removal`); non-blocking. Unset (a test's store):
+    /// the end is told `NotStopped` at once (nothing will stop the provider here).
+    pub(crate) fn note_removal(
+        &self,
+        instance: &str,
+        seq: u64,
+        mode: nv_stx_config::installation_record::Teardown,
+        on_end: Option<super::providers::OnTeardownEnd>,
+    ) {
+        match self.providers.get() {
+            Some(set) => set.note_removal(instance, seq, mode, on_end),
+            None => {
+                if let Some(f) = on_end {
+                    f(super::providers::TeardownEnd::NotStopped);
+                }
+            }
+        }
+    }
+
+    /// Before a new installation of `instance` journals anything (S2.2 M3, the XO's fail-closed ruling; S2.2 task
+    /// 5d-b-3: a removal's drain too): a pending revoke or removal drain of the instance stops its provider now
+    /// (`ProviderSet::preempt_drain`). True when nothing is pending
+    /// or the Stop executed; false refuses the installation. Unset (a test's store): true. Blocking.
+    pub(crate) fn preempt_drain(&self, instance: &str) -> bool {
+        self.providers
+            .get()
+            .is_none_or(|set| set.preempt_drain(instance, &self.journal))
+    }
+
+    /// The `security_version` of staged release `digest`, read from its kept manifest (digest-checked) (SEAM-16 §3.3
+    /// `RevocationFloor`); `None` when the manifest is gone, unreadable or holds no `u32` `security_version`. Callers
+    /// fail closed on `None`.
+    pub(crate) fn release_security_version(&self, digest: &ArtifactDigest) -> Option<u32> {
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        u32::try_from(manifest.get("security_version")?.as_u64()?).ok()
+    }
+
+    /// The admitted release digest of the provider session up now for `instance`, if any (S2.2 task 5d-a): the one
+    /// source the agent has for a provider process running from a release (SEAM-16 owner ruling 5c-1, "mapped").
+    pub(crate) fn running_release(&self, instance: &str) -> Option<[u8; 32]> {
+        self.providers.get()?.running_release(instance)
+    }
+
+    /// Whether any hosted provider has a session up from release `digest` (S2.2 task 5c-1, "mapped"; it holds even
+    /// after the installation that started it is gone).
+    pub(crate) fn release_running(&self, digest: &[u8; 32]) -> bool {
+        self.providers
+            .get()
+            .is_some_and(|set| set.release_running(digest))
     }
 
     /// See [`Self::set_channel_config`].
@@ -2373,11 +2722,8 @@ impl PackageHost {
                 tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package staging: no 0x8030 record");
                 failed(err::ERR_INTERNAL, "the 0x8030 record breaks its rules")
             })?;
-            batch.push((
-                staged_rec::RECORD_TYPE,
-                staged_rec::PAYLOAD_VERSION,
-                payload,
-            ));
+            // the version is the record's own: a staged record is version 1 (only `removed` is ever version 2)
+            batch.push((staged_rec::RECORD_TYPE, rec.payload_version(), payload));
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
@@ -2553,6 +2899,18 @@ impl PackageHost {
             .map(|u| u.reservation.artifact_kind)
     }
 
+    /// The kind of the served staged artifact `digest` when `owner` staged it (S2.2 task 5c fix: the console
+    /// channel's staged removal takes the group its upload chose by kind); `None` for another owner's, an unknown or a
+    /// malformed digest, which the route answers with the concealed 404.
+    pub(crate) fn staged_kind(&self, owner: PrincipalId, digest: &str) -> Option<ArtifactKind> {
+        let d = ArtifactDigest::from_str(digest).ok()?;
+        self.lock()
+            .staged
+            .get(&d.0)
+            .filter(|r| r.owner == owner)
+            .map(|r| r.kind)
+    }
+
     /// `POST .../uploads`.
     fn reserve(&self, owner: PrincipalId, key: &str, body: &[u8]) -> Answer {
         let refuse = |r: Refusal| Answer::Refused(r);
@@ -2614,12 +2972,7 @@ impl PackageHost {
         if inner.sessions.len() >= MAX_SESSIONS {
             self.forget_settled(&mut inner);
         }
-        let reserved: u64 = inner
-            .sessions
-            .values()
-            .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
-            .map(|u| u.reservation.total_size)
-            .sum();
+        let (reserved, _) = reserved_against_budget(&inner);
         // `after_change`, not `no`: the refusal clears after a change. The byte sum frees when an open session
         // completes, aborts or expires. The session count frees when a session settles and is forgotten (above), and a
         // live verified one frees at its expiry or DELETE. So the answer is ERR_RESERVE_EXHAUSTED. A reservation
@@ -2700,6 +3053,16 @@ impl PackageHost {
         inner.keys.insert(idem, (digest, id.clone()));
         inner.sessions.insert(id, u);
         answer
+    }
+
+    /// The node's staging reservations (SEAM-17 owner ruling G1-R2): the enforced staging budget, and the bytes and
+    /// session count [`reserved_against_budget`] gives after the same expiry the reserve check runs first, read under
+    /// one lock, so the view is the state a reserve would be checked against.
+    pub(crate) fn reservations(&self) -> (NonZeroU64, u64, usize) {
+        let mut inner = self.lock();
+        self.expire(&mut inner);
+        let (bytes, sessions) = reserved_against_budget(&inner);
+        (self.staging_budget, bytes, sessions)
     }
 
     /// `GET .../uploads/{id}`.
@@ -3155,6 +3518,13 @@ impl PackageHost {
                 platform.installed_dependencies.push(*d);
             }
         }
+        // SEAM-19 INV-DEP-58: step 7 refuses a generic-host core artifact pinning a vendor-linked dependency, whatever
+        // its kind or name, transitively (the XO's ruling, 12 November 2026); the verifier reads the set only then
+        if nv_stx_package::vendor_pins_apply(reservation.artifact_kind, platform.deployment_profile)
+        {
+            platform.vendor_linked_dependencies =
+                self.vendor_linked_set(&platform.installed_dependencies);
+        }
         let policy = VerificationPolicy {
             mode,
             trust: trust.as_ref(),
@@ -3436,8 +3806,10 @@ fn reservation_modes(
 }
 
 /// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still
-/// names it) is never served; a record that names no digest is skipped with a warning. Returns the served records and
-/// every digest any record names (whose trees the store keeps).
+/// names it) is never served; a record that names no digest is skipped with a warning. A digest whose last record is
+/// `removed` (S2.2 task 5c, [`staged_remove`]) is neither served nor kept, so its tree is removed at start; a later
+/// `staged` record of it (a re-upload) serves it again. Returns the served records and every digest whose tree the
+/// store keeps.
 fn fold_staged<'a>(
     frames: impl IntoIterator<Item = &'a Frame>,
 ) -> (HashMap<[u8; 32], StagedArtifactRecord>, HashSet<[u8; 32]>) {
@@ -3448,7 +3820,11 @@ fn fold_staged<'a>(
     {
         match staged_rec::decode(&f.payload, f.payload_version) {
             Ok(rec) => {
-                if !matches!(last.get(&rec.artifact), Some(None)) {
+                if matches!(last.get(&rec.artifact), Some(None)) {
+                    // never served again once a record of it did not decode
+                } else if rec.staged_state == StagedState::Removed {
+                    last.remove(&rec.artifact);
+                } else {
                     last.insert(rec.artifact, Some(rec));
                 }
             }
@@ -3516,6 +3892,7 @@ fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord>
         upload_id: u.upload_id,
         owner: u.owner,
         release_id: m.release_id.clone(),
+        removal: None,
     })
 }
 
@@ -3654,6 +4031,24 @@ fn exhausted(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::StorageFull, what.to_owned())
 }
 
+/// How many dependency hops [`PackageHost::vendor_linked_set`] follows; a deeper chain counts as linked (fail closed).
+const VENDOR_LINK_DEPTH: usize = 16;
+
+/// The staged file `path` of the tree `root`, for [`nv_stx_package::files_vendor_linked`]: a plain relative path,
+/// opened without following a symlink at its last component (the tree is the agent's own, 0750).
+fn open_staged_file(root: &Path, path: &str) -> io::Result<File> {
+    if !plain_relative(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain relative path",
+        ));
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(root.join(path))
+}
+
 fn plain_relative(p: &str) -> bool {
     !p.is_empty()
         && !p.starts_with('/')
@@ -3788,14 +4183,22 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
 /// The request's one `Idempotency-Key` (SEAM-20 §3.17): required, 16-128 bytes of `[A-Za-z0-9._~-]`. Read from the head,
 /// so a route checks it before a byte of the body (the upload routes and `POST /v1/system/console-bindings`).
 pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
-    match head.headers.all("idempotency-key").as_slice() {
+    idempotency_key_of(&head.headers)
+}
+
+/// [`idempotency_key`] of a parsed head's `headers` (the recovery socket's `POST /v1/recovery/providers`).
+pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
+    match headers.all("idempotency-key").as_slice() {
         [] => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
         [k] if valid_idempotency_key(k) => Ok((*k).to_owned()),
         _ => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID)),
     }
 }
 
+/// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
+pub(crate) mod service_upgrades;
 pub(crate) mod staged_manifest;
+pub(crate) mod staged_remove;
 
 #[cfg(test)]
 mod tests;

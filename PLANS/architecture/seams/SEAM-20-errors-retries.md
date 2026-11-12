@@ -640,6 +640,10 @@ SEAM-12 §6 and `net.v1.toml`):
 | `EXT_HOOK_DENIED` | `gate_rejected` | `no` | (MVP §20 L1511) |
 | `EXT_BINDING_SUSPENDED`, `EXT_BINDING_REVOKED` | `state_conflict` | `after_change` | Gate or delivery for a suspended or revoked binding; SEAM-16 §6.1; `ext.v1.toml` ordinals 9-10, effect `none` (#1655 d39f07bc1) [PROPOSED] |
 | `EXT_CAPABILITY_DENIED` | `permission_denied` | `no` | Host call or provider answer outside the effective capability set; SEAM-16 §6.1; `ext.v1.toml` ordinal 11, effect `none` (#1655 d39f07bc1) [PROPOSED] |
+| `EXT_PACKAGE_REFERENCED` | `state_conflict` | `no` | `DELETE /v1/system/plugin-packages/staged/{artifact_digest}` refused while an installation in any state but `removed`, an upload still `open` or `completing`, a provider process running from its release or (a `core` artifact) the running core or an unsettled core upgrade still references the digest; nothing removed or journalled; classified as `BIL_RATE_VERSION_REFERENCED`; SEAM-16 §6.1; `ext.v1.toml` ordinal 12 (`0x1000000c`), effect `none` (#1908 103face8e) [PROPOSED] |
+| `EXT_INSTALLATION_ACTIVE` | `state_conflict` | `after_change` | An installation `DELETE` or revoke refused because the installation is not in a removable or revocable state (an install pending, `activating`; for the removal also a `failed` or `revoked` installation with a provider session up from its release; for the revoke anything but `active`); nothing journalled; SEAM-16 §6.1; `ext.v1.toml` ordinal 13 (`0x1000000d`), effect `none` (#1908 103face8e; since #1969 an `active` installation is removable) [PROPOSED] |
+| `EXT_REVOKE_STOP_PENDING` | `state_conflict` | `backoff` | `POST /v1/system/plugin-installations` refused while a revoked installation of the same provider instance is still stopping: the create's preempting Stop was refused or did not finish within the preempt wait; refused before any journal write; SEAM-16 §6.1; `ext.v1.toml` ordinal 16 (`0x10000010`), effect `none` (#1940 9341ef8a0) [PROPOSED] |
+| `EXT_PROVIDER_STOP_FORCED` | `deadline_exceeded` | `no` | Never a refusal: only the terminal `error_detail_code` of the `plugin_installation` operation of an installation `DELETE` with `teardown=drain`, when the provider missed the drain grace (or a re-install cut the drain short) and the helper's Stop stopped it anyway; the removal record and its `ext.installation.removed` audit were journalled before the drain; SEAM-16 §6.1; `ext.v1.toml` ordinal 17 (`0x10000011`), effect `committed` (#1969 e9839f185) [PROPOSED] |
 | `EXT_HOOK_INDETERMINATE`, `EXT_HOOK_ERROR`, `EXT_HOOK_TIMEOUT` | `gate_indeterminate` | `after_change` | Never fail open (MKT §6 L226) |
 | `EXT_JOB_DEAD_LETTER` | `state_conflict` | `after_change` | Dead-letter inspection (MKT §10 L503) |
 | `EXT_SINK_INDETERMINATE` | `outcome_unknown` | `reconcile` | (MKT §10 L499) |
@@ -1263,6 +1267,13 @@ tuple, in this order (DM-CBE/1 encodings, SEAM-02 §3.16):
   [u8;32] body_digest            SHA-256 of RFC 8785 (JCS) canonical JSON body; SHA-256 of raw bytes for non-JSON bodies
 ```
 
+[PROPOSED] (#1540, on main through #1542; XO ruling option (a), 9 November 2026) **The tuple's encodings as built**
+(`nv_stx_errors::idempotency`; the hash and `body_digest` are `nv_stx_mgmt_api`'s): `u8` is one byte; `Str` is a u16
+big-endian length then the UTF-8 bytes; `Bytes` is a u16 big-endian length then the bytes; `Opt` is the tag 0x00, or
+0x01 then the value. These are DM-CBE's 2-byte length forms (SEAM-02: `ObjectKey`, `Issuer`, `Subject`). A `Str` or
+`Bytes` over 65,535 bytes is refused, never truncated. CT-ERR-14's vectors are
+`crates/nv-stx-mgmt-api/tests/vectors/binding-digest-v1.json`.
+
 (0.26) [PROPOSED] **Secret inputs are never digested.** On a route its owning seam names secret-bearing, the members
 it names as secret inputs are removed from the JSON body before JCS canonicalization, and `body_digest` covers the
 rest (SEAM-17 §3.10.5: the claim's `password`). A SHA-256 of a body holding a password is a fast, unsalted hash
@@ -1307,6 +1318,7 @@ Protocol rules:
 | Keys are scoped per actor: the same key from two actors is two independent requests | [ARCH] records bound to actor scope (ADMIN §3 L100); [PROPOSED] per-actor independence |
 | Idempotency store unreadable or unwritable → `ERR_IDEMPOTENCY_STORE_UNAVAILABLE`; the mutation is not executed | [PROPOSED] (follows ADMIN §1.1 L36) |
 | Retention expiry never runs while the node's time is unqualified; expiry waits (bounded by capacity) rather than risk dropping a live key; when the node journal's idempotency capacity is full of unexpired keys, new mutations fail `resource_exhausted` | [PROPOSED] (follows NVI §2 NVI-08 L67; MVP §3 L206) |
+| (#1874, INV-MGT-07; SEAM-20 owner and XO rulings, 10 November 2026; as built in `services/nv-stx-agent/src/mgmt/idempotency.rs`) On a node, `0x0042` retention R is measured on the boot clock, without wall-clock qualification, so the row above applies to wall-clock retention only. R is OD-ERR-06's 24 h default (`DEFAULT_RETENTION_MS`; no configuration key sets it on the node today). Each record stores the boot it was written in (`boot_id` from `/proc/sys/kernel/random/boot_id`) and `CLOCK_BOOTTIME` in nanoseconds at its terminal outcome (`/proc/uptime`). It has expired when it is of the current boot and `boottime_now − boottime_rec ≥ R`, or of another boot and `boottime_now ≥ R`: both are lower bounds on the time elapsed. It fails to keep, never to drop: no readable boot clock, an unstamped (legacy) record, or a journal whose `node_id` is not this node's is never expired. One `expired()` serves the lookup and the capacity count (1,024 unexpired records or 1 MiB, then `MGT_LOCAL_PERSIST_FAILED`). The journal has no per-row delete: replay skips expired records at read time, and `0x0042` is not fold-eligible (SEAM-19 §3.20), so its journal bytes are not bounded yet; the compaction rule is owed with S4c-2d | [PROPOSED] |
 | An unavailable cluster request never falls back to a node-journal idempotency record | [ARCH] (PCFG §3 L56; ADMIN §1.1 L34) |
 
 ```mermaid

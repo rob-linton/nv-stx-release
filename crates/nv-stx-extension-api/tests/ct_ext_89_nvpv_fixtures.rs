@@ -6,7 +6,7 @@
 
 use nv_stx_extension_api::provider_channel::frame::{self, FrameError, FrameType};
 use nv_stx_extension_api::provider_channel::proto::{
-    Dispatch, DispatchResult, FamilyOffer, Hello, HelloAck,
+    ConfigApply, Dispatch, DispatchResult, FamilyOffer, Hello, HelloAck,
 };
 use prost::Message;
 
@@ -122,4 +122,53 @@ fn ct_ext_89_fixture_headers_are_accepted_or_refused_as_named() {
         ),
         Err(FrameError::UndefinedFlags)
     );
+}
+
+/// S4.22 S2b-2: `CONFIG_APPLY` and a `REQUEST` header encode to the reference bytes, and their frame headers are
+/// accepted on stream 0 and on the provider-opened stream 2.
+#[test]
+fn ct_ext_89_config_apply_and_request_encode_to_the_reference_bytes() {
+    let c = ConfigApply {
+        family: 0,
+        generation: 3,
+        body: b"sinks".to_vec(),
+        extensions: Default::default(),
+    };
+    assert_eq!(c.encode_to_vec(), fixture!("messages.v1/config-apply.hex"));
+    assert_eq!(
+        ConfigApply::decode(fixture!("messages.v1/config-apply.hex").as_slice()).unwrap(),
+        c
+    );
+    let mut correlation = vec![0u8; 16];
+    correlation[15] = 1;
+    let r = Dispatch {
+        family: 0,
+        method: 1,
+        request_id: 1,
+        deadline_ms: 5000,
+        correlation,
+        trace: vec![0; 32],
+        body_total: 6,
+        body: b"status".to_vec(),
+        extensions: Default::default(),
+    };
+    assert_eq!(r.encode_to_vec(), fixture!("messages.v1/request.hex"));
+    for (file, ty, stream, body) in [
+        (
+            fixture!("frame-header.v1/config-apply-stream-0.hex"),
+            FrameType::ConfigApply,
+            0,
+            fixture!("messages.v1/config-apply.hex"),
+        ),
+        (
+            fixture!("frame-header.v1/request-stream-2.hex"),
+            FrameType::Request,
+            2,
+            fixture!("messages.v1/request.hex"),
+        ),
+    ] {
+        let h = frame::decode_header(&file, frame::DEFAULT_MAX_BODY).unwrap();
+        assert_eq!((h.frame_type, h.stream_id, h.flags), (ty, stream, 0));
+        assert_eq!(h.body_len as usize, body.len());
+    }
 }

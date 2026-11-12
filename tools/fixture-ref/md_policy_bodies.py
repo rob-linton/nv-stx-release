@@ -87,7 +87,24 @@ def record(r):
     return (f_bytes(1, r.get("bucket", b"")) + f_bytes(2, r.get("name", b"")) + f_bytes(3, r.get("owner", b""))
             + f_varint(4, r.get("created", 0)) + f_varint(5, r.get("versioning", 0))
             + f_bytes(6, r.get("profile", b"")) + f_varint(7, r.get("pipeline", 0))
-            + f_varint(8, r.get("policy_gen", 0)) + f_varint(9, r.get("state", 0)) + f_bytes(10, r.get("ctx", b"")))
+            + f_varint(8, r.get("policy_gen", 0)) + f_varint(9, r.get("state", 0)) + f_bytes(10, r.get("ctx", b""))
+            + f_bytes(64, r.get("att", b"")))
+
+
+# ---- S4.6 Object Lock slice 2: BucketRecord field 64, a SEAM-02 §3.13d ProviderAttachment (DM-CBE/1), written out as
+# md_bodies.py lays ObjectVersion's (R5); copied, not imported, so this reference stays one self-contained file ----
+
+ATTACHMENT_STRUCT_CODE, ATTACHMENT_VERSION = 0x0203, 1
+
+
+def provider_attachment(schema, payload, code=ATTACHMENT_STRUCT_CODE):
+    """Struct header (code u16, version u16), ProviderRef (package 16, release 16, release_digest 32), `schema` u16,
+    `bytes` (u16 length + bytes), all big-endian. Nothing is checked, so the negatives can be laid with it."""
+    provider = bytes(15) + b"\x01" + bytes(15) + b"\x02" + bytes([0x5A] * 32)
+    return u16(code) + u16(ATTACHMENT_VERSION) + provider + u16(schema) + u16(len(payload)) + payload
+
+
+ATT_LOCK = provider_attachment(1, b"\x01")
 
 
 def policy_doc(d):
@@ -132,6 +149,7 @@ OK = {
                                                 ctx=bucket_context(encrypted=True)))),
     "policy-document": (PD, policy_doc(POLICY)),
     "credential-by-id": (SCI, cred_index(AKID)),
+    "record-lock-enabled": (BR, record(d(RECORD, att=ATT_LOCK))),
 }
 
 BAD = {
@@ -158,6 +176,17 @@ BAD = {
                                       "R14 context pipeline_generation differs (0xC2 changed, 0x03 not rewritten)"),
     "record-context-other-profile": (BR, record(d(RECORD, ctx=bucket_context(profile=OTHER_PROFILE))),
                                      "R14 context encryption profile differs"),
+    "record-attachment-bad-header": (BR, record(d(RECORD, att=bytes([0xA5] * 4))),
+                                     "field 64 is filler, not an attachment"),
+    "record-attachment-1097": (BR, record(d(RECORD, att=provider_attachment(1, bytes([0xA5] * 1025)))),
+                               "field 64 above 1,096 bytes"),
+    "record-attachment-trailing": (BR, record(d(RECORD, att=ATT_LOCK + b"\x00")), "field 64 trailing byte"),
+    "record-attachment-wrong-code": (BR, record(d(RECORD, att=provider_attachment(1, b"\x01", code=0x0202))),
+                                     "field 64 struct code is not 0x0203"),
+    "record-lock-suspended": (BR, record(d(RECORD, att=ATT_LOCK, versioning=3)),
+                              "a lock-enabled bucket (field 64 present) is Suspended"),
+    "record-lock-unversioned": (BR, record(d(RECORD, att=ATT_LOCK, versioning=1)),
+                                "a lock-enabled bucket (field 64 present) is Unversioned"),
     "policy-document-empty": (PD, policy_doc(b""), "R15 document empty"),
     "credential-by-id-empty": (SCI, cred_index(b""), "R16 access_key_id empty"),
     "credential-by-id-129": (SCI, cred_index(b"N" * 129), "R16 access_key_id above 128 bytes"),

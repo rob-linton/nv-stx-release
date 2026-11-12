@@ -36,6 +36,10 @@ pub enum OperationKind {
     /// Code 2: a system installation's activation, `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3; S1.7
     /// PR-2, code first, the seam row in the PR body): SEAM-19 §3.17 steps 1-4 through the helper.
     PluginInstallation,
+    /// Code 3: a role or provider upgrade, `/v1/system/service-upgrades` (SEAM-17 §3.12; SEAM-19 §3.19), served for
+    /// `native-dependency` only (S2.2 task 7b, the SEAM-19 joint ruling of 12 November 2026): the operation is the
+    /// upgrade (its ID the `upgrade_id`), and its `target` is the staged artifact it installs.
+    ServiceUpgrade,
 }
 
 impl OperationKind {
@@ -44,6 +48,7 @@ impl OperationKind {
         match self {
             OperationKind::UploadComplete => 1,
             OperationKind::PluginInstallation => 2,
+            OperationKind::ServiceUpgrade => 3,
         }
     }
 
@@ -52,6 +57,7 @@ impl OperationKind {
         match code {
             1 => Some(OperationKind::UploadComplete),
             2 => Some(OperationKind::PluginInstallation),
+            3 => Some(OperationKind::ServiceUpgrade),
             _ => None,
         }
     }

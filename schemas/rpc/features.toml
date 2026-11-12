@@ -138,6 +138,24 @@ first_stage = "DEV-0"
 meaning = "A single-shot PutObject posts its first Dispatch.early_windows windows before Accepted, up to the storage HELLO's max_early_windows (D36 (c))"
 
 [[feature]]
+bit = 21
+name = "meta.list-versions"
+first_stage = "DEV-0"
+meaning = "C2 ListObjects versions mode: ListObjectsRequest fields 9-10, ListEntry fields 5-8 (S4.6 slice 3b)"
+
+[[feature]]
+bit = 22
+name = "exec.delete-version"
+first_stage = "DEV-0"
+meaning = "EXEC DELETE whose context names a version removes exactly that version (S4.6 slice 3c)"
+
+[[feature]]
+bit = 23
+name = "exec.object-lock-config"
+first_stage = "DEV-0"
+meaning = "Lock-enabled CreateBucket (BucketTarget.object_lock_enabled, tag 7) and bucket ops 8/9 PUT_LOCK_CONFIG / GET_LOCK_CONFIG (S4.6 Object Lock slice 2)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"

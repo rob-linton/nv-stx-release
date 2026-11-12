@@ -945,6 +945,17 @@ fn deny_the_gates_stop_before_any_host_command() {
             json!({"tiers": t(&["--rps-limit", "10"])}),
             "q4: no cap",
         ),
+        // warp --full drops the "Report: PUT." line parse_warp reads (xfscap2, 10 November 2026)
+        (
+            "full",
+            json!({"tiers": t(&["--noclear", "--full"])}),
+            "warp_flags carry no --full",
+        ),
+        (
+            "fulleq",
+            json!({"tiers": t(&["--full=true"])}),
+            "warp_flags carry no --full",
+        ),
     ];
     for (name, cfg, want) in bad {
         let b = Bed::new(&format!("cfg-{name}"), json!({"config": cfg}));
@@ -3384,13 +3395,20 @@ fn rejudge_subtracts_the_disk_bytes_from_the_rdma_counter() {
 /// one (the bed's path is never searched for the word).
 const NETCPU_MARK: &str = "# netcpu: the card receive-side sampler";
 
-/// The card scripts of the session's transcript that are the receive-side sampler.
+/// The card scripts of the session's transcript that are the receive-side sampler: since the XO ruling of 12 November
+/// 2026 a `spawn` of `bash -c <script>` (its stdin stays open for the session's stop); a `script` text is still read.
 fn netcpu_scripts(b: &Bed) -> Vec<String> {
     let t = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/transcript.jsonl"))).unwrap();
     t.lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|c| c["host"] == "card" && c["kind"] == "script")
-        .filter_map(|c| c["what"].as_str().map(str::to_owned))
+        .filter(|c| c["host"] == "card")
+        .filter_map(|c| match c["kind"].as_str() {
+            Some("script") => c["what"].as_str().map(str::to_owned),
+            Some("spawn") if c["what"][0] == "bash" && c["what"][1] == "-c" => {
+                c["what"][2].as_str().map(str::to_owned)
+            }
+            _ => None,
+        })
         .filter(|w| w.contains(NETCPU_MARK))
         .collect()
 }
@@ -3433,11 +3451,13 @@ fn preserve_card_netcpu_absent_runs_no_sampler() {
 }
 
 /// PRESERVE: with `card_netcpu: {}` one sampler runs through each iperf3 reading (the three L readings before the tier,
-/// -R, the three after) and each measured window: nine, each with ticks = the run's seconds + 5. Every script reads
-/// only under "$R" and holds no sudo. Each run's raw text is kept and its digest is in the ledger step `netcpu`, and on
-/// each window row. The digest read the stub card: the SF's device and PCI parent from its device link, the two mlx5
-/// IRQ lines (not arch_timer) with their affinity, both rx queues' counters from `ethtool -S`, and the threads of
-/// tikv-server, iperf3 and an nvme kworker by their END processor (not sshd's).
+/// -R, the three after) and each measured window: nine, each with ticks = the run's seconds + 5, plus NETCPU_LEAD_S
+/// (120) for a window (the load tool's start-up; XO ruling, 12 November 2026). Every script reads only under "$R" and
+/// holds no sudo. Each run's raw text is kept and its digest is in the ledger step `netcpu`, and on each window row.
+/// The digest read the stub card: the SF's device and PCI parent from its device link, the two mlx5 IRQ lines (not
+/// arch_timer) with their affinity, both rx queues' counters from `ethtool -S`, the threads of tikv-server, iperf3 and
+/// an nvme kworker by their END processor (not sshd's), and their schedstat in a snapshot every 5 samples. The stub
+/// warp reports no window bounds, so each digest is the whole run (`window` null).
 #[test]
 fn preserve_card_netcpu_samples_every_iperf_reading_and_measured_window() {
     let b = Bed::new("rxs-on", json!({"config": {"card_netcpu": {}}}));
@@ -3464,9 +3484,14 @@ fn preserve_card_netcpu_samples_every_iperf_reading_and_measured_window() {
             !rest.contains("/proc") && !rest.contains("/sys"),
             "every read under $R: {s}"
         );
-        // iperf_seconds 1 and window_s 1: 6 ticks
-        assert!(s.contains(" N=6 "), "{s}");
+        // iperf_seconds 1: 6 ticks; window_s 1: 6 + 120 ticks
+        assert!(s.contains(" N=6 ") || s.contains(" N=126 "), "{s}");
     }
+    assert_eq!(
+        scripts.iter().filter(|s| s.contains(" N=126 ")).count(),
+        2,
+        "the two windows"
+    );
     let nc = steps(&l, "netcpu");
     let mut ids: Vec<&str> = nc.iter().map(|s| s["run_id"].as_str().unwrap()).collect();
     ids.sort_unstable();
@@ -3499,7 +3524,35 @@ fn preserve_card_netcpu_samples_every_iperf_reading_and_measured_window() {
         assert_eq!(s["schema"], "nv-stx.d37.netcpu-digest.v1", "{s}");
         assert_eq!(s["device"], "mlx5_core.sf.2", "{s}");
         assert_eq!(s["pci"], "0000:03:00.0", "{s}");
-        assert_eq!(s["samples"], 7, "{s}");
+        // an iperf3 reading: 7 samples, snapshots start, p1..p5, end; a window: 127 samples, start, p1..p125, end
+        // (a 1 s period: the storage spool keeps a c8 window's last ~5 s, XO 12 Nov 2026)
+        let window = s["samples"] == 127;
+        assert!(window || s["samples"] == 7, "{s}");
+        assert_eq!(s["thread_snapshots"], if window { 127 } else { 7 }, "{s}");
+        assert_eq!(s["thread_period_s"], 1, "{s}");
+        assert!(
+            s["window"].is_null(),
+            "the stub warp has no window bounds: {s}"
+        );
+        assert_eq!(s["threads_interval"]["from"], "start", "{s}");
+        assert_eq!(s["threads_interval"]["to"], "end", "{s}");
+        assert_eq!(s["schedstat"], "ok", "{s}");
+        let sched = s["sched"].as_array().unwrap();
+        let pids: Vec<u64> = sched.iter().map(|r| r["pid"].as_u64().unwrap()).collect();
+        assert_eq!(
+            pids.len(),
+            3,
+            "tikv-server, iperf3, the kworker; never sshd: {s}"
+        );
+        assert!(!pids.contains(&4_194_430), "{s}");
+        let tikv = sched.iter().find(|r| r["pid"] == 4_194_401).unwrap();
+        assert_eq!(tikv["threads"], 2, "{s}");
+        assert_eq!(tikv["runq_ns"], 0, "static schedstat: {s}");
+        assert_eq!(
+            s["sched_series"].as_array().unwrap().len(),
+            if window { 126 } else { 6 },
+            "{s}"
+        );
         assert_eq!(s["cores"].as_object().unwrap().len(), 8, "{s}");
         assert_eq!(s["net_rx"].as_object().unwrap().len(), 8, "{s}");
         let irqs: Vec<&String> = s["irqs"].as_object().unwrap().keys().collect();

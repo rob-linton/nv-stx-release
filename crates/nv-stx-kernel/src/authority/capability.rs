@@ -169,7 +169,7 @@ pub struct IssueRow {
 /// three multipart steps (UploadPart, Create, Abort), `ObjectPublish` only CompleteMultipartUpload. A (kind, operation)
 /// pair without a row is refused, and LIST has none (OD-AUZ-33).
 // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST has no row in v1 (no prefix binding in CapabilityBinding); MetadataRead is HEAD only
-pub const ISSUE_TABLE: [IssueRow; 10] = [
+pub const ISSUE_TABLE: [IssueRow; 14] = [
     IssueRow {
         kind: CapKind::ObjectRead,
         operation: op::GET_OBJECT,
@@ -245,6 +245,40 @@ pub const ISSUE_TABLE: [IssueRow; 10] = [
         operation: op::DELETE_OBJECT_TAGGING,
         ops: CapOps::TAG,
         access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    // S4.6 Object Lock slice 1 (the SEAM-14 owner's OK of 10 November 2026): PutObjectLegalHold binds the version the
+    // caller resolved (`Current`, or by K1 a named `Id(t)` / `Null`), exactly `LEGAL_HOLD`; GetObjectLegalHold reads
+    // through `ObjectRead`, never a `LEGAL_HOLD` token
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::PUT_OBJECT_LEGAL_HOLD,
+        ops: CapOps::LEGAL_HOLD,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectRead,
+        operation: op::GET_OBJECT_LEGAL_HOLD,
+        ops: CapOps::READ,
+        access: AccessClass::Read,
+        target: TargetForm::Resolved,
+    },
+    // S4.6 Object Lock slice 2 (route A): PutObjectRetention binds the resolved version like a legal hold, exactly
+    // `RETENTION` (K2 also takes `RETENTION | RETENTION_BYPASS` when the caller authorized the bypass and the request
+    // carried the header); GetObjectRetention reads through `ObjectRead`
+    IssueRow {
+        kind: CapKind::ObjectMetadata,
+        operation: op::PUT_OBJECT_RETENTION,
+        ops: CapOps::RETENTION,
+        access: AccessClass::Write,
+        target: TargetForm::Resolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectRead,
+        operation: op::GET_OBJECT_RETENTION,
+        ops: CapOps::READ,
+        access: AccessClass::Read,
         target: TargetForm::Resolved,
     },
 ];
@@ -366,7 +400,37 @@ pub fn issue(
     capability_id: ScopedCapabilityId,
     key: &SessionCapKey,
 ) -> Result<IssuedCapability, AuthError> {
-    let (ttl_ms, binding) = match check(req) {
+    issue_checked(req, None, capability_id, key)
+}
+
+/// The SEAM-14 action of the GOVERNANCE bypass's second decision (S4.6 Object Lock slice 2).
+pub const BYPASS_GOVERNANCE_ACTION: &str = "s3:BypassGovernanceRetention";
+
+/// [`issue`] for a PutObjectRetention token that carries `RETENTION | RETENTION_BYPASS` (S4.6 Object Lock slice 2).
+/// `bypass` is the kernel's acceptance of the second SEAM-14 decision, [`BYPASS_GOVERNANCE_ACTION`] on the same
+/// principal, namespace and target as `req.accepted`, over the same guard set (equal digests). [`issue`] never sets
+/// the bypass bit, so a caller that skipped the second decision cannot get it.
+///
+/// # Errors
+/// `AUZ_CAPABILITY_INVALID`, with nothing minted, as [`issue`], and when `bypass` is not that decision or the ops are
+/// not exactly `RETENTION | RETENTION_BYPASS` on the `RETENTION` row.
+// SEAM-14 INV-AUZ-68: the bypass bit is an authorisation grant, minted only with the accepted second decision
+pub fn issue_governance_bypass(
+    req: &IssueRequest<'_>,
+    bypass: &AcceptedDecision,
+    capability_id: ScopedCapabilityId,
+    key: &SessionCapKey,
+) -> Result<IssuedCapability, AuthError> {
+    issue_checked(req, Some(bypass), capability_id, key)
+}
+
+fn issue_checked(
+    req: &IssueRequest<'_>,
+    bypass: Option<&AcceptedDecision>,
+    capability_id: ScopedCapabilityId,
+    key: &SessionCapKey,
+) -> Result<IssuedCapability, AuthError> {
+    let (ttl_ms, binding) = match check(req, bypass) {
         Ok(v) => v,
         Err(r) => {
             tracing::warn!(
@@ -422,7 +486,10 @@ pub fn issue(
 }
 
 /// The acceptance, then K1-K8, in a fixed order; the first failure refuses. Returns the lifetime and the binding.
-fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
+fn check(
+    req: &IssueRequest<'_>,
+    bypass: Option<&AcceptedDecision>,
+) -> Result<(u32, CapabilityBinding), Refused> {
     let ctx = req.ctx;
     accepted_for(ctx, req.accepted, req.authority)?;
     // K2: the kind has a row, and the ops and the operation are exactly that row's
@@ -437,8 +504,24 @@ fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     let Some(row) = issue_row(req.kind, ctx.operation()) else {
         return Err(refused("K2", "the context's operation is not the kind's"));
     };
-    if req.ops != row.ops {
-        return Err(refused("K2", "the ops are not the kind's"));
+    // S4.6 Object Lock slice 2: the one widening, a `RETENTION` row's token may also carry `RETENTION_BYPASS`, and
+    // only with the accepted second decision for it (`issue_governance_bypass`); without one the ops are the row's
+    match bypass {
+        None if req.ops != row.ops => {
+            return Err(refused("K2", "the ops are not the kind's"));
+        }
+        None => {}
+        Some(b) => {
+            if row.ops != CapOps::RETENTION
+                || req.ops != CapOps::RETENTION.with(CapOps::RETENTION_BYPASS)
+            {
+                return Err(refused(
+                    "K2",
+                    "a bypass decision outside a RETENTION | RETENTION_BYPASS issuance",
+                ));
+            }
+            bypass_for(req, b)?;
+        }
     }
     // K8: the access class matches the kind, and the context was minted by an lb kernel
     if ctx.access() != row.access {
@@ -563,18 +646,38 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
     // `delete`: the operation acts on an existing bucket, named by the context alone (WP-D0-17 PR-2: the bucket-policy
     // writes too; the binding's operation tells storage which)
     let principal = ctx.operation() == op::CREATE_PRINCIPAL;
+    // S4.7: the four identity-mapping operations act on the namespace's SID realm, naming nothing in the token
+    let identity = matches!(
+        ctx.operation(),
+        op::PUT_IDENTITY_MAPPING
+            | op::GET_IDENTITY_MAPPING
+            | op::DELETE_IDENTITY_MAPPING
+            | op::LIST_IDENTITY_MAPPINGS
+    );
     // The SEAM-14 §3.10 action of each bucket-admin operation, the kernel's own table (never the caller's mapping)
     let (delete, action) = match ctx.operation() {
         op::CREATE_BUCKET => (false, "s3:CreateBucket"),
         // S1.14 task 3: CreateTenantPrincipal acts on the namespace, like a create (no bucket, no object)
         op::CREATE_PRINCIPAL => (false, "nvstx:CreateTenantPrincipal"),
+        // S4.7 (XO ruling (d)): the identity-mapping operations act on the namespace, like a principal create
+        op::PUT_IDENTITY_MAPPING => (false, "nvstx:PutIdentityMapping"),
+        op::GET_IDENTITY_MAPPING => (false, "nvstx:GetIdentityMapping"),
+        op::DELETE_IDENTITY_MAPPING => (false, "nvstx:DeleteIdentityMapping"),
+        op::LIST_IDENTITY_MAPPINGS => (false, "nvstx:ListIdentityMappings"),
         op::DELETE_BUCKET => (true, "s3:DeleteBucket"),
         op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
         op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
         op::PUT_BUCKET_VERSIONING => (true, "s3:PutBucketVersioning"),
+        // S4.6 Object Lock slice 2: the bucket's Object Lock configuration, written and read on its bucket. The read is
+        // a kind 13 token too (Admin access): only storage reads field 64, so the lb dispatches it like the write
+        op::PUT_OBJECT_LOCK_CONFIGURATION => (true, "s3:PutBucketObjectLockConfiguration"),
+        op::GET_OBJECT_LOCK_CONFIGURATION => (true, "s3:GetBucketObjectLockConfiguration"),
         // WP-D2-05 task 2 PR-2 (pilot, SEAM-14 §3.16): a destination grant acts on its bucket, owner only
         op::CREATE_DESTINATION_GRANT => (true, "nvstx:CreateDestinationGrant"),
         op::REVOKE_DESTINATION_GRANT => (true, "nvstx:RevokeDestinationGrant"),
+        // Slice 1 of SEAM-21 (pilot): a bucket's limits are read and written on the bucket, owner only
+        op::GET_BUCKET_LIMITS => (true, "nvstx:GetBucketLimits"),
+        op::PUT_BUCKET_LIMITS => (true, "nvstx:PutBucketLimits"),
         _ => {
             return Err(refused(
                 "K2",
@@ -607,6 +710,12 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
                 "a CreateTenantPrincipal request carries a name",
             ));
         }
+        // SEAM-14 INV-AUZ-68: an identity-mapping operation names nothing but its namespace in the token (the subject
+        // and SID are the request's, resolved by CP-019 inside it), so a request name is refused
+        (false, None) if identity && req.name.is_empty() => BucketAdminTarget::IdentityAdmin,
+        (false, None) if identity => {
+            return Err(refused("K1", "an identity-mapping request carries a name"));
+        }
         // SEAM-14 INV-AUZ-68: a create's context names no bucket (the target is the namespace); the name is the request's
         (false, None) => BucketAdminTarget::Create {
             name: req.name.to_vec(),
@@ -631,7 +740,8 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
 }
 
 /// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`), or (S1.14
-/// task 3) for `CreateTenantPrincipal`, whose target is `CreatePrincipal` and whose request carries no name. The
+/// task 3) for `CreateTenantPrincipal`, whose target is `CreatePrincipal` and whose request carries no name, or (S4.7)
+/// for one of the four identity-mapping operations, whose target is `IdentityAdmin` and whose request carries no name. The
 /// rules, in order: the acceptance is this request's (its target recomputed from the context: the namespace for a
 /// create, the bucket for a delete); K2 the context's operation is one of the two; K8 its access class is `Admin`; K1
 /// it names no object, a create no bucket, a delete its bucket and no name; K8 it was minted by an lb kernel; K3 the
@@ -713,10 +823,14 @@ pub struct WriterLockIssue<'a> {
     pub accepted: &'a AcceptedDecision,
     /// The authority the context was minted from.
     pub authority: &'a AuthenticatedNamespaceAuthority,
-    /// `nv_stx_locks::token::lock_token_fp` over the client's lock token bytes: `Some` for heartbeat and release,
-    /// `None` for acquire (the SEAM-14 owner's condition (b)). The fingerprint confers nothing: storage compares it
-    /// with the token it receives before opening it.
+    /// `nv_stx_locks::token::lock_token_fp` over the client's lock token bytes: `Some` for heartbeat, release and
+    /// reconcile, `None` for acquire and break (the SEAM-14 owner's condition (b)). The fingerprint confers nothing:
+    /// storage compares it with the token it receives before opening it.
     pub token_fp: Option<[u8; 32]>,
+    /// The break's expected fencing counter from the client's signed header: `Some` (>= 1) for break, `None` for every
+    /// other operation (the SEAM-14 owner's ruling of 9 November 2026). Storage compares it with the request and the
+    /// record's counter.
+    pub expected_fencing_counter: Option<u64>,
     /// The holder (K3).
     pub holder: HolderFacts,
     /// This lb kernel's SEAM-11 instance.
@@ -740,6 +854,10 @@ fn check_writer_lock(
         op::WRITER_LOCK_ACQUIRE => ("nvstx:WriterLockAcquire", false),
         op::WRITER_LOCK_HEARTBEAT => ("nvstx:WriterLockHeartbeat", true),
         op::WRITER_LOCK_RELEASE => ("nvstx:WriterLockRelease", true),
+        // S4.6 slice 3 (the SEAM-14 owner's names): reconcile presents the old token; break is the administrative
+        // override that only a selected evaluator grants (the owner-only evaluator denies it for everyone)
+        op::WRITER_LOCK_RECONCILE => ("nvstx:WriterLockReconcile", true),
+        op::WRITER_LOCK_BREAK => ("nvstx:WriterLockBreak", false),
         _ => {
             return Err(refused(
                 "K2",
@@ -747,7 +865,7 @@ fn check_writer_lock(
             ));
         }
     };
-    // SEAM-14 INV-AUZ-21: the three operations share the object target, so the action keeps an acceptance for one
+    // SEAM-14 INV-AUZ-21: the five operations share the object target, so the action keeps an acceptance for one
     // from issuing a token for another
     if req.accepted.action().as_str() != action {
         return Err(refused(
@@ -759,6 +877,14 @@ fn check_writer_lock(
         return Err(refused(
             "K1",
             "the token fingerprint's presence does not match the lock operation",
+        ));
+    }
+    let is_break = ctx.operation() == op::WRITER_LOCK_BREAK;
+    if req.expected_fencing_counter.is_some() != is_break || req.expected_fencing_counter == Some(0)
+    {
+        return Err(refused(
+            "K1",
+            "the expected fencing counter is not present (>= 1) exactly for a break",
         ));
     }
     if ctx.access() != AccessClass::Write {
@@ -787,11 +913,12 @@ fn check_writer_lock(
     Ok((check_ttl(req.ttl_ms)?, bucket.bucket, key))
 }
 
-/// Issues one `WriterLock` token (kind 15, ops exactly `LOCK`) for `WriterLockAcquire`, `WriterLockHeartbeat` or
-/// `WriterLockRelease`. The rules, in order: the acceptance is this request's and for the operation's action; K2 the
-/// operation is one of the three; K1 the fingerprint is present exactly for heartbeat and release; K8 the access
-/// class is `Write`; K1 the context names a bucket and one unresolved current key; K8 it was minted by an lb kernel;
-/// K3 the holder; K4 the lifetime.
+/// Issues one `WriterLock` token (kind 15, ops exactly `LOCK`) for `WriterLockAcquire`, `WriterLockHeartbeat`,
+/// `WriterLockRelease`, `WriterLockReconcile` or `WriterLockBreak`. The rules, in order: the acceptance is this
+/// request's and for the operation's action; K2 the operation is one of the five; K1 the fingerprint is present exactly
+/// for heartbeat, release and reconcile; K1 the expected fencing counter is present (>= 1) exactly for break; K8 the
+/// access class is `Write`; K1 the context names a bucket and one unresolved current key; K8 it was minted by an lb
+/// kernel; K3 the holder; K4 the lifetime.
 ///
 /// # Errors
 /// `AUZ_CAPABILITY_INVALID`, with nothing minted, when a rule refuses or a field is outside `mint_writer_lock`'s
@@ -822,6 +949,7 @@ pub fn issue_writer_lock(
         key: object_key,
         operation: ctx.operation(),
         token_fp: req.token_fp,
+        expected_fencing_counter: req.expected_fencing_counter,
         worker: req.holder.service,
         policy: ctx.policy_generation(),
     };
@@ -909,6 +1037,24 @@ fn accepted_for(
     Ok(())
 }
 
+/// K2 (S4.6 Object Lock slice 2): `bypass` is the second decision this request's bypass bit needs. It was accepted for
+/// the same principal, namespace and target as the context ([`accepted_for`]), for [`BYPASS_GOVERNANCE_ACTION`], over
+/// the primary decision's guard set (equal digests, so the same snapshot and policy generation).
+fn bypass_for(req: &IssueRequest<'_>, bypass: &AcceptedDecision) -> Result<(), Refused> {
+    accepted_for(req.ctx, bypass, req.authority)?;
+    if bypass.action().as_str() != BYPASS_GOVERNANCE_ACTION {
+        return Err(refused("K2", "the bypass decision is for another action"));
+    }
+    // SEAM-14 INV-AUZ-21: the second decision consumed exactly the primary's guards
+    if bypass.guard_digest() != req.accepted.guard_digest() {
+        return Err(refused(
+            "K2",
+            "the bypass decision binds another guard set than the primary",
+        ));
+    }
+    Ok(())
+}
+
 /// What a binding names: an exact version, or (B3) an `ObjectRead` GET of the current version the holder resolves.
 enum Bound {
     Version(ObjectVersionIdentity),
@@ -936,8 +1082,10 @@ fn object_version(req: &IssueRequest<'_>, row: &IssueRow) -> Result<Bound, Refus
             }
             // SEAM-14 INV-AUZ-68: an `ObjectMetadata` token binds only the current version (the SEAM-14 owner's
             // condition 2), so a resolved context whose selector names a version is refused here with nothing minted,
-            // as the unresolved path refuses it
+            // as the unresolved path refuses it; a `LEGAL_HOLD` row alone may name one (S4.6 Object Lock slice 1,
+            // keyed on the row's ops, never the request's)
             if row.kind == CapKind::ObjectMetadata
+                && !names_versions(row)
                 && !matches!(
                     target,
                     ObjectTarget::Resolved {
@@ -1018,12 +1166,27 @@ fn read_from_unresolved(
             "a resolved generation for a kind other than ObjectRead, ObjectDelete or ObjectMetadata",
         ));
     }
-    let ObjectTarget::Unresolved {
-        key,
-        selector: PublicVersionSelector::Current,
-    } = target
-    else {
-        return Err(refused("K1", "a read generation for a named version"));
+    // S4.6 slice 3a: a GET naming a version reads the generation C2 resolved for it under this exact key. A named
+    // `Id(t)` binds only `t`'s own generation (SEAM-02 INV-DM-06: never another the caller names); `Null` binds the
+    // generation C2 resolved as the key's null version. S4.6 slice 3c: a DELETE naming a version (SEAM-05 §3.19
+    // "Permanent version deletion") binds the same generation as the GET would: `Id(t)` only `t`'s own, `Null` the
+    // resolved null version's; storage removes exactly that version, and only while it still exists under this key
+    let key = match target {
+        ObjectTarget::Unresolved {
+            key,
+            selector: PublicVersionSelector::Current,
+        } => key,
+        // the tagging slice's condition 2 (SEAM-14 owner) stands: a `TAG` `ObjectMetadata` token binds `Current` only;
+        // a `LEGAL_HOLD` one names a version by the same K1 rule as a GET (S4.6 Object Lock slice 1, owner's condition 2)
+        ObjectTarget::Unresolved {
+            key,
+            selector: PublicVersionSelector::Id(t),
+        } if t.generation() == generation && names_versions(row) => key,
+        ObjectTarget::Unresolved {
+            key,
+            selector: PublicVersionSelector::Null,
+        } if names_versions(row) => key,
+        _ => return Err(refused("K1", "a read generation for a named version")),
     };
     let Some(bucket) = ctx.bucket() else {
         return Err(refused("K1", "the context names no bucket"));
@@ -1043,20 +1206,40 @@ fn read_from_unresolved(
     )))
 }
 
+/// Whether a row's token may bind a named version (`Id(t)` or `Null`): every kind but `ObjectMetadata`, and of that
+/// kind only the `LEGAL_HOLD` and (S4.6 Object Lock slice 2) `RETENTION` rows (the SEAM-14 owner's conditions: tagging binds `Current` only, 8 November 2026;
+/// legal hold names a version, 10 November 2026). Keyed on the row, never on the request.
+fn names_versions(row: &IssueRow) -> bool {
+    row.kind != CapKind::ObjectMetadata
+        || row.ops == CapOps::LEGAL_HOLD
+        || row.ops == CapOps::RETENTION
+}
+
 /// B3, K1: an unresolved `Current` GET binds no generation. Only `ObjectRead` with the context's operation `GetObject`
 /// at `Current` qualifies; anything else without a generation is refused as before.
+///
+/// S6.23 D2-3 (shape A, the XO's GO; SEAM-14 owner's OK with conditions, 10 November 2026): an `ObjectDelete` with
+/// the context's operation `DeleteObject` at `Current` and no generation is the blind DELETE of a key the lb resolved
+/// as absent or as a delete marker. Storage admits it only to withdraw that key's given-up one-sync records; it never
+/// reads, removes or replaces a head (the storage enforcement point). A named version is still refused.
 fn unresolved_current_read(
     req: &IssueRequest<'_>,
     row: &IssueRow,
     target: &ObjectTarget,
 ) -> Result<Bound, Refused> {
     let ctx = req.ctx;
-    // SEAM-14 INV-AUZ-68: the unbound form is an ObjectRead GET only; a HEAD, a DELETE or any other kind without a
-    // generation is refused (the zero generation is refused at decode in every other kind, SEAM-02 INV-DM-32)
-    if row.kind != CapKind::ObjectRead || ctx.operation() != op::GET_OBJECT {
+    // SEAM-14 INV-AUZ-68: the unbound form is an ObjectRead GET or (D2-3) a withdraw-only ObjectDelete DELETE; a HEAD
+    // or any other kind without a generation is refused (the zero generation is refused at decode in every other
+    // kind, SEAM-02 INV-DM-32)
+    let unbound = match row.kind {
+        CapKind::ObjectRead => ctx.operation() == op::GET_OBJECT,
+        CapKind::ObjectDelete => ctx.operation() == op::DELETE_OBJECT,
+        _ => false,
+    };
+    if !unbound {
         return Err(refused("K1", "a resolved kind from an unresolved context"));
     }
-    // SEAM-05 INV-IO-28: a GET naming a versionId always binds its generation; only `Current` is left unbound
+    // SEAM-05 INV-IO-28: a GET or DELETE naming a versionId always binds its generation; only `Current` is unbound
     let ObjectTarget::Unresolved {
         key,
         selector: PublicVersionSelector::Current,

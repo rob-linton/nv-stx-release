@@ -91,19 +91,51 @@ fn create_bucket_head_preserve_and_deny() {
         (b"x-amz-object-ownership", b"BucketOwnerEnforced"),
         (b"content-type", b"application/xml"),
     ] {
-        assert!(create(Framing::None, vec![h]).is_ok(), "{h:?}");
+        let args = create(Framing::None, vec![h]).expect("plain");
+        // a plain create, never a lock-enabled one
+        assert!(!args.object_lock, "{h:?}");
     }
-    // DENY: a lock-enabled bucket is 501 not installed, before authorization; never created unlocked
-    assert_eq!(
-        code(create(
+    assert!(!create(Framing::None, vec![]).expect("plain").object_lock);
+    // ALLOW (S4.6 Object Lock slice 2): the lock flag `true`, in any ASCII case, asks for a lock-enabled bucket;
+    // repeated alike it is still one request
+    for v in [&b"true"[..], b"TRUE", b"True"] {
+        assert!(
+            create(
+                Framing::None,
+                vec![(b"x-amz-bucket-object-lock-enabled", v)]
+            )
+            .expect("lock-enabled")
+            .object_lock
+        );
+    }
+    assert!(
+        create(
             Framing::None,
-            vec![(b"x-amz-bucket-object-lock-enabled", b"TRUE")]
-        )),
-        err::ERR_FEATURE_NOT_INSTALLED
+            vec![
+                (b"x-amz-bucket-object-lock-enabled", b"true"),
+                (b"x-amz-bucket-object-lock-enabled", b"true"),
+            ]
+        )
+        .expect("repeated alike")
+        .object_lock
     );
+    // DENY: two lock flags that disagree are refused, in either order, never resolved by order
+    for (a, b) in [(&b"true"[..], &b"false"[..]), (b"false", b"true")] {
+        assert_eq!(
+            code(create(
+                Framing::None,
+                vec![
+                    (b"x-amz-bucket-object-lock-enabled", a),
+                    (b"x-amz-bucket-object-lock-enabled", b),
+                ]
+            )),
+            codes::S3_HEADER_UNSUPPORTED
+        );
+    }
     // DENY: headers this version cannot honour
     for h in [
         (&b"x-amz-bucket-object-lock-enabled"[..], &b"maybe"[..]),
+        (b"x-amz-bucket-object-lock-enabled", b""),
         (b"x-amz-acl", b"public-read"),
         (b"x-amz-object-ownership", b"ObjectWriter"),
         (b"x-amz-grant-read", b"id=x"),
@@ -489,6 +521,52 @@ fn render_success_frames_the_bucket_outcomes() {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration \
          xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></VersioningConfiguration>"
     );
+    // S4.6 slice 2: an Enabled or Suspended bucket names its state
+    for (enabled, status) in [(true, "Enabled"), (false, "Suspended")] {
+        let r = a.render_success(
+            SuccessOutcome::GetBucketVersioningStatus { enabled },
+            &rid(),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("content-type"), Some("application/xml"));
+        assert_eq!(
+            core::str::from_utf8(&r.body).expect("utf-8"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration \
+                 xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></VersioningConfiguration>"
+            )
+        );
+    }
+}
+
+/// S4.6 slice 2: a DELETE that made a delete marker current is `204` naming the marker
+/// (`x-amz-delete-marker: true`, `x-amz-version-id`). DENY: a version that is empty or cannot be a header value is a
+/// `500` before any byte, never a `204` without its version or with a split header.
+#[test]
+fn render_success_names_a_delete_marker_and_refuses_a_version_it_cannot_render() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    for v in ["null", "100000000000000000000000001"] {
+        let r = a.render_success(
+            SuccessOutcome::DeleteMarker {
+                version_id: v.as_bytes(),
+            },
+            &rid(),
+        );
+        assert_eq!(r.status, 204, "{v}");
+        assert_eq!(r.header("x-amz-delete-marker"), Some("true"), "{v}");
+        assert_eq!(r.header("x-amz-version-id"), Some(v), "{v}");
+        assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+        assert!(r.body.is_empty(), "{v}");
+    }
+    for bad in [&b""[..], b"1\r\nSet-Cookie: a"] {
+        let r = a.render_success(SuccessOutcome::DeleteMarker { version_id: bad }, &rid());
+        assert_eq!(r.status, 500, "{bad:?}");
+        assert_eq!(r.header("x-amz-delete-marker"), None, "{bad:?}");
+        assert_eq!(r.header("x-amz-version-id"), None, "{bad:?}");
+    }
 }
 
 #[test]
@@ -908,4 +986,370 @@ fn destination_grant_successes_render() {
     }
     let r = a.render_success(SuccessOutcome::RevokeDestinationGrant, &rid());
     assert_eq!((r.status, r.body.len()), (204, 0));
+}
+
+/// S4.6 Object Lock slice 2: the `ObjectLockConfiguration` document. Oracle: the AWS PutObjectLockConfiguration
+/// request shape written as literals. PRESERVE: Object Lock enabled alone; a GOVERNANCE rule in Days and a COMPLIANCE
+/// rule in Years at their bounds; whitespace and the XML declaration. DENY: each on the same document, one change at
+/// a time: no body, no `ObjectLockEnabled`, `Disabled`, both Days and Years, neither, 0, a leading zero, past the
+/// bound, a second Rule, an unknown element, another mode, a DTD, and a body past 1 KiB.
+#[test]
+fn parse_object_lock_configuration_preserve_and_deny() {
+    let ns = "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"";
+    let doc =
+        |inner: &str| format!("<ObjectLockConfiguration {ns}>{inner}</ObjectLockConfiguration>");
+    let enabled = "<ObjectLockEnabled>Enabled</ObjectLockEnabled>";
+    let rule = |r: &str| format!("{enabled}<Rule><DefaultRetention>{r}</DefaultRetention></Rule>");
+    let parse = |s: &str| parse_object_lock_configuration(s.as_bytes());
+    let malformed = |s: &str| assert_eq!(code(parse(s)), codes::S3_XML_MALFORMED, "{s}");
+
+    assert_eq!(
+        parse(&doc(enabled)).expect("enabled only"),
+        ObjectLockConfiguration {
+            default_retention: None
+        }
+    );
+    let gov = parse(&format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
+        doc(&format!(
+            "\n  {}\n",
+            rule("<Mode>GOVERNANCE</Mode>\n<Days>36500</Days>")
+        ))
+    ))
+    .expect("GOVERNANCE, Days at the bound");
+    assert_eq!(
+        gov.default_retention,
+        Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(36_500)
+        })
+    );
+    let comp = parse(&doc(&rule("<Years>100</Years><Mode>COMPLIANCE</Mode>")))
+        .expect("COMPLIANCE, Years at the bound, either order");
+    assert_eq!(
+        comp.default_retention,
+        Some(DefaultRetention {
+            mode: RetentionMode::Compliance,
+            period: RetentionPeriod::Years(100)
+        })
+    );
+    assert!(parse(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>1</Days>"))).is_ok());
+
+    assert_eq!(code(parse("")), codes::S3_MISSING_BODY);
+    malformed(&doc(""));
+    malformed(&doc("<ObjectLockEnabled>Disabled</ObjectLockEnabled>"));
+    malformed(&doc(&format!("{enabled}{enabled}")));
+    malformed(&doc(&rule(
+        "<Mode>GOVERNANCE</Mode><Days>1</Days><Years>1</Years>",
+    )));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode>")));
+    malformed(&doc(&rule("<Days>1</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>0</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>01</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>36501</Days>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Years>101</Years>")));
+    malformed(&doc(&rule("<Mode>GOVERNANCE</Mode><Days>-1</Days>")));
+    malformed(&doc(&rule("<Mode>governance</Mode><Days>1</Days>")));
+    malformed(&doc(&rule(
+        "<Mode>GOVERNANCE</Mode><Mode>COMPLIANCE</Mode><Days>1</Days>",
+    )));
+    malformed(&doc(&format!(
+        "{}<Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days></DefaultRetention></Rule>",
+        rule("<Mode>GOVERNANCE</Mode><Days>1</Days>")
+    )));
+    malformed(&doc(&format!("{enabled}<Rule></Rule>")));
+    malformed(&doc(&format!("{enabled}<Token>x</Token>")));
+    malformed(&doc(&rule(
+        "<Mode>GOVERNANCE</Mode><Days>1</Days><Expiration>1</Expiration>",
+    )));
+    malformed(&format!(
+        "<!DOCTYPE x [<!ENTITY e \"Enabled\">]>{}",
+        doc(enabled)
+    ));
+    let long = doc(&format!("{enabled}{}", " ".repeat(1_024)));
+    malformed(&long);
+}
+
+/// S4.6 Object Lock slice 2: the GET document renders the configuration the parser reads back unchanged (round
+/// trip), with Object Lock always `Enabled`.
+#[test]
+fn render_object_lock_configuration_round_trips() {
+    for c in [
+        ObjectLockConfiguration {
+            default_retention: None,
+        },
+        ObjectLockConfiguration {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Governance,
+                period: RetentionPeriod::Days(30),
+            }),
+        },
+        ObjectLockConfiguration {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Compliance,
+                period: RetentionPeriod::Years(7),
+            }),
+        },
+    ] {
+        let body = render_object_lock_configuration(&c);
+        assert!(body.starts_with(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
+        assert_eq!(
+            parse_object_lock_configuration(&body).expect("round trip"),
+            c
+        );
+    }
+    assert_eq!(
+        render_object_lock_configuration(&ObjectLockConfiguration {
+            default_retention: Some(DefaultRetention {
+                mode: RetentionMode::Compliance,
+                period: RetentionPeriod::Years(7),
+            }),
+        }),
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ObjectLockConfiguration \
+          xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule>\
+          <DefaultRetention><Mode>COMPLIANCE</Mode><Years>7</Years></DefaultRetention></Rule>\
+          </ObjectLockConfiguration>"
+            .to_vec()
+    );
+}
+
+/// S4.6 Object Lock slice 2: PutObjectLockConfiguration's head. PRESERVE: a body with an SDK's Content-MD5, and with
+/// none. DENY on the same request: `x-amz-bucket-object-lock-token` and `x-amz-mfa` (501, refused, never ignored),
+/// an empty body, a body over 1 KiB (from its declared length), a bad bucket name.
+#[test]
+fn put_object_lock_configuration_args_preserve_and_deny() {
+    let put = |bucket: &[u8], framing, headers| {
+        put_object_lock_configuration_args(&req(
+            S3OperationId::PutObjectLockConfiguration,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    let n = Framing::Length(200);
+    assert_eq!(put(b"photos", n, vec![]).expect("no digest").body_len, 200);
+    assert!(matches!(
+        put(
+            b"photos",
+            n,
+            vec![(b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg==")]
+        )
+        .map(|a| a.digest),
+        Ok(Some(BodyDigest::Md5(_)))
+    ));
+    for h in [&b"x-amz-bucket-object-lock-token"[..], b"x-amz-mfa"] {
+        assert_eq!(
+            code(put(b"photos", n, vec![(h, b"token")])),
+            codes::S3_HEADER_UNSUPPORTED
+        );
+    }
+    assert_eq!(
+        code(put(b"photos", Framing::Length(0), vec![])),
+        codes::S3_MISSING_BODY
+    );
+    assert_eq!(
+        code(put(
+            b"photos",
+            Framing::Length(OBJECT_LOCK_BODY_MAX + 1),
+            vec![]
+        )),
+        codes::S3_XML_MALFORMED
+    );
+    assert!(put(b"photos", Framing::Length(OBJECT_LOCK_BODY_MAX), vec![]).is_ok());
+    assert_eq!(code(put(b"Bad_Name", n, vec![])), dm::DM_INVALID_NAME);
+}
+
+/// S4.6 Object Lock slice 2: PutObjectLockConfiguration renders 200 with no body; GetObjectLockConfiguration 200 with
+/// the document framed verbatim, `application/xml`.
+#[test]
+fn object_lock_configuration_outcomes_render_as_s3_answers() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let r = a.render_success(SuccessOutcome::PutObjectLockConfiguration, &rid());
+    assert_eq!((r.status, r.body.len()), (200, 0));
+    let document = render_object_lock_configuration(&ObjectLockConfiguration {
+        default_retention: Some(DefaultRetention {
+            mode: RetentionMode::Governance,
+            period: RetentionPeriod::Days(30),
+        }),
+    });
+    let r = a.render_success(
+        SuccessOutcome::GetObjectLockConfiguration {
+            document: document.clone(),
+        },
+        &rid(),
+    );
+    assert_eq!((r.status, &r.body), (200, &document));
+    assert!(
+        r.headers
+            .iter()
+            .any(|(n, v)| *n == "Content-Type" && v == "application/xml")
+    );
+}
+
+/// SEAM-21 slice 1: GetBucketLimits' head is DeleteBucket's. PRESERVE: no body, an empty one. DENY: a body
+/// (`S3_OPERATION_UNSUPPORTED`), a conditional (`S3_HEADER_UNSUPPORTED`: the read is never conditional), a bad name.
+#[test]
+fn get_bucket_limits_args_preserve_and_deny() {
+    let get = |bucket: &[u8], framing, headers| {
+        get_bucket_limits_args(&req(
+            S3OperationId::GetBucketLimits,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    assert!(get(b"photos", Framing::None, vec![]).is_ok());
+    assert!(get(b"photos", Framing::Length(0), vec![]).is_ok());
+    assert_eq!(
+        code(get(b"photos", Framing::Length(2), vec![])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(get(
+            b"photos",
+            Framing::None,
+            vec![(b"if-match", b"\"lim-1\"")]
+        )),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    assert_eq!(
+        code(get(b"Bad_Name", Framing::None, vec![])),
+        dm::DM_INVALID_NAME
+    );
+}
+
+/// SEAM-21 slice 1: PutBucketLimits' head. PRESERVE: a body with `If-Match: "lim-0"` (no document yet) and
+/// `"lim-17"`, read as generations 0 and 17, with or without a digest; a body at the 4 KiB bound. DENY: no `If-Match`
+/// (`ERR_PRECONDITION_REQUIRED`), two of them, `*`, a weak or another ETag (`ERR_REVISION_CONFLICT`, 412
+/// `PreconditionFailed`), another conditional (`S3_HEADER_UNSUPPORTED`), no body (`S3_MISSING_BODY`), a body over the
+/// bound (`ADM_LIMIT_ENCODING_INVALID`, 400 `InvalidArgument`), a chunked body, a bad name.
+#[test]
+fn put_bucket_limits_args_preserve_and_deny() {
+    let put = |bucket: &[u8], framing, headers| {
+        put_bucket_limits_args(&req(
+            S3OperationId::PutBucketLimits,
+            Some(bucket),
+            framing,
+            headers,
+        ))
+    };
+    let n = Framing::Length(64);
+    let m: &[u8] = b"if-match";
+    let a0 = put(b"photos", n, vec![(m, b"\"lim-0\"")]).expect("lim-0");
+    assert_eq!((a0.body_len, a0.expected_generation), (64, 0));
+    assert!(a0.digest.is_none());
+    let a17 = put(
+        b"photos",
+        n,
+        vec![
+            (b"If-Match", b"\"lim-17\""),
+            (b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg=="),
+        ],
+    )
+    .expect("lim-17");
+    assert_eq!(a17.expected_generation, 17);
+    assert!(matches!(a17.digest, Some(BodyDigest::Md5(_))));
+    assert!(
+        put(
+            b"photos",
+            Framing::Length(LIMITS_BODY_MAX),
+            vec![(m, b"\"lim-1\"")]
+        )
+        .is_ok()
+    );
+    // DENY: the If-Match
+    assert_eq!(
+        code(put(b"photos", n, vec![])),
+        err::ERR_PRECONDITION_REQUIRED
+    );
+    for bad in [
+        &b"*"[..],
+        b"W/\"lim-1\"",
+        b"\"lim-01\"",
+        b"\"lim-\"",
+        b"\"lim-1\", \"lim-2\"",
+        b"\"abc\"",
+        b"lim-1",
+    ] {
+        let e = put(b"photos", n, vec![(m, bad)]).expect_err("a bad If-Match");
+        assert_eq!(
+            e.error().code(),
+            err::ERR_REVISION_CONFLICT,
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+        let s3 =
+            nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Bucket);
+        assert_eq!((s3.http, s3.code), (412, "PreconditionFailed"));
+    }
+    assert_eq!(
+        code(put(
+            b"photos",
+            n,
+            vec![(m, b"\"lim-1\""), (m, b"\"lim-1\"")]
+        )),
+        err::ERR_REVISION_CONFLICT
+    );
+    // DENY: every other conditional is still refused
+    assert_eq!(
+        code(put(
+            b"photos",
+            n,
+            vec![(m, b"\"lim-1\""), (b"if-none-match", b"*")]
+        )),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    // DENY: the body
+    assert_eq!(
+        code(put(b"photos", Framing::Length(0), vec![(m, b"\"lim-1\"")])),
+        codes::S3_MISSING_BODY
+    );
+    let e = put(
+        b"photos",
+        Framing::Length(LIMITS_BODY_MAX + 1),
+        vec![(m, b"\"lim-1\"")],
+    )
+    .expect_err("over the bound");
+    assert_eq!(
+        e.error().code(),
+        nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID
+    );
+    let s3 = nv_stx_errors::map::s3::to_s3(e.error(), nv_stx_errors::map::s3::S3Resource::Bucket);
+    assert_eq!((s3.http, s3.code), (400, "InvalidArgument"));
+    assert_eq!(
+        code(put(b"photos", Framing::Chunked, vec![(m, b"\"lim-1\"")])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(put(b"Bad_Name", n, vec![(m, b"\"lim-1\"")])),
+        dm::DM_INVALID_NAME
+    );
+}
+
+/// SEAM-21 slice 1: the success renderings. GetBucketLimits is `200` with the view verbatim, `application/json` and
+/// the document's ETag (`"lim-0"` for none); PutBucketLimits is `200` with no body and the new ETag.
+#[test]
+fn bucket_limits_successes_render() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let view = br#"{"scope":"bucket","generation":"0"}"#.to_vec();
+    let r = a.render_success(
+        SuccessOutcome::GetBucketLimits {
+            document: view.clone(),
+            generation: 0,
+        },
+        &rid(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/json"));
+    assert_eq!(r.header("etag"), Some("\"lim-0\""));
+    assert_eq!(r.body, view);
+    let r = a.render_success(SuccessOutcome::PutBucketLimits { generation: 18 }, &rid());
+    assert_eq!((r.status, r.body.len()), (200, 0));
+    assert_eq!(r.header("etag"), Some("\"lim-18\""));
 }

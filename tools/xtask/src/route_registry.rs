@@ -140,6 +140,9 @@ struct Doc {
     problems: Vec<ProblemStatus>,
     #[serde(default)]
     headers: Vec<Header>,
+    /// The row's own query words (beyond a paged row's `page_size` and `cursor`), emitted after them.
+    #[serde(default)]
+    query: Vec<Header>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -459,6 +462,17 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
                 ));
             }
         }
+        let mut words = BTreeSet::new();
+        for q in &row.openapi.query {
+            let paging =
+                row.page_bounds.is_some() && ["page_size", "cursor"].contains(&q.name.as_str());
+            if !kind_re.is_match(&q.name) || paging || !words.insert(q.name.as_str()) {
+                err(format!(
+                    "query {}: not a unique snake_case word, or generated from page_bounds",
+                    q.name
+                ));
+            }
+        }
     }
     for n in r.path_params.keys() {
         if !used_params.contains(n) {
@@ -677,6 +691,11 @@ fn openapi_operation(row: &Row) -> Value {
         );
         params.push(json!({ "name": "cursor", "in": "query", "required": false,
             "schema": { "type": "string" } }));
+    }
+    for q in &row.openapi.query {
+        params.push(
+            json!({ "name": q.name, "in": "query", "required": q.required, "schema": q.schema }),
+        );
     }
     if !params.is_empty() {
         op.insert("parameters".into(), Value::Array(params));
@@ -1034,6 +1053,70 @@ mod tests {
             );
             assert!(query(&doc, "/v1/things/{item_id}").is_empty());
         }
+    }
+
+    /// S4.2 g: a row's `openapi.query` words are declared as query parameters with their `required` and schema;
+    /// DENY: a word twice, a word that is not snake_case, and `page_size`/`cursor` beside `page_bounds`.
+    #[test]
+    fn query_words_are_declared_and_checked() {
+        let with = |words: &str| {
+            row("things.get", "GET", "/v1/things/{item_id}").replace(
+                r#""problems":["#,
+                &format!(r#""query":[{words}],"problems":["#),
+            )
+        };
+        let tenant = r#"{"name":"tenant_id","required":true,"schema":{"type":"string"}}"#;
+        let out =
+            generate_from(&reg(&[row("me.get", "GET", "/v1/me"), with(tenant)]), FRAME).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        assert_eq!(
+            doc["paths"]["/v1/things/{item_id}"]["get"]["parameters"],
+            json!([{ "name": "tenant_id", "in": "query", "required": true, "schema": { "type": "string" } }])
+        );
+        assert!(doc["paths"]["/v1/me"]["get"].get("parameters").is_none());
+        let twice = format!("{tenant},{tenant}");
+        let camel = r#"{"name":"tenantId","required":true,"schema":{"type":"string"}}"#;
+        for bad in [twice.as_str(), camel] {
+            let e = errs(&[row("me.get", "GET", "/v1/me"), with(bad)]);
+            assert!(e.contains("query"), "{bad}: {e}");
+        }
+        let paged = with(r#"{"name":"cursor","required":false,"schema":{"type":"string"}}"#)
+            .replace(
+                r#""page_bounds":null"#,
+                r#""page_bounds":{"min":1,"max":10}"#,
+            );
+        assert!(errs(&[row("me.get", "GET", "/v1/me"), paged]).contains("query cursor"));
+    }
+
+    /// A row's own `query` words are emitted as optional or required query parameters with their schema, after the
+    /// header parameters; a row without them declares none.
+    #[test]
+    fn a_rows_query_words_are_declared_as_query_parameters() {
+        let with = row("me.get", "GET", "/v1/me").replace(
+            r#""problems":"#,
+            r#""query":[{"name":"teardown","required":false,"schema":{"type":"string","enum":["drain","cancel"],"default":"drain"}}],"problems":"#,
+        );
+        assert_ne!(with, row("me.get", "GET", "/v1/me"), "the fixture moved");
+        let out = generate_from(
+            &reg(&[with, row("things.get", "GET", "/v1/things/{item_id}")]),
+            FRAME,
+        )
+        .unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let query = |path: &str| -> Vec<Value> {
+            doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .map(|ps| ps.iter().filter(|p| p["in"] == "query").cloned().collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            query("/v1/me"),
+            vec![
+                json!({ "name": "teardown", "in": "query", "required": false, "schema": {
+                "type": "string", "enum": ["drain", "cancel"], "default": "drain" } })
+            ]
+        );
+        assert!(query("/v1/things/{item_id}").is_empty());
     }
 
     /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.

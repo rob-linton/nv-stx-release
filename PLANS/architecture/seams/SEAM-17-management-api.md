@@ -11,7 +11,7 @@
 | Owning crates | `crates/nv-stx-mgmt-api/` (route registry, operation IDs, resource envelope, error codes, warnings, pagination and idempotency types, discovery/readiness/footprint schemas, package/upload/upgrade/enrollment/recovery types, PCFG descriptor profile and pure validation engine, product-dispatch bodies of contract family `nv-stx.mgmt-handler.v1`, the complete supervisor-channel (SCC) message set of `schemas/rpc/mgmt/v1/service-control.proto` (§3.21.1; `nv-stx-runtime::supervisor` implements both ends, SEAM-19 §3.7), host-journal payload types, coverage-manifest types, OpenAPI generation; feature `client` = generated HTTP client; feature `dev` = `/dev/v1` types); `services/nv-stx-agent/src/mgmt/` (proposed path; router, listeners, built-in handlers, MGT host-journal payloads, local sockets, dispatcher, agent side of the SCC, read-only development-mode projection, recovery); `tools/nv-stxctl/`. `crates/nv-stx-mgmt-api/` declares `[package.metadata.nv-stx] seams-owned = ["SEAM-17"]` and exposes `pub const SEAM_VERSION: &str = "0.1";` (brief §4). `services/nv-stx-agent` and `tools/nv-stxctl` declare `seams-owned = []` and list "SEAM-17" in `seams-consumed`. Their SEAM-17 enforcement points carry `// SEAM-17 INV-MGT-NN:` comments (SEAM-01 §3.2) |
 | Consuming crates/services | `services/nv-stx-console/`, `services/nv-stx-lb/`, `services/nv-stx-storage/`, `services/nv-stx-kms/`, `services/nv-stx-verifier/`, `providers/cp-023-admin/`, `providers/cp-018-authz/`, `providers/cp-019-tikv-metadata/`, `providers/cp-020-rack-telemetry/`, `providers/cp-021-s3/`, `providers/cp-005-backup/`, `providers/cp-022-kms-adapters/`, `providers/authn-reference/`, `plugins/*` (configuration descriptors and callbacks), `crates/nv-stx-auth/`, `crates/nv-stx-identity/`, `crates/nv-stx-package/`, `crates/nv-stx-extension/`, `crates/nv-stx-extension-api/`, `crates/nv-stx-console-proto/`, `crates/nv-stx-runtime/` (`supervisor` module, SEAM-19 §3.7), `crates/nv-stx-telemetry/`, `crates/nv-stx-config/`, `crates/nv-stx-errors/`, `crates/nv-stx-types/`, `crates/nv-stx-admission/`, `crates/nv-stx-topology/`, `crates/nv-stx-billing/`, `crates/nv-stx-backup/`, `crates/nv-stx-platform/`, `crates/nv-stx-testkit/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`, `tests/scenarios/mgt/`. Crates and providers not in brief §4 (`nv-stx-package`, `nv-stx-extension-api`, `nv-stx-billing`, `nv-stx-backup`, `nv-stx-platform`, `providers/cp-005-backup/`, `providers/cp-022-kms-adapters/`, `providers/authn-reference/`) are SEAM-01 [PROPOSED] additions (SEAM-01 OD-WS-08); each consumer declares `seams-consumed = ["SEAM-17"]` |
 | Machine-readable schemas | `schemas/errors/mgt.v1.toml` (`MGT_*` codes, domain `0x11`; kinds, retry and effect defaults approved by SEAM-20 §3.4), `schemas/records/mgmt/host-journal-mgt.v1.cddl` (MGT payloads of SEAM-19 journal records, §3.13) |
-| Planned schemas (created with the code that first needs them) | `schemas/openapi/nv-stx-management.v1.openapi.json` (generated, committed), `schemas/openapi/nv-stx-dev.v1.openapi.json` (`/dev/v1`), `schemas/openapi/route-registry.v1.json`, `schemas/openapi/coverage-manifest.v1.schema.json` and the release instance `schemas/openapi/coverage-manifest.json`, `schemas/openapi/capabilities.v1.schema.json`, `schemas/openapi/readiness.v1.schema.json`, `schemas/openapi/components/warning.v1.json` (§3.9; referenced by SEAM-16 and SEAM-23), `schemas/config/pcfg/descriptor-profile.v1.schema.json`, `schemas/config/pcfg/exact-number.v1.schema.json`, `schemas/rpc/mgmt/v1/dispatch.proto` (bodies of contract family `nv-stx.mgmt-handler.v1`, §3.2.1), `schemas/rpc/mgmt/v1/config-callback.proto`, `schemas/rpc/mgmt/v1/service-control.proto` (the complete SCC message set and its versioning, §3.21.1; SEAM-19 §3.7 owns only the socket path, direction, peer check and packetization), `schemas/records/mgmt/failpoints.v1.json`, `schemas/records/mgmt/repro-bundle.v1.schema.json`, golden fixtures under `schemas/openapi/fixtures/` and `schemas/config/pcfg/fixtures/` (all to be created; `schemas/config/pcfg/` and `schemas/rpc/mgmt/` are subdirectories this seam adds, OD-MGT-17) |
+| Planned schemas (created with the code that first needs them) | `schemas/openapi/nv-stx-management.v1.openapi.json` (generated, committed), `schemas/openapi/nv-stx-dev.v1.openapi.json` (`/dev/v1`; exists since #1796), `schemas/openapi/route-registry.v1.json`, `schemas/openapi/coverage-manifest.v1.schema.json` and the release instance `schemas/openapi/coverage-manifest.json`, `schemas/openapi/capabilities.v1.schema.json`, `schemas/openapi/readiness.v1.schema.json`, `schemas/openapi/components/warning.v1.json` (§3.9; referenced by SEAM-16 and SEAM-23), `schemas/config/pcfg/descriptor-profile.v1.schema.json` and `schemas/config/pcfg/exact-number.v1.schema.json` (both exist since #1789), `schemas/rpc/mgmt/v1/dispatch.proto` (bodies of contract family `nv-stx.mgmt-handler.v1`, §3.2.1), `schemas/rpc/mgmt/v1/config-callback.proto`, `schemas/rpc/mgmt/v1/service-control.proto` (the complete SCC message set and its versioning, §3.21.1; SEAM-19 §3.7 owns only the socket path, direction, peer check and packetization), `schemas/records/mgmt/failpoints.v1.json`, `schemas/records/mgmt/repro-bundle.v1.schema.json`, golden fixtures under `schemas/openapi/fixtures/` and `schemas/config/pcfg/fixtures/` (all to be created; `schemas/config/pcfg/` and `schemas/rpc/mgmt/` are subdirectories this seam adds, OD-MGT-17) |
 | Architecture sources | MVP §1 (L14, L18, L22-L28), §3 (L140-L146, L170-L173, L181-L256), §4 (L310-L347), §6 (L450-L466), §7 (L524, L564), §10 (L667, L678), §11 (L776-L810), §12 (L856-L868), §15 (L1015-L1081), §16 (L1091, L1157-L1195), §18 (L1282-L1362), §20 (L1414-L1552), §21 (L1554-L1585), §22-§23 (L1621-L1752); ADMIN §1-§10 (L11-L376); PCFG §1-§7 (L11-L213); DIST §2-§6 (L41-L155); PDE §2-§8 (L23-L171); MKT intro, §1, §3, §9, §11, §13, §16-§17 (L5-L774); CPD intro, §1-§7 (L5-L294); COV §0-§11 (L3-L251); CONF preamble, §1, §5.5-§5.6, §7, §12-§15 (L11-L641); NVI §2, §3, §6 (L39-L171); FPC §2-§7 (L32-L128); CHECK (L13-L100); FUTURE-FEATURES (L11-L124); FUTURE-AI-DATA-CENTER-PLAN (L19-L123); AI-DATA-FACTORY-FEATURE-GAPS §3.18 (L201) |
 
 ## 1 Purpose and boundary
@@ -397,6 +397,72 @@ requested by SEAM-18 0.10 §13).
   [PROPOSED] (#1321, lane nv-stx3) The finding above is closed: code 22 `core.enable` is the `action` of the
   `dep.core.enabled` event as built (it was 1, which is `unrouted`; `ACTION_CORE_ENABLE`,
   `services/nv-stx-agent/src/mgmt/core_audit.rs`, with a test that pins it). The next free code is 25.
+
+  [PROPOSED] (SEAM-17 owner rulings, lane nv-stx3, 9-10 November 2026; as built on main) **The register past 24.**
+  These are the codes main's code writes in field 10 `action` (constants cited; the four agent rows are also
+  `audit_code`s in `route-registry.v1.json`):
+
+  | `audit_code` | Operation | Route |
+  |---|---|---|
+  | 25 | `system.plugin_installations.create` | `POST /v1/system/plugin-installations` (agent; `mgmt/installations.rs` `ACTION_PLUGIN_INSTALLATION`). See the note below the table |
+  | 25 | `console.administrators.role_change` | console: `POST /v1/system/console-administrators` with a role and `PATCH …/{principal_id}` (`con.admin.role_changed` 0x000B000E; console `api/audit.rs` `ACTION_ADMINISTRATORS_ROLE_CHANGE`) |
+  | 28 | `console.trust.update` | console: `PUT /v1/system/trust`, the console's own trust policy in its store (interim string kind `con.trust.changed` on the `0xC00C` path; `api/trust.rs` `AUDIT_TRUST_CHANGED_ACTION`) |
+  | 29 | `console.device_groups.change` | console: `/v1/system/device-groups` create, rename and delete (`con.device_group.changed` 0x000B0012; `api/groups.rs`) |
+  | 34 | `console.package_sources.change` | console: `/v1/system/package-sources` create, update and delete (`con.source.changed` 0x000B0013; `api/sources.rs`) |
+  | 36 | `console.package_cache.evict` | console: `DELETE /v1/system/package-cache/{digest}` (interim `con.package.evicted` on the `0xC00C` path; `api/cache_evict.rs`) |
+  | 37 | the console's package import (operation name owed) | console: an import under `/v1/system/plugin-packages` that reached the dial step (interim `con.package.imported` on the `0xC00C` path; `api/import.rs` `AUDIT_PACKAGE_IMPORTED_ACTION`) |
+  | 38 | `local.recovery.policy.update` | `POST /local/v1/recovery/policy` (agent.mgmt.local; `mgmt/claim_audit.rs`) |
+  | 39 | `system.accounts.create` | `POST /v1/system/accounts` (`mgt.account.created`; `mgmt/accounts.rs`) |
+  | 40 | `system.accounts.disable` | `POST /v1/system/accounts/{principal_id}/disable` (`mgt.account.disabled`; `mgmt/accounts.rs`) |
+  | 55 | `recovery.sessions.create` | `POST /v1/recovery/sessions` (`recovery/login.rs` `ACTION_RECOVERY_SESSION_CREATE`) |
+  | 56 | `system.device_authorizations.create` | console: `POST /v1/system/device-authorizations` (anonymous; only a create the pre-authentication budget admitted) |
+  | 57 | `system.device_authorizations.approve` | console: `POST /v1/system/device-authorizations/{dz}/approve` |
+  | 58 | `system.device_authorizations.deny` | console: `POST /v1/system/device-authorizations/{dz}/deny` |
+  | 59 | `system.device_authorizations.redeem` | console: `POST /v1/system/device-authorizations/{dz}/redeem` (anonymous) |
+  | 60 | `system.registered_devices.update` | console: `PATCH /v1/system/registered-devices/{device_id}` |
+  | 61 | `system.deployment_jobs.create` | console: `POST /v1/system/deployment-jobs` |
+  | 62 | `dev.sessions.create` | PDK console: `POST /dev/v1/sessions` |
+  | 63 | `dev.sessions.stop` | `POST /dev/v1/sessions/{ds}/stop` |
+  | 64 | `dev.sessions.os_actions.create` | `POST /dev/v1/sessions/{ds}/os-actions` |
+  | 65 | `dev.sessions.builds.create` | `POST /dev/v1/sessions/{ds}/builds` |
+  | 66 | `dev.sessions.builds.cancel` | `POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` |
+  | 67 | `dev.sessions.artifacts.create` | `POST /dev/v1/sessions/{ds}/artifacts` |
+  | 68 | `dev.sessions.bundles.create` | `POST /dev/v1/sessions/{ds}/bundles` |
+  | 69 | `dev.sessions.core_bootstraps.create` | `POST /dev/v1/sessions/{ds}/core-bootstraps` |
+  | 70 | `console.store.recover` | none: the console store's recovery after a reboot under an earlier boot's poison marker (`con.store.recovered`), system-originated like 19 and 22 |
+
+  Codes 56-70 name console write routes that had no registered operation name, so the names were assigned, not
+  copied. They are path-derived in the style of 21 and 23, and a route nested under `/dev/v1/sessions/{ds}/` keeps
+  `sessions` in its name. They were ruled as 40-54 on 9 November 2026 and renumbered to 56-70 on 10 November before
+  merge, because 39 and 40 went to `system.accounts.*` and 55 to `recovery.sessions.create` (console `api/audit.rs`
+  `ACTION_DEVICE_AUTHORIZATIONS_CREATE` ff.). Code 70 has no route: SEAM-18's codec refuses `action` 0 except on a
+  `.denied` kind with `action_zero = "pre-parse-denial"`, so a system-originated event takes a code with route `none`.
+  The SEAM-18 kinds these codes go with are SEAM-18 §3.6's console C1 rows.
+
+  A code the console shares with the card registry names the same operation. The console's `PUT /v1/system/trust`
+  (28) changes the console's own trust policy in its store, and the card's (11, `system.trust.update`) changes the
+  card's journal: they are two operations with two codes.
+
+  Finding (main as built): 25 is written by both the agent's `system.plugin_installations.create` and the console's
+  `console.administrators.role_change`. Records of the two are told apart by kind (`ext.installation.*`
+  0x00080004-0x00080006 against `con.admin.role_changed`). The owner ruling of 10 November 2026 keeps 25 for the
+  console and moves `system.plugin_installations.create` to 73; that move is not on main yet, and its row lands with
+  the code. No code on main writes 26, 27, 30-33, 35 or 41-54. Codes from 71 up are assigned to open PRs (lanes
+  nv-stx3 and nv-stx4) and land here when their code merges.
+
+  [PROPOSED] (#1908 103face8e, S2.2 tasks 5b, 5c and 5d-a; #1909 4259febd2, the revoke; lane nv-stx4 and nv-stx6,
+  nv-stx3's rulings as owner) **The installation codes as built.** Each is the `audit_code` of its
+  `route-registry.v1.json` row and the `action` the agent writes (`mgmt/installations.rs` `ACTION_PLUGIN_INSTALLATION_*`,
+  `mgmt/package/staged_remove.rs` `ACTION_STAGED_DELETE`):
+
+  | `audit_code` | Operation | Route |
+  |---|---|---|
+  | 74 | `system.plugin_installations.update` | `PATCH /v1/system/plugin-installations/{installation_id}` (`ext.installation.disabled` / `ext.installation.enabled`) |
+  | 75 | `system.plugin_packages.staged.delete` | `DELETE /v1/system/plugin-packages/staged/{artifact_digest}` (`ext.package.staged_removed`) |
+  | 76 | `system.plugin_installations.delete` | `DELETE /v1/system/plugin-installations/{installation_id}` (`ext.installation.removed`) |
+  | 77 | `system.plugin_installations.revoke` | `POST /v1/system/plugin-installations/{installation_id}/revoke` (`ext.installation.revoked`) |
+
+  `system.plugin_installations.get` (`GET …/{installation_id}`) is a read and has no `audit_code`.
 
 Reserved prefixes [PROPOSED]: `/v1/auth/`, `/v1/me`, `/v1/recovery`, `/v1/openapi.json`, `/v1/capabilities`,
 `/v1/health`, `/v1/readiness`, `/v1/operations`, `/v1/system/plugin-packages`, `/v1/system/plugin-installations`,
@@ -956,6 +1022,18 @@ Until the 0x0042 reconcile record exists, a mutation whose journal append fails 
 any retry, and a retry with the same Idempotency-Key never applies twice. 0x0042 adds the reference, and the residual
 closes then. (Code today still closes the connection without a body, as the finding above says, so this answer is owed.)
 
+[PROPOSED] (#1874, INV-MGT-07/-10, lane nv-stx3; on main at 682dea928) **§3.6, durable node-local idempotency as
+built.** `PUT /v1/system/trust` and `POST /v1/system/console-bindings` record and replay through the `0x0042`
+`IdempotencyRecord`s of the host journal, the one store (`services/nv-stx-agent/src/mgmt/idempotency.rs`, called
+from `mgmt/package.rs` and `mgmt/console.rs`). The binding is SEAM-20 §3.16's digest; the record goes in the
+mutation's batch, re-checked under the append's lock, and only a committed outcome is recorded. A replay answers the
+recorded status, body and entity tag with `Idempotent-Replayed: true`; a body over 1 KiB is recorded as its SHA-256
+and re-rendered from its resource link, and a rendering that is unavailable or differs is
+`ERR_IDEMPOTENCY_STORE_UNAVAILABLE`, never a second execution. The capacity is 1,024 unexpired records or 1 MiB,
+then `MGT_LOCAL_PERSIST_FAILED` with nothing run. Retention runs on the boot clock (SEAM-20 §3.16); the payload gains
+the optional keys `? 18 boot_id` and `? 19 boottime_ns` (`schemas/records/mgmt/host-journal-mgt.v1.cddl`). Other
+node-authority mutation routes do not use it yet.
+
 ### 3.9 Warnings
 
 [ARCH] Every plugin and provider update, replacement, reconfiguration, disable or removal returns the same
@@ -1495,6 +1573,19 @@ unsupported; installed services with missing dependencies report unavailable (PC
 
 [PROPOSED] (#1222, lane nv-stx3) **SEAM-17 §3.12, Trust:** `GET /v1/system/trust` at node authority is served as `system.trust.get`, with node.admin and the trimmed v1 `TrustView`: it shows the verifier's own policy; KeyView carries fingerprints, never key bytes; `source` is operator, builtin or none; `ETag` is the generation. The record `0x8011` and the `PUT` follow in the next slice (S6-R20).
 
+[PROPOSED] (#1499, S0.7 WP-M0-07 task 7, lane nv-stx; on main at 37db58636) **SEAM-17 §3.12, Auth: node-local
+accounts.** `GET /v1/system/accounts` (`system.accounts.list`), `POST /v1/system/accounts` (`system.accounts.create`,
+audit code 39) and `POST /v1/system/accounts/{principal_id}/disable` (`system.accounts.disable`, audit code 40) are
+`Builtin` rows, node authority, node.admin only; the claim's restricted host-maintenance session is refused, as on
+every other node.admin route. A node administrator grants only `node.operator` and `node.read-only` (SEAM-14 §3.19).
+Each create or disable is one batch of its `0x8060` record and its J1 record (`mgt.account.created` 0x0007000D or
+`mgt.account.disabled` 0x0007000E, SEAM-18 §3.6); `Idempotency-Key` is required on both
+(`services/nv-stx-agent/src/mgmt/accounts.rs`). A disabled account's sessions stop at their next use: a session whose
+account is no longer active answers 403 `AUZ_PRINCIPAL_INACTIVE` on `agent.mgmt`, never a 401
+(`mgmt/session.rs`). §3.24.1 verbs: `nv-stxctl accounts list`, `accounts create --login <l> --roles <r>[,<r>]
+--password-file <f> --idempotency-key <k>` (the password only from a 0600 file the caller owns, never argv) and
+`accounts disable <principal_id> --idempotency-key <k>` (`tools/nv-stxctl/src/remote.rs`).
+
 [PROPOSED] (#1328, lane nv-stx3) **SEAM-17 §3.12, Evidence: the audit read window.** `GET /v1/system/audit` reads
 only its page window: it asks the store for `page_size` + 1 records above the cursor's position
 (`JournalBootstrapStore::audit_records`), never the whole history.
@@ -1806,6 +1897,69 @@ revoked | removed` of SEAM-16 `EffectiveInstallState`; `revoked` carries `revoca
 DELETE) carries `PLUGIN_CHANGE_WARNING` (§3.9) and creates an operation when it changes runtime state. A
 selected provider that is missing makes the dependent operation fail with kind `plugin_missing`
 (`EXT_PROVIDER_MISSING`); it never becomes `none` [ARCH] (ADMIN §5 L180).
+
+[PROPOSED] **As built on main** (#1908 103face8e, S2.2 tasks 5b, 5c, 5d-a; #1909 4259febd2, the revoke; #1940
+9341ef8a0, M3; #1969 e9839f185, 5d-b-3; #1934 c256f0b74, the `teardown` query in OpenAPI). The routes are node
+authority, `Builtin`, role `node.admin`, feature `API-B29`, `channel_delegable`; the mutations are in channel group
+`installations`, and the view and `GET /v1/operations/{operation_id}` in `observe` (`route-registry.v1.json`
+L1437-L1750). Over the channel a binding's delegate reads and changes only an installation its own binding created,
+and reads only operations it initiated; ownership is checked before the installation is read, and any other ID is the
+concealed 404 (INV-MGT-09; `services/nv-stx-agent/src/mgmt/installations.rs` L53-L58). Every mutation answers only
+after its host-journal batch's `fdatasync` (INV-MGT-07). Types: `crates/nv-stx-mgmt-api/src/installation.rs`.
+
+- **PATCH** `…/{installation_id}` (`system.plugin_installations.update`): body `InstallationPatch` ≤ 16 KiB,
+  `desired_state` `enabled` or `disabled` required; `removed`, `release` and `config` are `ERR_UNSUPPORTED`; any other
+  value `MGT_FIELD_INVALID` (installation.rs L183-L199). `Idempotency-Key` and exactly one `If-Match` = the revision
+  ETag `"r<n>"`, `n` the number of the installation's `0x8032` records: none is 428, stale 412. While an install is
+  pending, 409 `DEP_GENERATION_CONFLICT`. An enable is refused on a revoked (`DEP_ARTIFACT_REVOKED`), failed
+  (`ERR_UNSUPPORTED`) or removed or replaced installation (`ERR_FAILED_PREREQUISITE`) and needs its release still
+  staged and eligible; a disable of a revoked installation is `DEP_ARTIFACT_REVOKED`. The state it already has
+  journals nothing. Otherwise one batch: the `0x8032` record with the new desired state (effective state unchanged),
+  the `plugin_installation` operation already `succeeded`, and the audit record (action 74). The 202
+  `InstallationAccepted` carries the new `revision`. The provider set then stops or starts the instance's unit
+  (agent installations.rs L903-L926, L688-L691).
+- **GET** `…/{installation_id}` (`system.plugin_installations.get`): 200 `InstallationView` {`installation_id`,
+  `target_instance`, `artifact_digest`, `generation`, `state` (effective), `desired_state` (`removed` derived from a
+  removal), `revision`, `dep_code?`, `state_reason?`, `revocation_floor?`, `reason?`} with `ETag` `"r<n>"`.
+  `state_reason` is `pending_unit_edge` while desired is disabled and the record still `active`, and
+  `release_kept_reclaim_pending` once removed (installation.rs L366-L400; agent installations.rs L1135-L1180).
+- **Staged DELETE** `/v1/system/plugin-packages/staged/{artifact_digest}` (`system.plugin_packages.staged.delete`):
+  no body, no `If-Match`, `Idempotency-Key` required (same key and digest replays the 204, another digest
+  `ERR_IDEMPOTENCY_KEY_REUSED`). 409 `EXT_PACKAGE_REFERENCED` while an installation in any state but `removed` pins
+  the digest, an upload of it is `open` or `completing`, a provider runs from its release, or (a `core` artifact) it is
+  the running core or named by an unsettled upgrade; the problem's `installations` param names a bounded list, a
+  delegate's only its own. One batch: `0x8030` payload v2 `removed` and `ext.package.staged_removed` (action 75); the
+  204 follows, then the tree is removed (`mgmt/package/staged_remove.rs` L1-L29).
+- **DELETE** `…/{installation_id}[?teardown=drain|cancel]` (`system.plugin_installations.delete`): `teardown` at most
+  once, default `drain`, anything else 422 `MGT_FIELD_INVALID`; over the channel no query is delegable, so always
+  `drain`. `Idempotency-Key` required; a key the principal used on another operation of the installation, its revoke
+  included, is `ERR_IDEMPOTENCY_KEY_REUSED` with nothing written. Removable: `failed` or `revoked` with no provider
+  session up from its release, or `active`, desired enabled or disabled (5d-b-3 reverses 5d-a's 409 for an active
+  installation), with nothing pending; otherwise 409 `EXT_INSTALLATION_ACTIVE`. One batch: the `0x8032` v3 `removed`
+  record, for `drain` with a session up its `plugin_installation` operation (`running`), and `ext.installation.removed`
+  (action 76). The answer is 200 `InstallationRemoved` {`installation_id`, `state` `removed`, `prior_state`,
+  `teardown`, `state_reason` `release_kept_reclaim_pending`, `revision`, `operation?`, `warnings`}; `operation` is
+  present only for a drain. The drain sends `SHUTDOWN`, waits up to 10 s (`REVOKE_DRAIN_GRACE`), then the helper's
+  Stop; the operation's terminal rev, alone in its batch, is `succeeded`, or `failed` with `EXT_PROVIDER_STOP_FORCED`
+  in `error_detail_code` when the provider was stopped without closing its session in time, or
+  `awaiting_reconciliation` when the Stop is not known to have run. The forced stop is recorded only in that rev: the
+  removal record and `ext.installation.removed` are the request-time batch, never rewritten (XO ruling R1, 12 November
+  2026). `cancel` stops at once, with no operation. Release files stay (agent installations.rs L59-L82, L1300-L1312,
+  L1330-L1345; `mgmt/providers.rs` L633; registry L1684-L1687).
+- **Revoke** `POST …/{installation_id}/revoke` (`system.plugin_installations.revoke`): body `RevokeRequest` {`reason`
+  required, 1..256 bytes of UTF-8 without a Unicode Cc or Cf character and not shaped like a token or key; `mode`
+  `drain` (default) or `cancel`}; unknown members, `deadline_s` included, are 422 (installation.rs L276-L330).
+  Only an `active` installation is revoked; anything else is 409 `EXT_INSTALLATION_ACTIVE`, and a kept manifest
+  without a readable `security_version` is `DEP_MANIFEST_UNKNOWN_REQUIRED`, with nothing written. One batch: the
+  `0x8032` v4 `revoked` record (floor, reason), the operation already `succeeded`, and `ext.installation.revoked`
+  (action 77, with the mode, never the reason). The 202 is `InstallationRevoked` {`installation_id`, `state`,
+  `prior_state`, `revocation_floor`, `operation`, `revision`, `warnings`}. The mode is then handed to the provider set
+  in process only: `drain` sends `SHUTDOWN` and waits up to 10 s before the Stop, `cancel` (or no mode after a restart)
+  stops at once (agent installations.rs L83-L104).
+- **A create while a revoke or removal drain is pending** on the instance first stops that provider (waiting up to
+  5 s, `PREEMPT_WAIT`); if the Stop does not execute, the create is refused `EXT_REVOKE_STOP_PENDING` with nothing
+  journalled, and a cut-short removal drain's operation records the stop as forced (agent installations.rs
+  L370-L383; `mgmt/providers.rs` L636).
 
 ### 3.15 Core upgrades
 
@@ -2279,6 +2433,31 @@ Exceeding a budget returns kind `dependency_unavailable` (`MGT_VALIDATION_UNAVAI
 counted; repeated budget
 violations by one release are reported in its `/health` [PROPOSED].
 
+[PROPOSED] **As built** (#1933 73fb8b65f, WP-D2-02 task 3, lane nv-stx6): `schemas/rpc/mgmt/v1/config-callback.proto`
+(package `nvstx.mgmt.v1`) is the wire form of the sketch above, carried in `nvwk/1` `INVOKE` /`INVOKE_RESULT`
+(SEAM-16 `HookInput.config_callback` and `HookResult.config_callback`, both field 6) under callback code 0x0100
+`config.validate` or 0x0101 `config.options` (proto L4-L9):
+
+| Message | Fields |
+|---|---|
+| `CallbackKind` | 0 unspecified (refused), 1 `VALIDATE`, 2 `OPTIONS` |
+| `DerivedScope` | 1 `authority` (SEAM-02 `AuthorityScope` ordinal, 0 not stated), 2 `tenant_id`, 3 `namespace_id`, 4 `bucket_id` (16 bytes or empty) |
+| `Dependency` | 1 `field_id`, 2 `value_json` (JSON text) |
+| `ConfigCallbackRequest` | 1 `kind`, 2 `release_digest` (32 B), 3 `schema_digest` (32 B, empty in local development), 4 `scope`, 5 `policy_generation`, 6 `development_epoch` (0 not stated), 7 `field_id` (OPTIONS), 8 `dependencies`, 9 `candidate_json` (not sent yet), 10 `search`, 11 `cursor`, 12 `page_size` (1..200), 13 `candidate_values` (VALIDATE: each field's value as JSON text) |
+| `Verdict` | 0 unspecified (refused, never read as valid), 1 `VERDICT_VALID`, 2 `VERDICT_INVALID` |
+| `FieldError` | 1 `field_id`, 2 `code`, 3 `message` |
+| `OptionItem` | 1 `value`, 2 `label`, 3 `available`, 4 `reason` |
+| `ConfigCallbackResponse` | 1 `field_errors`, 2 `verdict`, 3 `options`, 4 `next_cursor` (empty = last page), 5 `options_revision` (0 not stated) |
+
+Interim bounds (proto L16-L29), checked by the broker on the answer: OPTIONS, `search` ≤ 128 characters, `field_id`
+1..128 bytes, dependencies ≤ 16 KiB, at most `page_size` options with distinct values, `value` and `label` 1..256
+bytes without control characters, `reason` ≤ 256 bytes, `next_cursor` ≤ 512 printable ASCII bytes, the answer ≤ 256
+KiB, no verdict and no `field_errors`. VALIDATE, 1..64 distinct `candidate_values` (≤ 32 KiB in all, none named by a
+dependency); the answer is `VERDICT_VALID` with no `field_errors`, or `VERDICT_INVALID` with 1..64 of them
+(`field_id` 1..128 bytes, `message` 1..256 bytes, `code` 1..64 bytes of `[A-Za-z0-9_.-]`, (`field_id`, `code`)
+distinct), and no options content. Any other answer is refused, never read as valid. Callback `warnings` are not on
+the wire yet (they take a later field number).
+
 #### 3.16.8 Caching and limits
 
 [ARCH] Effective descriptors, configuration and options are private scoped responses that never use a shared
@@ -2373,6 +2552,25 @@ pub struct ConsoleBindingView {
 | Channel enable / disable | `POST /{binding_id}/channel/enable`, `POST /{binding_id}/channel/disable` (+ `Idempotency-Key`) | Node authority on `agent.mgmt.local` only, never over the channel; disable closes the channel and stops reconnecting [ARCH] explicit channel enablement (ADMIN §1.2 L54); [PROPOSED] route |
 | Card ceiling | `PATCH /{binding_id}/ceiling`, body `{"allow": [ActionGroup], "deny": [ActionGroup]}`, `If-Match` | Local authority only (`agent.mgmt.local`), never over the channel; narrowing applies at once and increments `delegation_revision`; widening also needs the console administrator's `PATCH` (SEAM-23 §3.5.3) [PROPOSED] |
 | Unregister | `DELETE /{binding_id}` | Removes the management relationship only; never erases data, leaves the cluster or removes providers [ARCH] (DIST §3 L96) |
+
+[PROPOSED] (#1664, WP-D1-01 S2.1, lanes nv-stx4 and nv-stx3; on main at f65aba775) **§3.17.2 Unregister as built.**
+`DELETE /v1/system/console-bindings/{binding_id}` is the registry row `system.console_bindings.delete`, `RouteClass::LocalOnly`,
+node authority only, `audit_code` 14, no body and no `Idempotency-Key` (`IdempotencyRule::NotApplicable`). It is served
+only to node-root (uid 0) on `agent.mgmt.local`; the network listener conceals it like every `LocalOnly` row, and the
+console channel refuses it (SEAM-23 §3.12 check 6: not `channel_delegable`). Answers
+(`services/nv-stx-agent/src/mgmt/console.rs` `ConsoleHost::unregister`):
+- an `active` or `revoked` binding: 204 after one batch of the `0x8021` frame at `removed` (every other key kept, so
+  key 6 stays in the floor) and its J1 `con.binding.removed` record, one `fdatasync`;
+- an already `removed` binding: 204 with no state batch and one audit-only `con.binding.removed` with `unchanged`; its
+  audit failure is logged and never changes the answer. The repeat answers 204, not the current view (review LOW-4);
+- a `pending` or `transferring` binding: 409 `ERR_OPERATION_NOT_CANCELLABLE`, nothing journalled (no cancelled-claim
+  state and no transfer route exist on main yet);
+- a malformed or unknown ID: the concealed 404.
+
+§3.13.1: the unregister batch is the teardown class (SEAM-13 §3.3 item 8), so a card at the audit mutation floor can
+still leave its console. §3.24.2: the verb is `sudo nv-stxctl console unregister <cb_…> [--socket <path>]`, sent to
+`agent.mgmt.local`. Not yet as built (review MED-2): a non-root caller's 403 is not audited as `mgt.local_only.refused`
+with action 14.
 
 [PROPOSED] (#1103, lane nv-stx3) **§3.17.2 / §3.23, audit_code.** audit_code 10 = `system.console_bindings.create`, the next free row
 after 9 as `console_audit.rs` assigns it. Code 7 is unaccounted for in the current table and stays unused until the
@@ -2709,8 +2907,14 @@ adapter use the same operations (ADMIN §9.5 L338; MVP §20 L1532-L1534; CPD §6
 `services/nv-stx-console/src/api/dev.rs`). Only a `pdk` console serves these; any other role answers the concealed 404.
 - **Planned rows** (SEAM-17 owner ruling, nv-stx3, 10 November 2026). A planned `/dev/v1` row answers an
   authenticated PDK administrator `unsupported_feature` (INV-MGT-34). The concealed 404 is only for an unknown path
-  or another principal's (or an unknown) session ID. Not yet as built: main's console routes only the served rows
-  (`api/actions.rs`), so a planned row still gets the unknown path's concealed 404 until the console follow-up lands.
+  or another principal's (or an unknown) session ID. As built (#1798): every operation that
+  `nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` is a planned row (`api/dev.rs` `planned_rows`, read once
+  from the document), and the console router answers it 501 `ERR_FEATURE_PLANNED` (`unsupported_feature`) after the
+  session (401), action (403) and owner (concealed 404) checks (`api.rs`, the INV-MGT-34 site). An unknown path stays
+  the concealed 404, and the retired `D/debug-sessions` family is unknown, not planned. `D/faults`
+  (create/list/detail/remove, stage `DEV-1`) stays a planned 501 row until its executor slice: a records-only
+  `D/faults` would be a silent no-op (SEAM-17/SEAM-23 owner ruling, nv-stx3 with nv-stx4, 11 November 2026). No
+  console store family is allocated for faults (`0xC018` decodes as unknown, console test `tests/dev.rs`).
 - **`D/os-actions`** (served, `api/dev.rs` `os_actions`): `POST` records one SSH/OS action the tooling reports in the
   session, `inspect` or `restart` of a discovered unit on one of the session's pinned cards (another card is
   `CON_TARGET_MISMATCH`); `GET` lists the session's records. The bodies are SEAM-23 §3.20.4 `OsActionRecord`s
@@ -3328,7 +3532,7 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 | `development` | `enable`, `disable` (local only, uid 0, `agent.admin.local`), `status` (local, `agent.mgmt.local`) | §3.18.2 |
 | `console` (card side) | `register --url`, `status`, `renew` (re-authorization claim), `transfer --url`, `allow <groups>`, `deny <groups>`, `channel enable\|disable`, `credentials renew\|revoke`, `revoke`, `unregister` | §3.17; SEAM-23 §3.23 |
 | `console` (console authority, `--authority console`) | `devices list\|show\|revoke\|remove\|desired-state`, `authorizations approve\|deny`, `sources`, `packages import\|upload\|import-dir\|cache`, `deploy`, `jobs list\|show\|devices\|cancel\|retry\|pause\|resume` | SEAM-23 §3.22-§3.23 |
-| `plugins` | `catalog`, `upload <file.nvx> [--resume <upload_id>]`, `uploads show <upload_id>`, `uploads delete <upload_id>`, `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
+| `plugins` | `catalog`, `upload <file.nvx> [--resume <upload_id>]`, `uploads show <upload_id>`, `uploads delete <upload_id>`, `import-dir <dir>` ((#1613) [PROPOSED]: a card-direct offline bundle over the `system.plugin_packages.uploads.*` routes, pins first and the profile last, the trust envelope not sent, one JSON summary, exit 0 / 15 partial / the failed upload's exit; SEAM-23 §3.16), `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
 | `providers` | `list`, `show`, `select`, `replace` | system installations, `N/provider-selections` |
 | `upgrade` | `plan`, `start`, `cancel`, `status` | §3.15, `S/upgrades` |
 | `config` | `show` (#1356; written `get` before it was built), `export`, `validate`, `apply` | §3.22 |
@@ -3406,6 +3610,11 @@ answer came (never 13, which means nothing was done).
 
 [PROPOSED] (#1193, lane nv-stx3) **§3.24:** CLI rows for `capabilities show`, `readiness show` and `api get <path>`.
 
+[PROPOSED] (#1491, S0.7 WP-M0-07 task 7, lane nv-stx; on main at 8b070d1a7) **§3.24.1:** `nv-stxctl api matrix` prints
+the node's action/role matrix read from `GET /v1/openapi.json` (operation `discovery.openapi.get`): one row per
+operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none)
+(`tools/nv-stxctl/src/remote.rs`). The coverage manifest's discovery entry lists it in `cli_commands` (review L3).
+
 ### 3.25 OpenAPI documents and generated clients
 
 [ARCH] `GET /v1/openapi.json` publishes operation IDs, request/response schemas, authentication, action/scope
@@ -3443,6 +3652,12 @@ LocalOnly rows, through a document of their own, and rule 3 requires every Local
 network document. The `localRoot` security scheme stays in the document with no operation.
 
 [PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.25:** the registry `success.headers` (documented response headers).
+
+[PROPOSED] (#1505, S0.7 WP-M0-07 task 7, lane nv-stx; on main at 5b8dee251) **§3.25 extension
+`x-nv-stx-max-body-bytes`:** every operation whose registry row takes a body (`Json { max_bytes }` or
+`Chunk { max_bytes }`) publishes its request-body bound, the registry's `max_bytes` exactly, which the host enforces
+(413 above it); a bodiless row publishes none (`tools/xtask/src/route_registry.rs`, test
+`a_body_row_publishes_its_body_bound`).
 
 ### 3.26 API coverage manifest and drift check
 
@@ -4379,4 +4594,5 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | 1.0 | 10 November 2026 | Merged #1591 (3e66f52d5, WP-D3-21 slice 3; lane nv-stx3's row of 9 November 2026): §3.12 Node group, the empty host's `/services` list gains its sixth entry `nv-stx-provider@cp-020` (`nv_stx_mgmt_api::node::CP020_PROVIDER_SERVICE`), whose state comes only from the agent's CP-020 management-session supervisor, `not_installed` when node.toml does not host it; each provider entry reads only its own supervisor (INV-MGT-06). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | SEAM-17 owner rulings R1-R5 on the PCFG profile (nv-stx3, 10 November 2026), placed as the as-built rule (`nv_stx_mgmt_api::pcfg`, the SEAM-16 V9 admission lint). R1 (§3.16.2): `schema_digest` is the SHA-256 of the JCS bytes of the whole `scopes` array (scope names and order covered), JSON form `sha256:` + 64 lowercase hex. R2 (§3.16.2, §3.16.3, §3.8 code 14): a descriptor outside the profile is refused at admission as `EXT_PACKAGE_REJECTED` `descriptor_invalid` (the packed form's `release_id`/`artifact_digest` too, formerly `MGT_FIELD_INVALID`); `MGT_DESCRIPTOR_PROFILE_UNSUPPORTED` is only a management request naming an unserved `descriptor_version` or profile; `MGT_FIELD_INVALID` is a value failing an admitted descriptor. R3 (§3.16.8): the 512 limit counts schema nodes across all scopes, roots included (so at most 512 fields). R4 (§3.16.3, §3.16.8): `title`/`description` ≤ 1,024 bytes, `enum` ≤ 64 values, the fixed scope order, `$schema` only at a scope's root, normative. R5 (§3.16.3, §3.16.4): every `x-nv-stx-*` keyword is refused at admission until the exact-arithmetic engine ships (INV-MGT-19); the engine slice lifts both. Accepted as written: snake_case `ConfigScope` and `Sensitivity` spellings, exact-number `kind` `integer`/`decimal`, the digest form. New OD-MGT-39..44 for the M0 freeze, each at its interim default (M0 freeze default, SEAM-17 owner ruling 10 November 2026): Widget only the five approved values; no `null` for optional members; `additionalProperties` `false` only; at least 1 scope; canonical step values; `pattern` length in bytes. `schemas/config/pcfg/*` follow after #1789 merges. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | SEAM-17 owner rulings on `/dev/v1` (nv-stx3, 10 November 2026; S0.7 task 4), §3.18.5. (1) `D/os-actions` `POST` and `GET` are served (`services/nv-stx-console/src/api/dev.rs` `os_actions`, on main); their bodies are SEAM-23 §3.20.4 `OsActionRecord`s (console store family 0xC006). (3) A planned `/dev/v1` row answers an authenticated PDK administrator `unsupported_feature` (INV-MGT-34); the concealed 404 is only for an unknown path or a foreign or unknown session ID. Not yet as built: main's console still answers a planned row with the concealed 404 (console follow-up). (5) Provisional names: `D/deployments` (`POST` create, `GET` list, `GET` item), `D/traces`, `D/logs`, `D/events`. The whole `D/debug-sessions` family (create/list/detail/attach/stop) is retired by q78, never reused (owner ruling (a), 10 November 2026, superseding ruling (5)'s attach-only retirement; the row reads as #1637 wrote it); CT-MGT-48 (debug grants, removed from code by #1627) is Retired (q78), never renumbered. The header's `nv-stx-dev.v1.openapi.json` and `schemas/config/pcfg/*` stay Planned until #1796 and #1789 merge. Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110, rows for merged code. §3.17.2: the console unregister as built (#1664, f65aba775): `system.console_bindings.delete`, `LocalOnly`, node authority, `audit_code` 14, no body and no `Idempotency-Key`, node-root on `agent.mgmt.local` only; 204 for active, revoked and already-removed bindings, 409 `ERR_OPERATION_NOT_CANCELLABLE` for pending or transferring, the concealed 404 otherwise; the teardown batch class (§3.13.1); `console unregister` (§3.24.2). §3.24.2 `plugins import-dir <dir>` (#1613, c7baa7276). §3.24.1 `api matrix` (#1491, 8b070d1a7), with `nv-stxctl api matrix` added to the coverage manifest's discovery `cli_commands`. §3.25 `x-nv-stx-max-body-bytes` (#1505, 5b8dee251). Header: `nv-stx-dev.v1.openapi.json` and `schemas/config/pcfg/*` exist since #1796 and #1789. No ID or code changed; clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

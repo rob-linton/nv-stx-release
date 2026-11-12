@@ -147,7 +147,82 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
     v.as_object_mut().expect("values").remove("runtime_dir");
     let c = parse_mapped(&file(v, ROLE)).expect("defaults");
     assert_eq!(c.lb_s3.port, Some(443));
+    assert_eq!(c.lb_s3_per_source, None, "the per-source cap's default");
+    // the per-source cap, carried as configured (1 and 8,192 are its bounds)
+    for n in [1u32, 256, 8_192] {
+        let mut v = values("per-source");
+        v["net"]["listeners"]["lb_s3"]["max_connections_per_source"] = json!(n);
+        let c = parse_mapped(&file(v, ROLE)).expect("a per-source cap");
+        assert_eq!(c.lb_s3_per_source, Some(usize::try_from(n).unwrap()));
+    }
     assert_eq!(c.runtime_dir, PathBuf::from("/run/nv-stx"));
+    // S6.27: `md5_workers` absent leaves the pool to size itself; 1 and 16 (the bounds) are carried
+    assert_eq!(c.md5_workers, None);
+    for n in [1_usize, 16] {
+        let mut v = values(&format!("md5-{n}"));
+        v["md5_workers"] = json!(n);
+        assert_eq!(
+            parse_mapped(&file(v, ROLE))
+                .expect("md5_workers")
+                .md5_workers,
+            Some(n)
+        );
+    }
+}
+
+/// The second lb on one storage: `lbs_per_storage` sizes each lb's part of storage's 40 sessions, so every lb on it
+/// forms its whole pool; a share no exec session fits is refused at load (78), never a start storage closes at once.
+#[test]
+fn lbs_per_storage_sizes_each_lbs_share_of_storages_sessions() {
+    // the sizing, hand-computed: (40 - 1) / share, less the 4 META-only sessions, at most 32
+    for (share, exec) in [(1, 32), (2, 15), (3, 9), (4, 5), (5, 3), (6, 2), (7, 1)] {
+        assert_eq!(exec_sessions_for(share), Some(exec), "share {share}");
+        // the start's own rule (main `meta_sessions`): a lone session carries META, so it gets no META-only ones
+        let meta = if exec > 1 { 4 } else { 0 };
+        assert!(
+            share * (exec + meta) < 40,
+            "share {share}: {share} lbs × {} sessions leave storage no slot for a re-established one",
+            exec + meta
+        );
+    }
+    // DENY: no exec session fits 0 or 8 and more lbs
+    for share in [0, 8, 9, 39, 40, u32::MAX] {
+        assert_eq!(exec_sessions_for(share), None, "share {share}");
+    }
+    // PRESERVE: absent is one lb per storage, the pool unchanged
+    let c = parse_mapped(&file(values("share-absent"), ROLE)).expect("valid");
+    assert_eq!((c.lbs_per_storage, c.exec_sessions), (1, MAX_EXEC_SESSIONS));
+    // ALLOW: every share 1-7 is carried, with its pool
+    for share in 1..=MAX_LBS_PER_STORAGE {
+        let mut v = values(&format!("share-{share}"));
+        v["lbs_per_storage"] = json!(share);
+        let c = parse_mapped(&file(v, ROLE)).expect("lbs_per_storage 1-7");
+        assert_eq!(c.lbs_per_storage, share);
+        assert_eq!(Some(c.exec_sessions), exec_sessions_for(share), "{share}");
+    }
+    // DENY: the refusal names the key and its range
+    for share in [0, 8] {
+        let mut v = values(&format!("share-bad-{share}"));
+        v["lbs_per_storage"] = json!(share);
+        let e = refused(v);
+        assert!(
+            matches!(e, LbConfigError::Field { key: "lbs_per_storage", rule } if rule.contains("1-7")),
+            "{share}: {e:?}"
+        );
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    }
+    // the bed's `exec_sessions` and the share: the smaller wins
+    #[cfg(feature = "bed-file-identity")]
+    for (exec_key, share, want) in [(8, 2, 8), (32, 3, 9), (1, 7, 1), (20, 1, 20)] {
+        let mut v = values(&format!("share-exec-{exec_key}-{share}"));
+        v["exec_sessions"] = json!(exec_key);
+        v["lbs_per_storage"] = json!(share);
+        let c = parse_mapped(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            c.exec_sessions, want,
+            "exec_sessions {exec_key}, share {share}"
+        );
+    }
 }
 
 #[test]
@@ -198,7 +273,13 @@ fn every_field_rule_refuses() {
         ("address not an IP", |v| v["net"]["frontend"]["address"] = json!("lb.example"), "net.frontend.address"),
         ("port 0", |v| v["net"]["listeners"]["lb_s3"]["port"] = json!(0), "net.listeners.lb_s3.port"),
         ("port 65536", |v| v["net"]["listeners"]["lb_s3"]["port"] = json!(65_536), "net.listeners.lb_s3.port"),
+        ("per-source 0", |v| v["net"]["listeners"]["lb_s3"]["max_connections_per_source"] = json!(0), "net.listeners.lb_s3.max_connections_per_source"),
+        ("per-source 8193", |v| v["net"]["listeners"]["lb_s3"]["max_connections_per_source"] = json!(8_193), "net.listeners.lb_s3.max_connections_per_source"),
         ("relative runtime_dir", |v| v["runtime_dir"] = json!("run/nv-stx"), "runtime_dir"),
+        ("md5_workers 0", |v| v["md5_workers"] = json!(0), "md5_workers"),
+        ("md5_workers 17", |v| v["md5_workers"] = json!(17), "md5_workers"),
+        ("lbs_per_storage 0", |v| v["lbs_per_storage"] = json!(0), "lbs_per_storage"),
+        ("lbs_per_storage 8", |v| v["lbs_per_storage"] = json!(8), "lbs_per_storage"),
     ];
     for (what, m, key) in deny {
         let mut v = values(what.replace(' ', "-").as_str());
@@ -919,6 +1000,70 @@ fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_pat
         !lines.iter().any(refusal),
         "PRESERVE: no refusal; {lines:#?}"
     );
+}
+
+/// E4b, S5.6 (every build): ALLOW: absent `storage_targets` is the one registry socket; two absolute sockets are both
+/// dialled, in order (a product build: one set of session inputs per socket, each with the `nvstx-storage` peer rule).
+/// DENY: an empty list, five sockets, a relative path, a `..` and a repeated socket.
+#[test]
+fn e4b_storage_targets_name_each_nodes_socket() {
+    let c = parse_mapped(&file(values("targets-none"), ROLE)).expect("absent");
+    assert_eq!(
+        c.storage_rpc_sockets(),
+        vec![PathBuf::from("/run/nvstx-bed/storage/rpc.sock")]
+    );
+    let mut v = values("targets-two");
+    v["storage_targets"] = json!(["/run/a/storage/rpc.sock", "/run/b/storage/rpc.sock"]);
+    let c = parse_mapped(&file(v, ROLE)).expect("two");
+    assert_eq!(
+        c.storage_rpc_sockets(),
+        vec![
+            PathBuf::from("/run/a/storage/rpc.sock"),
+            PathBuf::from("/run/b/storage/rpc.sock")
+        ]
+    );
+    // S5.6: the product start's session inputs, one per target, in order, each dialling its socket as `nvstx-storage`
+    #[cfg(not(feature = "bed-file-identity"))]
+    {
+        let inputs = crate::session::Inputs::product_targets(&c, &[], 4_243);
+        let shown: Vec<String> = inputs.iter().map(|i| format!("{i:?}")).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        for (s, sock) in shown
+            .iter()
+            .zip(["/run/a/storage/rpc.sock", "/run/b/storage/rpc.sock"])
+        {
+            assert!(
+                s.contains(sock) && s.contains("Account { uid: 4243 }"),
+                "{s}"
+            );
+        }
+        let one = parse_mapped(&file(values("targets-none-product"), ROLE)).expect("absent");
+        assert_eq!(
+            crate::session::Inputs::product_targets(&one, &[], 4_243).len(),
+            1
+        );
+    }
+    let five: Vec<String> = (0..5).map(|i| format!("/run/{i}/rpc.sock")).collect();
+    for (tag, bad) in [
+        ("empty", json!([])),
+        ("five", json!(five)),
+        ("relative", json!(["run/a/rpc.sock"])),
+        ("dotdot", json!(["/run/a/../b/rpc.sock"])),
+        ("repeat", json!(["/run/a/rpc.sock", "/run/a/rpc.sock"])),
+    ] {
+        let mut v = values(&format!("targets-{tag}"));
+        v["storage_targets"] = bad;
+        assert!(
+            matches!(
+                refused(v),
+                LbConfigError::Field {
+                    key: "storage_targets",
+                    ..
+                }
+            ),
+            "{tag}"
+        );
+    }
 }
 
 /// S2.7 `[dev_worker]` (dev-worker builds): ALLOW absolute paths and a 64-digit lower-case hex digest, which reach the

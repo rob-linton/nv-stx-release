@@ -318,6 +318,11 @@ Notes:
   §3.1). `core enable` is not a route: `sudo nv-stxctl core enable` enables and starts the agent's
   systemd units before any agent socket exists (SEAM-19 §3.16). SEAM-17's `mgmt-node` is `agent.mgmt` (0x0001) and
   its `mgmt-cluster` is `agent.mgmt.cluster` (0x0007).
+- [PROPOSED] (#1664, WP-D1-01 S2.1; on main at f65aba775) `agent.mgmt.local` (0x0002) also serves one `/v1/…` path to a
+  uid-0 peer: the `LocalOnly` console unregister `DELETE /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2,
+  audit code 14). A non-root peer gets 403 `MGT_LOCAL_ONLY_OPERATION`; the TLS listeners conceal the row like every
+  `LocalOnly` row, and the console channel refuses it. The row 0x0002 route list above names the `/local/v1` routes
+  only.
 - [ARCH] Native product providers run outside the built-in host supervisor's failure boundary and CP-023 extends the
   router through bounded typed dispatch across that process boundary (CPD §1 L45; ADMIN §1.1 L44; MVP §20 L1416).
   [PROPOSED] So no listener of CP-020 or CP-023 is bound by nv-stx-agent: CP-020 binds 0x0004, 0x0013-0x0015,
@@ -785,7 +790,7 @@ Initial values for the fsp01 BF3 (16 × A78AE, 32 GB) [PROPOSED; M0 measures and
 
 | Class | Listeners | Backlog | Max conns | Per source | Handshakes in flight | Per source | First byte | Handshake | Idle |
 |---|---|---|---|---|---|---|---|---|---|
-| `s3` | `lb.s3`, `lb.s3.proxied` (values: SEAM-07 §3.3) | 1,024 | 8,192 | 256 | 2 × CPU cores reserved for TLS, then a queue of up to 1,024 | 100/s, burst 200 (`handshake_rate.per_source`) | 10 s | 10 s | 60 s (idle keep-alive between requests) |
+| `s3` | `lb.s3`, `lb.s3.proxied` (values: SEAM-07 §3.3) | 1,024 | 8,192 | 4,096 (default; `net.listeners.lb_s3.max_connections_per_source`) | 2 × CPU cores reserved for TLS, then a queue of up to 1,024 | 100/s, burst 200 (`handshake_rate.per_source`) | 10 s | 10 s | 60 s (idle keep-alive between requests) |
 | `mgmt` | `agent.mgmt`, `agent.mgmt.cluster`, `console.api` | 128 | 256 (8 reserved) | 32 | 32 | 8 | 10 s | 10 s | 300 s |
 | `probe` | `lb.readiness` | 64 | 64 | 8 | 16 | 4 | 5 s | 5 s | 30 s |
 | `telemetry` | `lb.telemetry.wt` (sessions) | n/a | 256 sessions | 16 per console identity | 32 | 8 | 5 s | 10 s | session expiry |
@@ -1487,7 +1492,7 @@ Facts from the read-only probe of 31 October 2026 (brief §6); bindings are [PRO
 
 | Plane | fsp01 BF3 B3220 binding | Peer | Notes |
 |---|---|---|---|
-| Management | `oob_net0` 10.9.1.2/16: `agent.mgmt` 10.9.1.2:7443, `agent.mgmt.cluster` 10.9.1.2:7445 (single-node cluster authority once CP-023 is installed), `lb.readiness`, `lb.telemetry.wt` | Lab OOB network | Whether fsp01 and the workstation reach 10.9.0.0/16 is unverified; OD-NET-14 |
+| Management | (Superseded 9-10 Nov 2026, see the note below the table.) `oob_net0` 10.9.1.2/16: `agent.mgmt` 10.9.1.2:7443, `agent.mgmt.cluster` 10.9.1.2:7445 (single-node cluster authority once CP-023 is installed), `lb.readiness`, `lb.telemetry.wt` | Lab OOB network | Whether fsp01 and the workstation reach 10.9.0.0/16 is unverified; OD-NET-14 |
 | Platform (never bound) | `tmfifo_net0` 192.168.100.2/30 | fsp01 RShim | OS SSH (`ssh bf3`) may use it for bootstrap and recovery; nv-stx never binds it |
 | Frontend | SF `enp3s0f0s0` 192.168.98.2: `lb.s3` 192.168.98.2:443, `lb.s3.proxied` :8443 | fsp01 `enp1s0f0np0` 192.168.98.1: S3 clients, optional HAProxy for functional tests (fsp01 is a shared development host: a test HAProxy binds only 192.168.98.1 and is installed only with the operator's go) [PROPOSED] | The same link carries the NVMe-oF/RDMA export of `/mnt/kingston1tb` (`traddr=192.168.98.1`): S3 and storage traffic contend; label every measurement |
 | Control | Local only: `AF_UNIX` sockets; TiKV/PD and `kms.client` on explicit `127.0.0.1` | same card | One failure domain; no remote control-plane qualification |
@@ -1495,6 +1500,15 @@ Facts from the read-only probe of 31 October 2026 (brief §6); bindings are [PRO
 | ClientRdma | Not available (no GPU client) | — | Prior lab ran `libcuobjserver` 2.0 on the card with a GPU-less verbs client; reproducing it is a DEV-3/DEV-4 functional check only |
 | KMS | `kms.local` socket plus loopback `kms.client` | same card | Colocated development profile (MVP §10 L674) |
 | RDMA devices | `mlx5_0`..`mlx5_3` | | Map devices to `p0`/`p1`/SF by read-only inspection in DEV-0; do not assume |
+
+[PROPOSED] Network move, 9-10 November 2026 (card-profile finding; point-in-time, re-read the card before relying on
+it): `oob_net0` is now 192.168.20.55/24, not 10.9.1.2 (read with `ip -br -4 addr` on the card, 9 November 2026 21:5xZ;
+`tests/benchmarks/m0/APPROVAL-REGISTER.md`, the failed `a1-mtcp` row). The live card management bind is
+192.168.98.2:7443 on the direct host-to-card SF link `enp3s0f0s0`, which also carries the NVMe-oF data disk. This is
+OD-NET-14's declared Management+Frontend collapse on the SF link (the closed rule's second branch), a
+development-profile choice under §3.2's single-node rule, shown in profile status and the CLI. No contract changes.
+SEAM-19 §3.10's `node.toml` example is a generic node (`bf-instance-017`) and keeps 10.9.1.2 on `oob_net0`; its
+values are pinned by `ct_dep_33_node_bootstrap` and `ct_dep_33_layering`.
 
 Platform-owned software already on the card (OVS bridges, dnsmasq, NetworkManager and systemd-networkd, kubelet
 with the DOCA telemetry pod, DMS, XLIO/VMA daemons) stays untouched: nv-stx edits no OVS bridge, DNS, connection
@@ -1526,13 +1540,18 @@ profile = "single-node-development"
 
 [[plane]]
 plane = "management"
-interface = "oob_net0"
-addresses = ["10.9.1.2"]
+interface = "enp3s0f0s0"            # since the 9-10 Nov 2026 network move (OD-NET-14's declared collapse)
+addresses = ["192.168.98.2"]
 
 [[plane]]
 plane = "frontend"
 interface = "enp3s0f0s0"
 addresses = ["192.168.98.2"]
+
+[[collapse]]                         # PlaneCollapse: declared development-profile choice, shown in status and CLI
+planes = ["management", "frontend"]
+interface = "enp3s0f0s0"
+reason = "fsp01: management on the direct host-to-card SF link (shared with the NVMe-oF data disk); oob_net0 no longer reaches the host"
 shared_with = ["nvme-of-rdma host export /mnt/kingston1tb"]
 
 [[plane]]
@@ -2273,4 +2292,5 @@ Any change to this seam updates, in the same change set (router skill `nv-stx-se
 | 1.0 | 10 November 2026 | §3.3 Notes: `console.pdk.local` (0x0051) as built (#1276 WP-D1-01 T7, lane nv-stx4, on main through combined B 6685fa674). Only a pdk-role console binds it, at `<state_dir>/run/pdk.sock`, mode 0600, through `bind_unix`, with an own-uid 0700 `run/`. The peer uid must equal the console's, in addition to the session bearer. The spec is built by the console and is not yet in the registry TOML or §3.3.1. The stdio form is not built. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | §3.5 E-01's exact allowlist: the device-authorization redeem route is live since slice 3b (#1153, `services/nv-stx-agent/src/mgmt/console_contact.rs` `redeem`, called from `console_poll.rs`; SEAM-23 §3.4.4), not "declared only" (docs PR B chunk 8 review MED; folded in from #1293, docs b10, which stayed on its base branch). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | Operator ruling q78 (9 November 2026: remove debugger support completely; XO order, adversary panel M0, 10 November 2026). PDE L117 no longer describes on-demand GDB/LLDB over SSH; it now records that nv-stx has no live debugger. §3.3's "no debugger listener" bullet drops the live-core-stepping clause and the CPD L27/MKT L547 restart citations it carried, and cites PDE L117 for "no live debugger"; the §7 row "Native debugger transport never exposes a public port (GDB server has no built-in authentication)" is deleted, because its subject is gone. INV-NET-20 (no public debugger port, debug relay or additional listener) and its citations are unchanged. No ID, listener or test changes. Clarified in place at 1.0 |
+| 1.0 | 10 November 2026 | Daily docs 20261110. §3.3: `agent.mgmt.local` (0x0002) also serves one `/v1` path to a uid-0 peer, the `LocalOnly` console unregister `DELETE /v1/system/console-bindings/{binding_id}` (#1664, f65aba775); a non-root peer gets 403 `MGT_LOCAL_ONLY_OPERATION`. §3.18 fsp01: the network move of 9-10 November 2026 (point-in-time): `oob_net0` is 192.168.20.55/24 and the live management bind is 192.168.98.2:7443 on the SF `enp3s0f0s0`, recorded as OD-NET-14's declared Management+Frontend collapse (a development-profile choice); the fsp01 example gains the `[[collapse]]` entry. No contract change; clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

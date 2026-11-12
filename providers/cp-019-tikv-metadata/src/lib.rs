@@ -31,6 +31,8 @@ pub mod bed_audit;
 pub mod bed_source;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
+/// A bucket's limits document, GetBucketLimits and PutBucketLimits (SEAM-21 slice 1; SEAM-03 `0x0A` / `0x0100`).
+pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
@@ -38,6 +40,8 @@ pub mod client;
 pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
 pub mod gc_safepoint;
+/// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
+pub mod identity_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
@@ -52,8 +56,17 @@ pub mod record_value;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;
+/// SEAM-06 §3.15 infrastructure time state, TimePolicy and TimeFrontier: one-snapshot read and frontier CAS
+/// (TrustedTime T2b-2; nv-stx's SEAM-03 ruling (b), CP-019-internal, called only by nv-stx-storage).
+pub mod time_state;
+/// Ruling (b) condition 1: only nv-stx-storage and CP-019 name the time-state methods.
+#[cfg(test)]
+mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+
+/// S6.28 step 2: where ObjectHead rows are stored (in their object group under metadata layout 4).
+pub mod head_place;
 
 /// Vendored tikv-client patch 0007: no product code calls `cleanup_locks` (GC semantics) outside the GC or bed-only
 /// code.
@@ -156,10 +169,12 @@ mod bed_source_feature_is_bed_only {
             ("[[example]]", "bed-seed-credential"),
             ("[[example]]", "bed-seed-bucket"),
             ("[[example]]", "bed-seed-binding"),
+            ("[[example]]", "bed-seed-time-policy"),
             ("[[test]]", "bed_seed"),
             ("[[test]]", "bed_seed_bucket"),
             ("[[test]]", "bed_seed_binding"),
             ("[[test]]", "bed_seed_binding_tool"),
+            ("[[test]]", "bed_seed_time_policy_tool"),
         ] {
             let found: Vec<_> = t
                 .iter()

@@ -169,7 +169,10 @@ pub enum ActivationTarget {
 /// The request's action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelperAction {
-    /// Start, stop, restart or reload one nv-stx unit.
+    /// Start, stop, restart or reload one nv-stx unit. For a provider (S2.2 task 5d-b-1) the helper acts only on
+    /// `nv-stx-provider@<instance>.socket` whose `<instance>` is the instance of the `0x8032` record at the request's
+    /// `journal_seq`, read by the helper itself (`crate::provider_run`). The request carries no entrypoint or path: the
+    /// helper derives the service's `ExecStart=` from the admitted release.
     UnitControl {
         /// The unit.
         unit: UnitName,
@@ -177,11 +180,14 @@ pub enum HelperAction {
         op: UnitOp,
         /// The release the agent expects the unit to run.
         expected_release: ArtifactDigest,
-        /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit.
+        /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit, and refused
+        /// for a provider unit.
         instance_token: Option<String>,
     },
-    /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2). No path: the
-    /// helper derives `packages/staged/<artifact>/` and `<artifact>.manifest.json` itself (owner ruling Q1).
+    /// Copy the agent's verified staged tree of `artifact` into `releases/<hex>/` (§3.6, §3.17 step 2), or, for a
+    /// `native-dependency`, into `releases/native-deps/<name>/<release_id>/` named by its verified manifest (joint
+    /// ruling, 12 November 2026). No path: the helper derives `packages/staged/<artifact>/` and
+    /// `<artifact>.manifest.json` itself (owner ruling Q1).
     InstallRelease {
         /// The verified artifact.
         artifact: ArtifactDigest,
@@ -216,7 +222,8 @@ pub struct HelperRequest {
     pub request_id: OperationId,
     /// The node the request is for.
     pub node_id: NodeId,
-    /// The host-journal record that authorized the action.
+    /// The host-journal record that authorized the action (a provider `UnitControl`: its `0x8032` record, which must
+    /// also be that instance's latest when the helper acts).
     pub journal_seq: u64,
     /// The development epoch the agent expects (OD-DEP-12).
     pub expected_development_epoch: DevelopmentEpoch,

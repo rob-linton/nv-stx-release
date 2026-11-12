@@ -707,6 +707,59 @@ fn put_target_metadata_bounds() {
     assert_eq!(without.encode_to_vec(), expected);
 }
 
+/// S4.6 slice 3: `PutTarget.lock_token` (field 8). PRESERVE: absent (empty) and exactly 210 bytes validate as a PUT,
+/// and an absent token adds no wire byte. DENY: 1, 209 and 211 bytes are `Length` (PROTOCOL_VIOLATION). `Debug`
+/// shows the token's length, never its bytes.
+#[test]
+fn put_target_lock_token_both_halves() {
+    use prost::Message as _;
+    fn put_with(token: Vec<u8>) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => p.lock_token = token,
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    for len in [0, LOCK_TOKEN_LEN] {
+        assert!(
+            matches!(
+                validate_envelope(&put_with(vec![0x3C; len]), negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{len} bytes"
+        );
+    }
+    for len in [1, LOCK_TOKEN_LEN - 1, LOCK_TOKEN_LEN + 1] {
+        let r = validate_envelope(&put_with(vec![0x3C; len]), negotiated()).expect_err("length");
+        assert_eq!(
+            r,
+            ExecError::Length {
+                field: "target.lock_token"
+            },
+            "{len} bytes"
+        );
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation);
+    }
+    let bare = PutTarget {
+        bucket: vec![0x66; 16],
+        ..PutTarget::default()
+    };
+    let with = PutTarget {
+        lock_token: vec![0x3C; LOCK_TOKEN_LEN],
+        ..bare.clone()
+    };
+    assert_eq!(
+        with.encode_to_vec().len(),
+        bare.encode_to_vec().len() + 1 + 2 + LOCK_TOKEN_LEN
+    );
+    let d = format!("{with:?}");
+    assert!(
+        d.contains("lock_token_len: 210") && !d.contains("60, 60"),
+        "{d}"
+    );
+}
+
 /// PILOT (XO ruling R2, 6 November 2026): the unary key DELETE is `TargetIdentity` field 3. PRESERVE: a resolved
 /// generation validates as `TargetKind::Delete`, and its `Completed` (the removed generation, the DELETE's own commit,
 /// no ETag) passes with no `Accepted` commit to compare. DENY: a zero generation, a release token, any `Accepted`, an
@@ -728,6 +781,14 @@ fn delete_target_both_halves() {
         validate_envelope(&delete_with(vec![0x77; 16]), negotiated()),
         Ok(ExecRequest::Dispatch(_, TargetKind::Delete))
     ));
+    // S6.23 D2-3: no generation is the blind DELETE (withdraw-only at the worker, under an unbound token)
+    assert!(matches!(
+        validate_envelope(&delete_with(Vec::new()), negotiated()),
+        Ok(ExecRequest::Dispatch(_, TargetKind::Delete))
+    ));
+    let r = validate_envelope(&delete_with(vec![0x77; 15]), negotiated())
+        .expect_err("a short generation");
+    assert_eq!(r.status(), RpcStatus::ProtocolViolation);
     let r =
         validate_envelope(&delete_with(vec![0; 16]), negotiated()).expect_err("zero generation");
     assert_eq!(r.status(), RpcStatus::ProtocolViolation);
@@ -755,6 +816,7 @@ fn delete_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag,
                 commit_id: vec![0xD1; 16],
+                delete_marker: false,
             })),
         }),
         audit: Some(AuditEvidence {
@@ -801,6 +863,8 @@ fn metadata_target_both_halves() {
                 key: b"photos/a b.jpg".to_vec(),
                 generation,
                 tags,
+                legal_hold: 0,
+                ..Default::default()
             })),
         });
         e
@@ -895,6 +959,7 @@ fn metadata_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag,
                 commit_id: vec![0xD1; 16],
+                delete_marker: false,
             })),
         }),
         audit: Some(AuditEvidence {
@@ -907,6 +972,290 @@ fn metadata_target_both_halves() {
         validate_completed(&done(b"\"e\"".to_vec()), TargetKind::Metadata, &[])
             .map_err(ExecError::name),
         Err("Unexpected")
+    );
+}
+
+/// S4.6 Object Lock slice 1. ALLOW: PUT_LEGAL_HOLD with OFF or ON under op 44, and GET_LEGAL_HOLD with none under
+/// op 45, validate as `Metadata` and survive a prost round trip; a `LegalHoldDone` naming a version and OFF or ON is a
+/// valid `Completed` for it. DENY: PUT_LEGAL_HOLD with no or an unknown hold, a hold on any other op, tags on either,
+/// the wrong `Dispatch.op`, and a `LegalHoldDone` with an unknown status or no version.
+#[test]
+fn a_legal_hold_metadata_target_is_validated() {
+    fn hold(op: u32, wire: u16, legal_hold: u32, tags: Vec<Tag>) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Metadata(MetadataTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation: vec![0x77; 16],
+                tags,
+                legal_hold,
+                ..Default::default()
+            })),
+        });
+        e
+    }
+    let (put_op, get_op) = (
+        crate::exec::METADATA_OPERATION_PUT_LEGAL_HOLD,
+        crate::exec::METADATA_OPERATION_GET_LEGAL_HOLD,
+    );
+    for e in [
+        hold(
+            METADATA_OP_PUT_LEGAL_HOLD,
+            put_op,
+            LEGAL_HOLD_OFF,
+            Vec::new(),
+        ),
+        hold(
+            METADATA_OP_PUT_LEGAL_HOLD,
+            put_op,
+            LEGAL_HOLD_ON,
+            Vec::new(),
+        ),
+        hold(METADATA_OP_GET_LEGAL_HOLD, get_op, 0, Vec::new()),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::Metadata));
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(dispatched(&back), Ok(TargetKind::Metadata));
+    }
+    let one = vec![Tag {
+        key: b"env".to_vec(),
+        value: b"prod".to_vec(),
+    }];
+    for (e, why) in [
+        (
+            hold(METADATA_OP_PUT_LEGAL_HOLD, put_op, 0, Vec::new()),
+            "BadCode",
+        ),
+        (
+            hold(METADATA_OP_PUT_LEGAL_HOLD, put_op, 3, Vec::new()),
+            "BadCode",
+        ),
+        (
+            hold(
+                METADATA_OP_GET_LEGAL_HOLD,
+                get_op,
+                LEGAL_HOLD_ON,
+                Vec::new(),
+            ),
+            "Unexpected",
+        ),
+        (
+            hold(
+                METADATA_OP_PUT_TAGGING,
+                crate::exec::METADATA_OPERATION_PUT_TAGGING,
+                LEGAL_HOLD_ON,
+                one.clone(),
+            ),
+            "Unexpected",
+        ),
+        (
+            hold(
+                METADATA_OP_PUT_LEGAL_HOLD,
+                put_op,
+                LEGAL_HOLD_ON,
+                one.clone(),
+            ),
+            "Unexpected",
+        ),
+        (
+            hold(METADATA_OP_GET_LEGAL_HOLD, get_op, 0, one),
+            "Unexpected",
+        ),
+        (
+            hold(
+                METADATA_OP_PUT_LEGAL_HOLD,
+                get_op,
+                LEGAL_HOLD_ON,
+                Vec::new(),
+            ),
+            "Inconsistent",
+        ),
+        (
+            hold(METADATA_OP_GET_LEGAL_HOLD, put_op, 0, Vec::new()),
+            "Inconsistent",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why));
+    }
+    let done = |internal_generation: Vec<u8>, status: u32| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::LegalHold(LegalHoldDone {
+                internal_generation,
+                status,
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    for s in [LEGAL_HOLD_OFF, LEGAL_HOLD_ON] {
+        assert!(validate_completed(&done(vec![0x77; 16], s), TargetKind::Metadata, &[]).is_ok());
+        let back = Completed::decode(done(vec![0x77; 16], s).encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back, done(vec![0x77; 16], s));
+    }
+    for (c, why) in [
+        (done(vec![0x77; 16], 0), "BadCode"),
+        (done(vec![0x77; 16], 3), "BadCode"),
+        (done(Vec::new(), LEGAL_HOLD_ON), "BadId"),
+    ] {
+        assert_eq!(
+            validate_completed(&c, TargetKind::Metadata, &[]).map_err(ExecError::name),
+            Err(why)
+        );
+    }
+    // only a Metadata dispatch takes it
+    assert!(
+        validate_completed(
+            &done(vec![0x77; 16], LEGAL_HOLD_ON),
+            TargetKind::Delete,
+            &[]
+        )
+        .is_err()
+    );
+}
+
+/// S4.6 writer locks: `TargetIdentity` field 11, ops 1-5 (4 RECONCILE and 5 BREAK since slice 3). PRESERVE: acquire
+/// with nothing, heartbeat, release and reconcile with a 210-byte token, break with an expected counter >= 1 and a
+/// printable reason of 1 or 1,024 bytes, each under its own S3OperationId; the members survive a prost round trip.
+/// DENY: another op's bytes; op 0 and 6; a token on acquire or break, none or 209 bytes on reconcile; a break with
+/// counter 0, an empty, 1,025-byte or non-printable reason; a counter or reason on any other op. `Completed`: ACTIVE
+/// with a token (reconcile) and RELEASED without one (break) pass; another state is refused.
+#[test]
+fn writer_lock_target_both_halves() {
+    fn lock(op: u32, wire: u16, token: Vec<u8>, counter: u64, reason: &str) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::WriterLock(WriterLockTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"logs/a.bin".to_vec(),
+                lock_token: token,
+                expected_counter: counter,
+                reason: reason.to_owned(),
+            })),
+        });
+        e
+    }
+    use crate::exec::{
+        WRITER_LOCK_OPERATION_ACQUIRE as ACQ, WRITER_LOCK_OPERATION_BREAK as BRK,
+        WRITER_LOCK_OPERATION_HEARTBEAT as HB, WRITER_LOCK_OPERATION_RECONCILE as REC,
+        WRITER_LOCK_OPERATION_RELEASE as REL,
+    };
+    let tok = || vec![0xAB; LOCK_TOKEN_LEN];
+    let r1024 = "r".repeat(1024);
+    let r1025 = "r".repeat(1025);
+    // ALLOW
+    for e in [
+        lock(WRITER_LOCK_OP_ACQUIRE, ACQ, Vec::new(), 0, ""),
+        lock(WRITER_LOCK_OP_HEARTBEAT, HB, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_RELEASE, REL, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_RECONCILE, REC, tok(), 0, ""),
+        lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "host lost"),
+        lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), u64::MAX, &r1024),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::WriterLock));
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            back, e,
+            "the member and its fields survive a prost round trip"
+        );
+        assert_eq!(dispatched(&back), Ok(TargetKind::WriterLock));
+    }
+    // DENY
+    for (e, why) in [
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, HB, tok(), 0, ""),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, REL, Vec::new(), 7, "x"),
+            "Inconsistent",
+        ),
+        (lock(0, BRK, Vec::new(), 7, "x"), "BadCode"),
+        (lock(6, BRK, Vec::new(), 7, "x"), "BadCode"),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, tok(), 7, "x"), "Unexpected"),
+        (
+            lock(WRITER_LOCK_OP_ACQUIRE, ACQ, tok(), 0, ""),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, Vec::new(), 0, ""),
+            "Length",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, vec![1; 209], 0, ""),
+            "Length",
+        ),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 0, "x"), "Zero"),
+        (lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, ""), "Length"),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, &r1025),
+            "Length",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "tab\there"),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_BREAK, BRK, Vec::new(), 7, "café"),
+            "Inconsistent",
+        ),
+        (
+            lock(WRITER_LOCK_OP_RECONCILE, REC, tok(), 7, ""),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_HEARTBEAT, HB, tok(), 0, "x"),
+            "Unexpected",
+        ),
+        (
+            lock(WRITER_LOCK_OP_ACQUIRE, ACQ, Vec::new(), 7, ""),
+            "Unexpected",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why), "{e:?}");
+    }
+    let done = |state: u32, token: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::WriterLock(WriterLockDone {
+                state,
+                fencing_counter: 4,
+                namespace_epoch: 2,
+                heartbeat_seq: 0,
+                lock_token: token,
+                commit_id: vec![0xD1; 16],
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(
+        validate_completed(
+            &done(WRITER_LOCK_STATE_ACTIVE, tok()),
+            TargetKind::WriterLock,
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_completed(
+            &done(WRITER_LOCK_STATE_RELEASED, Vec::new()),
+            TargetKind::WriterLock,
+            &[]
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        validate_completed(&done(2, Vec::new()), TargetKind::WriterLock, &[])
+            .map_err(ExecError::name),
+        Err("BadCode"),
+        "an orphaned state is never a committed lock operation's answer"
     );
 }
 
@@ -1030,6 +1379,7 @@ fn part_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag: etag.clone(),
                 commit_id: COMMIT.to_vec(),
+                delete_marker: false,
             })),
         }),
         audit: audit_none(),
@@ -1151,6 +1501,7 @@ fn complete_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag: etag.to_vec(),
                 commit_id: vec![0xD2; 16],
+                delete_marker: false,
             })),
         }),
         audit: audit_none(),
@@ -1359,6 +1710,8 @@ fn bucket_policy_targets_both_halves() {
             document: doc,
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            expected_generation: 0,
+            object_lock_enabled: false,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1428,6 +1781,8 @@ fn bucket_versioning_target_both_halves() {
             document: doc,
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            expected_generation: 0,
+            object_lock_enabled: false,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1465,6 +1820,204 @@ fn bucket_versioning_target_both_halves() {
     );
 }
 
+/// S4.6 Object Lock slice 2, `BucketTarget.object_lock_enabled` (tag 7; SEAM-08 co-owner ruling, lane nv-stx-8c, 10
+/// November 2026). ALLOW: a CREATE with the flag set, and without it. DENY: the flag set on every other bucket op is
+/// refused `Unexpected` as PROTOCOL_VIOLATION (the receiver's own rule: storage honours it only on CREATE), each with a
+/// target otherwise valid for its op.
+#[test]
+fn object_lock_enabled_is_a_create_flag_only() {
+    let target = |op: u32, code: u16, flag: bool| {
+        let (name, bucket, document, release_digest, grant_id) = match op {
+            BUCKET_OP_CREATE => (b"new-bucket".to_vec(), vec![], vec![], vec![], vec![]),
+            BUCKET_OP_PUT_POLICY => (vec![], vec![0x66; 16], b"{}".to_vec(), vec![], vec![]),
+            BUCKET_OP_PUT_VERSIONING => (vec![], vec![0x66; 16], vec![2], vec![], vec![]),
+            BUCKET_OP_PUT_LOCK_CONFIG => (vec![], vec![0x66; 16], vec![0; 6], vec![], vec![]),
+            BUCKET_OP_CREATE_GRANT => (vec![], vec![0x66; 16], vec![], vec![0xD1; 32], vec![]),
+            BUCKET_OP_REVOKE_GRANT => (vec![], vec![0x66; 16], vec![], vec![], vec![0xD2; 16]),
+            _ => (vec![], vec![0x66; 16], vec![], vec![], vec![]),
+        };
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            expected_generation: 0,
+            op,
+            name,
+            bucket,
+            document,
+            release_digest,
+            grant_id,
+            object_lock_enabled: flag,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    // the contract's literal, never the constant under test: CreateBucket's S3OperationId
+    let create = target(BUCKET_OP_CREATE, 2, true);
+    assert_eq!(dispatched(&create), Ok(TargetKind::Bucket));
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_CREATE, 2, false)),
+        Ok(TargetKind::Bucket)
+    );
+    for (op, code) in [
+        (BUCKET_OP_DELETE, 3u16),
+        (BUCKET_OP_PUT_POLICY, 8),
+        (BUCKET_OP_DELETE_POLICY, 13),
+        (BUCKET_OP_PUT_VERSIONING, 7),
+        (BUCKET_OP_CREATE_GRANT, 56),
+        (BUCKET_OP_REVOKE_GRANT, 57),
+        (BUCKET_OP_PUT_LOCK_CONFIG, 40),
+        (BUCKET_OP_GET_LOCK_CONFIG, 41),
+    ] {
+        // PRESERVE: the same target without the flag is admitted
+        assert_eq!(
+            dispatched(&target(op, code, false)),
+            Ok(TargetKind::Bucket),
+            "op {op}"
+        );
+        let r = validate_envelope(&target(op, code, true), negotiated()).expect_err("refused");
+        assert_eq!(
+            (r.name(), r.status()),
+            ("Unexpected", RpcStatus::ProtocolViolation),
+            "op {op}"
+        );
+    }
+}
+
+/// S4.6 Object Lock slice 2: a PUT_LOCK_CONFIG names its bucket and carries one 6-byte configuration, a GET_LOCK_CONFIG
+/// its bucket only; their Dispatch's `op` is S3OperationId 40 or 41; a CREATE carries no document (its Object Lock flag
+/// is `object_lock_enabled`, [`object_lock_enabled_is_a_create_flag_only`]); the answer's `object_lock` is a
+/// configuration when present. PRESERVE: no rule, each mode and unit, the read, a create, an answer with and without a
+/// configuration. DENY: an empty, 5- or 7-byte document, an unknown mode or unit, a rule of amount 0, a half rule, a GET
+/// with a document, a name, a zero bucket, the other op's code, a CREATE with any document, and a malformed answer.
+#[test]
+fn bucket_lock_config_targets_both_halves() {
+    // the contract's literals, never the constants under test
+    assert_eq!(
+        (
+            BUCKET_OP_PUT_LOCK_CONFIG,
+            BUCKET_OP_GET_LOCK_CONFIG,
+            BUCKET_OPERATION_PUT_LOCK_CONFIG,
+            BUCKET_OPERATION_GET_LOCK_CONFIG,
+            LOCK_CONFIG_LEN
+        ),
+        (10, 11, 40, 41, 6)
+    );
+    let target = |op: u32, code: u16, name: &[u8], bucket: Vec<u8>, doc: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            expected_generation: 0,
+            op,
+            name: name.to_vec(),
+            bucket,
+            document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
+            object_lock_enabled: false,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let put = |doc: Vec<u8>| target(BUCKET_OP_PUT_LOCK_CONFIG, 40, b"", vec![0x66; 16], doc);
+    for doc in [
+        vec![0, 0, 0, 0, 0, 0],
+        vec![1, 1, 0, 0, 0, 30],
+        vec![2, 2, 0, 0, 0, 1],
+        vec![1, 2, 0, 0, 0x8E, 0x94],
+    ] {
+        assert_eq!(
+            dispatched(&put(doc.clone())),
+            Ok(TargetKind::Bucket),
+            "{doc:?}"
+        );
+    }
+    for doc in [
+        vec![],
+        vec![0; 5],
+        vec![0; 7],
+        vec![3, 1, 0, 0, 0, 1],
+        vec![1, 3, 0, 0, 0, 1],
+        vec![1, 1, 0, 0, 0, 0],
+        vec![1, 0, 0, 0, 0, 0],
+        vec![0, 1, 0, 0, 0, 1],
+        vec![0, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(
+            dispatched(&put(doc.clone())),
+            Err("Inconsistent"),
+            "{doc:?}"
+        );
+    }
+    let get = |doc: Vec<u8>| target(BUCKET_OP_GET_LOCK_CONFIG, 41, b"", vec![0x66; 16], doc);
+    assert_eq!(dispatched(&get(vec![])), Ok(TargetKind::Bucket));
+    assert_eq!(dispatched(&get(vec![0; 6])), Err("Unexpected"));
+    for op in [BUCKET_OP_PUT_LOCK_CONFIG, BUCKET_OP_GET_LOCK_CONFIG] {
+        let code = if op == BUCKET_OP_PUT_LOCK_CONFIG {
+            40
+        } else {
+            41
+        };
+        let doc = || {
+            if op == BUCKET_OP_PUT_LOCK_CONFIG {
+                vec![0; 6]
+            } else {
+                vec![]
+            }
+        };
+        assert_eq!(
+            dispatched(&target(op, code, b"abc", vec![0x66; 16], doc())),
+            Err("Unexpected")
+        );
+        assert_eq!(
+            dispatched(&target(op, code, b"", vec![0; 16], doc())),
+            Err("BadId")
+        );
+        // the other op's code, or PutBucketVersioning's
+        for wrong in [81 - code, 7] {
+            assert_eq!(
+                dispatched(&target(op, wrong, b"", vec![0x66; 16], doc())),
+                Err("Inconsistent"),
+                "op {op} code {wrong}"
+            );
+        }
+    }
+    // CREATE carries no document at all, as on main (the SEAM-08 co-owner ruling of 10 November 2026 moved the Object
+    // Lock flag to `object_lock_enabled`, tag 7)
+    let create = |doc: Vec<u8>| target(BUCKET_OP_CREATE, 2, b"new-bucket", Vec::new(), doc);
+    assert_eq!(dispatched(&create(vec![])), Ok(TargetKind::Bucket));
+    for doc in [vec![0], vec![1], vec![2], vec![1, 1], vec![0; 6]] {
+        assert_eq!(
+            dispatched(&create(doc.clone())),
+            Err("Unexpected"),
+            "{doc:?}"
+        );
+    }
+    // the answer
+    let done = |lock: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                document: Vec::new(),
+                limits_generation: 0,
+                bucket: vec![0x66; 16],
+                commit_id: vec![0x77; 16],
+                grant_id: Vec::new(),
+                object_lock: lock,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    for lock in [vec![], vec![0; 6], vec![2, 2, 0, 0, 0, 5]] {
+        assert!(
+            validate_completed(&done(lock.clone()), TargetKind::Bucket, &[]).is_ok(),
+            "{lock:?}"
+        );
+    }
+    for lock in [vec![0; 5], vec![9, 1, 0, 0, 0, 1]] {
+        assert_eq!(
+            validate_completed(&done(lock.clone()), TargetKind::Bucket, &[])
+                .map_err(ExecError::name),
+            Err("Inconsistent"),
+            "{lock:?}"
+        );
+    }
+}
+
 /// WP-D2-05 task 2 PR-2: a CREATE_GRANT names its bucket and a 32-byte `release_digest`, a REVOKE_GRANT its bucket and
 /// a 16-byte `grant_id`; their Dispatch's `op` is S3OperationId 56 or 57. PRESERVE: both. DENY: CREATE_GRANT with no,
 /// a 31- or a 33-byte digest, or with a `grant_id`; REVOKE_GRANT with no, a zero or a 15-byte grant, or with a digest;
@@ -1480,6 +2033,8 @@ fn bucket_grant_targets_both_halves() {
             document: Vec::new(),
             release_digest: digest,
             grant_id: grant,
+            expected_generation: 0,
+            object_lock_enabled: false,
         }));
         dmut(&mut e).op = code.to_be_bytes().to_vec();
         e
@@ -1579,6 +2134,9 @@ fn bucket_grant_targets_both_halves() {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
                 grant_id: g,
+                document: Vec::new(),
+                limits_generation: 0,
+                object_lock: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -1592,6 +2150,150 @@ fn bucket_grant_targets_both_halves() {
             "{g:?}"
         );
     }
+}
+
+/// SEAM-21 slice 1 (pilot ops 8 and 9, Dispatch op 63 and 64): GET_LIMITS names its bucket alone, PUT_LIMITS its bucket,
+/// a 1..=4,096-byte change and its expected generation (0 allowed). PRESERVE: both, with generation 0 and 7. DENY:
+/// GET_LIMITS with a document or an expected generation, PUT_LIMITS with no or a 4,097-byte document, a name or a zero
+/// bucket, the other op's code, an expected generation on another bucket op. The answer: a view with no commit, a
+/// write's commit; a view with a commit or a grant, an oversize view, and a write with no commit are refused.
+#[test]
+fn bucket_limits_targets_both_halves() {
+    let target = |op: u32, code: u16, doc: Vec<u8>, generation: u64| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            object_lock_enabled: false,
+            op,
+            name: Vec::new(),
+            bucket: vec![0x66; 16],
+            document: doc,
+            release_digest: Vec::new(),
+            grant_id: Vec::new(),
+            expected_generation: generation,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let (get, put) = (BUCKET_OPERATION_GET_LIMITS, BUCKET_OPERATION_PUT_LIMITS);
+    assert_eq!((get, put), (63, 64));
+    let change = || br#"{"unset":["request_rate"]}"#.to_vec();
+    // PRESERVE
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_GET_LIMITS, get, vec![], 0)),
+        Ok(TargetKind::Bucket)
+    );
+    for g in [0, 7] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_PUT_LIMITS, put, change(), g)),
+            Ok(TargetKind::Bucket),
+            "generation {g}"
+        );
+    }
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OP_PUT_LIMITS,
+            put,
+            vec![b' '; MAX_LIMITS_CHANGE],
+            0
+        )),
+        Ok(TargetKind::Bucket)
+    );
+    // DENY: GET_LIMITS carries nothing but its bucket
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_GET_LIMITS, get, change(), 0)),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_GET_LIMITS, get, vec![], 1)),
+        Err("Unexpected")
+    );
+    // DENY: PUT_LIMITS needs a bounded change
+    for d in [vec![], vec![b' '; MAX_LIMITS_CHANGE + 1]] {
+        assert_eq!(
+            dispatched(&target(BUCKET_OP_PUT_LIMITS, put, d.clone(), 0)),
+            Err("Length"),
+            "{} bytes",
+            d.len()
+        );
+    }
+    // DENY: a name, a zero bucket, the other op's code
+    for op in [BUCKET_OP_GET_LIMITS, BUCKET_OP_PUT_LIMITS] {
+        let code = if op == BUCKET_OP_GET_LIMITS { get } else { put };
+        let doc = if op == BUCKET_OP_GET_LIMITS {
+            vec![]
+        } else {
+            change()
+        };
+        let mut named = target(op, code, doc.clone(), 0);
+        let mut zero = target(op, code, doc.clone(), 0);
+        for (e, f) in [(&mut named, 0), (&mut zero, 1)] {
+            if let Some(target_identity::Kind::Bucket(b)) =
+                dmut(e).target.as_mut().and_then(|t| t.kind.as_mut())
+            {
+                if f == 0 {
+                    b.name = b"abc".to_vec();
+                } else {
+                    b.bucket = vec![0; 16];
+                }
+            }
+        }
+        assert_eq!(dispatched(&named), Err("Unexpected"), "op {op}");
+        assert_eq!(dispatched(&zero), Err("BadId"), "op {op}");
+        let other = if op == BUCKET_OP_GET_LIMITS { put } else { get };
+        assert_eq!(
+            dispatched(&target(op, other, doc, 0)),
+            Err("Inconsistent"),
+            "op {op}"
+        );
+    }
+    // DENY: an expected generation on another bucket op
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OP_DELETE,
+            BUCKET_OPERATION_DELETE,
+            vec![],
+            1
+        )),
+        Err("Unexpected")
+    );
+    // the answer
+    let done = |doc: Vec<u8>, commit: Vec<u8>, grant: Vec<u8>, g: u64| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                object_lock: Vec::new(),
+                bucket: vec![0x66; 16],
+                commit_id: commit,
+                grant_id: grant,
+                document: doc,
+                limits_generation: g,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    let check =
+        |c: Completed| validate_completed(&c, TargetKind::Bucket, &[]).map_err(ExecError::name);
+    let view = || br#"{"scope":"bucket"}"#.to_vec();
+    // PRESERVE: the read's view (generation 0 or later) with no commit; the write's commit and new generation
+    assert_eq!(check(done(view(), vec![], vec![], 0)), Ok(()));
+    assert_eq!(check(done(view(), vec![], vec![], 3)), Ok(()));
+    assert_eq!(check(done(vec![], vec![0x77; 16], vec![], 4)), Ok(()));
+    assert_eq!(
+        check(done(vec![b' '; MAX_LIMITS_VIEW], vec![], vec![], 0)),
+        Ok(())
+    );
+    // DENY
+    assert_eq!(
+        check(done(view(), vec![0x77; 16], vec![], 0)),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        check(done(view(), vec![], vec![0xD8; 16], 0)),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        check(done(vec![b' '; MAX_LIMITS_VIEW + 1], vec![], vec![], 0)),
+        Err("Length")
+    );
+    assert_eq!(check(done(vec![], vec![], vec![], 4)), Err("BadId"));
 }
 
 /// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
@@ -1608,6 +2310,8 @@ fn bucket_target_both_halves() {
             document: Vec::new(),
             release_digest: Vec::new(),
             grant_id: Vec::new(),
+            expected_generation: 0,
+            object_lock_enabled: false,
         }));
         // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
         dmut(&mut e).op = if op == BUCKET_OP_DELETE {
@@ -1628,8 +2332,9 @@ fn bucket_target_both_halves() {
         Ok(TargetKind::Bucket)
     );
     // 0 and the first op no release assigns (5 is PUT_VERSIONING since S4.6 slice 1; 6 and 7 the destination-grant
-    // writes since WP-D2-05 task 2 PR-2)
-    for op in [0, 8] {
+    // writes since WP-D2-05 task 2 PR-2; 8 and 9 the bucket-limits read and write since SEAM-21 slice 1; 10 and 11 the
+    // Object Lock configuration since S4.6 Object Lock slice 2)
+    for op in [0, 12] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),
@@ -1671,6 +2376,9 @@ fn bucket_target_both_halves() {
                 bucket: id,
                 commit_id: commit,
                 grant_id: Vec::new(),
+                document: Vec::new(),
+                limits_generation: 0,
+                object_lock: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -1818,6 +2526,9 @@ fn principal_target_both_halves() {
                 bucket: vec![0x66; 16],
                 commit_id: vec![0x77; 16],
                 grant_id: Vec::new(),
+                document: Vec::new(),
+                limits_generation: 0,
+                object_lock: Vec::new(),
             })),
         }),
         audit: audit_none(),
@@ -2420,6 +3131,7 @@ fn completed_and_reconcile() {
         public_version_id: b"null".to_vec(),
         etag: b"\"e\"".to_vec(),
         commit_id: COMMIT.to_vec(),
+        delete_marker: false,
     };
     let done = |kind: outcome::Kind, required: bool, persisted: Vec<u8>| Completed {
         outcome: Some(Outcome { kind: Some(kind) }),
@@ -2520,6 +3232,7 @@ fn audit_persisted_bound_both_halves() {
         public_version_id: b"null".to_vec(),
         etag: b"\"e\"".to_vec(),
         commit_id: COMMIT.to_vec(),
+        delete_marker: false,
     };
     let done = |persisted: Vec<u8>| Completed {
         outcome: Some(Outcome {
@@ -2972,4 +3685,123 @@ fn early_windows_need_bit_20_a_local_ipc_put_and_k_within_the_credits() {
     assert!(validate_accepted(&get, TargetKind::Read, &s).is_ok());
     get.first_granted_seq = 1;
     assert!(validate_accepted(&get, TargetKind::Read, &s).is_err());
+}
+
+/// S4.6 Object Lock slice 2. ALLOW: PUT_RETENTION with a mode and a date (and the bypass flag), or none and no date
+/// (a clear), under op 42, and GET_RETENTION with none under op 43, validate as `Metadata` and survive a prost round
+/// trip; a `RetentionDone` naming a version, with a mode and a date or neither, is a valid `Completed`. DENY: a mode
+/// without a date, a date without a mode, an unknown mode, any retention field or the bypass on another op, the wrong
+/// `Dispatch.op`, and a `RetentionDone` with a mode and no date, a date and no mode, an unknown mode or no version.
+#[test]
+fn a_retention_metadata_target_is_validated() {
+    fn ret(op: u32, wire: u16, mode: u32, until: i64, bypass: bool) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Metadata(MetadataTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation: vec![0x77; 16],
+                retention_mode: mode,
+                retain_until_ms: until,
+                bypass_governance: bypass,
+                ..Default::default()
+            })),
+        });
+        e
+    }
+    let (p, g) = (
+        crate::exec::METADATA_OPERATION_PUT_RETENTION,
+        crate::exec::METADATA_OPERATION_GET_RETENTION,
+    );
+    let put_op = METADATA_OP_PUT_RETENTION;
+    for e in [
+        ret(put_op, p, RETENTION_MODE_GOVERNANCE, 1_000, false),
+        ret(put_op, p, RETENTION_MODE_COMPLIANCE, -1, false),
+        ret(put_op, p, RETENTION_MODE_GOVERNANCE, 1_000, true),
+        ret(put_op, p, RETENTION_MODE_NONE, 0, true),
+        ret(METADATA_OP_GET_RETENTION, g, 0, 0, false),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::Metadata));
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(dispatched(&back), Ok(TargetKind::Metadata));
+    }
+    for (e, why) in [
+        (
+            ret(put_op, p, RETENTION_MODE_GOVERNANCE, 0, false),
+            "Missing",
+        ),
+        (ret(put_op, p, RETENTION_MODE_NONE, 5, false), "Unexpected"),
+        (ret(put_op, p, 3, 5, false), "BadCode"),
+        (
+            ret(
+                METADATA_OP_GET_RETENTION,
+                g,
+                RETENTION_MODE_GOVERNANCE,
+                5,
+                false,
+            ),
+            "Unexpected",
+        ),
+        (ret(METADATA_OP_GET_RETENTION, g, 0, 0, true), "Unexpected"),
+        (
+            ret(
+                METADATA_OP_DELETE_TAGGING,
+                crate::exec::METADATA_OPERATION_DELETE_TAGGING,
+                0,
+                0,
+                true,
+            ),
+            "Unexpected",
+        ),
+        (
+            ret(put_op, g, RETENTION_MODE_GOVERNANCE, 5, false),
+            "Inconsistent",
+        ),
+        (
+            ret(METADATA_OP_GET_RETENTION, p, 0, 0, false),
+            "Inconsistent",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why));
+    }
+    let done = |internal_generation: Vec<u8>, mode: u32, retain_until_ms: i64| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Retention(RetentionDone {
+                internal_generation,
+                mode,
+                retain_until_ms,
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    for (m, d) in [
+        (RETENTION_MODE_NONE, 0),
+        (RETENTION_MODE_GOVERNANCE, 9),
+        (RETENTION_MODE_COMPLIANCE, 9),
+    ] {
+        assert!(validate_completed(&done(vec![0x77; 16], m, d), TargetKind::Metadata, &[]).is_ok());
+        let back =
+            Completed::decode(done(vec![0x77; 16], m, d).encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back, done(vec![0x77; 16], m, d));
+    }
+    for (c, why) in [
+        (
+            done(vec![0x77; 16], RETENTION_MODE_GOVERNANCE, 0),
+            "Missing",
+        ),
+        (done(vec![0x77; 16], RETENTION_MODE_NONE, 9), "Unexpected"),
+        (done(vec![0x77; 16], 3, 9), "BadCode"),
+        (done(Vec::new(), RETENTION_MODE_COMPLIANCE, 9), "BadId"),
+    ] {
+        assert_eq!(
+            validate_completed(&c, TargetKind::Metadata, &[]).map_err(ExecError::name),
+            Err(why)
+        );
+    }
 }

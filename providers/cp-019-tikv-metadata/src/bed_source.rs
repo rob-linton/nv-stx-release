@@ -638,7 +638,7 @@ pub async fn seed_credential(
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
-    if let Err(r) = crate::layout::check_in(&mut txn).await {
+    if let Err(r) = crate::layout::check_in_as(&mut txn, bed_layout_want()).await {
         let _ = txn.rollback().await;
         return Err(r.into_md());
     }
@@ -792,6 +792,20 @@ pub async fn seed_bucket_in<T: SeedTxn>(
     Ok(BucketSeedOutcome::Written)
 }
 
+/// BED ONLY (S6.28 step 2): the layout the seed tools record on an empty store. They write no ObjectHead row, so they
+/// seed either served layout; an empty store gets layout 4 (heads in their object group) only when
+/// `NVSTX_BED_MD_HEAD_IN_GROUP=1`, so the bed's storage can then start with `object_meta_head_in_group = true`.
+fn bed_layout_want() -> crate::layout::Want {
+    let grouped = std::env::var("NVSTX_BED_MD_HEAD_IN_GROUP").is_ok_and(|v| v == "1");
+    crate::layout::Want::Any {
+        fresh: if grouped {
+            crate::head_place::Placement::HEADS_GROUPED
+        } else {
+            crate::head_place::Placement::PLAIN
+        },
+    }
+}
+
 /// Writes one bed bucket in one TiKV transaction (bed tooling only, like [`seed_credential`]).
 ///
 /// # Errors
@@ -806,7 +820,7 @@ pub async fn seed_bucket(
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
-    if let Err(r) = crate::layout::check_in(&mut txn).await {
+    if let Err(r) = crate::layout::check_in_as(&mut txn, bed_layout_want()).await {
         let _ = txn.rollback().await;
         return Err(r.into_md());
     }
@@ -840,6 +854,9 @@ pub struct BindingSeed {
     pub schema_digest: [u8; 32],
     /// The hooks, in strictly increasing hook order (R22).
     pub subscriptions: Vec<nv_stx_metadata::records::plugin_binding::Subscription>,
+    /// The binding's settings values (C2, PluginBinding field 32): canonical JSON of one object under a schema that
+    /// has settings, or `None` for a configless binding. Written with capability `md.binding-settings`.
+    pub settings: Option<Vec<u8>>,
 }
 
 /// What the binding seed did. Only `Written` wrote anything.
@@ -881,6 +898,7 @@ pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
         reason: 0,
         subscriptions: seed.subscriptions.clone(),
         order: 1,
+        settings: seed.settings.clone(),
     };
     let head = BindingSetHead {
         binding_set_generation: 1,
@@ -982,10 +1000,13 @@ async fn emit_binding_changed<T: BindingChangeTxn>(
         policy_generation,
         trace_id: Vec::new(),
         data: data.to_vec(),
+        // the bed seed is a bench write outside the byte budget: uncounted, as an event of before the budget
+        bytes_through: None,
     };
     let head = OutboxPartitionHead {
         next_order,
         last_event_id: event.id.as_bytes().to_vec(),
+        bytes_emitted: None,
     };
     let ev = crate::record_value::encode_owned(scope, &ek, &body)?;
     // SEAM-03 INV-MD-31: the event at the head's next order, the head advanced past it at its revision plus one
@@ -1505,9 +1526,10 @@ impl BedConfigSource {
         self.catalog.pools()
     }
 
-    /// The one node the pool rows name, or `None` when there are no rows (the bed's single-node limit).
-    pub fn pool_node(&self) -> Option<NodeId> {
-        self.catalog.pool_node()
+    /// The nodes the pool rows name, each once, in file order (empty when there are no rows). E4 lifted the bed's
+    /// single-node limit: each storage node opens only its own rows.
+    pub fn pool_nodes(&self) -> Vec<NodeId> {
+        self.catalog.pool_nodes()
     }
 
     /// How many storage nodes the bed names as record holders (`holders[]`, each node listed once): the nodes a read

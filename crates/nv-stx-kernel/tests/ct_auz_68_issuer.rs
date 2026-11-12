@@ -18,14 +18,15 @@ use std::time::{Duration, Instant};
 
 use nv_stx_auth::capability::{
     CapBodyClaim, CapHeader, CapKind, CapOps, CurrencyCheck, HolderContext, Refusal, RequestFacts,
-    SeenTable, SessionCapKey, VerifiedCapability, device_context_digest, guard_digest, verify,
+    SeenTable, SessionCapKey, VerifiedCapability, WriterLockBodyClaim, WriterLockCurrencyCheck,
+    WriterLockRequestFacts, device_context_digest, guard_digest, verify, verify_writer_lock,
 };
 use nv_stx_auth::decision::{AuthzTarget, target_digest};
 use nv_stx_auth::error::AuthError;
 use nv_stx_errors::Deadline;
 use nv_stx_kernel::authority::capability::{
     BucketIssueRequest, HolderFacts, ISSUE_TABLE, IssueRequest, IssuedCapability, TargetForm,
-    issue, issue_bucket_admin, op,
+    WriterLockIssue, issue, issue_bucket_admin, issue_governance_bypass, issue_writer_lock, op,
 };
 use nv_stx_kernel::authority::{
     AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts,
@@ -346,6 +347,10 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::DELETE_OBJECT => "s3:DeleteObject",
         op::PUT_OBJECT_TAGGING => "s3:PutObjectTagging",
         op::DELETE_OBJECT_TAGGING => "s3:DeleteObjectTagging",
+        op::PUT_OBJECT_LEGAL_HOLD => "s3:PutObjectLegalHold",
+        op::GET_OBJECT_LEGAL_HOLD => "s3:GetObjectLegalHold",
+        op::PUT_OBJECT_RETENTION => "s3:PutObjectRetention",
+        op::GET_OBJECT_RETENTION => "s3:GetObjectRetention",
         op::ABORT_MULTIPART_UPLOAD => "s3:AbortMultipartUpload",
         op::CREATE_BUCKET => "s3:CreateBucket",
         op::CREATE_PRINCIPAL => "nvstx:CreateTenantPrincipal",
@@ -353,8 +358,16 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
         op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
         op::PUT_BUCKET_VERSIONING => "s3:PutBucketVersioning",
+        op::PUT_OBJECT_LOCK_CONFIGURATION => "s3:PutBucketObjectLockConfiguration",
+        op::GET_OBJECT_LOCK_CONFIGURATION => "s3:GetBucketObjectLockConfiguration",
         op::CREATE_DESTINATION_GRANT => "nvstx:CreateDestinationGrant",
         op::REVOKE_DESTINATION_GRANT => "nvstx:RevokeDestinationGrant",
+        op::GET_BUCKET_LIMITS => "nvstx:GetBucketLimits",
+        op::PUT_BUCKET_LIMITS => "nvstx:PutBucketLimits",
+        op::PUT_IDENTITY_MAPPING => "nvstx:PutIdentityMapping",
+        op::GET_IDENTITY_MAPPING => "nvstx:GetIdentityMapping",
+        op::DELETE_IDENTITY_MAPPING => "nvstx:DeleteIdentityMapping",
+        op::LIST_IDENTITY_MAPPINGS => "nvstx:ListIdentityMappings",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -406,6 +419,19 @@ fn request<'a>(
         ttl_ms: None,
         io: None,
     }
+}
+
+/// The kernel's acceptance of the second decision a GOVERNANCE bypass needs (S4.6 Object Lock slice 2): the action
+/// `s3:BypassGovernanceRetention` (written out here, never the kernel's constant), on `ctx`'s principal, namespace and
+/// target, over `guards`.
+fn bypass_decision(ctx: &RequestContext, guards: &PolicyGuardSet) -> AcceptedDecision {
+    AcceptedDecision::for_test(
+        guards.clone(),
+        ctx.principal().principal,
+        *ctx.scope(),
+        target_digest(ctx.scope(), &target_of(ctx)),
+        "s3:BypassGovernanceRetention".parse().unwrap(),
+    )
 }
 
 fn issued(r: &IssueRequest<'_>) -> IssuedCapability {
@@ -500,6 +526,22 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
         op::DELETE_OBJECT_TAGGING.0,
         S3OperationId::DeleteObjectTagging.code()
     );
+    assert_eq!(
+        op::PUT_OBJECT_LEGAL_HOLD.0,
+        S3OperationId::PutObjectLegalHold.code()
+    );
+    assert_eq!(
+        op::GET_OBJECT_LEGAL_HOLD.0,
+        S3OperationId::GetObjectLegalHold.code()
+    );
+    assert_eq!(
+        op::PUT_OBJECT_RETENTION.0,
+        S3OperationId::PutObjectRetention.code()
+    );
+    assert_eq!(
+        op::GET_OBJECT_RETENTION.0,
+        S3OperationId::GetObjectRetention.code()
+    );
     // pilot multipart: the codes storage binds the claim's operation to (the lb's issue rows land with L)
     assert_eq!(
         op::CREATE_MULTIPART_UPLOAD.0,
@@ -561,6 +603,28 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
             CapKind::ObjectMetadata,
             S3OperationId::DeleteObjectTagging,
             CapOps::TAG,
+        ),
+        // S4.6 Object Lock slice 1: exactly LEGAL_HOLD for the write, the read authority for the read
+        (
+            CapKind::ObjectMetadata,
+            S3OperationId::PutObjectLegalHold,
+            CapOps::LEGAL_HOLD,
+        ),
+        (
+            CapKind::ObjectRead,
+            S3OperationId::GetObjectLegalHold,
+            CapOps::READ,
+        ),
+        // S4.6 Object Lock slice 2: exactly RETENTION for the write (K2 widens to RETENTION_BYPASS), READ for the read
+        (
+            CapKind::ObjectMetadata,
+            S3OperationId::PutObjectRetention,
+            CapOps::RETENTION,
+        ),
+        (
+            CapKind::ObjectRead,
+            S3OperationId::GetObjectRetention,
+            CapOps::READ,
         ),
     ];
     assert_eq!(ISSUE_TABLE.len(), expected.len());
@@ -921,7 +985,8 @@ fn ct_auz_68_b3_an_unresolved_current_get_binds_no_generation() {
         .is_err(),
         "another operation"
     );
-    // (2): no other kind or operation is issued without a generation
+    // (2): no other kind or operation is issued without a generation (S6.23 D2-3's withdraw-only DELETE excepted:
+    // ct_auz_68_d23_a_blind_current_delete_binds_no_generation_and_never_a_version)
     let head = Spec::head().unresolved();
     refused(
         &read_request(&head, &g, CapKind::ObjectRead, CapOps::READ, None),
@@ -929,8 +994,8 @@ fn ct_auz_68_b3_an_unresolved_current_get_binds_no_generation() {
     );
     let delete = Spec::delete().unresolved();
     refused(
-        &read_request(&delete, &g, CapKind::ObjectDelete, CapOps::DELETE, None),
-        "a DELETE without a generation",
+        &read_request(&delete, &g, CapKind::ObjectRead, CapOps::READ, None),
+        "an unbound ObjectRead for a DELETE context",
     );
     // (2): a resolved token never admits an unresolved request
     let bound = issued(&read_request(
@@ -975,7 +1040,7 @@ fn read_request<'a>(
 /// PRESERVE (pilot goal 1): a GET from an unresolved `Current` context, with the generation the lb resolved through C2
 /// `ResolveRead`, issues an `ObjectRead` bound to the context's object at that generation, and the holder refuses
 /// another generation (step 5). DENY: the same read generation with a resolved context, with a write kind, and with a
-/// named version selector.
+/// named version selector whose token names another generation.
 #[test]
 fn ct_auz_68_a_get_binds_the_read_generation_it_resolved() {
     let g = guards();
@@ -1030,21 +1095,68 @@ fn ct_auz_68_a_get_binds_the_read_generation_it_resolved() {
         ),
         "a read generation for a write kind",
     );
+    // S4.6 slice 3a: a named version binds only its own generation. DENY: another generation than the token names (a
+    // named DELETE likewise, slice 3c's test). ALLOW: the token's own generation, and `null`'s
+    // resolved generation (below)
     let named = Spec {
         selector: version_selector(),
         ..Spec::get()
     }
     .unresolved();
     refused(
-        &read_request(
+        &read_request(&named, &g, CapKind::ObjectRead, CapOps::READ, Some(tid(5))),
+        "a read generation other than the named version's",
+    );
+}
+
+/// S4.6 slice 3a, ALLOW half: a GET naming a version (`Id(t)`) issues an `ObjectRead` bound to `t`'s own generation, and
+/// one naming `null` issues one bound to the generation C2 resolved for it; each token names exactly that version.
+#[test]
+fn ct_auz_68_a_named_version_read_binds_its_own_generation() {
+    let g = guards();
+    for (selector, bound) in [
+        (version_selector(), generation()),
+        (PublicVersionSelector::Null, tid(5)),
+    ] {
+        let named = Spec {
+            selector,
+            ..Spec::get()
+        }
+        .unresolved();
+        let c = issued(&read_request(
             &named,
             &g,
             CapKind::ObjectRead,
             CapOps::READ,
-            Some(generation()),
-        ),
-        "a read generation for a named version",
-    );
+            Some(bound),
+        ));
+        let at = |named: InternalGenerationId| {
+            at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(NS),
+                named,
+                range(0, 512),
+                op::GET_OBJECT,
+                CapOps::READ,
+            )
+        };
+        let v = at(bound).unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectRead, "{selector:?}");
+        assert_eq!(v.body().binding.object, object(NS), "{selector:?}");
+        assert_eq!(v.body().binding.generation, bound.into(), "{selector:?}");
+        let other = if bound == generation() {
+            tid(5)
+        } else {
+            generation()
+        };
+        assert_eq!(
+            at(other).unwrap_err().error,
+            AuthError::CapabilityInvalid,
+            "{selector:?}: another generation (step 5)"
+        );
+    }
 }
 
 /// DENY: a write kind from a resolved context, and from an unresolved one without a write generation. PRESERVE: the
@@ -1179,7 +1291,8 @@ fn ct_auz_68_a_resolved_current_delete_issues_for_the_resolved_version() {
 }
 
 /// OD-AUZ-34 DENY: an `ObjectDelete` from an unresolved context (selector `Current`, as the lb holds a DELETE before
-/// resolving it; on a versioned bucket that is the marker-creating DELETE) is refused, nothing minted. PRESERVE: a
+/// resolving it; on a versioned bucket that is the marker-creating DELETE) carrying a write generation is refused,
+/// nothing minted (S6.23 D2-3: with no generation at all it is the withdraw-only blind DELETE, below). PRESERVE: a
 /// version DELETE (`versionId` = the version's token, and `versionId=null`) resolved to that version issues a token
 /// that verifies at the holder and binds exactly that version.
 #[test]
@@ -1193,19 +1306,17 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
             ..
         })
     ));
-    for wg in [None, Some(tid(5))] {
-        refused(
-            &request(
-                &unresolved,
-                &g,
-                CapKind::ObjectDelete,
-                CapOps::DELETE,
-                range(0, 0),
-                wg,
-            ),
-            "an unresolved DELETE",
-        );
-    }
+    refused(
+        &request(
+            &unresolved,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            Some(tid(5)),
+        ),
+        "an unresolved DELETE with a write generation",
+    );
     for (spec, public) in [
         (
             Spec::delete_version(),
@@ -1254,10 +1365,105 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
     }
 }
 
+/// S6.23 D2-3 (shape A; XO GO and the SEAM-14 owner's OK with conditions, 10 November 2026). ALLOW: a `Current` DELETE
+/// from an unresolved context with no generation (the lb resolved the key as absent or as a delete marker) issues an
+/// `ObjectDelete` that binds the context's object and `UnresolvedCurrent`, and the holder admits it for an unresolved
+/// request of that object; storage admits it only to withdraw the key's given-up records. DENY: the same token presented
+/// for a named generation (it never removes a version), for another key, or for a GET; and (condition 3) a DELETE
+/// naming a `versionId` with no generation is refused by the issuer, nothing minted.
+#[test]
+fn ct_auz_68_d23_a_blind_current_delete_binds_no_generation_and_never_a_version() {
+    let g = guards();
+    let blind = Spec::delete().unresolved();
+    let c = issued(&request(
+        &blind,
+        &g,
+        CapKind::ObjectDelete,
+        CapOps::DELETE,
+        range(0, 0),
+        None,
+    ));
+    let at = |obj: &ObjectIdentity, named: BoundGeneration, operation, ops| {
+        at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            obj,
+            named,
+            range(0, 0),
+            operation,
+            ops,
+        )
+    };
+    let v = at(
+        &object(NS),
+        BoundGeneration::UnresolvedCurrent,
+        op::DELETE_OBJECT,
+        CapOps::DELETE,
+    )
+    .unwrap();
+    assert_eq!(v.header().kind, CapKind::ObjectDelete);
+    assert_eq!(v.body().binding.object, object(NS));
+    assert_eq!(
+        v.body().binding.generation,
+        BoundGeneration::UnresolvedCurrent
+    );
+    assert_eq!(
+        at(
+            &object(NS),
+            generation().into(),
+            op::DELETE_OBJECT,
+            CapOps::DELETE
+        )
+        .unwrap_err()
+        .error,
+        AuthError::CapabilityInvalid,
+        "the unbound DELETE presented for a named generation"
+    );
+    let mut other = object(NS);
+    other.key = ObjectKey::from_wire_bytes(b"another-key").unwrap();
+    assert!(
+        at(
+            &other,
+            BoundGeneration::UnresolvedCurrent,
+            op::DELETE_OBJECT,
+            CapOps::DELETE
+        )
+        .is_err(),
+        "another key"
+    );
+    assert!(
+        at(
+            &object(NS),
+            BoundGeneration::UnresolvedCurrent,
+            op::GET_OBJECT,
+            CapOps::READ
+        )
+        .is_err(),
+        "a GET"
+    );
+    let named = Spec {
+        selector: version_selector(),
+        ..Spec::delete()
+    }
+    .unresolved();
+    refused(
+        &request(
+            &named,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        ),
+        "an unresolved DELETE naming a versionId",
+    );
+}
+
 /// XO ruling R2 PRESERVE: a `Current` DELETE from an unresolved context, with the generation the lb resolved through C2
 /// `ResolveRead` (the same bytes as SEAM-08 `DeleteTarget.generation`), issues an `ObjectDelete` bound to the context's
-/// object at that generation, and the holder refuses another generation (step 5). DENY: the same generation on a
-/// version-naming DELETE (resolved by its own `versionId`, never by the caller); without a generation, above.
+/// object at that generation, and the holder refuses another generation (step 5). Without a generation, above. A
+/// version-naming DELETE (S4.6 slice 3c) is the next test.
 #[test]
 fn ct_auz_68_a_current_delete_binds_the_generation_it_resolved() {
     let g = guards();
@@ -1295,10 +1501,60 @@ fn ct_auz_68_a_current_delete_binds_the_generation_it_resolved() {
         AuthError::CapabilityInvalid,
         "another generation (step 5)"
     );
+}
+
+/// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"), security-relevant. ALLOW: a DELETE naming `Id(t)` with
+/// `t`'s own generation, and one naming `null` with the generation C2 resolved for it, each issue an `ObjectDelete`
+/// bound to exactly that version, and the holder refuses another generation (step 5). DENY: a DELETE naming `Id(t)`
+/// with any other generation is refused at issue (SEAM-02 INV-DM-06: the caller never picks the version a token names).
+#[test]
+fn ct_auz_68_a_named_version_delete_binds_its_own_generation() {
+    let g = guards();
     let named = Spec::delete_version().unresolved();
+    let null = Spec::delete_null().unresolved();
+    let with = |ctx, generation| IssueRequest {
+        read_generation: Some(generation),
+        ..request(
+            ctx,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        )
+    };
+    for (ctx, bound) in [(&named, generation()), (&null, tid(5))] {
+        let c = issued(&with(ctx, bound));
+        let at = |named: InternalGenerationId| {
+            at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(NS),
+                named,
+                range(0, 0),
+                op::DELETE_OBJECT,
+                CapOps::DELETE,
+            )
+        };
+        let v = at(bound).unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectDelete);
+        assert_eq!(v.body().binding.object, object(NS));
+        assert_eq!(v.body().binding.generation, bound.into());
+        let other = if bound == generation() {
+            tid(5)
+        } else {
+            generation()
+        };
+        assert_eq!(
+            at(other).unwrap_err().error,
+            AuthError::CapabilityInvalid,
+            "another generation (step 5)"
+        );
+    }
     refused(
-        &with_generation(&named),
-        "a resolved generation for a named version",
+        &with(&named, tid(5)),
+        "a read generation for a named version",
     );
 }
 
@@ -1420,6 +1676,309 @@ fn ct_auz_68_an_object_metadata_token_binds_the_current_version_and_tag_only() {
         },
         "kind 14 for DeleteObject",
     );
+}
+
+/// S4.6 Object Lock slice 1 (the SEAM-14 owner's OK of 10 November 2026). ALLOW: a PutObjectLegalHold context at
+/// `Current`, at `Id(t)` with t's own generation, and at `Null`, unresolved or resolved, issues an `ObjectMetadata`
+/// token of exactly `LEGAL_HOLD` bound to that version, which verifies at the holder for PutObjectLegalHold. DENY:
+/// `Id(t)` with another generation; `TAG | LEGAL_HOLD` and `TAG` on the legal-hold operation; a named `TAG` token; a
+/// `LEGAL_HOLD` token for PutObjectTagging (at the issuer) and presented to PutObjectTagging (at the holder).
+#[test]
+fn ct_auz_68_a_legal_hold_token_names_a_version_by_k1() {
+    let g = guards();
+    fn with<'a>(
+        ctx: &'a RequestContext,
+        g: &'a PolicyGuardSet,
+        ops: CapOps,
+        read: InternalGenerationId,
+    ) -> IssueRequest<'a> {
+        IssueRequest {
+            read_generation: Some(read),
+            ..request(ctx, g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        }
+    }
+    let spec = |selector, operation| Spec {
+        selector,
+        ..Spec::new(operation, AccessClass::Write)
+    };
+    for selector in [
+        PublicVersionSelector::Current,
+        version_selector(),
+        PublicVersionSelector::Null,
+    ] {
+        let ctx = spec(selector, op::PUT_OBJECT_LEGAL_HOLD).unresolved();
+        let c = issued(&with(&ctx, &g, CapOps::LEGAL_HOLD, generation()));
+        let at = |op: OperationCode, ops: CapOps| {
+            at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(NS),
+                generation(),
+                range(0, 0),
+                op,
+                ops,
+            )
+        };
+        let v = at(op::PUT_OBJECT_LEGAL_HOLD, CapOps::LEGAL_HOLD).unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectMetadata, "{selector:?}");
+        assert_eq!(v.body().ops, CapOps::LEGAL_HOLD);
+        assert_eq!(v.body().binding.generation, generation().into());
+        assert!(
+            at(op::PUT_OBJECT_TAGGING, CapOps::TAG).is_err(),
+            "a legal-hold token presented to PutObjectTagging"
+        );
+        let resolved = spec(selector, op::PUT_OBJECT_LEGAL_HOLD).resolved();
+        let r = issued(&request(
+            &resolved,
+            &g,
+            CapKind::ObjectMetadata,
+            CapOps::LEGAL_HOLD,
+            range(0, 0),
+            None,
+        ));
+        let _ = r;
+    }
+    let named = spec(version_selector(), op::PUT_OBJECT_LEGAL_HOLD).unresolved();
+    refused(
+        &with(&named, &g, CapOps::LEGAL_HOLD, tid(5)),
+        "Id(t) at another generation",
+    );
+    refused(
+        &with(
+            &named,
+            &g,
+            CapOps::TAG.with(CapOps::LEGAL_HOLD),
+            generation(),
+        ),
+        "TAG | LEGAL_HOLD",
+    );
+    refused(
+        &with(&named, &g, CapOps::TAG, generation()),
+        "TAG on the legal-hold operation",
+    );
+    let tag_named = spec(version_selector(), op::PUT_OBJECT_TAGGING).unresolved();
+    refused(
+        &with(&tag_named, &g, CapOps::TAG, generation()),
+        "TAG at Id",
+    );
+    let tag = spec(PublicVersionSelector::Current, op::PUT_OBJECT_TAGGING).unresolved();
+    refused(
+        &with(&tag, &g, CapOps::LEGAL_HOLD, generation()),
+        "LEGAL_HOLD for PutObjectTagging",
+    );
+}
+
+/// S4.6 Object Lock slice 2 (route A). ALLOW: a PutObjectRetention context at `Current` and at `Id(t)` issues an
+/// `ObjectMetadata` token of `RETENTION`, and (with the accepted second decision) of `RETENTION | RETENTION_BYPASS`,
+/// bound to that version; the bypass token
+/// verifies at the holder for a bypass request, the plain one only for a plain request. DENY: the bypass bit alone,
+/// `LEGAL_HOLD | RETENTION`, `RETENTION` on the legal-hold operation and on PutObjectTagging, and a plain `RETENTION`
+/// token presented for a bypass.
+#[test]
+fn ct_auz_68_a_retention_token_carries_the_bypass_only_when_issued_with_it() {
+    let g = guards();
+    fn with<'a>(
+        ctx: &'a RequestContext,
+        g: &'a PolicyGuardSet,
+        ops: CapOps,
+        read: InternalGenerationId,
+    ) -> IssueRequest<'a> {
+        IssueRequest {
+            read_generation: Some(read),
+            ..request(ctx, g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        }
+    }
+    let spec = |selector, operation| Spec {
+        selector,
+        ..Spec::new(operation, AccessClass::Write)
+    };
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    for selector in [PublicVersionSelector::Current, version_selector()] {
+        let ctx = spec(selector, op::PUT_OBJECT_RETENTION).unresolved();
+        let at = |token: &[u8], ops: CapOps| {
+            at_holder(
+                token,
+                &session_key(),
+                3,
+                &object(NS),
+                generation(),
+                range(0, 0),
+                op::PUT_OBJECT_RETENTION,
+                ops,
+            )
+        };
+        let plain = issued(&with(&ctx, &g, CapOps::RETENTION, generation()));
+        let v = at(plain.token(), CapOps::RETENTION).unwrap();
+        assert_eq!(v.body().ops, CapOps::RETENTION, "{selector:?}");
+        assert!(
+            at(plain.token(), bypass).is_err(),
+            "a plain retention token presented for a bypass"
+        );
+        let b = issue_governance_bypass(
+            &with(&ctx, &g, bypass, generation()),
+            &bypass_decision(&ctx, &g),
+            tid(99),
+            &session_key(),
+        )
+        .unwrap();
+        let v = at(b.token(), bypass).unwrap();
+        assert_eq!(v.body().ops, bypass, "{selector:?}");
+        assert_eq!(v.body().binding.generation, generation().into());
+    }
+    let ctx = spec(PublicVersionSelector::Current, op::PUT_OBJECT_RETENTION).unresolved();
+    refused(
+        &with(&ctx, &g, CapOps::RETENTION_BYPASS, generation()),
+        "the bypass bit alone",
+    );
+    refused(
+        &with(
+            &ctx,
+            &g,
+            CapOps::LEGAL_HOLD.with(CapOps::RETENTION),
+            generation(),
+        ),
+        "LEGAL_HOLD | RETENTION",
+    );
+    let hold = spec(PublicVersionSelector::Current, op::PUT_OBJECT_LEGAL_HOLD).unresolved();
+    refused(
+        &with(&hold, &g, CapOps::RETENTION, generation()),
+        "RETENTION on the legal-hold operation",
+    );
+    refused(
+        &with(&hold, &g, bypass, generation()),
+        "a bypass token on the legal-hold operation",
+    );
+    let tag = spec(PublicVersionSelector::Current, op::PUT_OBJECT_TAGGING).unresolved();
+    refused(
+        &with(&tag, &g, CapOps::RETENTION, generation()),
+        "RETENTION for PutObjectTagging",
+    );
+}
+
+/// S4.6 Object Lock slice 2, M1 (XO, 11 November 2026). DENY: a PutObjectRetention context without the second SEAM-14
+/// decision cannot get the bypass bit at the kernel, even when the lb's check is skipped: `issue` refuses
+/// `RETENTION | RETENTION_BYPASS` at `Current` and at `Id(t)`, with nothing minted.
+#[test]
+fn ct_auz_68_the_bypass_bit_is_refused_without_the_second_decision() {
+    let g = guards();
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    for selector in [PublicVersionSelector::Current, version_selector()] {
+        let ctx = Spec {
+            selector,
+            ..Spec::new(op::PUT_OBJECT_RETENTION, AccessClass::Write)
+        }
+        .unresolved();
+        refused(
+            &IssueRequest {
+                read_generation: Some(generation()),
+                ..request(&ctx, &g, CapKind::ObjectMetadata, bypass, range(0, 0), None)
+            },
+            "RETENTION | RETENTION_BYPASS without the second decision",
+        );
+    }
+}
+
+/// S4.6 Object Lock slice 2, M1. DENY: `issue_governance_bypass` refuses a second decision that is not the bypass's
+/// for this request: the primary decision itself (another action), one over another guard set, one for another key,
+/// one for another principal; and a bypass decision beside plain `RETENTION`, or on the legal-hold operation. ALLOW
+/// (same fixture): the matching decision issues `RETENTION | RETENTION_BYPASS`, which verifies at the holder.
+#[test]
+fn ct_auz_68_the_bypass_bit_needs_the_bypass_decision_of_this_request() {
+    let g = guards();
+    let bypass = CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+    let ctx = Spec {
+        selector: PublicVersionSelector::Current,
+        ..Spec::new(op::PUT_OBJECT_RETENTION, AccessClass::Write)
+    }
+    .unresolved();
+    fn with<'a>(ctx: &'a RequestContext, g: &'a PolicyGuardSet, ops: CapOps) -> IssueRequest<'a> {
+        IssueRequest {
+            read_generation: Some(generation()),
+            ..request(ctx, g, CapKind::ObjectMetadata, ops, range(0, 0), None)
+        }
+    }
+    let deny = |r: &IssueRequest<'_>, d: &AcceptedDecision, why: &str| {
+        assert_eq!(
+            issue_governance_bypass(r, d, tid(99), &session_key()).unwrap_err(),
+            AuthError::CapabilityInvalid,
+            "{why}"
+        );
+    };
+    let right = bypass_decision(&ctx, &g);
+    deny(
+        &with(&ctx, &g, bypass),
+        &accepted_for(&ctx, &g),
+        "the primary decision (s3:PutObjectRetention) as the bypass",
+    );
+    let other_guards = PolicyGuardSet::new(vec![(
+        PolicyGuardKey::NsPolicy { stripe: 7 },
+        NonZeroU64::new(6).unwrap(),
+    )])
+    .unwrap();
+    deny(
+        &with(&ctx, &g, bypass),
+        &bypass_decision(&ctx, &other_guards),
+        "a bypass decision over another guard set",
+    );
+    let bucket = ctx.bucket().map(|b| b.bucket).unwrap();
+    let other_key = AcceptedDecision::for_test(
+        g.clone(),
+        ctx.principal().principal,
+        *ctx.scope(),
+        target_digest(
+            ctx.scope(),
+            &AuthzTarget::Object(bucket, ObjectKey::from_wire_bytes(b"other/key").unwrap()),
+        ),
+        "s3:BypassGovernanceRetention".parse().unwrap(),
+    );
+    deny(
+        &with(&ctx, &g, bypass),
+        &other_key,
+        "a bypass decision for another key",
+    );
+    let other_principal = AcceptedDecision::for_test(
+        g.clone(),
+        tid(88),
+        *ctx.scope(),
+        target_digest(ctx.scope(), &target_of(&ctx)),
+        "s3:BypassGovernanceRetention".parse().unwrap(),
+    );
+    deny(
+        &with(&ctx, &g, bypass),
+        &other_principal,
+        "a bypass decision for another principal",
+    );
+    deny(
+        &with(&ctx, &g, CapOps::RETENTION),
+        &right,
+        "a bypass decision beside plain RETENTION",
+    );
+    let hold = Spec {
+        selector: PublicVersionSelector::Current,
+        ..Spec::new(op::PUT_OBJECT_LEGAL_HOLD, AccessClass::Write)
+    }
+    .unresolved();
+    deny(
+        &with(&hold, &g, bypass),
+        &bypass_decision(&hold, &g),
+        "a bypass decision on the legal-hold operation",
+    );
+    // ALLOW: the matching second decision
+    let b =
+        issue_governance_bypass(&with(&ctx, &g, bypass), &right, tid(99), &session_key()).unwrap();
+    let v = at_holder(
+        b.token(),
+        &session_key(),
+        3,
+        &object(NS),
+        generation(),
+        range(0, 0),
+        op::PUT_OBJECT_RETENTION,
+        bypass,
+    )
+    .unwrap();
+    assert_eq!(v.body().ops, bypass);
 }
 
 /// OD-AUZ-33 DENY: a LIST context (`ListObjectsV2`, access `List`, no object) asking for `MetadataRead` with `LIST`,
@@ -2551,6 +3110,118 @@ fn ct_auz_68_a_namespace_acceptance_issues_only_for_its_own_action() {
     assert!(issue_create(&bucket_ctx, &create_bucket, &authority(NS), holder()).is_ok());
 }
 
+/// S4.7 (WP-D3-07 task 2): the four identity-mapping operations. PRESERVE: each kernel code is SEAM-07's (65-68,
+/// `S3OperationId` through the dev-dependency), and the token issued from a kernel-minted namespace context (no bucket,
+/// no object, no name) equals the independent reference (`token-kcap-identity-*`, target tag 4).
+#[test]
+fn ct_auz_68_identity_mapping_tokens_equal_the_independent_reference() {
+    for (operation, s3, name) in [
+        (
+            op::PUT_IDENTITY_MAPPING,
+            S3OperationId::PutIdentityMapping,
+            "put",
+        ),
+        (
+            op::GET_IDENTITY_MAPPING,
+            S3OperationId::GetIdentityMapping,
+            "get",
+        ),
+        (
+            op::DELETE_IDENTITY_MAPPING,
+            S3OperationId::DeleteIdentityMapping,
+            "delete",
+        ),
+        (
+            op::LIST_IDENTITY_MAPPINGS,
+            S3OperationId::ListIdentityMappings,
+            "list",
+        ),
+    ] {
+        assert_eq!(operation.0, s3.code(), "{name}");
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, false);
+        let acc = accepted_for(&ctx, &ns_guards());
+        let t = issue_principal(&ctx, &acc, &authority(NS), b"").unwrap();
+        assert_eq!(
+            t.token(),
+            vector(&format!("token-kcap-identity-{name}")),
+            "{name}"
+        );
+    }
+}
+
+/// S4.7, DENY against the PRESERVE above (same fixtures): a request carrying a name, a context naming a bucket, `Write`
+/// access, another namespace's authority, and an acceptance for any other namespace action (another identity-mapping
+/// operation, CreateTenantPrincipal, CreateBucket), in both directions. Nothing is minted for any.
+#[test]
+fn ct_auz_68_identity_mapping_refuses_what_is_not_its_own_namespace_operation() {
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    let ops = [
+        (op::PUT_IDENTITY_MAPPING, "nvstx:PutIdentityMapping"),
+        (op::GET_IDENTITY_MAPPING, "nvstx:GetIdentityMapping"),
+        (op::DELETE_IDENTITY_MAPPING, "nvstx:DeleteIdentityMapping"),
+        (op::LIST_IDENTITY_MAPPINGS, "nvstx:ListIdentityMappings"),
+        (op::CREATE_PRINCIPAL, "nvstx:CreateTenantPrincipal"),
+        (op::CREATE_BUCKET, "s3:CreateBucket"),
+    ];
+    for (operation, own) in ops.iter().take(4).copied() {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, false);
+        let acc = accepted_for(&ctx, &ns_guards());
+        refuse(
+            issue_principal(&ctx, &acc, &authority(NS), b"a-name"),
+            "a request carrying a name",
+        );
+        let bucketed = create_ctx(NS, operation, AccessClass::Admin, true);
+        refuse(
+            issue_principal(
+                &bucketed,
+                &accepted_for(&bucketed, &ns_guards()),
+                &authority(NS),
+                b"",
+            ),
+            "a context naming a bucket",
+        );
+        let write = create_ctx(NS, operation, AccessClass::Write, false);
+        refuse(
+            issue_principal(
+                &write,
+                &accepted_for(&write, &ns_guards()),
+                &authority(NS),
+                b"",
+            ),
+            "Write access",
+        );
+        refuse(
+            issue_principal(&ctx, &acc, &authority(OTHER_NS), b""),
+            "another namespace's authority",
+        );
+        let as_action = |c: &RequestContext, action: &str| {
+            AcceptedDecision::for_test(
+                ns_guards(),
+                c.principal().principal,
+                ns(NS),
+                target_digest(&ns(NS), &AuthzTarget::Namespace),
+                action.parse().unwrap(),
+            )
+        };
+        for (other_op, other) in ops.iter().copied().filter(|(o, _)| *o != operation) {
+            refuse(
+                issue_principal(&ctx, &as_action(&ctx, other), &authority(NS), b""),
+                &format!("an {other} acceptance for a {own} context"),
+            );
+            // and the reverse: this operation's acceptance never issues the other's token
+            let other_ctx = create_ctx(NS, other_op, AccessClass::Admin, false);
+            refuse(
+                issue_principal(&other_ctx, &as_action(&other_ctx, own), &authority(NS), b""),
+                &format!("a {own} acceptance for an {other} context"),
+            );
+        }
+        // the paired PRESERVE on the same fixture
+        assert!(issue_principal(&ctx, &as_action(&ctx, own), &authority(NS), b"").is_ok());
+    }
+}
+
 /// #1020 review M1, the bucket target (PR-B2 review MED-1), CT-AUZ-68: DeleteBucket, PutBucketPolicy and
 /// DeleteBucketPolicy all act on the bucket, so their acceptances have equal target digests. DENY: for each of the
 /// three contexts, an acceptance for either of the other two actions is refused. ALLOW on the same fixture: the
@@ -2563,9 +3234,21 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
         // S4.6 slice 1: the versioning write acts on the bucket too
         (op::PUT_BUCKET_VERSIONING, "s3:PutBucketVersioning"),
+        // S4.6 Object Lock slice 2: the configuration's write and read act on the bucket too
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION,
+            "s3:PutBucketObjectLockConfiguration",
+        ),
+        (
+            op::GET_OBJECT_LOCK_CONFIGURATION,
+            "s3:GetBucketObjectLockConfiguration",
+        ),
         // WP-D2-05 task 2 PR-2: so do the two destination-grant writes, so neither acceptance issues for the other
         (op::CREATE_DESTINATION_GRANT, "nvstx:CreateDestinationGrant"),
         (op::REVOKE_DESTINATION_GRANT, "nvstx:RevokeDestinationGrant"),
+        // Slice 1 of SEAM-21: the limits read and write too, so a read acceptance never issues a write token
+        (op::GET_BUCKET_LIMITS, "nvstx:GetBucketLimits"),
+        (op::PUT_BUCKET_LIMITS, "nvstx:PutBucketLimits"),
     ];
     for (operation, own) in ops {
         let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
@@ -2590,6 +3273,180 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         assert!(
             issue_delete(&ctx, &as_action(own), b"").is_ok(),
             "the {own} acceptance for its own context"
+        );
+    }
+}
+
+// ---- S4.6 slice 3: kind 15 issuance for WriterLockReconcile (61) and WriterLockBreak (62) ----
+
+const FP_OLD: [u8; 32] = [0xA1; 32];
+
+/// Issues a kind 15 token for `ctx` under an acceptance of `action` (the sealed test constructor stands in for the
+/// decision of an evaluator: for a break, a selected evaluator that grants `nvstx:WriterLockBreak` at bucket scope; the
+/// owner-only evaluator never does, CT-AUZ-64 in nv-stx-auth's `decision` tests).
+fn lock_issue(
+    ctx: &RequestContext,
+    action: &str,
+    token_fp: Option<[u8; 32]>,
+    expected: Option<u64>,
+) -> Result<IssuedCapability, AuthError> {
+    let accepted = AcceptedDecision::for_test(
+        guards(),
+        ctx.principal().principal,
+        *ctx.scope(),
+        target_digest(ctx.scope(), &target_of(ctx)),
+        action.parse().unwrap(),
+    );
+    let authority = authority_in(*ctx.scope());
+    issue_writer_lock(
+        &WriterLockIssue {
+            ctx,
+            accepted: &accepted,
+            authority: &authority,
+            token_fp,
+            expected_fencing_counter: expected,
+            holder: holder(),
+            issuer: InstanceRef {
+                id: tid(41),
+                generation: InstanceGeneration::new(1).unwrap(),
+            },
+            issued_at_ms: 0,
+            ttl_ms: None,
+        },
+        tid(99),
+        &session_key(),
+    )
+}
+
+struct LockCurrent;
+
+impl WriterLockCurrencyCheck for LockCurrent {
+    fn is_current(&self, _: &CapHeader, _: &WriterLockBodyClaim) -> Result<bool, AuthError> {
+        Ok(true)
+    }
+    fn is_revoked(&self, _: &ScopedCapabilityId) -> Result<bool, AuthError> {
+        Ok(false)
+    }
+}
+
+/// The holder's steps 1-7 for a lock request on this fixture's bucket and key.
+fn lock_at_holder(
+    token: &[u8],
+    operation: OperationCode,
+    token_fp: Option<&[u8; 32]>,
+    expected: Option<u64>,
+) -> Result<WriterLockBodyClaim, Refusal> {
+    let key = session_key();
+    verify_writer_lock(
+        token,
+        &HolderContext {
+            key: &key,
+            instance: InstanceRef {
+                id: tid(40),
+                generation: InstanceGeneration::new(3).unwrap(),
+            },
+            device_context_digest: device(),
+            now_ns: 1_000,
+            trusted_now_ms: None,
+        },
+        &WriterLockRequestFacts {
+            scope: &ns(NS),
+            bucket: &tid(3),
+            key: KEY,
+            operation,
+            token_fp,
+            expected_fencing_counter: expected,
+        },
+        &LockCurrent,
+        &mut SeenTable::new(16),
+    )
+    .map(|v| v.body().clone())
+}
+
+/// ALLOW: a break granted by a selected evaluator (`nvstx:WriterLockBreak`) issues a token binding no fingerprint and
+/// the expected counter, and it verifies at its holder for exactly that counter. DENY: the holder with a stale counter;
+/// issuance without a counter, with 0, with a fingerprint, or under an acceptance of another action (a reconcile's).
+#[test]
+fn ct_auz_68_a_break_token_needs_the_break_grant_and_binds_its_expected_counter() {
+    let ctx = Spec::new(op::WRITER_LOCK_BREAK, AccessClass::Write).unresolved();
+    let t = lock_issue(&ctx, "nvstx:WriterLockBreak", None, Some(5)).unwrap();
+    let body = lock_at_holder(t.token(), op::WRITER_LOCK_BREAK, None, Some(5)).unwrap();
+    assert_eq!(body.binding.expected_fencing_counter, Some(5));
+    assert_eq!(body.binding.token_fp, None);
+    assert_eq!(body.binding.key, KEY);
+    assert_eq!(body.principal, ctx.principal().principal);
+    assert_eq!(
+        lock_at_holder(t.token(), op::WRITER_LOCK_BREAK, None, Some(4))
+            .unwrap_err()
+            .error,
+        AuthError::CapabilityInvalid,
+        "a stale expected counter"
+    );
+    for (action, fp, expected, why) in [
+        ("nvstx:WriterLockBreak", None, None, "no counter"),
+        ("nvstx:WriterLockBreak", None, Some(0), "counter 0"),
+        (
+            "nvstx:WriterLockBreak",
+            Some(FP_OLD),
+            Some(5),
+            "a fingerprint",
+        ),
+        (
+            "nvstx:WriterLockReconcile",
+            None,
+            Some(5),
+            "a reconcile acceptance",
+        ),
+    ] {
+        assert_eq!(
+            lock_issue(&ctx, action, fp, expected).map(|_| ()),
+            Err(AuthError::CapabilityInvalid),
+            "{why}"
+        );
+    }
+}
+
+/// ALLOW: an owner's reconcile (`nvstx:WriterLockReconcile`) issues a token binding the old token's fingerprint and no
+/// counter, verifying for exactly that token. DENY: issuance without the fingerprint, with a counter, or under an
+/// acceptance of another action (a heartbeat's); the holder presenting another token.
+#[test]
+fn ct_auz_68_a_reconcile_token_binds_the_old_tokens_fingerprint() {
+    let ctx = Spec::new(op::WRITER_LOCK_RECONCILE, AccessClass::Write).unresolved();
+    let t = lock_issue(&ctx, "nvstx:WriterLockReconcile", Some(FP_OLD), None).unwrap();
+    let body = lock_at_holder(t.token(), op::WRITER_LOCK_RECONCILE, Some(&FP_OLD), None).unwrap();
+    assert_eq!(body.binding.token_fp, Some(FP_OLD));
+    assert_eq!(body.binding.expected_fencing_counter, None);
+    assert_eq!(
+        lock_at_holder(
+            t.token(),
+            op::WRITER_LOCK_RECONCILE,
+            Some(&[0xB2; 32]),
+            None
+        )
+        .unwrap_err()
+        .error,
+        AuthError::CapabilityInvalid,
+        "another token's fingerprint"
+    );
+    for (action, fp, expected, why) in [
+        ("nvstx:WriterLockReconcile", None, None, "no fingerprint"),
+        (
+            "nvstx:WriterLockReconcile",
+            Some(FP_OLD),
+            Some(5),
+            "a counter",
+        ),
+        (
+            "nvstx:WriterLockHeartbeat",
+            Some(FP_OLD),
+            None,
+            "a heartbeat acceptance",
+        ),
+    ] {
+        assert_eq!(
+            lock_issue(&ctx, action, fp, expected).map(|_| ()),
+            Err(AuthError::CapabilityInvalid),
+            "{why}"
         );
     }
 }
@@ -2642,6 +3499,115 @@ fn ct_auz_68_destination_grant_writes_issue_only_on_their_bucket() {
             "Write access instead of Admin",
         );
         // the paired PRESERVE on the same fixture
+        let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
+        assert!(!t.token().is_empty());
+    }
+}
+
+/// SEAM-21 slice 1 (pilot ordinals 63 and 64), CT-AUZ-68: the kernel's bucket-limits codes are SEAM-07's and
+/// nv-stx-metadata's `BucketAdmin` operations. ALLOW: each issues a kind 13 token on the bucket target from a context
+/// naming its bucket, with its own acceptance. DENY, on the same fixtures: a context naming no bucket, a request
+/// carrying a name, Read or Write access instead of Admin.
+#[test]
+fn ct_auz_68_bucket_limits_issue_only_on_their_bucket() {
+    use nv_stx_metadata::authority::{OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS};
+    assert_eq!(
+        op::GET_BUCKET_LIMITS.0,
+        S3OperationId::GetBucketLimits.code()
+    );
+    assert_eq!(
+        op::PUT_BUCKET_LIMITS.0,
+        S3OperationId::PutBucketLimits.code()
+    );
+    assert_eq!(
+        (op::GET_BUCKET_LIMITS, op::PUT_BUCKET_LIMITS),
+        (OP_GET_BUCKET_LIMITS, OP_PUT_BUCKET_LIMITS)
+    );
+    assert_eq!((op::GET_BUCKET_LIMITS.0, op::PUT_BUCKET_LIMITS.0), (63, 64));
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    for operation in [op::GET_BUCKET_LIMITS, op::PUT_BUCKET_LIMITS] {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)));
+        let acc = accepted_for(&ctx, &guards());
+        let unbucketed = create_ctx(NS, operation, AccessClass::Admin, false);
+        refuse(
+            issue_delete(&unbucketed, &accepted_for(&unbucketed, &ns_guards()), b""),
+            "a limits context naming no bucket",
+        );
+        refuse(
+            issue_delete(&ctx, &acc, b"new-bucket"),
+            "a limits request carrying a name",
+        );
+        for access in [AccessClass::Read, AccessClass::Write] {
+            let weaker = create_ctx(NS, operation, access, true);
+            refuse(
+                issue_delete(&weaker, &accepted_for(&weaker, &guards()), b""),
+                "a weaker access class than Admin",
+            );
+        }
+        // the paired PRESERVE on the same fixture
+        let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
+        assert!(!t.token().is_empty());
+    }
+}
+
+/// S4.6 Object Lock slice 2 step 2c, CT-AUZ-68: the kernel's Object Lock configuration codes are SEAM-07's 40 and 41
+/// (`S3OperationId` through the dev-dependency) and nv-stx-metadata's `BucketAdmin` operations. ALLOW: each issues a
+/// kind 13 token on the bucket target from a context naming its bucket, with its own acceptance. DENY, on the same
+/// fixtures: a context naming no bucket, a request carrying a name, and Write access instead of Admin.
+#[test]
+fn ct_auz_68_object_lock_configuration_issues_only_on_its_bucket() {
+    use nv_stx_metadata::authority::{
+        OP_GET_OBJECT_LOCK_CONFIGURATION, OP_PUT_OBJECT_LOCK_CONFIGURATION,
+    };
+    assert_eq!(
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION.0,
+            op::GET_OBJECT_LOCK_CONFIGURATION.0
+        ),
+        (
+            S3OperationId::PutObjectLockConfiguration.code(),
+            S3OperationId::GetObjectLockConfiguration.code()
+        )
+    );
+    assert_eq!(
+        (
+            op::PUT_OBJECT_LOCK_CONFIGURATION,
+            op::GET_OBJECT_LOCK_CONFIGURATION
+        ),
+        (
+            OP_PUT_OBJECT_LOCK_CONFIGURATION,
+            OP_GET_OBJECT_LOCK_CONFIGURATION
+        )
+    );
+    assert_eq!(op::PUT_OBJECT_LOCK_CONFIGURATION.0, 40);
+    assert_eq!(op::GET_OBJECT_LOCK_CONFIGURATION.0, 41);
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    for operation in [
+        op::PUT_OBJECT_LOCK_CONFIGURATION,
+        op::GET_OBJECT_LOCK_CONFIGURATION,
+    ] {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)));
+        let acc = accepted_for(&ctx, &guards());
+        let unbucketed = create_ctx(NS, operation, AccessClass::Admin, false);
+        refuse(
+            issue_delete(&unbucketed, &accepted_for(&unbucketed, &ns_guards()), b""),
+            "an Object Lock configuration context naming no bucket",
+        );
+        refuse(
+            issue_delete(&ctx, &acc, b"new-bucket"),
+            "an Object Lock configuration request carrying a name",
+        );
+        let write = create_ctx(NS, operation, AccessClass::Write, true);
+        refuse(
+            issue_delete(&write, &accepted_for(&write, &guards()), b""),
+            "Write access instead of Admin",
+        );
         let t = issue_delete(&ctx, &acc, b"").expect("its own bucket");
         assert!(!t.token().is_empty());
     }

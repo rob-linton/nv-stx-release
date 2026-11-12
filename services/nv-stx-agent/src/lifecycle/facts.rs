@@ -128,6 +128,8 @@ pub(crate) fn admit(
         // the installed host only (the installation basis, ruling R2): staging reads platform_release_abis() instead
         installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
+        // filled per verification only, by the package store (SEAM-19 §3.28.2 step 7)
+        vendor_linked_dependencies: Vec::new(),
     };
     Ok((node, platform))
 }

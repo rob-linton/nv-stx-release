@@ -917,6 +917,39 @@ fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
     );
 }
 
+/// S6.27 drive write variant, DENY half: a build without `bed-config-source` refuses `[metadata] bed_stripe` as an
+/// unknown key (exit 78), so the product's write variant never depends on a bed key.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s627_bed_stripe_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-bed-stripe");
+    v["metadata"]["bed_stripe"] = json!("record");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.27 drive write variant, bed build: `record` and `batch` load, absent is `batch` (the product default), and any
+/// other word is refused rather than read as the default.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s627_the_bed_build_takes_bed_stripe_record_or_batch() {
+    use nv_stx_object_io::pipeline::put::StripeMode;
+    for (word, want) in [("record", StripeMode::Record), ("batch", StripeMode::Batch)] {
+        let mut v = values("bed-stripe");
+        v["metadata"]["bed_stripe"] = json!(word);
+        assert_eq!(parse_t(&file(v, ROLE)).expect("valid").bed_stripe, want);
+    }
+    assert_eq!(
+        parse_t(&file(values("bed-stripe-absent"), ROLE))
+            .expect("valid")
+            .bed_stripe,
+        StripeMode::Batch
+    );
+    let mut v = values("bed-stripe-bad");
+    v["metadata"]["bed_stripe"] = json!("object");
+    let e = parse_t(&file(v, ROLE)).expect_err("an unknown variant");
+    assert!(e.to_string().contains(BED_STRIPE_KEY), "{e}");
+}
+
 /// PILOT per-namespace GET digest switch, outside a bed build: `[namespace_profiles]` is an unknown key (exit 78), so a
 /// product config can never turn the digest off.
 #[cfg(not(feature = "bed-config-source"))]
@@ -1001,6 +1034,27 @@ fn s42d_the_bed_build_takes_the_content_type_index_switch() {
     assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
 }
 
+/// S4.2 (h): `namespace_profiles.size_index` beside `content_type_index`, each on its own; absent is off. DENY: a value
+/// that is not a boolean is refused (exit 78), never read as off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s42h_the_bed_build_takes_the_size_index_switch() {
+    let absent = parse_t(&file(values("size-index-absent"), ROLE)).expect("valid");
+    assert!(
+        !absent.size_index && !absent.content_type_index,
+        "absent: off"
+    );
+    for (ct, size) in [(false, true), (true, true), (true, false)] {
+        let mut v = values("size-index");
+        v["namespace_profiles"] = json!({ "content_type_index": ct, "size_index": size });
+        let got = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!((got.content_type_index, got.size_index), (ct, size));
+    }
+    let mut v = values("size-index-bad");
+    v["namespace_profiles"] = json!({"size_index": 1});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a number is refused");
+}
+
 /// S4.6 (XO ruling, 9 November 2026): `namespace_profiles.writer_lock_acquire` is off when absent (every acquire refused
 /// until slice 3) and on only when set true. DENY: a value that is not a boolean is refused (exit 78), never read as on.
 #[cfg(feature = "bed-config-source")]
@@ -1028,8 +1082,8 @@ fn s46_writer_lock_acquire_is_off_unless_set() {
 
 /// S6.25 (XO ruling, 9 November 2026; §9.12.4 item 2, S6.19): writer-lock acquire with one-sync on never refuses the
 /// start; since slice 1 only the locked keys take two-sync (the permit view's `KeyLock`, `put_tests`
-/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on one storage node (with
-/// more than one, the whole process until slice 2b: `writer_lock_multi_node_fallback`). PRESERVE: both on,
+/// `s625_h1_a_put_to_a_locked_key_is_never_answered_one_sync`), no longer the whole process, on any number of storage
+/// nodes since slice 2b (`exec::writer_lock::lock_change` drains them all). PRESERVE: both on,
 /// one-sync explicitly or by its q76 default, load; acquire on with one-sync off loads; the default config (acquire off,
 /// one-sync on) loads as before.
 #[cfg(feature = "bed-config-source")]
@@ -1053,32 +1107,196 @@ fn s625_writer_lock_acquire_with_one_sync_on_starts() {
     assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
 }
 
-/// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
-/// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
-/// refused (exit 78), never clamped.
-#[cfg(feature = "bed-config-source")]
+/// S6.27 (XO, 12 November 2026): `drive_writers` is ON when absent, after the i4i re-run's win at N=4 and no loss at
+/// N=1. `false` still loads as off: every PUT writes inline and more than one open pool hosts no engine
+/// (`pools::tests::drive_writers_off_keeps_the_one_pool_rule`). ALLOW: `true` and `false` both load as given.
+#[cfg(feature = "data-path")]
 #[test]
-fn pilot_the_bed_build_takes_the_small_record_lane_count() {
+fn s627_drive_writers_is_on_by_default() {
+    let d = parse_t(&file(values("dw-default"), ROLE)).expect("the default config starts");
+    assert!(d.drive_writers, "drive_writers must default on");
+    for on in [true, false] {
+        let mut v = values("dw-set");
+        v[DRIVE_WRITERS_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("drive_writers loads");
+        assert_eq!(c.drive_writers, on);
+    }
+}
+
+/// S6.27 (the PUT copy-cut): `put_zero_copy` is OFF when absent, so a start without it runs today's copying PUT path.
+/// ALLOW: `true` and `false` both load as given. DENY: a wrongly typed value refuses the start (exit 78), never read as
+/// either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_put_zero_copy_is_off_by_default() {
+    let d = parse_t(&file(values("pzc-default"), ROLE)).expect("the default config starts");
+    assert!(!d.put_zero_copy, "put_zero_copy must default off");
+    for on in [true, false] {
+        let mut v = values("pzc-set");
+        v[PUT_ZERO_COPY_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("put_zero_copy loads");
+        assert_eq!(c.put_zero_copy, on);
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("pzc-bad");
+        v[PUT_ZERO_COPY_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.29 (XO-approved design): the three data I/O keys. Absent: `direct`, write advice on, 1 MiB (CP-014's default
+/// since the p1ab A/B, 12 November 2026). ALLOW: every read-mode word, both booleans (an explicit `false` turns the
+/// default off) and both threshold bounds load as given. DENY: any other word, a threshold outside 4096..=64 MiB and a
+/// wrongly typed value refuse the start (exit 78), never clamped.
+#[cfg(feature = "data-path")]
+#[test]
+fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+    let d = parse_t(&file(values("dio-default"), ROLE)).expect("the default config starts");
+    assert_eq!(d.data_io, DataIo::default());
+    assert_eq!(
+        (
+            d.data_io.read_mode,
+            d.data_io.write_dontneed,
+            d.data_io.direct_min_bytes
+        ),
+        (ReadMode::Direct, true, 1 << 20)
+    );
+    // the previous I/O stays one explicit pair of keys away
+    let mut v = values("dio-buffered-off");
+    v[DATA_READ_MODE_KEY] = json!("buffered");
+    v[DATA_WRITE_DONTNEED_KEY] = json!(false);
+    let old = parse_t(&file(v, ROLE)).expect("loads").data_io;
+    assert_eq!(
+        (old.read_mode, old.write_dontneed),
+        (ReadMode::Buffered, false)
+    );
+    for (word, mode) in [
+        ("buffered", ReadMode::Buffered),
+        ("dontneed", ReadMode::DontNeed),
+        ("direct", ReadMode::Direct),
+    ] {
+        let mut v = values("dio-mode");
+        v[DATA_READ_MODE_KEY] = json!(word);
+        assert_eq!(parse_t(&file(v, ROLE)).expect(word).data_io.read_mode, mode);
+    }
+    for on in [true, false] {
+        let mut v = values("dio-wdn");
+        v[DATA_WRITE_DONTNEED_KEY] = json!(on);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("loads")
+                .data_io
+                .write_dontneed,
+            on
+        );
+    }
+    for n in [4096u64, 1 << 20, 64 << 20] {
+        let mut v = values("dio-min");
+        v[DATA_DIRECT_MIN_BYTES_KEY] = json!(n);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("loads")
+                .data_io
+                .direct_min_bytes,
+            n
+        );
+    }
+    // the field refusal (exit 78) for a word or a number outside the key's set
+    for bad in ["Direct", "mmap", "", "dont-need"] {
+        let mut v = values("dio-mode-bad");
+        v[DATA_READ_MODE_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_read_mode`: buffered, dontneed or direct"
+        );
+    }
+    for bad in [0u64, 4095, (64 << 20) + 1, u64::MAX] {
+        let mut v = values("dio-min-bad");
+        v[DATA_DIRECT_MIN_BYTES_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_direct_min_bytes`: 4096 to 67108864 (64 MiB)"
+        );
+    }
+    // a wrongly typed value is refused by the decoder, before any field rule
+    for (key, bad) in [
+        (DATA_READ_MODE_KEY, json!(1)),
+        (DATA_DIRECT_MIN_BYTES_KEY, json!(-1)),
+        (DATA_DIRECT_MIN_BYTES_KEY, json!("4096")),
+        (DATA_WRITE_DONTNEED_KEY, json!("yes")),
+    ] {
+        let mut v = values("dio-type-bad");
+        v[key] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.27 c): `data_write_direct` is OFF when absent, so a start without it writes every record buffered as today.
+/// ALLOW: `true` and `false` load as given, with the other data I/O keys unchanged. DENY: a wrongly typed value refuses
+/// the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627c_data_write_direct_is_off_by_default() {
+    let d = parse_t(&file(values("wd-default"), ROLE)).expect("the default config starts");
+    assert!(
+        !d.data_io.write_direct,
+        "data_write_direct must default off"
+    );
+    for on in [true, false] {
+        let mut v = values("wd-set");
+        v[DATA_WRITE_DIRECT_KEY] = json!(on);
+        let c = parse_t(&file(v, ROLE)).expect("data_write_direct loads");
+        assert_eq!(c.data_io.write_direct, on);
+        assert_eq!(
+            c.data_io.direct_min_bytes,
+            1 << 20,
+            "the threshold keeps its default"
+        );
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("wd-bad");
+        v[DATA_WRITE_DIRECT_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
+/// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
+/// key `bed_small_record_lanes` is an unknown key.
+#[test]
+fn the_storage_config_takes_the_small_record_lane_count() {
     for n in [1u8, 2, 8] {
         let mut v = values("lanes");
-        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        v["metadata"]["small_record_lanes"] = json!(n);
         assert_eq!(
             parse_t(&file(v, ROLE)).expect("valid").small_record_lanes,
-            n
+            Some(n)
         );
     }
     assert_eq!(
         parse_t(&file(values("lanes-absent"), ROLE))
             .expect("valid")
             .small_record_lanes,
-        4,
-        "absent: CP-014's default, four lanes per key"
+        None,
+        "absent: each pool's media-class default"
     );
     for n in [0u8, 9] {
         let mut v = values("lanes-bad");
-        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        v["metadata"]["small_record_lanes"] = json!(n);
         assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{n}");
     }
+    let mut v = values("lanes-old");
+    v["metadata"]["bed_small_record_lanes"] = json!(2);
+    assert_eq!(
+        refused(v).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "the old bed-only key"
+    );
 }
 
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
@@ -1110,6 +1328,67 @@ fn the_bed_config_source_build_takes_the_bed_source_path() {
             "{bad}"
         );
     }
+}
+
+/// S4.2, ALLOW and PRESERVE: a `bed-config-source` build with CP-018 linked takes `authz.cp018_provider`, the lb's
+/// form; the oracle is the bed tool's `BED_CP018` text and SEAM-02's `ProviderRef` layout (package 16, release 16,
+/// digest 32 bytes, no header). Absent admits no provider (`None`). DENY: a short value, uppercase hex, an all-zero
+/// package ID and an unknown key in the table are refused (exit 78), never read as "no provider".
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[test]
+fn s42_the_bed_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_t(&file(values("cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: CP018_PROVIDER_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.2, DENY at the parser: a build without `bed-config-source` (no broker) refuses `[authz]` as an unknown key (exit
+/// 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s42_authz_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-authz");
+    v["authz"] = json!({ "cp018_provider": "18".repeat(64) });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-authz-ok"), ROLE)).is_ok());
 }
 
 /// Q8, condition (2): `identity.files.metadata_trust_bundle` is required with `metadata_cert_chain` in a
@@ -1199,6 +1478,8 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     let mut keys = vec!["bench_object_meta", "bench_object_meta_one_sync"];
     if cfg!(not(feature = "data-path")) {
         keys.push("object_meta_one_sync");
+        // S6.20 E3b-3: the reserve budget is a data-path key too
+        keys.push("one_sync_audit_reserve_events");
     }
     for on in [true, false] {
         for key in &keys {
@@ -1208,6 +1489,51 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
         }
     }
     assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
+}
+
+/// S6.25 item 1(b) (SEAM-25 §3.22.4, owner ruling STOP-4): a data-path build takes `[billing] metering_enabled`.
+/// ALLOW: absent, an empty `[billing]` and `false` are off; `true` is on. DENY: another key inside `[billing]` is an
+/// unknown key (exit 78), and a value that is not a boolean is refused.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
+    assert!(
+        !parse_t(&file(values("meter-absent"), ROLE))
+            .expect("valid")
+            .metering_enabled
+    );
+    for (tag, billing, on) in [
+        ("meter-empty", json!({}), false),
+        ("meter-off", json!({ "metering_enabled": false }), false),
+        ("meter-on", json!({ "metering_enabled": true }), true),
+    ] {
+        let mut v = values(tag);
+        v["billing"] = billing;
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").metering_enabled,
+            on,
+            "{tag}"
+        );
+    }
+    let mut v = values("meter-unknown");
+    v["billing"] = json!({ "metering_enabled": true, "metering": true });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut v = values("meter-bad");
+    v["billing"] = json!({ "metering_enabled": "yes" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
+/// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_build_without_the_data_path_refuses_the_metering_switch() {
+    for on in [true, false] {
+        let mut v = values("meter-nobed");
+        v["billing"] = json!({ "metering_enabled": on });
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY", "{on}");
+    }
+    assert!(parse_t(&file(values("meter-nobed-ok"), ROLE)).is_ok());
 }
 
 /// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
@@ -1225,6 +1551,52 @@ fn the_data_path_build_takes_the_object_meta_one_sync_key() {
             .expect("valid")
             .object_meta_one_sync
     );
+}
+
+/// S6.28 step 2: `object_meta_head_in_group` is off when absent (metadata layout 3), and `true` turns it on (layout 4,
+/// heads in their object group).
+#[cfg(feature = "provider-cp-019")]
+#[test]
+fn the_head_in_group_key_is_off_by_default_and_true_turns_it_on() {
+    let absent = parse_t(&file(values("head-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_head_in_group);
+    let mut on = values("head-on");
+    on[OBJECT_META_HEAD_IN_GROUP_KEY] = json!(true);
+    assert!(
+        parse_t(&file(on, ROLE))
+            .expect("valid")
+            .object_meta_head_in_group
+    );
+}
+
+/// S6.20 E3b-3: `one_sync_audit_reserve_events` defaults to 65,536 (256 × MAX_OUTBOX_READ), takes 1..=2^24, and
+/// refuses 0 and 2^24 + 1 (never clamped). PRESERVE: a valid value reaches the validated config.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e3b3_the_audit_reserve_budget_defaults_and_is_bounded() {
+    let absent = parse_t(&file(values("reserve-absent"), ROLE)).expect("valid");
+    assert_eq!(absent.one_sync_audit_reserve_events, 65_536);
+    for ok in [1u64, 10, MAX_AUDIT_RESERVE_EVENTS] {
+        let mut v = values("reserve-ok");
+        v[ONE_SYNC_AUDIT_RESERVE_KEY] = json!(ok);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .one_sync_audit_reserve_events,
+            ok
+        );
+    }
+    for bad in [0u64, MAX_AUDIT_RESERVE_EVENTS + 1] {
+        let mut v = values("reserve-bad");
+        v[ONE_SYNC_AUDIT_RESERVE_KEY] = json!(bad);
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == ONE_SYNC_AUDIT_RESERVE_KEY
+            ),
+            "{bad}"
+        );
+    }
 }
 
 /// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on; since q90 Q3 a multi-node bed keeps
@@ -1453,4 +1825,142 @@ fn the_dev_worker_table_is_checked_and_exclusive_with_the_dev_gate() {
         matches!(refused(v), StorageConfigError::Field { key, .. } if key == DEV_WORKER_KEY),
         "both gates were accepted"
     );
+}
+
+/// WP-D2-05 slice D, `[dev_gate] output_grant`. ALLOW: a 32-hex ID names the DestinationGrant, byte for byte. DENY:
+/// absent names none (no default: every output refused), and an ID that is short, upper-case or all zero refuses the
+/// whole config (exit 78).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_output_grant_is_one_grant_id_or_nothing() {
+    let gate = |grant: Option<&str>| DevGateValues {
+        socket: "/run/x.sock".into(),
+        release_digest: "ab".repeat(32),
+        provider_uid: 1000,
+        pre_publish: false,
+        buckets: None,
+        get_admit: false,
+        put_inspect: false,
+        part_ready: false,
+        optional: Vec::new(),
+        binding_generation: None,
+        receipt_reuse_ms: None,
+        output_grant: grant.map(str::to_owned),
+    };
+    let id = "000000000000000000000000000000d8";
+    let g = super::output_grant(Some(&gate(Some(id))))
+        .expect("valid")
+        .expect("named");
+    let mut want = [0u8; 16];
+    want[15] = 0xd8;
+    assert_eq!(*g.as_bytes(), want);
+    assert!(
+        super::output_grant(Some(&gate(None)))
+            .expect("valid")
+            .is_none()
+    );
+    assert!(super::output_grant(None).expect("valid").is_none());
+    for bad in [
+        &id[1..],
+        "000000000000000000000000000000D8",
+        "00000000000000000000000000000000",
+    ] {
+        assert!(
+            super::output_grant(Some(&gate(Some(bad)))).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no
+/// list at all (every gate required), are accepted (ALLOW).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_optional_names_only_known_gates_once() {
+    let values = |optional: Value| -> DevGateValues {
+        serde_json::from_value(json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+            "optional": optional,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        optional_gates(Some(&values(json!(["get.admit", "put.inspect"])))).unwrap(),
+        vec!["get.admit", "put.inspect"]
+    );
+    assert!(optional_gates(Some(&values(json!([])))).unwrap().is_empty());
+    assert!(optional_gates(None).unwrap().is_empty());
+    for bad in [
+        json!(["object.committed"]),
+        json!(["put.admitx"]),
+        json!(["get.admit", "get.admit"]),
+    ] {
+        assert!(optional_gates(Some(&values(bad.clone()))).is_err(), "{bad}");
+    }
+}
+
+/// S6.28 L1 (XO, 12 November 2026): `object_meta_group_publication` is a product key (every data-path build, the
+/// shipped build included), OFF when absent and on only for an explicit `true`.
+#[cfg(feature = "data-path")]
+#[test]
+fn group_publication_key_is_off_when_absent_and_on_only_when_true() {
+    let absent = parse_t(&file(values("group-absent"), ROLE)).expect("valid");
+    assert!(!absent.object_meta_group_publication, "off by default");
+    assert!(absent.object_meta_one_sync, "one-sync itself unchanged");
+    let mut on = values("group-on");
+    on[OBJECT_META_GROUP_PUBLICATION_KEY] = json!(true);
+    assert!(
+        parse_t(&file(on, ROLE))
+            .expect("valid")
+            .object_meta_group_publication
+    );
+    let mut off = values("group-off");
+    off[OBJECT_META_GROUP_PUBLICATION_KEY] = json!(false);
+    assert!(
+        !parse_t(&file(off, ROLE))
+            .expect("valid")
+            .object_meta_group_publication
+    );
+}
+
+/// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
+/// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
+/// pool roots than k + m.
+#[cfg(feature = "data-path")]
+#[test]
+fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
+    let d = parse_t(&file(values("ec-default"), ROLE)).expect("the default config starts");
+    assert!(d.ec_layout.is_none(), "ec_layout must default off");
+    let six = json!((0..6).map(|i| format!("/srv/p{i}")).collect::<Vec<_>>());
+    let mut v = values("ec-on");
+    v["pools"] = six.clone();
+    v[DRIVE_WRITERS_KEY] = json!(true);
+    v[crate::ec::EC_LAYOUT_KEY] = json!("4+2");
+    let c = parse_t(&file(v, ROLE)).expect("ec_layout 4+2 loads");
+    assert_eq!(c.ec_layout, Some(crate::ec::EcLayout { k: 4, m: 2 }));
+    for (i, (layout, writers, pools, rule)) in [
+        ("4-2", true, six.clone(), "\"k+m\""),
+        ("0+2", true, six.clone(), "k must be at least 1"),
+        ("4+0", true, six.clone(), "m must be at least 1"),
+        ("15+2", true, six.clone(), "at most 16"),
+        ("4+2", false, six.clone(), "drive_writers = true"),
+        ("4+2", true, json!(["/srv/p0", "/srv/p1"]), "pool roots"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("ec-deny-{i}"));
+        v["pools"] = pools;
+        v[DRIVE_WRITERS_KEY] = json!(writers);
+        v[crate::ec::EC_LAYOUT_KEY] = json!(layout);
+        match refused(v) {
+            StorageConfigError::Field { key, rule: r } => {
+                assert_eq!(key, crate::ec::EC_LAYOUT_KEY, "case {i}");
+                assert!(r.contains(rule), "case {i}: {r}");
+            }
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
 }

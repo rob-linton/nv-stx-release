@@ -29,6 +29,11 @@ pub enum Op {
     GetBucketVersioning,
     /// (S4.6 slice 1) `PUT /{b}?versioning` (SEAM-07 §3.8 row 7): decided by the version-lifecycle provider.
     PutBucketVersioning,
+    /// (S4.6 Object Lock slice 2) `PUT /{b}?object-lock` (SEAM-07 §3.8 row 40): the bucket's Object Lock
+    /// configuration, from the `ObjectLockConfiguration` document in the body.
+    PutObjectLockConfiguration,
+    /// (S4.6 Object Lock slice 2) `GET /{b}?object-lock` (SEAM-07 §3.8 row 41).
+    GetObjectLockConfiguration,
     PutBucketPolicy,
     GetBucketPolicy,
     DeleteBucketPolicy,
@@ -49,6 +54,16 @@ pub enum Op {
     PutObjectTagging,
     /// (S4.6 tagging slice 2) `DELETE /{bucket}/{key}?tagging`: remove the current version's tag set.
     DeleteObjectTagging,
+    /// (S4.6 Object Lock slice 1) `PUT /{bucket}/{key}?legal-hold[&versionId=]`: set the named or current version's
+    /// legal hold from the `LegalHold` document in the body (`S3OperationId::PutObjectLegalHold`, 44).
+    PutObjectLegalHold,
+    /// (S4.6 Object Lock slice 1) `GET /{bucket}/{key}?legal-hold[&versionId=]`: that version's legal hold (45).
+    GetObjectLegalHold,
+    /// (S4.6 Object Lock slice 2) `PUT /{bucket}/{key}?retention[&versionId=]`: set or change the named or current
+    /// version's retention from the `Retention` document in the body (`S3OperationId::PutObjectRetention`, 42).
+    PutObjectRetention,
+    /// (S4.6 Object Lock slice 2) `GET /{bucket}/{key}?retention[&versionId=]`: that version's retention (43).
+    GetObjectRetention,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
@@ -77,6 +92,57 @@ pub enum Op {
     WriterLockHeartbeat,
     /// (S4.6 writer locks, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-release` with a signed `x-nv-stx-lock-token`.
     WriterLockRelease,
+    /// (S4.6 writer locks slice 3, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-reconcile` with the old lock token in a
+    /// signed `x-nv-stx-lock-token` (`S3OperationId::WriterLockReconcile`, 61).
+    WriterLockReconcile,
+    /// (S4.6 writer locks slice 3, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-break` with a signed
+    /// `x-nv-stx-lock-expected-counter` and `x-nv-stx-lock-reason` (`S3OperationId::WriterLockBreak`, 62).
+    WriterLockBreak,
+    /// (SEAM-21 slice 1, pilot) `GET /{b}?x-nv-stx-limits`: the bucket's owner reads its SEAM-21 limits
+    /// (`S3OperationId::GetBucketLimits`, 63); its SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
+    GetBucketLimits,
+    /// (SEAM-21 slice 1, pilot) `PUT /{b}?x-nv-stx-limits`: its conditional change (`S3OperationId::PutBucketLimits`,
+    /// 64).
+    PutBucketLimits,
+    /// (S4.7, pilot) `PUT /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>`: the namespace owner maps one
+    /// subject to a SID (`S3OperationId::PutIdentityMapping`, 65). An nv-stx extension of the S3 surface; its SEAM-07
+    /// §3.8 row is owed in the docs PR. The two values are checked by `identity::identity_mapping_args` (400, never 501).
+    PutIdentityMapping,
+    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mapping=<subject>` (66).
+    GetIdentityMapping,
+    /// (S4.7, pilot) `DELETE /?x-nv-stx-identity-mapping=<subject>` (67).
+    DeleteIdentityMapping,
+    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` (68).
+    ListIdentityMappings,
+}
+
+/// (S4.7) The parameters ListIdentityMappings accepts besides its flag.
+const LIST_MAPPINGS_PARAMS: &[&[u8]] =
+    &[b"x-nv-stx-identity-mappings", b"max-keys", b"start-after"];
+
+/// (S4.7) Exactly one parameter, `name`, whatever its value (the args check reads the value).
+fn only_param(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
+    matches!(ps, [(n, _)] if *n == name)
+}
+
+/// (S4.7) PutIdentityMapping's two parameters, each exactly once, and nothing else.
+fn mapping_put_params(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    ps.len() == 2
+        && has(ps, b"x-nv-stx-identity-mapping")
+        && has(ps, b"x-nv-stx-sid")
+        && names_within(ps, &[b"x-nv-stx-identity-mapping", b"x-nv-stx-sid"])
+}
+
+/// (S4.7) ListIdentityMappings: its flag once with no value (or an empty one), and each other parameter at most once.
+fn mapping_list_params(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    let count = |name: &[u8]| ps.iter().filter(|(n, _)| *n == name).count();
+    names_within(ps, LIST_MAPPINGS_PARAMS)
+        && count(b"x-nv-stx-identity-mappings") == 1
+        && count(b"max-keys") <= 1
+        && count(b"start-after") <= 1
+        && ps
+            .iter()
+            .all(|(n, v)| *n != b"x-nv-stx-identity-mappings" || v.is_none_or(<[u8]>::is_empty))
 }
 
 /// The query parameters ListMultipartUploads accepts besides `uploads` (`mpl_list::uploads_args` refuses the ones the
@@ -93,6 +159,8 @@ const LIST_UPLOADS_PARAMS: &[&[u8]] = &[
 
 /// The query parameters ListParts accepts.
 const LIST_PARTS_PARAMS: &[&[u8]] = &[b"uploadId", b"max-parts", b"part-number-marker"];
+/// (S4.6 slice 3a) GetObject's and HeadObject's one query parameter: the version they read.
+const VERSION_PARAMS: &[&[u8]] = &[b"versionId"];
 
 /// The classification of one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +232,27 @@ fn has(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     ps.iter().any(|(n, _)| *n == name)
 }
 
+/// S4.6 Object Lock slice 1: `legal-hold` once with no value (or an empty one), and nothing else but one `versionId`.
+fn legal_hold(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    lock_flag(ps, b"legal-hold")
+}
+
+/// S4.6 Object Lock slice 2: `retention`, as [`legal_hold`].
+fn retention(ps: &[(&[u8], Option<&[u8]>)]) -> bool {
+    lock_flag(ps, b"retention")
+}
+
+/// `flag` once with no value (or an empty one), and nothing else but one `versionId`.
+fn lock_flag(ps: &[(&[u8], Option<&[u8]>)], flag: &[u8]) -> bool {
+    let flags = ps.iter().filter(|(n, _)| *n == flag).count();
+    let versions = ps.iter().filter(|(n, _)| *n == b"versionId").count();
+    flags == 1
+        && versions <= 1
+        && ps
+            .iter()
+            .all(|(n, v)| (*n == flag && v.is_none_or(<[u8]>::is_empty)) || *n == b"versionId")
+}
+
 /// Exactly one parameter, `name`, with no value or an empty one.
 fn only_flag(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     matches!(ps, [(n, v)] if *n == name && v.is_none_or(<[u8]>::is_empty))
@@ -200,12 +289,17 @@ pub fn classify<'a>(
         ),
         None => (rest, &b""[..]),
     };
-    let none: &[&[u8]] = &[];
     let op = match (bucket.is_empty(), key.is_empty()) {
         // The service.
         (true, true) => match method {
             b"GET" if ps.is_empty() => Op::ListBuckets,
             b"POST" if only_flag(&ps, b"x-nv-stx-principals") => Op::CreateTenantPrincipal,
+            // S4.7: exactly the nv-stx parameters (names are case-sensitive); their values are checked by
+            // `identity::identity_mapping_args` (400, never 501)
+            b"PUT" if mapping_put_params(&ps) => Op::PutIdentityMapping,
+            b"GET" if only_param(&ps, b"x-nv-stx-identity-mapping") => Op::GetIdentityMapping,
+            b"DELETE" if only_param(&ps, b"x-nv-stx-identity-mapping") => Op::DeleteIdentityMapping,
+            b"GET" if mapping_list_params(&ps) => Op::ListIdentityMappings,
             _ => return Classified::NotImplemented,
         },
         (true, false) => return Classified::NotImplemented,
@@ -231,6 +325,12 @@ pub fn classify<'a>(
             b"GET" if only_flag(&ps, b"versioning") => Op::GetBucketVersioning,
             // S4.6 slice 1: the write reaches storage, whose version-lifecycle provider decides (none installed: 501)
             b"PUT" if only_flag(&ps, b"versioning") => Op::PutBucketVersioning,
+            // Slice 1 of SEAM-21: exactly `x-nv-stx-limits` with no value or an empty one (names are case-sensitive)
+            b"GET" if only_flag(&ps, b"x-nv-stx-limits") => Op::GetBucketLimits,
+            b"PUT" if only_flag(&ps, b"x-nv-stx-limits") => Op::PutBucketLimits,
+            // S4.6 Object Lock slice 2: exactly `object-lock`, with no value or an empty one
+            b"GET" if only_flag(&ps, b"object-lock") => Op::GetObjectLockConfiguration,
+            b"PUT" if only_flag(&ps, b"object-lock") => Op::PutObjectLockConfiguration,
             b"GET"
                 if ps
                     .iter()
@@ -268,6 +368,11 @@ pub fn classify<'a>(
         (false, false) => match method {
             // S4.6 slice 2: exactly `tagging`, as GetObjectTagging; with a copy source it is no operation
             b"PUT" if only_flag(&ps, b"tagging") && !copy_source => Op::PutObjectTagging,
+            // S4.6 Object Lock slice 1: `legal-hold` (no value), optionally with `versionId` (its text is checked by
+            // `adapter::version_selector`); with a copy source it is no operation
+            b"PUT" if legal_hold(&ps) && !copy_source => Op::PutObjectLegalHold,
+            // S4.6 Object Lock slice 2: `retention` likewise
+            b"PUT" if retention(&ps) && !copy_source => Op::PutObjectRetention,
             b"PUT" if names_within(&ps, &[b"partNumber", b"uploadId"]) => {
                 match (has(&ps, b"partNumber"), has(&ps, b"uploadId"), copy_source) {
                     (false, false, false) => Op::PutObject,
@@ -278,16 +383,19 @@ pub fn classify<'a>(
                     _ => return Classified::NotImplemented,
                 }
             }
-            // the current version, or `versionId=null` (the null version, resolved only on a never-versioned bucket)
-            b"GET" if names_within(&ps, none) || only_null_version(&ps) => Op::GetObject,
+            // S4.6 slice 3a: `versionId` names one version (its text is checked by `adapter::version_selector`)
+            b"GET" if names_within(&ps, VERSION_PARAMS) => Op::GetObject,
             // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
             // not served, never answered for the current version instead
             b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
+            b"GET" if legal_hold(&ps) => Op::GetObjectLegalHold,
+            b"GET" if retention(&ps) => Op::GetObjectRetention,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
-            b"HEAD" if names_within(&ps, none) || only_null_version(&ps) => Op::HeadObject,
-            b"DELETE" if ps.is_empty() => Op::DeleteObject,
+            b"HEAD" if names_within(&ps, VERSION_PARAMS) => Op::HeadObject,
+            // S4.6 slice 3c: `versionId` names the one version a DELETE removes
+            b"DELETE" if names_within(&ps, VERSION_PARAMS) => Op::DeleteObject,
             b"DELETE" if only_flag(&ps, b"tagging") => Op::DeleteObjectTagging,
             b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::AbortMultipartUpload
@@ -298,7 +406,7 @@ pub fn classify<'a>(
             b"POST" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::CompleteMultipartUpload
             }
-            // S4.6 writer locks: exactly one of the three flags, no value; with a copy source it is no operation
+            // S4.6 writer locks: exactly one of the five flags, no value; with a copy source it is no operation
             b"POST" if only_flag(&ps, b"x-nv-stx-lock-acquire") && !copy_source => {
                 Op::WriterLockAcquire
             }
@@ -307,6 +415,12 @@ pub fn classify<'a>(
             }
             b"POST" if only_flag(&ps, b"x-nv-stx-lock-release") && !copy_source => {
                 Op::WriterLockRelease
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-reconcile") && !copy_source => {
+                Op::WriterLockReconcile
+            }
+            b"POST" if only_flag(&ps, b"x-nv-stx-lock-break") && !copy_source => {
+                Op::WriterLockBreak
             }
             _ => return Classified::NotImplemented,
         },
@@ -374,6 +488,20 @@ mod tests {
                 false,
                 Op::PutBucketVersioning,
             ),
+            (
+                "PUT",
+                "/b",
+                Some("object-lock"),
+                false,
+                Op::PutObjectLockConfiguration,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("object-lock="),
+                false,
+                Op::GetObjectLockConfiguration,
+            ),
             ("PUT", "/b", Some("policy"), false, Op::PutBucketPolicy),
             ("GET", "/b", Some("policy="), false, Op::GetBucketPolicy),
             (
@@ -387,6 +515,57 @@ mod tests {
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
             ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
             ("PUT", "/b/k", Some("tagging"), false, Op::PutObjectTagging),
+            // S4.6 Object Lock slice 1: `legal-hold`, alone or with one `versionId`
+            (
+                "PUT",
+                "/b/k",
+                Some("legal-hold"),
+                false,
+                Op::PutObjectLegalHold,
+            ),
+            (
+                "PUT",
+                "/b/k",
+                Some("legal-hold&versionId=null"),
+                false,
+                Op::PutObjectLegalHold,
+            ),
+            (
+                "GET",
+                "/b/k",
+                Some("legal-hold="),
+                false,
+                Op::GetObjectLegalHold,
+            ),
+            (
+                "GET",
+                "/b/k",
+                Some("versionId=1abc&legal-hold"),
+                false,
+                Op::GetObjectLegalHold,
+            ),
+            // S4.6 Object Lock slice 2: `retention`, alone or with one `versionId`
+            (
+                "PUT",
+                "/b/k",
+                Some("retention"),
+                false,
+                Op::PutObjectRetention,
+            ),
+            (
+                "PUT",
+                "/b/k",
+                Some("retention&versionId=null"),
+                false,
+                Op::PutObjectRetention,
+            ),
+            (
+                "GET",
+                "/b/k",
+                Some("retention="),
+                false,
+                Op::GetObjectRetention,
+            ),
             (
                 "DELETE",
                 "/b/k",
@@ -418,7 +597,24 @@ mod tests {
             ("PUT", "/b/k", None, true, Op::CopyObject),
             ("GET", "/b/k", None, false, Op::GetObject),
             ("HEAD", "/b/k", None, false, Op::HeadObject),
+            // S4.6 slice 3a: one version (any value here; `adapter::version_selector` checks the text)
+            ("GET", "/b/k", Some("versionId=null"), false, Op::GetObject),
+            (
+                "HEAD",
+                "/b/k",
+                Some("versionId=1abc"),
+                false,
+                Op::HeadObject,
+            ),
             ("DELETE", "/b/k", None, false, Op::DeleteObject),
+            // S4.6 slice 3c: a DELETE of one version (`adapter::version_selector` checks the text)
+            (
+                "DELETE",
+                "/b/k",
+                Some("versionId=null"),
+                false,
+                Op::DeleteObject,
+            ),
             (
                 "POST",
                 "/b/k",
@@ -489,33 +685,59 @@ mod tests {
         );
     }
 
-    /// The warp-mixed fix: ALLOW, exactly `versionId=null` on a GET or HEAD is that operation (`x-id` dropped as ever);
-    /// DENY, every other spelling or value, a second parameter, and every other method keeps the 501.
+    /// The warp-mixed fix, carried over S4.6 slices 3a and 3c (#1620 supersedes #1705's interim 501s; XO ruling, 10
+    /// November 2026). ALLOW: `versionId=null` on a GET or HEAD is that operation (`x-id` dropped as ever) and selects
+    /// `Null`. Any other `versionId` on a GET, HEAD or (slice 3c) DELETE classifies as that operation too, and the
+    /// adapter judges its text. DENY: the spellings S3 refuses (capitalised `null`, empty, no value, trailing bytes,
+    /// not canonical, repeated) are 400 `DM_INVALID_ID` from `adapter::version_selector`, never read as the current
+    /// version. `versionId` beside another parameter, or on a PUT or a copy, keeps the 501.
     #[test]
-    fn only_the_literal_null_version_id_classifies_a_get_or_head() {
+    fn a_version_id_classifies_a_get_head_or_delete_and_bad_text_is_refused() {
+        use crate::adapter::version_selector;
+        use nv_stx_types::PublicVersionSelector;
         for (m, q, want) in [
             ("GET", "versionId=null", Op::GetObject),
             ("HEAD", "versionId=null", Op::HeadObject),
             ("GET", "versionId=null&x-id=GetObject", Op::GetObject),
+            ("DELETE", "versionId=null", Op::DeleteObject),
         ] {
             assert_eq!(op(m, "/b/k", Some(q), false), Some(want), "{m} {q}");
             assert!(null_version_selected(q.as_bytes()), "{q}");
+            assert_eq!(
+                version_selector(q.as_bytes()).ok(),
+                Some(PublicVersionSelector::Null),
+                "{q}"
+            );
+        }
+        // percent-encoding is decoded once, as SigV4 does: `%6Eull` is `null`
+        assert_eq!(
+            version_selector(b"versionId=%6Eull").ok(),
+            Some(PublicVersionSelector::Null)
+        );
+        for (m, q, want) in [
+            ("GET", "versionId=Null", Op::GetObject),
+            ("GET", "versionId=NULL", Op::GetObject),
+            ("HEAD", "versionId=Null", Op::HeadObject),
+            ("HEAD", "versionId=NULL", Op::HeadObject),
+            ("GET", "versionId=", Op::GetObject),
+            ("GET", "versionId", Op::GetObject),
+            ("HEAD", "versionId=", Op::HeadObject),
+            ("GET", "versionId=null%20", Op::GetObject),
+            ("GET", "versionId=1abc", Op::GetObject),
+            ("GET", "versionId=null&versionId=null", Op::GetObject),
+            ("DELETE", "versionId=NULL", Op::DeleteObject),
+        ] {
+            assert_eq!(op(m, "/b/k", Some(q), false), Some(want), "{m} {q}");
+            let refused = version_selector(q.as_bytes()).expect_err(q);
+            assert_eq!(
+                refused.error().code(),
+                nv_stx_errors::dm::DM_INVALID_ID,
+                "{m} {q}"
+            );
         }
         for (m, q) in [
-            ("GET", "versionId=Null"),
-            ("GET", "versionId=NULL"),
-            ("HEAD", "versionId=Null"),
-            ("HEAD", "versionId=NULL"),
-            ("GET", "versionId="),
-            ("GET", "versionId"),
-            ("HEAD", "versionId="),
-            ("GET", "versionId=%6Eull"),
-            ("GET", "versionId=null%20"),
-            ("GET", "versionId=1abc"),
-            ("GET", "versionId=null&versionId=null"),
             ("GET", "versionId=null&tagging"),
             ("GET", "versionId=null&response-content-type=x"),
-            ("DELETE", "versionId=null"),
             ("PUT", "versionId=null"),
         ] {
             assert_eq!(op(m, "/b/k", Some(q), false), None, "{m} {q}");
@@ -565,7 +787,7 @@ mod tests {
         );
     }
 
-    /// S4.6 writer locks: an object POST with exactly one of the three lock flags (no value) is that operation, on
+    /// S4.6 writer locks: an object POST with exactly one of the five lock flags (no value) is that operation, on
     /// the object's bucket and key; a bucket or service path, another method, a value, an extra parameter, two flags
     /// or a copy source is not.
     #[test]
@@ -575,6 +797,8 @@ mod tests {
             ("x-nv-stx-lock-acquire=", Op::WriterLockAcquire),
             ("x-nv-stx-lock-heartbeat", Op::WriterLockHeartbeat),
             ("x-nv-stx-lock-release", Op::WriterLockRelease),
+            ("x-nv-stx-lock-reconcile", Op::WriterLockReconcile),
+            ("x-nv-stx-lock-break", Op::WriterLockBreak),
         ] {
             assert_eq!(
                 classify(b"POST", b"/b/k/x", Some(q.as_bytes()), false),
@@ -603,6 +827,18 @@ mod tests {
             ("POST", "/b/k", "x-nv-stx-lock", false), // another name
             ("POST", "/b/k", "X-NV-STX-LOCK-ACQUIRE", false), // names are case-sensitive
             ("POST", "/b/k", "x-nv-stx-lock-acquire", true), // a copy source
+            // slice 3: reconcile and break follow the same rules
+            ("PUT", "/b/k", "x-nv-stx-lock-reconcile", false),
+            ("GET", "/b/k", "x-nv-stx-lock-break", false),
+            ("POST", "/b", "x-nv-stx-lock-break", false),
+            ("POST", "/b/k", "x-nv-stx-lock-break=1", false),
+            (
+                "POST",
+                "/b/k",
+                "x-nv-stx-lock-break&x-nv-stx-lock-reconcile",
+                false,
+            ),
+            ("POST", "/b/k", "x-nv-stx-lock-reconcile", true),
         ] {
             assert_eq!(
                 classify(m.as_bytes(), p.as_bytes(), Some(q.as_bytes()), copy),
@@ -614,6 +850,107 @@ mod tests {
             (Op::WriterLockAcquire, 58),
             (Op::WriterLockHeartbeat, 59),
             (Op::WriterLockRelease, 60),
+            (Op::WriterLockReconcile, 61),
+            (Op::WriterLockBreak, 62),
+        ] {
+            assert_eq!(crate::adapter::operation_id(op).code(), code);
+        }
+    }
+
+    /// S4.7: the four identity-mapping operations classify only on the service path with exactly their parameters,
+    /// whatever the values (the args check reads them). PRESERVE each form; DENY another method, a bucket or object
+    /// path, an extra or repeated parameter, a missing SID on a put and a valued list flag.
+    #[test]
+    fn identity_mapping_operations_classify_only_as_their_service_forms() {
+        for (m, q, op) in [
+            (
+                "PUT",
+                "x-nv-stx-identity-mapping=principal:x&x-nv-stx-sid=S-1-5-1",
+                Op::PutIdentityMapping,
+            ),
+            (
+                "PUT",
+                "x-nv-stx-sid=S-1-5-1&x-nv-stx-identity-mapping=group:x",
+                Op::PutIdentityMapping,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mapping=group:x",
+                Op::GetIdentityMapping,
+            ),
+            ("GET", "x-nv-stx-identity-mapping", Op::GetIdentityMapping),
+            (
+                "DELETE",
+                "x-nv-stx-identity-mapping=principal:x",
+                Op::DeleteIdentityMapping,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mappings",
+                Op::ListIdentityMappings,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mappings=",
+                Op::ListIdentityMappings,
+            ),
+            (
+                "GET",
+                "x-nv-stx-identity-mappings&max-keys=5&start-after=group:x",
+                Op::ListIdentityMappings,
+            ),
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), b"/", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op,
+                    bucket: None,
+                    key: None
+                },
+                "{m} /?{q}"
+            );
+        }
+        for (m, p, q) in [
+            ("POST", "/", "x-nv-stx-identity-mapping=principal:x"), // another method
+            ("PUT", "/", "x-nv-stx-identity-mapping=principal:x"),  // a put without its SID
+            (
+                "GET",
+                "/",
+                "x-nv-stx-identity-mapping=a&x-nv-stx-sid=S-1-5-1",
+            ), // a SID on a read
+            ("DELETE", "/", "x-nv-stx-identity-mappings"), // the listing's flag on a DELETE
+            (
+                "PUT",
+                "/b",
+                "x-nv-stx-identity-mapping=a&x-nv-stx-sid=S-1-5-1",
+            ), // a bucket path
+            ("GET", "/b/k", "x-nv-stx-identity-mapping=a"), // an object path
+            (
+                "PUT",
+                "/",
+                "x-nv-stx-identity-mapping=a&x-nv-stx-identity-mapping=b&x-nv-stx-sid=S-1-5-1",
+            ), // a repeated subject
+            ("GET", "/", "x-nv-stx-identity-mapping=a&acl"), // an extra parameter
+            ("GET", "/", "x-nv-stx-identity-mappings=1"),  // a valued list flag
+            (
+                "GET",
+                "/",
+                "x-nv-stx-identity-mappings&max-keys=1&max-keys=2",
+            ), // a repeated max-keys
+            ("GET", "/", "x-nv-stx-identity-mappings&prefix=a"), // a parameter the listing does not take
+            ("GET", "/", "max-keys=1"),                          // no list flag
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), p.as_bytes(), Some(q.as_bytes()), false),
+                Classified::NotImplemented,
+                "{m} {p}?{q}"
+            );
+        }
+        for (op, code) in [
+            (Op::PutIdentityMapping, 65),
+            (Op::GetIdentityMapping, 66),
+            (Op::DeleteIdentityMapping, 67),
+            (Op::ListIdentityMappings, 68),
         ] {
             assert_eq!(crate::adapter::operation_id(op).code(), code);
         }
@@ -714,6 +1051,43 @@ mod tests {
         }
     }
 
+    /// SEAM-21 slice 1: a bucket GET or PUT with exactly `x-nv-stx-limits` (no value or an empty one) is
+    /// GetBucketLimits / PutBucketLimits. DENY: another method, the service or an object path, a value, an extra
+    /// parameter, another spelling.
+    #[test]
+    fn bucket_limits_classify_only_as_their_bucket_flag() {
+        for (m, q, want) in [
+            ("GET", "x-nv-stx-limits", Op::GetBucketLimits),
+            ("GET", "x-nv-stx-limits=", Op::GetBucketLimits),
+            ("PUT", "x-nv-stx-limits", Op::PutBucketLimits),
+            ("PUT", "x-nv-stx-limits=", Op::PutBucketLimits),
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), b"/b", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: want,
+                    bucket: Some(&b"b"[..]),
+                    key: None
+                },
+                "{m} {q}"
+            );
+        }
+        for (m, p, q) in [
+            ("POST", "/b", "x-nv-stx-limits"), // another method
+            ("DELETE", "/b", "x-nv-stx-limits"),
+            ("HEAD", "/b", "x-nv-stx-limits"),
+            ("GET", "/", "x-nv-stx-limits"),    // the service path
+            ("GET", "/b/k", "x-nv-stx-limits"), // an object path
+            ("PUT", "/b/k", "x-nv-stx-limits"),
+            ("GET", "/b", "x-nv-stx-limits=1"),      // a value
+            ("PUT", "/b", "x-nv-stx-limits&policy"), // an extra parameter
+            ("GET", "/b", "x-nv-stx-limit"),         // another spelling
+            ("GET", "/b", "X-NV-STX-LIMITS"),        // names are case-sensitive
+        ] {
+            assert_eq!(op(m, p, Some(q), false), None, "{m} {p} {q}");
+        }
+    }
+
     #[test]
     fn everything_outside_the_subset_is_not_implemented() {
         for (m, p, q, copy) in [
@@ -740,18 +1114,41 @@ mod tests {
             ("GET", "/b", Some("versioning=x"), false), // GetBucketVersioning takes no value
             ("GET", "/b", Some("versioning&acl"), false), // nor a second parameter
             ("GET", "/b/k", Some("versioning"), false), // nor a key
-            ("GET", "/b/k", Some("tagging=x"), false),  // GetObjectTagging takes no value
+            ("PUT", "/b", Some("object-lock=x"), false), // PutObjectLockConfiguration takes no value
+            ("GET", "/b", Some("object-lock&acl"), false), // nor a second parameter
+            ("PUT", "/b/k", Some("object-lock"), false), // nor a key
+            ("GET", "/b/k", Some("object-lock"), false),
+            ("DELETE", "/b", Some("object-lock"), false), // there is no DeleteObjectLockConfiguration
+            ("GET", "/b/k", Some("tagging=x"), false),    // GetObjectTagging takes no value
             ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
             ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
             ("PUT", "/b/k", Some("tagging&versionId=1abc"), false), // a version's PutObjectTagging
             ("PUT", "/b/k", Some("tagging"), true), // a copy source on PutObjectTagging
             ("PUT", "/b", Some("tagging"), false), // PutBucketTagging
+            ("PUT", "/b/k", Some("legal-hold=x"), false), // PutObjectLegalHold takes no value
+            ("PUT", "/b/k", Some("legal-hold"), true), // nor a copy source
+            ("GET", "/b", Some("legal-hold"), false), // nor a bucket
+            ("GET", "/b/k", Some("legal-hold&acl"), false), // nor another parameter
+            ("GET", "/b/k", Some("legal-hold&legal-hold"), false), // nor the flag twice
+            (
+                "PUT",
+                "/b/k",
+                Some("legal-hold&versionId=a&versionId=b"),
+                false,
+            ), // nor two versions
+            ("PUT", "/b/k", Some("retention=x"), false), // PutObjectRetention takes no value
+            ("PUT", "/b/k", Some("retention"), true), // nor a copy source
+            ("GET", "/b", Some("retention"), false), // nor a bucket
+            ("PUT", "/b/k", Some("retention&legal-hold"), false), // nor both lock settings
+            ("DELETE", "/b/k", Some("retention"), false), // nor a DELETE
             ("DELETE", "/b/k", Some("tagging&versionId=1abc"), false), // a version's DeleteObjectTagging
             ("DELETE", "/b/k", Some("tagging=x"), false), // DeleteObjectTagging takes no value
-            ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
-            ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
-            ("PUT", "/b/k", Some("partNumber=1"), true),  // half a part copy's pair
-            ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
+            ("GET", "/b/k", Some("versionId=null&acl"), false), // a version and anything else
+            ("HEAD", "/b/k", Some("versionId=null&partNumber=1"), false),
+            ("DELETE", "/b/k", Some("versionId=null&uploadId=u"), false), // a version and anything else
+            ("GET", "/b/k", Some("response-content-type=x"), false),      // response overrides
+            ("PUT", "/b/k", Some("partNumber=1"), true),                  // half a part copy's pair
+            ("PUT", "/b/k", Some("partNumber=1"), false),                 // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),
             ("GET", "/", Some("max-buckets=5"), false),

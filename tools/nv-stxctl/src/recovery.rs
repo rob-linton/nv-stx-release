@@ -21,17 +21,45 @@
 //!   `$HOME/.local/state`): mode 0600, a temporary file renamed into place, its directory created 0700. The token is
 //!   never printed.
 //! - **status** sends that token as the bearer of `GET /v1/recovery` and prints the view.
+//! - **evidence** (slice 2, ruling D118c-E8) sends the same token file's token, on the same socket default, as the
+//!   bearer of `GET /v1/recovery/evidence` and prints the evidence (`--output table|json`). A non-200 answer prints the
+//!   problem to stderr and exits with its SEAM-20 exit code (`problem_exit`). The token is never printed.
+//! - **resume** (slice 3) sends the same token file's token, on the same socket default, as the bearer of a bodiless
+//!   `POST /v1/recovery/resume` (`content-length: 0`) and prints the answer (`--output table|json`): whether a reconcile
+//!   was requested, the providers and the readiness. A refusal is handled as for `evidence`.
+//! - **providers install** (slice 4) sends the same token file's token, on the same socket default, as the bearer of
+//!   `POST /v1/recovery/providers` with the v1 `InstallationCreate` body `plugins install` sends (`remote::install_body`:
+//!   `--release-digest` is the staged release's `sha256:<hex>`, `--instance` a SEAM-19 `HOSTABLE_PROVIDERS` entry,
+//!   `--expected-generation` the instance's current generation) and an `Idempotency-Key`: the one given, else one from
+//!   the OS CSPRNG. It prints the 202 (`--output table|json`); every failure after the request was built ends with one
+//!   stderr line naming the key and the replay command, and a refusal is handled as for `evidence`.
+//! - **bundles import `<digest>`** (slice 5) sends the same token file's token, on the same socket default, as the bearer
+//!   of `POST /v1/recovery/bundles` with `{"staged_artifact_digest": <digest>}` (a `sha256:<hex>` the uploads staged)
+//!   and prints the verdict (`--output table|json`): the bundle's and each member's. It exits 0 only when the bundle is
+//!   importable; otherwise with the SEAM-20 exit of the first failing verdict's code (nothing was installed). A refusal
+//!   is handled as for `evidence`.
+//! - **journal rebuild** (S2.18) sends the same token file's token, on the same socket default, as the bearer of
+//!   `POST /v1/recovery/journal/rebuild` with `{"apply": false}`, or `{"apply": true}` under `--apply`, and prints the
+//!   report (`--output table|json`). A restart of nv-stx-agent is the documented first remedy for a read-only host
+//!   journal; this verb is the in-place alternative, and without `--apply` it only plans (nothing is cut or written). It
+//!   exits 0 for `not_needed`, `rebuildable` and `rebuilt`; `not_rebuildable` prints its reason to stderr and exits with
+//!   the SEAM-20 exit of `MGT_LOCAL_PERSIST_FAILED`. A refusal is handled as for `evidence`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use nv_stx_mgmt_api::recovery::{
-    self as rp, ALG_ED25519, AlgInput, LOCAL_RECOVERY_POLICY_PATH, NONCE_LEN,
-    RECOVERY_CHALLENGES_PATH, RECOVERY_PATH, RECOVERY_SESSIONS_PATH, RecoveryChallenge,
-    RecoveryChallengeRequest, RecoveryKeyInput, RecoveryPolicyRequest, RecoveryPolicyView,
-    RecoverySessionRequest, RecoveryStatus, b64_std_decode, b64url_encode,
+    self as rp, ALG_ED25519, AlgInput, BundleMember, EvidenceSection, JournalRebuildOutcome,
+    LOCAL_RECOVERY_POLICY_PATH, NONCE_LEN, ProvidersEvidence, RECOVERY_BUNDLES_PATH,
+    RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_JOURNAL_REBUILD_PATH, RECOVERY_PATH,
+    RECOVERY_PROVIDERS_PATH, RECOVERY_RESUME_PATH, RECOVERY_SESSIONS_PATH, RecoveryBundleImport,
+    RecoveryBundleImported, RecoveryChallenge, RecoveryChallengeRequest, RecoveryEvidence,
+    RecoveryJournalRebuild, RecoveryJournalRebuildReport, RecoveryKeyInput, RecoveryPolicyRequest,
+    RecoveryPolicyView, RecoveryResumed, RecoverySessionRequest, RecoveryStatus, b64_std_decode,
+    b64url_encode,
 };
 
 use crate::local::{DEFAULT_SOCKET, EXIT_INTERNAL, EXIT_TRANSPORT, exchange, idempotency_key};
@@ -41,7 +69,15 @@ use crate::remote::{self, EXIT_USAGE, OwnerCheck, problem_exit};
 pub(crate) const USAGE: &str = "usage: nv-stxctl recovery policy set --public-key-file <path> [--public-key-file <path> ...] \
      [--if-match <generation>] [--socket <path>]\n       nv-stxctl recovery policy show [--output table|json] [--socket <path>]\
      \n       nv-stxctl recovery login --key-file <path> [--token-file <path>] [--socket <path>]\
-     \n       nv-stxctl recovery status [--token-file <path>] [--output table|json] [--socket <path>]";
+     \n       nv-stxctl recovery status [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery evidence [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery resume [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery providers install --instance <cp-NNN> --release-digest <sha256:…> \
+     --expected-generation <n> [--idempotency-key <key>] [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery bundles import <sha256:…> [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery journal rebuild [--apply] [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n         (a restart of nv-stx-agent is the documented first remedy for a read-only host journal; \
+     `journal rebuild` is the in-place alternative, and without --apply it only plans)";
 
 /// `agent.recovery.local` (SEAM-12 row 0x0003, SEAM-19 `/run/nv-stx/agent/recovery.sock`).
 pub(crate) const RECOVERY_SOCKET: &str = "/run/nv-stx/agent/recovery.sock";
@@ -82,6 +118,46 @@ pub(crate) enum Cmd {
         output: Output,
         socket: PathBuf,
     },
+    Evidence {
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
+    Resume {
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
+    /// `recovery providers install` (slice 4).
+    ProvidersInstall {
+        /// A `HOSTABLE_PROVIDERS` entry.
+        instance: String,
+        /// The staged release, canonical `sha256:<hex>` text.
+        artifact: String,
+        /// The instance's current installation generation.
+        expected_generation: u64,
+        /// The caller's key, already validated; `None` sends one `idem::generate` makes.
+        key: Option<String>,
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
+    /// `recovery bundles import <digest>` (slice 5).
+    BundlesImport {
+        /// The staged bundle, canonical `sha256:<hex>` text.
+        digest: String,
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
+    /// `recovery journal rebuild [--apply]` (S2.18).
+    JournalRebuild {
+        /// `--apply`: cut and reopen; otherwise the dry run (Phase A only).
+        apply: bool,
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
 }
 
 /// Whether `argv` is a `recovery` command.
@@ -112,17 +188,48 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
     }
     let (verb, rest) = match argv {
         ["recovery", "policy", verb @ ("set" | "show"), rest @ ..] => (*verb, rest),
-        ["recovery", verb @ ("login" | "status"), rest @ ..] => (*verb, rest),
+        [
+            "recovery",
+            verb @ ("login" | "status" | "evidence" | "resume"),
+            rest @ ..,
+        ] => (*verb, rest),
+        ["recovery", "providers", "install", rest @ ..] => ("install", rest),
+        ["recovery", "bundles", "import", rest @ ..] => ("import", rest),
+        ["recovery", "journal", "rebuild", rest @ ..] => ("rebuild", rest),
         _ => {
             return Err(
-                "expected `recovery policy set|show`, `recovery login` or `recovery status`".into(),
+                "expected `recovery policy set|show`, `recovery login`, `recovery status`, \
+                 `recovery evidence`, `recovery resume`, `recovery providers install`, \
+                 `recovery bundles import` or `recovery journal rebuild`"
+                    .into(),
             );
         }
     };
+    // slice 5: `bundles import` takes the staged digest as its one positional argument
+    let mut bundle = None;
+    let rest = match (verb, rest) {
+        ("import", [d, tail @ ..]) if !d.starts_with("--") => {
+            let d = nv_stx_types::ArtifactDigest::from_str(d)
+                .map_err(|_| format!("{d} is not a sha256:<64 lowercase hex> artifact digest"))?;
+            bundle = Some(d.to_string());
+            tail
+        }
+        _ => rest,
+    };
     let (mut files, mut if_match, mut socket, mut output) = (Vec::new(), None, None, None);
     let (mut key_file, mut token_file) = (None, None);
+    // slice 4: `providers install`'s own options, checked as `plugins install` checks them
+    let (mut instance, mut artifact, mut expected, mut key) = (None, None, None, None);
+    // S2.18: `journal rebuild`'s `--apply` is the one flag without a value
+    let mut apply = false;
     let mut it = rest.iter();
     while let Some(&flag) = it.next() {
+        if (verb, flag) == ("rebuild", "--apply") {
+            if std::mem::replace(&mut apply, true) {
+                return Err("--apply given twice".into());
+            }
+            continue;
+        }
         let value = it
             .next()
             .copied()
@@ -144,12 +251,59 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                     return Err("--key-file given twice".into());
                 }
             }
-            ("login" | "status", "--token-file") => {
+            (
+                "login" | "status" | "evidence" | "resume" | "install" | "import" | "rebuild",
+                "--token-file",
+            ) => {
                 if token_file.replace(PathBuf::from(value)).is_some() {
                     return Err("--token-file given twice".into());
                 }
             }
-            ("show" | "status", "--output") => {
+            ("install", "--instance") => {
+                // SEAM-19 INV-DEP-36: only an entry of the closed list is ever sent
+                let i = nv_stx_config::helper::HostedInstance::from_str(value)
+                    .map_err(|_| format!("--instance {value} is not a hosted provider instance"))?;
+                if instance.replace(i.as_str().to_owned()).is_some() {
+                    return Err("--instance given twice".into());
+                }
+            }
+            ("install", "--release-digest") => {
+                let d = nv_stx_types::ArtifactDigest::from_str(value).map_err(|_| {
+                    format!("--release-digest {value} is not a sha256:<64 lowercase hex> artifact digest")
+                })?;
+                if artifact.replace(d.to_string()).is_some() {
+                    return Err("--release-digest given twice".into());
+                }
+            }
+            ("install", "--expected-generation") => {
+                // a canonical decimal, as `plugins install` takes it
+                let g = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|_| {
+                        value.bytes().all(|b| b.is_ascii_digit())
+                            && (value == "0" || !value.starts_with('0'))
+                    })
+                    .ok_or_else(|| {
+                        format!("--expected-generation {value} is not a decimal generation")
+                    })?;
+                if expected.replace(g).is_some() {
+                    return Err("--expected-generation given twice".into());
+                }
+            }
+            ("install", "--idempotency-key") => {
+                let k = nv_stx_mgmt_api::package::idempotency(value).map_err(|_| {
+                    "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                        .to_owned()
+                })?;
+                if key.replace(k.to_owned()).is_some() {
+                    return Err("--idempotency-key given twice".into());
+                }
+            }
+            (
+                "show" | "status" | "evidence" | "resume" | "install" | "import" | "rebuild",
+                "--output",
+            ) => {
                 let o = match value {
                     "table" => Output::Table,
                     "json" => Output::Json,
@@ -198,6 +352,43 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
             })
             .ok_or_else(|| "login needs --key-file".into()),
         "status" => Ok(Cmd::Status {
+            token_file,
+            output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
+        "evidence" => Ok(Cmd::Evidence {
+            token_file,
+            output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
+        "resume" => Ok(Cmd::Resume {
+            token_file,
+            output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
+        "install" => {
+            let instance = instance.ok_or("providers install needs --instance <cp-NNN>")?;
+            let artifact = artifact.ok_or("providers install needs --release-digest <sha256:…>")?;
+            let expected_generation =
+                expected.ok_or("providers install needs --expected-generation <n>")?;
+            Ok(Cmd::ProvidersInstall {
+                instance,
+                artifact,
+                expected_generation,
+                key,
+                token_file,
+                output: output.unwrap_or(Output::Table),
+                socket: recovery(),
+            })
+        }
+        "import" => Ok(Cmd::BundlesImport {
+            digest: bundle.ok_or("bundles import needs the staged bundle's <sha256:…> digest")?,
+            token_file,
+            output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
+        "rebuild" => Ok(Cmd::JournalRebuild {
+            apply,
             token_file,
             output: output.unwrap_or(Output::Table),
             socket: recovery(),
@@ -543,6 +734,618 @@ fn status(
     }
 }
 
+/// The table line of an unavailable section, or `None` when it was read.
+fn unavailable_line<T>(name: &str, s: &EvidenceSection<T>) -> Option<String> {
+    match s {
+        EvidenceSection::Available(_) => None,
+        EvidenceSection::Unavailable { reason } => Some(format!("{name} unavailable {reason}")),
+    }
+}
+
+/// The providers section as table lines (the evidence's and the resume answer's): one per provider and installation,
+/// or the section's unavailable line.
+fn provider_lines(s: &EvidenceSection<ProvidersEvidence>) -> Vec<String> {
+    let EvidenceSection::Available(p) = s else {
+        return unavailable_line("providers", s).into_iter().collect();
+    };
+    let mut l: Vec<String> = p
+        .providers
+        .iter()
+        .map(|p| {
+            format!(
+                "provider {} {} release {}",
+                p.name,
+                p.state,
+                p.release.as_deref().unwrap_or("none")
+            )
+        })
+        .collect();
+    l.extend(p.installations.iter().map(|i| {
+        format!(
+            "installation {} {} generation {} {} release {}{}",
+            i.instance,
+            i.installation_id,
+            i.generation,
+            i.state,
+            i.artifact_digest,
+            i.dep_code
+                .as_deref()
+                .map_or_else(String::new, |c| format!(" ({c})"))
+        )
+    }));
+    l
+}
+
+/// The resume answer as table lines: the node and time, the reconcile, the providers, then the readiness.
+fn resumed_lines(r: &RecoveryResumed) -> Vec<String> {
+    let mut l = vec![
+        format!("node {} resumed_at {}", r.node_id, r.resumed_at.as_str()),
+        format!("reconcile_requested {}", r.reconcile_requested),
+    ];
+    l.extend(provider_lines(&r.providers));
+    let rd = &r.readiness;
+    l.push(format!(
+        "readiness management {} data {} ({}) development {} epoch {}",
+        if rd.management.ready {
+            "ready"
+        } else {
+            "not_ready"
+        },
+        if rd.data.ready { "ready" } else { "not_ready" },
+        rd.data.state,
+        rd.development.mode,
+        rd.development.development_epoch
+    ));
+    l.extend(rd.roles.iter().map(|role| {
+        format!(
+            "role {} assigned {} ready {}",
+            role.role, role.assigned, role.ready
+        )
+    }));
+    l
+}
+
+/// The evidence as table lines: one per section, the unavailable ones with their reason.
+fn evidence_lines(e: &RecoveryEvidence) -> Vec<String> {
+    let mut l = vec![
+        format!(
+            "node {} collected_at {}",
+            e.node_id,
+            e.collected_at.as_str()
+        ),
+        format!(
+            "session {} key {} expires {}",
+            e.session.session_id,
+            e.session.key_id,
+            e.session.expires_at.as_str()
+        ),
+    ];
+    l.push(match &e.journal {
+        EvidenceSection::Available(j) => format!(
+            "journal writable {} audit_tier {} last_seq {} live_records {}",
+            j.writable, j.audit_tier, j.last_seq, j.live_records
+        ),
+        s => unavailable_line("journal", s).unwrap_or_default(),
+    });
+    l.push(match &e.identity {
+        EvidenceSection::Available(i) => format!(
+            "identity node {} mode {} development_epoch {}",
+            i.node_id, i.mode, i.development_epoch
+        ),
+        s => unavailable_line("identity", s).unwrap_or_default(),
+    });
+    l.push(match &e.floors {
+        EvidenceSection::Available(f) => format!(
+            "floors key_epoch {} mode {} development_epoch {} mk_fingerprint {}",
+            f.key_epoch, f.mode, f.development_epoch, f.mk_fingerprint
+        ),
+        s => unavailable_line("floors", s).unwrap_or_default(),
+    });
+    l.extend(provider_lines(&e.providers));
+    match &e.pending_operations {
+        EvidenceSection::Available(p) => {
+            l.extend(
+                p.operations
+                    .iter()
+                    .map(|o| format!("operation {} {} {}", o.kind, o.id, o.state)),
+            );
+            l.extend(
+                p.corrupt_operations
+                    .iter()
+                    .map(|o| format!("operation {} corrupt", o.id)),
+            );
+            l.push(format!("corrupt_operations {}", p.corrupt_count));
+            l.push(match &p.core_upgrade {
+                EvidenceSection::Available(o) => format!("core_upgrade {} {}", o.id, o.state),
+                s => unavailable_line("core_upgrade", s).unwrap_or_default(),
+            });
+        }
+        s => l.extend(unavailable_line("pending_operations", s)),
+    }
+    l.push(match &e.last_admission {
+        EvidenceSection::Available(_) => "last_admission available".to_owned(),
+        s => unavailable_line("last_admission", s).unwrap_or_default(),
+    });
+    l
+}
+
+/// `recovery evidence`: `GET /v1/recovery/evidence` with the token file's token (ruling D118c-E8). A non-200 answer
+/// prints the problem to stderr and exits with its SEAM-20 code; the token is never printed.
+fn evidence(
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let req = format!(
+        "GET {RECOVERY_EVIDENCE_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         connection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let body = match exchange(socket, &req) {
+        Ok((200, body)) => body,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, body)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&body);
+            let _ = writeln!(err);
+            return problem_exit(&body);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(e) = serde_json::from_slice::<RecoveryEvidence>(&body) else {
+        let _ = writeln!(err, "nv-stxctl: the evidence answer does not decode");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&e) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in evidence_lines(&e) {
+                let _ = writeln!(out, "{line}");
+            }
+            0
+        }
+    }
+}
+
+/// `recovery resume`: a bodiless `POST /v1/recovery/resume` with the token file's token (WP-D1-18 slice 3). A non-200
+/// answer prints the problem to stderr and exits with its SEAM-20 code; the token is never printed.
+fn resume(
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let req = format!(
+        "POST {RECOVERY_RESUME_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         content-length: 0\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let body = match exchange(socket, &req) {
+        Ok((200, body)) => body,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, body)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&body);
+            let _ = writeln!(err);
+            return problem_exit(&body);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(r) = serde_json::from_slice::<RecoveryResumed>(&body) else {
+        let _ = writeln!(err, "nv-stxctl: the resume answer does not decode");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&r) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in resumed_lines(&r) {
+                let _ = writeln!(out, "{line}");
+            }
+            0
+        }
+    }
+}
+
+/// What `recovery providers install` sends: the release, the instance, the generation and the key.
+struct InstallAsk<'a> {
+    instance: &'a str,
+    artifact: &'a str,
+    expected_generation: u64,
+    key: Option<&'a str>,
+}
+
+/// The stderr line a failed `recovery providers install` ends with: the key and the command that replays it (SEAM-20
+/// §3.26). The token file is never named.
+fn providers_replay_line(key: &str, a: &InstallAsk<'_>) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl recovery providers install --instance {} --release-digest {} \
+         --expected-generation {} --idempotency-key {key})",
+        a.instance, a.artifact, a.expected_generation
+    )
+}
+
+/// The 202 as table lines: the installation, its operation, then each warning.
+fn accepted_lines(v: &nv_stx_mgmt_api::installation::InstallationAccepted) -> Vec<String> {
+    let mut l = vec![format!(
+        "installation {} operation {} {} origin {}",
+        v.installation_id.to_text(),
+        v.operation.id.to_text(),
+        serde_json::to_value(v.operation.state)
+            .ok()
+            .and_then(|s| s.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        serde_json::to_value(v.operation.origin)
+            .ok()
+            .and_then(|s| s.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+    )];
+    l.extend(
+        v.warnings
+            .iter()
+            .map(|w| format!("warning {}: {}", w.code, w.text)),
+    );
+    l
+}
+
+/// `recovery providers install` (WP-D1-18 slice 4): `POST /v1/recovery/providers` with the token file's token, the v1
+/// `InstallationCreate` body and an `Idempotency-Key`. A non-202 answer prints the problem to stderr and exits with its
+/// SEAM-20 code; every failure after the request was built names the key and the replay command. The token is never
+/// printed.
+fn providers_install(
+    a: &InstallAsk<'_>,
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let Some(body) = remote::install_body(a.artifact, a.instance, a.expected_generation) else {
+        return EXIT_INTERNAL;
+    };
+    let key = match a.key.map(str::to_owned).map_or_else(idempotency_key, Ok) {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return EXIT_INTERNAL;
+        }
+    };
+    let mut req = format!(
+        "POST {RECOVERY_PROVIDERS_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         idempotency-key: {key}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let replay = providers_replay_line(&key, a);
+    let answer = match exchange(socket, &req) {
+        Ok((202, answer)) => answer,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, problem)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&problem);
+            let _ = writeln!(err);
+            let _ = writeln!(err, "{replay}");
+            return problem_exit(&problem);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            let _ = writeln!(err, "{replay}");
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(v) =
+        serde_json::from_slice::<nv_stx_mgmt_api::installation::InstallationAccepted>(&answer)
+    else {
+        let _ = writeln!(err, "nv-stxctl: the install answer does not decode");
+        let _ = writeln!(err, "{replay}");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&v) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in accepted_lines(&v) {
+                let _ = writeln!(out, "{line}");
+            }
+            0
+        }
+    }
+}
+
+/// One verdict as a table line.
+fn member_line(what: &str, m: &BundleMember) -> String {
+    let verdict = serde_json::to_value(m.verdict)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let kind = serde_json::to_value(m.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let version = if m.version.is_empty() {
+        "-"
+    } else {
+        m.version.as_str()
+    };
+    format!(
+        "{what} {} {kind} {} {version} {verdict}",
+        m.artifact_digest, m.name
+    )
+}
+
+/// The import answer as table lines: the node and time, whether it is importable, the bundle, then each member.
+fn imported_lines(v: &RecoveryBundleImported) -> Vec<String> {
+    let mut l = vec![
+        format!("node {} checked_at {}", v.node_id, v.checked_at.as_str()),
+        format!("importable {}", v.importable),
+        member_line("bundle", &v.bundle),
+    ];
+    l.extend(v.members.iter().map(|m| member_line("member", m)));
+    l
+}
+
+/// `recovery bundles import <digest>` (WP-D1-18 slice 5): `POST /v1/recovery/bundles` with the token file's token. A
+/// non-200 answer prints the problem to stderr and exits with its SEAM-20 code; a bundle that is not importable prints
+/// its verdicts and exits with the SEAM-20 exit of the first failing verdict's code. The token is never printed.
+fn bundles_import(
+    digest: &str,
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let Ok(staged_artifact_digest) = nv_stx_types::ArtifactDigest::from_str(digest) else {
+        return EXIT_USAGE;
+    };
+    let Ok(body) = serde_json::to_vec(&RecoveryBundleImport {
+        staged_artifact_digest,
+    }) else {
+        return EXIT_INTERNAL;
+    };
+    let mut req = format!(
+        "POST {RECOVERY_BUNDLES_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let answer = match exchange(socket, &req) {
+        Ok((200, answer)) => answer,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, problem)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&problem);
+            let _ = writeln!(err);
+            return problem_exit(&problem);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(v) = serde_json::from_slice::<RecoveryBundleImported>(&answer) else {
+        let _ = writeln!(err, "nv-stxctl: the import answer does not decode");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&v) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+            }
+            Err(_) => return EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in imported_lines(&v) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    // the verdict decides the exit: 0 only when importable, never on a verdict that is not
+    let failure = std::iter::once(&v.bundle)
+        .chain(&v.members)
+        .find_map(|m| m.verdict.error_code());
+    match (v.importable, failure) {
+        (true, None) => 0,
+        (_, Some(code)) => {
+            let name = code.name().unwrap_or("");
+            let _ = writeln!(err, "nv-stxctl: the bundle is not importable ({name})");
+            remote::code_exit(name)
+        }
+        // an importable flag that the verdicts contradict
+        (false, None) => EXIT_INTERNAL,
+    }
+}
+
+/// The wire text of a serde enum value (`snake_case`), or `-`.
+fn wire_text<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|x| x.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// The journal rebuild report as table lines: outcome, journal, what was dropped, what was kept, then the remedy.
+fn rebuild_lines(r: &RecoveryJournalRebuildReport) -> Vec<String> {
+    let j = &r.journal;
+    let d = &r.dropped;
+    let p = &r.preserved;
+    vec![
+        format!("node {} checked_at {}", r.node_id, r.checked_at.as_str()),
+        format!(
+            "outcome {} applied {} reason {}",
+            wire_text(&r.outcome),
+            r.applied,
+            r.reason.as_ref().map_or_else(|| "-".to_owned(), wire_text)
+        ),
+        format!(
+            "journal writable {} read_only_reason {} open_rule {} snapshot_seq {} last_seq {} records {}",
+            j.writable,
+            j.read_only_reason.as_deref().unwrap_or("-"),
+            j.open_rule.as_deref().unwrap_or("-"),
+            j.snapshot_seq,
+            j.last_seq,
+            j.records
+        ),
+        format!(
+            "dropped truncated_bytes {} unacknowledged_frames {} temporary_files {}",
+            d.truncated_bytes, d.unacknowledged_frames, d.temporary_files
+        ),
+        format!(
+            "preserved node {} floors_seq {} recovery_policy_generation {}",
+            p.node_id,
+            p.floors_seq.as_deref().unwrap_or("-"),
+            p.recovery_policy_generation.as_deref().unwrap_or("-")
+        ),
+        format!("remedy {}", r.remedy),
+    ]
+}
+
+/// `recovery journal rebuild [--apply]` (S2.18): `POST /v1/recovery/journal/rebuild` with the token file's token. A
+/// non-200 answer prints the problem to stderr and exits with its SEAM-20 code; `not_rebuildable` prints its reason
+/// and exits with the SEAM-20 exit of `MGT_LOCAL_PERSIST_FAILED`. The token is never printed.
+fn journal_rebuild(
+    apply: bool,
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let Ok(body) = serde_json::to_vec(&RecoveryJournalRebuild { apply }) else {
+        return EXIT_INTERNAL;
+    };
+    let mut req = format!(
+        "POST {RECOVERY_JOURNAL_REBUILD_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let answer = match exchange(socket, &req) {
+        Ok((200, answer)) => answer,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, problem)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&problem);
+            let _ = writeln!(err);
+            return problem_exit(&problem);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(r) = serde_json::from_slice::<RecoveryJournalRebuildReport>(&answer) else {
+        let _ = writeln!(err, "nv-stxctl: the journal rebuild answer does not decode");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&r) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+            }
+            Err(_) => return EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in rebuild_lines(&r) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    if r.outcome == JournalRebuildOutcome::NotRebuildable {
+        let why = r.reason.as_ref().map_or_else(|| "-".to_owned(), wire_text);
+        let _ = writeln!(
+            err,
+            "nv-stxctl: the journal cannot be rebuilt in place ({why}); restart nv-stx-agent"
+        );
+        return remote::code_exit("MGT_LOCAL_PERSIST_FAILED");
+    }
+    0
+}
+
 /// Why a key file is refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum KeyFileError {
@@ -717,6 +1520,45 @@ pub(crate) fn run_with(
             output,
             socket,
         } => status(token_file.as_ref(), *output, socket, ctx, out, err),
+        Cmd::Evidence {
+            token_file,
+            output,
+            socket,
+        } => evidence(token_file.as_ref(), *output, socket, ctx, out, err),
+        Cmd::Resume {
+            token_file,
+            output,
+            socket,
+        } => resume(token_file.as_ref(), *output, socket, ctx, out, err),
+        Cmd::ProvidersInstall {
+            instance,
+            artifact,
+            expected_generation,
+            key,
+            token_file,
+            output,
+            socket,
+        } => {
+            let ask = InstallAsk {
+                instance,
+                artifact,
+                expected_generation: *expected_generation,
+                key: key.as_deref(),
+            };
+            providers_install(&ask, token_file.as_ref(), *output, socket, ctx, out, err)
+        }
+        Cmd::BundlesImport {
+            digest,
+            token_file,
+            output,
+            socket,
+        } => bundles_import(digest, token_file.as_ref(), *output, socket, ctx, out, err),
+        Cmd::JournalRebuild {
+            apply,
+            token_file,
+            output,
+            socket,
+        } => journal_rebuild(*apply, token_file.as_ref(), *output, socket, ctx, out, err),
         Cmd::Show { output, socket } => send(socket, &show_request(), *output, out, err),
         Cmd::Set {
             files,
@@ -1370,14 +2212,25 @@ mod tests {
         let d = dir("status-loose");
         let tf = d.join("rec.token");
         write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
-        let sock = d.join("recovery.sock");
-        let l = UnixListener::bind(&sock).unwrap();
-        l.set_nonblocking(true).unwrap();
-        let cmd = Cmd::Status {
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::Status {
             token_file: Some(tf),
             output: Output::Table,
             socket: sock,
-        };
+        });
+    }
+
+    /// A token file others can read is exit 2 before any connection, and the token is not echoed.
+    fn assert_loose_token_file_sends_nothing(
+        d: PathBuf,
+        tf: PathBuf,
+        token: &str,
+        cmd: impl Fn(PathBuf, PathBuf) -> Cmd,
+    ) {
+        let mine: &OwnerCheck = &remote::process_owns;
+        let sock = d.join("recovery.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let cmd = cmd(tf, sock);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(
             run_with(&cmd, (&no_env, mine), &mut out, &mut err),
@@ -1386,5 +2239,826 @@ mod tests {
         assert!(l.accept().is_err());
         assert!(!String::from_utf8_lossy(&err).contains(token));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// E8: `evidence` parses with the recovery socket default and its options; it sends the token file's token as the
+    /// bearer of one bodiless `GET /v1/recovery/evidence` and prints the evidence as a table (one line per section,
+    /// the unavailable ones with their reason) or as JSON, never the token. DENY: a 401 problem is printed to stderr
+    /// only, with the SEAM-20 exit code of its kind and nothing on stdout; a token file others can read is exit 2
+    /// before any connection.
+    #[test]
+    fn recovery_evidence_sends_the_token_file_as_the_bearer_and_prints_the_evidence() {
+        assert_eq!(
+            parse(&["recovery", "evidence"]),
+            Ok(Cmd::Evidence {
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "evidence",
+                "--output",
+                "json",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::Evidence {
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        for bad in [
+            &["recovery", "evidence", "--key-file", "a"][..],
+            &["recovery", "evidence", "--output", "yaml"],
+            &["recovery", "evidence", "--token-file", "nvx1v_0123456789"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","collected_at":"2026-11-09T01:02:03.004Z","session":{"session_id":"ss_0123456789abcdefghjkmnpqrs","key_id":"sha256:abab","expires_at":"2026-11-09T01:10:00.000Z"},"journal":{"available":true,"value":{"writable":true,"audit_tier":"normal","last_seq":"42","live_records":"40","state_share":{"used_bytes":"1024","budget_bytes":"4194304"}}},"identity":{"available":true,"value":{"node_id":"nd_0123456789abcdefghjkmnpqrs","mode":"production","development_epoch":"1"}},"floors":{"available":false,"reason":"ID_FLOOR_ROLLBACK"},"providers":{"available":true,"value":{"providers":[{"name":"nv-stx-provider@cp-023","release":null,"state":"not_installed"}],"installations":[{"installation_id":"in_0123456789abcdefghjkmnpqrs","instance":"authn-reference","artifact_digest":"sha256:abab","generation":"1","state":"failed","dep_code":"DEP_HELPER_REFUSED"}]}},"pending_operations":{"available":true,"value":{"operations":[{"kind":"upload_complete","id":"op_0123456789abcdefghjkmnpqrs","state":"running"}],"corrupt_operations":[{"id":"op_1123456789abcdefghjkmnpqrs","corrupt":true}],"corrupt_count":"1","core_upgrade":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}},"last_admission":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}"#;
+        let token = "nvx1v_ZXZpZGVuY2VzZXNzaW9udG9rZW4";
+        let mine: &OwnerCheck = &remote::process_owns;
+        for output in [Output::Table, Output::Json] {
+            let d = dir("evidence");
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply(200, body)]);
+            let cmd = Cmd::Evidence {
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_with(&cmd, (&no_env, mine), &mut out, &mut err),
+                0,
+                "{}",
+                String::from_utf8_lossy(&err)
+            );
+            let req = server.join().unwrap().remove(0);
+            assert!(
+                req.starts_with("GET /v1/recovery/evidence HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(
+                req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{req}"
+            );
+            assert!(
+                !req.to_ascii_lowercase().contains("content-length"),
+                "{req}"
+            );
+            let printed = String::from_utf8(out).unwrap();
+            assert!(!printed.contains(token) && !String::from_utf8_lossy(&err).contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "node nd_0123456789abcdefghjkmnpqrs collected_at 2026-11-09T01:02:03.004Z\n",
+                        "journal writable true audit_tier normal last_seq 42 live_records 40\n",
+                        "identity node nd_0123456789abcdefghjkmnpqrs mode production development_epoch 1\n",
+                        "floors unavailable ID_FLOOR_ROLLBACK\n",
+                        "provider nv-stx-provider@cp-023 not_installed release none\n",
+                        "installation authn-reference in_0123456789abcdefghjkmnpqrs generation 1 failed release sha256:abab (DEP_HELPER_REFUSED)\n",
+                        "operation upload_complete op_0123456789abcdefghjkmnpqrs running\n",
+                        "operation op_1123456789abcdefghjkmnpqrs corrupt\n",
+                        "corrupt_operations 1\n",
+                        "core_upgrade unavailable ERR_FEATURE_PLANNED\n",
+                        "last_admission unavailable ERR_FEATURE_PLANNED\n",
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["floors"]["reason"], "ID_FLOOR_ROLLBACK");
+                    assert_eq!(v["journal"]["value"]["last_seq"], "42");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // DENY: the problem goes to stderr with its kind's exit code, stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:unauthenticated","title":"Unauthenticated","status":401,"code":"unauthenticated","detail_code":"AUZ_TOKEN_EXPIRED","detail":"The session expired.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
+        let d = dir("evidence-refused");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+        let (sock, server) = serve_seq(&d, vec![reply(401, problem)]);
+        let cmd = Cmd::Evidence {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+        server.join().unwrap();
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let printed = String::from_utf8(err).unwrap();
+        assert!(printed.contains("AUZ_TOKEN_EXPIRED") && printed.contains("HTTP 401"));
+        assert!(!printed.contains(token));
+        let _ = std::fs::remove_dir_all(&d);
+        // DENY: a loose token file
+        let d = dir("evidence-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::Evidence {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// Slice 3: `resume` parses with the recovery socket default and its options; it sends the token file's token as
+    /// the bearer of one `POST /v1/recovery/resume` with an empty body (`content-length: 0`) and prints the answer as a
+    /// table (the node, the reconcile, the providers, the readiness and its roles) or as JSON, never the token. DENY: a
+    /// 503 problem is printed to stderr only, with the SEAM-20 exit code of its kind and nothing on stdout; a token file
+    /// others can read is exit 2 before any connection.
+    #[test]
+    fn recovery_resume_posts_with_the_token_file_as_the_bearer_and_prints_the_answer() {
+        assert_eq!(
+            parse(&["recovery", "resume"]),
+            Ok(Cmd::Resume {
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "resume",
+                "--output",
+                "json",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::Resume {
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        for bad in [
+            &["recovery", "resume", "--key-file", "a"][..],
+            &["recovery", "resume", "--output", "yaml"],
+            &["recovery", "resume", "--token-file", "nvx1v_0123456789"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","resumed_at":"2026-11-12T01:02:03.004Z","reconcile_requested":true,"providers":{"available":true,"value":{"providers":[{"name":"nv-stx-provider@cp-023","release":"sha256:abab","state":"running"}],"installations":[{"installation_id":"in_0123456789abcdefghjkmnpqrs","instance":"cp-023","artifact_digest":"sha256:abab","generation":"2","state":"active","dep_code":null}]}},"readiness":{"authority_scope":"node","node_id":"nd_0123456789abcdefghjkmnpqrs","as_of":"2026-11-12T01:02:03.004Z","management":{"ready":true,"listeners":["agent.mgmt","agent.recovery.local"]},"data":{"ready":false,"state":"unconfigured","reasons":["no_storage_profile_installed"]},"roles":[{"role":"lb","assigned":false,"ready":false}],"installed_count":0,"development":{"mode":"production","development_epoch":"1"}}}"#;
+        let token = "nvx1v_cmVzdW1lc2Vzc2lvbnRva2VubWF0ZXJpYWw";
+        let mine: &OwnerCheck = &remote::process_owns;
+        for output in [Output::Table, Output::Json] {
+            let d = dir("resume");
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply(200, body)]);
+            let cmd = Cmd::Resume {
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_with(&cmd, (&no_env, mine), &mut out, &mut err),
+                0,
+                "{}",
+                String::from_utf8_lossy(&err)
+            );
+            let req = server.join().unwrap().remove(0);
+            assert!(
+                req.starts_with("POST /v1/recovery/resume HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(
+                req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{req}"
+            );
+            assert!(req.contains("\r\ncontent-length: 0\r\n"), "{req}");
+            assert!(req.ends_with("\r\n\r\n"), "a body was sent: {req:?}");
+            let printed = String::from_utf8(out).unwrap();
+            assert!(!printed.contains(token) && !String::from_utf8_lossy(&err).contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "node nd_0123456789abcdefghjkmnpqrs resumed_at 2026-11-12T01:02:03.004Z\n",
+                        "reconcile_requested true\n",
+                        "provider nv-stx-provider@cp-023 running release sha256:abab\n",
+                        "installation cp-023 in_0123456789abcdefghjkmnpqrs generation 2 active release sha256:abab\n",
+                        "readiness management ready data not_ready (unconfigured) development production epoch 1\n",
+                        "role lb assigned false ready false\n",
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["reconcile_requested"], true);
+                    assert_eq!(v["readiness"]["data"]["state"], "unconfigured");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // DENY: the problem goes to stderr with its kind's exit code, stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:resource_exhausted","title":"Resource exhausted","status":503,"code":"resource_exhausted","detail_code":"MGT_LOCAL_PERSIST_FAILED","detail":"The node could not durably record the change or its audit record; nothing was applied.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
+        let d = dir("resume-refused");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+        let (sock, server) = serve_seq(&d, vec![reply(503, problem)]);
+        let cmd = Cmd::Resume {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+        server.join().unwrap();
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let printed = String::from_utf8(err).unwrap();
+        assert!(printed.contains("MGT_LOCAL_PERSIST_FAILED") && printed.contains("HTTP 503"));
+        assert!(!printed.contains(token));
+        let _ = std::fs::remove_dir_all(&d);
+        // DENY: a loose token file
+        let d = dir("resume-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::Resume {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// Slice 5: `bundles import <digest>` parses with the recovery socket default; a missing or malformed digest, another
+    /// verb's option, a token in an argument and `--output yaml` are usage errors. It sends the token file's token as
+    /// the bearer of one `POST /v1/recovery/bundles` with `{"staged_artifact_digest": …}` and prints the verdicts as a
+    /// table or JSON, never the token; an importable bundle exits 0. DENY: a bundle that is not importable prints its
+    /// verdicts and exits with the first failing verdict's code's SEAM-20 exit, never 0; a problem goes to stderr with
+    /// its kind's exit and nothing on stdout; a token file others can read is exit 2 before any connection.
+    #[test]
+    fn recovery_bundles_import_posts_the_digest_with_the_token_file_and_exits_by_the_verdict() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let pin = format!("sha256:{}", "cd".repeat(32));
+        assert_eq!(
+            parse(&["recovery", "bundles", "import", &digest]),
+            Ok(Cmd::BundlesImport {
+                digest: digest.clone(),
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "bundles",
+                "import",
+                &digest,
+                "--output",
+                "json",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::BundlesImport {
+                digest: digest.clone(),
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        let upper = digest.to_uppercase();
+        for bad in [
+            &["recovery", "bundles", "import"][..],
+            &["recovery", "bundles", "import", "--output", "json"],
+            &["recovery", "bundles", "import", "sha256:ab"],
+            &["recovery", "bundles", "import", &upper],
+            &[
+                "recovery",
+                "bundles",
+                "import",
+                &digest,
+                "--instance",
+                "cp-023",
+            ],
+            &["recovery", "bundles", "import", &digest, "--output", "yaml"],
+            &[
+                "recovery",
+                "bundles",
+                "import",
+                &digest,
+                "--token-file",
+                "nvx1v_0123456789",
+            ],
+            &["recovery", "bundles", "import", &digest, &pin],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let answer = |importable: bool, verdict: &str| {
+            format!(
+                r#"{{"node_id":"nd_0123456789abcdefghjkmnpqrs","checked_at":"2026-11-12T01:02:03.004Z","bundle":{{"artifact_digest":"{digest}","kind":"profile","name":"recovery-bundle","version":"1.0.1","verdict":"staged"}},"members":[{{"artifact_digest":"{pin}","kind":"provider","name":"nv-stx-cp-019-tikv","version":"","verdict":"{verdict}"}}],"importable":{importable}}}"#
+            )
+        };
+        let token = "nvx1v_YnVuZGxlc2Vzc2lvbnRva2VubWF0ZXJpYWw";
+        let mine: &OwnerCheck = &remote::process_owns;
+        let run = |reply_bytes: Vec<u8>, output: Output, tag: &str| {
+            let d = dir(tag);
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply_bytes]);
+            let cmd = Cmd::BundlesImport {
+                digest: digest.clone(),
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+            let req = server.join().unwrap().remove(0);
+            let _ = std::fs::remove_dir_all(&d);
+            (
+                code,
+                req,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        // ALLOW: importable, both outputs
+        for output in [Output::Table, Output::Json] {
+            let (code, req, printed, e) =
+                run(reply(200, &answer(true, "staged")), output, "bundles");
+            assert_eq!(code, 0, "{e}");
+            assert!(
+                req.starts_with("POST /v1/recovery/bundles HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(
+                req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{req}"
+            );
+            assert!(
+                req.contains("\r\ncontent-type: application/json\r\n"),
+                "{req}"
+            );
+            let sent = req.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(sent, format!(r#"{{"staged_artifact_digest":"{digest}"}}"#));
+            assert!(!printed.contains(token) && !e.contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "node nd_0123456789abcdefghjkmnpqrs checked_at 2026-11-12T01:02:03.004Z\n",
+                        "importable true\n",
+                        &format!("bundle {digest} profile recovery-bundle 1.0.1 staged\n"),
+                        &format!("member {pin} provider nv-stx-cp-019-tikv - staged\n"),
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["importable"], true);
+                    assert_eq!(v["members"][0]["verdict"], "staged");
+                }
+            }
+        }
+        // DENY: not importable: the verdicts are printed, the exit is the first failing code's
+        let (code, _, printed, e) = run(
+            reply(200, &answer(false, "not_staged")),
+            Output::Table,
+            "bundles-no",
+        );
+        assert_eq!(code, remote::code_exit("DEP_DEPENDENCY_MISSING"));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the code did not resolve");
+        assert!(printed.contains("importable false\n"), "{printed}");
+        assert!(printed.contains("- not_staged\n"), "{printed}");
+        assert!(e.contains("DEP_DEPENDENCY_MISSING"), "{e}");
+        // DENY: a problem (the agent's concealed 404 for an unstaged digest) goes to stderr with its kind's exit code,
+        // stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+        let (code, _, printed, e) = run(reply(404, problem), Output::Table, "bundles-404");
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
+        assert!(printed.is_empty(), "{printed}");
+        assert!(e.contains("HTTP 404") && e.contains("not_found"));
+        assert!(!e.contains(token));
+        // DENY: a loose token file
+        let d = dir("bundles-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::BundlesImport {
+            digest: digest.clone(),
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// S2.18: `journal rebuild` parses with the recovery socket default, a dry run unless `--apply`; `--apply` twice or
+    /// with a value, another verb's option, a token in an argument and `--output yaml` are usage errors, and the usage
+    /// names a restart as the first remedy. It sends the token file's token as the bearer of one `POST
+    /// /v1/recovery/journal/rebuild` with exactly `{"apply":false}` or `{"apply":true}` and prints the report as a table
+    /// (with the remedy) or JSON, never the token; `rebuilt` and `rebuildable` exit 0. DENY: `not_rebuildable` prints
+    /// the report and exits with the SEAM-20 exit of `MGT_LOCAL_PERSIST_FAILED`, never 0; a problem goes to stderr with
+    /// its kind's exit and nothing on stdout; a token file others can read is exit 2 before any connection.
+    #[test]
+    fn recovery_journal_rebuild_posts_apply_with_the_token_file_and_exits_by_the_outcome() {
+        assert_eq!(
+            parse(&["recovery", "journal", "rebuild"]),
+            Ok(Cmd::JournalRebuild {
+                apply: false,
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "journal",
+                "rebuild",
+                "--output",
+                "json",
+                "--apply",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::JournalRebuild {
+                apply: true,
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        for bad in [
+            &["recovery", "journal"][..],
+            &["recovery", "journal", "rebuild", "--apply", "--apply"],
+            &["recovery", "journal", "rebuild", "--apply=true"],
+            &["recovery", "journal", "rebuild", "--instance", "cp-023"],
+            &["recovery", "journal", "rebuild", "--output", "yaml"],
+            &[
+                "recovery",
+                "journal",
+                "rebuild",
+                "--token-file",
+                "nvx1v_0123456789",
+            ],
+            &["recovery", "journal", "rebuild", "now"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            USAGE.contains("recovery journal rebuild [--apply]")
+                && USAGE.contains("documented first remedy"),
+            "{USAGE}"
+        );
+        let answer = |applied: bool, outcome: &str, reason: &str| {
+            format!(
+                r#"{{"node_id":"nd_0123456789abcdefghjkmnpqrs","checked_at":"2026-11-12T01:02:03.004Z","applied":{applied},"outcome":"{outcome}","reason":{reason},"journal":{{"writable":{applied},"read_only_reason":null,"open_rule":"0","snapshot_seq":"0","last_seq":"12","records":"12"}},"dropped":{{"truncated_bytes":"96","unacknowledged_frames":"0","temporary_files":"0"}},"preserved":{{"node_id":"nd_0123456789abcdefghjkmnpqrs","floors_seq":"3","recovery_policy_generation":"1"}},"remedy":"{}"}}"#,
+                rp::JOURNAL_REBUILD_REMEDY
+            )
+        };
+        let token = "nvx1v_am91cm5hbHNlc3Npb250b2tlbm1hdGVyaWFs";
+        let mine: &OwnerCheck = &remote::process_owns;
+        let run = |apply: bool, reply_bytes: Vec<u8>, output: Output, tag: &str| {
+            let d = dir(tag);
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply_bytes]);
+            let cmd = Cmd::JournalRebuild {
+                apply,
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+            let req = server.join().unwrap().remove(0);
+            let _ = std::fs::remove_dir_all(&d);
+            (
+                code,
+                req,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        // ALLOW: the apply rebuilt and the dry run rebuildable, both outputs
+        for (apply, outcome, output) in [
+            (true, "rebuilt", Output::Table),
+            (false, "rebuildable", Output::Json),
+        ] {
+            let (code, req, printed, e) = run(
+                apply,
+                reply(200, &answer(apply, outcome, "null")),
+                output,
+                "jrebuild",
+            );
+            assert_eq!(code, 0, "{e}");
+            assert!(
+                req.starts_with("POST /v1/recovery/journal/rebuild HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(
+                req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{req}"
+            );
+            assert!(
+                req.contains("\r\ncontent-type: application/json\r\n"),
+                "{req}"
+            );
+            let sent = req.split_once("\r\n\r\n").unwrap().1;
+            assert_eq!(sent, format!(r#"{{"apply":{apply}}}"#));
+            assert!(!printed.contains(token) && !e.contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "node nd_0123456789abcdefghjkmnpqrs checked_at 2026-11-12T01:02:03.004Z\n",
+                        "outcome rebuilt applied true reason -\n",
+                        "dropped truncated_bytes 96 unacknowledged_frames 0 temporary_files 0\n",
+                        "preserved node nd_0123456789abcdefghjkmnpqrs floors_seq 3 recovery_policy_generation 1\n",
+                        &format!("remedy {}\n", rp::JOURNAL_REBUILD_REMEDY),
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["outcome"], "rebuildable");
+                    assert_eq!(v["remedy"], rp::JOURNAL_REBUILD_REMEDY);
+                }
+            }
+        }
+        // DENY: not rebuildable: the report is printed, the exit is MGT_LOCAL_PERSIST_FAILED's
+        let (code, _, printed, e) = run(
+            false,
+            reply(
+                200,
+                &answer(
+                    false,
+                    "not_rebuildable",
+                    r#""unacknowledged_frames_durable""#,
+                ),
+            ),
+            Output::Table,
+            "jrebuild-no",
+        );
+        assert_eq!(code, remote::code_exit("MGT_LOCAL_PERSIST_FAILED"));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the code did not resolve");
+        assert!(
+            printed.contains(
+                "outcome not_rebuildable applied false reason unacknowledged_frames_durable\n"
+            ),
+            "{printed}"
+        );
+        assert!(e.contains("restart nv-stx-agent"), "{e}");
+        // DENY: a problem goes to stderr with its kind's exit code, stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+        let (code, _, printed, e) = run(true, reply(404, problem), Output::Table, "jrebuild-404");
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert!(printed.is_empty(), "{printed}");
+        assert!(e.contains("HTTP 404") && !e.contains(token));
+        // DENY: a loose token file
+        let d = dir("jrebuild-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::JournalRebuild {
+            apply: true,
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// Slice 4: `providers install` parses with the recovery socket default; each required option is required, and an
+    /// instance off the hosted list, a malformed digest, a non-canonical generation, a malformed key, another verb's
+    /// option, a token in an argument and `--output yaml` are usage errors. It sends the token file's token as the
+    /// bearer of one `POST /v1/recovery/providers` with the key given (else one from the OS CSPRNG, valid per SEAM-20
+    /// §3.17) and the v1 `InstallationCreate` body `plugins install` sends, and prints the 202 as a table (the
+    /// installation, its operation and origin, the warning) or as JSON, never the token. DENY: a problem is printed to
+    /// stderr with the key and the replay command, exit by its kind and nothing on stdout; a token file others can read
+    /// is exit 2 before any connection.
+    #[test]
+    fn recovery_providers_install_posts_the_installation_with_the_token_file_and_a_key() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let base = [
+            "recovery",
+            "providers",
+            "install",
+            "--instance",
+            "cp-023",
+            "--release-digest",
+            digest.as_str(),
+            "--expected-generation",
+            "3",
+        ];
+        assert_eq!(
+            parse(&base),
+            Ok(Cmd::ProvidersInstall {
+                instance: "cp-023".into(),
+                artifact: digest.clone(),
+                expected_generation: 3,
+                key: None,
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        let mut more = base.to_vec();
+        more.extend([
+            "--idempotency-key",
+            "ik_recovery_cli_000001",
+            "--token-file",
+            "/tmp/t",
+            "--output",
+            "json",
+            "--socket",
+            "/tmp/s",
+        ]);
+        assert_eq!(
+            parse(&more),
+            Ok(Cmd::ProvidersInstall {
+                instance: "cp-023".into(),
+                artifact: digest.clone(),
+                expected_generation: 3,
+                key: Some("ik_recovery_cli_000001".into()),
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        let with = |swap: &[(&str, &str)]| -> Vec<String> {
+            let mut v: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+            for (flag, value) in swap {
+                match v.iter().position(|a| a == flag) {
+                    Some(i) => v[i + 1] = (*value).to_owned(),
+                    None => v.extend([(*flag).to_owned(), (*value).to_owned()]),
+                }
+            }
+            v
+        };
+        let refused: Vec<Vec<String>> = vec![
+            base[..7].iter().map(|s| (*s).to_owned()).collect(),
+            ["recovery", "providers", "install", "--instance", "cp-023"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            with(&[("--instance", "cp-999")]),
+            with(&[("--release-digest", "sha256:AB")]),
+            with(&[("--expected-generation", "03")]),
+            with(&[("--idempotency-key", "short")]),
+            with(&[("--key-file", "a")]),
+            with(&[("--output", "yaml")]),
+            with(&[("--token-file", "nvx1v_0123456789")]),
+        ];
+        for bad in &refused {
+            let argv: Vec<&str> = bad.iter().map(String::as_str).collect();
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+        let body = r#"{"installation_id":"in_0123456789abcdefghjkmnpqrs","operation":{"id":"op_0123456789abcdefghjkmnpqrs","kind":"plugin_installation","state":"running","target":{"href":"/v1/system/plugin-installations/in_0123456789abcdefghjkmnpqrs"},"origin":"recovery","cancellable":false,"development_epoch":"1","accepted_at":"2026-11-12T01:02:03.004Z","result_links":[]},"warnings":[{"code":"plugin_change_compatibility","text":"the plugin-change warning"}]}"#;
+        let token = "nvx1v_cHJvdmlkZXJzc2Vzc2lvbnRva2VubWF0ZXJpYWw";
+        let mine: &OwnerCheck = &remote::process_owns;
+        for (output, key) in [
+            (Output::Table, Some("ik_recovery_cli_000001")),
+            (Output::Json, None),
+        ] {
+            let d = dir("providers");
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply(202, body)]);
+            let cmd = Cmd::ProvidersInstall {
+                instance: "cp-023".into(),
+                artifact: digest.clone(),
+                expected_generation: 3,
+                key: key.map(str::to_owned),
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_with(&cmd, (&no_env, mine), &mut out, &mut err),
+                0,
+                "{}",
+                String::from_utf8_lossy(&err)
+            );
+            let req = server.join().unwrap().remove(0);
+            let (head, sent) = req.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head.starts_with("POST /v1/recovery/providers HTTP/1.1\r\n"),
+                "{head}"
+            );
+            assert!(
+                head.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{head}"
+            );
+            assert!(
+                head.contains("\r\ncontent-type: application/json\r\n"),
+                "{head}"
+            );
+            assert!(
+                head.contains(&format!("\r\ncontent-length: {}\r\n", sent.len())),
+                "{head}"
+            );
+            let sent_key = head
+                .lines()
+                .find_map(|l| l.strip_prefix("idempotency-key: "))
+                .unwrap();
+            match key {
+                Some(k) => assert_eq!(sent_key, k),
+                None => assert!(nv_stx_mgmt_api::package::idempotency(sent_key).is_ok()),
+            }
+            let v: serde_json::Value = serde_json::from_str(sent).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "release": {"artifact_digest": digest},
+                    "target_instance": "cp-023",
+                    "expected_generation": "3",
+                    "desired_state": "active",
+                })
+            );
+            let printed = String::from_utf8(out).unwrap();
+            assert!(!printed.contains(token) && !String::from_utf8_lossy(&err).contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "installation in_0123456789abcdefghjkmnpqrs operation op_0123456789abcdefghjkmnpqrs running origin recovery\n",
+                        "warning plugin_change_compatibility: the plugin-change warning\n",
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["operation"]["origin"], "recovery");
+                    assert_eq!(v["installation_id"], "in_0123456789abcdefghjkmnpqrs");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // DENY: the problem goes to stderr with the key and the replay command, stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:resource_exhausted","title":"Resource exhausted","status":503,"code":"resource_exhausted","detail_code":"MGT_LOCAL_PERSIST_FAILED","detail":"The node could not durably record the change or its audit record; nothing was applied.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
+        let d = dir("providers-refused");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+        let (sock, server) = serve_seq(&d, vec![reply(503, problem)]);
+        let cmd = Cmd::ProvidersInstall {
+            instance: "cp-023".into(),
+            artifact: digest.clone(),
+            expected_generation: 3,
+            key: Some("ik_recovery_cli_000002".into()),
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+        server.join().unwrap();
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let printed = String::from_utf8(err).unwrap();
+        assert!(printed.contains("MGT_LOCAL_PERSIST_FAILED") && printed.contains("HTTP 503"));
+        assert!(
+            printed.contains(&format!(
+                "idempotency key: ik_recovery_cli_000002 (replay: nv-stxctl recovery providers install \
+                 --instance cp-023 --release-digest {digest} --expected-generation 3 \
+                 --idempotency-key ik_recovery_cli_000002)"
+            )),
+            "{printed}"
+        );
+        assert!(!printed.contains(token));
+        let _ = std::fs::remove_dir_all(&d);
+        // DENY: a loose token file
+        let d = dir("providers-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::ProvidersInstall {
+            instance: "cp-023".into(),
+            artifact: format!("sha256:{}", "ab".repeat(32)),
+            expected_generation: 3,
+            key: None,
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
     }
 }

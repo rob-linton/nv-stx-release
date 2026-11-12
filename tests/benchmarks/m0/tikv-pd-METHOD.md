@@ -258,7 +258,9 @@ at least:
 | `storage.reserve-space` / `storage.reserve-raft-space` | `5GiB` / `1GiB` (TiKV default or higher, task 2) | Off card TiKV created a 2 079 076 352 B `space_placeholder_file` in its data dir; this counts against the disk |
 | `raft-engine.memory-limit` | `512MiB` | Host-derived default is unusable on a card |
 | `server.end-point-memory-quota` | `256MiB` | Host-derived default |
-| `server.grpc-concurrency`, `readpool.unified.max-thread-count`, `storage.scheduler-worker-pool-size` | `2`, `4`, `2` | Fit the 4-core budget |
+| `server.grpc-concurrency` | one per 8 host cores, within 5..=16 (5 on the card, 8 at 64 vCPU; the T1 bed's `local_meta.grpc_concurrency` rule; S6.28 step 1, `config::grpc_floor`) | 2 gRPC threads queued every view read once regions split (nv-stx8, arm64, 12 Nov: cp019.view 7.18 → 1.91 ms and +18.5 % PUT c32 at 8); `tikv-pd-fit` warns below it, and on load-based split left on with one store |
+| `readpool.unified.max-thread-count` | `4` | Fit the 4-core budget |
+| `storage.scheduler-worker-pool-size` | one per 16 host cores, within 4..=16 (4 on the card and at 64 vCPU; the T1 bed's `local_meta.scheduler_pool` rule; `config::sched_floor`) | 2 scheduler threads ran at 1.67 of 2 cores under 64 KiB PUT c32 (nv-stx5, arm64, 12 Nov, gRPC 8 and load split off); 4 gave +3.6 % with the pool at 1.97 cores; `tikv-pd-fit` warns below it. The card's 4 is unmeasured |
 | `rocksdb.max-open-files`, `raftdb.max-open-files` | `4096` each | Bounded file handles (§3.1 item 8) |
 | `rocksdb.max-total-wal-size` | `1GiB` | Bounded WAL |
 | `log-backup.enable`, `cdc`/`resolved-ts` workers | off / minimum | nv-stx does not use them; SEAM-24 owns backup |

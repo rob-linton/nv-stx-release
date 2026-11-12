@@ -4,13 +4,19 @@
 //! Pure values: nothing here reads a clock (SEAM-06 INV-LK-31, INV-LK-32). The `MonotonicClock` trait (§3.15.4
 //! sketch) is declared here and implemented by the binary that owns the clock. [`Evaluator`] admits sources and
 //! reports the §3.15.3 state (reporting mode, WP-D0-13 tasks 5/5a); its sampler, which produces a `QualifiedNow`, and
-//! the `TrustedTime` trait land with WP-M0-18's evaluator work.
+//! the `TrustedTime` trait land with WP-M0-18's evaluator work. [`nts`] is the sans-I/O NTS client (RFC 8915) whose
+//! samples the sampler will consume; it is qualified by CT-LK-45 and not yet admitted by the evaluator.
 
 mod evaluator;
+pub mod nts;
+// §3.15.4 step 6, the peer check (TrustedTime T2)
+pub mod peers;
+pub mod qualify;
 
 use core::num::NonZeroU64;
 
 pub use evaluator::{Evaluator, SourceKind, SourceRefusal, TimeSource};
+pub use qualify::{Qualifier, SourceSample, TimePolicyParams};
 
 use nv_stx_types::DomainError;
 use nv_stx_types::canon::{Cbe, Reader, Writer};

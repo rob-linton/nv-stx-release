@@ -25,6 +25,11 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+/// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
+mod g1;
+/// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
+mod g2;
+
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
 
@@ -781,6 +786,7 @@ fn served_host_on(
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     // the packages store journals its upload sessions in the claim host's own journal (0x0031)
     let store = super::super::package::PackageHost::open(
@@ -816,12 +822,22 @@ fn served_host_on(
     )
     .unwrap();
     let journal = Arc::clone(&j);
+    // S4.22 S1: the configuration routes answer from a store folded from the same journal, not the 503 of a host
+    // without one
+    let observability = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&j),
+        1_762_400_000_000,
+    )
+    .unwrap();
     let h = Arc::new(
         ClaimHost::open(j, node(11), 1_762_400_000_000)
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
+            .with_observability(Some(Arc::new(observability)))
             .with_console(Some(Arc::new(console)))
+            // an accepted GET /v1/events stream ends within a quarter second, so a test reading to the end returns
+            .with_event_timing(FAST_EVENTS)
             // the metrics route answers its documented 200 from a wired source, not the 503 of a host without one
             .with_metrics(Some(Arc::new(
                 super::super::metrics_read::HostMetrics::new(SmapsText(SMAPS_BOTH)),
@@ -829,6 +845,13 @@ fn served_host_on(
     );
     (poll_rt, h, journal)
 }
+
+/// Event-stream clocks short enough for a test to read a stream to its end.
+const FAST_EVENTS: super::super::events::StreamTiming = super::super::events::StreamTiming {
+    poll: std::time::Duration::from_millis(20),
+    heartbeat: std::time::Duration::from_millis(100),
+    max: std::time::Duration::from_millis(250),
+};
 
 /// CT-MGT-35 (SEAM-17 §3.26 rule 3): every row of the compiled route registry (`nv_stx_mgmt_api::ROUTES`, the
 /// source the OpenAPI document is generated from) that has a handler today reaches it, never the concealed 404 an
@@ -927,6 +950,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
+    // 48 = S1.6 task 5's six (42 + 6): POST /v1/system/config/export, group 2's inventory and support bundle, group 1's
+    // reservations, logs and events
     // 41 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (39 + 2) beside local.node.claim
     // 36 = S1.7 PR-2's POST /v1/system/plugin-installations (35 + 1; without a key it answers its documented 400)
     // beside WP-D3-22 task 3's POST /v1/system/observability/config/validate (34 + 1) beside S4.22 step 2's GET
@@ -934,12 +959,25 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
     // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
-    // 42 = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
+    // 42 (before S4.2 g's +1) = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
     // DELETE /v1/system/console-bindings/{binding_id} (39 + 3)
-    assert_eq!(ops.len(), 42, "the routes this host serves: {ops:?}");
-    assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
+    // 44 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (42 + 2)
+    // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
+    // 46 = S2.2 task 5d-a's DELETE /v1/system/plugin-installations/{installation_id} (45 + 1)
+    // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
+    // 53 = S1.6 task 5's six routes (47 + 6)
+    // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
+    // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
+    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
+    // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
+    // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
+    assert_eq!(ops.len(), 62, "the routes this host serves: {ops:?}");
+    // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
+    // five; task 7b serves three)
+    assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
-    // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
+    // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
+    // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
     assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
     for (method, path) in &recovery {
@@ -1008,6 +1046,43 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 body.len()
             );
             ask(&h, req.as_bytes())
+        } else if path.starts_with("/v1/system/service-upgrades/{upgrade_id}") {
+            // S2.2 task 7b: a planned native-dependency service upgrade (its 0x0040 operation) in the journal, so the
+            // view answers 200 (an unknown ID is the concealed 404) and the start reaches its own checks (here: no
+            // Idempotency-Key, 400)
+            use nv_stx_mgmt_api::operation as mop;
+            let id: nv_stx_types::id::OperationId =
+                "op_01h00000000000000000000036".parse().unwrap();
+            let r = mop::OperationRecord {
+                operation_id: id,
+                kind: mop::OperationKind::ServiceUpgrade,
+                state: mop::OperationState::Queued,
+                target: format!(
+                    "/v1/system/plugin-packages/staged/sha256:{}",
+                    "09".repeat(32)
+                ),
+                initiated_by: PrincipalId::from_bytes([0x36; 16]).unwrap(),
+                origin: mop::Origin::HttpNode,
+                idempotency_key: None,
+                development_epoch: nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap(),
+                accepted_unix_ms: 1_762_400_000_000,
+                finished_unix_ms: None,
+                error_detail_code: None,
+                rev: 1,
+            };
+            if method == "GET" {
+                journal
+                    .lock()
+                    .unwrap()
+                    .append_batch(&[(
+                        mop::RECORD_TYPE,
+                        mop::PAYLOAD_VERSION,
+                        mop::encode_operation_record(&r).unwrap(),
+                    )])
+                    .unwrap();
+            }
+            let target = path.replace("{upgrade_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{upgrade_id}") {
             // WP-D1-03 T6a: a planned core upgrade in the journal, so the view answers 200 (an unknown ID is the
             // concealed 404) and the start reaches its own checks (here: no Idempotency-Key, 400)
@@ -1096,6 +1171,37 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if path.contains("{installation_id}") {
+            // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
+            // and the update reaches its own checks (here: no Idempotency-Key, 400)
+            use nv_stx_config::installation_record as irec;
+            let id: nv_stx_types::id::InstallationId =
+                "in_01h00000000000000000000035".parse().unwrap();
+            if method == "GET" {
+                let r = irec::InstallationRecord {
+                    installation_id: id,
+                    instance: "cp-023".parse().unwrap(),
+                    artifact: [9; 32],
+                    generation: 1,
+                    state: irec::InstallationState::Active,
+                    dep_code: None,
+                    floor: None,
+                    desired: irec::DesiredState::Enabled,
+                    removal: None,
+                    reason: None,
+                };
+                journal
+                    .lock()
+                    .unwrap()
+                    .append_batch(&[(
+                        irec::RECORD_TYPE,
+                        r.payload_version(),
+                        irec::encode(&r).unwrap(),
+                    )])
+                    .unwrap();
+            }
+            let target = path.replace("{installation_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{operation_id}") {
             // a completed one-byte upload mints an operation this caller initiated (an unknown ID is the concealed 404)
             let op = complete_one_byte(&h, &bearer, &reserve, 900);
@@ -1208,7 +1314,8 @@ fn seed_account(j: &Arc<Mutex<dyn Journal>>, login: &str, roles: &[&str], tag: u
 fn every_served_row_enforces_the_roles_it_declares() {
     use nv_stx_auth::node::journal::{NODE_ADMIN_ROLE, NODE_LOCAL_ROLES};
     use nv_stx_mgmt_api::route::{RouteClass, RouteSpec};
-    const RESTRICTED_REFUSED_BY_RULE: &[&str] = &["search.query"];
+    const RESTRICTED_REFUSED_BY_RULE: &[&str] =
+        &["search.query", "namespaces.buckets.metadata_indexes.list"];
     let doc: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
     ))
@@ -1222,6 +1329,8 @@ fn every_served_row_enforces_the_roles_it_declares() {
             r.class != RouteClass::LocalOnly
                 && !matches!(r.class, RouteClass::Recovery { .. })
                 && (r.method.as_str(), r.path_template) != ("POST", SESSIONS_PATH)
+                // WP-D3-07 slice 4b: the challenge login's two entry points take no session either
+                && !(r.method.as_str() == "POST" && crate::mgmt::authn::is_route(r.path_template))
         })
         .collect();
     // logout revokes the bearer, so it runs last
@@ -1378,6 +1487,7 @@ fn footprint_needs_node_admin_and_serves_the_report() {
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
@@ -1461,6 +1571,7 @@ fn the_node_view_is_self_only_and_needs_node_admin() {
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
         Store::open_settled(&d.0.join("journal"), *node(31).as_bytes()).unwrap(),
@@ -2440,6 +2551,12 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
                 "nv-stx-provider@cp-020",
                 "nv-stx-provider@cp-020.service",
                 "not_installed"
+            ),
+            // S4.22 S2a: nor CP-006
+            (
+                "nv-stx-provider@cp-006",
+                "nv-stx-provider@cp-006.service",
+                "not_installed"
             )
         ]
     );
@@ -2627,6 +2744,114 @@ fn each_provider_entry_follows_its_own_supervisor() {
     }
 }
 
+/// S4.22 S2a: CP-006's state, from its own supervisor, is one word in three places: its `/services` entry, its health
+/// component, and the observability view's `provider` member (`GET /v1/system/observability/config`, before and after a
+/// configuration is stored, and the PUT's answer). For every state of CP-006, with CP-023 and CP-020 held `running`:
+/// the CP-006 entry and `provider.state` are that state's word, every other entry is the host's without a CP-006
+/// supervisor, and the health status fails only while CP-006 is `unavailable`. Not attached at all is `not_installed`
+/// everywhere (the host of `system_observability_config_needs_node_admin`).
+#[test]
+fn the_cp006_state_is_one_word_in_services_health_and_the_observability_view() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    use nv_stx_mgmt_api::discovery::SYSTEM_HEALTH_PATH;
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::node::{NodeServices, services_path};
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let others = |v: &[nv_stx_mgmt_api::node::NodeService]| {
+        v.iter()
+            .filter(|s| s.service != "nv-stx-provider@cp-006")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut base: Option<Vec<nv_stx_mgmt_api::node::NodeService>> = None;
+    for (i, s06) in [
+        None,
+        Some(ProviderState::NotInstalled),
+        Some(ProviderState::Unavailable),
+        Some(ProviderState::Running),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 90 + u8::try_from(i).unwrap();
+        let d = tmp("cp006-state");
+        let j = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(n).as_bytes()).unwrap(),
+        ));
+        let dj: Arc<Mutex<dyn Journal>> = j.clone();
+        let store = super::super::observability_store::ObservabilityHost::open(
+            Arc::clone(&dj),
+            1_762_400_000_000,
+        )
+        .unwrap();
+        let mut h = ClaimHost::open(dj, node(n), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store)))
+            .with_provider(ProviderStatus::fixed(ProviderState::Running))
+            .with_cp020_provider(ProviderStatus::fixed(ProviderState::Running));
+        if let Some(s06) = s06 {
+            h = h.with_cp006_provider(ProviderStatus::fixed(s06));
+        }
+        let h = Arc::new(h);
+        let _restricted = claim(&h, "admin");
+        let token = login(&h, "admin");
+        let word = s06.unwrap_or(ProviderState::NotInstalled).as_str();
+        let what = format!("{s06:?}");
+        // /services: the CP-006 entry is the state's word, the rest is the host's without a CP-006 supervisor
+        let own = node(n).to_text();
+        let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{what}: {body}");
+        let services = serde_json::from_str::<NodeServices>(&body)
+            .unwrap()
+            .services;
+        let cp006: Vec<_> = services
+            .iter()
+            .filter(|s| s.service == "nv-stx-provider@cp-006")
+            .map(|s| (s.unit.as_str(), s.state.as_str()))
+            .collect();
+        assert_eq!(cp006, [("nv-stx-provider@cp-006.service", word)], "{what}");
+        match &base {
+            None => base = Some(others(&services)),
+            Some(b) => assert_eq!(&others(&services), b, "{what}"),
+        }
+        // health: a component only once installed; it fails only while unavailable
+        let (status, _, body) = ask(&h, ctl(SYSTEM_HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{what}: {body}");
+        let health = json(&body);
+        let component: Vec<_> = health["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "nv-stx-provider@cp-006")
+            .map(|c| c["status"].as_str().unwrap().to_owned())
+            .collect();
+        let (want_component, want_status): (&[&str], &str) = match word {
+            "not_installed" => (&[], "pass"),
+            "unavailable" => (&["fail"], "fail"),
+            _ => (&["pass"], "pass"),
+        };
+        assert_eq!(component, want_component, "{what}");
+        assert_eq!(health["status"], want_status, "{what}");
+        // the observability view: provider is {cp-006, the same word}, with and without a stored configuration
+        let want_provider = serde_json::json!({"instance": "cp-006", "state": word});
+        let (status, _, body) = config_get(&h, Some(&token));
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        assert_eq!(json(&body)["generation"], "0", "{what}");
+        let doc = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "none")]);
+        let (status, _, body) = config_put(&h, Some(&token), None, "obs-cp006-state-0001", &doc);
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        let (status, _, body) = config_get(&h, Some(&token));
+        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(json(&body)["provider"], want_provider, "{what}");
+        assert_eq!(json(&body)["generation"], "1", "{what}");
+    }
+}
+
 /// `GET /v1/system/health` (S1.6 S6-R10), as `nv-stxctl system health show` sends it. DENY: no session and a token
 /// that is no session are 401 with no health body. ALLOW: the admin and the restricted claim session get 200: node
 /// authority, this node's ID, status `pass` on the empty host, the agent service passing, the three roles
@@ -2696,6 +2921,10 @@ fn status_started_says_what_agent_mgmt_serves() {
         "{STATUS_STARTED}"
     );
     assert!(
+        STATUS_STARTED.contains("provider-mechanism login at POST /v1/auth/challenges"),
+        "{STATUS_STARTED}"
+    );
+    assert!(
         STATUS_STARTED
             .contains("any other well-formed request without a valid session bearer is 401"),
         "{STATUS_STARTED}"
@@ -2717,6 +2946,10 @@ fn status_started_says_what_agent_mgmt_serves() {
                 continue;
             }
             let m = method.to_uppercase();
+            // WP-D3-07 slice 4b: the challenge login's two entry points take no bearer (their own tests)
+            if m == "POST" && crate::mgmt::authn::is_route(path) {
+                continue;
+            }
             if format!("{m} {path}") != login_route {
                 // a templated segment gets a placeholder: authentication comes before any path parameter
                 let p: String = path
@@ -2877,6 +3110,7 @@ fn host_with_packages(d: &Path, last: u8) -> Arc<ClaimHost> {
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
         Store::open_settled(&d.join("journal"), *node(last).as_bytes()).unwrap(),
@@ -3104,7 +3338,11 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
     }
     // 7: S1.7 PR-2's installation create needs the packages store too
-    assert_eq!(table.len(), 7);
+    // 8 and 9: S2.2 task 5b's installation update (PATCH) and view (GET) need it as well
+    // 10: S2.2 task 5c's staged-artifact removal
+    // 11: S2.2 task 5d-a's installation removal
+    // 12: the revoke writer's installation revoke
+    assert_eq!(table.len(), 12);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
@@ -3145,6 +3383,7 @@ fn config_host(d: &Path, last: u8, dev: Option<Arc<crate::devmode::DevMode>>) ->
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
@@ -3314,6 +3553,114 @@ fn the_system_config_reports_the_development_policy() {
     assert!(v["desired"].is_null());
 }
 
+/// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1), sent as `nv-stxctl config export` sends it
+/// (`config::export_request`). DENY: no session is 401; the claim's restricted session and a full session of a
+/// `node.read-only` account get the refusal `GET /v1/system/config` gives them (403 `AUZ_DENIED`) with no document;
+/// a body with a member is 422 `MGT_FIELD_INVALID`; a GET of the export path is the router's concealed 404. ALLOW:
+/// node.admin gets 200 and the body decodes strictly as `NodeConfigExport` with this node's ID, generation `"0"` and
+/// document `null`, the same for `{}`, and the export changes nothing (a second export is byte-equal).
+#[test]
+fn the_config_export_needs_node_admin_and_serves_the_redacted_document() {
+    use nv_stx_mgmt_api::config::{
+        CONFIG_EXPORT_PATH, CONFIG_PATH, NodeConfigExport, export_request,
+    };
+    let d = tmp("cfg-export");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(26).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let export = |h: &Arc<ClaimHost>, t: Option<&str>| {
+        ask(h, export_request("node", t, "t/1").unwrap().as_bytes())
+    };
+    // a refusal with no document, the same one GET /v1/system/config gives
+    let refused = |h: &Arc<ClaimHost>, who: &str, t: &str| {
+        let (status, _, body) = export(h, Some(t));
+        assert_eq!(status, 403, "{who}: {body}");
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{who}: {body}"
+        );
+        assert!(!body.contains("document"), "{who}: no document: {body}");
+        let (gs, _, gbody) = ask(
+            h,
+            &with_auth("GET", CONFIG_PATH, Some(&format!("Bearer {t}"))),
+        );
+        assert_eq!((status, detail(&body)), (gs, detail(&gbody)), "{who}");
+    };
+
+    // DENY: no session
+    let (status, _, body) = export(&h, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the claim's restricted session
+    let restricted = claim(&h, "admin");
+    refused(&h, "the restricted session", &restricted);
+    // DENY: a full session of a node.read-only account
+    seed_account(&j, "reader", &["node.read-only"], 0x61);
+    // the restart folds the new account
+    drop(h);
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let reader = login(&h, "reader");
+    refused(&h, "node.read-only", &reader);
+
+    let admin = login(&h, "admin");
+    let export_with = |body: &str| {
+        let req = format!(
+            "POST {CONFIG_EXPORT_PATH} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        ask(&h, req.as_bytes())
+    };
+    // DENY: the export takes no member
+    let (status, _, body) = export_with(r#"{"include_secrets":true}"#);
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    // DENY: a GET of the export path has no registry row: the router's concealed not_found
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", CONFIG_EXPORT_PATH, Some(&format!("Bearer {admin}"))),
+    );
+    assert_eq!(status, 404, "{body}");
+    assert!(json(&body).get("detail_code").is_none(), "concealed");
+
+    // ALLOW: node.admin, an empty body
+    let (status, _, body) = export(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let typed: NodeConfigExport = serde_json::from_str(&body).expect("the strict decode");
+    assert_eq!(typed.generation.get(), 0);
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": node(26).to_text(),
+            "authority_scope": "node",
+            "generation": "0",
+            "document": null,
+        })
+    );
+    assert!(
+        body.contains(r#""document":null"#),
+        "document is sent: {body}"
+    );
+    // ALLOW: `{}` is no member too; no side effect, so the answer is the same
+    let (status, _, again) = export_with("{}");
+    assert_eq!((status, &again), (200, &body));
+}
+
 /// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
 /// unassigned, nothing installed. Without a development state machine the mode reads `production`/`1`; with one it
 /// is that machine's mode and epoch, and `agent.admin.local` is listed.
@@ -3470,6 +3817,48 @@ fn a_reserved_row_answers_planned_only_to_a_session() {
         (501, "ERR_FEATURE_PLANNED".to_owned()),
         "{body}"
     );
+}
+
+/// WP-D1-02 S2.2 task 7 (XO cut (a)) reserved five `/v1/system/service-upgrades` rows (SEAM-17 §3.12); task 7b serves
+/// the native-dependency plan, view and start, and the list and `/cancel` stay Reserved, so each answers planned and
+/// serves nothing (INV-MGT-34). DENY: without a session each is the 401, before the planned answer. ALLOW: with the
+/// administrator's session each is 501 `ERR_FEATURE_PLANNED` (`unsupported_feature`), never the concealed 404 or a
+/// silent success.
+#[test]
+fn the_service_upgrade_rows_answer_planned_only_to_a_session() {
+    let d = tmp("service-upgrades");
+    let h = host(&d.0, 21);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let id = "op_00000000000000000000000000";
+    let rows = [
+        ("GET", "/v1/system/service-upgrades".to_owned()),
+        ("POST", format!("/v1/system/service-upgrades/{id}/cancel")),
+    ];
+    for (method, path) in &rows {
+        let (row, _) = nv_stx_mgmt_api::route::resolve(method, path).expect("a registry row");
+        assert!(
+            row.operation.0.starts_with("system.service_upgrades."),
+            "{method} {path}"
+        );
+        assert_eq!(
+            row.class,
+            nv_stx_mgmt_api::route::RouteClass::Reserved { stage: "D1" }
+        );
+        let (status, _, body) = ask(&h, &with_auth(method, path, None));
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned()),
+            "{method} {path}"
+        );
+        let (status, _, body) = ask(&h, &with_auth(method, path, Some(&bearer)));
+        assert_eq!(
+            (status, detail(&body)),
+            (501, "ERR_FEATURE_PLANNED".to_owned()),
+            "{method} {path}: {body}"
+        );
+        assert_eq!(json(&body)["code"], "unsupported_feature", "{body}");
+    }
 }
 
 /// The J1 `mgt.session.*` events in the journal, in order: (kind, action, actor principal, target session ID).
@@ -4206,7 +4595,7 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
                 last_modified_ms: 1_762_000_000_123,
             }],
             next: Some(vec![0xab, 0x01]),
-            watermark: None,
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4231,7 +4620,9 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
         json(&me)["principal_id"].as_str().unwrap()
     );
     assert_eq!(r.scope.namespace.as_bytes(), &[0x22; 16]);
-    let BrokerOp::Search(s) = &r.op;
+    let BrokerOp::Search(s) = &r.op else {
+        panic!("not a search: {r:?}")
+    };
     assert_eq!(
         (s.key_prefix.as_slice(), s.page_size.get()),
         (b"a/".as_slice(), 2)
@@ -4252,6 +4643,7 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
                 snapshot_ts: 42,
                 frontier: vec![3, 0],
             }),
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4271,7 +4663,9 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
         let [r] = seen.as_slice() else {
             panic!("one broker call: {seen:?}")
         };
-        let BrokerOp::Search(s) = &r.op;
+        let BrokerOp::Search(s) = &r.op else {
+            panic!("not a search: {r:?}")
+        };
         assert_eq!(s.content_type.as_deref(), Some("text/plain"));
     }
     // an empty content type is a malformed body, refused before the broker
@@ -4279,6 +4673,152 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
     let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
     assert_eq!(status, 400);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// S4.2 (h): `size {min, max}` reaches the broker as its `size_range` and the page's index watermark is rendered; a
+/// bound that is not canonical decimal, neither bound, min above max and an unknown member are 400 before the broker.
+/// A page without the watermark a size search needs is a broker fault (503).
+#[test]
+fn search_forwards_the_size_range_and_renders_the_index_watermark() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, SizeRange, Watermark};
+    let d = tmp("search-size");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            watermark: Some(Watermark {
+                snapshot_ts: 7,
+                frontier: vec![1],
+            }),
+            ..SearchPage::default()
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let sized = |size: &str| {
+        search_body().replace(
+            r#""page_size":2"#,
+            &format!(r#""page_size":2,"size":{size}"#),
+        )
+    };
+    let (status, _, out) = ask(
+        &h,
+        &search_request(
+            Some(&token),
+            &sized(r#"{"min":"1048576","max":"18446744073709551615"}"#),
+        ),
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out,
+        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"7","frontier":["1"]}}"#
+    );
+    let (status, _, out) = ask(&h, &search_request(Some(&token), &sized(r#"{"max":"0"}"#)));
+    assert_eq!(status, 200, "{out}");
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op else {
+            panic!("not a search")
+        };
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: Some(1_048_576),
+                max: Some(u64::MAX)
+            })
+        );
+        assert!(s.content_type.is_none());
+        let BrokerOp::Search(s) = &seen[1].op else {
+            panic!("not a search")
+        };
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: None,
+                max: Some(0)
+            })
+        );
+    }
+    // DENY: malformed bounds, neither bound, min above max: 400, never a broker call
+    for bad in [
+        r#"{}"#,
+        r#"{"min":"01"}"#,
+        r#"{"min":"-1"}"#,
+        r#"{"max":"18446744073709551616"}"#,
+        r#"{"min":5}"#,
+        r#"{"min":"9","max":"8"}"#,
+        r#"{"min":"1","lo":"1"}"#,
+    ] {
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &sized(bad)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // a page without a watermark answers a size search wrongly: 503, never forwarded
+    let d2 = tmp("search-size-nowm");
+    let (h2, _) = search_host(&d2.0, BrokerAnswer::Page(SearchPage::default()));
+    claim(&h2, "admin");
+    let token2 = login(&h2, "admin");
+    let (status, _, body) = ask(
+        &h2,
+        &search_request(Some(&token2), &sized(r#"{"min":"1"}"#)),
+    );
+    assert_eq!(status, 503, "{body}");
+}
+
+#[test]
+fn search_forwards_want_count_and_facets_and_renders_them() {
+    use nv_stx_metadata::broker::{
+        BrokerAnswer, BrokerOp, CountResult, FacetResult, FacetValue, SearchPage,
+    };
+    let counted = BrokerAnswer::Page(SearchPage {
+        count: Some(CountResult {
+            value: 3,
+            exact: true,
+        }),
+        facets: vec![FacetResult {
+            field: "content_type".into(),
+            values: vec![FacetValue {
+                value: b"image/jpeg".to_vec(),
+                count: 3,
+            }],
+            exact: true,
+        }],
+        ..SearchPage::default()
+    });
+    let d = tmp("search-count");
+    let (h, seen) = search_host(&d.0, counted.clone());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let asking = search_body().replace(
+        r#""page_size":2"#,
+        r#""page_size":2,"want_count":true,"facets":["content_type"]"#,
+    );
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &asking));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":true},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":3}],"exact":true}]}"#
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op else {
+            panic!("not a search")
+        };
+        assert!(s.want_count);
+        assert_eq!(s.facets, ["content_type"]);
+    }
+    // DENY: the same answer to a request that asked for neither is a broker fault (503), never forwarded
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+    // DENY: five facets, a facet named twice: 400 before the broker
+    for bad in [
+        r#""facets":["a","b","c","d","e"]"#,
+        r#""facets":["content_type","content_type"]"#,
+    ] {
+        let b = search_body().replace(r#""page_size":2"#, &format!(r#""page_size":2,{bad}"#));
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &b));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -4357,6 +4897,166 @@ fn search_without_a_reachable_broker_is_503() {
     claim(&h2, "admin");
     let token = login(&h2, "admin");
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+}
+
+/// The bucket ID text the index-list tests name.
+fn bucket_text() -> String {
+    nv_stx_types::id::BucketId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text()
+}
+
+/// `GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id=…` for the tenant and namespace of
+/// [`search_body`] and [`bucket_text`].
+fn indexes_target() -> String {
+    let t = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16])
+        .unwrap()
+        .to_text();
+    nv_stx_mgmt_api::indexes::indexes_target(&n, &bucket_text(), &t)
+}
+
+fn ready_list() -> nv_stx_metadata::broker::BrokerAnswer {
+    use nv_stx_metadata::broker::{BrokerAnswer, IndexList, IndexStatus, Watermark};
+    BrokerAnswer::Indexes(IndexList {
+        indexes: vec![IndexStatus {
+            field: "content_type".to_owned(),
+            state: nv_stx_metadata::records::index::IndexState::Ready,
+            definition_generation: core::num::NonZeroU64::new(2).unwrap(),
+            required: false,
+            watermark: Some(Watermark {
+                snapshot_ts: 77,
+                frontier: vec![5, 0],
+            }),
+        }],
+    })
+}
+
+#[test]
+fn index_list_forwards_the_session_principal_and_renders_the_list() {
+    use nv_stx_metadata::broker::BrokerOp;
+    let d = tmp("indexes-allow");
+    let (h, seen) = search_host(&d.0, ready_list());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bearer = format!("Bearer {token}");
+    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
+    // ALLOW: an unrestricted session; its principal, never a path or query word, goes to the broker
+    let (status, _, body) = ask(&h, &with_auth("GET", &indexes_target(), Some(&bearer)));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"indexes":[{"field":"content_type","state":"ready","definition_generation":"2","required":false,"watermark":{"snapshot_ts":"77","frontier":["5","0"]}}]}"#
+    );
+    let seen = seen.lock().unwrap();
+    let [r] = seen.as_slice() else {
+        panic!("one broker call: {seen:?}")
+    };
+    assert_eq!(
+        r.principal.to_text(),
+        json(&me)["principal_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        (r.scope.tenant.as_bytes(), r.scope.namespace.as_bytes()),
+        (&[0x11; 16], &[0x22; 16])
+    );
+    let BrokerOp::ListIndexes(l) = &r.op else {
+        panic!("not a list of indexes: {r:?}")
+    };
+    assert_eq!(l.bucket.as_bytes(), &[0x42; 16]);
+}
+
+#[test]
+fn index_list_refuses_before_the_broker_and_passes_its_concealed_404_through() {
+    use nv_stx_metadata::broker::BrokerAnswer;
+    let d = tmp("indexes-deny");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bearer = format!("Bearer {token}");
+    let target = indexes_target();
+    // DENY: no session 401; the restricted claim session 403; a malformed ID or query 400; none reaches the broker
+    let (status, _, _) = ask(&h, &with_auth("GET", &target, None));
+    assert_eq!(status, 401);
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &target, Some(&format!("Bearer {restricted}"))),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    let (path, query) = target.split_once('?').unwrap();
+    let bk = bucket_text();
+    let ns = path.split('/').nth(3).unwrap().to_owned();
+    for bad in [
+        path.to_owned(),
+        format!("{path}?{query}&{query}"),
+        format!("{path}?{query}&namespace_id={ns}"),
+        format!("{path}?tenant_id=tn_nope"),
+        format!("{path}?{query}&"),
+        format!(
+            "{path}?TENANT_ID={}",
+            query.trim_start_matches("tenant_id=")
+        ),
+        target.replace(&bk, "photos"),
+        target.replace(&bk, &ns),
+        target.replace(&ns, &bk),
+    ] {
+        let (status, _, body) = ask(&h, &with_auth("GET", &bad, Some(&bearer)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no broker call before the checks"
+    );
+    let (status, _, body) = ask(&h, &with_auth("GET", &target, Some(&bearer)));
+    // the broker's concealed refusal is the same 404 an unknown route gets
+    let (unknown, _, unknown_body) = ask(&h, &with_auth("GET", "/v1/no-such-route", Some(&bearer)));
+    assert_eq!((status, unknown), (404, 404), "{body}");
+    let strip = |b: &str| {
+        let mut v = json(b);
+        v.as_object_mut().unwrap().remove("request_id");
+        v.as_object_mut().unwrap().remove("instance");
+        v
+    };
+    assert_eq!(strip(&body), strip(&unknown_body));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn index_list_answers_503_without_a_broker_or_for_an_answer_of_the_wrong_kind() {
+    use nv_stx_metadata::broker::{BrokerAnswer, SearchPage};
+    // a broker that answers a search page to a list of indexes: never shown, never an empty list
+    let d = tmp("indexes-kind");
+    let (h, seen) = search_host(&d.0, BrokerAnswer::Page(SearchPage::default()));
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &indexes_target(), Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // no broker attached
+    let d2 = tmp("indexes-none");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d2.0, *node(63).as_bytes()).unwrap(),
+    ));
+    let h2 = Arc::new(ClaimHost::open(j, node(63), 1_762_400_000_000).unwrap().0);
+    claim(&h2, "admin");
+    let token = login(&h2, "admin");
+    let (status, _, body) = ask(
+        &h2,
+        &with_auth("GET", &indexes_target(), Some(&format!("Bearer {token}"))),
+    );
     assert_eq!(status, 503, "{body}");
 }
 
@@ -5962,4 +6662,969 @@ fn every_served_body_row_enforces_the_bound_it_publishes() {
         assert_ne!(status, 413, "{method} {path} at its bound: {body}");
     }
     assert!(bodies >= 6, "the test proves nothing: {bodies} body rows");
+}
+
+/// S4.22 S1: a claimed host for node `n` whose observability store folds the journal at `d`, with its admin's
+/// unrestricted token, the claim's restricted token and the journal.
+fn obs_host(d: &Path, n: u8) -> (Arc<ClaimHost>, String, String, Arc<Mutex<Store>>) {
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(n).as_bytes()).unwrap(),
+    ));
+    let h = obs_host_on(&j, n);
+    let restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    (h, admin, restricted, j)
+}
+
+/// A host (a start or a restart) over `j`: the store folds whatever `0x80B0` records the journal holds by now.
+fn obs_host_on(j: &Arc<Mutex<Store>>, n: u8) -> Arc<ClaimHost> {
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let store = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&dj),
+        1_762_400_000_000,
+    )
+    .unwrap();
+    Arc::new(
+        ClaimHost::open(dj, node(n), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store))),
+    )
+}
+
+/// S4.22 S2b-2 through `session::respond`, with the CP-006 supervisor's report slot wired as the service main wires it:
+/// - ALLOW: with a report for the stored generation, `GET` shows the sink's `export` (decimal counts, RFC 3339
+///   `last_success`), under the same entity tag as without one.
+/// - DENY: a report of another generation, or a sink the report does not name, shows no `export`.
+/// - PRESERVE: an export outcome never changes a mutation's answer: with a failing report already in the slot the `PUT`
+///   is 200 with no `export` member, and its replay answers the same bytes after the report changes.
+#[test]
+fn system_observability_config_shows_the_export_report_on_get_only() {
+    let d = tmp("obs-cfg-export");
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(74).as_bytes()).unwrap(),
+    ));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let store = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&dj),
+        1_762_400_000_000,
+    )
+    .unwrap();
+    let report = super::super::observability_store::ExportStatus::default();
+    let h = Arc::new(
+        ClaimHost::open(dj, node(74), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store)))
+            .with_cp006_export(report.clone()),
+    );
+    let _restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let status_of = |name: &str, exported: u64, failed: u64, last_ms: u64| {
+        nv_stx_telemetry::export::channel::SinkStatus {
+            name: name.to_owned(),
+            exported_batches: exported,
+            last_success_unix_ms: last_ms,
+            failed_batches: failed,
+            ..Default::default()
+        }
+    };
+    // a failing export is already reported before the PUT
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![status_of("otel", 0, 9, 0)],
+    });
+    let doc = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        sink_json("logs", "otlp", SINK_URL, &["logs"], "none"),
+    ]);
+    let key = "obs-config-export-0001";
+    let (status, head, put) = config_put(&h, Some(&admin), None, key, &doc);
+    assert_eq!(status, 200, "{put}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(
+        !put.contains("\"export\""),
+        "PRESERVE: the PUT answer: {put}"
+    );
+
+    // ALLOW: GET shows the report for generation 1, only on the sink it names
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![status_of("otel", 12, 1, 1_762_400_000_123)],
+    });
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    let v = json(&body);
+    assert_eq!(
+        v["sinks"][0]["export"],
+        serde_json::json!({
+            "exported_batches": "12",
+            "failed_batches": "1",
+            "last_success": "2025-11-06T03:33:20.123Z",
+            "state": "ok",
+            "backlog_bytes": "0",
+            "dropped": {"metrics": "0"},
+            "next_retry": null
+        })
+    );
+    assert!(v["sinks"][1].get("export").is_none(), "{body}");
+    no_sink_echo(&body);
+
+    // PRESERVE: the replay answers the first answer's bytes, whatever the report says now
+    let (status, head, replay) = config_put(&h, Some(&admin), None, key, &doc);
+    assert_eq!((status, &replay), (200, &put));
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+
+    // DENY: a report of another generation is not shown, and GET still answers
+    report.set(super::super::observability_store::ExportReport {
+        generation: 7,
+        sinks: vec![status_of("otel", 1, 0, 1)],
+    });
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(!body.contains("\"export\""), "{body}");
+}
+
+/// S4.22 S3 through `session::respond`, `show` (GET /v1/system/observability/config) and `GET /v1/system/metrics`, with
+/// the CP-006 supervisor's report slot wired as the service main wires it:
+/// - collector down: the sink's `export` is `backing_off` with its `backlog_bytes`, `dropped.metrics` and an RFC 3339
+///   `next_retry`; the metrics carry the four `nvstx_tel_export_*` rows of ruling Q2 for the sink, in the exposition
+///   grammar and only as registered system rows.
+/// - collector back: `ok`, no backlog, `next_retry` null (a stale next-retry time is never shown outside
+///   `backing_off`), and the counters moved on.
+/// - DENY: with no report, the metrics have no export row (unknown is never 0) and still serve the agent's own rows.
+#[test]
+fn system_observability_show_reports_backing_off_then_ok_and_metrics_carry_the_export_rows() {
+    use nv_stx_telemetry::export::channel::SinkStatus;
+    let d = tmp("obs-cfg-backoff");
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(75).as_bytes()).unwrap(),
+    ));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let store = super::super::observability_store::ObservabilityHost::open(
+        Arc::clone(&dj),
+        1_762_400_000_000,
+    )
+    .unwrap();
+    let report = super::super::observability_store::ExportStatus::default();
+    let h = Arc::new(
+        ClaimHost::open(dj, node(75), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_observability(Some(Arc::new(store)))
+            .with_metrics(Some(agent_metrics(SMAPS_BOTH)))
+            .with_cp006_export(report.clone()),
+    );
+    let _restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let doc = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "none")]);
+    let (status, _, put) = config_put(&h, Some(&admin), None, "obs-config-backoff-01", &doc);
+    assert_eq!(status, 200, "{put}");
+    let export_lines = |h: &Arc<ClaimHost>| {
+        let (status, head, body) = metrics_get(h, "", Some(&admin));
+        assert_eq!(status, 200, "{body}");
+        assert!(head.contains(TEXT_0_0_4), "{head}");
+        let lines = system_exposition_lines(&body);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("nvstx_core_memory_bytes")),
+            "the agent's own rows stay: {body}"
+        );
+        lines
+            .into_iter()
+            .filter(|l| l.starts_with("nvstx_tel_export_"))
+            .collect::<Vec<_>>()
+    };
+
+    // DENY: no report yet, no export row
+    assert!(export_lines(&h).is_empty());
+
+    // the collector is down: CP-006 reports the sink backing off with a backlog
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![SinkStatus {
+            name: "otel".to_owned(),
+            exported_batches: 5,
+            last_success_unix_ms: 1_762_400_000_123,
+            failed_batches: 1,
+            state: "backing_off".to_owned(),
+            backlog_bytes: 4096,
+            dropped_batches: 2,
+            next_retry_unix_ms: 1_762_400_060_000,
+            retried_batches: 3,
+            reconnects: 2,
+        }],
+    });
+    let (status, _, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json(&body)["sinks"][0]["export"],
+        serde_json::json!({
+            "exported_batches": "5",
+            "failed_batches": "1",
+            "last_success": "2025-11-06T03:33:20.123Z",
+            "state": "backing_off",
+            "backlog_bytes": "4096",
+            "dropped": {"metrics": "2"},
+            "next_retry": "2025-11-06T03:34:20.000Z"
+        }),
+        "DOWN: {body}"
+    );
+    no_sink_echo(&body);
+    assert_eq!(
+        export_lines(&h),
+        [
+            "nvstx_tel_export_spool_bytes{sink=\"otel\"} 4096",
+            "nvstx_tel_export_dropped_total{sink=\"otel\",plane=\"metrics\"} 2",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"ok\"} 5",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"retried\"} 3",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"rejected\"} 1",
+            "nvstx_tel_export_batches_total{sink=\"otel\",result=\"dropped\"} 2",
+            "nvstx_tel_export_reconnects_total{sink=\"otel\"} 2",
+        ]
+    );
+
+    // the collector is back: ok, no backlog; a stale next-retry time is not shown
+    report.set(super::super::observability_store::ExportReport {
+        generation: 1,
+        sinks: vec![SinkStatus {
+            name: "otel".to_owned(),
+            exported_batches: 8,
+            last_success_unix_ms: 1_762_400_061_000,
+            failed_batches: 1,
+            state: "ok".to_owned(),
+            backlog_bytes: 0,
+            dropped_batches: 2,
+            next_retry_unix_ms: 1_762_400_060_000,
+            retried_batches: 3,
+            reconnects: 3,
+        }],
+    });
+    let (status, _, body) = config_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let e = &json(&body)["sinks"][0]["export"];
+    assert_eq!(
+        (
+            &e["state"],
+            &e["backlog_bytes"],
+            &e["next_retry"],
+            &e["exported_batches"]
+        ),
+        (
+            &serde_json::json!("ok"),
+            &serde_json::json!("0"),
+            &serde_json::Value::Null,
+            &serde_json::json!("8")
+        ),
+        "RECOVERED: {body}"
+    );
+    let lines = export_lines(&h);
+    assert!(lines.contains(&"nvstx_tel_export_spool_bytes{sink=\"otel\"} 0".to_owned()));
+    assert!(
+        lines.contains(&"nvstx_tel_export_batches_total{sink=\"otel\",result=\"ok\"} 8".to_owned())
+    );
+    assert!(lines.contains(&"nvstx_tel_export_reconnects_total{sink=\"otel\"} 3".to_owned()));
+}
+
+/// `PUT /v1/system/observability/config` as `nv-stxctl system observability apply` sends it
+/// (`UploadClient::observability_apply_head`, the CLI's builder): If-Match only when `generation` is given.
+fn config_put(
+    h: &Arc<ClaimHost>,
+    t: Option<&str>,
+    generation: Option<u64>,
+    key: &str,
+    body: &str,
+) -> (u16, String, String) {
+    config_put_on(h, Authority::Node, t, generation, key, body)
+}
+
+fn config_put_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+    generation: Option<u64>,
+    key: &str,
+    body: &str,
+) -> (u16, String, String) {
+    let client = nv_stx_mgmt_api::package::UploadClient {
+        host_header: "node:7443",
+        bearer: t,
+        user_agent: "nv-stxctl/test",
+    };
+    let mut rq = client
+        .observability_apply_head(generation, key, body.len())
+        .unwrap();
+    rq.push_str(body);
+    ask_on(h, authority, rq.as_bytes())
+}
+
+/// `GET /v1/system/observability/config` as `nv-stxctl system observability show` sends it.
+fn config_get_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let rq = nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        "node:7443",
+        t,
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    ask_on(h, authority, rq.as_bytes())
+}
+
+fn config_get(h: &Arc<ClaimHost>, t: Option<&str>) -> (u16, String, String) {
+    config_get_on(h, Authority::Node, t)
+}
+
+/// The journal's committed frames as an independent reader sees them: the `log-*.nvj` segments under `d`, read from
+/// disk in name order and walked by `nv_stx_journal::recover::scan` (the NVJ1 walk the helper's read-only reader and the
+/// store's own tests use), never through the store that wrote them. The walk must find a writable journal: an unknown
+/// critical type (a `0x80B0` missing from `KNOWN_TYPES`) would make it read-only.
+fn disk_frames(d: &Path) -> Vec<nv_stx_journal::frame::Frame> {
+    let mut names: Vec<PathBuf> = std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("log-") && n.ends_with(".nvj"))
+        })
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "harness: no segment under {d:?}");
+    let bytes: Vec<Vec<u8>> = names.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let r = nv_stx_journal::recover::scan(&refs);
+    assert_eq!(r.state, nv_stx_journal::recover::State::Writable);
+    assert_eq!(r.truncate, None, "no torn tail");
+    r.frames
+}
+
+/// The `0x80B0` frames among `frames`.
+fn config_records(frames: &[nv_stx_journal::frame::Frame]) -> Vec<&nv_stx_journal::frame::Frame> {
+    frames
+        .iter()
+        .filter(|f| f.record_type == nv_stx_config::observability_record::RECORD_TYPE)
+        .collect()
+}
+
+/// S4.22 S1 authz, through `session::respond`, for both routes.
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID`; the claim's restricted session and an authenticated node principal
+///   without node.admin are 403 `AUZ_DENIED`; the node.admin token on the `Cluster` listener is 503
+///   `AUZ_DEPENDENCY_UNAVAILABLE`. After every DENY the disk journal holds no `0x80B0` record and no body names a sink.
+/// - ALLOW: node.admin's PUT is 200 with ETag "1", and node.admin's GET then shows the configuration under the same
+///   tag. A fresh host's GET is generation "0" with no sinks.
+#[test]
+fn system_observability_config_needs_node_admin() {
+    let d = tmp("obs-cfg-auz");
+    let (h, admin, restricted, j) = obs_host(&d.0, 72);
+    let doc = sinks_doc(&[
+        sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable"),
+        sink_json("otel", "otlp", SINK_URL, &["traces", "metrics"], "none"),
+    ]);
+    let key = "obs-config-auz-000001";
+    let none_stored = |what: &str| {
+        assert!(config_records(&disk_frames(&d.0)).is_empty(), "{what}");
+    };
+    // ALLOW: no configuration yet is generation "0" and no sinks, never a 404 or a 503; CP-006 is not hosted here
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!(
+        (status, body.as_str()),
+        (
+            200,
+            r#"{"generation":"0","sinks":[],"provider":{"instance":"cp-006","state":"not_installed"}}"#
+        )
+    );
+    assert!(head.contains("etag: \"0\"\r\n"), "{head}");
+
+    // DENY: no session
+    for (status, head, body) in [config_put(&h, None, None, key, &doc), config_get(&h, None)] {
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned())
+        );
+        assert!(head.contains("www-authenticate: Bearer"), "{head}");
+        no_sink_echo(&body);
+    }
+    none_stored("no session");
+    // DENY: the claim's restricted session
+    for (status, _, body) in [
+        config_put(&h, Some(&restricted), None, key, &doc),
+        config_get(&h, Some(&restricted)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{body}"
+        );
+        no_sink_echo(&body);
+    }
+    none_stored("restricted");
+    // DENY: an authenticated node account with no role
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    seed_account(&dj, "viewer", &[], 0x73);
+    drop(h);
+    let h = obs_host_on(&j, 72);
+    let viewer = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    for (status, _, body) in [
+        config_put(&h, Some(&viewer), None, key, &doc),
+        config_get(&h, Some(&viewer)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{body}"
+        );
+        no_sink_echo(&body);
+    }
+    none_stored("viewer");
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let admin = login(&h, "admin");
+    for (status, _, body) in [
+        config_put_on(&h, Authority::Cluster, Some(&admin), None, key, &doc),
+        config_get_on(&h, Authority::Cluster, Some(&admin)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+        );
+        no_sink_echo(&body);
+    }
+    none_stored("cluster listener");
+
+    // ALLOW: node.admin applies, then reads it back
+    let want = r#"{"generation":"1","sinks":[{"name":"worm-a","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics","traces"],"audit_ack":"none","audit_copy":null}],"provider":{"instance":"cp-006","state":"not_installed"}}"#;
+    let (status, head, body) = config_put(&h, Some(&admin), None, key, &doc);
+    assert_eq!((status, body.as_str()), (200, want));
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(!body.contains("secret-sink"), "no endpoint: {body}");
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!((status, body.as_str()), (200, want));
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert_eq!(config_records(&disk_frames(&d.0)).len(), 1);
+}
+
+/// `GET /v1/system/observability/alerts` as `nv-stxctl system observability alerts` sends it, on `authority`.
+fn alerts_get_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let rq = nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::observability::ALERTS_PATH,
+        "node:7443",
+        t,
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    ask_on(h, authority, rq.as_bytes())
+}
+
+/// S4.22 S6, `GET /v1/system/observability/alerts` (security-relevant: node authority, node.admin only):
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`; the claim's restricted session and an
+///   authenticated node account without node.admin are 403 `AUZ_DENIED`; the node.admin token on the `Cluster` listener
+///   is 503 `AUZ_DEPENDENCY_UNAVAILABLE`. No denied body names an alert. A query is 422 `MGT_FIELD_INVALID`.
+/// - ALLOW: node.admin gets 200 with exactly the three built-in alerts in order: `AuditReserveLow` `ok` over a fresh
+///   journal (tier normal) with a `since`, and `AuditExportLag` and `TelemetryCoverageIncomplete` `not_evaluated` with a
+///   null `since`, never `ok`. A second read keeps the same `since`.
+#[test]
+fn system_observability_alerts_needs_node_admin_and_lists_the_three_builtins() {
+    let d = tmp("obs-alerts-auz");
+    let (h, _, restricted, j) = obs_host(&d.0, 74);
+    let no_alert_echo = |body: &str| {
+        assert!(
+            !body.contains("AuditReserveLow") && !body.contains("not_evaluated"),
+            "no alert in a refusal: {body}"
+        );
+    };
+    // DENY: no session
+    let (status, head, body) = alerts_get_on(&h, Authority::Node, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_alert_echo(&body);
+    // DENY: the claim's restricted session
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: an authenticated node account with no role
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    seed_account(&dj, "viewer", &[], 0x75);
+    drop(h);
+    let h = obs_host_on(&j, 74);
+    let viewer = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&viewer));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let admin2 = login(&h, "admin");
+    let (status, _, body) = alerts_get_on(&h, Authority::Cluster, Some(&admin2));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_alert_echo(&body);
+    // DENY: a query
+    let rq = nv_stx_mgmt_api::health::get_request(
+        &format!(
+            "{}?state=firing",
+            nv_stx_mgmt_api::observability::ALERTS_PATH
+        ),
+        "node:7443",
+        Some(&admin2),
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    let (status, _, body) = ask_on(&h, Authority::Node, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+
+    // ALLOW: node.admin reads the three built-ins
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200, "{body}");
+    let v: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&body).unwrap();
+    let got: Vec<(&str, &str)> = v
+        .alerts
+        .iter()
+        .map(|a| {
+            (
+                a.name.as_str(),
+                match a.state {
+                    nv_stx_mgmt_api::observability::AlertState::Firing => "firing",
+                    nv_stx_mgmt_api::observability::AlertState::Ok => "ok",
+                    nv_stx_mgmt_api::observability::AlertState::NotEvaluated => "not_evaluated",
+                },
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("AuditReserveLow", "ok"),
+            ("AuditExportLag", "not_evaluated"),
+            ("TelemetryCoverageIncomplete", "not_evaluated"),
+        ]
+    );
+    assert!(v.alerts[0].since.is_some(), "{body}");
+    assert!(v.alerts[0].detail.contains("tier normal"), "{body}");
+    assert!(v.alerts[1..].iter().all(|a| a.since.is_none()), "{body}");
+    // the wire words, as a client reads them
+    assert!(
+        body.contains(r#""state":"not_evaluated","since":null"#),
+        "{body}"
+    );
+    let (status, _, again) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200);
+    let again: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&again).unwrap();
+    assert_eq!(again.alerts[0].since, v.alerts[0].since);
+}
+
+/// S4.22 S1 ALLOW, read back by the independent reader: node.admin's first apply (no If-Match) is 200 ETag "1", and the
+/// disk journal gained exactly one batch: the `0x80B0` record holding the exact bytes sent at generation 1, then its
+/// `tel.observability.config_changed` audit record (from 0 to 1, the document's SHA-256, 2 sinks, 1 audit sink). The
+/// same key and body replay with `Idempotent-Replayed` and journal nothing; the same key with another body is 409
+/// `ERR_IDEMPOTENCY_KEY_REUSED`. Once a configuration exists, no If-Match is 428, a stale one 412, two 412, each
+/// journalling nothing. A replace under `If-Match: "1"` is generation 2, and a restart over the same journal folds it.
+#[test]
+fn system_observability_config_journals_one_batch_and_survives_a_restart() {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("obs-cfg-allow");
+    let (h, admin, _, j) = obs_host(&d.0, 73);
+    let doc1 = sinks_doc(&[
+        sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable"),
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+    ]);
+    let doc2 = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["logs"], "none")]);
+    let key1 = "obs-config-key-000001";
+    let before = disk_frames(&d.0).len();
+    let (status, head, body1) = config_put(&h, Some(&admin), None, key1, &doc1);
+    assert_eq!(status, 200, "{body1}");
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert!(!head.contains("idempotent-replayed"), "{head}");
+    assert_eq!(json(&body1)["generation"], "1");
+
+    // the independent reader: one batch, the record then its audit record
+    let frames = disk_frames(&d.0);
+    let new = &frames[before..];
+    assert_eq!(new.len(), 2, "one batch of two frames");
+    assert_eq!(
+        (new[0].record_type, new[1].record_type),
+        (
+            nv_stx_config::observability_record::RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        )
+    );
+    assert!(new[0].flags & FLAG_BATCH_START != 0 && new[0].flags & FLAG_BATCH_END == 0);
+    assert!(new[1].flags & FLAG_BATCH_START == 0 && new[1].flags & FLAG_BATCH_END != 0);
+    let rec = nv_stx_config::observability_record::decode(&new[0].payload, new[0].payload_version)
+        .unwrap();
+    assert_eq!(
+        (rec.document.as_slice(), rec.generation),
+        (doc1.as_bytes(), 1),
+        "the exact bytes the PUT sent"
+    );
+    let ev = nv_stx_telemetry::audit::decode(&new[1].payload).unwrap();
+    let ev = ev.event();
+    assert_eq!(
+        ev.kind_code,
+        nv_stx_telemetry::audit::kinds::TEL_OBSERVABILITY_CONFIG_CHANGED
+    );
+    match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::TelObservabilityConfigChanged(m)) => {
+            assert_eq!((m.from_generation, m.to_generation), (0, 1));
+            assert_eq!(
+                m.document_sha256,
+                nv_stx_package::digest::hex(&nv_stx_package::sha256(doc1.as_bytes()))
+            );
+            assert_eq!((m.sink_count, m.audit_sink_count), (2, 1));
+        }
+        other => panic!("details {other:?}"),
+    }
+    assert!(
+        !String::from_utf8_lossy(&new[1].payload).contains("secret-sink"),
+        "no endpoint in the audit record"
+    );
+
+    // the same key and body replay the first answer, journalling nothing
+    let (status, head, body) = config_put(&h, Some(&admin), None, key1, &doc1);
+    assert_eq!((status, &body), (200, &body1));
+    assert!(
+        head.contains("idempotent-replayed: true\r\n") && head.contains("etag: \"1\"\r\n"),
+        "{head}"
+    );
+    let unchanged = |what: &str| assert_eq!(disk_frames(&d.0).len(), frames.len(), "{what}");
+    unchanged("replay");
+    // DENY: the same key with another body
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), key1, &doc2);
+    assert_eq!(
+        (status, detail(&body)),
+        (409, "ERR_IDEMPOTENCY_KEY_REUSED".to_owned())
+    );
+    unchanged("key reused");
+    // DENY: no If-Match once a configuration exists
+    let (status, _, body) = config_put(&h, Some(&admin), None, "obs-config-key-000002", &doc2);
+    assert_eq!(
+        (status, detail(&body)),
+        (428, "ERR_PRECONDITION_REQUIRED".to_owned())
+    );
+    unchanged("no If-Match");
+    // DENY: a stale If-Match
+    for stale in [0, 2] {
+        let (status, _, body) = config_put(
+            &h,
+            Some(&admin),
+            Some(stale),
+            "obs-config-key-000003",
+            &doc2,
+        );
+        assert_eq!(
+            (status, detail(&body)),
+            (412, "ERR_REVISION_CONFLICT".to_owned()),
+            "{stale}"
+        );
+    }
+    unchanged("stale If-Match");
+    // DENY: two If-Match headers
+    let rq = format!(
+        "PUT {} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\nif-match: \"1\"\r\nif-match: \"1\"\r\n\
+         idempotency-key: obs-config-key-000004\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{doc2}",
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        doc2.len()
+    );
+    let (status, _, body) = ask(&h, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (412, "ERR_REVISION_CONFLICT".to_owned())
+    );
+    unchanged("two If-Match");
+    let (_, _, body) = config_get(&h, Some(&admin));
+    assert_eq!(body, body1, "generation 1 is still in force");
+
+    // ALLOW: a replace under the current tag
+    let (status, head, body2) =
+        config_put(&h, Some(&admin), Some(1), "obs-config-key-000005", &doc2);
+    assert_eq!(status, 200, "{body2}");
+    assert!(head.contains("etag: \"2\"\r\n"), "{head}");
+    let records = config_records(&disk_frames(&d.0))
+        .into_iter()
+        .map(|f| {
+            nv_stx_config::observability_record::decode(&f.payload, f.payload_version)
+                .unwrap()
+                .generation
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(records, [1, 2]);
+
+    // a restart over the same journal: generation 2 from the journal
+    drop(h);
+    let h = obs_host_on(&j, 73);
+    let admin = login(&h, "admin");
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!((status, &body), (200, &body2));
+    assert!(head.contains("etag: \"2\"\r\n"), "{head}");
+    // the replay table is in memory: after a restart the old revision is stale, never applied
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), "obs-config-key-000005", &doc2);
+    assert_eq!(
+        (status, detail(&body)),
+        (412, "ERR_REVISION_CONFLICT".to_owned())
+    );
+}
+
+/// S4.22 S1 refusals: each stores nothing (the disk journal's frames are unchanged) and generation 1 stays in force.
+/// - DENY `TEL_AUDIT_SINK_UNQUALIFIED` (422) naming the sink, for an OTLP audit sink; the endpoint is never echoed.
+/// - DENY `ERR_FEATURE_PLANNED` (501) naming the first sink with `credential_ref` (S4.22 ruling Q5), on the PUT and on
+///   validate; ALLOW: the same document without the member is accepted by validate.
+/// - DENY `MGT_FIELD_INVALID` (422) for an ill-formed document; `ERR_IDEMPOTENCY_KEY_REQUIRED` with no key; 422 `query`
+///   for a target with a query; 413 above 61440 bytes.
+#[test]
+fn system_observability_config_refusals_store_nothing() {
+    let d = tmp("obs-cfg-deny");
+    let (h, admin, _, _) = obs_host(&d.0, 74);
+    let ok = sinks_doc(&[sink_json("otel", "otlp", SINK_URL, &["metrics"], "none")]);
+    let (status, _, body1) = config_put(&h, Some(&admin), None, "obs-config-deny-00001", &ok);
+    assert_eq!(status, 200, "{body1}");
+    let before = disk_frames(&d.0);
+    let unchanged = |what: &str| {
+        assert_eq!(disk_frames(&d.0), before, "{what}: journalled");
+        let (_, head, body) = config_get(&h, Some(&admin));
+        assert_eq!(body, body1, "{what}");
+        assert!(head.contains("etag: \"1\"\r\n"), "{what}: {head}");
+    };
+    // DENY: an unqualified audit sink
+    let doc = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        sink_json("otel-b", "otlp", SINK_URL, &["audit"], "none"),
+    ]);
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), "obs-config-deny-00002", &doc);
+    assert_eq!(status, 422, "{body}");
+    let (code, id, _, _) = field_error(&body);
+    assert_eq!(
+        (code.as_str(), id.as_str()),
+        ("TEL_AUDIT_SINK_UNQUALIFIED", "sinks[1]")
+    );
+    no_sink_echo(&body);
+    unchanged("unqualified");
+    // DENY: credential_ref is planned; the first such sink is named, on the PUT and on validate
+    let with_ref = |s: String| {
+        s.replacen(
+            r#""name""#,
+            r#""credential_ref":"ssm:/nottracked/sink","name""#,
+            1,
+        )
+    };
+    let doc = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        with_ref(sink_json(
+            "worm-a",
+            "worm_s3",
+            SINK_URL,
+            &["audit"],
+            "durable",
+        )),
+        with_ref(sink_json(
+            "worm-b",
+            "worm_s3",
+            SINK_URL,
+            &["audit"],
+            "durable",
+        )),
+    ]);
+    let (status, _, put) = config_put(&h, Some(&admin), Some(1), "obs-config-deny-00003", &doc);
+    let (vstatus, _, validated) = validate_rq(&h, "", &doc, Some(&admin));
+    for (status, body) in [(status, &put), (vstatus, &validated)] {
+        assert_eq!(
+            (status, detail(body)),
+            (501, "ERR_FEATURE_PLANNED".to_owned()),
+            "{body}"
+        );
+        let (code, id, pointer, _) = field_error(body);
+        assert_eq!(
+            (code.as_str(), id.as_str(), pointer.as_str()),
+            ("ERR_FEATURE_PLANNED", "sinks[1]", "/sinks/1")
+        );
+        no_sink_echo(body);
+        assert!(!body.contains("nottracked"), "no credential echo: {body}");
+    }
+    unchanged("credential_ref");
+    // ALLOW: the same sinks without the member
+    let plain = sinks_doc(&[
+        sink_json("otel", "otlp", SINK_URL, &["metrics"], "none"),
+        sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable"),
+    ]);
+    let (status, _, body) = validate_rq(&h, "", &plain, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    // DENY: an ill-formed document
+    let (status, _, body) = config_put(
+        &h,
+        Some(&admin),
+        Some(1),
+        "obs-config-deny-00004",
+        "{not json",
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned())
+    );
+    unchanged("ill-formed");
+    // DENY: no Idempotency-Key
+    let rq = format!(
+        "PUT {} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\nif-match: \"1\"\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{ok}",
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        ok.len()
+    );
+    let (status, _, body) = ask(&h, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (400, "ERR_IDEMPOTENCY_KEY_REQUIRED".to_owned())
+    );
+    unchanged("no key");
+    // DENY: a query on either route
+    let rq = format!(
+        "PUT {}?x=1 HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\nif-match: \"1\"\r\n\
+         idempotency-key: obs-config-deny-00005\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{ok}",
+        nv_stx_mgmt_api::observability::CONFIG_PATH,
+        ok.len()
+    );
+    let (status, _, body) = ask(&h, rq.as_bytes());
+    assert_eq!((status, field_error(&body).1.as_str()), (422, "query"));
+    let (status, _, body) = ask(
+        &h,
+        &with_auth(
+            "GET",
+            &format!("{}?x=1", nv_stx_mgmt_api::observability::CONFIG_PATH),
+            Some(&format!("Bearer {admin}")),
+        ),
+    );
+    assert_eq!((status, field_error(&body).1.as_str()), (422, "query"));
+    unchanged("query");
+    // DENY: above the bound, before the body is read; PRESERVE: at the bound the document's own rules answer
+    let bound = nv_stx_mgmt_api::observability::MAX_CONFIG_BYTES;
+    let big = format!("{ok}{}", " ".repeat(bound + 1 - ok.len()));
+    let (status, _, body) = config_put(&h, Some(&admin), Some(1), "obs-config-deny-00006", &big);
+    assert_eq!(status, 413, "{body}");
+    unchanged("too large");
+    let (status, _, body) = config_put(
+        &h,
+        Some(&admin),
+        Some(1),
+        "obs-config-deny-00007",
+        &big[..bound],
+    );
+    assert_eq!(status, 200, "at the bound: {body}");
+}
+
+/// S4.22 S1 at the audit share's mutation-floor (SEAM-18 INV-TEL-02): with the share at 90 % the PUT is 503
+/// `TEL_AUDIT_RESERVE_FULL` and the disk journal is unchanged (neither the record nor its audit record), while the
+/// read-only GET still answers the configuration in force. PRESERVE: the same PUT was accepted below the floor.
+#[test]
+fn system_observability_config_is_refused_at_the_mutation_floor() {
+    use crate::journal::store::{AUDIT_RECORD, Budgets, JOURNAL_BUDGET, PersistError};
+    let d = tmp("obs-cfg-floor");
+    let budgets = Budgets {
+        journal: JOURNAL_BUDGET,
+        audit: 100_000,
+        reserve: 10_000,
+    };
+    let j = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.0, *node(75).as_bytes(), budgets).unwrap(),
+    ));
+    let h = obs_host_on(&j, 75);
+    claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let doc = |planes: &[&str]| sinks_doc(&[sink_json("otel", "otlp", SINK_URL, planes, "none")]);
+    // ALLOW below the floor
+    let (status, _, body1) = config_put(
+        &h,
+        Some(&admin),
+        None,
+        "obs-config-floor-0001",
+        &doc(&["metrics"]),
+    );
+    assert_eq!(status, 200, "{body1}");
+    {
+        // harness: audit frames take the share to mutation-floor (90 % used)
+        let mut s = j.lock().unwrap();
+        let mut left = 90_000 - s.usage().audit_used;
+        while left > 0 {
+            let n = left.min(60_000);
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; usize::try_from(n).unwrap() - 32])])
+                .unwrap();
+            left -= n;
+        }
+        assert_eq!(s.usage().audit_used, 90_000, "harness: fixture usage");
+        assert!(matches!(
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; 10])]),
+            Err(PersistError::AuditReserveFull)
+        ));
+    }
+    let before = disk_frames(&d.0);
+    // DENY at the floor
+    let (status, _, body) = config_put(
+        &h,
+        Some(&admin),
+        Some(1),
+        "obs-config-floor-0002",
+        &doc(&["logs"]),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "TEL_AUDIT_RESERVE_FULL".to_owned())
+    );
+    assert_eq!(disk_frames(&d.0), before, "nothing written");
+    // read-only diagnosis keeps working
+    let (status, head, body) = config_get(&h, Some(&admin));
+    assert_eq!((status, &body), (200, &body1));
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+}
+
+/// S4.22 S1: with no observability store (it did not open) both routes answer 503 `ERR_DEPENDENCY_UNAVAILABLE`, never
+/// an empty configuration or an applied one; node.admin is still checked first.
+#[test]
+fn system_observability_config_without_a_store_is_dependency_unavailable() {
+    let d = tmp("obs-cfg-nostore");
+    let (h, admin, restricted, _) = validate_host(&d.0, 76);
+    let doc = sinks_doc(&[]);
+    for (status, _, body) in [
+        config_put(&h, Some(&admin), None, "obs-config-nostore-01", &doc),
+        config_get(&h, Some(&admin)),
+    ] {
+        assert_eq!(
+            (status, detail(&body)),
+            (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+            "{body}"
+        );
+    }
+    let (status, _, body) = config_get(&h, Some(&restricted));
+    assert_eq!((status, detail(&body)), (403, "AUZ_DENIED".to_owned()));
 }

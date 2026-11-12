@@ -187,6 +187,7 @@ pub(super) fn hello(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16
             management_ready: true,
             data_ready: false,
             roles: Vec::new(),
+            role_assignment: false,
         },
         pending_operations: Vec::new(),
         resume: None,
@@ -1180,6 +1181,11 @@ fn channel_renew_allow_retry_overlap_and_paired_denies() {
 fn channel_renew_previous_window_ends_at_old_not_after_and_protocol_violations_close() {
     rt().block_on(async {
         let b = bed("chan-renew-expiry").await;
+        // the card answers no PING while it builds and signs a renewal, or while the test moves the stored notAfter:
+        // only the renewal window and the protocol violations are under test, never R-C7's silence. At `HB_MS` the
+        // console closed the silent card after 3 x 60 ms under fsync load (RST_STREAM CANCEL, then "RESPONSE" in
+        // `call`: 47 of 64 runs, 12 November 2026). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let g = 1;
         let card = Card::new(&b.console, 0x91, g);
         let old = h2_client(&b.server_cert, card.certified(card.chain.clone()));
@@ -2029,6 +2035,12 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     let r1 = rt();
     let (card, console_id) = r1.block_on(async {
         let b = bed_at(&d, None).await;
+        // every bed of this test runs at VIEW_HB_MS: the card answers no PING while the test reads the store, waits on
+        // the PATCH or reopens the console between its frames; only the crash replay is under test, never R-C7's
+        // silence. At `HB_MS` the console closed the silent card after 3 x 60 ms under fsync load (RST_STREAM CANCEL;
+        // "PONG", "REQUEST" or "the PATCH waits for the card's answer": 12, 23 and 5 of 64 runs, 12 November 2026).
+        // R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let a = Card::new(&b.console, 0x75, 1);
         let node = a.node.to_text();
         seed(&b, &node);
@@ -2044,6 +2056,7 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     let node = card.node.to_text();
     rt().block_on(async {
         let b = bed_at(&d, Some(console_id)).await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         assert_eq!(
             snap(&b.console, &node),
             (1, names(&["observe", "dev"]), pend(&["observe"], 2)),
@@ -2086,6 +2099,7 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     let r1 = rt();
     let (card, console_id, s, first) = r1.block_on(async {
         let b = bed_at(&d, None).await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let a = Card::new(&b.console, 0x76, 1);
         let node = a.node.to_text();
         seed(&b, &node);
@@ -2111,6 +2125,7 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     assert_eq!(first.operation_key, key());
     rt().block_on(async {
         let b = bed_at(&d, Some(console_id)).await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         assert_eq!(
             snap(&b.console, &node),
             (1, names(&["observe", "dev"]), pend(&["observe"], 2)),
@@ -2217,6 +2232,7 @@ fn channel_a_node_route_call_and_a_deployment_job_run_over_the_live_session() {
             path: format!("{UPLOADS_PATH}/pu_x/chunks/0"),
             group: ActionGroup::Packages,
             operation_key: Some("ik_chan_deploy_0000000001".to_owned()),
+            expected_revision: None,
             headers: vec![(RequestHeader::ChunkSha256, "ab".repeat(32))],
             body: b"bytes".to_vec(),
         };
@@ -2503,6 +2519,111 @@ fn channel_the_session_view_carries_the_hellos_core_and_pending_operations() {
     });
 }
 
+/// WP-D3-29 t6b (SEAM-23 owner rulings RE-1, RE-5, RE-6): an admitted HELLO's role facts (key 20.3's known
+/// `DeploymentRole` names, each once in code order, and key 20.4) are stored on the device record and shown by the
+/// item and list views; a HELLO that changes nothing writes nothing (the stored `roles_as_of` stays as it was), and
+/// one that drops the source is stored. A card whose HELLO reports no role fact shows `roles: []`, `role_assignment:
+/// false` and no `roles_as_of`.
+#[test]
+fn channel_a_hellos_role_facts_are_stored_when_they_change_and_shown_in_the_device_views() {
+    use nv_stx_console_proto::hello::RoleReadiness;
+    use nv_stx_types::topology::DeploymentRole;
+
+    rt().block_on(async {
+        let b = bed("chan-role-facts").await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
+        let a = Card::new(&b.console, 0xB7, 1);
+        let node = a.node.to_text();
+        let stored = || {
+            b.console
+                .store()
+                .read(|e| e.device(&node).cloned())
+                .unwrap()
+                .unwrap()
+        };
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+
+        // no role fact: nothing stored, the views say so
+        let (_, s0, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s0 = s0.unwrap();
+        handshake(&mut s0, &hello(&a, b.console_id, 1, BINDING)).await;
+        let d = stored();
+        assert!(d.observed_roles.is_empty() && !d.role_assignment);
+        assert_eq!(d.roles_as_of_unix_ms, None);
+        let (item, entry) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(item["roles"], serde_json::json!([]), "{item}");
+        assert_eq!(item["role_assignment"], false);
+        assert!(item.get("roles_as_of").is_none(), "{item}");
+        assert_eq!(entry["roles"], item["roles"]);
+        drop(s0);
+
+        // a source and roles: stored deduplicated in code order, an unknown name left out
+        let role = |r: &str| RoleReadiness {
+            role: r.to_owned(),
+            state: 1,
+        };
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.readiness.role_assignment = true;
+        h.readiness.roles = vec![
+            role(DeploymentRole::Storage.as_str()),
+            role("future-role"),
+            role(DeploymentRole::Ingress.as_str()),
+            role(DeploymentRole::Storage.as_str()),
+        ];
+        let (_, s1, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s1 = s1.unwrap();
+        handshake(&mut s1, &h).await;
+        let d = stored();
+        assert_eq!(d.observed_roles, ["ingress", "storage"]);
+        assert!(d.role_assignment);
+        assert!(d.roles_as_of_unix_ms.is_some());
+        let (item, entry) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(
+            item["roles"],
+            serde_json::json!(["ingress", "storage"]),
+            "{item}"
+        );
+        assert_eq!(item["role_assignment"], true);
+        assert!(item["roles_as_of"].is_string(), "{item}");
+        assert_eq!(
+            (&entry["roles"], &entry["role_assignment"]),
+            (&item["roles"], &item["role_assignment"])
+        );
+        drop(s1);
+
+        // the same facts again: no write (a marker put on the stored as_of survives the HELLO)
+        let mut marked = stored();
+        marked.roles_as_of_unix_ms = Some(1);
+        let r: Result<(), crate::store::TxnError<()>> = b
+            .console
+            .store()
+            .transact(|_| Ok((vec![crate::store::Rec::Device(marked)], ())));
+        assert!(r.is_ok());
+        let (_, s2, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s2 = s2.unwrap();
+        handshake(&mut s2, &h).await;
+        assert_eq!(
+            stored().roles_as_of_unix_ms,
+            Some(1),
+            "an unchanged HELLO writes nothing"
+        );
+        drop(s2);
+
+        // the source dropped (roles still listed): stored, so jobs treat the card as one without a source
+        h.readiness.role_assignment = false;
+        let (_, s3, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s3 = s3.unwrap();
+        handshake(&mut s3, &h).await;
+        let d = stored();
+        assert!(!d.role_assignment);
+        assert_eq!(d.observed_roles, ["ingress", "storage"]);
+        assert_ne!(d.roles_as_of_unix_ms, Some(1));
+        let (item, _) = views(&b.http, b.addr, &b.token, &a.node).await;
+        assert_eq!(item["role_assignment"], false, "{item}");
+        drop(s3);
+    });
+}
+
 /// WP-D1-01 T6b: marks `node` delegated `dev` (the registry write T5b's PATCH makes once the card answers).
 fn delegate_dev(console: &Console, node: &NodeId) {
     use crate::store::{Rec, RegisteredDevice};
@@ -2630,6 +2751,12 @@ fn dev_session_start_is_refused_on_each_code_and_allowed_when_all_pass() {
     use nv_stx_types::id::{DevSessionId, PrincipalId};
     rt().block_on(async {
         let b = bed("chan-dev-start").await;
+        // the card answers no PING between its HELLO and the starts that need its live session: only the start checks
+        // are under test, never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms on a
+        // loaded builder and the start found no live session (504 CON_CHANNEL_DISCONNECTED: 103 of 200 runs on a
+        // shared 64-bed runtime, 12 November 2026; the same window as the delegation re-check's, #1979). R-C7 keeps
+        // its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x48, g);
         delegate_dev(&b.console, &card.node);
@@ -2757,6 +2884,11 @@ fn dev_session_fence_invalidates_on_an_epoch_change_and_keeps_the_session_on_the
     use nv_stx_telemetry::audit::proto::audit_details::Details;
     rt().block_on(async {
         let b = bed("chan-dev-fence").await;
+        // the card answers no PING between its HELLO and the starts and views that need its live session: only the
+        // epoch fence is under test, never R-C7's silence. At `HB_MS` the console closed the silent card after
+        // 3 x 60 ms on a loaded builder (504 CON_CHANNEL_DISCONNECTED: 45 of 200 runs on a shared 64-bed runtime,
+        // 12 November 2026; the same window as the delegation re-check's, #1979). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x49, g);
         delegate_dev(&b.console, &card.node);
@@ -2852,6 +2984,11 @@ fn set_delegation(console: &Console, node: &NodeId, actions: &[&str]) {
 fn dev_session_start_is_refused_when_the_dev_delegation_was_revoked_after_create() {
     rt().block_on(async {
         let b = bed("chan-dev-start-deleg").await;
+        // the card answers no PING between its HELLO and the second start: only the delegation re-check is under test,
+        // never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms, and on a loaded builder
+        // the ALLOW start found no live session (504 CON_CHANNEL_DISCONNECTED: train run 261; 178 of 200 runs under a
+        // 64-wide load, 12 November 2026). R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(20_000);
         let g = 3;
         let card = Card::new(&b.console, 0x4a, g);
         delegate_dev(&b.console, &card.node);
@@ -3434,6 +3571,11 @@ fn desired_state_receipts_are_signed_sent_and_settled_over_the_live_session() {
     rt().block_on(async {
         let d = scratch("chan-receipts");
         let b = bed_at(&d, None).await;
+        // the card answers no PING while the administrator's PUTs and GETs run between its frames: only the receipts
+        // are under test, never R-C7's silence. At `HB_MS` the console closed the silent card after 3 x 60 ms under
+        // fsync load (InactiveStreamId on the next PING or RESPONSE: 64 of 64 runs, 12 November 2026). R-C7 keeps its
+        // own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let ds_spki = FileKeyStore::open(d.join(crate::KEYS_DIR))
             .unwrap()
             .public_key_spki(crate::api::issuer::DESIRED_STATE_KEY)

@@ -11,6 +11,10 @@
 //! [`profile`]); local verbs ignore profiles.
 //! WP-D1-14 adds the console authority's `console devices list` (SEAM-23 §3.23; [`console`]), through a console
 //! profile or `--authority console --pin`.
+//! WP-D2-05 task 2 adds `grant create|revoke` ([`s3`]): a bucket owner's destination grant over S3 (SigV4), not the
+//! management API.
+//! S4.7 adds `s3 identity-mappings set|show|delete|list` ([`s3::identity`]): the namespace owner's SID mappings over
+//! S3 likewise.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
@@ -24,6 +28,7 @@ mod profile;
 mod recovery;
 mod remote;
 mod reprovision;
+mod s3;
 mod sys;
 
 use std::io::Write;
@@ -90,6 +95,17 @@ fn main() -> ExitCode {
                 ExitCode::from(remote::EXIT_USAGE)
             }
         };
+    }
+    // WP-D2-05 task 2: `grant create|revoke`, an S3 request to the bucket's endpoint (no management API, no profile)
+    if let Some(argv) = argv.as_deref().filter(|a| s3::is_grant(a)) {
+        return ExitCode::from(s3::cli(argv, &mut stdout, &mut stderr));
+    }
+    // S4.7: `s3 identity-mappings set|show|delete|list`, the namespace owner's SID mappings over S3 likewise
+    if let Some(argv) = argv
+        .as_deref()
+        .filter(|a| s3::identity::is_identity_mappings(a))
+    {
+        return ExitCode::from(s3::identity::cli(argv, &mut stdout, &mut stderr));
     }
     // S1.6 task 7: the profile verbs, or a remote command with its profile applied; the environment is read only here
     let env = |k: &str| std::env::var_os(k);

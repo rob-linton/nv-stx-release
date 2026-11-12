@@ -77,6 +77,9 @@ pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         desired: None,
         desired_receipt: None,
         desired_state_revision_seen: None,
+        observed_roles: Vec::new(),
+        role_assignment: false,
+        roles_as_of_unix_ms: None,
     }
 }
 
@@ -1492,6 +1495,36 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
             ]
         );
         assert_eq!(of(&theirs), vec![(1, RunState::Requested, None)]);
+        // the stop's C1 records: its own (op 1), then one run_cancel (op 9, code 72) per run it ended, 2 and 3; the
+        // explicit cancel of 1 wrote its own earlier, and the finished 4 has none
+        use nv_stx_telemetry::audit::proto::audit_details::Details;
+        let sid = nv_stx_types::id::DevSessionId::parse_text(&mine)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let ops: Vec<(u32, u32, Option<u64>)> = crate::store::tests::c1_view(e)
+            .into_iter()
+            .filter(|v| v.kind == "con.dev_session.operation")
+            .filter_map(|v| match v.event.details.and_then(|x| x.details) {
+                Some(Details::ConDevSessionOperation(d)) if d.session_id == sid => {
+                    Some((v.action, d.op, d.seq))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ops.iter().rev().take(3).rev().copied().collect::<Vec<_>>(),
+            vec![(63, 1, None), (72, 9, Some(2)), (72, 9, Some(3))],
+            "{ops:?}"
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|o| o.1 == 9)
+                .map(|o| o.2)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3)],
+            "one run_cancel record per cancelled run: {ops:?}"
+        );
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&d);

@@ -28,6 +28,7 @@ pub mod metrics_registry;
 pub mod net_registry;
 pub mod package_console;
 pub mod package_core;
+pub mod provider_nvx;
 pub mod route_registry;
 pub mod schemas;
 pub mod seam_freeze;
@@ -37,6 +38,7 @@ pub mod seams;
 pub mod secrets;
 pub mod unsafe_check;
 pub mod util;
+pub mod vendor_pins;
 pub mod vendored;
 pub mod workspace;
 
@@ -88,6 +90,14 @@ const USAGE: &str = "usage: cargo xtask <command>
         --license SPDX]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16);
                                     --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02)
+  package-provider --nvx --instance cp-023|cp-020|authn-reference --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+       --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
+                                    the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
+                                    output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
+                                    --deployment-profile must equal the build record's
+  verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
+                                    production verification (node authority, interim node ceilings, installed
+                                    host ABIs) of a signed .nvx; exit 0 admitted, 1 refused
   package-console --console DIR --out DIR --source-date-epoch N [--version V]
                                     the console management-service .deb from one generic-host x86_64 dist output,
                                     installed-bytes budget; no .nvx (SEAM-19; WP-D3-29)
@@ -148,6 +158,26 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// The `--nvx` flags of `package-core` and `package-provider` (values SEAM-19 gives no default for).
+fn nvx_opts(args: &[String], cmd: &str) -> Result<core_nvx::NvxOpts> {
+    let need =
+        |n: &str| flag(args, n).ok_or_else(|| anyhow::anyhow!("{cmd} --nvx needs {n}\n{USAGE}"));
+    let num = |n: &str| -> Result<u64> {
+        let v = need(n)?;
+        v.parse()
+            .map_err(|_| anyhow::anyhow!("{n} {v:?} is not a whole number"))
+    };
+    Ok(core_nvx::NvxOpts {
+        trust_policy: PathBuf::from(need("--trust-policy")?),
+        kernel_min: need("--kernel-min")?,
+        memory_bytes: num("--memory-bytes")?,
+        cpu_milli: num("--cpu-milli")?,
+        security_version: u32::try_from(num("--security-version")?)
+            .map_err(|_| anyhow::anyhow!("--security-version is above u32"))?,
+        license_spdx: need("--license")?,
+    })
 }
 
 /// Dispatches one command; `Ok(false)` means a gate failed.
@@ -241,24 +271,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                 anyhow::anyhow!("--source-date-epoch {epoch:?} is not a whole number of seconds")
             })?;
             let nvx = if has("--nvx") {
-                let need = |n: &str| {
-                    flag(args, n)
-                        .ok_or_else(|| anyhow::anyhow!("package-core --nvx needs {n}\n{USAGE}"))
-                };
-                let num = |n: &str| -> Result<u64> {
-                    let v = need(n)?;
-                    v.parse()
-                        .map_err(|_| anyhow::anyhow!("{n} {v:?} is not a whole number"))
-                };
-                Some(core_nvx::NvxOpts {
-                    trust_policy: PathBuf::from(need("--trust-policy")?),
-                    kernel_min: need("--kernel-min")?,
-                    memory_bytes: num("--memory-bytes")?,
-                    cpu_milli: num("--cpu-milli")?,
-                    security_version: u32::try_from(num("--security-version")?)
-                        .map_err(|_| anyhow::anyhow!("--security-version is above u32"))?,
-                    license_spdx: need("--license")?,
-                })
+                Some(nvx_opts(args, "package-core")?)
             } else {
                 None
             };
@@ -272,6 +285,42 @@ pub fn run(args: &[String]) -> Result<bool> {
                     nvx,
                 },
             )
+        }
+        Some("package-provider") => {
+            if !has("--nvx") {
+                bail!("package-provider writes only the .nvx form: pass --nvx\n{USAGE}")
+            }
+            let dir = |n: &str| flag(args, n).map(PathBuf::from);
+            let (Some(instance), Some(dist), Some(out)) =
+                (flag(args, "--instance"), dir("--dist"), dir("--out"))
+            else {
+                bail!("package-provider needs --instance, --dist and --out\n{USAGE}")
+            };
+            provider_nvx::run(
+                &root,
+                &provider_nvx::Opts {
+                    instance,
+                    dist,
+                    out,
+                    deployment_profile: flag(args, "--deployment-profile"),
+                    nvx: nvx_opts(args, "package-provider")?,
+                },
+            )
+        }
+        Some("verify-nvx") => {
+            let need = |n: &str| {
+                flag(args, n).ok_or_else(|| anyhow::anyhow!("verify-nvx needs {n}\n{USAGE}"))
+            };
+            let now = need("--now")?;
+            provider_nvx::run_verify(&provider_nvx::VerifyOpts {
+                nvx: PathBuf::from(need("--nvx")?),
+                trust_policy: PathBuf::from(need("--trust-policy")?),
+                platform: PathBuf::from(need("--platform")?),
+                now_unix_s: now
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--now {now:?} is not a whole number"))?,
+                expected_digest: flag(args, "--expected-digest"),
+            })
         }
         Some("package-console") => {
             let dir = |n: &str| flag(args, n).map(PathBuf::from);

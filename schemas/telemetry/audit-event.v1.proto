@@ -296,11 +296,23 @@ message AuditDetails {
     MgtRecoveryPolicySet mgt_recovery_policy_set = 458764;            // 0x0007000C, SEAM-17
     MgtAccountChanged mgt_account_created = 458765;                   // 0x0007000D, SEAM-17
     MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
+    MgtRecoveryResumed mgt_recovery_resumed = 458767;                 // 0x0007000F, SEAM-17
+    MgtRecoveryJournalRebuilt mgt_recovery_journal_rebuilt = 458768;  // 0x00070010, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
+    IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
+    IoObjectWithdrawn io_object_withdrawn = 131076;                   // 0x00020004, SEAM-05 (S6.23 D2-2)
+    LkWriterLockBroken lk_writer_lock_broken = 196613;                // 0x00030005, SEAM-06
     ExtInstallationChange ext_installation_activating = 524292;       // 0x00080004, SEAM-16
     ExtInstallationChange ext_installation_activated = 524293;        // 0x00080005, SEAM-16
     ExtInstallationChange ext_installation_failed = 524294;           // 0x00080006, SEAM-16
+    ExtInstallationDesired ext_installation_disabled = 524295;        // 0x00080007, SEAM-16 (S2.2 task 5b)
+    ExtInstallationDesired ext_installation_enabled = 524296;         // 0x00080008, SEAM-16 (S2.2 task 5b)
+    ExtPackageStagedRemoved ext_package_staged_removed = 524297;      // 0x00080009, SEAM-16 (S2.2 task 5c)
+    ExtInstallationRemoved ext_installation_removed = 524298;         // 0x0008000A, SEAM-16 (S2.2 task 5d-a)
+    ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
+    DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
+    DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -323,6 +335,7 @@ message AuditDetails {
     ConEnrollmentExpired con_enrollment_expired = 720929;             // 0x000B0021, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
+    TelObservabilityConfigChanged tel_observability_config_changed = 786435; // 0x000C0003, SEAM-18 (S4.22 S1)
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
 }
@@ -382,6 +395,25 @@ message MgtRecoveryPolicySet {
   bytes key_ids = 4;                            // 1..8 SHA-256 digests of 32 bytes each, in policy order
 }
 
+// mgt.recovery.resumed (WP-D1-18 slice 3): a recovery session asked the node to re-evaluate readiness and resume; never
+// key bytes, a token or a nonce.
+message MgtRecoveryResumed {
+  MgtCommon common = 1;                         // required
+  bool reconcile_requested = 2;                 // the provider ticker was asked to recompute the run set
+  string key_id = 3;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
+                                                // recovery public key
+}
+
+// mgt.recovery.journal_rebuilt (WP-D1-18 S2.18): a recovery session rebuilt a read-only host journal in place; never key
+// bytes, a token, a nonce or a file path.
+message MgtRecoveryJournalRebuilt {
+  MgtCommon common = 1;                         // required
+  uint64 truncated_bytes = 2;                   // the unacknowledged tail cut back to the last acknowledged frame
+  uint64 unacknowledged_frames = 3;             // the whole frames that tail held (none was ever acknowledged)
+  string key_id = 4;                            // 71 B: "sha256:" and the 64 lowercase hex SHA-256 of the session's
+                                                // recovery public key
+}
+
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
 message MgtAccountChanged {
   MgtCommon common = 1;                         // required
@@ -404,6 +436,29 @@ message MgtLocalOnlyRefused {
                                                 // (the route side is SEAM-17's)
   LocalOnlyTransport transport = 3;             // required
   uint32 suppressed = 4;                        // refusals from the same uid folded into this record
+}
+
+// --- SEAM-19 members (held here until SEAM-19 publishes them in its own file; the bytes do not change) ---
+
+// dep.upgrade.planned: POST /v1/system/upgrades journalled the upgrade's 0x8041 planned record (SEAM-19 §3.18.1; SEAM-17
+// §3.15), in the same batch. Identifiers and digests only.
+message DepUpgradePlanned {
+  MgtCommon common = 1;                         // required
+  bytes upgrade_id = 2;                         // 16 B, the upgrade's OperationId (op), 0x8041 key 1
+  bytes from_digest = 3;                        // 32 B, the ArtifactDigest loaded when planned (0x8041 key 3); all zero
+                                                // = unknown, the bootstrap from_digest (SEAM-19 owner ruling (a))
+  bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
+}
+
+// dep.upgrade.started: POST /v1/system/upgrades/{upgrade_id}/start, or the local verb POST /local/v1/core/update
+// (local.core.update, which plans and starts in one call), journalled the upgrade's 0x8041 started record, in the same
+// batch, before the updater request is queued.
+message DepUpgradeStarted {
+  MgtCommon common = 1;                         // required
+  bytes upgrade_id = 2;                         // 16 B, the upgrade's OperationId (op), 0x8041 key 1
+  bytes from_digest = 3;                        // 32 B, as DepUpgradePlanned.from_digest
+  bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
+  bool drain_required = 5;                      // the plan's drain is `required` (0x8041 key 9)
 }
 
 // --- SEAM-14 members (held here until SEAM-14 publishes auz-audit-details.v1.proto; the bytes do not change) ---
@@ -570,7 +625,7 @@ message ConDeviceUpdated {
 // con.job.created: an administrator created a deployment job (§3.18).
 message ConJobCreated {
   bytes job_id = 1;                             // 16 B, the DeploymentJobId (dj)
-  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade (the job's action; later actions append codes)
+  uint32 job_kind = 2;                          // 1 stage, 2 core_upgrade, 3 install, 4 update, 5 set_state (the job's action; later actions append codes)
   uint32 device_count = 3;                      // >= 1, the job's target cards
 }
 
@@ -584,7 +639,7 @@ message ConDevSessionCreated {
 message ConDevSessionOperation {
   bytes session_id = 1;                         // 16 B (ds)
   uint32 op = 2;                                // 1 stop, 2 os_action, 3 build, 4 build_cancel, 5 artifact, 6 bundle,
-                                                // 7 core_bootstrap
+                                                // 7 core_bootstrap, 8 run, 9 run_cancel
   optional uint64 seq = 3;                      // >= 1 when present, the record's seq in the session
   bytes digest = 4;                             // 0 or 32 B, the SHA-256 artifact digest the record names
 }
@@ -612,6 +667,16 @@ message ConEnrollmentExpired {
   bytes authorization_id = 1;                   // 16 B (dz)
   bytes node_id = 2;                            // 16 B
   uint32 observed_by = 3;                       // the route that observed it: 1 approve, 2 deny, 3 redeem
+}
+
+// --- SEAM-06 members ---
+
+// lk.writer_lock.broken: an administrative break of an orphaned writer lock (SEAM-06 §3.11, §3.19; the XO's ruling, 9
+// November 2026). The breaker is the envelope's actor and the bucket its target; never the key, a lock token, its
+// fingerprint or a hash of either.
+message LkWriterLockBroken {
+  string reason = 1;                            // 1-1,024 printable ASCII bytes (0x20-0x7E), the request's reason
+  uint64 expected_fencing_counter = 2;          // >= 1, the counter the break named (the record's before the break)
 }
 
 // --- SEAM-18 members ---
@@ -648,6 +713,17 @@ message TelAuditRefusalCeilingReached {
   uint64 ceiling = 1;                           // >= 1
 }
 
+// tel.observability.config_changed (S4.22 S1): the node's export-sink configuration replaced through
+// PUT /v1/system/observability/config, in the batch of its 0x80B0 record. Never a sink's name or endpoint (class S3).
+message TelObservabilityConfigChanged {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // the replaced configuration's generation; 0 when none existed
+  uint64 to_generation = 3;                     // > from_generation
+  string document_sha256 = 4;                   // 64 lowercase hex: SHA-256 of the new document's exact JSON bytes
+  uint32 sink_count = 5;                        // 0..=16
+  uint32 audit_sink_count = 6;                  // the sinks carrying the audit plane, <= sink_count
+}
+
 // --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---
 
 // io.object.published (SEAM-05 E11): the publication's T1 record. No object key or payload digest: the bucket is
@@ -671,17 +747,118 @@ message IoReplayRecordQuarantined {
   bytes internal_generation = 6;                // empty, or 16 B InternalGenerationId
 }
 
+// io.publication.superseded (SEAM-05 content; nv-stx3's rulings of 10 November 2026): an acknowledged PUT whose
+// publication the writer-lock fence refused afterwards. Its marker stays Absent and its durable OBJECT_META is not
+// withdrawn: never "deleted" or "abandoned". Envelope: S1, node-scope stream and target, no partition and no resource,
+// actor system nv-stx-storage, outcome denied with reason equal to refusal_code; nothing of the PUT but its CommitId
+// and (optionally) its RequestId (SEAM-18 INV-TEL-55).
+message IoPublicationSuperseded {
+  bytes commit_id = 1;                          // 16 B, SEAM-02 CommitId of the acknowledged PUT; required
+  string refusal_code = 2;                      // the fence refusal's SEAM-20 code name; required
+  uint32 unadmitted = 3;                        // SEAM-18 §3.7 visible loss: occurrences not admitted since the last
+}
+
+// io.object.withdrawn (S6.23 D2-2; 0x00020004, field 131076 by the SEAM-18 owner ruling of 11 November 2026): a
+// given-up one-sync PUT withdrawn by a DELETE of its key (its `Abandoned` marker, written in the transaction that
+// carries this record). No object key, as IoObjectPublished.
+message IoObjectWithdrawn {
+  bytes commit_id = 1;                          // 16 B, the withdrawn PUT's CommitId; required
+  bytes internal_generation = 2;                // 16 B, the withdrawn PUT's InternalGenerationId; required
+  bytes withdrawn_by = 3;                       // optional: absent iff a blind withdraw-only DELETE (S6.23 D2-3) made
+                                                // the withdrawal (request_id ties it to that DELETE); present, 16 B,
+                                                // the DELETE's own CommitId, never commit_id
+}
+
 // --- SEAM-16 members ---
 
 // ext.installation.activating, ext.installation.activated and ext.installation.failed (SEAM-16; SEAM-19 §3.17
 // installation activation): one shape for the three states of POST /v1/system/plugin-installations, written by
 // nv-stx-agent in the host-journal batch of the 0x8032 InstallationRecord of that state. The installation is
-// target.resource_id. No paths, no principal-supplied text.
+// target.resource_id. No paths, no principal-supplied text. ext.installation.disabled (S2.2 task 5b) is the same shape
+// for PATCH .../{installation_id} with desired_state disabled (the record's Staged state); generation is the kept one.
 message ExtInstallationChange {
   string instance = 1;                          // 1-64 B: the hosted provider instance (a SEAM-19 HOSTABLE_PROVIDERS entry, e.g. "cp-023"); [a-z][a-z0-9-]*
   bytes artifact = 2;                           // 32 B: the SEAM-19 ArtifactDigest (sha256 of the canonical manifest)
   uint64 generation = 3;                        // >= 1: the installation generation being activated (n+1)
   string code = 4;                              // failed only: the registered SEAM-20 code name that failed it; empty otherwise
+}
+
+// The desired state an installation PATCH recorded (S2.2 task 5b; INV-TEL-43): closed and append-only, 0 refused.
+enum ExtDesiredState {
+  EXT_DESIRED_STATE_UNSPECIFIED = 0;
+  EXT_DESIRED_STATE_ENABLED = 1;
+  EXT_DESIRED_STATE_DISABLED = 2;
+}
+
+// ext.installation.disabled and ext.installation.enabled (S2.2 task 5b): PATCH /v1/system/plugin-installations/{id}
+// recorded the operator's desired state, in the batch of the installation's 0x8032 record. The effective state is not
+// changed by it (it follows the provider unit). The installation is the envelope's target. No principal-supplied text.
+message ExtInstallationDesired {
+  string instance = 1;                          // 1-64 B: the hosted provider instance; [a-z][a-z0-9-]*
+  bytes artifact = 2;                           // 32 B: the SEAM-19 ArtifactDigest of the installation's release
+  uint64 generation = 3;                        // >= 1: the installation generation, kept
+  uint64 old_revision = 4;                      // >= 1: the installation's revision the If-Match named
+  uint64 new_revision = 5;                      // old_revision + 1: its revision after this record
+  ExtDesiredState desired_state = 6;            // DISABLED for ext.installation.disabled, ENABLED for .enabled
+}
+
+// Where a staged-artifact removal came from (S2.2 task 5c; the SEAM-18 actor's origin): closed and append-only, 0
+// refused.
+enum ExtRemovalOrigin {
+  EXT_REMOVAL_ORIGIN_UNSPECIFIED = 0;
+  EXT_REMOVAL_ORIGIN_LOCAL = 1;                 // a node-local session on agent.mgmt: initiator_id is its principal
+  EXT_REMOVAL_ORIGIN_CONSOLE_CHANNEL = 2;       // a console binding's delegate: initiator_id is the binding ID
+}
+
+// ext.package.staged_removed (S2.2 task 5c; nv-stx6's SEAM-16 details): DELETE
+// /v1/system/plugin-packages/staged/{artifact_digest} removed a staged artifact no installation references, in the
+// batch of its 0x8030 version-2 record. The staged package is the envelope's target (the upload that staged it). No
+// path or host file name; the package name and version are the verified manifest's, never principal-supplied text.
+message ExtPackageStagedRemoved {
+  bytes artifact_digest = 1;                    // 32 B: the SEAM-19 ArtifactDigest removed
+  uint64 size_bytes = 2;                        // the staged tree's regular-file bytes reclaimed (0 for an empty tree)
+  ExtRemovalOrigin origin = 3;                  // LOCAL or CONSOLE_CHANNEL
+  bytes initiator_id = 4;                       // 16 B, never all-zero: the principal (LOCAL) or the binding (CONSOLE_CHANNEL)
+  string package_name = 5;                      // the manifest name, ^[a-z0-9-]{1,64}$
+  string package_version = 6;                   // the manifest version, 5..128 chars
+  string publisher_key_id = 7;                  // the first admitted signer's key_id, ^[a-z0-9][a-z0-9._-]{0,63}$; empty when unsigned
+}
+
+// An installation's state, the codes of SEAM-19's 0x8032 key 5 table (S2.2 task 5d-a, nv-stx6's details): closed and
+// append-only, 0 refused.
+enum InstallStateCode {
+  INSTALL_STATE_CODE_UNSPECIFIED = 0;
+  INSTALL_STATE_CODE_ACTIVATING = 1;
+  INSTALL_STATE_CODE_ACTIVE = 2;
+  INSTALL_STATE_CODE_FAILED = 3;
+  INSTALL_STATE_CODE_REMOVED = 4;
+  INSTALL_STATE_CODE_REVOKED = 5;
+}
+
+// The ?teardown= an installation removal was asked for (S2.2 task 5d-a): closed and append-only, 0 refused.
+enum ExtTeardownMode {
+  EXT_TEARDOWN_MODE_UNSPECIFIED = 0;
+  EXT_TEARDOWN_MODE_DRAIN = 1;                  // the default
+  EXT_TEARDOWN_MODE_CANCEL = 2;
+}
+
+// ext.installation.removed (S2.2 task 5d-a; nv-stx6's SEAM-16 details): DELETE
+// /v1/system/plugin-installations/{installation_id} removed an installation that was not running, in the batch of its
+// 0x8032 version-3 record. The installation is the envelope's target. Nothing else: no instance, path or tenant data.
+message ExtInstallationRemoved {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId removed, never all-zero
+  bytes artifact_digest = 2;                    // 32 B, the SEAM-19 ArtifactDigest the installation pinned
+  InstallStateCode prior_state = 3;             // the effective state read in the removing transaction
+  ExtTeardownMode teardown = 4;                 // DRAIN or CANCEL, as asked for
+}
+
+// The installation revoke (0x0008000B): the 0x8032 `revoked` record written in the same batch holds key 7 = this floor.
+message ExtInstallationRevoked {
+  bytes installation_id = 1;                    // 16 B, the SEAM-02 InstallationId revoked, never all-zero
+  bytes artifact_digest = 2;                    // 32 B, the SEAM-19 ArtifactDigest the installation pinned
+  InstallStateCode prior_state = 3;             // the effective state read in the revoking transaction (ACTIVE)
+  uint64 revocation_floor = 4;                  // >= 1: the node-scope floor the record holds, never lowered
+  ExtTeardownMode mode = 5;                     // DRAIN or CANCEL, as asked for (recorded only: no stop path yet)
 }
 
 // --- SEAM-08 member (0.15; held here like the SEAM-17 members) ---

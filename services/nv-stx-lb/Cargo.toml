@@ -70,7 +70,8 @@ nv-stx-transport = { workspace = true, features = ["ipc-relay"] }
 nv-stx-topology = { workspace = true }
 nv-stx-metadata = { workspace = true }
 nv-stx-locks = { workspace = true }
-nv-stx-admission = { workspace = true }
+# SEAM-21 slice 1: `json` for PutBucketLimits' early parse of its change (`LimitsPatch::from_json`)
+nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
 nv-stx-billing = { workspace = true }
 nv-stx-telemetry = { workspace = true }
@@ -87,6 +88,9 @@ nv-stx-cuobject-rdma    = { workspace = true, optional = true }
 zeroize = { workspace = true }
 # Pilot goal 1: the PUT body's MD5 for SEAM-08 `FinalValidationPermit.content_md5` (OD-S3-20); [library], pure Rust
 md-5 = { workspace = true }
+# S6.27 b1: the MD5 block function on 16/8/4 lanes with run-time AVX-512/AVX2 dispatch; its unsafe lives in that
+# crate, so this one stays forbid(unsafe_code)
+nv-stx-md5x = { workspace = true }
 # WP-D0-16 P5-3a: the `nv-stx.lb-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
 # provider crate (the operator's standing order of 3 November 2026)
 serde = { workspace = true }
@@ -151,6 +155,9 @@ rcgen = { workspace = true }
 # P4b: the endpoint-certificate test's TLS client (a handshake against nv-stx-net's tls.s3 configuration in every build;
 # the lb's own rustls edge is optional and bed-only); dev edge only, [library]
 rustls = { workspace = true }
+# S6.27: the MD5 pool test pins its thread to 16 CPUs (`sched_setaffinity`, rustix `thread`), as a pinned lb runs; dev
+# edge only, the product graph keeps the features above
+rustix = { workspace = true, features = ["thread"] }
 
 [lints]
 workspace = true

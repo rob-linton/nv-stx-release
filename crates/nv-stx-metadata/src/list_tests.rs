@@ -167,6 +167,25 @@ fn hidden_heads_are_not_counted_and_the_scan_budget_resumes_after_the_last_exami
     assert!(scan.resume_start(&resume, flags).unwrap() > last);
 }
 
+/// S6.28 step 2 (the SEAM-03 co-owner's condition 1): stored rows a read walked past without offering them count toward
+/// the scan budget. One head offered, then a charge of the rest of the budget: spent, and the page's continuation
+/// resumes strictly after the charged position. A charge below the budget is not spent.
+#[test]
+fn walked_rows_charged_to_the_page_spend_its_scan_budget_and_resume_after_them() {
+    let (n, b) = (ns(2), bucket(3));
+    let scan = HeadScan::new(&n, &b).unwrap();
+    let mut pb = PageBuilder::new(&scan, b"", b"", 1_000);
+    assert_eq!(pb.offer(&raw(&n, &b, "a"), obj("e")).unwrap(), Step::Next);
+    let walked = raw(&n, &b, "m");
+    assert!(!pb.charge(SCAN_BUDGET - 2, &walked).unwrap());
+    assert!(pb.charge(1, &walked).unwrap());
+    let page = pb.finish(Some(&Step::Budget)).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    let (resume, flags) = page.resume.unwrap();
+    let start = scan.resume_start(&resume, flags).unwrap();
+    assert!(start > walked && start < raw(&n, &b, "m0"));
+}
+
 #[test]
 fn a_resume_position_outside_the_bucket_or_with_bad_flags_is_token_invalid() {
     let (n, b) = (ns(2), bucket(3));
@@ -476,4 +495,66 @@ fn parts_after_the_marker_are_paged_with_the_last_number_as_next_marker() {
     for a in [&all, &first, &next, &last, &none] {
         assert!(a.check_shape().is_ok());
     }
+}
+
+/// S4.2 (h): the size-range scan covers exactly the entries of sizes `min..=max` (both ends inclusive), in (size, key)
+/// order; `entry_of` returns the key and generation and refuses an entry outside the range; a resume moves only
+/// inside the field.
+#[test]
+fn a_size_range_scan_is_inclusive_and_ordered_by_size_then_key() {
+    use crate::authority::IndexEntryKey;
+    use crate::key::IndexValue;
+    let (s, b) = (ns(2), bucket(7));
+    let g = nv_stx_types::id::InternalGenerationId::from_bytes([0x47; 16]).unwrap();
+    let entry = |size: u64, k: &str| {
+        IndexEntryKey {
+            bucket: b,
+            field_id: crate::records::index::FIELD_SIZE,
+            value: IndexValue::U64(size),
+            key: ObjectKey::from_wire_bytes(k.as_bytes()).unwrap(),
+            generation: g,
+        }
+        .encode_in(&s)
+        .unwrap()
+    };
+    let scan = IndexScan::size_range(&s, &b, 10, 20).unwrap();
+    let r = scan.range(b"ignored/").unwrap();
+    let inside = [
+        entry(10, "a"),
+        entry(10, "b"),
+        entry(15, "a"),
+        entry(20, "z"),
+    ];
+    let outside = [entry(9, "z"), entry(21, "a"), entry(u64::MAX, "a")];
+    for k in &inside {
+        assert!(r.start <= *k && *k < r.end);
+        let (key, gen_) = scan.entry_of(k).unwrap();
+        assert_eq!(gen_, g);
+        assert!(!key.is_empty());
+    }
+    for k in &outside {
+        assert!(*k < r.start || *k >= r.end);
+        assert!(scan.entry_of(k).is_err(), "outside the range is a fault");
+    }
+    assert!(inside.windows(2).all(|w| w[0] < w[1]));
+    // u64::MAX as the upper bound still has a finite end above every entry
+    let top = IndexScan::size_range(&s, &b, 0, u64::MAX).unwrap();
+    let tr = top.range(b"").unwrap();
+    assert!(entry(u64::MAX, "zzz") < tr.end && entry(0, "a") >= tr.start);
+    // min > max is never built
+    assert!(IndexScan::size_range(&s, &b, 2, 1).is_err());
+    // a content-type entry of the same bucket is outside the size field
+    let ct = IndexScan::content_type(&s, &b, "text/plain").unwrap();
+    assert!(scan.entry_of(&ct.range(b"").unwrap().start).is_err());
+    // a resume after an entry stays in the field; one from the content-type field does not open it
+    let at = scan.resume_of(&inside[1]).unwrap();
+    assert!(scan.resume_start(&at, EXCLUSIVE).unwrap() > inside[1]);
+    let foreign = ct.resume_of(&ct.range(b"").unwrap().start).unwrap();
+    assert!(scan.resume_start(&foreign, EXCLUSIVE).is_err());
+    // the size fingerprint differs from the prefix and content-type ones, and binds both bounds
+    let f = size_search_fingerprint_input(b"p/", 10, 20);
+    assert_ne!(f, size_search_fingerprint_input(b"p/", 10, 21));
+    assert_ne!(f, size_search_fingerprint_input(b"p/", 11, 20));
+    assert_ne!(f, search_fingerprint_input(b"p/"));
+    assert_ne!(f, index_search_fingerprint_input(b"p/", "x"));
 }

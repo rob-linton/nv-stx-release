@@ -11,8 +11,8 @@
 //! An undetermined commit is `IO_COMMIT_AMBIGUOUS` with that `CommitId`; the pilot does not reconcile it (the caller
 //! answers it as an unresolved failure, never as a success).
 //!
-//! - [`create_upload`] writes MultipartUpload `Initiated`, expected absent, on an unversioned bucket only (as the
-//!   DELETE: a versioned or suspended bucket is `ERR_UNSUPPORTED`). Pinned from the kernel-minted context: the owner
+//! - [`create_upload`] writes MultipartUpload `Initiated`, expected absent (S4.6 slice 2b: a versioned or suspended
+//!   bucket needs a bound version-lifecycle provider, as a PUT does, else 501). Pinned from the kernel-minted context: the owner
 //!   (the context's principal, which is also the initiator, so `initiator` stays empty), the policy generation, and the
 //!   bucket context's pipeline generation and encryption profile (the values a publication of the same context writes
 //!   into its version); the placement generation from the Dispatch's pins. Pilot stand-ins: no writer fence (no
@@ -31,7 +31,7 @@
 //!   replacement); the g records become unreferenced staging.
 //! - [`complete_upload`] (S2) publishes the assembled object in one transaction, C1-C8 of SEAM-05 §3.17 as the
 //!   pilot runs them:
-//!   - C1: the bucket is unversioned (else `ERR_UNSUPPORTED`) and this key's upload is `Initiated`, read for update
+//!   - C1: the bucket's versioning state is decided as a PUT's (S4.6 slice 2b) and this key's upload is `Initiated`, read for update
 //!     (else the concealed miss);
 //!   - C2: the upload's pinned encryption profile and pipeline generation still equal the context's (the current
 //!     authority re-checked by the lb kernel's token at this request; the policy generation is the context's own).
@@ -72,7 +72,7 @@ use nv_stx_format::manifest::{
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MarkerPut, MetadataAuthority,
     MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    ScopePurpose, TxnOptions, Versioned,
+    OutboxEventDraft, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::multipart::{
     MAX_UPLOAD_COMPLETIONS, MultipartPart, MultipartUpload, UploadCompletion, UploadHold,
@@ -81,22 +81,24 @@ use nv_stx_metadata::records::multipart::{
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
     Checksum, ChecksumScope, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
-    PublicationMarker,
+    PolicyStripe, PublicationMarker,
 };
 use nv_stx_metadata::records::record_directory::ManifestPageBody;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
-    BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+    AuditEventId, BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 
 use super::engine::PutMetadata;
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
-    PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishRequest, StagedManifest,
-    TokioPacer, VersionBody, VersionFacts, backoff, commit_ambiguous, deadline_exceeded,
-    head_sequence, precheck, sha256, staged_manifest, version_absent, version_rows,
+    GateFacts, PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishGate,
+    PublishRequest, StagedManifest, TokioPacer, VersionBody, VersionFacts, backoff,
+    commit_ambiguous, deadline_exceeded, gate_refused, head_sequence, precheck, sha256,
+    staged_manifest, version_absent, version_rows,
 };
+use super::versioning::Supersede;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.multipart";
 
@@ -130,6 +132,14 @@ pub struct UploadRequest<'a> {
     /// (WP-D0-13 task 6) Abort: the ID of the `gc.handoff` outbox event it commits with (SEAM-02 0x0022),
     /// kernel-minted by the caller. Unused by Create.
     pub handoff_event_id: OutboxEventId,
+    /// S4.6 slice 2b: the bound version-lifecycle provider. Create asks it on the BucketRecord it read, so a versioned
+    /// bucket with no provider refuses at Create, as the Complete would. `None` serves only an unversioned bucket.
+    /// Unused by Abort.
+    pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
+    /// S4.6 Object Lock slice 2 step 2d: Create's time sample for the bucket's default retention rule, taken before
+    /// its transaction (`None`: unqualified, every build today). Create judges it as Complete will (advisory, as its
+    /// versioning decision: Complete decides again). Unused by Abort.
+    pub retention_time: Option<super::versioning::QualifiedTime>,
 }
 
 /// One part's commit: its staged candidate as a publication would carry it, and the upload and part it belongs to.
@@ -156,7 +166,8 @@ pub struct PartCommitRequest<'a> {
 /// A committed part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartOutcome {
-    /// The part generation committed: 1, or the replaced part's + 1.
+    /// The part generation committed: 1, or the replaced part's + 1; an order-ruled part's
+    /// ([`commit_part_ordered`]) is its order stamp.
     pub part_generation: u64,
     /// The commit timestamp.
     pub commit_ts: u64,
@@ -313,7 +324,9 @@ where
 ///
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record.
-/// - `ERR_UNSUPPORTED`: the bucket is not unversioned.
+/// - `ERR_FEATURE_NOT_INSTALLED`, `ERR_PROVIDER_UNAVAILABLE`, `ERR_INTERNAL`: a versioned or suspended bucket with no
+///   provider bound, with one that cannot decide, or with one declaring an attachment
+///   ([`super::versioning::publish_disposition`]).
 /// - `ERR_INTERNAL`: an upload already exists under this ID (the lb mints a fresh 128-bit one, so it is a replay or a
 ///   wiring fault, never overwritten), or `now_ns` is 0.
 /// - `IO_PUBLISH_CONFLICT`, `IO_COMMIT_AMBIGUOUS` and any other store error, as in the module doc.
@@ -360,12 +373,11 @@ pub async fn create_upload<Md: MetadataAuthority>(
         part: 0,
     };
     run(md, req.ctx, &marker, req.commit_id, site, async |txn| {
-        // as the DELETE: only an unversioned bucket (versioned multipart is out of the pilot's scope). Read in this
+        // S4.6 slice 2b: the bucket's versioning state is decided as the PUT's is (publish_disposition): a versioned
+        // bucket needs a bound, available provider, else 501 (or 503) here rather than at Complete. Read in this
         // transaction and checked on every attempt, never locked: every Create and Complete in the bucket would
-        // otherwise queue on its one BucketRecord lock, and concurrent uploads of different keys conflict and retry
-        // (#836's DELETE finding). Nothing changes a bucket's versioning today (CreateBucket writes Unversioned and no
-        // other writer exists); the versioning writer, when it comes, must fence in-flight multipart Creates and
-        // Completes itself rather than through this lock
+        // otherwise queue on its one BucketRecord lock (#836's DELETE finding). Create's decision is advisory only:
+        // Complete decides again on the state it reads, so a versioning change between them is honoured there
         let b = txn
             .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
             .await?
@@ -375,9 +387,14 @@ pub async fn create_upload<Md: MetadataAuthority>(
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
-        if b.record.versioning != Versioning::Unversioned as i32 {
-            return Err(refuse(err::ERR_UNSUPPORTED));
-        }
+        super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
+        // S4.6 Object Lock slice 2 step 2d: a default rule Complete could not apply refuses here first (advisory, as
+        // the versioning decision above; Complete's G11 is authoritative)
+        super::versioning::default_retention_gate(
+            req.versioning,
+            &b.record.provider_attachment,
+            req.retention_time,
+        )?;
         if txn
             .get_for_update::<MultipartUpload>(&upload_key)
             .await?
@@ -465,6 +482,44 @@ pub async fn commit_part<Md: MetadataAuthority>(
     md: &Md,
     req: &PartCommitRequest<'_>,
 ) -> Result<PartOutcome, NvStxError> {
+    commit_part_with(md, req, false).await.map(|(o, _)| o)
+}
+
+/// What an order-ruled part commit ([`commit_part_ordered`]) did with its part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartFate {
+    /// The part row now names this part (its `part_generation` is its order stamp).
+    Stored,
+    /// A part of this number with a later or equal order stamp is stored: only the marker committed, and this part's
+    /// records are unreferenced staging (CP-017's).
+    Superseded,
+    /// The upload is absent, another key's, or no longer `Initiated` (aborted or completed before this publication):
+    /// only the marker committed, the part is never visible, and its records are unreferenced staging (CP-017's).
+    Orphaned,
+}
+
+/// q87 MP1, one-sync UploadPart (answered before this publication): [`commit_part`] ruled by order, never by arrival.
+/// The part's `part_generation` is its order stamp `staged.committed_at_ns` (a raw TSO, `uploaded_ns`), and it
+/// replaces a stored part of its number only when that stamp is later than the stored one, so a re-uploaded part wins
+/// by its order whichever publication lands first. An answered part is never refused for what changed after its answer:
+/// an upload no longer `Initiated` makes it [`PartFate::Orphaned`], a later stored part [`PartFate::Superseded`]; both
+/// commit the marker alone, so the publication settles and is never retried.
+///
+/// # Errors
+/// As [`commit_part`], less the upload's concealed miss and the checksum-algorithm mismatch (both are
+/// [`PartFate::Orphaned`]: checked before the answer, they can only be found here after it).
+pub async fn commit_part_ordered<Md: MetadataAuthority>(
+    md: &Md,
+    req: &PartCommitRequest<'_>,
+) -> Result<(PartOutcome, PartFate), NvStxError> {
+    commit_part_with(md, req, true).await
+}
+
+async fn commit_part_with<Md: MetadataAuthority>(
+    md: &Md,
+    req: &PartCommitRequest<'_>,
+    by_order: bool,
+) -> Result<(PartOutcome, PartFate), NvStxError> {
     let staged = req.staged;
     // SEAM-05 INV-IO-19: the part is committed only for the verdict matched to this commit and length (G12), with the
     // publication's namespace, security-domain and record checks
@@ -505,6 +560,7 @@ pub async fn commit_part<Md: MetadataAuthority>(
     let key = &staged.put.key;
     let marker = marker(bucket, key, staged.put.generation, staged.commit_id);
     let mut part_generation = 0u64;
+    let mut fate = PartFate::Stored;
     let site = Site {
         op: "upload_part",
         upload: req.upload_id,
@@ -520,11 +576,26 @@ pub async fn commit_part<Md: MetadataAuthority>(
         // reader of a part reads its upload first and refuses one that is not Initiated (S3 says the same of parts in
         // flight during an Abort). A part that begins after the Abort or Complete commits is refused. A re-upload
         // locks the upload below.
-        let upload = initiated_upload(txn, &upload_key, key, UploadRead::Snapshot).await?;
+        // every attempt decides afresh (a conflict retry re-reads everything)
+        fate = PartFate::Stored;
+        part_generation = 0;
+        let upload = match initiated_upload(txn, &upload_key, key, UploadRead::Snapshot).await {
+            Ok(u) => u,
+            // q87 MP1: an answered part whose upload closed before its publication is an orphan, never a failure
+            Err(e) if by_order && e.code() == err::ERR_CONCEALED_NOT_FOUND => {
+                fate = PartFate::Orphaned;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         // a part whose checksum names another algorithm than the upload requested at Create is refused, never stored
         // under the upload (S3: the upload's checksum type is fixed at Create)
         let wanted = upload.record.checksum_alg;
         if req.checksum_alg != 0 && wanted != 0 && req.checksum_alg != wanted {
+            if by_order {
+                fate = PartFate::Orphaned;
+                return Ok(());
+            }
             return Err(refuse(s3::S3_CHECKSUM_MISMATCH));
         }
         let previous = txn.get_for_update::<MultipartPart>(&part_key).await?;
@@ -533,9 +604,36 @@ pub async fn commit_part<Md: MetadataAuthority>(
         // and is refused once the upload is no longer Initiated. Re-uploads are rare, so the common path stays
         // lock-free.
         if previous.is_some() {
-            initiated_upload(txn, &upload_key, key, UploadRead::ForUpdate).await?;
+            match initiated_upload(txn, &upload_key, key, UploadRead::ForUpdate).await {
+                Ok(_) => {}
+                Err(e) if by_order && e.code() == err::ERR_CONCEALED_NOT_FOUND => {
+                    fate = PartFate::Orphaned;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if by_order {
+            // q87 MP1: the part generation is the order stamp, and the later stamp wins whatever lands first
+            if let Some(p) = &previous {
+                if p.record.part_number != u32::from(req.part_number) {
+                    tracing::error!(
+                        request_id = %staged.ctx.request_id(),
+                        origin = ORIGIN,
+                        "io.multipart: a stored part names another part number than its key; refused"
+                    );
+                    return Err(refuse(io::IO_INTEGRITY_FAILURE));
+                }
+                if p.record.part_generation >= uploaded_ns {
+                    fate = PartFate::Superseded;
+                    part_generation = uploaded_ns;
+                    return Ok(());
+                }
+            }
         }
         let (generation, base) = match &previous {
+            Some(p) if by_order => (uploaded_ns, Some(p.revision)),
+            None if by_order => (uploaded_ns, None),
             None => (1, None),
             Some(p) => {
                 // SEAM-03 INV-MD-38: a stored part body names the part number of the key it is stored under
@@ -590,10 +688,13 @@ pub async fn commit_part<Md: MetadataAuthority>(
         Ok(())
     })
     .await?;
-    Ok(PartOutcome {
-        part_generation,
-        commit_ts,
-    })
+    Ok((
+        PartOutcome {
+            part_generation,
+            commit_ts,
+        },
+        fate,
+    ))
 }
 
 /// The smallest non-final part (MVP §8 L578; SEAM-05 §3.17 limits).
@@ -612,6 +713,87 @@ pub struct ListedPart<'a> {
     pub checksum_alg: u32,
     /// That checksum's value; empty when `checksum_alg` is 0.
     pub checksum: &'a [u8],
+}
+
+/// (S6.25; SEAM-05 E11, SEAM-18 T1) The kernel-minted IDs of a Complete's T1 `io.object.published` record: the audit
+/// event's (SEAM-02 0x00A3) and its `audit.required` outbox event's (SEAM-02 0x0022). Object-io mints nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompleteAudit {
+    pub audit_event_id: AuditEventId,
+    pub outbox_event_id: OutboxEventId,
+}
+
+/// (S6.25) What a Complete that published a version commits to its outbox ([`complete_events`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CompleteEvents<'a> {
+    pub ctx: &'a RequestContext,
+    pub bucket: BucketId,
+    pub key: &'a ObjectKey,
+    pub generation: InternalGenerationId,
+    pub commit_id: CommitId,
+    /// The publication's stamp (`committed_at_ns`, or an ordered Complete's `T_c`).
+    pub at_ns: i64,
+    pub version_seq: u64,
+    pub length: u64,
+    /// The version the Complete took out of the head (an unversioned overwrite), handed to CP-017.
+    pub superseded: Option<InternalGenerationId>,
+    pub handoff_event_id: OutboxEventId,
+    pub committed_event_id: Option<OutboxEventId>,
+    pub audit: CompleteAudit,
+}
+
+/// (S6.25) The outbox events of a Complete that published a version, in commit order: the superseded version's
+/// `gc.handoff`, the version's `object.committed` (with a consumer), and last its T1 `io.object.published` record
+/// (`audit.required`), all in the object's partition. The record is what lets the namespace's T1 reserve drain: the
+/// audit sealer seals, and so acks through the last order its read covered, only a partition read that holds an
+/// `audit.required` event, so a Complete with no record left its events counted (nv-stx2's finding (2) on #1946). One record per committed version, never per part; a Superseded
+/// or Repeated ordered Complete, an aborted or a refused one publishes no version and writes none (SEAM-18 owner's
+/// conditions, 11 November 2026).
+///
+/// # Errors
+/// `ERR_INTERNAL` when an event does not encode (a wiring fault), so no version is published without its record.
+pub fn complete_events(e: &CompleteEvents<'_>) -> Result<Vec<OutboxEventDraft>, NvStxError> {
+    let mut events = Vec::with_capacity(3);
+    if let Some(generation) = e.superseded {
+        let h = Handoff::Superseded {
+            bucket: e.bucket,
+            key: e.key.clone(),
+            generation,
+        };
+        events.push(
+            gc_handoff::draft(e.ctx, e.handoff_event_id, e.commit_id, e.at_ns, &h)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        );
+    }
+    // WP-D1-07 task 5 (SEAM-05 §3.28): the assembled version's object.committed event, only when a consumer exists
+    if let Some(event_id) = e.committed_event_id {
+        let c = super::committed_event::Committed {
+            bucket: e.bucket,
+            key: e.key.clone(),
+            generation: e.generation,
+            commit_id: e.commit_id,
+            version_seq: e.version_seq,
+            length: e.length,
+        };
+        events.push(
+            // a Complete is never the derived path (the origin marker is WP-D2-05's, set from a job)
+            super::committed_event::draft(e.ctx, event_id, e.at_ns, &c, false)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        );
+    }
+    // SEAM-18 INV-TEL-02: the version's T1 record commits with it (SEAM-05 E11); a refused event fails the Complete
+    let published = super::published_audit::Published {
+        ctx: e.ctx,
+        bucket: e.bucket,
+        key: e.key,
+        generation: e.generation,
+        commit_id: e.commit_id,
+        audit_event_id: e.audit.audit_event_id,
+        outbox_event_id: e.audit.outbox_event_id,
+        at_ns: e.at_ns,
+    };
+    events.push(super::published_audit::draft_of(&published, e.version_seq)?);
+    Ok(events)
 }
 
 /// One CompleteMultipartUpload.
@@ -643,6 +825,39 @@ pub struct CompleteRequest<'a> {
     /// (WP-D1-07 task 5) The ID of the `object.committed` outbox event the Complete commits with
     /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no consumer).
     pub committed_event_id: Option<OutboxEventId>,
+    /// (S6.25) The IDs of the T1 `io.object.published` record a published Complete commits with ([`complete_events`]).
+    pub audit: CompleteAudit,
+    /// (WP-D2-02) The metadata the assembled version stores: `None` stores none (the upload keeps no requested headers
+    /// yet); `Some` is a pre-publish gate's accepted, rechecked result.
+    pub metadata: Option<&'a PutMetadata>,
+    /// (WP-D2-02) The candidate a pre-publish gate allowed ([`complete_candidate`]): the commit publishes only that
+    /// candidate, and refuses with `IO_PUBLISH_CONFLICT` if its assembly differs (SEAM-05 INV-IO-26). `None`: no gate.
+    pub gated: Option<&'a CompleteCandidate>,
+    /// (WP-D2-03 task 4) A [`PublishGate`] run inside every attempt of the Complete's transaction, on that attempt's
+    /// BucketRecord and NsPolicy stripe 0 (read only when a gate is set), before any write: the recheck of a
+    /// pre-publish answer's generations. A refusal ends the Complete with nothing written and is never retried.
+    pub gate: Option<&'a dyn PublishGate>,
+    /// S4.6 slice 2b: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read, as
+    /// a PUT publication asks it ([`super::versioning::publish_disposition`]); `None` serves only an unversioned bucket.
+    pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
+    /// S4.6 Object Lock slice 2 step 2d: the time sample G11 judges the bucket's default retention rule with, taken
+    /// once before the transaction (`None`: unqualified, every build today).
+    pub retention_time: Option<super::versioning::QualifiedTime>,
+}
+
+/// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
+/// transaction opens (SEAM-16 INV-EXT-17): the assembled object's length and multipart ETag, and the digest of its
+/// ordered parts that a receipt binds (WP-D2-03 task 3 (b)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompleteCandidate {
+    /// The assembled object's length.
+    pub len: u64,
+    /// Its multipart ETag (`<md5 of the part MD5s>-<parts>`).
+    pub etag: Vec<u8>,
+    /// SHA-256 over the ordered part entries, each `part_manifest_id` (16) ‖ `logical_start` (u64 BE) ‖
+    /// `logical_end` (u64 BE) ‖ `part_root_sha256` (32): the assembly's identity at manifest level (the parts carry no
+    /// payload SHA-256, R19). A receipt for a Complete is bound to it, and the gated commit checks it again.
+    pub parts_digest: [u8; 32],
 }
 
 /// A committed CompleteMultipartUpload.
@@ -660,6 +875,9 @@ pub struct CompleteOutcome {
     pub logical_length: u64,
     /// The multipart ETag, `"<hex>-<N>"` with its quotes.
     pub etag: Vec<u8>,
+    /// S4.6 slice 2b: the published version's kind in an Enabled or Suspended bucket, so the answer names it
+    /// (`x-amz-version-id`); `None` in an unversioned bucket, which names no version.
+    pub public_version: Option<super::versioning::PublicVersion>,
 }
 
 /// An ETag with one surrounding pair of `"` removed (S3 clients send the ETag quoted or not).
@@ -812,12 +1030,16 @@ struct Assembly {
     entries: Vec<PartEntry>,
     total: u64,
     etag: Vec<u8>,
+    /// [`CompleteCandidate::parts_digest`].
+    parts_digest: [u8; 32],
 }
 
-/// C3-C5 inside the attempt's transaction.
+/// C3-C5 inside the attempt's transaction. `lock` reads the listed parts for update (the commit); the read-only
+/// candidate pass ([`complete_candidate`]) takes no lock.
 async fn assemble<T: GuardedTxn>(
     txn: &mut T,
     req: &CompleteRequest<'_>,
+    lock: bool,
 ) -> Result<Assembly, NvStxError> {
     let ctx = req.ctx;
     // C3: every listed part, read for update, so a concurrent re-upload of a listed part conflicts this commit
@@ -834,7 +1056,7 @@ async fn assemble<T: GuardedTxn>(
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
     // one batched locking read for the whole list, not one round trip per part (Complete was linear in the parts)
-    let stored = txn.get_many::<MultipartPart>(&keys, true).await?;
+    let stored = txn.get_many::<MultipartPart>(&keys, lock).await?;
     // SEAM-03 INV-MD-19: one answer per key, never a short list read as absent parts (#975 review L4)
     if stored.len() != keys.len() {
         return Err(refuse(err::ERR_INTERNAL));
@@ -953,11 +1175,90 @@ async fn assemble<T: GuardedTxn>(
     let etags: Vec<&[u8]> = parts.iter().map(|p| p.etag.as_slice()).collect();
     let etag =
         multipart_etag(&etags).ok_or_else(|| integrity(ctx, "a part ETag is not an MD5 ETag"))?;
+    // WP-D2-03 task 3 (b): the ordered parts' identity, the digest a Complete's receipt binds
+    let mut framed = Vec::with_capacity(entries.len() * 64);
+    for e in &entries {
+        framed.extend_from_slice(&e.part_manifest_id);
+        framed.extend_from_slice(&e.logical_start.to_be_bytes());
+        framed.extend_from_slice(&e.logical_end.to_be_bytes());
+        framed.extend_from_slice(&e.part_root_sha256);
+    }
+    let parts_digest: [u8; 32] = sha256(&framed)
+        .try_into()
+        .map_err(|_| refuse(err::ERR_INTERNAL))?;
     Ok(Assembly {
         entries,
         total,
         etag,
+        parts_digest,
     })
+}
+
+/// (WP-D2-02) The candidate a CompleteMultipartUpload would publish, read without locks in a transaction that is rolled
+/// back: the upload must be this key's and `Initiated`, and the listed parts must assemble (C3-C5). A pre-publish gate
+/// is asked about it after this returns and before [`complete_upload`] opens its commit (SEAM-16 INV-EXT-17), which
+/// then publishes only this candidate (`CompleteRequest::gated`).
+///
+/// # Errors
+/// [`complete_upload`]'s precheck, C1 upload and C3-C4 refusals, and any store error. Nothing is written.
+pub async fn complete_candidate<Md: MetadataAuthority>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+) -> Result<CompleteCandidate, NvStxError> {
+    complete_precheck(req)?;
+    let ctx = req.ctx;
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let upload_key = MultipartUploadKey {
+        bucket: req.bucket,
+        upload: req.upload_id,
+    };
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let read = async {
+        initiated_upload(&mut txn, &upload_key, req.key, UploadRead::Snapshot).await?;
+        assemble(&mut txn, req, false).await
+    }
+    .await;
+    // read only: nothing to commit, whatever the outcome
+    let _ = txn.rollback().await;
+    let a = read?;
+    Ok(CompleteCandidate {
+        len: a.total,
+        etag: a.etag,
+        parts_digest: a.parts_digest,
+    })
+}
+
+/// (WP-D2-02) A CompleteMultipartUpload through a required `object.pre-publish` gate (SEAM-16 §3.10.4 `deny` policy):
+/// the candidate is read ([`complete_candidate`]), `gate` is asked about it with no transaction open (SEAM-16
+/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26). A gate's `Err`
+/// is returned with nothing committed and the upload still `Initiated`.
+///
+/// # Errors
+/// [`complete_candidate`]'s, the gate's own, and [`complete_upload`]'s (`IO_PUBLISH_CONFLICT` when the assembly is no
+/// longer the candidate the gate allowed).
+pub async fn complete_upload_gated<Md, G>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+    gate: G,
+) -> Result<CompleteOutcome, NvStxError>
+where
+    Md: MetadataAuthority,
+    G: FnOnce(&CompleteCandidate) -> Result<PutMetadata, NvStxError>,
+{
+    let candidate = complete_candidate(md, req).await?;
+    let metadata = gate(&candidate)?;
+    complete_upload(
+        md,
+        &CompleteRequest {
+            metadata: Some(&metadata),
+            gated: Some(&candidate),
+            ..*req
+        },
+    )
+    .await
 }
 
 /// CompleteMultipartUpload: publishes the assembled object and marks the upload `Completed`, in one transaction (module
@@ -967,7 +1268,8 @@ async fn assemble<T: GuardedTxn>(
 /// - Before any transaction: `ERR_CONCEALED_NOT_FOUND` (the context names another bucket), `S3_PART_ORDER_INVALID`
 ///   (a part number outside 1..=10,000 or not strictly ascending) and `ERR_INTERNAL` (an empty list,
 ///   `committed_at_ns` not positive, placement generation 0: wiring faults).
-/// - C1: `ERR_UNSUPPORTED` for a versioned or suspended bucket; `ERR_CONCEALED_NOT_FOUND` for no bucket record, or an
+/// - C1: as Create's for a versioned or suspended bucket ([`super::versioning::publish_disposition`]);
+///   `ERR_CONCEALED_NOT_FOUND` for no bucket record, or an
 ///   upload that is absent, another key's or not `Initiated`.
 /// - C2: `ERR_UNSUPPORTED` (the pipeline generation moved), `IO_INTEGRITY_FAILURE` (another encryption profile).
 /// - C3: `S3_PART_INVALID` (a listed part is absent or its ETag differs); `IO_INTEGRITY_FAILURE` (a stored part names
@@ -999,15 +1301,16 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         generation: req.generation,
     };
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
-    let mut out: Option<(u64, u64, Vec<u8>)> = None;
+    type Out = (u64, u64, Vec<u8>, Option<super::versioning::PublicVersion>);
+    let mut out: Option<Out> = None;
     let site = Site {
         op: "complete",
         upload: req.upload_id,
         part: 0,
     };
     let commit_ts = run(md, ctx, &marker, req.commit_id, site, async |txn| {
-        // C1: as Create, only an unversioned bucket, read and checked on every attempt but never locked (the bucket's
-        // one record would serialize every Complete in it; the future versioning writer fences these itself).
+        // C1: the BucketRecord, read on every attempt but never locked (the bucket's one record would serialize every
+        // Complete in it); S4.6 slice 2b: its versioning state is decided below as a PUT publication's is.
         // WP-D0-13 task 5: Complete publishes, so it carries the namespace fence (read with the BucketRecord, one round
         // trip) and the empty writer-lock read
         let b = super::publication::fenced_bucket(
@@ -1022,9 +1325,33 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
         }
-        if b.record.versioning != Versioning::Unversioned as i32 {
-            return Err(refuse(err::ERR_UNSUPPORTED));
+        // S4.6 slice 2b (SEAM-05 destructive_gate): the bound provider decides on the state this attempt read, before
+        // any write, as for a PUT; with none, a versioned record fails closed (501). Pure (SEAM-16 INV-EXT-17)
+        let disposition =
+            super::versioning::publish_disposition(req.versioning, b.record.versioning)?;
+        // WP-D2-03 task 4 (SEAM-05 INV-IO-05): the caller's gate runs on this attempt's own reads, before any write; it
+        // reads nothing itself, and a refusal is never retried
+        if let Some(gate) = req.gate {
+            let stripe0 = txn
+                .get::<PolicyStripe>(&PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                })
+                .await?;
+            gate.admit(&GateFacts {
+                bucket: Some(&b.record),
+                policy_stripe0: stripe0.as_ref().map(|s| &s.record),
+            })
+            .map_err(gate_refused)?;
         }
+        // SEAM-05 INV-IO-32: G11 (S4.6 Object Lock slice 2 step 2d, owner ruling nv-stx-8c 7(ii)), the bucket's
+        // default rule on the field 64 this attempt read, before any write; a refusal publishes nothing and the upload
+        // stays Initiated. SEAM-06 INV-LK-22 OD-LK-07: no qualified time, no rule
+        super::versioning::default_retention_gate(
+            req.versioning,
+            &b.record.provider_attachment,
+            req.retention_time,
+        )?;
         // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort or Complete conflicts (a part
         // commit reads it without a lock; C3's locks on the listed parts are what conflict a re-upload of one)
         let upload = initiated_upload(txn, &upload_key, req.key, UploadRead::ForUpdate).await?;
@@ -1036,7 +1363,13 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if upload.record.pipeline_generation != bucket.pipeline_generation.get() {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
-        let a = assemble(txn, req).await?;
+        let a = assemble(txn, req, true).await?;
+        // SEAM-05 INV-IO-26: a gated Complete publishes only the candidate its gate allowed
+        if req.gated.is_some_and(|g| {
+            g.len != a.total || g.etag != a.etag || g.parts_digest != a.parts_digest
+        }) {
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
         // C6: the root page, and above 509 parts the level-0 pages it names
         let (page_bytes, children, page_count) = assembly_pages(req, a.total, a.entries)?;
         let root = ManifestRootRef {
@@ -1052,6 +1385,15 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // SEAM-21 INV-ADM-02: (owner ruling R7, F8) on a limited bucket the assembled length, net of the version it
+        // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
+        // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
+        super::quota::charge_in(
+            txn,
+            req.bucket,
+            super::quota::net_delta(a.total, true, current.as_ref()),
+        )
+        .await?;
         let no_metadata = PutMetadata::default();
         let facts = VersionFacts {
             ctx,
@@ -1068,8 +1410,16 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             placement_generation: req.placement_generation,
             // R19: no whole-object digest of the assembled bytes exists (each record keeps its own CRC)
             payload_sha256: Vec::new(),
-            // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none
-            metadata: &no_metadata,
+            // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none unless a
+            // pre-publish gate annotated it (WP-D2-02)
+            metadata: req.metadata.unwrap_or(&no_metadata),
+            // S4.6 slice 2b: the version kind the disposition decided, as a PUT's; a Versioned one keeps the head's
+            // null version
+            version: disposition.version,
+            prior_null: current
+                .as_ref()
+                .map(|h| h.record.null_version.clone())
+                .unwrap_or_default(),
             // q87 MP2 (H1): the parts belong to the upload, so a later retire of this version never walks them
             upload: Some(req.upload_id),
         };
@@ -1120,55 +1470,50 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         ));
         txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
         // WP-D0-13 task 6: a Complete that replaces an existing object hands the version it supersedes to CP-017, as
-        // a PUT publication does (the bucket is unversioned, checked above), in the same commit, its partition head
-        // locked last (SEAM-03 §3.12, OD-MD-06); without it the old version's records (or inline bytes) leak
-        let superseded = current
-            .as_ref()
-            .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
-            .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-            .filter(|g| *g != req.generation);
-        let mut events = Vec::new();
-        if let Some(generation) = superseded {
-            let h = Handoff::Superseded {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation,
-            };
-            events.push(
-                gc_handoff::draft(
-                    ctx,
-                    req.handoff_event_id,
-                    req.commit_id,
-                    req.committed_at_ns,
-                    &h,
-                )
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        // WP-D1-07 task 5 (SEAM-05 §3.28): the assembled version's object.committed event commits with it, as a PUT
-        // publication's does, in the same emit (the object's partition: one head read), only when a consumer exists
-        if let Some(event_id) = req.committed_event_id {
-            let c = super::committed_event::Committed {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation: req.generation,
-                commit_id: req.commit_id,
-                version_seq: set.version.version_seq,
-                length: a.total,
-            };
-            events.push(
-                super::committed_event::draft(ctx, event_id, req.committed_at_ns, &c)
-                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        if !events.is_empty() {
-            txn.emit_all(events).await?;
-        }
-        out = Some((set.version.version_seq, a.total, a.etag));
+        // a PUT publication does, in the same commit, its partition head locked last (SEAM-03 §3.12, OD-MD-06); without
+        // it the old version's records (or inline bytes) leak. S4.6 slice 2b: the disposition says which, as for a PUT:
+        // the previous current (unversioned), the previous null version only (Suspended), or none (Enabled)
+        let generation_of = |g: &[u8]| {
+            <[u8; 16]>::try_from(g)
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+                .filter(|g| *g != req.generation)
+        };
+        let superseded = match disposition.supersede {
+            Supersede::Previous => current
+                .as_ref()
+                .and_then(|h| generation_of(&h.record.current)),
+            Supersede::NullOnly => current
+                .as_ref()
+                .and_then(|h| generation_of(&h.record.null_version)),
+            Supersede::Nothing => None,
+        };
+        // S6.25: its gc.handoff, its object.committed and its T1 record, in one emit (the object's partition:
+        // one head read, locked last, SEAM-03 §3.12, OD-MD-06)
+        let events = complete_events(&CompleteEvents {
+            ctx,
+            bucket: req.bucket,
+            key: req.key,
+            generation: req.generation,
+            commit_id: req.commit_id,
+            at_ns: req.committed_at_ns,
+            version_seq: set.version.version_seq,
+            length: a.total,
+            superseded,
+            handoff_event_id: req.handoff_event_id,
+            committed_event_id: req.committed_event_id,
+            audit: req.audit,
+        })?;
+        txn.emit_all(events).await?;
+        // S4.6 slice 2b: an Enabled or Suspended bucket's answer names the version (an unversioned one's none)
+        let public =
+            (b.record.versioning != Versioning::Unversioned as i32).then_some(disposition.version);
+        out = Some((set.version.version_seq, a.total, a.etag, public));
         Ok(())
     })
     .await?;
-    let (version_seq, logical_length, etag) = out.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let (version_seq, logical_length, etag, public_version) =
+        out.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     Ok(CompleteOutcome {
         generation: req.generation,
         version_seq,
@@ -1176,7 +1521,17 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         commit_ts,
         logical_length,
         etag,
+        public_version,
     })
+}
+
+/// q87 MP2b: the SHA-256 of a pinned ASSEMBLY root page, as an ordered Complete records it (the carrier record's
+/// OBJECT_META `sha256`, checked again by the crash replay before it publishes).
+#[must_use]
+pub fn page_sha256(page: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&sha256(page));
+    out
 }
 
 /// q87 MP2: an upload's completion record.
@@ -1196,6 +1551,43 @@ fn completion_of(
     }
 }
 
+/// q87 MP2 (review M1): the recorded completion of the upload whose root page lists exactly `entries` (each part's
+/// manifest, range and root digest), if any. Storage mints a fresh `ManifestId` for every Complete, so two Completes
+/// of one list never share root bytes: the parts they name are what makes one a repeat of the other. Each completion's
+/// root page is read in `txn` and must hash to its recorded digest before its entries are compared (SEAM-04
+/// INV-PF-33); a page no longer there matches nothing.
+async fn repeat_of<'u, T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    key: &ObjectKey,
+    completions: &'u [UploadCompletion],
+    entries: &[PartEntry],
+) -> Result<Option<&'u UploadCompletion>, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    for c in completions {
+        let id = <[u8; 16]>::try_from(c.manifest_id.as_slice()).map_err(|_| bad())?;
+        let manifest = ManifestId::from_bytes(id).map_err(|_| bad())?;
+        let page_key = ManifestPageKey {
+            bucket,
+            key: key.clone(),
+            manifest,
+            page: 0,
+        };
+        let Some(page) = txn.get::<ManifestPageBody>(&page_key).await? else {
+            continue;
+        };
+        let bytes = page.record.as_bytes();
+        if sha256(bytes) != c.root_sha256 {
+            return Err(bad());
+        }
+        let root = decode_manifest_page(bytes, AuthTagPolicy::Absent).map_err(|_| bad())?;
+        if matches!(&root.entries, Entries::Part(p) if p.as_slice() == entries) {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
+
 /// q87 MP2: what a one-sync Complete's read-only assembly found, before its answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompletePlan {
@@ -1206,9 +1598,12 @@ pub enum CompletePlan {
         logical_length: u64,
         etag: Vec<u8>,
     },
-    /// The upload is `Completed` by a Complete of this very list (the same root): S3's repeated Complete, answered 200
-    /// with this ETag and never published again.
-    Repeated { etag: Vec<u8> },
+    /// The upload is `Completed` by a Complete of this very list (the same parts, [`repeat_of`]): S3's repeated
+    /// Complete, answered 200 with this ETag and the generation that completion published, never published again.
+    Repeated {
+        etag: Vec<u8>,
+        generation: InternalGenerationId,
+    },
     /// More than 509 parts: the Complete takes the two-sync path (`complete_upload`), counted.
     TooManyParts,
 }
@@ -1264,23 +1659,30 @@ pub async fn plan_complete<Md: MetadataAuthority>(
         if upload.record.pipeline_generation != bucket.pipeline_generation.get() {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
-        let a = assemble(&mut txn, req).await?;
-        let (page_bytes, children, _) = assembly_pages(req, a.total, a.entries)?;
+        let a = assemble(&mut txn, req, true).await?;
         if state == UploadState::Completed {
-            // S3's repeated Complete: the same list pins the same root (its parts' manifests and digests); another
-            // list is NoSuchUpload, never a second completion
-            let digest = sha256(&page_bytes);
-            return if upload
-                .record
-                .completions
-                .iter()
-                .any(|c| c.root_sha256 == digest)
-            {
-                Ok(CompletePlan::Repeated { etag: a.etag })
-            } else {
-                Err(refuse(err::ERR_CONCEALED_NOT_FOUND))
+            // S3's repeated Complete: the same list names the same parts (manifests, ranges and digests; review M1);
+            // another list is NoSuchUpload, never a second completion
+            let repeat = repeat_of(
+                &mut txn,
+                req.bucket,
+                req.key,
+                &upload.record.completions,
+                &a.entries,
+            )
+            .await?;
+            return match repeat {
+                Some(c) => Ok(CompletePlan::Repeated {
+                    etag: a.etag,
+                    generation: <[u8; 16]>::try_from(c.generation.as_slice())
+                        .ok()
+                        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+                        .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                }),
+                None => Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
             };
         }
+        let (page_bytes, children, _) = assembly_pages(req, a.total, a.entries)?;
         if !children.is_empty() {
             return Ok(CompletePlan::TooManyParts);
         }
@@ -1315,6 +1717,9 @@ pub struct OrderedComplete<'a> {
     pub etag: &'a [u8],
     pub handoff_event_id: OutboxEventId,
     pub committed_event_id: Option<OutboxEventId>,
+    /// (S6.25) The IDs of the T1 `io.object.published` record a published Complete commits with ([`complete_events`]):
+    /// a one-sync Complete's are the ones its carrier's audit ref names.
+    pub audit: CompleteAudit,
 }
 
 /// q87 MP2: what an ordered Complete's publication did (each commits its marker).
@@ -1363,6 +1768,30 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         generation: req.generation,
     };
     let root_sha256 = sha256(req.root_page);
+    // review M2: the pinned page is this Complete's own ASSEMBLY root (its manifest, this namespace, one level-0 page
+    // of part entries, the assembled length), never another page a caller pinned by mistake
+    let own = ctx.scope();
+    let pinned = decode_manifest_page(req.root_page, AuthTagPolicy::Absent)
+        .map_err(|_| integrity(ctx, "an acked Complete's pinned page does not decode"))?;
+    let Entries::Part(entries) = &pinned.entries else {
+        return Err(integrity(
+            ctx,
+            "an acked Complete's pinned page lists no parts",
+        ));
+    };
+    if !pinned.root
+        || !pinned.assembly
+        || pinned.page_level != 0
+        || pinned.manifest_id != *req.manifest_id.as_bytes()
+        || pinned.tenant_id != *own.tenant.as_bytes()
+        || pinned.namespace_id != *own.namespace.as_bytes()
+        || pinned.object_logical_length != req.logical_length
+    {
+        return Err(integrity(
+            ctx,
+            "an acked Complete's pinned page is not its own root",
+        ));
+    }
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
     let site = Site {
         op: "complete_ordered",
@@ -1395,11 +1824,16 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             // Complete reads its upload Initiated at its T_c, so it is earlier than the Abort's commit
             UploadState::Aborted => true,
             UploadState::Completed => {
-                if upload
-                    .record
-                    .completions
-                    .iter()
-                    .any(|c| c.root_sha256 == root_sha256)
+                // review M1: a repeat names the same parts, whatever manifest ID its own Complete minted
+                if repeat_of(
+                    txn,
+                    req.bucket,
+                    req.key,
+                    &upload.record.completions,
+                    entries,
+                )
+                .await?
+                .is_some()
                 {
                     out = (CompleteFate::Repeated, false);
                     return Ok(());
@@ -1430,13 +1864,23 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
         let mut completed = upload.record.clone();
         completed.state = UploadState::Completed as i32;
         completed.abort_ts = 0;
-        if newer {
-            out = (CompleteFate::Superseded, overrode);
-            txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
-            return Ok(());
-        }
         if completed.completions.len() >= MAX_UPLOAD_COMPLETIONS {
             return Err(integrity(ctx, "an upload is at its completion bound"));
+        }
+        if newer {
+            // nv-stx8's MP2c review MED: a superseded Complete still records its completion, so the upload is never
+            // `Completed` with an empty set (which the upload-level gate keeps whole, as a pre-MP2 upload); its version
+            // is never written, so the gate finds that completion dead and reclaims the parts no live one names
+            out = (CompleteFate::Superseded, overrode);
+            completed.completions.push(completion_of(
+                req.commit_id,
+                req.generation,
+                req.order_ns,
+                req.manifest_id,
+                root_sha256.clone(),
+            ));
+            txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
+            return Ok(());
         }
         let root = ManifestRootRef {
             manifest_id: req.manifest_id.as_bytes().to_vec(),
@@ -1464,6 +1908,10 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             metadata: &no_metadata,
             // q87 MP2 (H1): the parts belong to the upload (its completion set and holds), never to this version
             upload: Some(req.upload_id),
+            // S4.6 slice 2: as `complete_upload`, a Complete serves only an unversioned bucket (its ack checked it), so
+            // the null row
+            version: super::versioning::PublicVersion::Null,
+            prior_null: Vec::new(),
         };
         let set = version_rows(
             &facts,
@@ -1499,35 +1947,23 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
             .filter(|g| *g != req.generation);
         txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
-        let mut events = Vec::new();
-        if let Some(generation) = superseded {
-            let h = Handoff::Superseded {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation,
-            };
-            events.push(
-                gc_handoff::draft(ctx, req.handoff_event_id, req.commit_id, req.order_ns, &h)
-                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        if let Some(event_id) = req.committed_event_id {
-            let c = super::committed_event::Committed {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation: req.generation,
-                commit_id: req.commit_id,
-                version_seq: set.version.version_seq,
-                length: req.logical_length,
-            };
-            events.push(
-                super::committed_event::draft(ctx, event_id, req.order_ns, &c)
-                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        if !events.is_empty() {
-            txn.emit_all(events).await?;
-        }
+        // S6.25: as `complete_upload`'s, the T1 record last; only a Published Complete writes one (Superseded and
+        // Repeated returned above with no version)
+        let events = complete_events(&CompleteEvents {
+            ctx,
+            bucket: req.bucket,
+            key: req.key,
+            generation: req.generation,
+            commit_id: req.commit_id,
+            at_ns: req.order_ns,
+            version_seq: set.version.version_seq,
+            length: req.logical_length,
+            superseded,
+            handoff_event_id: req.handoff_event_id,
+            committed_event_id: req.committed_event_id,
+            audit: req.audit,
+        })?;
+        txn.emit_all(events).await?;
         out = (CompleteFate::Published, overrode);
         Ok(())
     })

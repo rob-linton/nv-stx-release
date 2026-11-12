@@ -49,6 +49,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
         bucket_policy_generation: 1,
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
+        provider_attachment: Vec::new(),
     };
     let key = BucketRecordKey { bucket: b.bucket }
         .encode(&object_io(ctx))
@@ -74,6 +75,22 @@ fn maintenance(ctx: &RequestContext) -> MetadataScope {
 fn put(md: &Mem, ctx: &RequestContext, g: u8) -> crate::pipeline::publication::PublishOutcome {
     let case = Case::new(g, g.wrapping_add(0x40), &[5]);
     block_on(publish(md, &case.req(ctx))).unwrap()
+}
+
+/// As [`put`], with the version-lifecycle double bound (S4.6 slice 2: with no provider, a versioned bucket's PUT is
+/// refused `ERR_FEATURE_NOT_INSTALLED`).
+fn put_versioned(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+) -> crate::pipeline::publication::PublishOutcome {
+    let p = crate::pipeline::versioning::tests::Aws { attachment: false };
+    let case = Case::new(g, g.wrapping_add(0x40), &[5]);
+    let req = crate::pipeline::publication::PublishRequest {
+        versioning: Some(&p),
+        ..case.req(ctx)
+    };
+    block_on(publish(md, &req)).unwrap()
 }
 
 /// D37 K2: `r`'s directory entry in the group of the tests' object (`KEY` in the test bucket), where `publish` writes
@@ -280,8 +297,8 @@ fn retire_flips_only_the_superseded_versions_records() {
     // a versioned bucket keeps every version readable by its versionId
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
-    put(&md2, &ctx, 0x41);
-    put(&md2, &ctx, 0x42);
+    put_versioned(&md2, &ctx, 0x41);
+    put_versioned(&md2, &ctx, 0x42);
     assert_eq!(
         block_on(retire(
             &md2,
@@ -317,7 +334,12 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             generation: generation(0x44),
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
+            withdraw: &[],
+            withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1118,7 +1140,12 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             generation: generation(0x44),
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
+            withdraw: &[],
+            withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1421,7 +1448,12 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             generation: generation(0x54),
             commit_id: CommitId::from_bytes([0xD4; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
+            withdraw: &[],
+            withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1550,7 +1582,12 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             generation: generation(0x52),
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
+            withdraw: &[],
+            withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1572,8 +1609,8 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
     // a versioned bucket's overwrite keeps the old version readable: no handoff
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
-    put(&md2, &ctx, 0x51);
-    put(&md2, &ctx, 0x52);
+    put_versioned(&md2, &ctx, 0x51);
+    put_versioned(&md2, &ctx, 0x52);
     assert!(handoffs(&md2, &ctx).is_empty());
 }
 
@@ -1600,7 +1637,12 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             generation: generation(0x62),
             commit_id: CommitId::from_bytes([0xD2; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
+            withdraw: &[],
+            withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1628,6 +1670,28 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
     .unwrap();
     // two audit events, the Superseded handoff and the Deleted handoff
     assert_eq!((c.events, c.retired_rows, c.stopped), (4, 2, false));
+    // outbox byte budget (PR-1): the cursor copies the running byte count of the last event it passed (an audit
+    // event, not a handoff), which is the head's whole count, since it passed every event
+    let cursor = read::<OutboxConsumer>(
+        &md,
+        &ctx,
+        &OutboxConsumerKey {
+            consumer_id: crate::pipeline::reclaim::RECLAIM_CONSUMER.into(),
+            partition: p,
+        },
+    )
+    .unwrap()
+    .record;
+    let head = read::<nv_stx_metadata::records::outbox::OutboxPartitionHead>(
+        &md,
+        &ctx,
+        &nv_stx_metadata::authority::OutboxPartitionHeadKey { partition: p },
+    )
+    .unwrap()
+    .record;
+    assert!(cursor.mandatory);
+    assert!(head.bytes_emitted.is_some());
+    assert_eq!(cursor.bytes_acked, head.bytes_emitted);
     assert_eq!(state(&md, &ctx, record_of(0x61)), ProtectionState::Retiring);
     assert_eq!(state(&md, &ctx, record_of(0x62)), ProtectionState::Retiring);
     let again = block_on(consume_handoffs(
@@ -1645,8 +1709,8 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
     // a versioned bucket's overwrite writes no handoff: nothing retires, the audit events are passed
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
-    put(&md2, &ctx, 0x61);
-    put(&md2, &ctx, 0x62);
+    put_versioned(&md2, &ctx, 0x61);
+    put_versioned(&md2, &ctx, 0x62);
     let c = block_on(consume_handoffs(
         &md2,
         &scope,
@@ -1700,6 +1764,67 @@ fn a_complete_over_an_object_retires_the_version_it_replaces() {
     );
 }
 
+/// Rewrites generation `g`'s version row with `field64` (a direct row write, as no unversioned path writes lock state).
+fn set_field64(md: &Mem, ctx: &RequestContext, g: u8, field64: Vec<u8>) {
+    let k = ObjectVersionKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(g),
+    };
+    let mut v = read::<ObjectVersion>(md, ctx, &k).unwrap();
+    v.record.provider_attachment = field64;
+    let encoded = k.encode(&object_io(ctx)).unwrap();
+    let mut body = Vec::new();
+    v.record.encode_body(&mut body).unwrap();
+    md.0.lock()
+        .unwrap()
+        .rows
+        .insert(encoded, (body, v.revision + 1));
+}
+
+/// S4.6 Object Lock slice 1, CP-017's backstop of SEAM-03 R5 condition 3 (nv-stx's SEAM-05 shape). DENY: a superseded
+/// version whose row still carries lock state (field 64) retires nothing, and its row and record stay. ALLOW: the same
+/// version without field 64 retires, as before.
+#[test]
+fn a_superseded_version_with_lock_state_is_never_retired() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x41);
+    assert_eq!(put(&md, &ctx, 0x42).superseded, Some(generation(0x41)));
+    set_field64(
+        &md,
+        &ctx,
+        0x41,
+        crate::pipeline::versioning::tests::held_field64(),
+    );
+    let scope = maintenance(&ctx);
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x41, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 0, "lock state present: still reachable");
+    assert_eq!(
+        state(&md, &ctx, record_of(0x41)),
+        ProtectionState::Protected
+    );
+    set_field64(&md, &ctx, 0x41, Vec::new());
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x41, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(state(&md, &ctx, record_of(0x41)), ProtectionState::Retiring);
+}
+
 /// q87 MP2a DENY (design v2 H1; the MP2a review's HIGH): acked Completes A and B of one upload share part 2, and a
 /// PUT P is ordered between them (A 100 < P 150 < B 200), published A, P, B. P hands A off; A is linked to its upload
 /// (ObjectVersion field 23), so retire walks none of A's parts and B, the head, keeps every record it names. A DELETE
@@ -1709,7 +1834,7 @@ fn a_complete_over_an_object_retires_the_version_it_replaces() {
 fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     use crate::pipeline::gc_handoff::{Handoff, partition};
     use crate::pipeline::multipart::tests::{
-        E1, E2, T0, head_current, ordered, plan, two_parts, upload_id,
+        E1, E2, T0, head_current, ordered, plan, plan_as, two_parts, upload_id,
     };
     use crate::pipeline::publication::tests::handoffs;
     use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
@@ -1717,7 +1842,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     let md = Mem::default();
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let second = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let second = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
     let case = Case::new(0x43, 0x83, &[5]);
     let mut p = case.req(&ctx);
@@ -1758,7 +1883,12 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             generation: InternalGenerationId::from_bytes([0xD2 ^ 0x0F; 16]).unwrap(),
             commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: T0 + 300,
+            withdraw: &[],
+            withdraw_ids: &[],
+            marker_generation: None,
+            versioning: None,
         },
     ))
     .unwrap();
@@ -1773,4 +1903,208 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
     // q87 MP2c: with no live completion and no hold, the gate run by the CompletionRemoved handoff retires the rest
     consume(&md);
     assert_eq!(state(&md, &ctx, record_of(0x22)), ProtectionState::Retiring);
+}
+
+/// q87 MP2c over S4.6 3c (design v2 H1): a DELETE naming a Complete's version (`?versionId=null`; a Complete is only
+/// ever a bucket's null version, multipart being refused while versioned) removes a version that owns no record, so it
+/// hands off its upload (`CompletionRemoved`), as a key DELETE of it does, never its root (`Deleted`). With no live
+/// completion left, consuming that handoff runs the upload-level gate, which retires the upload's parts.
+#[test]
+fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
+    use crate::pipeline::gc_handoff::{Handoff, partition};
+    use crate::pipeline::multipart::tests::{
+        E1, T0, head_current, ordered, plan, two_parts, upload_id,
+    };
+    use crate::pipeline::publication::tests::{context_naming, handoffs};
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    // part 2 is uploaded but never listed: only the upload-level gate retires it
+    let first = plan(&md, &ctx, &[(1, E1)]).unwrap();
+    ordered(&md, &ctx, &first, 0xD1, 100).unwrap();
+    let completed = [0xD1 ^ 0x0F; 16];
+    assert_eq!(head_current(&md, &ctx), completed.to_vec());
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let named = context_naming(nv_stx_types::PublicVersionSelector::Null);
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &named,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: InternalGenerationId::from_bytes(completed).unwrap(),
+            commit_id: CommitId::from_bytes([0xD3; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap(),
+            now_ns: T0 + 300,
+            removed_event_id: None,
+            marker_generation: None,
+            versioning: None,
+            withdraw: &[],
+            withdraw_ids: &[],
+        },
+    ))
+    .unwrap();
+    let (_, _, last) = handoffs(&md, &ctx)
+        .into_iter()
+        .max_by_key(|(_, o, _)| *o)
+        .unwrap();
+    let upload_handoff =
+        matches!(&last, Handoff::CompletionRemoved { upload, .. } if *upload == upload_id());
+    block_on(consume_handoffs(
+        &md,
+        &maintenance(&ctx),
+        partition(bucket_ctx().bucket, &key),
+        bucket_ctx().bucket,
+        &LiveLeases::default(),
+        u64::MAX,
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            upload_handoff,
+            state(&md, &ctx, record_of(0x21)),
+            state(&md, &ctx, record_of(0x22)),
+        ),
+        (true, ProtectionState::Retiring, ProtectionState::Retiring),
+        "handoff {last:?}"
+    );
+}
+
+/// S4.12 M3: names `record` (a data member, its row already published) as member 0 of a k = 1, m = 1 stripe `stripe`
+/// whose descriptor lists `data` as its data member and `parity` as its parity member, and writes the parity's
+/// directory entry (a copy of `record`'s, member 1) and the descriptor row, as an erasure-coded publication would.
+#[cfg(feature = "ec-provisional")]
+fn stamp_stripe(
+    md: &Mem,
+    ctx: &RequestContext,
+    record: RecordId,
+    stripe: [u8; 16],
+    data: RecordId,
+    parity: RecordId,
+) {
+    use nv_stx_format::stripe::{
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
+        StripeFragment, StripeMember, encode_stripe_descriptor,
+    };
+    use nv_stx_metadata::authority::StripeDescriptorKey;
+    use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
+    let mut entry = row(md, ctx, record);
+    entry.stripe = Some(StripeRef {
+        stripe_id: stripe.to_vec(),
+        member_index: 0,
+    });
+    raw_put(md, ctx, &dir_key(record), &entry);
+    let parity_entry = RecordDirectoryEntry {
+        record_id: parity.as_bytes().to_vec(),
+        stripe: Some(StripeRef {
+            stripe_id: stripe.to_vec(),
+            member_index: 1,
+        }),
+        ..entry
+    };
+    raw_put(md, ctx, &dir_key(parity), &parity_entry);
+    let member = |r: RecordId, i: u8| StripeMember {
+        record_id: *r.as_bytes(),
+        group_offset: u64::from(i) * 5,
+        span: 5,
+    };
+    let descriptor = encode_stripe_descriptor(&StripeDescriptorV1 {
+        k: 1,
+        m: 1,
+        coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+        coding_matrix_version: CODING_MATRIX_VERSION_1,
+        stripe_id: stripe,
+        tenant_id: [1; 16],
+        namespace_id: [2; 16],
+        security_domain_id: [15; 16],
+        stripe_generation: 1,
+        topology_generation: 1,
+        stripe_data_length: 5,
+        fragment_length: 5,
+        members: vec![member(data, 0), member(parity, 1)],
+        fragments: vec![
+            StripeFragment {
+                fragment_index: 0,
+                fragment_crc32c: 7,
+            },
+            StripeFragment {
+                fragment_index: 1,
+                fragment_crc32c: 7,
+            },
+        ],
+        group_sha256: [9; 32],
+    })
+    .unwrap();
+    raw_put(
+        md,
+        ctx,
+        &StripeDescriptorKey {
+            stripe: nv_stx_types::id::EcGroupId::from_bytes(stripe).unwrap(),
+        },
+        &StripeDescriptorBody::new(descriptor).unwrap(),
+    );
+}
+
+/// S4.12 M3 (cargo feature `ec-provisional`): an erasure-coded version's parity records, which no manifest names, retire
+/// with it. ALLOW: version 0x41's record is the data member of its stripe, so retiring 0x41 flips its record and the
+/// stripe's parity record (2 rows). DENY: version 0x42's record names a stripe whose descriptor lists another record
+/// (0x41's) as its data member: the version does not own that stripe, so retiring 0x42 flips its own record only and
+/// the parity stays `Protected`. PRESERVE: the current version 0x43's record stays `Protected`.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    for g in [0x41, 0x42, 0x43] {
+        put(&md, &ctx, g);
+    }
+    let (owned, foreign) = (
+        RecordId::from_bytes([0xD1; 16]).unwrap(),
+        RecordId::from_bytes([0xD2; 16]).unwrap(),
+    );
+    stamp_stripe(
+        &md,
+        &ctx,
+        record_of(0x41),
+        [0xEA; 16],
+        record_of(0x41),
+        owned,
+    );
+    stamp_stripe(
+        &md,
+        &ctx,
+        record_of(0x42),
+        [0xEB; 16],
+        record_of(0x41),
+        foreign,
+    );
+    let scope = maintenance(&ctx);
+    let retire_g = |g| {
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(g, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(retire_g(0x41), 2, "0x41's record and its stripe's parity");
+    assert_eq!(state(&md, &ctx, record_of(0x41)), ProtectionState::Retiring);
+    assert_eq!(state(&md, &ctx, owned), ProtectionState::Retiring);
+    assert_eq!(retire_g(0x42), 1, "0x42's own record only");
+    assert_eq!(state(&md, &ctx, record_of(0x42)), ProtectionState::Retiring);
+    assert_eq!(
+        state(&md, &ctx, foreign),
+        ProtectionState::Protected,
+        "a stripe the version does not own keeps its parity"
+    );
+    assert_eq!(
+        state(&md, &ctx, record_of(0x43)),
+        ProtectionState::Protected
+    );
 }

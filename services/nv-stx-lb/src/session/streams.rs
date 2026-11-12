@@ -245,6 +245,10 @@ enum Command {
         stream: u64,
         body: Zeroizing<Vec<u8>>,
     },
+    /// An abandoned stream's drain gave up waiting for storage to end it ([`Stream::abandon_within`]): storage serves
+    /// one exec per session and refuses every other request while that stream is open, so the session is retired (its
+    /// task ends as lost) rather than kept for requests it would refuse.
+    Retire,
 }
 
 /// One EVENT body of the lb's, in a class its caller picks by type, never inferred from the bytes (SEAM-08
@@ -574,6 +578,24 @@ impl Stream {
         cancel: Zeroizing<Vec<u8>>,
         on_end: impl FnOnce() + Send + 'static,
     ) {
+        self.abandon_within(cancel, None, on_end);
+    }
+
+    /// Whether storage's half of this stream has ended and every frame of it was taken: nothing more comes on it.
+    pub(crate) fn is_ended(&self) -> bool {
+        self.frames.is_closed() && self.frames.is_empty()
+    }
+
+    /// [`Self::abandon_then`] with the drain bounded: when `idle` passes with no frame from storage on this stream (it
+    /// hung, its terminal frame never coming), the session is retired ([`Command::Retire`]: its task ends as lost, so
+    /// `main` marks its place lost and re-establishes it) and `on_end` is dropped uncalled, so whatever it holds is
+    /// released, never kept for good by a stream storage does not end. `None`: unbounded, as `abandon_then`.
+    pub(crate) fn abandon_within(
+        &mut self,
+        cancel: Zeroizing<Vec<u8>>,
+        idle: Option<Duration>,
+        on_end: impl FnOnce() + Send + 'static,
+    ) {
         let stream = self.id;
         let commands = self.commands.clone();
         let owed = core::mem::take(&mut self.owed);
@@ -603,7 +625,26 @@ impl Stream {
                 return;
             }
             // SEAM-08 INV-RPC-16: the drained events' credits go back, so storage can reach its terminal frame
-            while let Some(Item::Frame(f)) = frames.recv().await {
+            loop {
+                let next = match idle {
+                    None => frames.recv().await,
+                    Some(idle) => match tokio::time::timeout(idle, frames.recv()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            tracing::warn!(
+                                stream,
+                                idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+                                "lb: storage did not end an abandoned exec stream within its bound; the session is retired"
+                            );
+                            // the retirement is queued ahead of anything a waiter for `on_end`'s release sends next
+                            let _ = commands.send(Command::Retire).await;
+                            return;
+                        }
+                    },
+                };
+                let Some(Item::Frame(f)) = next else {
+                    return;
+                };
                 match f {
                     Inbound::Event { end: false, .. } => {
                         if commands.send(credit(1)).await.is_err() {
@@ -824,6 +865,9 @@ async fn command(
             Ok(())
         }
         Command::Abandon { stream, body } => cancel(conn, stream, &body).await,
+        Command::Retire => Err(SessionError::Local(
+            "storage did not end an abandoned exec stream: the session is retired",
+        )),
     }
 }
 

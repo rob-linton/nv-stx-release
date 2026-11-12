@@ -459,13 +459,16 @@ fn policy_actions_are_decided_by_ownership_alone() {
 
 /// WP-D2-05 task 2 (the XO's ruling (A): owner-only). DENY: a member granted `nvstx:*`, or the exact action, on every
 /// key of the bucket still cannot create or revoke a destination grant. ALLOW: the bucket owner can, under the same
-/// document and under a deny-everything document.
+/// document and under a deny-everything document. SEAM-21 slice 1 (the XO's ruling D2: owner-only): the bucket-limits
+/// read and write likewise.
 #[test]
 fn destination_grant_writes_are_the_bucket_owners_even_under_a_policy() {
     let bucket_t = || AuthzTarget::Bucket(bucket());
     for a in [
         "nvstx:CreateDestinationGrant",
         "nvstx:RevokeDestinationGrant",
+        "nvstx:GetBucketLimits",
+        "nvstx:PutBucketLimits",
     ] {
         let plane = doc(&grant(
             "allow",
@@ -503,4 +506,65 @@ fn destination_grant_writes_are_the_bucket_owners_even_under_a_policy() {
             "{a}"
         );
     }
+}
+
+#[test]
+fn a_tagging_grant_never_authorizes_a_legal_hold() {
+    // S4.6 Object Lock slice 1 (the SEAM-14 owner's condition 4): the hold is its own action, never implied by tagging
+    let tagging = doc(&grant(
+        "allow",
+        &pr(READER),
+        r#""s3:PutObjectTagging""#,
+        r#"{"prefix":"reports/"}"#,
+    ));
+    assert_eq!(
+        effect(
+            READER,
+            "s3:PutObjectTagging",
+            object("reports/x"),
+            Some(&tagging)
+        ),
+        DecisionEffect::Allow
+    );
+    for a in ["s3:PutObjectLegalHold", "s3:GetObjectLegalHold"] {
+        assert!(
+            matches!(
+                effect(READER, a, object("reports/x"), Some(&tagging)),
+                DecisionEffect::Deny(_)
+            ),
+            "{a}"
+        );
+    }
+    // ALLOW: the owner holds both, and a grant naming the hold action authorizes exactly it
+    for a in ["s3:PutObjectLegalHold", "s3:GetObjectLegalHold"] {
+        assert_eq!(
+            effect(OWNER, a, object("a"), None),
+            DecisionEffect::Allow,
+            "{a}"
+        );
+    }
+    let hold = doc(&grant(
+        "allow",
+        &pr(READER),
+        r#""s3:PutObjectLegalHold""#,
+        r#"{"prefix":"reports/"}"#,
+    ));
+    assert_eq!(
+        effect(
+            READER,
+            "s3:PutObjectLegalHold",
+            object("reports/x"),
+            Some(&hold)
+        ),
+        DecisionEffect::Allow
+    );
+    assert!(matches!(
+        effect(
+            READER,
+            "s3:PutObjectTagging",
+            object("reports/x"),
+            Some(&hold)
+        ),
+        DecisionEffect::Deny(_)
+    ));
 }

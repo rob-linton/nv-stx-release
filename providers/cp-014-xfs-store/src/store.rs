@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, PfError, ReadRequest, Representation, ScannedRecord,
+    EncodedRecord, EncodedStore, GatherBatch, PfError, ReadRequest, Representation, ScannedRecord,
     ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
 };
 use nv_stx_errors::{NvStxError, pf};
@@ -42,10 +42,31 @@ use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{NodeId, RecordId, StagingLeaseId};
 use nv_stx_types::repr;
 
+use crate::data_io::{DataIo, DataIoStats, PoolIo, ReadMode};
 use crate::lane::{
-    Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader, allocation_dir,
-    open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
+    GatherRecord, Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader,
+    allocation_dir, open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
 };
+
+/// One lane group's records in the form the batch came in (S6.27: a payload in parts stays in parts).
+enum LaneWrites<'a> {
+    Flat(Vec<RecordWrite<'a>>),
+    Gathered(Vec<GatherRecord<'a>>),
+}
+
+impl LaneWrites<'_> {
+    fn write(
+        &mut self,
+        lane: &mut Lane,
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<u64, NvStxError> {
+        match self {
+            Self::Flat(w) => lane.write(w, reg, out),
+            Self::Gathered(w) => lane.write_gathered(w, reg, out),
+        }
+    }
+}
 use crate::zero_ahead::WriteLoad;
 
 /// Fresh segment IDs from the kernel's OS CSPRNG (INV-PF-34). Never content-derived.
@@ -116,8 +137,24 @@ pub const MAX_SMALL_RECORD_LANES: u8 = 8;
 
 /// D36 (XO ruling, 7 Nov 2026; booking #46: +7 % obj/s and −33 % p99 over 2 lanes at 64 KiB PUT c32 on EC2 gp3): the
 /// lanes per key a pool opened by [`crate::lifecycle::XfsLifecycle`] fans small-record batches over, unless configured.
-/// `XfsStore::new` alone keeps 1.
+/// `XfsStore::new` alone keeps 1. Re-measured 10 Nov 2026 (x86 bench, ext4 on EBS, 64 KiB one-sync PUT c32): 1 lane
+/// 2,041 obj/s, 4 lanes 3,309 (p99 24 ms), 8 lanes 3,236 (p99 56 ms), 16 lanes 3,255 (p99 90 ms): 4 stays.
 pub const DEFAULT_SMALL_RECORD_LANES: u8 = 4;
+
+/// The lane count a pool opened by [`crate::lifecycle::XfsLifecycle`] takes when none is configured, from the pool's
+/// `POOL.desc` `media_class` (§3.10; discovery's class for the device):
+/// - NVMe and SSD: [`DEFAULT_SMALL_RECORD_LANES`], the measured default (parallel device queues).
+/// - HDD and eMMC: 1 lane, group commit as the only batching. A design choice, not a measurement (no bed has these
+///   media): parallel appends on a single-queue device turn sequential writes into seeks.
+///
+/// Every lane keeps SEAM-04 INV-PF-11: a receipt only after its own lane's covering `fdatasync`.
+#[must_use]
+pub fn default_small_record_lanes(media: MediaClass) -> u8 {
+    match media {
+        MediaClass::Nvme | MediaClass::Ssd => DEFAULT_SMALL_RECORD_LANES,
+        MediaClass::Hdd | MediaClass::Emmc => 1,
+    }
+}
 
 /// (0.14) A segment this store opened for a stream: the only segments `release_stream` may reclaim.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +167,8 @@ struct StreamSegment {
 
 /// CP-014's node-local `EncodedStore` (§3.21a) over one verified pool root.
 pub struct XfsStore {
-    root: OwnedFd,
+    /// Shared with the segment readers of the `direct` read mode, which open their `O_DIRECT` descriptor beneath it.
+    root: Arc<OwnedFd>,
     cfg: XfsStoreConfig,
     ids: Arc<dyn SegmentIdSource>,
     reg: Arc<dyn ReprRegistry + Send + Sync>,
@@ -143,10 +181,16 @@ pub struct XfsStore {
     /// Round-robin over those lanes, one turn counter per key (its slot-0 form): a store-wide counter would let keys
     /// that alternate pin each key to one slot.
     next_slot: Mutex<HashMap<LaneKey, u8>>,
+    /// Segment recycling ([`crate::recycle`]): a dead segment goes to its allocation's free list and a new segment
+    /// takes a free file of its allocation and security domain. Off for [`XfsStore::new`]; [`crate::lifecycle`] turns
+    /// it on.
+    recycle_segments: bool,
     /// Zero-ahead's view of this pool's write load: every lane reads it, every lane write and its sync enters it
     /// ([`crate::zero_ahead::wants_zeros`]: a batch over `SMALL_BATCH_BYTES` zeros ahead only while writes run one at
     /// a time, so a bandwidth-bound device never writes each byte twice).
     load: Arc<WriteLoad>,
+    /// S6.29: the pool's data-file I/O ([`XfsStore::with_data_io`]; buffered, no write advice, by default).
+    io: Arc<PoolIo>,
     /// Option (A), S6.20 E5: `(allocation, segment)` of every lane this store closed (rolled over, dropped after a
     /// failure, or a released stream's), in close order, until [`XfsStore::take_retired`]. Nothing appends to them
     /// again, so once every PUT answered before their close has settled they can join the replay floor.
@@ -249,8 +293,9 @@ impl XfsStore {
         reg: Arc<dyn ReprRegistry + Send + Sync>,
     ) -> Self {
         let next_generation = AtomicU64::new(cfg.first_segment_generation);
+        let io = Arc::new(PoolIo::new(DataIo::default(), cfg.pool_id));
         Self {
-            root,
+            root: Arc::new(root),
             cfg,
             ids,
             reg,
@@ -258,8 +303,10 @@ impl XfsStore {
             lanes: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             small_record_lanes: 1,
+            recycle_segments: false,
             next_slot: Mutex::new(HashMap::new()),
             load: Arc::new(WriteLoad::default()),
+            io,
             #[cfg(feature = "object-meta")]
             retired: Mutex::new(Vec::new()),
             #[cfg(feature = "object-meta")]
@@ -277,8 +324,63 @@ impl XfsStore {
         self
     }
 
+    /// S6.29: the pool's data-file I/O ([`crate::data_io`]): its read mode, the threshold from which a read takes it,
+    /// whether a synced batch is advised `DONTNEED`, and (S6.27 c)) whether large records are written `O_DIRECT`. The
+    /// default is today's buffered I/O.
+    #[must_use]
+    pub fn with_data_io(mut self, io: DataIo) -> Self {
+        self.io = Arc::new(PoolIo::new(io, self.cfg.pool_id));
+        self
+    }
+
+    /// The pool's data-file I/O ([`XfsStore::with_data_io`]).
+    #[must_use]
+    pub fn data_io(&self) -> DataIo {
+        self.io.cfg
+    }
+
+    /// What the pool's data I/O did (tests and evidence).
+    #[must_use]
+    pub fn data_io_stats(&self) -> DataIoStats {
+        self.io.stats()
+    }
+
+    /// Test hook (S6.29): the pool's next `O_DIRECT` open is refused as a filesystem without direct I/O refuses it
+    /// (`EINVAL`), so the latch and its buffered fallback are tested on any filesystem. Production never calls it.
+    #[doc(hidden)]
+    pub fn refuse_direct_io_for_tests(&self) {
+        self.io.inject_refusal();
+    }
+
+    /// Test hook (S6.27 c)): the pool's next `O_DIRECT` record write is refused as a filesystem without direct writes
+    /// refuses it (`EINVAL`), so the write latch and its buffered completion are tested on any filesystem. Production
+    /// never calls it.
+    #[doc(hidden)]
+    pub fn refuse_direct_writes_for_tests(&self) {
+        self.io.inject_write_refusal();
+    }
+
+    /// Segment recycling on or off ([`crate::recycle`]; off by default for [`XfsStore::new`]).
+    #[must_use]
+    pub fn with_segment_recycling(mut self, on: bool) -> Self {
+        self.recycle_segments = on;
+        self
+    }
+
+    /// The most free files one allocation and security domain keeps: two per small-record lane (a surplus dead
+    /// segment is unlinked).
+    fn free_list_bound(&self) -> usize {
+        usize::from(self.small_record_lanes).saturating_mul(2)
+    }
+
     pub fn config(&self) -> &XfsStoreConfig {
         &self.cfg
+    }
+
+    /// The small-record lanes per key this store fans over ([`XfsStore::with_small_record_lanes`]).
+    #[must_use]
+    pub fn small_record_lanes(&self) -> u8 {
+        self.small_record_lanes
     }
 
     fn owner(&self, scope: &StoreScope, security_domain: [u8; 16]) -> SegmentOwner {
@@ -326,6 +428,7 @@ impl XfsStore {
             return Err(NvStxError::builder(pf::PF_NO_CAPACITY).build());
         }
         let header = SegmentHeaderV1 {
+            required_features: 0,
             optional_features: 0,
             record_alignment: self.cfg.record_alignment,
             check_block_size: self.cfg.check_block_size,
@@ -344,8 +447,18 @@ impl XfsStore {
             writer_epoch,
             tlvs: vec![profile.clone()],
         };
-        let mut lane = Lane::create(self.root.as_fd(), header)?;
+        let recycled = if self.recycle_segments {
+            Lane::create_recycled(self.root.as_fd(), header.clone())?
+        } else {
+            None
+        };
+        let mut lane = match recycled {
+            Some(l) => l,
+            None => Lane::create(self.root.as_fd(), header)?,
+        };
         lane.set_write_load(Arc::clone(&self.load));
+        // S6.27 c): the pool's `data_write_direct` (off: the lane writes buffered as before)
+        lane.with_io(Arc::clone(&self.io), Arc::clone(&self.root));
         Ok(lane)
     }
 
@@ -448,6 +561,52 @@ impl XfsStore {
         scope: &StoreScope,
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.write_blocking_any(scope, batch, None)
+    }
+
+    /// S6.27 (the PUT copy-cut): [`Self::write_blocking`] for records whose payload is in parts, synchronously (the
+    /// future of [`EncodedStore::write_records_gathered`] runs this). The same checks, lanes, receipts and bytes as
+    /// `write_blocking` of the joined payloads; each record is written from its parts ([`Lane::write_gathered`]).
+    ///
+    /// # Errors
+    /// As [`Self::write_blocking`].
+    pub fn write_gathered_blocking(
+        &self,
+        scope: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        // the records' own fields; their bytes stay in `parts`
+        let metas: Vec<nv_stx_encoded_store::store::RecordWrite<'_>> =
+            batch.records.iter().map(|r| r.with_payload(&[])).collect();
+        let parts: Vec<&[&[u8]]> = batch.records.iter().map(|r| r.parts).collect();
+        self.write_blocking_any(
+            scope,
+            WriteBatch {
+                lane: batch.lane,
+                media: batch.media,
+                records: &metas,
+                stream: batch.stream,
+            },
+            Some(&parts),
+        )
+    }
+
+    /// The write path over `batch`; with `gathered`, record `i`'s payload is `gathered[i]` (its `payload` is unused).
+    fn write_blocking_any(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+        gathered: Option<&[&[&[u8]]]>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        if gathered.is_some_and(|g| g.len() != batch.records.len()) {
+            return Err(mismatch());
+        }
+        let payload_len = |i: usize| match gathered {
+            Some(g) => g
+                .get(i)
+                .and_then(|p| p.iter().try_fold(0usize, |n, x| n.checked_add(x.len()))),
+            None => batch.records.get(i).map(|r| r.payload.len()),
+        };
         // SEAM-04 INV-PF-09: the scope grants WRITE and names the writer's epoch before any byte is written
         scope.ops.check(StoreOps::WRITE)?;
         let writer_epoch = scope.writer_epoch.ok_or_else(mismatch)?;
@@ -479,12 +638,9 @@ impl XfsStore {
         if self.small_record_lanes > 1 && stream.is_none() {
             let mut turns = self.next_slot.lock().map_err(|_| poisoned_lock())?;
             for (key, idx) in &mut groups {
-                let small = idx.iter().all(|&i| {
-                    batch
-                        .records
-                        .get(i)
-                        .is_some_and(|r| r.payload.len() <= FANOUT_MAX_PAYLOAD)
-                });
+                let small = idx
+                    .iter()
+                    .all(|&i| payload_len(i).is_some_and(|n| n <= FANOUT_MAX_PAYLOAD));
                 if small {
                     // the key's own turn: its next slot, wrapping at the lane count (one entry per key ever written,
                     // as bounded as the lane map's keys)
@@ -536,14 +692,30 @@ impl XfsStore {
                 }
                 Ok(lane)
             };
-            let mut writes: Vec<RecordWrite<'_>> = Vec::with_capacity(idx.len());
-            for &i in idx {
-                let r = batch.records.get(i).ok_or_else(mismatch)?;
-                writes.push(RecordWrite {
-                    header: header_for(scope, r)?,
-                    payload: r.payload,
-                });
-            }
+            let mut writes = match gathered {
+                None => {
+                    let mut w: Vec<RecordWrite<'_>> = Vec::with_capacity(idx.len());
+                    for &i in idx {
+                        let r = batch.records.get(i).ok_or_else(mismatch)?;
+                        w.push(RecordWrite {
+                            header: header_for(scope, r)?,
+                            payload: r.payload,
+                        });
+                    }
+                    LaneWrites::Flat(w)
+                }
+                Some(g) => {
+                    let mut w: Vec<GatherRecord<'_>> = Vec::with_capacity(idx.len());
+                    for &i in idx {
+                        let r = batch.records.get(i).ok_or_else(mismatch)?;
+                        w.push(GatherRecord {
+                            header: header_for(scope, r)?,
+                            parts: g.get(i).copied().ok_or_else(mismatch)?,
+                        });
+                    }
+                    LaneWrites::Gathered(w)
+                }
+            };
             let mut attempt = 0u8;
             // zero-ahead's load: this group's write is in flight from its lane write through its sync
             let _busy = self.load.enter();
@@ -552,7 +724,7 @@ impl XfsStore {
             let (lane, sync, end) = loop {
                 let lane = self.lane_for(key, make)?;
                 let mut l = lane.lock().map_err(|_| poisoned_lock())?;
-                match l.write(&mut writes, self.reg.as_ref(), &mut lane_out) {
+                match writes.write(&mut l, self.reg.as_ref(), &mut lane_out) {
                     Ok(end) => {
                         let sync = l.sync();
                         drop(l);
@@ -577,7 +749,19 @@ impl XfsStore {
             };
             match sync.wait_durable(end) {
                 // SEAM-04 INV-PF-11: the receipts exist only once an fdatasync covering every record has returned
-                Ok(seq) => crate::lane::durable(&mut lane_out, seq),
+                Ok(seq) => {
+                    crate::lane::durable(&mut lane_out, seq);
+                    // S6.29 `data_write_dontneed`: this writer's own span, after its covering sync returned OK and
+                    // before its receipts; advisory, so an error is only counted. S6.27 c): it is meant for the
+                    // buffered spans; a span written O_DIRECT leaves no page in the cache, so the advice does nothing
+                    // there
+                    if self.io.cfg.write_dontneed
+                        && let Some(first) = lane_out.first()
+                    {
+                        self.io
+                            .advise_written(sync.advise_dontneed(first.locator.offset, end));
+                    }
+                }
                 Err(e) => {
                     // SEAM-04 INV-PF-12: the failed sync poisoned the lane; drop it (unless a writer already replaced
                     // it) so the next call opens a fresh segment
@@ -725,7 +909,13 @@ impl XfsStore {
             return Err(mismatch());
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
-        SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)
+        let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
+        // S6.29: a buffered pool keeps the plain reader (no second descriptor, ever)
+        Ok(if self.io.cfg.read_mode == ReadMode::Buffered {
+            reader
+        } else {
+            reader.with_io(Arc::clone(&self.io), Arc::clone(&self.root))
+        })
     }
 
     /// `EncodedStore::read_record_for_seal`, synchronously: a range read is [`XfsStore::read_blocking`]; a whole read
@@ -1146,7 +1336,8 @@ impl XfsStore {
             // a stop the caller quarantined: reported, never settled, never cut (SEAM-04 §3.19 step 3)
             let mut held = false;
             match scan.end {
-                ReplayEnd::Clean => {}
+                // a recycled segment's end of log is its clean end (nv-stx R1: nothing past it was acknowledged)
+                ReplayEnd::Clean | ReplayEnd::RecycledEnd { .. } => {}
                 // SEAM-04 INV-PF-13: an incomplete write is absent, never listed and never a failed start
                 ReplayEnd::Torn { offset, code } => out.torn.push(ScanStop {
                     segment_id: id,
@@ -1409,6 +1600,21 @@ impl XfsStore {
             return Err(mismatch());
         }
         let owner = self.owner(scope, scan.header.security_domain_id);
+        // segment recycling: kept on the free list instead of unlinked when the list has room. nv-stx R2: it gets here
+        // only past every check an unlink needs (the kernel's pins decided `dead`: no StagingLease, unreconciled
+        // marker or unpublished one-sync carrier holds a record of it), so freeing it loses exactly what an unlink
+        // would; its records are never read again (a new life binds a fresh segment ID, and replay floors name IDs)
+        if self.recycle_segments
+            && crate::recycle::free_segment(
+                self.root.as_fd(),
+                &segment.segment_id,
+                &owner,
+                segment.segment_generation,
+                self.free_list_bound(),
+            )?
+        {
+            return Ok(());
+        }
         reclaim_segment(
             self.root.as_fd(),
             &segment.segment_id,
@@ -1447,6 +1653,15 @@ impl EncodedStore for XfsStore {
         batch: WriteBatch<'_>,
     ) -> Result<Vec<DurabilityReceipt>, PfError> {
         self.write_blocking(scope, batch)
+    }
+
+    // S6.27: the parts as they are, never joined (the trait's default would copy them into one buffer)
+    async fn write_records_gathered(
+        &self,
+        scope: &StoreScope,
+        batch: GatherBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.write_gathered_blocking(scope, batch)
     }
 
     async fn read_record<'b>(

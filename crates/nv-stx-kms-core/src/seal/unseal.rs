@@ -5,13 +5,14 @@
 //! [`open_store`] runs, in order: the store's pre-unseal guard (Meta authenticated by a pinned AuSK key, format and
 //! release floor; [`Store::verify_sealed`]), the manifest's AuSK signature against the same pinned keys, the share
 //! combination (each candidate ARR checked against `arr_commitment`), the SEK escrows and the canary escrow (each
-//! unwrapped under ARR and checked against its commitment), the sealed AuSK ([`Store::unseal_ausk`]), then
+//! unwrapped under ARR and checked against its commitment), the namespace roots (each NSK opened under ARR, then its
+//! NRK under the NSK, into [`NamespaceRoots`]; ARR is dropped right after), the sealed AuSK ([`Store::unseal_ausk`]), then
 //! [`Store::open`] and [`Store::verify_records`]. The caller checks the manifest's release floor against its own
 //! artifact before calling. An absent or empty store is [`StoreError::Uninitialized`] (`KMS_STATE_CORRUPT`): nothing
 //! here creates one.
 //!
 //! Memory (SEAM-22 INV-KMS-31): ARR lives in a locked arena slot from the moment it is combined and is dropped before
-//! this returns: the slot is locked before the shares are combined, [`shamir::combine_verified`] accumulates the
+//! the AuSK's arena exists, so before this returns: the slot is locked before the shares are combined, [`shamir::combine_verified`] accumulates the
 //! Lagrange sum inside it and checks each candidate against `arr_commitment` where it lies, and no ARR value is
 //! returned or moved (scan: `arr_is_reconstructed_only_in_its_locked_slot`). Outside the slot stay the officer shares
 //! (inputs, zeroized on drop) and one share's per-byte Lagrange products, in registers. Each SEK generation lives, for its whole life in the process, in a slot of one locked, non-dumpable
@@ -37,7 +38,7 @@ use crate::seal::manifest::{
 use crate::seal::shamir::{self, SECRET_LEN, ShamirError, Share};
 use crate::secret_memory::{ArenaError, SecretArena, SecretSlot};
 use crate::state::ausk::AUSK_SLOT_LEN;
-use crate::state::store::{OpenOptions, SekSource, Store, StoreError};
+use crate::state::store::{NamespaceRoots, OpenOptions, SekSource, Store, StoreError};
 
 #[cfg(test)]
 mod tests;
@@ -224,6 +225,15 @@ impl nv_stx_telemetry::scope::NeverEmit for UnsealedSek {}
 /// [`UnsealError::Shares`], [`UnsealError::Escrow`] or [`UnsealError::Arena`] (the ARR or the SEK arena cannot be
 /// created or locked: unseal refuses and no SEK byte was unwrapped).
 pub fn unseal_sek(m: &UnsealManifest, shares: &[Share]) -> Result<UnsealedSek, UnsealError> {
+    unseal_sek_keep_arr(m, shares).map(|(unsealed, _arr)| unsealed)
+}
+
+/// [`unseal_sek`], also returning ARR's locked slot and its arena, for [`open_store`] to open the namespace roots
+/// with before it drops them (INV-KMS-31: the slot never leaves this module).
+fn unseal_sek_keep_arr(
+    m: &UnsealManifest,
+    shares: &[Share],
+) -> Result<(UnsealedSek, (SecretSlot, SecretArena)), UnsealError> {
     let arr_ctx = ArrCommitContext {
         authority_id: m.authority_id,
         authority_epoch: m.epoch,
@@ -282,16 +292,18 @@ pub fn unseal_sek(m: &UnsealManifest, shares: &[Share]) -> Result<UnsealedSek, U
     let mut canary = arena.alloc().map_err(UnsealError::Arena)?;
     open_into(&m.canary_escrow, &mut canary)?;
     drop(canary);
-    drop(arr_slot);
     generations.sort_by_key(|(g, _)| *g);
     let current = generations.pop().ok_or(UnsealError::Escrow)?;
-    Ok(UnsealedSek {
-        sek: SekKeys {
-            current,
-            older: generations,
+    Ok((
+        UnsealedSek {
+            sek: SekKeys {
+                current,
+                older: generations,
+            },
+            rejected,
         },
-        rejected,
-    })
+        (arr_slot, arena),
+    ))
 }
 
 /// An unsealed, opened state store.
@@ -303,10 +315,13 @@ pub struct UnsealedStore {
     pub applied: AuthorityStamp,
     /// x values of submitted shares that took part in no passing subset.
     pub rejected: Vec<u8>,
+    /// Every namespace's NRK, opened under ARR during unseal (`local-software` custody; empty when no domain has
+    /// roots).
+    pub roots: NamespaceRoots,
 }
 
-// SEAM-18 INV-TEL-07: holds the store (its SEK source and AuSK signer, S5); the derived Debug shows `Store`'s redacted
-// form, the public stamp and public x values
+// SEAM-18 INV-TEL-07: holds the store (its SEK source and AuSK signer, S5) and the NRK slots; the derived Debug shows
+// `Store`'s and `NamespaceRoots`' redacted forms, the public stamp and public x values
 impl nv_stx_telemetry::scope::NeverEmit for UnsealedStore {}
 
 /// Opens the state store in `dir` after unseal (module docs for the order). `pinned` holds the operator's trust
@@ -350,9 +365,23 @@ fn open_store_keys(
     if manifest.authority_id.0 != *opts.authority_id.as_bytes() {
         return Err(UnsealError::AuthorityMismatch);
     }
-    let unsealed = unseal_sek(manifest, shares)?;
+    let (unsealed, (arr, arr_arena)) = unseal_sek_keep_arr(manifest, shares)?;
     let keys = Arc::new(unsealed.sek);
     let sek: Arc<dyn SekSource> = keys.clone();
+    // SEAM-22 INV-KMS-36: the NRKs open only through ARR → NSK, here, while ARR is alive; a root that does not open
+    // refuses unseal (fail closed)
+    let roots = Store::open_namespace_roots(
+        dir,
+        &opts.authority_id,
+        sek.as_ref(),
+        (&arr, &arr_arena),
+        manifest.epoch,
+        manifest.recovery_generation,
+    )
+    .map_err(UnsealError::Store)?;
+    // SEAM-22 INV-KMS-31: ARR is dropped before the AuSK's arena exists and before open_store returns (XO ruling,
+    // 10 November 2026)
+    drop((arr, arr_arena));
     let arena = SecretArena::new(ARENA_BYTES, AUSK_SLOT_LEN).map_err(UnsealError::Arena)?;
     let signer =
         Store::unseal_ausk(dir, opts, pinned, sek.as_ref(), &arena).map_err(UnsealError::Store)?;
@@ -365,6 +394,7 @@ fn open_store_keys(
             store,
             applied,
             rejected: unsealed.rejected,
+            roots,
         },
         keys,
     ))

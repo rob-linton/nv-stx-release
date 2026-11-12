@@ -1310,8 +1310,9 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     assert_eq!(&*dispatched, direct.as_slice());
     let before = a.ports().store.snapshots();
     // DENY: the C2 methods outside the skeleton subset (OD-MD-29 (a)), refused before any read (0.22: method 1,
-    // ResolveRead, is served; resolve_read_* tests cover its dispatch)
-    for m in [2, 3, 6, 7, 9] {
+    // ResolveRead, is served; resolve_read_* tests cover its dispatch; SEAM-21 slice 1: method 6, LookupLimits, is
+    // served below)
+    for m in [2, 3, 7, 9] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_FEATURE_DISABLED, "{m}")
@@ -1319,9 +1320,9 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
-    // methods 10 (ListObjects, XO ruling R1) and 11 (ListBuckets, bucket ops PR2a) are served: a body of another method
-    // is their malformed request, before any read
-    for m in [10, 11] {
+    // methods 6 (LookupLimits, SEAM-21 slice 1), 10 (ListObjects, XO ruling R1) and 11 (ListBuckets, bucket ops PR2a)
+    // are served: a body of another method is their malformed request, before any read
+    for m in [6, 10, 11] {
         match run(a.serve_meta(&lb(), m, &req)) {
             Err(ServeMetaError::Failed(e)) => {
                 assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE, "{m}")
@@ -2123,6 +2124,7 @@ mod policy_state {
                 bucket_policy_generation: policy_gen,
                 state: BucketState::Active as i32,
                 context: ctx(b, 5).to_cbe_vec(),
+                provider_attachment: Vec::new(),
             },
         );
         for stripe in 0..16 {
@@ -2790,6 +2792,7 @@ mod policy_state {
                 bucket_policy_generation: 7,
                 state: BucketState::Active as i32,
                 context: ctx(PHOTOS, 5).to_cbe_vec(),
+                provider_attachment: Vec::new(),
             },
         );
         assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
@@ -3398,6 +3401,7 @@ mod policy_state {
                     bucket_policy_generation: 1,
                     state: state as i32,
                     context: ctx(id_b, 5).to_cbe_vec(),
+                    provider_attachment: Vec::new(),
                 },
             );
         }

@@ -206,12 +206,15 @@ pub const RELAY_SLOT_REF_LEN: usize = 12;
 /// the worker serves inline and says so in `Accepted.served_inline`. #40 (arm64, R-E against main): 1 MiB +8.1 % c32,
 /// +1.5 % c1; 8 MiB +6.0 % c32, +1.2 % c1; 256 KiB neutral; 64 KiB and 64 MiB lose. Lengths between the measured sizes
 /// stay inline. R-E read-into-slot (XO order, 8 November 2026) widens the top to 64 MiB in the same change, on a
-/// no-loss ABAB at 64 MiB and 1 MiB c32 (x86 and arm64, MinIO beside).
+/// no-loss ABAB at 64 MiB and 1 MiB c32 (x86 and arm64, MinIO beside). S6.29 B1 (XO ruling, 12 November 2026) drops
+/// the top: a relayed GET streams through the session's slots window by window whatever its length, and the 64 MiB
+/// top was only the largest length measured. Inline, a ~146 MB unet3d GET sent 512 KiB windows whose packets needed
+/// order-7 kernel allocations and failed with ENOBUFS under page-cache pressure.
 pub const RELAY_BAND: core::ops::RangeInclusive<u64> = RELAY_BAND_MIN..=RELAY_BAND_MAX;
-/// The band's smallest served length: 1 MiB (#40).
+/// The band's smallest served length: 1 MiB (#40). Below it the inline path, and a one-window read in place, win.
 pub const RELAY_BAND_MIN: u64 = 1024 * 1024;
-/// The band's largest served length: 64 MiB (R-E read-into-slot; 8 MiB before it, #40).
-pub const RELAY_BAND_MAX: u64 = 64 * 1024 * 1024;
+/// The band's largest served length: none (S6.29 B1; 64 MiB with read-into-slot, 8 MiB before it, #40).
+pub const RELAY_BAND_MAX: u64 = u64::MAX;
 
 /// `ReserveCredits.op_class` codes (SEAM-08 0.5).
 pub const KNOWN_OP_CLASSES: core::ops::RangeInclusive<u32> = 1..=3;
@@ -564,6 +567,34 @@ pub enum TargetKind {
     Metadata,
     /// `TargetIdentity::WriterLock` (S4.6 writer locks, pilot): unary; its `Completed` is `WriterLock`.
     WriterLock,
+    /// `TargetIdentity::IdentityMapping` (S4.7, pilot Put/Get/Delete/ListIdentityMappings): unary; its `Completed` is
+    /// `IdentityMapping`.
+    IdentityMapping,
+}
+
+/// (S4.7, WP-D3-07 task 2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of PutIdentityMapping: an `IdentityMapping`
+/// Dispatch's `op` for `PUT` (2 bytes, big-endian).
+pub const IDENTITY_MAPPING_OPERATION_PUT: u16 = 65;
+/// SEAM-07 §3.9 `S3OperationId` of GetIdentityMapping.
+pub const IDENTITY_MAPPING_OPERATION_GET: u16 = 66;
+/// SEAM-07 §3.9 `S3OperationId` of DeleteIdentityMapping.
+pub const IDENTITY_MAPPING_OPERATION_DELETE: u16 = 67;
+/// SEAM-07 §3.9 `S3OperationId` of ListIdentityMappings.
+pub const IDENTITY_MAPPING_OPERATION_LIST: u16 = 68;
+/// The shortest MS-DTYP binary SID with a sub-authority: 8 + 4 bytes.
+pub const MIN_SID: usize = 12;
+/// The longest MS-DTYP binary SID: 8 + 4 × 15 bytes.
+pub const MAX_SID: usize = 68;
+
+/// (S4.7) Whether `sid` is an MS-DTYP binary SID (revision 1) with 1..=15 sub-authorities and exactly their bytes.
+fn binary_sid(sid: &[u8]) -> bool {
+    match sid {
+        [1, n, ..] if (1..=15).contains(n) => usize::from(*n)
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(8))
+            .is_some_and(|len| sid.len() == len),
+        _ => false,
+    }
 }
 
 /// (S4.6 writer locks, pilot allocation) SEAM-07 §3.9 `S3OperationId` of WriterLockAcquire: a `WriterLock` Dispatch's
@@ -573,6 +604,12 @@ pub const WRITER_LOCK_OPERATION_ACQUIRE: u16 = 58;
 pub const WRITER_LOCK_OPERATION_HEARTBEAT: u16 = 59;
 /// SEAM-07 §3.9 `S3OperationId` of WriterLockRelease.
 pub const WRITER_LOCK_OPERATION_RELEASE: u16 = 60;
+/// (S4.6 slice 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of WriterLockReconcile.
+pub const WRITER_LOCK_OPERATION_RECONCILE: u16 = 61;
+/// (S4.6 slice 3) SEAM-07 §3.9 `S3OperationId` of WriterLockBreak.
+pub const WRITER_LOCK_OPERATION_BREAK: u16 = 62;
+/// A break's reason is 1..=1,024 bytes (SEAM-06 §3.11, §3.20).
+pub const LOCK_BREAK_REASON_MAX: usize = 1024;
 /// A SEAM-06 §3.8 lock token is exactly 210 bytes.
 pub const LOCK_TOKEN_LEN: usize = 210;
 
@@ -581,6 +618,16 @@ pub const LOCK_TOKEN_LEN: usize = 210;
 pub const METADATA_OPERATION_PUT_TAGGING: u16 = 27;
 /// SEAM-07 §3.9 `S3OperationId` of DeleteObjectTagging: a `Metadata` Dispatch's `op` for `DELETE_TAGGING`.
 pub const METADATA_OPERATION_DELETE_TAGGING: u16 = 28;
+/// (S4.6 Object Lock slice 1) `S3OperationId` of PutObjectLegalHold: a `Metadata` Dispatch's `op` for
+/// `PUT_LEGAL_HOLD`.
+pub const METADATA_OPERATION_PUT_LEGAL_HOLD: u16 = 44;
+/// `S3OperationId` of GetObjectLegalHold: a `Metadata` Dispatch's `op` for `GET_LEGAL_HOLD`.
+pub const METADATA_OPERATION_GET_LEGAL_HOLD: u16 = 45;
+/// (S4.6 Object Lock slice 2) `S3OperationId` of PutObjectRetention: a `Metadata` Dispatch's `op` for
+/// `PUT_RETENTION`.
+pub const METADATA_OPERATION_PUT_RETENTION: u16 = 42;
+/// `S3OperationId` of GetObjectRetention: a `Metadata` Dispatch's `op` for `GET_RETENTION`.
+pub const METADATA_OPERATION_GET_RETENTION: u16 = 43;
 
 /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateTenantPrincipal: a `Principal` Dispatch's
 /// `op` (2 bytes, big-endian).
@@ -614,8 +661,54 @@ pub const BUCKET_OPERATION_CREATE_GRANT: u16 = 56;
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of RevokeDestinationGrant: a `Bucket`
 /// Dispatch's `op` for `REVOKE_GRANT`.
 pub const BUCKET_OPERATION_REVOKE_GRANT: u16 = 57;
+/// (S4.6 Object Lock slice 2) SEAM-07 §3.9 `S3OperationId` of PutObjectLockConfiguration: a `Bucket` Dispatch's `op`
+/// for `PUT_LOCK_CONFIG`.
+pub const BUCKET_OPERATION_PUT_LOCK_CONFIG: u16 = 40;
+/// SEAM-07 §3.9 `S3OperationId` of GetObjectLockConfiguration: a `Bucket` Dispatch's `op` for `GET_LOCK_CONFIG`.
+pub const BUCKET_OPERATION_GET_LOCK_CONFIG: u16 = 41;
+/// The length of a bucket Object Lock configuration on the wire (`PUT_LOCK_CONFIG`'s `document`, `GET_LOCK_CONFIG`'s
+/// `BucketDone.object_lock`): `mode` u8, `unit` u8, `amount` u32 big-endian. All three 0: no default rule; otherwise
+/// `mode` [`LOCK_MODE_GOVERNANCE`] or [`LOCK_MODE_COMPLIANCE`], `unit` [`LOCK_UNIT_DAYS`] or [`LOCK_UNIT_YEARS`] and
+/// `amount` at least 1 (the bounds are the provider's to judge).
+pub const LOCK_CONFIG_LEN: usize = 6;
+/// A configuration's `mode`: `GOVERNANCE`.
+pub const LOCK_MODE_GOVERNANCE: u8 = 1;
+/// A configuration's `mode`: `COMPLIANCE`.
+pub const LOCK_MODE_COMPLIANCE: u8 = 2;
+/// A configuration's `unit`: `Days`.
+pub const LOCK_UNIT_DAYS: u8 = 1;
+/// A configuration's `unit`: `Years`.
+pub const LOCK_UNIT_YEARS: u8 = 2;
+
+/// Whether `b` is a well-formed wire configuration ([`LOCK_CONFIG_LEN`]): no rule (all zero), or a known mode and unit
+/// with an amount of at least 1. Structural only; nothing else is read from it.
+#[must_use]
+pub fn lock_config_well_formed(b: &[u8]) -> bool {
+    match b {
+        [0, 0, 0, 0, 0, 0] => true,
+        [mode, unit, amount @ ..] => {
+            matches!(*mode, LOCK_MODE_GOVERNANCE | LOCK_MODE_COMPLIANCE)
+                && matches!(*unit, LOCK_UNIT_DAYS | LOCK_UNIT_YEARS)
+                && amount.len() == 4
+                && amount.iter().any(|x| *x != 0)
+        }
+        _ => false,
+    }
+}
+
 /// `CREATE_GRANT`'s `release_digest`: an extension release digest is 32 bytes (SEAM-19 `ArtifactDigest`).
 pub const RELEASE_DIGEST_LEN: usize = 32;
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `S3OperationId` of GetBucketLimits: a `Bucket` Dispatch's `op`
+/// for `GET_LIMITS`.
+pub const BUCKET_OPERATION_GET_LIMITS: u16 = 63;
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `S3OperationId` of PutBucketLimits: a `Bucket` Dispatch's `op`
+/// for `PUT_LIMITS`.
+pub const BUCKET_OPERATION_PUT_LIMITS: u16 = 64;
+/// `PUT_LIMITS`'s `document`: the SEAM-21 JSON change, 1..=4,096 bytes (nv-stx-admission `LIMITS_BODY_MAX`).
+pub const MAX_LIMITS_CHANGE: usize = 4 * 1024;
+/// `GET_LIMITS`'s answered view (`BucketDone.document`): at most 16 KiB (the view of every bucket-scope dimension of
+/// the SEAM-21 §3.4 registry is about 3 KiB).
+pub const MAX_LIMITS_VIEW: usize = 16 * 1024;
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
 pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
@@ -1073,6 +1166,10 @@ pub fn validate_dispatch(
             px::BUCKET_OP_PUT_VERSIONING => BUCKET_OPERATION_PUT_VERSIONING,
             px::BUCKET_OP_CREATE_GRANT => BUCKET_OPERATION_CREATE_GRANT,
             px::BUCKET_OP_REVOKE_GRANT => BUCKET_OPERATION_REVOKE_GRANT,
+            px::BUCKET_OP_GET_LIMITS => BUCKET_OPERATION_GET_LIMITS,
+            px::BUCKET_OP_PUT_LIMITS => BUCKET_OPERATION_PUT_LIMITS,
+            px::BUCKET_OP_PUT_LOCK_CONFIG => BUCKET_OPERATION_PUT_LOCK_CONFIG,
+            px::BUCKET_OP_GET_LOCK_CONFIG => BUCKET_OPERATION_GET_LOCK_CONFIG,
             _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1096,14 +1193,34 @@ pub fn validate_dispatch(
         d.target.as_ref().and_then(|t| t.kind.as_ref())
     {
         // validate_target refused every other op above
-        let want = if m.op == px::METADATA_OP_PUT_TAGGING {
-            METADATA_OPERATION_PUT_TAGGING
-        } else {
-            METADATA_OPERATION_DELETE_TAGGING
+        let want = match m.op {
+            px::METADATA_OP_PUT_TAGGING => METADATA_OPERATION_PUT_TAGGING,
+            px::METADATA_OP_PUT_LEGAL_HOLD => METADATA_OPERATION_PUT_LEGAL_HOLD,
+            px::METADATA_OP_GET_LEGAL_HOLD => METADATA_OPERATION_GET_LEGAL_HOLD,
+            px::METADATA_OP_PUT_RETENTION => METADATA_OPERATION_PUT_RETENTION,
+            px::METADATA_OP_GET_RETENTION => METADATA_OPERATION_GET_RETENTION,
+            _ => METADATA_OPERATION_DELETE_TAGGING,
         };
         if d.op.as_slice() != want.to_be_bytes() {
             return Err(ExecError::Inconsistent {
                 rule: "a Metadata Dispatch's op is its target's S3OperationId",
+            });
+        }
+    }
+    // S4.7: an IdentityMapping Dispatch's op is its target's S3OperationId
+    if let Some(px::target_identity::Kind::IdentityMapping(m)) =
+        d.target.as_ref().and_then(|t| t.kind.as_ref())
+    {
+        // validate_target refused every other op above
+        let want = match m.op {
+            px::IDENTITY_MAPPING_OP_PUT => IDENTITY_MAPPING_OPERATION_PUT,
+            px::IDENTITY_MAPPING_OP_GET => IDENTITY_MAPPING_OPERATION_GET,
+            px::IDENTITY_MAPPING_OP_DELETE => IDENTITY_MAPPING_OPERATION_DELETE,
+            _ => IDENTITY_MAPPING_OPERATION_LIST,
+        };
+        if d.op.as_slice() != want.to_be_bytes() {
+            return Err(ExecError::Inconsistent {
+                rule: "an IdentityMapping Dispatch's op is its target's S3OperationId",
             });
         }
     }
@@ -1115,6 +1232,8 @@ pub fn validate_dispatch(
         let want = match w.op {
             px::WRITER_LOCK_OP_ACQUIRE => WRITER_LOCK_OPERATION_ACQUIRE,
             px::WRITER_LOCK_OP_HEARTBEAT => WRITER_LOCK_OPERATION_HEARTBEAT,
+            px::WRITER_LOCK_OP_RECONCILE => WRITER_LOCK_OPERATION_RECONCILE,
+            px::WRITER_LOCK_OP_BREAK => WRITER_LOCK_OPERATION_BREAK,
             _ => WRITER_LOCK_OPERATION_RELEASE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1333,13 +1452,24 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             // absent reads as empty in proto3, so absence is the same refusal and no PUT executes without one
             id(&p.generation, "target.generation")?;
             put_metadata(p)?;
+            // S4.6 slice 3: a writer-lock token is exactly the SEAM-06 §3.8 210 bytes, or absent; its fingerprint and
+            // contents are storage's to check (before anything opens it)
+            if !p.lock_token.is_empty() && p.lock_token.len() != LOCK_TOKEN_LEN {
+                return Err(ExecError::Length {
+                    field: "target.lock_token",
+                });
+            }
             Ok(TargetKind::Put)
         }
         Some(px::target_identity::Kind::Delete(t)) => {
             id(&t.bucket, "target.bucket")?;
             key(&t.key, "target.key")?;
-            // the generation the token binds; absent reads as empty in proto3, so absence is refused
-            id(&t.generation, "target.generation")?;
+            // the generation the token binds. S6.23 D2-3: empty is the blind DELETE of a key the lb resolved as absent
+            // or as a delete marker, which the worker admits only to withdraw the key's given-up records; a present
+            // one is exactly 16 non-zero bytes, as before
+            if !t.generation.is_empty() {
+                id(&t.generation, "target.generation")?;
+            }
             Ok(TargetKind::Delete)
         }
         // pilot multipart (the XO's approved plan): every target names the bucket, key and upload the token binds
@@ -1389,6 +1519,23 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     if !b.bucket.is_empty() {
                         return Err(ExecError::Unexpected {
                             field: "target.bucket",
+                        });
+                    }
+                }
+                // S4.6 Object Lock slice 2: a configuration write names its bucket and carries the 6-byte
+                // configuration; the read names its bucket only (no document: the shared rule below)
+                px::BUCKET_OP_PUT_LOCK_CONFIG | px::BUCKET_OP_GET_LOCK_CONFIG => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if b.op == px::BUCKET_OP_PUT_LOCK_CONFIG
+                        && !lock_config_well_formed(&b.document)
+                    {
+                        return Err(ExecError::Inconsistent {
+                            rule: "PUT_LOCK_CONFIG's document is one 6-byte configuration",
                         });
                     }
                 }
@@ -1447,6 +1594,19 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         id(&b.grant_id, "target.grant_id")?;
                     }
                 }
+                // Slice 1 of SEAM-21: a limits read names its bucket alone; a limits write its bucket and the JSON change
+                // (its expected generation may be 0, the "lim-0" of a bucket with no document)
+                px::BUCKET_OP_GET_LIMITS | px::BUCKET_OP_PUT_LIMITS => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if b.op == px::BUCKET_OP_PUT_LIMITS {
+                        bounded(&b.document, 1, MAX_LIMITS_CHANGE, "target.document")?;
+                    }
+                }
                 code => {
                     return Err(ExecError::BadCode {
                         field: "target.op",
@@ -1456,10 +1616,19 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             if b.op != px::BUCKET_OP_PUT_POLICY
                 && b.op != px::BUCKET_OP_PUT_VERSIONING
+                && b.op != px::BUCKET_OP_PUT_LIMITS
+                && b.op != px::BUCKET_OP_PUT_LOCK_CONFIG
                 && !b.document.is_empty()
             {
                 return Err(ExecError::Unexpected {
                     field: "target.document",
+                });
+            }
+            // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the Object Lock flag only on a
+            // CREATE, refused on every other op, so no other request is ever read as a lock-enabled create
+            if b.op != px::BUCKET_OP_CREATE && b.object_lock_enabled {
+                return Err(ExecError::Unexpected {
+                    field: "target.object_lock_enabled",
                 });
             }
             // WP-D2-05 task 2 PR-2: each grant field only on its own op, refused on every other
@@ -1471,6 +1640,12 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             if b.op != px::BUCKET_OP_REVOKE_GRANT && !b.grant_id.is_empty() {
                 return Err(ExecError::Unexpected {
                     field: "target.grant_id",
+                });
+            }
+            // Slice 1 of SEAM-21: the expected generation only on the limits write
+            if b.op != px::BUCKET_OP_PUT_LIMITS && b.expected_generation != 0 {
+                return Err(ExecError::Unexpected {
+                    field: "target.expected_generation",
                 });
             }
             Ok(TargetKind::Bucket)
@@ -1491,10 +1666,66 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&m.bucket, "target.bucket")?;
             key(&m.key, "target.key")?;
             id(&m.generation, "target.generation")?;
+            // S4.6 Object Lock slice 1: legal_hold is OFF or ON on PUT_LEGAL_HOLD and absent on every other op
+            match (m.op, m.legal_hold) {
+                (px::METADATA_OP_PUT_LEGAL_HOLD, px::LEGAL_HOLD_OFF | px::LEGAL_HOLD_ON) => {}
+                (px::METADATA_OP_PUT_LEGAL_HOLD, code) => {
+                    return Err(ExecError::BadCode {
+                        field: "target.legal_hold",
+                        code,
+                    });
+                }
+                (_, 0) => {}
+                (_, _) => {
+                    return Err(ExecError::Unexpected {
+                        field: "target.legal_hold",
+                    });
+                }
+            }
+            // S4.6 Object Lock slice 2: a mode (0 clears) and a non-zero date exactly with a mode on PUT_RETENTION, and
+            // the bypass flag only there; every other op carries none of the three
+            if m.op == px::METADATA_OP_PUT_RETENTION {
+                match m.retention_mode {
+                    px::RETENTION_MODE_NONE if m.retain_until_ms != 0 => {
+                        return Err(ExecError::Unexpected {
+                            field: "target.retain_until_ms",
+                        });
+                    }
+                    px::RETENTION_MODE_GOVERNANCE | px::RETENTION_MODE_COMPLIANCE
+                        if m.retain_until_ms == 0 =>
+                    {
+                        return Err(ExecError::Missing {
+                            field: "target.retain_until_ms",
+                        });
+                    }
+                    px::RETENTION_MODE_NONE
+                    | px::RETENTION_MODE_GOVERNANCE
+                    | px::RETENTION_MODE_COMPLIANCE => {}
+                    code => {
+                        return Err(ExecError::BadCode {
+                            field: "target.retention_mode",
+                            code,
+                        });
+                    }
+                }
+            } else if m.retention_mode != 0 || m.retain_until_ms != 0 || m.bypass_governance {
+                return Err(ExecError::Unexpected {
+                    field: "target.retention",
+                });
+            }
             match m.op {
                 px::METADATA_OP_PUT_TAGGING => tags(&m.tags)?,
-                px::METADATA_OP_DELETE_TAGGING if m.tags.is_empty() => {}
-                px::METADATA_OP_DELETE_TAGGING => {
+                px::METADATA_OP_DELETE_TAGGING
+                | px::METADATA_OP_PUT_LEGAL_HOLD
+                | px::METADATA_OP_GET_LEGAL_HOLD
+                | px::METADATA_OP_PUT_RETENTION
+                | px::METADATA_OP_GET_RETENTION
+                    if m.tags.is_empty() => {}
+                px::METADATA_OP_DELETE_TAGGING
+                | px::METADATA_OP_PUT_LEGAL_HOLD
+                | px::METADATA_OP_GET_LEGAL_HOLD
+                | px::METADATA_OP_PUT_RETENTION
+                | px::METADATA_OP_GET_RETENTION => {
                     return Err(ExecError::Unexpected {
                         field: "target.tags",
                     });
@@ -1508,18 +1739,22 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             Ok(TargetKind::Metadata)
         }
-        // S4.6 writer locks: the exact key, and a 210-byte lock token exactly for heartbeat and release
+        // S4.6 writer locks: the exact key; a 210-byte lock token exactly for heartbeat, release and reconcile; an
+        // expected counter >= 1 and a reason of 1..=1,024 printable ASCII bytes exactly for break (slice 3)
         Some(px::target_identity::Kind::WriterLock(w)) => {
             id(&w.bucket, "target.bucket")?;
             key(&w.key, "target.key")?;
             match w.op {
-                px::WRITER_LOCK_OP_ACQUIRE if w.lock_token.is_empty() => {}
-                px::WRITER_LOCK_OP_ACQUIRE => {
-                    return Err(ExecError::Unexpected {
-                        field: "target.lock_token",
-                    });
+                px::WRITER_LOCK_OP_ACQUIRE | px::WRITER_LOCK_OP_BREAK => {
+                    if !w.lock_token.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.lock_token",
+                        });
+                    }
                 }
-                px::WRITER_LOCK_OP_HEARTBEAT | px::WRITER_LOCK_OP_RELEASE => {
+                px::WRITER_LOCK_OP_HEARTBEAT
+                | px::WRITER_LOCK_OP_RELEASE
+                | px::WRITER_LOCK_OP_RECONCILE => {
                     if w.lock_token.len() != LOCK_TOKEN_LEN {
                         return Err(ExecError::Length {
                             field: "target.lock_token",
@@ -1533,7 +1768,95 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     });
                 }
             }
+            if w.op == px::WRITER_LOCK_OP_BREAK {
+                nonzero(w.expected_counter, "target.expected_counter")?;
+                if w.reason.is_empty() || w.reason.len() > LOCK_BREAK_REASON_MAX {
+                    return Err(ExecError::Length {
+                        field: "target.reason",
+                    });
+                }
+                if !w.reason.bytes().all(|c| (0x20..=0x7E).contains(&c)) {
+                    return Err(ExecError::Inconsistent {
+                        rule: "a break's reason is printable ASCII",
+                    });
+                }
+            } else if w.expected_counter != 0 {
+                return Err(ExecError::Unexpected {
+                    field: "target.expected_counter",
+                });
+            } else if !w.reason.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.reason",
+                });
+            }
             Ok(TargetKind::WriterLock)
+        }
+        // S4.7: a put names a subject and a binary SID; a get or delete a subject only; a list its page size and, when
+        // resuming, the cursor's subject (kind and ID together, or neither)
+        Some(px::target_identity::Kind::IdentityMapping(m)) => {
+            let subject_kind_ok =
+                |k: u32| matches!(k, px::SUBJECT_KIND_PRINCIPAL | px::SUBJECT_KIND_GROUP);
+            match m.op {
+                px::IDENTITY_MAPPING_OP_PUT
+                | px::IDENTITY_MAPPING_OP_GET
+                | px::IDENTITY_MAPPING_OP_DELETE => {
+                    if !subject_kind_ok(m.subject_kind) {
+                        return Err(ExecError::BadCode {
+                            field: "target.subject_kind",
+                            code: m.subject_kind,
+                        });
+                    }
+                    id(&m.subject, "target.subject")?;
+                    if m.max_keys != 0 {
+                        return Err(ExecError::Unexpected {
+                            field: "target.max_keys",
+                        });
+                    }
+                    if m.op == px::IDENTITY_MAPPING_OP_PUT {
+                        bounded(&m.sid, MIN_SID, MAX_SID, "target.sid")?;
+                        if !binary_sid(&m.sid) {
+                            return Err(ExecError::Inconsistent {
+                                rule: "a PUT's sid is an MS-DTYP binary SID with 1..=15 sub-authorities",
+                            });
+                        }
+                    } else if !m.sid.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.sid",
+                        });
+                    }
+                }
+                px::IDENTITY_MAPPING_OP_LIST => {
+                    if m.max_keys == 0 || m.max_keys > px::IDENTITY_MAPPING_LIST_MAX {
+                        return Err(ExecError::BadCode {
+                            field: "target.max_keys",
+                            code: m.max_keys,
+                        });
+                    }
+                    if !m.sid.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.sid",
+                        });
+                    }
+                    match (m.subject_kind, m.subject.is_empty()) {
+                        (0, true) => {}
+                        (k, false) if subject_kind_ok(k) => {
+                            id(&m.subject, "target.subject")?;
+                        }
+                        _ => {
+                            return Err(ExecError::Inconsistent {
+                                rule: "a LIST cursor names its subject's kind and ID together",
+                            });
+                        }
+                    }
+                }
+                code => {
+                    return Err(ExecError::BadCode {
+                        field: "target.op",
+                        code,
+                    });
+                }
+            }
+            Ok(TargetKind::IdentityMapping)
         }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
@@ -1626,6 +1949,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Principal
         | TargetKind::Metadata
         | TargetKind::WriterLock
+        | TargetKind::IdentityMapping
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -1638,7 +1962,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Bucket
         | TargetKind::Principal
         | TargetKind::Metadata
-        | TargetKind::WriterLock => Err(ExecError::Unexpected {
+        | TargetKind::WriterLock
+        | TargetKind::IdentityMapping => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -1724,7 +2049,8 @@ pub fn validate_accepted(
         | TargetKind::Bucket
         | TargetKind::Principal
         | TargetKind::Metadata
-        | TargetKind::WriterLock => {
+        | TargetKind::WriterLock
+        | TargetKind::IdentityMapping => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -2047,6 +2373,41 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
                 "public_version_id",
             )?;
         }
+        // S4.6 Object Lock slice 1: a GET_LEGAL_HOLD answers the version it read and its hold (the lb takes it only for
+        // the GET it dispatched; a write's Committed and this never stand in for each other there)
+        (Some(px::outcome::Kind::LegalHold(h)), TargetKind::Metadata) => {
+            id(&h.internal_generation, "internal_generation")?;
+            if !matches!(h.status, px::LEGAL_HOLD_OFF | px::LEGAL_HOLD_ON) {
+                return Err(ExecError::BadCode {
+                    field: "legal_hold.status",
+                    code: h.status,
+                });
+            }
+        }
+        // S4.6 Object Lock slice 2: a GET_RETENTION answers the version it read, a mode and a date exactly with it
+        (Some(px::outcome::Kind::Retention(r)), TargetKind::Metadata) => {
+            id(&r.internal_generation, "internal_generation")?;
+            match (r.mode, r.retain_until_ms) {
+                (px::RETENTION_MODE_NONE, 0) => {}
+                (px::RETENTION_MODE_GOVERNANCE | px::RETENTION_MODE_COMPLIANCE, d) if d != 0 => {}
+                (px::RETENTION_MODE_NONE, _) => {
+                    return Err(ExecError::Unexpected {
+                        field: "retention.retain_until_ms",
+                    });
+                }
+                (px::RETENTION_MODE_GOVERNANCE | px::RETENTION_MODE_COMPLIANCE, _) => {
+                    return Err(ExecError::Missing {
+                        field: "retention.retain_until_ms",
+                    });
+                }
+                (code, _) => {
+                    return Err(ExecError::BadCode {
+                        field: "retention.mode",
+                        code,
+                    });
+                }
+            }
+        }
         // pilot multipart: the committed part record, under the Accepted's commit
         (Some(px::outcome::Kind::PartStaged(s)), TargetKind::Part) => {
             id(&s.upload_id, "upload_id")?;
@@ -2068,11 +2429,30 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         // bucket ops: the bucket and storage's own commit (unary, no Accepted)
         (Some(px::outcome::Kind::Bucket(b)), TargetKind::Bucket) => {
             id(&b.bucket, "bucket")?;
-            id(&b.commit_id, "commit_id")?;
+            if b.document.is_empty() {
+                id(&b.commit_id, "commit_id")?;
+            } else {
+                // Slice 1 of SEAM-21: a GetBucketLimits view; a read commits nothing, so it names no commit and no grant
+                bounded(&b.document, 1, MAX_LIMITS_VIEW, "document")?;
+                if !b.commit_id.is_empty() {
+                    return Err(ExecError::Unexpected { field: "commit_id" });
+                }
+                if !b.grant_id.is_empty() {
+                    return Err(ExecError::Unexpected { field: "grant_id" });
+                }
+            }
             // WP-D2-05 task 2 PR-2: a CreateDestinationGrant's minted grant, a 16-byte ID when present; the lb, which
-            // knows the op it sent, requires it exactly for that op
+            // knows the op it sent, requires it exactly for that op (and, SEAM-21 slice 1, the limits generation for
+            // the limits ops)
             if !b.grant_id.is_empty() {
                 id(&b.grant_id, "grant_id")?;
+            }
+            // S4.6 Object Lock slice 2: a GetObjectLockConfiguration's answer, a well-formed configuration when present;
+            // the lb requires it exactly for that op, as for the grant
+            if !b.object_lock.is_empty() && !lock_config_well_formed(&b.object_lock) {
+                return Err(ExecError::Inconsistent {
+                    rule: "BucketDone.object_lock is one 6-byte configuration",
+                });
             }
         }
         // S1.14 task 3: the new principal, its access key ID and secret, and storage's own commit (unary, no Accepted)
@@ -2080,7 +2460,8 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             validate_principal_done(p)?;
         }
         // S4.6 writer locks: the record's state and fencing values and storage's own commit (unary, no Accepted); the
-        // lb checks that a token is present exactly for its acquire
+        // lb checks the state and that a token is present exactly for its acquire or reconcile (`granted`), since only
+        // it knows which operation it sent
         (Some(px::outcome::Kind::WriterLock(w)), TargetKind::WriterLock) => {
             if !matches!(
                 w.state,
@@ -2100,6 +2481,11 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             }
             id(&w.commit_id, "commit_id")?;
         }
+        // S4.7: at most a full page of well-formed rows and an optional commit; the lb, which knows the op it sent,
+        // requires the per-op shape (one row for PUT and GET, none for DELETE, a commit for the writes)
+        (Some(px::outcome::Kind::IdentityMapping(m)), TargetKind::IdentityMapping) => {
+            validate_identity_mapping_done(m)?;
+        }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
     }
@@ -2110,6 +2496,39 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         return Err(ExecError::Missing {
             field: "audit.persisted",
         });
+    }
+    Ok(())
+}
+
+/// (S4.7) An `IdentityMappingDone`: at most [`px::IDENTITY_MAPPING_LIST_MAX`] entries, each a known subject kind, a
+/// 16-byte subject and admin, a binary SID and a generation >= 1; a commit that is empty or 16 bytes. Values are never
+/// named in the error.
+fn validate_identity_mapping_done(m: &px::IdentityMappingDone) -> Result<()> {
+    if u32::try_from(m.mappings.len()).map_or(true, |n| n > px::IDENTITY_MAPPING_LIST_MAX) {
+        return Err(ExecError::Length { field: "mappings" });
+    }
+    for e in &m.mappings {
+        if !matches!(
+            e.subject_kind,
+            px::SUBJECT_KIND_PRINCIPAL | px::SUBJECT_KIND_GROUP
+        ) {
+            return Err(ExecError::BadCode {
+                field: "mappings.subject_kind",
+                code: e.subject_kind,
+            });
+        }
+        id(&e.subject, "mappings.subject")?;
+        id(&e.admin, "mappings.admin")?;
+        bounded(&e.sid, MIN_SID, MAX_SID, "mappings.sid")?;
+        if !binary_sid(&e.sid) {
+            return Err(ExecError::Inconsistent {
+                rule: "a mapping's sid is an MS-DTYP binary SID",
+            });
+        }
+        nonzero(e.generation, "mappings.generation")?;
+    }
+    if !m.commit_id.is_empty() {
+        id(&m.commit_id, "commit_id")?;
     }
     Ok(())
 }

@@ -28,7 +28,14 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # those are P7 and P2. S1.23 P3b-2 S4: it also names CP-014 and CP-019 (both already in `default` and `generic`), so
 # `cfg(feature = "data-path")` is the one condition the exec server compiles under (its pool store and its metadata
 # reads); a product build compiles the exec server, and the start wires it from S5.
-data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta"]
+# S4.12 slice 1 (XO approval, 12 November 2026): it also enables object-io's `ec-provisional` (one-stripe erasure coding
+# behind the `ec_layout` key, off when absent; coding scheme 0x8001 is SEAM-04 OD-PF-14 provisional). No EC provider is
+# linked: the parity coder is injected (`src/ec.rs`). S4.12 slice 2 (the XO's ruling of 12 November 2026 under SEAM-16
+# OD-EXT-03 interim (b)): it also enables nv-stx-extension's C ABI loader (`cabi-prototype`), through which the start
+# loads CP-012's `nv-stx.ec.v1` library from `[ec_provider]` only when `ec_layout` is set. This feature of this crate is
+# the one artifact feature check-layers allows to enable the loader, for that one family (CT-EXT-95's allow-list); no
+# Cargo edge to CP-012 exists, of any kind.
+data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype"]
 # D35 item 4 (SEAM-10 §3.24; SEAM-01 §3.3 [fabric-providers]): the non-NVIDIA RDMA provider. In neither `default`
 # nor `generic`; with the null-backend fabric shim only, it cannot register on any host.
 provider-fabric = ["dep:nv-stx-fabric-transport"]
@@ -47,12 +54,13 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # DoD row (C4)
 # D9 E2b: it also names CP-014, whose `PoolLifecycle::open` opens the bed file's pools and whose store the GET engine
 # reads (already in `default`; named here so the bed build never depends on the default set)
-# The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
-# an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
-# (tests/bed_log.rs).
+# The log subscriber (tracing-subscriber) is no longer bed-only: since the XO's S1.23 e2e finding (11 November 2026,
+# the lb's ruling of 10 November 2026) every build installs it (the plain dependency below, tests/bed_log.rs). The bed
+# keeps only the pool spool its lines move to.
 # WP-D0-15 task 5 (SEAM-11 §3.20): it also names CP-013, whose `local-dev` proposal the kernel placement guard
 # validates before the data path uses a pool's allocation (in `default` too; named for the same reason as CP-014)
-bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber", "data-path", "nv-stx-kernel/outbox-scan-mint"]
+# TrustedTime T2b-3 (SEAM-06 §3.15.4): it also enables nv-stx-net's `nts`, the NTS-KE client the time sampler dials
+bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "data-path", "nv-stx-kernel/outbox-scan-mint", "nv-stx-net/nts"]
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
@@ -76,10 +84,16 @@ bench-ack-before-publish = ["bed-config-source"]
 # (`dev_failpoints_is_never_in_a_release_set` in src/main.rs); `xtask dist` refuses it by name in every artifact graph
 # (`nv_stx_build::graph::forbidden_feature`).
 dev-failpoints = []
+# S4.6 slice 2: installs the reference version-lifecycle provider (SEAM-16 nv-stx.version-lifecycle.v1), so a bucket can
+# be versioned. In neither default nor generic nor any dist build (XO D2, 9 November 2026): without it every
+# PutBucketVersioning is 501 and every bucket stays unversioned.
+provider-version-lifecycle = ["dep:nv-stx-version-lifecycle-reference"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true, features = ["placement"] }
-nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
+# `audit-spool` (SEAM-01 0.77, [kernel-features]): the S1 node spool and its writer (SEAM-18 §3.7), the kernel's only
+# edge to nv-stx-journal; storage is the feature's one grantee (layers.toml INV-WS-61 `optional_via`)
+nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers", "audit-spool"] }
 nv-stx-object-io = { workspace = true }
 nv-stx-extension = { workspace = true, features = ["full", "systemd-units"] }
 nv-stx-extension-api = { workspace = true }
@@ -91,7 +105,8 @@ nv-stx-metadata = { workspace = true }
 nv-stx-encoded-store = { workspace = true }
 nv-stx-locks = { workspace = true }
 nv-stx-topology = { workspace = true }
-nv-stx-admission = { workspace = true }
+# SEAM-21 slice 1: `json` parses a PutBucketLimits change and renders the GetBucketLimits view (serde_json, [library])
+nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
 nv-stx-backup = { workspace = true }
 nv-stx-billing = { workspace = true }
@@ -114,6 +129,8 @@ nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
 # `dev-gate` only (bed): the development gate provider's HookDispatcher
 nv-stx-dev-gate = { workspace = true, optional = true }
+# `provider-version-lifecycle` only: the reference versioning provider (S4.6 slice 2)
+nv-stx-version-lifecycle-reference = { workspace = true, optional = true }
 nv-stx-fabric-transport = { workspace = true, optional = true }
 # D36 D9-1a: the `nv-stx.storage-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
 # provider crate, as in nv-stx-lb
@@ -133,8 +150,9 @@ rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"
 prost = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
-# The bed's stderr log, `bed-config-source` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
-tracing-subscriber = { workspace = true, optional = true }
+# The process log, every build (`src/log.rs`: the nvstx.log.v1 subscriber `main` installs first; the XO's S1.23 e2e
+# finding of 11 November 2026, as in nv-stx-lb; [library], confined to lb and storage)
+tracing-subscriber = { workspace = true }
 # D9-4 pilot: the exec server finds a namespace's allocation by decoding the open pool's ALLOC.desc files (decode only;
 # the [artifacts] row names it). Also the PUT executor's tests' `DurabilityReceipt` types (D9-3b)
 nv-stx-format = { workspace = true }
@@ -173,10 +191,16 @@ rustls = { workspace = true }
 # src/catalog_source/tests.rs builds a run-scoped P-384 cluster root and its signed trust bundle (the bed CA is P-256
 # and cannot sign a bundle); dev edge only, [library], already in the graph through nv-stx-identity
 rcgen = { workspace = true }
-# S6.20 E3b-2 / S6.25 slice 1 (P3b-2 S4: option (A) is data-path): the integrity-alarm tests capture the exec's WARN and
-# ERROR lines (`exec/put_tests.rs` `captured_log`) in every `data-path` build, not only the bed's (whose normal edge is
-# `dep:tracing-subscriber`); dev edge only, [library]
-tracing-subscriber = { workspace = true }
+# S4.12 slice 2: the export shim of the test fixture library `examples/ec_fixture_other_family.rs` (a provider of another
+# family, which storage's loading of `nv-stx.ec.v1` must refuse); dev edge only, std only, already in the graph through
+# nv-stx-extension's loader
+nv-stx-provider-abi = { workspace = true }
+
+# S4.12 slice 2 (test tooling, never packaged): a provider library of the test family `nv-stx.test.xor.v1`, built by
+# `cargo test` beside the unit tests, which load it through storage's `[ec_provider]` path and expect the family refusal
+[[example]]
+name = "ec_fixture_other_family"
+crate-type = ["cdylib"]
 
 [lints]
 workspace = true

@@ -74,6 +74,7 @@ fn card_facts() -> PlatformFacts {
         // as the agent builds them (facts::admit): the installed host only, so no worker_rpc (EX-D0-07's card)
         installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
@@ -93,6 +94,7 @@ fn generic_facts() -> PlatformFacts {
         card: String::new(),
         installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 
@@ -647,6 +649,9 @@ mod upgrades;
 
 /// WP-D0-07 S1.7 PR-2: `POST /v1/system/plugin-installations` against a fake helper.
 mod installs;
+
+/// WP-D1-18 slice 2: the recovery evidence's providers section over this store's installation records.
+mod recovery_evidence;
 
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
@@ -2056,6 +2061,55 @@ fn a_corrupt_operation_is_an_error_never_an_older_rev() {
     assert_eq!((op_records_of(&h, &a_id), op_records_of(&h, &b_id)), (2, 2));
 }
 
+/// WP-D1-18 slice 2 (XO-raised HIGH): `GET /v1/recovery/evidence` never hides a corrupt operation behind
+/// `available: true`. On the bed of `a_corrupt_operation_is_an_error_never_an_older_rev` (A corrupt, B valid), the
+/// pending-operations section is available and lists A in `corrupt_operations` by id with `corrupt: true` and
+/// `corrupt_count` "1", with nothing of A's record (no kind, state or target); A is not among the pending operations
+/// and the valid B is.
+#[test]
+fn recovery_evidence_lists_a_corrupt_operation_by_id_only() {
+    use nv_stx_mgmt_api::recovery::EvidenceSection;
+    let d = tmp("evidence-corrupt");
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let epoch = nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap();
+    let mint = |b: u8| {
+        ops::mint(
+            &PackageUploadId::from_bytes([b; 16]).unwrap(),
+            initiator,
+            None,
+            epoch,
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    let (a, b) = (mint(0x31), mint(0x32));
+    {
+        let h = host(&d.0, card_facts());
+        let _ = tokens(&h);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        let (ty, _, payload) = ops::entry(&a).unwrap();
+        journal.append_batch(&[(ty, 1, payload.clone())]).unwrap();
+        journal.append_batch(&[ops::entry(&b).unwrap()]).unwrap();
+        // A's rev 2: undecodable (payload_version 2), but key 1 still names A
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let (a_id, b_id) = (a.operation_id.to_text(), b.operation_id.to_text());
+    let EvidenceSection::Available(p) = crate::recovery::evidence::pending_operations(&h) else {
+        panic!("the pending operations section is not available");
+    };
+    assert_eq!(p.corrupt_count, "1");
+    assert_eq!(p.corrupt_operations.len(), 1);
+    assert_eq!(p.corrupt_operations[0].id, a_id);
+    assert!(p.corrupt_operations[0].corrupt);
+    assert!(p.operations.iter().all(|o| o.id != a_id));
+    assert!(p.operations.iter().any(|o| o.id == b_id));
+    // by id only: the serialized corrupt entry is exactly {id, corrupt}
+    let v = serde_json::to_value(&p.corrupt_operations[0]).unwrap();
+    assert_eq!(v, serde_json::json!({ "id": a_id, "corrupt": true }));
+}
+
 /// Every `0x0040` record in the journal, decodable or not.
 fn op_record_count(h: &Arc<ClaimHost>) -> usize {
     use nv_stx_mgmt_api::operation as op;
@@ -3407,6 +3461,7 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
                 upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
                 owner: PrincipalId::from_bytes([2; 16]).unwrap(),
                 release_id: "fixture-0.3.0".to_owned(),
+                removal: None,
             };
             journal
                 .append_batch(&[(
@@ -4909,6 +4964,7 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
                 upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
                 owner: PrincipalId::from_bytes([2; 16]).unwrap(),
                 release_id: "fixture-0.3.0".to_owned(),
+                removal: None,
             };
             journal
                 .append_batch(&[(
@@ -4947,15 +5003,17 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
     // DENY: nothing journalled or queued before a plan exists
     let unknown = ArtifactDigest([0xdd; 32]);
     assert_eq!(
-        p.start_core_update(&unknown, &queue, &AllPass).unwrap_err(),
+        p.start_core_update(&unknown, &queue, (0, 0), &AllPass)
+            .unwrap_err(),
         CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND)
     );
     assert_eq!(
-        p.start_core_update(&plugin, &queue, &AllPass).unwrap_err(),
+        p.start_core_update(&plugin, &queue, (0, 0), &AllPass)
+            .unwrap_err(),
         CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
     );
     assert_eq!(
-        p.start_core_update(&dev_core, &queue, &AllPass)
+        p.start_core_update(&dev_core, &queue, (0, 0), &AllPass)
             .unwrap_err(),
         CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
     );
@@ -4963,7 +5021,7 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
     assert_eq!(queued(), 0);
     // DENY: the product's sources fail the plan closed; the refusal is journalled, nothing is queued
     let Err(CoreUpdateRefusal::Plan { code, upgrade_id }) =
-        p.start_core_update(&core, &queue, &NoSources)
+        p.start_core_update(&core, &queue, (0, 0), &NoSources)
     else {
         panic!("a sourceless plan must be refused");
     };
@@ -4975,7 +5033,9 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
     assert_eq!(recs[0].from_digest, BOOTSTRAP_FROM_DIGEST);
     assert_eq!(queued(), 0);
     // ALLOW: an eligible core with an all-pass plan is queued, naming its started record's seq and manifest
-    let s = p.start_core_update(&core, &queue, &AllPass).unwrap();
+    let s = p
+        .start_core_update(&core, &queue, (0, 0), &AllPass)
+        .unwrap();
     let recs = upgrades(p);
     assert_eq!(recs.len(), 2);
     assert_eq!(recs[1].state, urec::StateCode::Started);
@@ -4998,7 +5058,8 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
     assert_eq!(started_seq, s.journal_seq);
     // DENY: one upgrade at a time
     assert_eq!(
-        p.start_core_update(&core, &queue, &AllPass).unwrap_err(),
+        p.start_core_update(&core, &queue, (0, 0), &AllPass)
+            .unwrap_err(),
         CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
     );
     assert_eq!(queued(), 1);
@@ -5050,7 +5111,9 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
         blocked: Cell::new(false),
     };
     // ALLOW: queued at epoch 2, and a transition was held off while the plan ran
-    let s = p.start_core_update(&digest, &queue, &probe).unwrap();
+    let s = p
+        .start_core_update(&digest, &queue, (0, 0), &probe)
+        .unwrap();
     assert!(
         probe.blocked.get(),
         "the plan ran without the mode's read lock"
@@ -5067,7 +5130,8 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
     // DENY: after the disable the development core is refused before any plan, and nothing more is queued
     c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
     assert_eq!(
-        p.start_core_update(&digest, &queue, &probe).unwrap_err(),
+        p.start_core_update(&digest, &queue, (0, 0), &probe)
+            .unwrap_err(),
         CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
     );
     assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
@@ -5075,3 +5139,6 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
 
 /// SEAM-19 §3.15 step 7's "or supplied" on the staging path (rulings R1, R2), over the reference's v13 goldens.
 mod supplied;
+
+/// SEAM-19 §3.28.2 step 7 through the dependencies (the XO's ruling, 12 Nov 2026), over the reference's v15 goldens.
+mod vendor_linked;

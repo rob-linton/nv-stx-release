@@ -1004,6 +1004,68 @@ fn a_segment_whose_every_record_is_dead_is_reclaimed_and_its_bytes_return() {
     assert_eq!(read_all(&st, &sc, &r3[0]), b);
 }
 
+/// The reclaim scan's "not clean" is per pass, never a permanent mark (XO question of 11 Nov 2026, from run 15c's
+/// "a scanned segment is not clean; it is never reclaimed" warnings on main). A segment scanned while a group-commit
+/// write is still landing (record 2's bytes not yet on disk, record 3's already written past them) is reported not
+/// clean on that pass and lists only the records before the gap; once the write lands, the next scan reports it clean
+/// with every record, and the dead set naming them all unlinks it (no persistent state: `scan_blocking` re-reads
+/// every segment on every call, and the reclaimer rescans on every tick).
+#[test]
+fn a_segment_scanned_mid_write_is_clean_on_a_later_scan_and_is_then_reclaimed() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let rc = scope(&OWNER, StoreOps::RECLAIM);
+    let rd = scope(&OWNER, StoreOps::READ);
+    let tlvs = [profile_context()];
+    let (a, b, c) = (pattern(51, 5_000), pattern(52, 9_000), pattern(53, 7_000));
+    let w = [
+        record(1, OWNER.security_domain_id, &a, &tlvs),
+        record(2, OWNER.security_domain_id, &b, &tlvs),
+        record(3, OWNER.security_domain_id, &c, &tlvs),
+    ];
+    let receipts = block_on(st.write_records(&sc, batch(&w))).unwrap();
+    assert_eq!(segments(&pool), 1);
+    let seg = SegmentRef::of(&receipts[0]);
+    let (r2, r3) = (&receipts[1], &receipts[2]);
+    assert_eq!(r2.locator.segment_id, r3.locator.segment_id);
+    assert!(r2.locator.offset < r3.locator.offset);
+
+    // record 2 still in flight: its span is zeros on disk while record 3 lies beyond it
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r2.locator.segment_id));
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let span = usize::try_from(r3.locator.offset - r2.locator.offset).unwrap();
+    let mut landed = vec![0u8; span];
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.read_exact(&mut landed).unwrap();
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.write_all(&vec![0u8; span]).unwrap();
+    let mid = block_on(st.scan_segments(&rd)).unwrap();
+    assert_eq!(mid.len(), 1);
+    assert!(
+        !mid[0].clean,
+        "a write still landing leaves this pass not clean"
+    );
+    let ids: Vec<RecordId> = mid[0].records.iter().map(|r| r.record_id).collect();
+    assert_eq!(ids, vec![rid(1)]);
+
+    // the write lands: the next pass is clean with every record, and the segment is reclaimed
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.write_all(&landed).unwrap();
+    drop(f);
+    let later = block_on(st.scan_segments(&rd)).unwrap();
+    assert_eq!(later.len(), 1);
+    assert!(later[0].clean, "the same segment is clean on the next scan");
+    let ids: Vec<RecordId> = later[0].records.iter().map(|r| r.record_id).collect();
+    assert_eq!(ids, vec![rid(1), rid(2), rid(3)]);
+    block_on(st.reclaim_dead_segment(&rc, seg, &[rid(1), rid(2), rid(3)])).unwrap();
+    assert_eq!(segments(&pool), 0);
+}
+
 /// WP-D0-13 task 6, the lane race: a record appended to the segment after the caller's scan (the lane was still
 /// writing it) is seen by the store's re-read, after it ended the lane, so the segment is kept and that record still
 /// reads back; the ended lane takes no further record, and the next write goes to a fresh segment and succeeds.
@@ -1416,6 +1478,8 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             carrier_is_object: false,
             // a v1 value (no audit fields): still listed after E3
             audit: None,
+            part: None,
+            complete: None,
         };
         let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
         let commit = block_on(st.write_records(
@@ -1482,4 +1546,1306 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
         let after = store(&pool).scan_object_meta_blocking(&sc).unwrap();
         assert_eq!(after, vec![(meta, rebuilt(&commit[0]))]);
     }
+}
+
+/// Segment recycling (XO format approval, 10 Nov 2026; plan segment-recycling with nv-stx7 C1-C4 and nv-stx R1-R2): a
+/// dead segment's file goes to its allocation's free list and the next segment of the same allocation and security
+/// domain takes it, with the RECYCLED bit and every record bound to the new segment ID. The filesystem and the format
+/// crate's decoders are the oracles; nothing here reads through the code under test to judge it.
+mod recycling {
+    use super::*;
+    use nv_stx_cp_014_xfs_store::recycle::free_dir;
+    use nv_stx_format::crc32c::crc32c;
+    use nv_stx_format::record::{
+        RecordHeaderV1, TLV_CRITICAL, TLV_SEGMENT_BINDING, block_crcs, encode_record_prefix,
+        encode_trailer, n_blocks, span_len,
+    };
+    use nv_stx_format::segment::{SEG_REQ_RECYCLED, SegmentHeaderV1, decode_segment_header};
+
+    const D2: [u8; 16] = [0xD2; 16];
+
+    fn recycling(pool: &Pool) -> XfsStore {
+        store(pool).with_segment_recycling(true)
+    }
+
+    /// The segment header on disk, decoded by the format crate.
+    fn header_of(pool: &Pool, seg: &[u8; 16]) -> SegmentHeaderV1 {
+        let b = std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, seg))).unwrap();
+        decode_segment_header(&b[..4096], DecodeOptions::default()).unwrap()
+    }
+
+    fn seg_len(pool: &Pool, seg: &[u8; 16]) -> u64 {
+        std::fs::metadata(pool.file(&segment_path(&OWNER.allocation_id, seg)))
+            .unwrap()
+            .len()
+    }
+
+    /// The `.seg` files of `domain`'s free list, from the filesystem.
+    fn free_files(pool: &Pool, domain: &[u8; 16]) -> Vec<std::path::PathBuf> {
+        let Ok(d) = std::fs::read_dir(pool.file(&free_dir(&OWNER.allocation_id, domain))) else {
+            return Vec::new();
+        };
+        d.map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+            .collect()
+    }
+
+    fn write(
+        st: &XfsStore,
+        id: u64,
+        domain: [u8; 16],
+        payload: &[u8],
+        tlvs: &[Tlv],
+    ) -> nv_stx_encoded_store::receipt::DurabilityReceipt {
+        let sc = scope(&OWNER, rw());
+        block_on(st.write_records(&sc, batch(&[record(id, domain, payload, tlvs)])))
+            .unwrap()
+            .remove(0)
+    }
+
+    /// Reclaims `seg` with `dead` as its dead set, under a RECLAIM scope.
+    fn reclaim(st: &XfsStore, seg: SegmentRef, dead: &[u64]) -> Result<(), NvStxError> {
+        let rc = scope(&OWNER, StoreOps::RECLAIM);
+        let dead: Vec<RecordId> = dead.iter().map(|i| rid(*i)).collect();
+        block_on(st.reclaim_dead_segment(&rc, seg, &dead))
+    }
+
+    fn read_err(
+        st: &XfsStore,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+        locator: nv_stx_format::locator::RecordLocatorV1,
+    ) -> ErrorCode {
+        let mut buf = vec![0u8; r.stored_length as usize];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator,
+            range: None,
+        };
+        let e = block_on(st.read_record(&scope(&OWNER, rw()), req, &mut buf)).unwrap_err();
+        assert!(buf.iter().all(|b| *b == 0), "no payload byte released");
+        code(&e)
+    }
+
+    /// Option (A): a one-sync carrier's OBJECT_META naming `key`.
+    #[cfg(feature = "object-meta")]
+    fn carrier(key: &[u8]) -> Tlv {
+        let meta = nv_stx_format::object_meta::ObjectMetaV1 {
+            bucket: [0x11; 16],
+            generation: [0x12; 16],
+            commit_id: [0x13; 16],
+            manifest_id: [0x14; 16],
+            policy_generation: 3,
+            placement_generation: 1,
+            committed_at_ns: 1_794_000_000_000_000_000,
+            logical_length: 1,
+            sha256: [0x15; 32],
+            etag: b"\"etag\"".to_vec(),
+            key: key.to_vec(),
+            content_type: b"text/plain".to_vec(),
+            principal: vec![0x16; 59],
+            user_metadata: Vec::new(),
+            tags: Vec::new(),
+            records: Vec::new(),
+            carrier_is_object: true,
+            audit: None,
+            part: None,
+            complete: None,
+        };
+        object_meta_tlv(meta.encode().unwrap())
+    }
+
+    /// The record TLVs: PROFILE_CONTEXT, plus (one-sync builds) an OBJECT_META carrier naming `key`.
+    fn tlvs(key: &[u8]) -> Vec<Tlv> {
+        #[allow(unused_mut)]
+        let mut v = vec![profile_context()];
+        #[cfg(feature = "object-meta")]
+        v.push(carrier(key));
+        #[cfg(not(feature = "object-meta"))]
+        let _ = key;
+        v
+    }
+
+    /// The keys the start's crash replay would publish (one-sync builds), from the blocks alone.
+    #[cfg(feature = "object-meta")]
+    fn replayed(pool: &Pool) -> Vec<Vec<u8>> {
+        let scan = store(pool)
+            .scan_object_meta_bounded(&scope(&OWNER, StoreOps::READ))
+            .unwrap();
+        assert!(scan.damaged.is_empty() && scan.quarantined.is_empty());
+        assert!(scan.tail_unverified.is_empty());
+        scan.metas.into_iter().map(|(m, _)| m.key).collect()
+    }
+
+    /// ALLOW + INV-PF-18 DENY. Three 64 KiB records, all dead, reclaimed: the file moves to the free list (not
+    /// unlinked). One short record later takes it as a new segment with the RECYCLED bit, a fresh ID and generation,
+    /// the old length kept (no zero pass over it).
+    /// - ALLOW: the new record reads back byte for byte; its prefix on disk carries SEGMENT_BINDING = the new ID.
+    /// - DENY: every old receipt's read is refused with no payload byte (its segment ID names no file); an old
+    ///   locator re-aimed at the recycled file (new ID and generation, the old offset and prefix CRC, where the old
+    ///   prefix still lies) is refused too.
+    /// - The scan lists only the new record, clean; crash replay (one-sync builds) publishes only the new carrier,
+    ///   none of the old life's.
+    #[test]
+    fn a_recycled_segment_reads_back_only_its_new_life() {
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let sc = scope(&OWNER, rw());
+        let d = OWNER.security_domain_id;
+        let olds: Vec<Vec<u8>> = (0..3).map(|i| pattern(60 + i, 65_536)).collect();
+        let old: Vec<_> = olds
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                write(
+                    &st,
+                    i as u64 + 1,
+                    d,
+                    p,
+                    &tlvs(format!("old-{i}").as_bytes()),
+                )
+            })
+            .collect();
+        let a = SegmentRef::of(&old[0]);
+        assert!(old.iter().all(|r| SegmentRef::of(r) == a));
+        let old_len = seg_len(&pool, &a.segment_id);
+        reclaim(&st, a, &[1, 2, 3]).unwrap();
+        assert_eq!(segments(&pool), 0, "the dead segment left s/");
+        assert_eq!(free_files(&pool, &d).len(), 1, "and is on the free list");
+
+        let new_payload = pattern(70, 9_000);
+        let n = write(&st, 4, d, &new_payload, &tlvs(b"new"));
+        let b = SegmentRef::of(&n);
+        assert_ne!(b.segment_id, a.segment_id);
+        assert!(b.segment_generation > a.segment_generation);
+        assert!(free_files(&pool, &d).is_empty(), "the free file was taken");
+        let hb = header_of(&pool, &b.segment_id);
+        assert_eq!(hb.required_features, SEG_REQ_RECYCLED);
+        assert!(
+            seg_len(&pool, &b.segment_id) >= old_len,
+            "the old extents are kept"
+        );
+        // ALLOW
+        assert_eq!(read_all(&st, &sc, &n), new_payload);
+        let prefix = {
+            let f = std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, &b.segment_id)))
+                .unwrap();
+            decode_record_prefix(
+                &f[n.locator.offset as usize..],
+                &RawCodes,
+                DecodeOptions::default(),
+            )
+            .unwrap()
+        };
+        let binding: Vec<&Tlv> = prefix
+            .header
+            .tlvs
+            .iter()
+            .filter(|t| t.typ == TLV_SEGMENT_BINDING)
+            .collect();
+        assert_eq!(binding.len(), 1);
+        assert_eq!(binding[0].value, b.segment_id.to_vec());
+        assert_eq!(binding[0].flags, TLV_CRITICAL);
+        // DENY: the old receipts
+        for r in &old {
+            assert_eq!(read_err(&st, r, r.locator), pf::PF_OWNERSHIP_MISMATCH);
+        }
+        // DENY: an old locator re-aimed at the recycled file, over the old record's intact prefix
+        let r = &old[1];
+        assert!(r.locator.offset > n.locator.offset + u64::from(n.locator.span_len));
+        let aimed = nv_stx_format::locator::RecordLocatorV1 {
+            segment_id: b.segment_id,
+            segment_generation: b.segment_generation,
+            ..r.locator
+        };
+        assert_eq!(read_err(&st, r, aimed), pf::PF_OWNERSHIP_MISMATCH);
+        // the scan lists only the new life, clean
+        let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].segment, b);
+        assert!(scanned[0].clean);
+        let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+        assert_eq!(ids, vec![rid(4)]);
+        #[cfg(feature = "object-meta")]
+        assert_eq!(replayed(&pool), vec![b"new".to_vec()]);
+    }
+
+    /// nv-stx7 C2, byte-exact. The old life's payload holds a well-formed record (magic, the predicted next segment
+    /// generation, this allocation's tenant, namespace, domain and allocation IDs, a valid prefix CRC, payload and
+    /// trailer; on one-sync builds an OBJECT_META carrier) placed exactly where the new life's chain ends. Case (a):
+    /// no SEGMENT_BINDING. Case (b): a binding of another segment ID. Without the binding rule the forgery would be
+    /// owned (checked against a plain header of the same generation). After the recycle the scan, the reads and crash
+    /// replay list nothing from it, and nothing of it is published.
+    #[test]
+    fn a_forged_record_in_an_old_payload_never_parses_as_the_new_life() {
+        for wrong_binding in [false, true] {
+            let pool = pool_with(AllocationState::Active);
+            let st = recycling(&pool);
+            let d = OWNER.security_domain_id;
+            // the prefix the store writes for the old record (its length fixes where the payload starts)
+            let old_payload_len = 65_536usize;
+            let like = |generation: u64, len: usize, tlvs: Vec<Tlv>| RecordHeaderV1 {
+                segment_generation: generation,
+                stored_length: len as u64,
+                check_block_size: CHECK_BLOCK,
+                record_sequence: 1,
+                tlvs,
+                ..record_header(&OWNER, test_id(0xF0, 1), len as u64)
+            };
+            let old_prefix_len = encode_record_prefix(
+                &like(1, old_payload_len, tlvs(b"old")),
+                &block_crcs(&vec![0; old_payload_len], CHECK_BLOCK).unwrap(),
+                &RawCodes,
+            )
+            .unwrap()
+            .0
+            .len();
+            // the forgery: the next generation (2), every ID right, CRCs right
+            let fp = pattern(9, 1_000);
+            let mut ftlvs = tlvs(b"forged");
+            if wrong_binding {
+                ftlvs.push(Tlv {
+                    typ: TLV_SEGMENT_BINDING,
+                    flags: TLV_CRITICAL,
+                    value: test_id(0x5B, 99).to_vec(),
+                });
+            }
+            let fh = like(2, fp.len(), ftlvs);
+            let crcs = block_crcs(&fp, CHECK_BLOCK).unwrap();
+            let (fprefix, fcrc) = encode_record_prefix(&fh, &crcs, &RawCodes).unwrap();
+            let fspan = span_len(fprefix.len() as u64, fp.len() as u64, ALIGN).unwrap() as usize;
+            let trailer = encode_trailer(
+                &fh,
+                fcrc,
+                crc32c(&fp),
+                n_blocks(fp.len() as u64, CHECK_BLOCK).unwrap(),
+            );
+            let mut forged = fprefix.clone();
+            forged.extend_from_slice(&fp);
+            forged.resize(fspan - trailer.len(), 0);
+            forged.extend_from_slice(&trailer);
+            // non-vacuous: the forgery decodes, and a plain segment of generation 2 would own case (a)
+            let fd = decode_record_prefix(&forged, &RawCodes, DecodeOptions::default()).unwrap();
+            // the new life: one record of span 4096 at 4096, so its chain ends at 8192
+            let at = 8192 - 4096 - old_prefix_len;
+            let mut old_payload = pattern(8, old_payload_len);
+            old_payload[at..at + forged.len()].copy_from_slice(&forged);
+            let o = write(&st, 1, d, &old_payload, &tlvs(b"old"));
+            assert_eq!(
+                prefix_len_on_disk(&pool, &o) as usize,
+                old_prefix_len,
+                "harness"
+            );
+            reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+            let n = write(&st, 2, d, &pattern(10, 100), &tlvs(b"new"));
+            assert_eq!(
+                (n.locator.offset, n.locator.span_len),
+                (4096, 4096),
+                "harness: the new chain ends at 8192"
+            );
+            let hb = header_of(&pool, &n.locator.segment_id);
+            assert!(hb.is_recycled());
+            assert_eq!(
+                fd.header.segment_generation, hb.segment_generation,
+                "the predicted generation"
+            );
+            let plain = SegmentHeaderV1 {
+                required_features: 0,
+                ..hb.clone()
+            };
+            assert_eq!(plain.owns_record(&fd.header), !wrong_binding);
+            assert!(!hb.owns_record(&fd.header));
+            // the forgery's bytes are on disk at 8192, whole
+            let f = std::fs::read(
+                pool.file(&segment_path(&OWNER.allocation_id, &n.locator.segment_id)),
+            )
+            .unwrap();
+            assert_eq!(&f[8192..8192 + forged.len()], &forged[..]);
+            // DENY: the scan lists only the new record; a read aimed at the forgery is refused
+            let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+            let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+            assert_eq!(ids, vec![rid(2)], "wrong binding: {wrong_binding}");
+            assert!(scanned[0].clean);
+            let aimed = nv_stx_format::locator::RecordLocatorV1 {
+                offset: 8192,
+                span_len: fspan as u32,
+                prefix_crc: fcrc,
+                ..n.locator
+            };
+            let mut as_forged = n.clone();
+            as_forged.record_id = RecordId::from_bytes(test_id(0xF0, 1)).unwrap();
+            as_forged.stored_length = fp.len() as u64;
+            assert_eq!(read_err(&st, &as_forged, aimed), pf::PF_OWNERSHIP_MISMATCH);
+            #[cfg(feature = "object-meta")]
+            assert_eq!(
+                replayed(&pool),
+                vec![b"new".to_vec()],
+                "nothing forged is published"
+            );
+        }
+    }
+
+    /// nv-stx7 C1 and C3: the take checks the free file's own header, never its path. A free file in the right
+    /// directory whose header names another allocation, another security domain, or another allocation generation
+    /// (a bump) is unlinked, never reused: the next segment is a fresh one (no RECYCLED bit). PRESERVE: an untouched
+    /// free file is taken.
+    #[test]
+    fn a_free_file_whose_header_names_another_scope_is_unlinked_not_reused() {
+        type Edit = fn(&mut SegmentHeaderV1);
+        let cases: [(&str, Edit); 4] = [
+            ("another allocation", |h| h.allocation_id = [0xE1; 16]),
+            ("another domain", |h| h.security_domain_id = D2),
+            ("another allocation generation", |h| {
+                h.allocation_generation = 2
+            }),
+            ("unchanged (PRESERVE)", |_| {}),
+        ];
+        for (why, edit) in cases {
+            let pool = pool_with(AllocationState::Active);
+            let st = recycling(&pool);
+            let d = OWNER.security_domain_id;
+            let o = write(&st, 1, d, &pattern(1, 20_000), &tlvs(b"o"));
+            reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+            let free = free_files(&pool, &d);
+            assert_eq!(free.len(), 1);
+            let mut img = std::fs::read(&free[0]).unwrap();
+            let mut h = decode_segment_header(&img[..4096], DecodeOptions::default()).unwrap();
+            edit(&mut h);
+            img[..4096]
+                .copy_from_slice(&nv_stx_format::segment::encode_segment_header(&h).unwrap());
+            std::fs::write(&free[0], &img).unwrap();
+            let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"n"));
+            let recycled = header_of(&pool, &n.locator.segment_id).is_recycled();
+            assert_eq!(recycled, why.starts_with("unchanged"), "{why}");
+            assert!(free_files(&pool, &d).is_empty(), "{why}: unlinked or taken");
+            assert_eq!(read_all(&st, &scope(&OWNER, rw()), &n), pattern(2, 9_000));
+        }
+    }
+
+    /// Scope DENY (INV-PF-07): a free file of security domain d1 is never chosen for a segment of domain d2, which
+    /// gets a fresh file; the d1 file waits, and the next d1 segment takes it.
+    #[test]
+    fn a_free_file_of_one_security_domain_is_never_taken_for_another() {
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let d1 = OWNER.security_domain_id;
+        let o = write(&st, 1, d1, &pattern(1, 20_000), &tlvs(b"o"));
+        reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+        assert_eq!(free_files(&pool, &d1).len(), 1);
+        let x = write(&st, 2, D2, &pattern(2, 9_000), &tlvs(b"x"));
+        assert!(!header_of(&pool, &x.locator.segment_id).is_recycled());
+        assert_eq!(
+            free_files(&pool, &d1).len(),
+            1,
+            "d1's file not taken for d2"
+        );
+        let y = write(&st, 3, d1, &pattern(3, 9_000), &tlvs(b"y"));
+        assert!(header_of(&pool, &y.locator.segment_id).is_recycled());
+        assert!(free_files(&pool, &d1).is_empty());
+    }
+
+    /// Crash (plan item 5, nv-stx R1). In a recycled file: an acknowledged record, then a record torn at the crash
+    /// (its prefix CRC broken), then the old life's bytes. After a restart (a fresh store over the pool) the log ends
+    /// at the torn record: the acknowledged one is listed and reads back, the scan is clean, and crash replay neither
+    /// fails the start nor reports damage.
+    #[test]
+    fn a_torn_new_record_ends_the_recycled_log_and_keeps_every_acknowledged_one() {
+        let pool = pool_with(AllocationState::Active);
+        let d = OWNER.security_domain_id;
+        let ack = pattern(81, 9_000);
+        let n1 = {
+            let st = recycling(&pool);
+            let olds: Vec<_> = (0..3)
+                .map(|i| write(&st, i + 1, d, &pattern(70 + i, 65_536), &tlvs(b"old")))
+                .collect();
+            reclaim(&st, SegmentRef::of(&olds[0]), &[1, 2, 3]).unwrap();
+            let n1 = write(&st, 4, d, &ack, &tlvs(b"n1"));
+            let n2 = write(&st, 5, d, &pattern(82, 9_000), &tlvs(b"n2"));
+            assert!(header_of(&pool, &n1.locator.segment_id).is_recycled());
+            // the crash tears n2: a byte of its CRC-covered fixed header
+            let path = pool.file(&segment_path(&OWNER.allocation_id, &n2.locator.segment_id));
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let mut b = [0u8; 1];
+            f.seek(SeekFrom::Start(n2.locator.offset + 100)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            b[0] ^= 0x5A;
+            f.seek(SeekFrom::Start(n2.locator.offset + 100)).unwrap();
+            f.write_all(&b).unwrap();
+            n1
+        };
+        let st = recycling(&pool);
+        let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].clean);
+        let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+        assert_eq!(ids, vec![rid(4)]);
+        assert_eq!(read_all(&st, &scope(&OWNER, rw()), &n1), ack);
+        #[cfg(feature = "object-meta")]
+        assert_eq!(replayed(&pool), vec![b"n1".to_vec()]);
+    }
+
+    /// nv-stx R2 DENY: a segment holding a record the caller did not find dead (a pin keeps it live) is neither
+    /// unlinked nor freed, and that record still reads back; PRESERVE: once every record is dead it is freed.
+    #[test]
+    fn a_segment_holding_a_live_record_is_neither_unlinked_nor_freed() {
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let d = OWNER.security_domain_id;
+        let live = pattern(91, 9_000);
+        let r1 = write(&st, 1, d, &pattern(90, 9_000), &tlvs(b"a"));
+        let r2 = write(&st, 2, d, &live, &tlvs(b"b"));
+        let seg = SegmentRef::of(&r1);
+        let e = reclaim(&st, seg, &[1]).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&pool), 1);
+        assert!(free_files(&pool, &d).is_empty());
+        assert_eq!(read_all(&st, &scope(&OWNER, rw()), &r2), live);
+        // nv-stx (b): on one-sync builds the live record is an acknowledged one-sync carrier not yet published (the
+        // kernel's LiveLeases hold it, so it is never in the dead set: object-io
+        // `an_orphan_on_a_live_uploads_lease_is_never_reclaimed`); its segment stays in s/ and crash replay still
+        // lists it
+        #[cfg(feature = "object-meta")]
+        assert!(replayed(&pool).contains(&b"b".to_vec()));
+        reclaim(&st, seg, &[1, 2]).unwrap();
+        assert_eq!(free_files(&pool, &d).len(), 1);
+    }
+
+    /// nv-stx (a): a replay floor still listing the recycled file's OLD segment ID skips nothing of the new life. The
+    /// new life has a fresh ID, so crash replay scans it and lists its one-sync carrier; the old ID names no file.
+    #[cfg(feature = "object-meta")]
+    #[test]
+    fn a_floor_listing_the_old_segment_id_still_replays_the_new_life() {
+        use nv_stx_cp_014_xfs_store::replay_floor::write_floor;
+        use nv_stx_format::replay_floor::ReplayFloorV1;
+        let pool = pool_with(AllocationState::Active);
+        std::fs::create_dir_all(pool.file("t")).unwrap();
+        let st = recycling(&pool);
+        let d = OWNER.security_domain_id;
+        let o = write(&st, 1, d, &pattern(1, 20_000), &tlvs(b"old"));
+        let a = SegmentRef::of(&o);
+        reclaim(&st, a, &[1]).unwrap();
+        write_floor(
+            pool.fd(),
+            &ReplayFloorV1 {
+                allocation_id: OWNER.allocation_id,
+                allocation_generation: OWNER.allocation_generation,
+                floor_seq: 1,
+                max_committed_at_ns: 0,
+                segments: vec![a.segment_id],
+            },
+        )
+        .unwrap();
+        let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"new"));
+        assert!(header_of(&pool, &n.locator.segment_id).is_recycled());
+        let scan = store(&pool)
+            .scan_object_meta_bounded(&scope(&OWNER, StoreOps::READ))
+            .unwrap();
+        assert!(
+            scan.floor.loaded().is_some_and(|f| f.lists(&a.segment_id)),
+            "the floor names the old ID"
+        );
+        assert_eq!(scan.skipped, 0);
+        assert!(scan.scanned.contains(&n.locator.segment_id));
+        let keys: Vec<Vec<u8>> = scan.metas.into_iter().map(|(m, _)| m.key).collect();
+        assert_eq!(keys, vec![b"new".to_vec()]);
+    }
+
+    /// XO ruling on #1900 (the review's M1): in a recycled segment, a CRC-valid record BOUND to this segment that this
+    /// build cannot decode (a later writer's critical TLV, as after a rollback) is this life's record, never the end
+    /// of the log. The reclaim scan is not clean, so reclaim frees nothing past it (the segment stays in s/, off the
+    /// free list); crash replay stops with a report at its offset instead of ending silently. The acknowledged record
+    /// before it still reads back.
+    #[test]
+    fn a_bound_record_this_build_cannot_decode_keeps_the_recycled_log_open() {
+        use nv_stx_format::record::TLV_DEDUP_FINGERPRINT;
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let d = OWNER.security_domain_id;
+        let o = write(&st, 1, d, &pattern(1, 65_536), &tlvs(b"old"));
+        reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+        let ack = pattern(2, 9_000);
+        let n1 = write(&st, 2, d, &ack, &tlvs(b"n1"));
+        let b = SegmentRef::of(&n1);
+        assert!(header_of(&pool, &b.segment_id).is_recycled());
+        // the later writer's record: bound to B, B's generation, one TLV this build does not know (critical)
+        let fp = pattern(3, 1_000);
+        let marker = vec![0xA5; 8];
+        let mut t = vec![profile_context()];
+        t.push(Tlv {
+            typ: TLV_SEGMENT_BINDING,
+            flags: TLV_CRITICAL,
+            value: b.segment_id.to_vec(),
+        });
+        t.push(Tlv {
+            typ: TLV_DEDUP_FINGERPRINT,
+            flags: 0,
+            value: marker.clone(),
+        });
+        let h = RecordHeaderV1 {
+            segment_generation: b.segment_generation,
+            stored_length: fp.len() as u64,
+            check_block_size: CHECK_BLOCK,
+            record_sequence: 2,
+            tlvs: t,
+            ..record_header(&OWNER, test_id(0xA7, 9), fp.len() as u64)
+        };
+        let (mut prefix, _) =
+            encode_record_prefix(&h, &block_crcs(&fp, CHECK_BLOCK).unwrap(), &RawCodes).unwrap();
+        // rename the known non-critical TLV into an unknown critical one (type 0x00F0), then re-close the prefix CRC
+        let at = prefix
+            .windows(16)
+            .position(|w| w[..2] == TLV_DEDUP_FINGERPRINT.to_le_bytes() && w[8..] == marker[..])
+            .unwrap();
+        prefix[at..at + 2].copy_from_slice(&0x00F0u16.to_le_bytes());
+        prefix[at + 2..at + 4].copy_from_slice(&TLV_CRITICAL.to_le_bytes());
+        prefix[184..188].fill(0);
+        let crc = crc32c(&prefix);
+        prefix[184..188].copy_from_slice(&crc.to_le_bytes());
+        let e = decode_record_prefix(&prefix, &RawCodes, DecodeOptions::default()).unwrap_err();
+        assert_eq!(
+            e.code(),
+            "PF_FORMAT_UNSUPPORTED",
+            "harness: CRC-valid, undecodable here"
+        );
+        let span = span_len(prefix.len() as u64, fp.len() as u64, ALIGN).unwrap() as usize;
+        let trailer = encode_trailer(
+            &h,
+            crc,
+            crc32c(&fp),
+            n_blocks(fp.len() as u64, CHECK_BLOCK).unwrap(),
+        );
+        let mut rec = prefix;
+        rec.extend_from_slice(&fp);
+        rec.resize(span - trailer.len(), 0);
+        rec.extend_from_slice(&trailer);
+        let x = n1.locator.offset + u64::from(n1.locator.span_len);
+        {
+            let path = pool.file(&segment_path(&OWNER.allocation_id, &b.segment_id));
+            let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.seek(SeekFrom::Start(x)).unwrap();
+            f.write_all(&rec).unwrap();
+        }
+        // DENY: not clean, and reclaim of the acknowledged set frees nothing
+        let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert!(
+            !scanned[0].clean,
+            "a bound undecodable record keeps the log open"
+        );
+        let e = reclaim(&st, b, &[2]).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&pool), 1);
+        assert!(free_files(&pool, &d).is_empty());
+        assert_eq!(read_all(&st, &scope(&OWNER, rw()), &n1), ack);
+        // crash replay stops with a report at that record, never silently past it
+        #[cfg(feature = "object-meta")]
+        {
+            let e = store(&pool)
+                .scan_object_meta_bounded(&scope(&OWNER, StoreOps::READ))
+                .unwrap_err();
+            let stop = e.stop.unwrap();
+            assert_eq!((stop.segment_id, stop.offset), (b.segment_id, x));
+        }
+    }
+
+    /// The default store (recycling off) still unlinks a dead segment: the free list is the lifecycle's choice.
+    #[test]
+    fn without_recycling_a_dead_segment_is_unlinked() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store(&pool);
+        let d = OWNER.security_domain_id;
+        let r = write(&st, 1, d, &pattern(1, 9_000), &tlvs(b"a"));
+        reclaim(&st, SegmentRef::of(&r), &[1]).unwrap();
+        assert_eq!(segments(&pool), 0);
+        assert!(free_files(&pool, &d).is_empty());
+        let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"b"));
+        assert!(!header_of(&pool, &n.locator.segment_id).is_recycled());
+    }
+}
+
+/// S6.29 (XO-approved design): the data-file read modes and write `DONTNEED` (`nv_stx_cp_014_xfs_store::data_io`).
+/// Each store takes a 4096-byte threshold so `dontneed` and `direct` really run on these small records. The oracle of
+/// every read is the bytes the test wrote; the store's stats only show which path ran.
+mod data_io_modes {
+    use super::*;
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
+
+    const MIN: u64 = 4096;
+    const MARK: u8 = 0xEE;
+
+    fn io(read_mode: ReadMode, write_dontneed: bool) -> DataIo {
+        DataIo {
+            read_mode,
+            write_dontneed,
+            direct_min_bytes: MIN,
+            write_direct: false,
+        }
+    }
+
+    fn store_io(pool: &Pool, record_alignment: u32, data_io: DataIo) -> XfsStore {
+        XfsStore::new(
+            pool.root.try_clone().unwrap(),
+            XfsStoreConfig {
+                node: NodeId::from_bytes(NODE).unwrap(),
+                pool_id: OWNER.pool_id,
+                flush_profile: FlushProfile::DevelopmentUnqualified,
+                qualification: Qualification::DevelopmentOnly,
+                provider_digest: ArtifactDigest(DIGEST),
+                record_alignment,
+                check_block_size: CHECK_BLOCK,
+                target_size_bytes: 1 << 30,
+                first_segment_generation: 1,
+            },
+            Arc::new(Counter(AtomicU64::new(0))),
+            Arc::new(RawCodes),
+        )
+        .with_data_io(data_io)
+    }
+
+    /// A range read of `[s, s + n)`: the covering window (the relay slots' `read_window` path) equals the written
+    /// bytes, and nothing past the window is written. Returns the caller's whole buffer.
+    fn check_range(
+        st: &XfsStore,
+        sc: &StoreScope,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+        p: &[u8],
+        s: u64,
+        n: u64,
+    ) -> Vec<u8> {
+        let (ws, we) = window_of(s, n, p.len() as u64);
+        let mut buf = vec![0u8; (we - ws) as usize + 8192];
+        let rec = block_on(st.read_record(sc, range_req(r, s, n), &mut buf)).unwrap();
+        assert!(rec.blocks.is_some(), "[{s}, +{n}) is a window read");
+        assert_eq!(rec.payload, &p[ws as usize..we as usize], "[{s}, +{n})");
+        assert!(
+            buf[(we - ws) as usize..].iter().all(|b| *b == 0),
+            "[{s}, +{n})"
+        );
+        buf
+    }
+
+    fn sealed(
+        st: &XfsStore,
+        sc: &StoreScope,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+        p: &[u8],
+    ) {
+        let mut buf = vec![0u8; p.len() + 4096];
+        let rec = block_on(st.read_record_for_seal(sc, whole_req(r), &mut buf)).unwrap();
+        assert_eq!(rec.payload, p);
+    }
+
+    /// Byte-exact GETs in all three modes: whole and ranged, an unaligned start, an unaligned tail at the end of a
+    /// segment file (a stream segment holds no zero tail), reads below the threshold (they stay buffered: no counter
+    /// moves), a multi-chunk whole read over 1 MiB, and the sealed whole read. In `buffered` and `dontneed` no direct
+    /// descriptor is ever opened; in `direct` each reader opens one, lazily, on its first read over the threshold.
+    #[test]
+    fn every_read_mode_reads_byte_exact_and_only_direct_opens_a_direct_descriptor() {
+        for mode in ReadMode::ALL {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(&pool, ALIGN, io(mode, false));
+            let sc = scope(&OWNER, rw());
+            let tlvs = [profile_context()];
+            let d = OWNER.security_domain_id;
+            let small = pattern(1, 3000);
+            let mid = pattern(2, 10_001);
+            let big = pattern(3, (3 << 20) + 123);
+            let rs = block_on(st.write_records(
+                &sc,
+                batch(&[
+                    record(1, d, &small, &tlvs),
+                    record(2, d, &mid, &tlvs),
+                    record(3, d, &big, &tlvs),
+                ]),
+            ))
+            .unwrap();
+            let last = pattern(4, 9_999);
+            let tail = block_on(st.write_records(&sc, stream_batch(&[record(4, d, &last, &tlvs)])))
+                .unwrap()
+                .remove(0);
+            // harness: the stream record's span ends the segment file, so its tail read reaches the file's end
+            let seg = pool.file(&segment_path(
+                &OWNER.allocation_id,
+                &tail.locator.segment_id,
+            ));
+            assert_eq!(
+                std::fs::metadata(seg).unwrap().len(),
+                tail.locator.offset + u64::from(tail.locator.span_len),
+                "harness: the stream segment ends at its record"
+            );
+
+            // below the threshold: a 3000-byte whole read and a 1809-byte window ([9000, 10001) -> [8192, 10001))
+            assert_eq!(read_all(&st, &sc, &rs[0]), small, "{mode:?}");
+            check_range(&st, &sc, &rs[1], &mid, 9000, 1001);
+            let below = st.data_io_stats();
+            assert_eq!(
+                (below.direct_opens, below.direct_reads, below.dontneed_reads),
+                (0, 0, 0),
+                "{mode:?}: below the threshold every mode reads buffered"
+            );
+
+            // over the threshold: 9 payload reads
+            assert_eq!(read_all(&st, &sc, &rs[1]), mid, "{mode:?}");
+            check_range(&st, &sc, &rs[1], &mid, 1, 5000);
+            check_range(&st, &sc, &rs[1], &mid, 4097, 5904);
+            assert_eq!(read_all(&st, &sc, &rs[2]), big, "{mode:?}");
+            check_range(&st, &sc, &rs[2], &big, 12_345, 1_000_000);
+            check_range(&st, &sc, &tail, &last, 1, 9_998);
+            assert_eq!(read_all(&st, &sc, &tail), last, "{mode:?}");
+            sealed(&st, &sc, &rs[1], &mid);
+            sealed(&st, &sc, &rs[2], &big);
+
+            let s = st.data_io_stats();
+            assert_eq!(s.fadvise_errors, 0, "{mode:?}: {s:?}");
+            match mode {
+                ReadMode::Buffered => {
+                    assert_eq!(
+                        (s.direct_opens, s.direct_reads, s.dontneed_reads),
+                        (0, 0, 0)
+                    )
+                }
+                ReadMode::DontNeed => {
+                    assert_eq!(
+                        (s.direct_opens, s.direct_reads, s.dontneed_reads),
+                        (0, 0, 9)
+                    )
+                }
+                ReadMode::Direct => {
+                    // one reader per GET, one lazily opened direct descriptor each
+                    assert_eq!(
+                        (s.direct_opens, s.direct_reads, s.dontneed_reads),
+                        (9, 9, 0)
+                    );
+                    assert!(!s.direct_refused, "{s:?}");
+                    assert_eq!(s.dio_align, 4096, "{s:?}");
+                }
+            }
+        }
+    }
+
+    /// Tenancy (XO): with a 512-byte record alignment the middle record's aligned 4 KiB superset holds both
+    /// neighbours' bytes (checked from the segment file). After direct reads of the middle record, whole, as windows
+    /// (the relay slots' `read_window` path) and sealed, the caller's whole buffer, its unused capacity past the
+    /// payload included, holds no neighbour byte, and the payload is the record's.
+    #[test]
+    fn a_direct_read_releases_only_its_own_bytes_never_a_neighbours() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store_io(&pool, 512, io(ReadMode::Direct, false));
+        let sc = scope(&OWNER, rw());
+        let tlvs = [profile_context()];
+        let d = OWNER.security_domain_id;
+        let (n1, n2) = (vec![MARK; 3000], vec![MARK; 3000]);
+        let mid: Vec<u8> = pattern(9, 10_000).iter().map(|b| b % 200).collect();
+        assert!(!mid.contains(&MARK));
+        let rs = block_on(st.write_records(
+            &sc,
+            batch(&[
+                record(1, d, &n1, &tlvs),
+                record(2, d, &mid, &tlvs),
+                record(3, d, &n2, &tlvs),
+            ]),
+        ))
+        .unwrap();
+        let m = &rs[1];
+        // harness, from the segment file: the superset of the middle payload holds marker bytes on both sides
+        let start = m.locator.offset + prefix_len_on_disk(&pool, m);
+        let (lo, hi) = (
+            start & !4095,
+            (start + mid.len() as u64).next_multiple_of(4096),
+        );
+        let file =
+            std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, &m.locator.segment_id)))
+                .unwrap();
+        assert!(
+            file[lo as usize..start as usize].contains(&MARK),
+            "harness: no neighbour bytes before"
+        );
+        let end = (start + mid.len() as u64) as usize;
+        assert!(
+            file[end..hi as usize].contains(&MARK),
+            "harness: no neighbour bytes after"
+        );
+
+        let before = st.data_io_stats().direct_reads;
+        let mut buf = vec![0u8; 64 << 10];
+        let rec = block_on(st.read_record(&sc, whole_req(m), &mut buf)).unwrap();
+        assert_eq!(rec.payload, &mid[..]);
+        assert!(
+            !buf.contains(&MARK),
+            "a whole read released a neighbour's byte"
+        );
+        for (s, n) in [(0u64, 10_000u64), (1, 9_000), (100, 4000), (4097, 5903)] {
+            let buf = check_range(&st, &sc, m, &mid, s, n);
+            assert!(
+                !buf.contains(&MARK),
+                "window [{s}, +{n}) released a neighbour's byte"
+            );
+        }
+        let mut buf = vec![0u8; 64 << 10];
+        let rec = block_on(st.read_record_for_seal(&sc, whole_req(m), &mut buf)).unwrap();
+        assert_eq!(rec.payload, &mid[..]);
+        assert!(
+            !buf.contains(&MARK),
+            "a sealed read released a neighbour's byte"
+        );
+        let s = st.data_io_stats();
+        assert_eq!(s.direct_reads, before + 6, "every read ran direct: {s:?}");
+        // PRESERVE: the neighbours read back as their own bytes
+        assert_eq!(read_all(&st, &sc, &rs[0]), n1);
+        assert_eq!(read_all(&st, &sc, &rs[2]), n2);
+    }
+
+    /// Verify before release is unchanged in `direct` mode: a flipped stored byte fails every read whose window covers
+    /// it (`PF_CHECKSUM_MISMATCH`), after the direct read itself succeeded; a window that misses it still reads.
+    #[test]
+    fn a_crc_mismatch_is_refused_in_direct_mode() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store_io(&pool, ALIGN, io(ReadMode::Direct, false));
+        let sc = scope(&OWNER, rw());
+        let tlvs = [profile_context()];
+        let p = pattern(5, 20_000);
+        let r = block_on(st.write_records(
+            &sc,
+            batch(&[record(1, OWNER.security_domain_id, &p, &tlvs)]),
+        ))
+        .unwrap()
+        .remove(0);
+        flip_payload(&pool, &r, 5000);
+        let mut buf = vec![0u8; 32 << 10];
+        let e = block_on(st.read_record(&sc, whole_req(&r), &mut buf)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH);
+        for (s, n) in [(4096u64, 4096u64), (0, 20_000), (4999, 2)] {
+            let mut buf = vec![0u8; 32 << 10];
+            let e = block_on(st.read_record(&sc, range_req(&r, s, n), &mut buf)).unwrap_err();
+            assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH, "[{s}, +{n})");
+        }
+        assert_eq!(
+            st.data_io_stats().direct_reads,
+            4,
+            "the refused reads ran direct"
+        );
+        check_range(&st, &sc, &r, &p, 8192, 8192);
+    }
+
+    /// Fallback: a filesystem that refuses `O_DIRECT` (injected) latches the pool to buffered reads for its life; the
+    /// read that met the refusal and every later one are byte-exact, never an error, and no direct descriptor stays.
+    #[test]
+    fn a_refused_direct_open_latches_the_pool_to_byte_exact_buffered_reads() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store_io(&pool, ALIGN, io(ReadMode::Direct, false));
+        let sc = scope(&OWNER, rw());
+        let tlvs = [profile_context()];
+        let d = OWNER.security_domain_id;
+        let (mid, big) = (pattern(6, 10_001), pattern(7, (1 << 20) + 4097));
+        let rs = block_on(st.write_records(
+            &sc,
+            batch(&[record(1, d, &mid, &tlvs), record(2, d, &big, &tlvs)]),
+        ))
+        .unwrap();
+        st.refuse_direct_io_for_tests();
+        assert_eq!(read_all(&st, &sc, &rs[0]), mid);
+        let s = st.data_io_stats();
+        assert!(s.direct_refused, "{s:?}");
+        assert_eq!((s.direct_opens, s.direct_reads), (0, 0));
+        // latched: later reads never try O_DIRECT again
+        assert_eq!(read_all(&st, &sc, &rs[1]), big);
+        check_range(&st, &sc, &rs[1], &big, 3, (1 << 20) - 8);
+        sealed(&st, &sc, &rs[0], &mid);
+        let s = st.data_io_stats();
+        assert!(s.direct_refused);
+        assert_eq!((s.direct_opens, s.direct_reads), (0, 0), "{s:?}");
+    }
+
+    /// `data_write_dontneed`: each batch is advised after its covering `fdatasync` returned OK, and its receipts still
+    /// come only from that sync (a post-sync `sync_seq`); the records read back byte-exact. Off, nothing is advised.
+    #[test]
+    fn write_dontneed_advises_each_synced_batch_and_keeps_its_receipts() {
+        for on in [true, false] {
+            let pool = pool_with(AllocationState::Active);
+            let st = store_io(&pool, ALIGN, io(ReadMode::Buffered, on));
+            let sc = scope(&OWNER, rw());
+            let tlvs = [profile_context()];
+            let d = OWNER.security_domain_id;
+            let (a, b, c) = (pattern(1, 9000), pattern(2, 70_000), pattern(3, 5));
+            let first = block_on(st.write_records(
+                &sc,
+                batch(&[record(1, d, &a, &tlvs), record(2, d, &b, &tlvs)]),
+            ))
+            .unwrap();
+            let second =
+                block_on(st.write_records(&sc, batch(&[record(3, d, &c, &tlvs)]))).unwrap();
+            for r in first.iter().chain(&second) {
+                assert!(r.sync_seq >= 1, "a receipt only after its sync");
+            }
+            assert!(second[0].sync_seq > first[0].sync_seq);
+            assert_eq!(read_all(&st, &sc, &first[0]), a);
+            assert_eq!(read_all(&st, &sc, &first[1]), b);
+            assert_eq!(read_all(&st, &sc, &second[0]), c);
+            let s = st.data_io_stats();
+            assert_eq!(s.write_dontneed_batches, if on { 2 } else { 0 }, "{s:?}");
+            assert_eq!(s.fadvise_errors, 0, "{s:?}");
+        }
+    }
+
+    /// S6.27 c): `data_write_direct`. The oracle is the filesystem's bytes of the same batch written buffered into a
+    /// second pool with the same segment IDs, never the store's own view.
+    mod direct_writes {
+        use super::*;
+        use nv_stx_cp_014_xfs_store::data_io::DataIoStats;
+        use nv_stx_encoded_store::receipt::DurabilityReceipt;
+
+        /// The direct-write threshold of these tests.
+        const DIRECT_MIN: u64 = 65_536;
+
+        fn wio(write_direct: bool) -> DataIo {
+            DataIo {
+                read_mode: ReadMode::Buffered,
+                write_dontneed: false,
+                direct_min_bytes: DIRECT_MIN,
+                write_direct,
+            }
+        }
+
+        /// Segment `seg`'s file from its start to `end`.
+        fn file_to(pool: &Pool, seg: &[u8; 16], end: u64) -> Vec<u8> {
+            let f = std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, seg))).unwrap();
+            f[..end as usize].to_vec()
+        }
+
+        /// The store wrote at least one record `O_DIRECT` and was never refused: a target dir that refuses `O_DIRECT`
+        /// writes is a harness failure, never a pass.
+        fn ran_direct(s: &DataIoStats) {
+            assert!(
+                !s.direct_write_refused && s.direct_writes > 0,
+                "harness: no O_DIRECT write ran on the build's target dir: {s:?}"
+            );
+        }
+
+        /// Writes `batches` into a fresh pool at `align` with `data_write_direct` = `on`; its store, scope, receipts.
+        fn written(
+            pool: &Pool,
+            align: u32,
+            on: bool,
+            refuse_first: bool,
+            batches: &[&[&[u8]]],
+        ) -> (XfsStore, StoreScope, Vec<DurabilityReceipt>) {
+            let st = store_io(pool, align, wio(on));
+            if refuse_first {
+                st.refuse_direct_writes_for_tests();
+            }
+            let sc = scope(&OWNER, rw());
+            let tlvs = [profile_context()];
+            let d = OWNER.security_domain_id;
+            let mut out = Vec::new();
+            let mut id = 0u64;
+            for b in batches {
+                let recs: Vec<_> = b
+                    .iter()
+                    .map(|p| {
+                        id += 1;
+                        record(id, d, p, &tlvs)
+                    })
+                    .collect();
+                out.extend(block_on(st.write_records(&sc, batch(&recs))).unwrap());
+            }
+            (st, sc, out)
+        }
+
+        /// Both pools hold the same bytes: the same receipts, the segment files equal from their start to the last
+        /// span's end (header, every span, padding and trailers), every record reading back and its CRC the joined
+        /// payload's.
+        fn same_on_disk(
+            direct: (&Pool, &XfsStore, &StoreScope, &[DurabilityReceipt]),
+            buffered: (&Pool, &[DurabilityReceipt]),
+            payloads: &[&[u8]],
+        ) {
+            let (dp, dst, dsc, dr) = direct;
+            let (bp, br) = buffered;
+            assert_eq!(dr, br, "the same receipts");
+            let seg = dr[0].locator.segment_id;
+            assert!(
+                dr.iter().all(|r| r.locator.segment_id == seg),
+                "harness: one segment"
+            );
+            let end = dr
+                .iter()
+                .map(|r| r.locator.offset + u64::from(r.locator.span_len))
+                .max()
+                .unwrap();
+            assert_eq!(
+                file_to(dp, &seg, end),
+                file_to(bp, &seg, end),
+                "the segment files, byte for byte"
+            );
+            for (r, p) in dr.iter().zip(payloads) {
+                assert_eq!(span_on_disk(dp, r), span_on_disk(bp, r));
+                assert_eq!(&read_all(dst, dsc, r), p, "read back");
+                assert_eq!(
+                    r.payload_crc32c,
+                    crc32c_table(0, p),
+                    "the joined payload's CRC"
+                );
+            }
+        }
+
+        /// (a), (b): the same batches written with `data_write_direct` on and off put the same bytes on disk. At a
+        /// 4096-byte record alignment (the bed pools' own, bed-pool-init) every record starts on a page and its span
+        /// is a page multiple, so each record over the threshold went `O_DIRECT` (counted), and those below it stayed
+        /// buffered. At a 512-byte alignment a large record placed after a small one starts inside a page: it is
+        /// written buffered at its own offset (counted as unaligned), never moved or re-padded.
+        #[test]
+        fn s627c_direct_and_buffered_writes_put_the_same_bytes_on_disk() {
+            let small = pattern(1, 3000);
+            let big = pattern(2, 300_001);
+            let huge = pattern(3, (3 << 20) + 5);
+            let at_threshold = pattern(4, DIRECT_MIN as usize);
+            let below = pattern(5, DIRECT_MIN as usize - 1);
+            let batches: [&[&[u8]]; 2] = [&[&small, &big, &below], &[&huge, &at_threshold]];
+            let payloads: [&[u8]; 5] = [&small, &big, &below, &huge, &at_threshold];
+
+            let (dp, bp) = (
+                pool_with(AllocationState::Active),
+                pool_with(AllocationState::Active),
+            );
+            let (dst, dsc, dr) = written(&dp, 4096, true, false, &batches);
+            let (bst, _, br) = written(&bp, 4096, false, false, &batches);
+            same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &payloads);
+            for r in &dr {
+                assert_eq!(
+                    r.locator.offset % 4096,
+                    0,
+                    "4096 alignment: every record starts on a page"
+                );
+                assert_eq!(r.locator.span_len % 4096, 0, "and spans whole pages");
+            }
+            let s = dst.data_io_stats();
+            ran_direct(&s);
+            assert_eq!(
+                s.direct_writes, 3,
+                "big, huge and the one at the threshold: {s:?}"
+            );
+            assert_eq!(s.direct_write_unaligned, 0, "{s:?}");
+            assert_eq!(
+                s.direct_write_opens, 1,
+                "one lazy descriptor for the segment: {s:?}"
+            );
+            let off = bst.data_io_stats();
+            assert_eq!(
+                (off.direct_writes, off.direct_write_opens),
+                (0, 0),
+                "the key off writes nothing direct: {off:?}"
+            );
+
+            // 512-byte alignment: the small record's span ends inside a page, so `big` starts unaligned
+            let (dp, bp) = (
+                pool_with(AllocationState::Active),
+                pool_with(AllocationState::Active),
+            );
+            let unaligned: [&[&[u8]]; 1] = [&[&small, &big]];
+            let (dst, dsc, dr) = written(&dp, 512, true, false, &unaligned);
+            let (_, _, br) = written(&bp, 512, false, false, &unaligned);
+            assert_ne!(
+                dr[1].locator.offset % 4096,
+                0,
+                "harness: the large record starts inside a page"
+            );
+            same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &[&small, &big]);
+            let s = dst.data_io_stats();
+            assert_eq!(
+                (
+                    s.direct_writes,
+                    s.direct_write_unaligned,
+                    s.direct_write_opens
+                ),
+                (0, 1, 0),
+                "the unaligned large record went buffered and opened nothing: {s:?}"
+            );
+        }
+
+        /// (c): a direct write the filesystem refuses (injected `EINVAL`) latches the pool to buffered writes with one
+        /// WARN; the record that met the refusal is written buffered over the same span, and so is every later large
+        /// record. The bytes on disk are the buffered pool's.
+        #[test]
+        fn s627c_a_refused_direct_write_latches_the_pool_and_writes_that_record_buffered() {
+            let (a, b, c) = (
+                pattern(6, 200_000),
+                pattern(7, 70_000),
+                pattern(8, (1 << 20) + 3),
+            );
+            let batches: [&[&[u8]]; 2] = [&[&a, &b], &[&c]];
+            let (dp, bp) = (
+                pool_with(AllocationState::Active),
+                pool_with(AllocationState::Active),
+            );
+            let (dst, dsc, dr) = written(&dp, 4096, true, true, &batches);
+            let (_, _, br) = written(&bp, 4096, false, false, &batches);
+            same_on_disk((&dp, &dst, &dsc, &dr), (&bp, &br), &[&a, &b, &c]);
+            let s = dst.data_io_stats();
+            assert!(s.direct_write_refused, "{s:?}");
+            assert_eq!(s.direct_write_refusal_warns, 1, "one WARN: {s:?}");
+            assert_eq!(
+                s.direct_writes, 0,
+                "latched before the first direct write: {s:?}"
+            );
+            assert_eq!(
+                s.direct_write_opens, 1,
+                "the descriptor opened; its write was refused: {s:?}"
+            );
+            assert!(
+                !s.direct_refused,
+                "the read side keeps its own latch: {s:?}"
+            );
+        }
+
+        /// (d), the coherence rule: a large record written `O_DIRECT` and small records written buffered right before
+        /// and after it, in one batch and in the next. The direct span starts and ends on a page, so its neighbours
+        /// start where it ends, on the next page; buffered reads after the direct write return all of them
+        /// byte-exact, and so do direct reads.
+        #[test]
+        fn s627c_buffered_neighbours_of_a_direct_record_read_back_byte_exact() {
+            let (before, big, after, next) = (
+                pattern(9, 1000),
+                pattern(10, 500_000),
+                pattern(11, 100),
+                pattern(12, 5000),
+            );
+            let batches: [&[&[u8]]; 2] = [&[&before, &big, &after], &[&next]];
+            let pool = pool_with(AllocationState::Active);
+            let (st, sc, rs) = written(&pool, 4096, true, false, &batches);
+            ran_direct(&st.data_io_stats());
+            assert_eq!(st.data_io_stats().direct_writes, 1);
+            let (b, d, a) = (&rs[0], &rs[1], &rs[2]);
+            let d_end = d.locator.offset + u64::from(d.locator.span_len);
+            assert_eq!(
+                d.locator.offset % 4096,
+                0,
+                "the direct span starts on a page"
+            );
+            assert_eq!(d_end % 4096, 0, "and ends on one");
+            assert_eq!(
+                b.locator.offset + u64::from(b.locator.span_len),
+                d.locator.offset
+            );
+            assert_eq!(
+                a.locator.offset, d_end,
+                "the next record starts on the next page"
+            );
+            for (r, p) in rs.iter().zip([&before, &big, &after, &next]) {
+                assert_eq!(
+                    &read_all(&st, &sc, r),
+                    p,
+                    "buffered read after the direct write"
+                );
+            }
+            // the bytes from the filesystem itself (a plain buffered read of the file)
+            let file = std::fs::read(
+                pool.file(&segment_path(&OWNER.allocation_id, &d.locator.segment_id)),
+            )
+            .unwrap();
+            for r in &rs {
+                let span = &file[r.locator.offset as usize..][..r.locator.span_len as usize];
+                assert_eq!(span, span_on_disk(&pool, r).as_slice());
+            }
+            // and through a direct reader
+            let rd = store_io(&pool, 4096, io(ReadMode::Direct, false));
+            for (r, p) in rs.iter().zip([&before, &big, &after, &next]) {
+                assert_eq!(&read_all(&rd, &sc, r), p, "direct read");
+            }
+        }
+    }
+}
+
+/// The bytes of `r`'s whole span (prefix, payload, padding, trailer) in its segment file, read from the filesystem.
+fn span_on_disk(pool: &Pool, r: &nv_stx_encoded_store::receipt::DurabilityReceipt) -> Vec<u8> {
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r.locator.segment_id));
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut b = vec![0u8; r.locator.span_len as usize];
+    f.seek(SeekFrom::Start(r.locator.offset)).unwrap();
+    f.read_exact(&mut b).unwrap();
+    b
+}
+
+/// S6.27 (the PUT copy-cut, item b): a record written from its parts (`write_records_gathered`: one `pwritev` over
+/// prefix, the parts as they are, padding and trailer) is the record written from the joined payload. Two fresh pools
+/// with the same segment IDs take the same batch, one through `write_records` (joined), one through
+/// `write_records_gathered` (parts cut off check-block boundaries, a one-byte part, an empty part, a record of one
+/// part, and a record of more parts than one `pwritev` call takes); the receipts are equal, every span is equal byte for byte in the segment files, and the gathered records read
+/// back as the joined bytes. The oracle is the filesystem's bytes of the joined write, not the store's own view.
+#[test]
+fn s627_a_gathered_record_is_the_joined_record_on_disk() {
+    use nv_stx_encoded_store::store::{GatherBatch, GatherWrite};
+    let tlvs = [profile_context()];
+    let (p0, p1, p2) = (pattern(5, 200_003), pattern(6, 61_440), pattern(7, 9000));
+    let parts0: Vec<&[u8]> = vec![
+        &p0[..61_441],
+        &p0[61_441..61_442],
+        &p0[61_442..61_442],
+        &p0[61_442..130_001],
+        &p0[130_001..],
+    ];
+    let parts1: Vec<&[u8]> = vec![&p1[..]];
+    let parts2: Vec<&[u8]> = vec![&p2[..1], &p2[1..4097], &p2[4097..]];
+    // more parts than one pwritev call takes (GATHER_IOV = 128): the gather loop resumes across calls
+    let p3 = pattern(8, 300 * 1000 + 7);
+    let parts3: Vec<&[u8]> = p3.chunks(1000).collect();
+    assert!(parts3.len() > 128);
+    let flat_pool = pool_with(AllocationState::Active);
+    let gather_pool = pool_with(AllocationState::Active);
+    let (flat_st, gather_st) = (store(&flat_pool), store(&gather_pool));
+    let sc = scope(&OWNER, rw());
+    let recs = [
+        record(0, OWNER.security_domain_id, &p0, &tlvs),
+        record(1, OWNER.security_domain_id, &p1, &tlvs),
+        record(2, OWNER.security_domain_id, &p2, &tlvs),
+        record(3, OWNER.security_domain_id, &p3, &tlvs),
+    ];
+    let flat = block_on(flat_st.write_records(&sc, batch(&recs))).unwrap();
+    let gathered: Vec<GatherWrite<'_>> = recs
+        .iter()
+        .zip([&parts0, &parts1, &parts2, &parts3])
+        .map(|(r, parts)| GatherWrite {
+            record_id: r.record_id,
+            kind: r.kind,
+            security_domain: r.security_domain,
+            representation: r.representation,
+            logical_length: r.logical_length,
+            parts: parts.as_slice(),
+            tlvs: r.tlvs,
+            staging_lease: r.staging_lease,
+        })
+        .collect();
+    let got = block_on(gather_st.write_records_gathered(
+        &sc,
+        GatherBatch {
+            lane: LaneClass::LargeSequential,
+            media: MediaClass::Nvme,
+            records: &gathered,
+            stream: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(got, flat, "the same receipts");
+    assert_eq!(got.len(), 4);
+    for ((f, g), p) in flat.iter().zip(&got).zip([&p0, &p1, &p2, &p3]) {
+        assert_eq!(
+            span_on_disk(&gather_pool, g),
+            span_on_disk(&flat_pool, f),
+            "the same span bytes on disk"
+        );
+        assert_eq!(
+            &read_all(&gather_st, &sc, g),
+            p,
+            "read back as the joined bytes"
+        );
+        assert_eq!(
+            g.payload_crc32c,
+            crc32c_table(0, p),
+            "the CRC of the joined bytes"
+        );
+    }
+    assert_eq!(segments(&gather_pool), 1);
 }

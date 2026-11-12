@@ -1,0 +1,315 @@
+//! q87 MP2b: [`super::complete_sync::complete_early`] over fake ports (a fake plan and a fake carrier store).
+
+use std::cell::RefCell;
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::Representation;
+use nv_stx_errors::{NvStxError, err, io};
+use nv_stx_format::desc::{FlushProfile, Qualification};
+use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_object_io::pipeline::multipart::{
+    CompletePlan, CompleteRequest, ListedPart, page_sha256,
+};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::id::{InternalGenerationId, RecordId, UploadId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::repr::ReprTag;
+
+use super::complete_sync::{
+    COMPLETE_TWO_SYNC, CompletePorts, EarlyComplete, EarlyIds, complete_early, upload_of,
+};
+use crate::exec::audit_sealer::run_tests::{bucket, ctx, tid};
+
+const PAGE: &[u8] = b"an ASSEMBLY root page, as plan_complete pins it";
+
+/// What the fake store answers for the carrier.
+#[derive(Clone, Copy)]
+enum Store {
+    Durable,
+    /// A receipt naming another record.
+    Foreign,
+    Fails(nv_stx_errors::ErrorCode),
+}
+
+/// The fake plan's answer.
+type PlanFn = Box<dyn Fn() -> Result<CompletePlan, NvStxError>>;
+/// One carrier written: its record, payload and OBJECT_META.
+type Written = (RecordId, Vec<u8>, Vec<u8>);
+
+struct Fake {
+    plan: PlanFn,
+    store: Store,
+    writes: RefCell<Vec<Written>>,
+}
+
+impl Fake {
+    fn new(plan: impl Fn() -> Result<CompletePlan, NvStxError> + 'static, store: Store) -> Self {
+        Self {
+            plan: Box::new(plan),
+            store,
+            writes: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+fn receipt(record_id: RecordId, len: u64) -> DurabilityReceipt {
+    let tag = |code| ReprTag { code, version: 1 };
+    DurabilityReceipt {
+        receipt_version: 1,
+        record_id,
+        tenant: tid(0x01),
+        namespace: tid(0x02),
+        security_domain: tid(0x0F),
+        node: tid(0x05),
+        locator: RecordLocatorV1 {
+            span_len: 8192,
+            offset: 8192,
+            segment_generation: 1,
+            pool_id: [0x31; 16],
+            allocation_id: [0x32; 16],
+            segment_id: [0x33; 16],
+            prefix_crc: 7,
+        },
+        allocation_generation: 1,
+        logical_length: len,
+        stored_length: len,
+        prefix_crc32c: 7,
+        payload_crc32c: 2,
+        representation: Representation {
+            representation_version: 1,
+            chunking: tag(0x0301),
+            checksum_code: 1,
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+        },
+        flush_profile: FlushProfile::XfsBufferedFdatasync,
+        qualification: Qualification::DevelopmentOnly,
+        sync_seq: 0,
+        writer_epoch: 1,
+        staging_lease_id: tid(0x70),
+        provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+        scope_capability: tid(0x71),
+    }
+}
+
+impl CompletePorts for Fake {
+    fn plan(&self, _req: &CompleteRequest<'_>) -> Result<CompletePlan, NvStxError> {
+        (self.plan)()
+    }
+
+    fn write_carrier(
+        &self,
+        record_id: RecordId,
+        page: &[u8],
+        meta: Vec<u8>,
+    ) -> Result<DurabilityReceipt, NvStxError> {
+        self.writes
+            .borrow_mut()
+            .push((record_id, page.to_vec(), meta));
+        let len = u64::try_from(page.len()).unwrap();
+        match self.store {
+            Store::Durable => Ok(receipt(record_id, len)),
+            Store::Foreign => Ok(receipt(tid(0x6F), len)),
+            Store::Fails(code) => Err(NvStxError::builder(code).build()),
+        }
+    }
+}
+
+fn ids() -> EarlyIds {
+    EarlyIds {
+        record_id: tid(0x61),
+        audit_event_id: tid(0x62),
+        outbox_event_id: tid(0x63),
+    }
+}
+
+fn upload() -> UploadId {
+    tid(0x55)
+}
+
+/// Runs `complete_early` for a two-part list of `upload()` on `bucket()`, key `k`.
+fn run(fake: &Fake) -> EarlyComplete {
+    let ctx = ctx();
+    let key = ObjectKey::from_wire_bytes(b"k").unwrap();
+    let parts = [
+        ListedPart {
+            part_number: 1,
+            etag: b"\"e1\"",
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: b"\"e2\"",
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let req = CompleteRequest {
+        versioning: None,
+        retention_time: None,
+        ctx: &ctx,
+        bucket: bucket(),
+        key: &key,
+        upload_id: upload(),
+        generation: tid(0xD1),
+        commit_id: tid(0xC1),
+        manifest_id: tid(0x4D),
+        parts: &parts,
+        committed_at_ns: 1_000,
+        placement_generation: 1,
+        handoff_event_id: tid(0x64),
+        committed_event_id: None,
+        audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id: tid(0xA7),
+            outbox_event_id: tid(0xA8),
+        },
+        metadata: None,
+        gated: None,
+        gate: None,
+    };
+    complete_early(fake, &req, ids())
+}
+
+fn assembled() -> Result<CompletePlan, NvStxError> {
+    Ok(CompletePlan::Assembled {
+        root_page: PAGE.to_vec(),
+        logical_length: 10 << 20,
+        etag: b"\"m-2\"".to_vec(),
+    })
+}
+
+#[test]
+fn mp2b_an_assembled_complete_writes_one_v4_carrier_of_its_root_page_and_is_answered_before_its_publication()
+ {
+    let fake = Fake::new(assembled, Store::Durable);
+    let EarlyComplete::Acked(outcome, job) = run(&fake) else {
+        panic!("an assembled Complete with a durable carrier is answered early");
+    };
+    // the answer: the request's generation and commit, the assembled length, the multipart ETag
+    let generation: InternalGenerationId = tid(0xD1);
+    assert_eq!(outcome.generation, generation);
+    assert_eq!(outcome.commit_id, tid(0xC1));
+    assert_eq!(outcome.logical_length, 10 << 20);
+    assert_eq!(outcome.etag, b"\"m-2\"".to_vec());
+    // exactly one record: the pinned page as its payload, OBJECT_META v4 naming the upload
+    let writes = fake.writes.borrow();
+    assert_eq!(writes.len(), 1);
+    let (record, page, meta) = &writes[0];
+    assert_eq!(*record, ids().record_id);
+    assert_eq!(page.as_slice(), PAGE);
+    let m = ObjectMetaV1::decode(meta).unwrap();
+    assert_eq!(m.complete.unwrap().upload_id, *upload().as_bytes());
+    assert!(m.part.is_none());
+    assert!(m.carrier_is_object);
+    // SEAM-04 INV-PF-33: the digest is the carrier's payload's (the replay checks the page against it)
+    assert_eq!(m.sha256, page_sha256(PAGE));
+    assert_eq!(m.logical_length, 10 << 20);
+    assert_eq!(
+        m.audit.unwrap().audit_event_id,
+        *ids().audit_event_id.as_bytes()
+    );
+    assert_eq!(m.committed_at_ns, 1_000);
+    // the publication: TSO-ordered, the Complete's own section with the page it pins
+    assert!(job.tso_ordered);
+    assert!(job.part.is_none());
+    assert_eq!(upload_of(&job), Some(upload()));
+    let c = job.complete.as_ref().unwrap();
+    assert_eq!(c.root_page.as_slice(), PAGE);
+    assert_eq!(c.logical_length, 10 << 20);
+    assert_eq!(job.commit_id, tid(0xC1));
+}
+
+#[test]
+fn mp2b_a_repeated_complete_is_answered_with_the_first_ones_generation_and_writes_nothing() {
+    let first: InternalGenerationId = tid(0xD0);
+    let fake = Fake::new(
+        move || {
+            Ok(CompletePlan::Repeated {
+                etag: b"\"m-2\"".to_vec(),
+                generation: first,
+            })
+        },
+        Store::Durable,
+    );
+    let EarlyComplete::Answer(Ok(o)) = run(&fake) else {
+        panic!("a repeat is answered 200");
+    };
+    assert_eq!(o.generation, first);
+    assert_eq!(o.etag, b"\"m-2\"".to_vec());
+    assert!(fake.writes.borrow().is_empty());
+}
+
+#[test]
+fn mp2b_more_than_one_root_page_takes_two_sync_counted_and_writes_nothing() {
+    let fake = Fake::new(|| Ok(CompletePlan::TooManyParts), Store::Durable);
+    let before = COMPLETE_TWO_SYNC.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(run(&fake), EarlyComplete::TwoSync));
+    assert!(COMPLETE_TWO_SYNC.load(std::sync::atomic::Ordering::Relaxed) > before);
+    assert!(fake.writes.borrow().is_empty());
+}
+
+#[test]
+fn mp2b_a_refused_plan_is_the_answer_and_writes_nothing() {
+    let fake = Fake::new(
+        || Err(NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build()),
+        Store::Durable,
+    );
+    let EarlyComplete::Answer(Err(e)) = run(&fake) else {
+        panic!("a refused plan is answered as refused");
+    };
+    assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
+    assert!(fake.writes.borrow().is_empty());
+}
+
+#[test]
+fn mp2b_a_carrier_whose_durability_is_unknown_is_never_answered_as_a_definite_outcome() {
+    // SEAM-20 INV-ERR-13: an internal store error or a receipt naming another record may be durable: open outcome
+    for store in [Store::Fails(err::ERR_INTERNAL), Store::Foreign] {
+        let fake = Fake::new(assembled, store);
+        let EarlyComplete::Answer(Err(e)) = run(&fake) else {
+            panic!("an unknown carrier outcome is never Acked");
+        };
+        assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
+    }
+    // a store refusal that wrote nothing durable stays a definite refusal
+    let fake = Fake::new(assembled, Store::Fails(err::ERR_UNSUPPORTED));
+    let EarlyComplete::Answer(Err(e)) = run(&fake) else {
+        panic!("a refused carrier is answered as refused");
+    };
+    assert_eq!(e.code(), err::ERR_UNSUPPORTED);
+}
+
+/// SEAM-21 INV-ADM-02 (#1743 over q87 MP2b): only an unlimited bucket's Complete takes one-sync. DENY: a limited
+/// bucket and a failed probe take two-sync, and a limited reading is never served from the cache. ALLOW: an unlimited
+/// bucket takes one-sync, and its fresh reading skips the next probe.
+#[test]
+fn one_sync_complete_only_for_an_unlimited_bucket() {
+    use super::complete_sync::one_sync_unlimited;
+    use super::quota_cache::QuotaCeilingCache;
+    use nv_stx_kernel::resources::admission::{QuotaCommit, QuotaMode};
+    let cache = QuotaCeilingCache::default();
+    let now = std::time::Instant::now();
+    let key = (*ctx().scope(), bucket());
+    let limited = || {
+        Ok(Some(QuotaCommit {
+            ceiling: 100,
+            mode: QuotaMode::AdmittedLocal,
+        }))
+    };
+    assert!(!one_sync_unlimited(&cache, key, now, limited));
+    assert!(
+        !one_sync_unlimited(&cache, key, now, limited),
+        "a limited reading is probed again, never served"
+    );
+    let down = || Err(NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build());
+    assert!(!one_sync_unlimited(&cache, key, now, down));
+    assert!(one_sync_unlimited(&cache, key, now, || Ok(None)));
+    assert!(
+        one_sync_unlimited(&cache, key, now, || panic!(
+            "a fresh unlimited reading needs no probe"
+        )),
+        "served from the cache"
+    );
+}

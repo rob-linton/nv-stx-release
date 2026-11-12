@@ -35,12 +35,15 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
 // the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
 use nv_stx_format::crc32c::crc32c;
+use nv_stx_kernel::resources::admission::QuotaCommit;
+use nv_stx_kernel::resources::admission::QuotaMode;
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::quota::{self, ReleaseRequest, Released, ReserveRequest};
 use nv_stx_object_io::pipeline::reclaim::LiveLeases;
 use nv_stx_object_io::pipeline::reconcile::{self, CommitTarget, Resolution};
 use nv_stx_rpc::exec::server::Timeouts;
@@ -50,7 +53,7 @@ use nv_stx_rpc::proto::exec::stream_event::Event;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
-use nv_stx_types::id::{CommitId, IdEntropy};
+use nv_stx_types::id::{BucketId, CommitId, IdEntropy};
 
 use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
@@ -58,9 +61,13 @@ use super::committed_feed::CommittedFeed;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::index_feed::IndexFeed;
-use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::put::{Outcome, Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::quota_cache::QuotaCeilingCache;
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kernel::resources::metering::Metering;
+use nv_stx_types::id::OutboxEventKind;
 
 /// The window grants outstanding at any time: the lb posts only on a sequence number it holds.
 pub(crate) const CREDITS: u32 = 4;
@@ -101,6 +108,13 @@ impl PutMeters {
 pub(crate) trait StreamIo {
     /// The next `EVENT` frame of this stream. `Err` when the stream or the session ended (a `CANCEL`, a lost peer).
     fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed>;
+    /// S6.27 (`put_zero_copy`): [`StreamIo::recv_event`] with a `WindowPosted`'s window as a `Bytes` slice of the frame
+    /// it arrived in. The session's stream receives such a frame into a buffer of its own and decodes the window as a
+    /// slice of it, with no copy; the default (test doubles) converts `recv_event`'s event (its window's `Vec` becomes
+    /// the `Bytes`, also uncopied). The event is the same either way.
+    fn recv_event_shared(&mut self) -> Result<px::StreamEventShared, StreamClosed> {
+        self.recv_event().map(px::StreamEventShared::from)
+    }
     /// Sends one `EVENT` frame; `false` when the session is gone.
     fn send_event(&mut self, ev: px::StreamEvent) -> bool;
     /// Sends one GET `WindowPosted` frame whose `window` is `window` (`len` is its length). The session's stream sends
@@ -116,6 +130,12 @@ pub(crate) trait StreamIo {
                 crc32c,
             })),
         })
+    }
+    /// `true` when this stream's last failed send failed for want of memory (`ENOBUFS`, `ENOMEM`, retried for a bounded
+    /// time first), not because the session is gone: the GET answers a retryable overload instead of a lost transport.
+    /// The default (test doubles): never.
+    fn send_failed_short(&self) -> bool {
+        false
     }
     /// (D36 (c)) The sequences of the PUT windows this stream has already read and holds for [`StreamIo::recv_event`]:
     /// before `Accepted`, the early windows the session read meanwhile. The default (test doubles) holds none.
@@ -181,6 +201,28 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
     }
 }
 
+/// The sealer step of an ordered (one-sync) Complete's publication `out` of `req`: committed, its outbox events (a
+/// superseded version's `gc.handoff` and, when an ID was drawn, the `object.committed` event) count in the namespace's
+/// T1 reserve now, in the object's partition, and the partition is queued for sealing (`serve::complete_committed`,
+/// the two-sync Complete's own step); failed, the namespace turns Unknown until its next load
+/// (`serve::complete_failed`: a failure that names a reconcile may have committed).
+pub(crate) fn complete_ordered_to_sealer(
+    sealer: &AuditSealer,
+    req: &multipart::OrderedComplete<'_>,
+    out: &Result<(multipart::CompleteFate, bool), NvStxError>,
+) {
+    match out {
+        Ok(_) => super::serve::complete_committed(
+            sealer,
+            req.ctx,
+            req.bucket,
+            req.key,
+            req.committed_event_id.is_some(),
+        ),
+        Err(e) => super::serve::complete_failed(sealer, req.ctx, req.bucket, e),
+    }
+}
+
 /// [`Publish`] over a `MetadataAuthority`: SEAM-05 W6-W7 through object-io's `publish`, the rows the GET engine and
 /// the lb's `ResolveRead` read. With a [`Reclaimer`] and the request's capability, a committed unversioned overwrite
 /// hands the version it took out of the head to CP-017 after the commit (WP-D0-13 task 6; no read is added to the
@@ -190,7 +232,10 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// slice 2c-2; nothing is added to the commit). With a [`CommittedFeed`] (WP-D1-07 task 5 slice 2), the publication
 /// also writes its `object.committed` outbox event (one more key in the same emit), and its partition is queued for
 /// delivery after the commit. With an [`IndexFeed`] (S4.2 slice (d)), the publication writes the same one event
-/// (whichever consumer is present), and its partition is queued for the content-type index after the commit.
+/// (whichever consumer is present), and its partition is queued for the content-type index after the commit. With
+/// [`Metering::Enabled`] (S6.25 item 1(b), `[billing] metering_enabled`), every publication through it (two-sync, and
+/// through [`MdBackground`] the one-sync background publication and the start's replay) writes the version's
+/// `metering.evidence` event in its own transaction, its ID drawn here.
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
@@ -198,7 +243,28 @@ pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) Option<&'a AuditSealer>,
     pub(crate) Option<&'a CommittedFeed>,
     pub(crate) Option<&'a IndexFeed>,
+    pub(crate) Metering,
 );
+
+/// The node's metering switch at start (S6.25 item 1(b); SEAM-25 owner ruling STOP-4, nv-stx3, 9 November 2026): the
+/// bed key `[billing] metering_enabled`. On, one WARN: the evidence is development-only (no `cp023.metering` consumer
+/// reads it and no trimmer removes it, so it accumulates in the outbox; DELETE, multipart and the other transitions
+/// are not metered yet, so levels drift). The key is bed-only (`bed-config-source`), so is this; a product build's host
+/// keeps `Metering::Disabled`.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn metering_at_start(enabled: bool) -> Metering {
+    if !enabled {
+        return Metering::Disabled;
+    }
+    tracing::warn!(
+        key = crate::config::METERING_ENABLED_KEY,
+        consumer = "none",
+        trimmer = "none",
+        "METERING: each PUT publication writes a metering.evidence outbox event; DEVELOPMENT-ONLY evidence (no \
+         cp023.metering consumer, no trimmer, PUT only: levels drift), never billing input"
+    );
+    Metering::Enabled
+}
 
 impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
     /// [`Publish::publish`], within `deadline` when given, else within `req.ctx`'s.
@@ -232,15 +298,33 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
             }
             None => req,
         };
+        // S6.25 item 1(b): with metering on, the version's metering.evidence event commits with it, its ID drawn here
+        // (the storage kernel's, SEAM-02 0x0022); no ID refuses the PUT rather than publish it unmetered
+        let metered;
+        let req = match self.6 {
+            Metering::Enabled => {
+                let id = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+                    .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+                metered = PublishRequest {
+                    metering_event_id: Some(id),
+                    ..req.clone()
+                };
+                &metered
+            }
+            Metering::Disabled => req,
+        };
         let t = super::spans::Timer::start();
+        // S6.25 item 1(b): both entries carry the node's metering switch, so a one-sync PUT's renewed-deadline
+        // publication writes the same metering.evidence event as a two-sync PUT's
         let out = match deadline {
-            None => publication::publish(self.0, req).await,
+            None => publication::publish_metered(self.0, req, self.6).await,
             // SEAM-03 INV-MD-02: the PUT's kernel-minted scope, only the deadline renewed (option (A): it has answered)
             Some(d) => {
                 let scope = nv_stx_metadata::authority::MetadataScope::for_maintenance(req.ctx, d);
-                publication::publish_in(self.0, &scope, req).await
+                publication::publish_metered_in(self.0, &scope, req, self.6).await
             }
-        };
+        }
+        .map(|(outcome, _evidence)| outcome);
         t.end("cp019.publish", out.is_ok());
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
@@ -273,9 +357,113 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
         }
         Ok(out)
     }
+
+    /// S6.28 L1: [`Self::publish_within`] of every request in `reqs` in ONE transaction under the first one's scope,
+    /// within `deadline`: the same outbox events (each member's IDs drawn here), and on a commit the same per-member
+    /// notes (feed, index, sealer, CP-017). Never with W6 failpoints armed (bed evidence publishes each PUT alone), nor
+    /// for members whose contexts give another scope (INV-MD-04): those answer `Failed`, so each publishes alone.
+    #[cfg(feature = "data-path")]
+    async fn publish_group_within(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> publication::GroupOutcome {
+        use nv_stx_metadata::authority::MetadataScope;
+        use publication::GroupOutcome;
+        let disabled =
+            || GroupOutcome::Failed(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
+        let internal = || GroupOutcome::Failed(NvStxError::builder(err::ERR_INTERNAL).build());
+        let Some(first) = reqs.first() else {
+            return internal();
+        };
+        if self.2.is_some() {
+            return disabled();
+        }
+        // SEAM-03 INV-MD-02: the first PUT's kernel-minted scope, only the deadline renewed; INV-MD-04: every member's
+        // context gives the same scope, or the group is not published together
+        let scope = MetadataScope::for_maintenance(first.ctx, deadline);
+        if !reqs
+            .iter()
+            .all(|r| MetadataScope::for_maintenance(r.ctx, deadline).same_authority(&scope))
+        {
+            return disabled();
+        }
+        // as `publish_within`: each member's object.committed and metering.evidence event IDs, drawn before the
+        // transaction; a missing one gives the group back
+        let mut owned = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let mut r = r.clone();
+            if let Some(id) = self
+                .4
+                .map(CommittedFeed::event_id)
+                .or_else(|| self.5.map(IndexFeed::event_id))
+            {
+                let Some(id) = id else {
+                    return internal();
+                };
+                r.committed_event_id = Some(id);
+            }
+            if self.6 == Metering::Enabled {
+                let Ok(id) = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()) else {
+                    return internal();
+                };
+                r.metering_event_id = Some(id);
+            }
+            owned.push(r);
+        }
+        let t = super::spans::Timer::start();
+        let out = publication::publish_group_in(self.0, &scope, &owned, self.6).await;
+        t.end(
+            "cp019.publish_group",
+            matches!(out, GroupOutcome::Committed(_)),
+        );
+        match &out {
+            GroupOutcome::Committed(outs) => {
+                for (r, o) in owned.iter().zip(outs) {
+                    if let (Some(feed), Some(at)) = (self.4, o.audit) {
+                        feed.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let (Some(index), Some(at)) = (self.5, o.audit) {
+                        index.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let (Some(sealer), Some(at)) = (self.3, o.audit) {
+                        sealer.committed(r.ctx, r.put.bucket, at.partition);
+                    }
+                    if let Some((reclaimer, cap)) = self.1 {
+                        reclaimer.note(r.ctx, cap);
+                    }
+                }
+            }
+            // an outcome that may have committed: every member's partition is noted as `publish_within` notes one
+            GroupOutcome::Failed(e) => {
+                for r in &owned {
+                    if let Some(sealer) = self.3 {
+                        sealer.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                    if let Some(feed) = self.4 {
+                        feed.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                    if let Some(index) = self.5 {
+                        index.publish_failed(r.ctx, r.put.bucket, e);
+                    }
+                }
+            }
+            // nothing committed; the refused member publishes alone, through `publish_within`
+            GroupOutcome::Member(..) => {}
+        }
+        out
+    }
 }
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn gate_facts(
+        &self,
+        ctx: &RequestContext,
+        bucket: nv_stx_types::id::BucketId,
+    ) -> Result<super::put::GateRead, NvStxError> {
+        publication::gate_facts(self.0, ctx, bucket).await
+    }
+
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.publish_within(req, None).await
     }
@@ -284,6 +472,106 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let t = super::spans::Timer::start();
         let out = multipart::commit_part(self.0, req).await;
         t.end("cp019.commit_part", out.is_ok());
+        out
+    }
+
+    async fn quota_reserve(
+        &self,
+        req: &ReserveRequest<'_>,
+    ) -> Result<Option<QuotaCommit>, NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = quota::reserve(self.0, req).await;
+        t.end("cp019.quota_reserve", out.is_ok());
+        out
+    }
+
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = quota::admitted_local(self.0, ctx, bucket)
+            .await
+            .map(|q| q.map(|q| q.ceiling));
+        t.end("cp019.quota_ceiling", out.is_ok());
+        out
+    }
+
+    async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = quota::release(self.0, req).await;
+        t.end("cp019.quota_release", out.is_ok());
+        out
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        let t = super::spans::Timer::start();
+        let out = multipart::commit_part_ordered(self.0, req).await;
+        t.end("cp019.commit_part", out.is_ok());
+        out
+    }
+
+    async fn complete_upload_ordered(
+        &self,
+        req: &multipart::OrderedComplete<'_>,
+    ) -> Result<(multipart::CompleteFate, bool), NvStxError> {
+        // as `publish`: with a feed or an index, the assembled version's object.committed event commits with it (its ID
+        // drawn here; no ID refuses the publication rather than publish it without its event)
+        let with_event;
+        let minted = self
+            .4
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.5.map(IndexFeed::event_id));
+        let req = match minted {
+            Some(id) => {
+                let Some(id) = id else {
+                    return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+                };
+                with_event = multipart::OrderedComplete {
+                    committed_event_id: Some(id),
+                    ..*req
+                };
+                &with_event
+            }
+            None => req,
+        };
+        let t = super::spans::Timer::start();
+        let out = multipart::complete_upload_ordered(self.0, req).await;
+        t.end("cp019.complete_ordered", out.is_ok());
+        // S6.20 E3b-3 B8 (nv-stx6's finding): the background publication of a one-sync Complete reports to the sealer
+        // as the two-sync Complete does, so its outbox events count in the namespace's T1 reserve and are sealed
+        if let Some(sealer) = self.3 {
+            complete_ordered_to_sealer(sealer, req, &out);
+        }
+        // as the two-sync Complete (serve's `complete`): a supersede's gc.handoff may have committed with it, and the
+        // assembled version's object.committed event; a failure that may have committed queues its namespace
+        let partition =
+            nv_stx_object_io::pipeline::committed_event::partition_of(req.bucket, req.key);
+        match &out {
+            Ok(_) => {
+                if let Some((reclaimer, cap)) = self.1 {
+                    reclaimer.note(req.ctx, cap);
+                }
+                if let Some(feed) = self.4 {
+                    feed.committed(req.ctx, req.bucket, partition);
+                }
+                if let Some(index) = self.5 {
+                    index.committed(req.ctx, req.bucket, partition);
+                }
+            }
+            Err(e) => {
+                if let Some(feed) = self.4 {
+                    feed.publish_failed(req.ctx, req.bucket, e);
+                }
+                if let Some(index) = self.5 {
+                    index.publish_failed(req.ctx, req.bucket, e);
+                }
+            }
+        }
         out
     }
 
@@ -302,7 +590,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         Ok(
             match reconcile::reconcile_commit(self.0, ctx, commit_id, &target).await? {
                 // commit_ts is not read back (unused by the answer); a version removed since keeps the marker's word
-                Resolution::Committed { version } => {
+                Resolution::Committed { version, versioned } => {
                     let (version_commit, version_seq) = version.unwrap_or((commit_id, 0));
                     // slice 2c-2: the lost answer named no outbox position, so every partition is queued
                     if let Some(sealer) = self.3 {
@@ -324,6 +612,7 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                         generation: put.generation,
                         version_seq,
                         commit_ts: 0,
+                        versioned,
                     }
                 }
                 Resolution::Abandoned => Reconciled::Abandoned,
@@ -374,8 +663,8 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the PUT arm's [`MdPublisher`] owned, so an early-answered
 /// PUT's publication can run on a thread of its own after the request returned. The same publication, outbox events
 /// and CP-017 handoff; no W6 failpoint (bed evidence only, never armed on a bench).
-pub(crate) struct MdBackground {
-    pub(crate) meta: crate::meta_serve::SharedAuthority,
+pub(crate) struct MdBackground<A = crate::meta_serve::SharedAuthority> {
+    pub(crate) meta: A,
     pub(crate) reclaim: Arc<Reclaimer>,
     pub(crate) cap: [u8; 16],
     pub(crate) sealer: Arc<AuditSealer>,
@@ -383,10 +672,29 @@ pub(crate) struct MdBackground {
     /// S4.2 slice (d): the content-type index feed, as the normal path's publisher carries it, so a background
     /// publication writes the same outbox event and queues the same partition.
     pub(crate) index: Option<Arc<IndexFeed>>,
+    /// S6.25 item 1(b): the node's metering switch, as the normal path's publisher carries it, so the one-sync
+    /// background publication and the start's replay write the same `metering.evidence` event as a two-sync PUT.
+    pub(crate) metering: Metering,
 }
 
-impl MdBackground {
-    fn port(&self) -> MdPublisher<'_, nv_stx_cp_019_tikv_metadata::authority::TikvAuthority> {
+/// The metadata authority a [`MdBackground`] publishes through: the node's one `TikvAuthority` in the product; the
+/// storage tests' in-memory double in theirs (the background path's metering is tested through the real port).
+pub(crate) trait BackgroundAuthority: Send + Sync {
+    /// The authority.
+    type Md: MetadataAuthority + Sync;
+    /// The authority every background publication of this node uses.
+    fn authority(&self) -> &Self::Md;
+}
+
+impl BackgroundAuthority for crate::meta_serve::SharedAuthority {
+    type Md = nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
+    fn authority(&self) -> &Self::Md {
+        crate::meta_serve::SharedAuthority::authority(self)
+    }
+}
+
+impl<A: BackgroundAuthority> MdBackground<A> {
+    fn port(&self) -> MdPublisher<'_, A::Md> {
         MdPublisher(
             self.meta.authority(),
             Some((&*self.reclaim, self.cap)),
@@ -394,13 +702,47 @@ impl MdBackground {
             Some(&*self.sealer),
             self.feed.as_deref(),
             self.index.as_deref(),
+            self.metering,
         )
     }
 }
 
-impl Publish for MdBackground {
+impl<A: BackgroundAuthority> Publish for MdBackground<A> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         self.port().publish(req).await
+    }
+
+    async fn quota_reserve(
+        &self,
+        req: &ReserveRequest<'_>,
+    ) -> Result<Option<QuotaCommit>, NvStxError> {
+        self.port().quota_reserve(req).await
+    }
+
+    async fn quota_ceiling(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+    ) -> Result<Option<u64>, NvStxError> {
+        self.port().quota_ceiling(ctx, bucket).await
+    }
+
+    async fn quota_release(&self, req: &ReleaseRequest<'_>) -> Result<Released, NvStxError> {
+        self.port().quota_release(req).await
+    }
+
+    async fn commit_part_ordered(
+        &self,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, multipart::PartFate), NvStxError> {
+        self.port().commit_part_ordered(req).await
+    }
+
+    async fn complete_upload_ordered(
+        &self,
+        req: &multipart::OrderedComplete<'_>,
+    ) -> Result<(multipart::CompleteFate, bool), NvStxError> {
+        self.port().complete_upload_ordered(req).await
     }
 
     async fn reconcile(
@@ -437,6 +779,14 @@ impl Publish for MdBackground {
             .marker_until(ctx, put, commit_id, deadline)
             .await
     }
+    #[cfg(feature = "data-path")]
+    async fn publish_group_until(
+        &self,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> publication::GroupOutcome {
+        self.port().publish_group_within(reqs, deadline).await
+    }
 }
 
 /// What one PUT needs from the session and the node.
@@ -458,6 +808,12 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (SEAM-04 0.14) The kernel's RECLAIM scope over the same allocation, for an abandoned chunked PUT's stream
     /// segments; `None` keeps them for CP-017.
     pub(crate) reclaim: Option<StoreScope>,
+    /// S6.27: the stripe over the node's pools (`scope` is its home), set right after the bench hold so a held record
+    /// never stripes; `None` writes every record through `store` under `scope`.
+    pub(crate) stripe: Option<nv_stx_object_io::pipeline::put::StripePlan<'a>>,
+    /// S4.12 slice 1: the node's EC plan (`ec_layout`), tried before `stripe`; a PUT it applies to is written as one
+    /// erasure-coded stripe and takes no `stripe`. `None` (the default: no `ec_layout`) changes nothing.
+    pub(crate) ec: Option<nv_stx_object_io::pipeline::ec::EcPlan<'a>>,
     /// The publication port: in product `MdPublisher` over the metadata store the GET engine reads.
     pub(crate) publisher: &'a Pb,
     /// The runtime the async engine and metadata calls run on.
@@ -472,6 +828,8 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
     /// body as records).
     pub(crate) limits: EngineLimits,
+    /// SEAM-21 slice 2 W1: the process's buckets last read as unlimited ([`QuotaCeilingCache`]); W1 consults it first.
+    pub(crate) quota_ceilings: &'a QuotaCeilingCache,
     /// BENCH CEILING ONLY, NOT CRASH-SAFE: `Some` only when the start passed `bench_ack::gate`; an eligible PUT is then
     /// answered before its publication ([`bench_permit`]).
     pub(crate) bench: Option<super::bench_ack::BenchPut>,
@@ -481,6 +839,15 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (D36 (c), feature bit 20) The Dispatch's `early_windows` k: windows 0..k the lb posts before `Accepted`, which
     /// this arm reads only after it (admission and the W1 pin first); 0 for every other Dispatch.
     pub(crate) early_windows: u32,
+    /// WP-D2-02 slice 2: the bed's `object.pre-publish` gate, run at W5 on a whole PUT; `None` runs none.
+    pub(crate) pre_publish: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `put.inspect` gate, run at W2 on a whole PUT's first window; `None` runs none.
+    pub(crate) put_inspect: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `multipart.part-ready` gate, run on an UploadPart before its commit; `None` runs none.
+    pub(crate) part_ready: Option<super::pre_publish::PrePublishGate>,
+    /// S6.27 (`put_zero_copy`, off by default): the body's windows are received as `Bytes` slices of their frames and
+    /// handed to the record write as they are ([`ingest_body`]); off, each window is copied into its records as before.
+    pub(crate) put_zero_copy: bool,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -531,6 +898,8 @@ where
         return Err(failure(RpcStatus::Failed, err::ERR_FEATURE_NOT_INSTALLED));
     }
     let write_scope = a.scope.clone();
+    // S4.12 slice 1: a whole-object PUT that fits one stripe is cut into exactly k records (`super::ec::limits`)
+    let (ec_plan, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let mut put = PutExec::accept(
         a.session,
         a.admitted,
@@ -538,15 +907,55 @@ where
         a.scope,
         a.lb,
         Timeouts::default(),
-        &a.limits,
+        &limits,
         entropy,
         Instant::now(),
     )?;
+    // SEAM-21 INV-ADM-01: (W1, R3) the bucket's logical_total_bytes reservation, before Accepted; a refusal is answered
+    // FAILED with nothing written
+    let w1 = quota_w1(
+        &mut put,
+        a.publisher,
+        a.rt,
+        a.quota_ceilings,
+        Instant::now(),
+        #[cfg(feature = "data-path")]
+        a.bench.as_ref(),
+    );
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
-    // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
-    if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
+    // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet). R6: a PUT holding
+    // a durable reservation is never eligible, so it never holds its record
+    if w1.is_ok()
+        && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
+        && !matches!(
+            put.quota(),
+            Some(QuotaCommit {
+                mode: QuotaMode::Reserved { .. },
+                ..
+            })
+        )
+    {
         put.defer_for_bench();
     }
+    // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is a host bug, answered
+    // before any byte (fail closed, never a silent fallback to one pool)
+    let coded = match ec_plan.map(|plan| put.set_ec(plan)) {
+        None => false,
+        Some(Ok(on)) => on,
+        Some(Err(e)) => {
+            tracing::error!(err.code = %e.code(), "exec: a PUT's EC plan was refused before any byte");
+            return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL));
+        }
+    };
+    if let Some(plan) = a.stripe.filter(|_| !coded)
+        && let Err(e) = put.set_stripe(plan)
+    {
+        tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
+        return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL));
+    }
+    put.set_pre_publish(a.pre_publish);
+    put.set_put_inspect(a.put_inspect);
+    put.set_part_ready(a.part_ready);
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));
@@ -560,8 +969,21 @@ where
         bench: a.bench.as_ref(),
         stamp: a.stamp,
         early: a.early_windows,
+        put_zero_copy: a.put_zero_copy,
     };
-    let out = serve_put(&mut put, &drive, io);
+    let out = match w1 {
+        Ok(()) => serve_put(&mut put, &drive, io),
+        Err(r) => Err(r.into()),
+    };
+    // SEAM-21 INV-ADM-09: (R5) a PUT that ended without committing returns its reservation, except one whose
+    // publication's outcome is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
+    if let Err(f) = &out
+        && put.outcome() != Outcome::Publishing
+        && f.status != RpcStatus::OutcomeUnknown
+        && f.error.code() != nv_stx_errors::io::IO_COMMIT_AMBIGUOUS
+    {
+        a.rt.block_on(put.release_quota(a.publisher));
+    }
     release_stream(
         &put,
         out.is_ok(),
@@ -571,6 +993,52 @@ where
         a.rt,
     );
     out
+}
+
+/// SEAM-21 slice 2 W1 (R3, R6) for an accepted PUT. Under an active bench start every W1 of a bucket runs holding the
+/// bucket's in-process gate and counts its pending in-process admissions `P`; a one-sync candidate that fits beside
+/// them is admitted in process and counted in `P` until its publication ends. Any other PUT takes the durable
+/// reservation (and is then never answered early, `PutExec::early_eligible`).
+///
+/// On both paths, first: a bucket `ceilings` read as unlimited less than `QUOTA_CEILING_TTL` before `now` skips W1
+/// with no CP-019 read; any other bucket is probed (read-only, no gate), and only a limited one (or a failed probe)
+/// goes on to the reserve, whose own transaction re-reads the ceiling.
+pub(crate) fn quota_w1<St: EncodedStore, E: IdEntropy, Pb: Publish>(
+    put: &mut PutExec<'_, St, E>,
+    publisher: &Pb,
+    rt: &tokio::runtime::Handle,
+    ceilings: &QuotaCeilingCache,
+    now: Instant,
+    #[cfg(feature = "data-path")] bench: Option<&super::bench_ack::BenchPut>,
+) -> Result<(), PutRefused> {
+    // SEAM-21 INV-ADM-01: (R1/R6, #1743-stack pilot review HIGH 1) the reserve (and, under a bench start, the bucket gate) only for
+    // a LIMITED bucket. An unlimited bucket's PUTs never queue behind each other and make no reserve (it would answer
+    // `None`). SEAM-21 R2: a limit set after the probe, or less than `QUOTA_CEILING_TTL` before this PUT on another
+    // process, does not count this PUT, as for one set between W1 and E8. A probe that fails takes the reserve below,
+    // which fails closed.
+    if !rt.block_on(put.quota_limited(publisher, ceilings, now)) {
+        return Ok(());
+    }
+    #[cfg(feature = "data-path")]
+    if let Some(b) = bench {
+        let gate = b.ack.quota_gate(put.read_scope().1);
+        let mut pending = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let q = rt.block_on(put.reserve_quota(publisher, *pending, b.ack.one_sync()))?;
+        if matches!(
+            q,
+            Some(QuotaCommit {
+                mode: QuotaMode::AdmittedLocal,
+                ..
+            })
+        ) {
+            put.hold_quota(&gate, &mut pending);
+        }
+        return Ok(());
+    }
+    rt.block_on(put.reserve_quota(publisher, 0, false))
+        .map(|_| ())
 }
 
 /// (SEAM-04 0.14 §3.18 "Abandoned stream segments") Ends a chunked PUT's stream: kept when it completed or its
@@ -626,6 +1094,8 @@ struct Drive<'a, S, G, Pb> {
     bench: Option<&'a super::bench_ack::BenchPut>,
     stamp: crate::stamp::StampClock,
     early: u32,
+    /// S6.27: [`PutArgs::put_zero_copy`].
+    put_zero_copy: bool,
 }
 
 /// BENCH CEILING ONLY: what the bench path did with a permit.
@@ -637,6 +1107,77 @@ enum BenchStep {
     Ignored,
     /// The PUT's answer.
     Done(Result<px::Completed, PutFailure>),
+}
+
+/// S6.20 E3b-3 (review MED-2, false-safe after durability): the answer to `e`, an error of the publication that the
+/// Unknown-at-re-check path runs after the carrier's flush. Its OBJECT_META carrier and commit mark are durable then,
+/// so the next start's replay may publish the PUT whatever `e` says: the answer's effect is `Unknown`, reconciled by
+/// the PUT's `commit_id`. The code is kept when the registry allows `unknown` for it, else it is `IO_COMMIT_AMBIGUOUS`
+/// (the registered ambiguous outcome); an error that is already `Unknown` with its reconcile is kept as it is.
+pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxError {
+    use nv_stx_errors::{Effect, ReconcileRef, io, registry};
+    if e.effect() == Effect::Unknown && e.reconcile().is_some() {
+        return e;
+    }
+    let entry = registry::lookup(e.code()).filter(|c| c.allows_effect(Effect::Unknown));
+    let code = entry.map_or(io::IO_COMMIT_AMBIGUOUS, |_| e.code());
+    tracing::warn!(
+        code = %e.code(),
+        answered = %code,
+        "E3b-3: the publication failed after the carrier's flush; answered effect unknown (the replay may publish it)"
+    );
+    let mut b = NvStxError::builder(code);
+    if entry.is_some_and(|c| c.allows_retry(e.retry())) {
+        b = b.retry(e.retry());
+    }
+    // SEAM-20 INV-ERR-13: an outcome that may still commit is never answered as a definite failure
+    b.effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
+/// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync candidate's early place, taken at admit so its permit view can be read
+/// while the body streams. Taken only when the audit reserve is below its floor (or not kept), exactly as
+/// [`bench_permit`] takes one; any other verdict, an ineligible stream or a refused place leaves the decision to
+/// [`bench_permit`] at the permit, as before. The place precedes the view (E3b-2 HIGH-2), so a revoke's policy drain,
+/// a DeleteBucket's gate and a key writer's fence see it while the body streams.
+fn early_place<St: EncodedStore, E: IdEntropy + Send>(
+    put: &mut PutExec<'_, St, E>,
+    bench: &super::bench_ack::BenchPut,
+) -> Option<super::bench_ack::Slot> {
+    if !put.early_candidate() {
+        return None;
+    }
+    let (scope, bucket) = put.read_scope();
+    let reserve = super::audit_reserve::ReserveCheck::of(&bench.ack);
+    match reserve
+        .as_ref()
+        .map(|c| c.verdict(put.context(), bucket, 0))
+    {
+        Some(super::audit_reserve::Verdict::Below(_)) | None => {}
+        Some(_) => return None,
+    }
+    let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease())?;
+    put.set_reserve_check(reserve);
+    Some(slot)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY: run by [`during_body`] once, on the session's thread, after the early view was asked for and before
+    /// the body is ingested (the S6.28 A′ (d) tests: a slow body, a revoke while it streams).
+    pub(crate) static DURING_BODY: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// TEST ONLY: runs and clears this thread's [`DURING_BODY`] hook, if one is set.
+#[cfg(test)]
+fn during_body() {
+    if let Some(hook) = DURING_BODY.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): the permit of a PUT under an active bench start. An
@@ -654,6 +1195,7 @@ fn bench_permit<St, S, G, Pb, E>(
     p: &px::FinalValidationPermit,
     audit: px::AuditEvidence,
     io: &mut dyn StreamIo,
+    early: Option<(super::bench_ack::Slot, Option<super::put::EarlyView>)>,
 ) -> BenchStep
 where
     St: EncodedStore,
@@ -667,17 +1209,56 @@ where
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it; the token is also
     // what lets the answer carry a T1 carried ref (C1: only under the publish_settled arm)
     put.set_object_meta(bench.ack.settles());
+    // S6.28 A′: the place taken at admit (`early_place`) and the view read while the body streamed serve an eligible
+    // stream; a stream that turned out ineligible releases that place here (the slot drops) and keeps no reserve check
+    let (early_slot, early_view) = match early {
+        Some((slot, view)) if put.early_eligible() => (Some(slot), view),
+        Some((slot, _)) => {
+            // review HIGH-1: drop the place here, before the normal path's key fence waits for this key's places
+            drop(slot);
+            put.set_reserve_check(None);
+            (None, None)
+        }
+        None => (None, None),
+    };
     // E3b-2 HIGH-2 fix: the early place is taken BEFORE the permit view is read (as #1660's `BenchPut::start` was), so a
     // drain or gate that checks this process's places after a change committed at C (DeleteBucket's gate, a key
     // writer's fence) either sees this PUT's place or this PUT's view TSO is later than C. A refused place reads no
     // view for the early path: the PUT goes straight to the normal path
-    let slot = if put.early_eligible() {
-        let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
-        if slot.is_none() {
-            // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
-            bench.ack.fell_back();
+    let slot = if early_slot.is_some() {
+        early_slot
+    } else if put.early_eligible() {
+        // S6.20 E3b-3: the namespace's T1 audit reserve before the place. At mutation-floor or worse the PUT takes no
+        // early place and is refused (no marker, no version, no E11 row) and the sealer is kicked so the reserve drains;
+        // Unknown takes two-sync (the normal path below) and succeeds as before; below the floor nothing changes
+        let reserve = super::audit_reserve::ReserveCheck::of(&bench.ack);
+        let verdict = reserve
+            .as_ref()
+            .map(|c| c.verdict(put.context(), bucket, 0));
+        match verdict {
+            // SEAM-18 INV-TEL-02: refused before any side effect, never answered ahead of an audit event the reserve
+            // cannot admit
+            Some(super::audit_reserve::Verdict::Floor(_)) => {
+                bench.ack.fell_back();
+                if let Some(c) = &reserve {
+                    c.kick(put.context(), bucket);
+                }
+                return BenchStep::Done(Err(put.refuse_reserve_full().into()));
+            }
+            Some(super::audit_reserve::Verdict::Unknown) => {
+                bench.ack.fell_back();
+                None
+            }
+            Some(super::audit_reserve::Verdict::Below(_)) | None => {
+                put.set_reserve_check(reserve);
+                let slot = bench.start(&scope, bucket, put.key_bytes(), put.staging_lease());
+                if slot.is_none() {
+                    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+                    bench.ack.fell_back();
+                }
+                slot
+            }
         }
-        slot
     } else {
         None
     };
@@ -697,11 +1278,31 @@ where
             p,
             audit,
             Instant::now(),
+            early_view,
             |order_ts| slot.issue(order_ts),
         ));
         drop(waiting);
         match early {
             Early::Acked(c, job) => {
+                // S6.20 E3b-3: the reserve turned Unknown between the place and the answer: the publication runs here,
+                // before the answer (two-sync), never one-sync; the session is served meanwhile, as below
+                if put.publish_before_answer() {
+                    let unsent = slot.hold(job);
+                    let publisher = &*bench.publisher;
+                    let rt = a.rt;
+                    let published =
+                        super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
+                            .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
+                    if let Err(e) = published {
+                        // review MED-2: the carrier is durable, so the next start's replay may publish it
+                        let e = unknown_after_flush(e, put.commit_id());
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
+                    }
+                    return BenchStep::Done(Ok(*c));
+                }
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
                 #[cfg(feature = "dev-failpoints")]
                 let Some((slot, job)) = bench.failpoints.after_ack(slot, job) else {
@@ -722,12 +1323,13 @@ where
                         super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
                             .unwrap_or_else(|| Err(NvStxError::builder(err::ERR_INTERNAL).build()));
                     if let Err(e) = published {
-                        // a marked PUT's durable mark is replayed at the next start: its outcome stays open
-                        return BenchStep::Done(Err(super::put::inline_publication_failed(
-                            put.mark_written(),
-                            commit_id,
-                            e,
-                        )));
+                        // E3b-3 (false-safe after durability, as MED-2; nv-stx5 10 Nov): the carrier is durable, so the
+                        // next start's replay may publish it, mark or no mark: the answer is always outcome-unknown
+                        let e = unknown_after_flush(e, commit_id);
+                        return BenchStep::Done(Err(PutFailure {
+                            status: super::put::engine_status(&e),
+                            error: e,
+                        }));
                     }
                 }
                 return BenchStep::Done(Ok(*c));
@@ -735,9 +1337,13 @@ where
             // S6.22 slice A2: a pre-TSO head; the slot is dropped (its thread ends with nothing published and releases
             // its place), then the PUT is a key writer on the normal path below (fence: orders after the key's earlier
             // answered publications) and takes two-sync once
+            // q87 MP1: or a part whose upload the view did not find Initiated (or another checksum algorithm): its
+            // two-sync commit refuses it as before (not a pre-TSO head, so not counted as one)
             Early::Normal => {
                 drop(slot);
-                bench.ack.pre_tso_two_sync();
+                if !put.is_part() {
+                    bench.ack.pre_tso_two_sync();
+                }
             }
             // S6.25 slice 1 item 1: a writer lock on the key at this PUT's T; the slot is dropped (nothing published,
             // its place released), then the PUT is a key writer on the normal path below, whose publication guard
@@ -745,6 +1351,13 @@ where
             Early::Locked(code) => {
                 drop(slot);
                 bench.ack.locked_two_sync(code);
+            }
+            // SEAM-05 INV-IO-01: one-sync is off for lock-enabled buckets (OL2 D1, nv-stx5 + nv-stx-8c, 10 Nov 2026);
+            // the slot is dropped (nothing published, its place released), and the PUT is a key writer on the normal
+            // path below, answered only after its publication
+            Early::LockEnabled => {
+                drop(slot);
+                bench.ack.lock_enabled_two_sync();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
@@ -841,11 +1454,43 @@ where
         put.session_lost();
         return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
     }
+    // S6.28 A′ (XO ruling, 12 Nov 2026): under an active bench start a one-sync candidate takes its early place now,
+    // before its permit view (the E3b-2 HIGH-2 order: place, view, issue), and reads that view on a thread of its own
+    // while the body streams; the permit uses it only within `put::early_view_bound`
+    let mut early = a.bench.and_then(|bench| early_place(put, bench));
+    let read = early.as_ref().map(|_| {
+        let (scope, bucket) = put.read_scope();
+        (scope, bucket, put.object_key().clone())
+    });
     // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
     // only after every window before it is written durably
     let t = super::spans::Timer::start();
-    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
-    t.end("exec.body", ingested.is_ok());
+    let (ingested, early_view) = std::thread::scope(|sc| {
+        let view = read.map(|(scope, bucket, key)| {
+            let (reads, rt, peer, admission) = (a.reads, a.rt, &a.session.peer, a.lb_admission);
+            sc.spawn(move || {
+                let mut span = super::spans::Child::new("cp019.permit_view");
+                let read_at = Instant::now();
+                let timer = super::spans::Timer::start();
+                let view = rt.block_on(reads.view_for_put(peer, admission, scope, bucket, &key));
+                span.add(timer, view.is_ok());
+                (super::put::EarlyView { read_at, view }, span)
+            })
+        });
+        // TEST ONLY: the (d) tests hold the body here, with the early view already asked for
+        #[cfg(test)]
+        during_body();
+        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage, a.put_zero_copy);
+        t.end("exec.body", ingested.is_ok());
+        (ingested, view.and_then(|h| h.join().ok()))
+    });
+    let mut early = early.take().map(|slot| {
+        let view = early_view.map(|(view, span)| {
+            super::spans::merge(span);
+            view
+        });
+        (slot, view)
+    });
     let (first, body_bytes) = ingested?;
     // D36: from every window durable (the first other event in hand) to the lb's permit received
     let mut permit_wait = Some(super::spans::Timer::start());
@@ -899,7 +1544,7 @@ where
                 let mut fence = None;
                 // BENCH CEILING ONLY: under an active bench start an eligible PUT is answered before its publication
                 if let Some(bench) = a.bench {
-                    match bench_permit(put, a, bench, &p, audit.clone(), io) {
+                    match bench_permit(put, a, bench, &p, audit.clone(), io, early.take()) {
                         BenchStep::Normal(f) => fence = f,
                         BenchStep::Ignored => continue,
                         BenchStep::Done(r) => {
@@ -984,6 +1629,60 @@ fn window_ok(w: &px::WindowPosted) -> bool {
     w.window.len() <= MAX_WINDOW && crc32c(&w.window) == w.crc32c
 }
 
+/// [`window_ok`] for a shared window (S6.27): the same bound and the same CRC-32C over the same bytes.
+fn shared_window_ok(w: &px::WindowPostedShared) -> bool {
+    w.window.len() <= MAX_WINDOW && crc32c(&w.window) == w.crc32c
+}
+
+/// A window queued for the ingest thread: decoded into its own `Vec` (today's path), or (S6.27, `put_zero_copy`) its
+/// fields and its bytes as a `Bytes` slice of the frame it arrived in.
+enum Queued {
+    Copied(px::WindowPosted),
+    Shared(px::WindowPosted, prost::bytes::Bytes),
+}
+
+impl Queued {
+    fn len(&self) -> usize {
+        match self {
+            Self::Copied(w) => w.window.len(),
+            Self::Shared(_, b) => b.len(),
+        }
+    }
+
+    /// The window into `put`: copied into its records ([`PutExec::window`]), or its slice handed on as it is
+    /// ([`PutExec::window_shared`]).
+    async fn write_to<St: EncodedStore, E: IdEntropy>(
+        self,
+        put: &mut PutExec<'_, St, E>,
+        session: &ExecSession,
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        match self {
+            Self::Copied(w) => put.window(session, &w, &w.window, at).await,
+            Self::Shared(w, b) => put.window_shared(session, &w, b, at).await,
+        }
+    }
+}
+
+/// S6.27: the next event as a shared window ([`StreamIo::recv_event_shared`]): its fields and its bytes (a `Bytes`
+/// slice of its frame) with its sequence number, checked as the copying path checks a window ([`shared_window_ok`]).
+/// Any other event, a bad window or a lost stream stops the body exactly as it stops the copying path.
+fn recv_shared(io: &mut dyn StreamIo) -> Result<(Queued, u32), BodyStop> {
+    let Ok(ev) = io.recv_event_shared() else {
+        return Err(BodyStop::Lost);
+    };
+    let w = match ev.event {
+        Some(px::stream_event_shared::Event::WindowPosted(w)) => w,
+        _ => return Err(BodyStop::Event(Box::new(ev.into()))),
+    };
+    if !shared_window_ok(&w) {
+        return Err(BodyStop::BadWindow);
+    }
+    let fields = w.fields();
+    let seq = fields.seq;
+    Ok((Queued::Shared(fields, w.window), seq))
+}
+
 /// The window's `WindowReleased` and the grant of the next sequence number; `false` when the stream is gone.
 fn release_and_regrant(io: &mut dyn StreamIo, seq: u32) -> bool {
     let released = event(Event::WindowReleased(px::WindowReleased { seq }));
@@ -1018,19 +1717,25 @@ enum BodyStop {
 /// `StreamEnd` still finds every record durable (SEAM-05 §3.7; SEAM-04 INV-PF-11). A refused window ends the body
 /// with that refusal, exactly as the in-line path did. Each written window is recorded on `meter` (WP-D0-11 PR-2a);
 /// the answer carries the body's written bytes.
+///
+/// S6.27 (`shared`, the product key `put_zero_copy`): the session reads each window with
+/// [`StreamIo::recv_event_shared`], so its bytes are a `Bytes` slice of the frame it arrived in, and the ingest thread
+/// hands that slice on ([`PutExec::window_shared`]): the payload is never copied between the frame and the drive
+/// writer's `pwritev`. The checks, the order, the releases and grants, the digest and the bytes written are the same.
 fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     put: &mut PutExec<'_, St, E>,
     session: &ExecSession,
     rt: &tokio::runtime::Handle,
     io: &mut dyn StreamIo,
     meter: &StageMeter,
+    shared: bool,
 ) -> Result<(px::StreamEvent, u64), PutFailure> {
     // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
     let writes = Mutex::new(super::spans::Child::new("cp014.write"));
     // S6.18: deep enough for the windows of one whole `fdatasync` batch, so the lb streams on while it syncs
     let depth = ingest_depth(put.ingest_batch());
     let (stop, written) = std::thread::scope(|sc| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(depth);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(depth);
         let ingest = &mut *put;
         let writes = &writes;
         let worker = std::thread::Builder::new()
@@ -1040,12 +1745,14 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                 for w in rx {
                     let at = Instant::now();
                     let t = super::spans::Timer::start();
-                    let wrote = rt.block_on(ingest.window(session, &w, &w.window, at));
+                    // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
+                    let len = w.len();
+                    let wrote = rt.block_on(w.write_to(ingest, session, at));
                     if let Ok(mut f) = writes.lock() {
                         f.add(t, wrote.is_ok());
                     }
                     wrote?;
-                    let n = u64::try_from(w.window.len()).unwrap_or(u64::MAX);
+                    let n = u64::try_from(len).unwrap_or(u64::MAX);
                     meter.record(n, at.elapsed());
                     bytes = bytes.saturating_add(n);
                 }
@@ -1055,6 +1762,20 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             return (BodyStop::NoThread, Some(Ok(0)));
         };
         let stop = loop {
+            // S6.27 (`put_zero_copy`): the window as a `Bytes` slice of its frame ([`recv_shared`]); else as before
+            if shared {
+                let (w, seq) = match recv_shared(&mut *io) {
+                    Ok(w) => w,
+                    Err(stop) => break stop,
+                };
+                if tx.send(w).is_err() {
+                    break BodyStop::IngestEnded;
+                }
+                if !release_and_regrant(io, seq) {
+                    break BodyStop::Lost;
+                }
+                continue;
+            }
             let Ok(ev) = io.recv_event() else {
                 break BodyStop::Lost;
             };
@@ -1066,7 +1787,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                 break BodyStop::BadWindow;
             }
             let seq = w.seq;
-            if tx.send(w).is_err() {
+            if tx.send(Queued::Copied(w)).is_err() {
                 break BodyStop::IngestEnded;
             }
             if !release_and_regrant(io, seq) {
@@ -1102,6 +1823,34 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             Err(failure(RpcStatus::Internal, err::ERR_INTERNAL))
         }
     }
+}
+
+/// (WP-D2-05 slice 1) A derived output's ingest (`super::derived`): `body` through the same engine a PutObject's body
+/// takes, as one inline object page (`begin_object`; B4), under `scope` (the kernel's WRITE scope from the job's
+/// placement verdict). Slice 1 publishes inline only, so a body above the inline bound writes no record: the caller
+/// refuses it before this, and `PutReady::inline` is `None` if it ever got here. Kept on the PUT path, the only
+/// storage files that name a write path (`pools::tests::no_write_path_reaches_an_opened_pool`, `tests/q5`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one caller; the engine's begin_object arguments plus the body and its record IDs"
+)]
+pub(crate) async fn ingest_derived<St: EncodedStore>(
+    ctx: &RequestContext,
+    store: &St,
+    scope: StoreScope,
+    put: &PutRequest,
+    limits: &EngineLimits,
+    lease: nv_stx_types::id::StagingLeaseId,
+    body: &[u8],
+    entropy: &mut OsEntropy,
+) -> Result<nv_stx_object_io::pipeline::put::PutReady, NvStxError> {
+    let mut session = nv_stx_object_io::pipeline::put::PutSession::begin_object(
+        ctx, store, scope, put, limits, lease,
+    )?;
+    session
+        .write(body, &mut super::put::Minted(entropy))
+        .await?;
+    session.finish()
 }
 
 /// A version's commit time (`committed_at_ns`, its `Last-Modified`) with option (A) off: `wall_ns`, an informational

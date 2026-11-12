@@ -109,3 +109,132 @@ message        = "This key's writer-lock record has a format or state this relea
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED]; SEAM-06 §6.2 row 22, §3.7 (unknown state: treated as held) and §3.9 row 13; SEAM-20 §3.6 LK row (unsupported_feature, no); MVP §4 L339"
+
+# S4.6 Object Lock slice 1 (legal hold): at their §6.2 table positions, with SEAM-20 §3.6's LK kind and retry; no
+# per-code `s3` override (the kind defaults render: retention_protected 403 AccessDenied, state_conflict 400
+# InvalidRequest, as §6.2 gives).
+
+[[code]]
+name           = "LK_LEGAL_HOLD_ACTIVE"
+ordinal        = 12
+kind           = "retention_protected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.legal_hold_active"
+message        = "A legal hold protects this object version; nothing was removed."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] MVP §7 L546; SEAM-06 §6.2 row 12 and §3.14 (legal hold On: deny, bypass irrelevant); SEAM-20 §3.6 LK row (retention_protected, no)"
+
+# S4.6 Object Lock slice 2 step 2c: at its §6.2 table position (row 14, held until now; the held rule above, never
+# the next free ordinal), with SEAM-20 §3.6's LK kind and retry. One per-code `s3` override, the lane's SEAM-07 call
+# (SEAM-07 §3.8 row 7: "Suspended rejected on a lock-enabled bucket with 409 InvalidBucketState"; §3.23's
+# InvalidBucketState row lists state_conflict), not the kind default 400 InvalidRequest that SEAM-06 §6.2 row 14 still
+# names: that §6.2 cell follows in the daily docs PR.
+
+[[code]]
+name           = "LK_OBJECT_LOCK_IRREVERSIBLE"
+ordinal        = 14
+kind           = "state_conflict"
+s3             = "InvalidBucketState"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.object_lock_irreversible"
+message        = "Object Lock is enabled on this bucket and cannot be turned off, nor its versioning suspended; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] MVP §7 L548 (enabling Object Lock enables versioning, and neither can be reversed); SEAM-06 §6.2 row 14 and INV-LK-21; SEAM-20 §3.6 LK row (state_conflict, no); SEAM-07 §3.8 row 7 and §3.23 InvalidBucketState"
+
+[[code]]
+name           = "LK_OBJECT_LOCK_NOT_ENABLED"
+ordinal        = 15
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.object_lock_not_enabled"
+message        = "This bucket does not accept Object Lock settings; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 15 (lock settings on a bucket without Object Lock); SEAM-20 §3.6 LK row (state_conflict, no). Interim (S4.6 Object Lock slice 1): the version-lifecycle provider admits a legal hold only in a versioning-Enabled bucket until slice 2's bucket Object Lock configuration"
+
+# S4.6 Object Lock retention (PutObjectRetention; SEAM-06 §3.14.2 change rules, `retention::evaluate_retention_change`):
+# at their §6.2 table positions, with SEAM-20 §3.6's LK kind and retry; no per-code `s3` override (the kind defaults
+# render: retention_protected 403 AccessDenied, permission_denied 403 AccessDenied, freshness_unavailable 503
+# ServiceUnavailable, as §6.2 gives).
+
+[[code]]
+name           = "LK_RETENTION_ACTIVE"
+ordinal        = 10
+kind           = "retention_protected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.retention_active"
+message        = "Active retention protects this object version; nothing was changed."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] MVP §7 L544; SEAM-06 §6.2 row 10, §3.14.2 (active GOVERNANCE weakened with neither the bypass permission nor the header) and §3.14.3; SEAM-20 §3.6 LK row (retention_protected, no)"
+
+[[code]]
+name           = "LK_COMPLIANCE_IMMUTABLE"
+ordinal        = 11
+kind           = "retention_protected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.compliance_immutable"
+message        = "Active COMPLIANCE retention cannot be shortened, removed or weakened; nothing was changed."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] MVP §7 L545; SEAM-06 §6.2 row 11, §3.14.2 and INV-LK-23; SEAM-20 §3.6 LK row (retention_protected, no)"
+
+[[code]]
+name           = "LK_BYPASS_NOT_PERMITTED"
+ordinal        = 13
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.bypass_not_permitted"
+message        = "Weakening GOVERNANCE retention needs both the bypass permission and the bypass header; nothing was changed."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] MVP §7 L544; SEAM-06 §6.2 row 13, §3.14.3 (one of permission and header present) and INV-LK-24; SEAM-20 §3.6 LK row (permission_denied, no)"
+
+# S4.6 Object Lock slice 2 step 2d: at its §6.2 table position (row 17, held until now; the held rule above, never the
+# next free ordinal), with SEAM-20 §3.6's LK kind and retry (freshness_unavailable, backoff with a long hint); no
+# per-code `s3` override: the kind default renders, 503 ServiceUnavailable, as §6.2 gives. Raised when a PUT or a
+# CompleteMultipartUpload would publish into a bucket whose default retention rule needs a qualified "now" that no
+# build has today (owner ruling nv-stx-8c condition 7, 10 November 2026; OD-LK-07 interim); never published unprotected.
+
+[[code]]
+name           = "LK_TIME_UNQUALIFIED"
+ordinal        = 17
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "lk.time_unqualified"
+message        = "This change needs qualified trusted time, which this node does not have; nothing was changed."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 17, §3.14.2 (the retention change rules, and a default retention is qualified.upper + period) and OD-LK-07 (interim: reject while time is unqualified); SEAM-20 §3.6 LK row (freshness_unavailable, backoff); MVP §7 L552. One entry for both uses (S4.6 retention route A and Object Lock slice 2's default retention; nv-stx7 and nv-stx8, 11 November 2026)"
+
+# §6.2 has no row for a retain-until date that is not in the future (its 23 rows end with LK_FRESHNESS_UNAVAILABLE),
+# so this one is appended after them (pilot: contracts follow code; the §6.2 row is owed to the daily docs PR).
+
+[[code]]
+name           = "LK_RETAIN_UNTIL_NOT_FUTURE"
+ordinal        = 24
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "lk.retain_until_not_future"
+message        = "The retain-until date must be in the future; nothing was changed."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §3.15.4 setting rule (an explicit date must exceed qualified.upper) and §3.14.2; S3 answers a past RetainUntilDate with 400 InvalidArgument (the kind default)"

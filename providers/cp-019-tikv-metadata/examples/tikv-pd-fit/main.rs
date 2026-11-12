@@ -195,8 +195,11 @@ fn write_configs(c: &config::FitConfig, out: &Path) -> Result<(PathBuf, PathBuf)
 }
 
 fn cmd_render(root: &str, out: &Path) -> Result<(), String> {
-    let (pd, tikv) = write_configs(&config::FitConfig::starting(root), out)?;
-    emit(&serde_json::json!({"step": "render", "pd": pd, "tikv": tikv}));
+    let c = config::FitConfig::starting(root);
+    let (pd, tikv) = write_configs(&c, out)?;
+    // S6.28 step 1: the rendered values judged as an operator's would be (one store: the fit is a single member)
+    let warnings = config::tuning_warnings(&c.render_tikv(), config::host_cores(), 1);
+    emit(&serde_json::json!({"step": "render", "pd": pd, "tikv": tikv, "warnings": warnings}));
     Ok(())
 }
 
@@ -218,8 +221,15 @@ fn run_check(bin: &Path, cfg: &Path) -> Result<(), String> {
 
 fn cmd_check_config(bin: &Path, cfg: &Path) -> Result<(), String> {
     run_check(&bin.join("pd-server"), &cfg.join("pd.toml"))?;
-    run_check(&bin.join("tikv-server"), &cfg.join("tikv.toml"))?;
-    emit(&serde_json::json!({"step": "check-config", "verdict": "pass"}));
+    let tikv = cfg.join("tikv.toml");
+    run_check(&bin.join("tikv-server"), &tikv)?;
+    // S6.28 step 1: an operator's TiKV values that leave PUTs slow, as warnings beside the pass (never a refusal)
+    let text = std::fs::read_to_string(&tikv).map_err(|e| format!("{}: {e}", tikv.display()))?;
+    let warnings = config::tuning_warnings(&text, config::host_cores(), 1);
+    for w in &warnings {
+        eprintln!("tikv-pd-fit: WARNING: {w}");
+    }
+    emit(&serde_json::json!({"step": "check-config", "verdict": "pass", "warnings": warnings}));
     Ok(())
 }
 
@@ -989,7 +999,9 @@ mod tests {
                 want.insert(1, "s10_bed_seed_lookup_credential");
                 want.push("s12_bed_seed_bucket_policy_state");
                 want.push("s13_exec_reads");
+                want.push("s33_bed_rewrite_index_definitions");
             }
+            want.push("s34_size_index_search");
             want.push("s23_fenced_read_with_locks");
             want.push("s27_async_commit");
             want.push("s24_mvcc_safe_point");

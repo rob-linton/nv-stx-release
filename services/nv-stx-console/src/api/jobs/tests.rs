@@ -95,6 +95,9 @@ fn device(node: &str, actions: &[&str], state: &str) -> RegisteredDevice {
         desired: None,
         desired_receipt: None,
         desired_state_revision_seen: None,
+        observed_roles: Vec::new(),
+        role_assignment: false,
+        roles_as_of_unix_ms: None,
     }
 }
 
@@ -124,8 +127,14 @@ fn bytes(tag: u8) -> Vec<u8> {
 /// A cache entry for `nvx` (its own SHA-256 as the digest, a verified PDK precheck), its file written in place.
 fn cache(c: &Console, nvx: &[u8]) -> CacheEntry {
     let sha = hex(digest(&SHA256, nvx).as_ref());
+    cache_as(c, nvx, &format!("sha256:{sha}"))
+}
+
+/// [`cache`] under the digest `artifact` (a real container's manifest digest, WP-D1-02 task 8).
+fn cache_as(c: &Console, nvx: &[u8], artifact: &str) -> CacheEntry {
+    let sha = hex(digest(&SHA256, nvx).as_ref());
     let e = CacheEntry {
-        artifact: format!("sha256:{sha}"),
+        artifact: artifact.to_owned(),
         stream_sha256: sha,
         size: u64::try_from(nvx.len()).unwrap(),
         kind: "provider".to_owned(),
@@ -238,6 +247,8 @@ struct Card {
     sessions: Mutex<HashMap<String, CardSession>>,
     calls: Mutex<Vec<(String, String)>>,
     core: Mutex<core_upgrade::CoreCard>,
+    /// WP-D1-02 task 5: the `S/plugin-installations` and `/v1/operations` half ([`install::InstallCard`]).
+    inst: Mutex<install::InstallCard>,
 }
 
 impl Card {
@@ -317,6 +328,9 @@ impl CardLink for Card {
             .lock()
             .unwrap()
             .push((op.method.name().to_owned(), op.path.clone()));
+        if install::is_route(&op.path) {
+            return Ok(self.install_route(&op));
+        }
         if !op.path.starts_with(UPLOADS_PATH) {
             return Ok(self.core_route(node, &op));
         }
@@ -943,8 +957,12 @@ fn a_replay_answers_the_same_job_and_the_job_survives_a_reopen() {
     for (b, want) in [
         (body(&e.artifact, &[&nd, &other]), err::ERR_UNSUPPORTED),
         (
-            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "install"})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "uninstall"})).unwrap(),
             err::ERR_UNSUPPORTED,
+        ),
+        (
+            serde_json::to_vec(&serde_json::json!({"artifact": e.artifact, "targets": {"devices": [nd]}, "action": "install"})).unwrap(),
+            mgt::MGT_FIELD_INVALID,
         ),
         (body("sha256:XYZ", &[&nd]), err::ERR_MALFORMED_MESSAGE),
         (body(&e.artifact, &["nd_not-an-id"]), err::ERR_MALFORMED_MESSAGE),
@@ -999,3 +1017,7 @@ fn job_paths_parse() {
 }
 
 mod core_upgrade;
+mod groups_eligibility;
+mod install;
+mod profile;
+mod roles;

@@ -54,7 +54,8 @@ def ident(n):
 ROLE_STORAGE = 3                      # SEAM-02 §3.7 ServiceRole::Storage
 KEY_ID = 77
 KEY = bytes([0x5A]) * 32              # published test vector only
-OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2, "DELETE": 1 << 5, "TAG": 1 << 9}
+OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2, "DELETE": 1 << 5, "TAG": 1 << 9, "LEGAL_HOLD": 1 << 11,
+       "RETENTION": 1 << 12, "RETENTION_BYPASS": 1 << 13}  # bits 12-13: S4.6 Object Lock slice 2
 KIND = {"ObjectRead": 1, "ObjectStage": 2, "ObjectPublish": 3, "ObjectDelete": 5, "ObjectMetadata": 14}
 
 TENANT, NS_A, NS_B, BUCKET = ident(0x01), ident(0x02), ident(0x03), ident(0x14)
@@ -65,6 +66,8 @@ OP_GET, OP_OTHER, OP_PUT, OP_DELETE = 21, 22, 20, 23
 OP_CREATE_MPU, OP_UPLOAD_PART, OP_COMPLETE_MPU, OP_ABORT_MPU = 30, 31, 33, 34
 # SEAM-07 §3.9 PutObjectTagging, DeleteObjectTagging (S4.6 tagging slice 2)
 OP_PUT_TAGGING, OP_DELETE_TAGGING = 27, 28
+OP_PUT_LEGAL_HOLD, OP_GET_LEGAL_HOLD = 44, 45  # S4.6 Object Lock slice 1
+OP_PUT_RETENTION, OP_GET_RETENTION = 42, 43  # S4.6 Object Lock slice 2
 WORKER_NODE, WORKER_OTHER_NODE = ident(0x05), ident(0x06)
 POLICY, POLICY_OTHER = 4, 5
 CAP_ID, CAP_ID2 = ident(0x63), ident(0x64)
@@ -102,8 +105,22 @@ def capability_binding(ns, generation, rng, op, worker_node, policy):
     return out
 
 
+def io_fields(fp, version=1):
+    # S4.6 slice 3: SEAM-05 IoCapabilityFields, DM-CBE struct 0x0501 (SEAM-02 §3.16a registry), one field
+    # lock_token_fp: Option<[u8; 32]> = presence byte, then 32 raw bytes when present
+    out = u16(0x0501) + u16(version)
+    return out + (u8(0) if fp is None else u8(1) + fp)
+
+
+# S4.6 slice 3: the holder's 210-byte lock token as PutTarget.lock_token carries it (opaque to admission, which only
+# fingerprints it: SEAM-06 lock_token_fp = SHA-256 over the token bytes) and another one
+PUT_LOCK_TOKEN = bytes(i % 251 for i in range(210))
+PUT_LOCK_TOKEN_OTHER = bytes((i + 1) % 251 for i in range(210))
+PUT_LOCK_FP = hashlib.sha256(PUT_LOCK_TOKEN).digest()
+
+
 def token(kind="ObjectRead", ops=OPS["READ"], ns=NS_A, cap_id=CAP_ID, generation=GEN, rng=(0, 1024), op=OP_GET,
-          worker_node=WORKER_NODE, policy=POLICY, principal=PRINCIPAL, ttl=30000):
+          worker_node=WORKER_NODE, policy=POLICY, principal=PRINCIPAL, ttl=30000, io=None):
     header = u16(0x1401) + u16(1)
     header += u8(1) + u8(KIND[kind]) + u16(0)                    # version, kind, flags (not renewable)
     header += cap_id + u8(0)                                     # capability_id, parent: None
@@ -116,13 +133,16 @@ def token(kind="ObjectRead", ops=OPS["READ"], ns=NS_A, cap_id=CAP_ID, generation
     body += bytes([0x11]) * 16                                   # guard digest
     body += ident(0x0A) + u64(2) + service_instance_ref(WORKER_NODE, ROLE_STORAGE)   # holder AdmissionRef
     body += u32(ops)
-    body += u8(0)                                                # io: None
+    if io is None:
+        body += u8(0)                                            # io: None
+    else:
+        body += u8(1) + u16(len(io)) + io                        # io: Some, bytes16
     body += u32(0)                                               # ExtensionContext: no entries
     tag = hmac.new(KEY, b"NXCAP1" + header + body, hashlib.sha256).digest()
     return header + body + tag
 
 
-OP_CREATE_BUCKET = 2                                             # SEAM-07 §3.9 CreateBucket
+OP_CREATE_BUCKET = 2                                            # SEAM-07 §3.9 CreateBucket
 OP_DELETE_BUCKET = 3                                             # SEAM-07 §3.9 DeleteBucket (PR2c)
 BUCKET_OTHER = ident(0x15)
 BUCKET_ADMIN_OPS = 1 << 8                                        # CapOps bit 8 (bucket ops PR2b)
@@ -130,10 +150,11 @@ BUCKET_NAME = b"new-bucket"
 
 
 OP_CREATE_PRINCIPAL = 55                                         # S1.14 task 3 (pilot): CreateTenantPrincipal
+OP_PUT_IDENTITY_MAPPING, OP_LIST_IDENTITY_MAPPINGS = 65, 68      # S4.7 (pilot): two of the identity-mapping operations
 
 
 def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY, bucket=None,
-                 create_principal=False):
+                 create_principal=False, identity=False):
     # Bucket ops PR2b: a kind 13 BucketAdmin token; its body binds BucketAdminBinding v1 (SEAM-14 block 0x1403):
     # NamespaceScope, target Create { name } (tag 1, bytes16) or, with `bucket` (PR2c), Delete { bucket } (tag 2,
     # BucketId), operation, worker, policy
@@ -144,7 +165,9 @@ def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINC
     header += instance_ref(0x28, 3) + DEVICE                     # holder: instance, device context digest
     header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
     binding = u16(0x1403) + u16(1) + TENANT + ns
-    if create_principal:
+    if identity:
+        binding += u8(4)                                         # S4.7: target IdentityAdmin (no payload)
+    elif create_principal:
         binding += u8(3)                                         # S1.14 task 3: target CreatePrincipal (no payload)
     elif bucket is None:
         binding += u8(1) + u16(len(name)) + name
@@ -213,9 +236,13 @@ def render():
         "token-principal-create-b=" + bucket_token(ns=NS_B, op=OP_CREATE_PRINCIPAL, create_principal=True).hex(),
         "token-principal-create-a-principal-other="
         + bucket_token(op=OP_CREATE_PRINCIPAL, create_principal=True, principal=PRINCIPAL_OTHER).hex(),
+        # S4.7 (pilot): A's (and B's) PutIdentityMapping token and A's ListIdentityMappings token, target IdentityAdmin
+        "token-identity-put-a=" + bucket_token(op=OP_PUT_IDENTITY_MAPPING, identity=True).hex(),
+        "token-identity-put-b=" + bucket_token(ns=NS_B, op=OP_PUT_IDENTITY_MAPPING, identity=True).hex(),
+        "token-identity-list-a=" + bucket_token(op=OP_LIST_IDENTITY_MAPPINGS, identity=True).hex(),
         # B3 (SEAM-02 §3.13): A's ObjectRead GET of the current version, unresolved (all-zero generation), range
-        # [0, 2^64 - 1); and an ObjectDelete token carrying the same zero generation, which every non-ObjectRead decoder
-        # refuses
+        # [0, 2^64 - 1); and an ObjectDelete token carrying the same zero generation (S6.23 D2-3: the blind DELETE's
+        # withdraw-only token; every other non-ObjectRead decoder refuses it)
         "token-get-a-unresolved=" + token(generation=bytes(16), rng=(0, 2**64 - 1)).hex(),
         "token-delete-a-unresolved=" + token(kind="ObjectDelete", ops=OPS["DELETE"], op=OP_DELETE,
                                              generation=bytes(16)).hex(),
@@ -223,6 +250,27 @@ def render():
         "token-tag-put-a=" + token(kind="ObjectMetadata", ops=OPS["TAG"], op=OP_PUT_TAGGING).hex(),
         "token-tag-put-b=" + token(kind="ObjectMetadata", ops=OPS["TAG"], op=OP_PUT_TAGGING, ns=NS_B).hex(),
         "token-tag-delete-a=" + token(kind="ObjectMetadata", ops=OPS["TAG"], op=OP_DELETE_TAGGING).hex(),
+        # S4.6 Object Lock slice 1: PutObjectLegalHold (kind 14, exactly LEGAL_HOLD) and GetObjectLegalHold (ObjectRead)
+        "token-hold-put-a=" + token(kind="ObjectMetadata", ops=OPS["LEGAL_HOLD"], op=OP_PUT_LEGAL_HOLD).hex(),
+        "token-hold-get-a=" + token(op=OP_GET_LEGAL_HOLD).hex(),
+        # S4.6 Object Lock slice 2: PutObjectRetention (kind 14, RETENTION, or RETENTION | RETENTION_BYPASS) and
+        # GetObjectRetention (ObjectRead)
+        "token-ret-put-a=" + token(kind="ObjectMetadata", ops=OPS["RETENTION"], op=OP_PUT_RETENTION).hex(),
+        "token-ret-bypass-a=" + token(kind="ObjectMetadata", ops=OPS["RETENTION"] | OPS["RETENTION_BYPASS"],
+                                      op=OP_PUT_RETENTION).hex(),
+        "token-ret-get-a=" + token(op=OP_GET_RETENTION).hex(),
+        # S4.6 slice 3: the holder's lock token (and another), and A's PUT tokens whose io names its fingerprint, names
+        # none, or is malformed (version 2; one trailing byte)
+        "put-lock-token=" + PUT_LOCK_TOKEN.hex(),
+        "put-lock-token-other=" + PUT_LOCK_TOKEN_OTHER.hex(),
+        "token-put-stage-a-io-fp=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
+                                           io=io_fields(PUT_LOCK_FP)).hex(),
+        "token-put-stage-a-io-none=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
+                                             io=io_fields(None)).hex(),
+        "token-put-stage-a-io-v2=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
+                                           io=io_fields(PUT_LOCK_FP, version=2)).hex(),
+        "token-put-stage-a-io-trailing=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
+                                                 io=io_fields(PUT_LOCK_FP) + u8(0)).hex(),
     ]
     return "\n".join(lines) + "\n"
 

@@ -55,6 +55,14 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // S4.6 slice 2 (AWS): each its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
         S3OperationId::PutObjectTagging => Some("s3:PutObjectTagging"),
         S3OperationId::DeleteObjectTagging => Some("s3:DeleteObjectTagging"),
+        // S4.6 Object Lock slice 1 (AWS): each its own action, which the owner holds (`OWNER_OBJECT_ACTIONS`); a
+        // tagging grant never authorizes a hold (the SEAM-14 owner's condition 4)
+        S3OperationId::PutObjectLegalHold => Some("s3:PutObjectLegalHold"),
+        S3OperationId::GetObjectLegalHold => Some("s3:GetObjectLegalHold"),
+        // S4.6 Object Lock slice 2 (AWS): likewise, the owner's (the SEAM-14 owner's Q1 OK); the GOVERNANCE bypass is a
+        // second decision (`governance_bypass_allowed`), never this action
+        S3OperationId::PutObjectRetention => Some("s3:PutObjectRetention"),
+        S3OperationId::GetObjectRetention => Some("s3:GetObjectRetention"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2
@@ -65,6 +73,11 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::GetBucketVersioning => Some("s3:GetBucketVersioning"),
         // S4.6 slice 1 (SEAM-14 §3.10, AWS): likewise, the bucket's owner only; the provider then decides the change
         S3OperationId::PutBucketVersioning => Some("s3:PutBucketVersioning"),
+        // S4.6 Object Lock slice 2 (AWS action names): on the bucket target, the bucket's owner only
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); the provider then decides the change on storage. Their rows
+        // in SEAM-14 §3.10 are owed in nv-stx's docs PR
+        S3OperationId::PutObjectLockConfiguration => Some("s3:PutBucketObjectLockConfiguration"),
+        S3OperationId::GetObjectLockConfiguration => Some("s3:GetBucketObjectLockConfiguration"),
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
@@ -73,6 +86,13 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // S1.14 task 3 (pilot, SEAM-14 OD-AUZ-30): an nv-stx action, on the namespace target, for its owner alone
         // (`OwnerOnlyEvaluator::OWNER_NAMESPACE_ACTIONS`); its SEAM-14 §3.10 row is owed in nv-stx's docs PR
         S3OperationId::CreateTenantPrincipal => Some("nvstx:CreateTenantPrincipal"),
+        // S4.7 (XO ruling (d)): the namespace's identity mappings (the SEAM-14 §3.14 SID realm), nv-stx actions on the
+        // namespace target (`OwnerOnlyEvaluator::OWNER_NAMESPACE_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's
+        // docs PR
+        S3OperationId::PutIdentityMapping => Some("nvstx:PutIdentityMapping"),
+        S3OperationId::GetIdentityMapping => Some("nvstx:GetIdentityMapping"),
+        S3OperationId::DeleteIdentityMapping => Some("nvstx:DeleteIdentityMapping"),
+        S3OperationId::ListIdentityMappings => Some("nvstx:ListIdentityMappings"),
         // SEAM-14 INV-AUZ-62: on the bucket target, allowed only for the bucket's owner (§3.11.1 closed list)
         S3OperationId::DeleteBucket => Some("s3:DeleteBucket"),
         // pilot multipart (AWS): the upload, its parts and its completion are s3:PutObject; an abort its own action
@@ -94,23 +114,37 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::CreateDestinationGrant => Some("nvstx:CreateDestinationGrant"),
         S3OperationId::RevokeDestinationGrant => Some("nvstx:RevokeDestinationGrant"),
         // S4.6 writer locks (SEAM-14 names, s46-locks-nvstx7-ok): on the object target, which the bucket owner holds
-        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`); nvstx:WriterLockBreak is never served here
+        // as it holds s3:PutObject (`OWNER_OBJECT_ACTIONS`), reconcile included (slice 3)
         S3OperationId::WriterLockAcquire => Some("nvstx:WriterLockAcquire"),
         S3OperationId::WriterLockHeartbeat => Some("nvstx:WriterLockHeartbeat"),
         S3OperationId::WriterLockRelease => Some("nvstx:WriterLockRelease"),
+        S3OperationId::WriterLockReconcile => Some("nvstx:WriterLockReconcile"),
+        // slice 3, the SEAM-14 owner's ruling: the administrative override; the owner-only evaluator denies it for
+        // everyone (CT-AUZ-64), so it is served only where a selected evaluator grants it
+        S3OperationId::WriterLockBreak => Some("nvstx:WriterLockBreak"),
+        // Slice 1 of SEAM-21 (pilot): nv-stx actions on the bucket target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`); their SEAM-14 §3.10 rows are owed in nv-stx's docs PR
+        S3OperationId::GetBucketLimits => Some("nvstx:GetBucketLimits"),
+        S3OperationId::PutBucketLimits => Some("nvstx:PutBucketLimits"),
         _ => None,
     }
 }
 
 /// The action a request is decided on: [`action_of`] its operation, except that a GetObject or HeadObject naming a
-/// version (`versionId=null`, the only one CP-021 admits) is `s3:GetObjectVersion`, as AWS evaluates it (the SEAM-07
-/// owner's condition 6, 10 November 2026). The owner holds it (`OWNER_OBJECT_ACTIONS`).
-pub(crate) fn action_for(op: S3OperationId, names_version: bool) -> Option<&'static str> {
+/// version (`versionId`, `null` included: the SEAM-07 owner's condition 6, 10 November 2026) reads it as
+/// `s3:GetObjectVersion`, as AWS evaluates it (`OwnerOnlyEvaluator::OWNER_OBJECT_ACTIONS` holds it), never as the
+/// current version's `s3:GetObject`, so a policy or restriction granting only `s3:GetObject` does not reach older
+/// versions.
+pub(crate) fn action_for(op: S3OperationId, version_selected: bool) -> Option<&'static str> {
     match op {
-        S3OperationId::GetObject | S3OperationId::HeadObject if names_version => {
+        S3OperationId::GetObject | S3OperationId::HeadObject if version_selected => {
             Some("s3:GetObjectVersion")
         }
-        _ => action_of(op),
+        // S4.6 slice 3c: a DELETE naming a version removes it permanently, so it is `s3:DeleteObjectVersion` (AWS;
+        // `OWNER_OBJECT_ACTIONS` holds it), never the key DELETE's `s3:DeleteObject`, which only hides the current
+        // version behind a marker in a versioned bucket
+        S3OperationId::DeleteObject if version_selected => Some("s3:DeleteObjectVersion"),
+        op => action_of(op),
     }
 }
 
@@ -142,6 +176,10 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::DeleteBucketPolicy
             | S3OperationId::CreateDestinationGrant
             | S3OperationId::RevokeDestinationGrant
+            | S3OperationId::GetBucketLimits
+            | S3OperationId::PutBucketLimits
+            | S3OperationId::PutObjectLockConfiguration
+            | S3OperationId::GetObjectLockConfiguration
     )
 }
 
@@ -995,6 +1033,14 @@ pub(crate) struct Decided {
     /// The bucket's policy document, from the same read (fenced by the same `BucketPolicy` guard); `None` when the
     /// bucket has no policy record. Only GetBucketPolicy renders it.
     pub(crate) bucket_policy: Option<Vec<u8>>,
+    /// S4.6 slice 2: the bucket's stored versioning state, from the same read (SEAM-03 `PolicyStateAnswer` field 7).
+    /// Only GetBucketVersioning renders it.
+    pub(crate) bucket_versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
+    /// S4.6 Object Lock slice 2: the request asked for the GOVERNANCE bypass AND the second decision
+    /// ([`governance_bypass_allowed`]) allowed `s3:BypassGovernanceRetention` on the same snapshot: the kernel's
+    /// acceptance of that decision. Only with it is the write's token issued with `RETENTION_BYPASS`
+    /// (the kernel issuer's `issue_governance_bypass`, which checks it again, in the relay). `None` for every other request.
+    pub(crate) bypass_governance: Option<AcceptedDecision>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -1008,14 +1054,17 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) op: S3OperationId,
     /// The object key, as parsed.
     pub(crate) key: Option<&'a [u8]>,
-    /// A GetObject or HeadObject names a version (`versionId=null`): decided as `s3:GetObjectVersion` ([`action_for`]).
-    pub(crate) names_version: bool,
     /// CP-021's evidence.
     pub(crate) evidence: &'a VerifiedRequestEvidence,
     /// The verified grant's binding.
     pub(crate) grant: GrantFacts,
     /// The verified grant's restriction.
     pub(crate) restriction: Option<&'a CredentialRestrictionView>,
+    /// (S4.6 slice 3a) The request names a version (`versionId`): a GET or HEAD of it is `s3:GetObjectVersion`.
+    pub(crate) version_selected: bool,
+    /// (S4.6 Object Lock slice 2) A PutObjectRetention carrying `x-amz-bypass-governance-retention: true`, as CP-021
+    /// read it once (`retention::bypass_governance`); false for every other request.
+    pub(crate) bypass_requested: bool,
 }
 
 /// Steps 6-8 over read #2's `answer`.
@@ -1038,7 +1087,7 @@ pub(crate) fn decide(
     };
     check_fences(parts, answer)?;
     let action_text =
-        action_for(parts.op, parts.names_version).ok_or_else(|| internal("action"))?;
+        action_for(parts.op, parts.version_selected).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {
@@ -1097,7 +1146,22 @@ pub(crate) fn decide(
     // SEAM-14 INV-AUZ-21: the kernel accepts the decision before any request context exists
     let accepted =
         accept_decision(&input, &snap.guards, &target, &action, &decision).map_err(accept_code)?;
+    // S4.6 Object Lock slice 2 (the SEAM-14 owner's Q2 conditions): the bypass is a second decision, only when asked
+    let bypass_governance =
+        if parts.bypass_requested && parts.op == S3OperationId::PutObjectRetention {
+            governance_bypass_allowed(
+                evaluator.as_ref(),
+                parts.restriction,
+                &input,
+                &req,
+                &snap,
+                &decision,
+            )
+        } else {
+            None
+        };
     Ok(Decided {
+        bypass_governance,
         accepted,
         input,
         bucket: bucket.clone(),
@@ -1107,7 +1171,65 @@ pub(crate) fn decide(
             .bucket_policy
             .as_ref()
             .and_then(|p| p.document.clone()),
+        bucket_versioning: answer.bucket_versioning,
     })
+}
+
+/// S4.6 Object Lock slice 2 (the SEAM-14 owner's Q2 OK, 10 November 2026): whether `s3:BypassGovernanceRetention`
+/// is allowed for the primary request's principal and target. It is one helper, keyed on the request and its target, so
+/// a later DeleteObject of a GOVERNANCE version takes the same rule (condition 6). The second decision runs on the
+/// primary's own snapshot (`snap`: the same guards and policy generation, no second read; condition 2). It counts only
+/// when it allows, at that policy generation, having consumed exactly the primary decision's guards. Anything else (a
+/// deny, a restricted key without the action, an evaluator error, a different guard set) is no bypass. That is never an
+/// error and never a 403 by itself: storage then refuses only a weakening, `LK_BYPASS_NOT_PERMITTED` (condition 3).
+/// An allowed decision is returned as the kernel accepted it (`accept_decision` over the same input and snapshot), the
+/// evidence the kernel issuer requires before it sets the bypass bit.
+pub(crate) fn governance_bypass_allowed(
+    evaluator: &dyn AuthorizationEvaluator,
+    restriction: Option<&CredentialRestrictionView>,
+    input: &S3AuthorityInput,
+    primary_req: &AuthzRequest,
+    snap: &PolicySnapshot,
+    primary: &nv_stx_auth::decision::AuthzDecision,
+) -> Option<AcceptedDecision> {
+    const BYPASS: &str = "s3:BypassGovernanceRetention";
+    let bucket = match &primary_req.target {
+        AuthzTarget::Object(b, _) => *b,
+        _ => return None,
+    };
+    // SEAM-14 INV-AUZ-62: a restricted key holds the bypass only when its restriction names the action
+    if !within_restriction(restriction, &[(Some(&bucket), BYPASS)]) {
+        tracing::info!(
+            allowed = false,
+            why = "restriction",
+            "authz: GOVERNANCE bypass decision"
+        );
+        return None;
+    }
+    let Ok(action) = ActionId::from_str(BYPASS) else {
+        return None;
+    };
+    let req = AuthzRequest {
+        action,
+        ..primary_req.clone()
+    };
+    let accepted = match evaluate(evaluator, &req, snap) {
+        Ok(d)
+            if d.effect == nv_stx_auth::decision::DecisionEffect::Allow
+                && d.binding.policy_generation == primary.binding.policy_generation
+                && d.binding.guards == primary.binding.guards =>
+        {
+            // SEAM-14 INV-AUZ-21: the kernel accepts the second decision as it accepted the primary
+            accept_decision(input, &snap.guards, &req.target, &req.action, &d).ok()
+        }
+        _ => None,
+    };
+    // the second decision is recorded either way, beside the request's primary decision (SEAM-14 condition 3)
+    tracing::info!(
+        allowed = accepted.is_some(),
+        "authz: GOVERNANCE bypass decision"
+    );
+    accepted
 }
 
 /// One evaluation; an evaluator error is the 503 `AUZ_EVALUATOR_UNAVAILABLE`, logged.
@@ -1308,7 +1430,13 @@ pub(crate) fn decide_namespace(
         .filter(|a| {
             matches!(
                 *a,
-                "s3:ListBuckets" | "s3:CreateBucket" | "nvstx:CreateTenantPrincipal"
+                "s3:ListBuckets"
+                    | "s3:CreateBucket"
+                    | "nvstx:CreateTenantPrincipal"
+                    | "nvstx:PutIdentityMapping"
+                    | "nvstx:GetIdentityMapping"
+                    | "nvstx:DeleteIdentityMapping"
+                    | "nvstx:ListIdentityMappings"
             )
         })
         .ok_or_else(|| internal("action"))?;
@@ -1405,6 +1533,30 @@ impl NamespaceDecided {
     /// As [`Self::accept_create`].
     pub(crate) fn accept_create_principal(&self) -> Result<AcceptedDecision, ErrorCode> {
         self.accept_namespace_action("nvstx:CreateTenantPrincipal")
+    }
+
+    /// (S4.7) An identity-mapping operation's decision: its `nvstx:*IdentityMapping(s)` action on the `Namespace`
+    /// target, decided and accepted exactly as [`Self::accept_create`], so only the namespace owner is allowed.
+    ///
+    /// # Errors
+    /// As [`Self::accept_create`]; `ERR_INTERNAL` for an operation that is not an identity-mapping one.
+    pub(crate) fn accept_identity_mapping(
+        &self,
+        op: S3OperationId,
+    ) -> Result<AcceptedDecision, ErrorCode> {
+        let expected = match op {
+            S3OperationId::PutIdentityMapping
+            | S3OperationId::GetIdentityMapping
+            | S3OperationId::DeleteIdentityMapping
+            | S3OperationId::ListIdentityMappings => action_of(op),
+            _ => None,
+        };
+        let Some(expected) = expected else {
+            tracing::error!("an identity-mapping acceptance for another operation");
+            return Err(err::ERR_INTERNAL);
+        };
+        // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+        self.accept_namespace_action(expected)
     }
 
     fn accept_namespace_action(&self, expected: &str) -> Result<AcceptedDecision, ErrorCode> {

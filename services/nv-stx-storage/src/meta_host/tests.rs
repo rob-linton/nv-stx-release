@@ -790,6 +790,7 @@ mod bench {
             continuation,
             max_keys: 1000,
             encoding_url: false,
+            versions: None,
         })
         .unwrap()
     }
@@ -981,6 +982,9 @@ mod bench {
                 page_size: NonZeroU16::new(10).unwrap(),
                 cursor: None,
                 content_type: None,
+                want_count: false,
+                facets: Vec::new(),
+                size_range: None,
             }),
         })
         .unwrap()

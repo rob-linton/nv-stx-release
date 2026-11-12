@@ -32,32 +32,36 @@
 
 use std::io::IoSlice;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use nv_stx_encoded_store::store::{
     MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, StoredRange, VerifiedBlocks,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
-#[cfg(feature = "object-meta")]
 use nv_stx_format::crc32c::crc32c_append;
 use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::record::RECORD_MAGIC;
+#[cfg(feature = "object-meta")]
+use nv_stx_format::record::verify_payload;
 use nv_stx_format::record::{
     DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
     decode_record_prefix_into, encode_record_prefix_into, encode_trailer, n_blocks, span_len,
     verify_blocks, verify_trailer,
 };
-#[cfg(feature = "object-meta")]
-use nv_stx_format::record::{RECORD_MAGIC, verify_payload};
 use nv_stx_format::segment::{
-    SegmentHeaderV1, decode_segment_header, encode_segment_header, first_record_offset,
+    SEG_REQ_RECYCLED, SegmentHeaderV1, decode_segment_header, encode_segment_header,
+    first_record_offset,
 };
 use rustix::fs::{
     AtFlags, Mode, OFlags, ResolveFlags, fdatasync, fstat, fsync, mkdirat, openat2, unlinkat,
 };
 use rustix::io::{Errno, pread, pwritev};
 
+use crate::data_io::{
+    DirectFail, PoolIo, ReadMode, direct_aligned, read_direct_exact, refusal, write_direct_at,
+};
 use crate::zero_ahead::{WriteLoad, ZeroAhead, ZeroProgress, wants_zeros};
 
 /// The segment header block (§3.7).
@@ -151,7 +155,7 @@ pub(crate) fn open_dir(parent: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, Nv
 }
 
 /// Opens `name` under `parent`, creating it (0700) if absent. Returns whether this call created it.
-fn ensure_dir(parent: &OwnedFd, name: &str) -> Result<(OwnedFd, bool), NvStxError> {
+pub(crate) fn ensure_dir(parent: &OwnedFd, name: &str) -> Result<(OwnedFd, bool), NvStxError> {
     let created = match mkdirat(parent, name, Mode::RWXU) {
         Ok(()) => true,
         Err(Errno::EXIST) => false,
@@ -167,6 +171,56 @@ pub(crate) fn write_all_at(fd: BorrowedFd<'_>, mut buf: &[u8], mut off: u64) -> 
             return Err(Errno::IO);
         }
         buf = buf.get(n..).unwrap_or(&[]);
+        off = off
+            .checked_add(u64::try_from(n).map_err(|_| Errno::OVERFLOW)?)
+            .ok_or(Errno::OVERFLOW)?;
+    }
+    Ok(())
+}
+
+/// The slices one [`write_gather_at`] call hands `pwritev` (a 4 MiB record of 60 KiB windows is about 70 parts plus
+/// prefix, padding and trailer: one call; the kernel's `IOV_MAX` is 1,024).
+const GATHER_IOV: usize = 128;
+
+/// S6.27: [`write_parts_at`] for a payload in parts: `[prefix, parts.., padding, trailer]` back to back at `off`, at most
+/// [`GATHER_IOV`] slices a call, looping on short `pwritev` returns. No allocation: the slices live on the stack.
+fn write_gather_at(
+    fd: BorrowedFd<'_>,
+    prefix: &[u8],
+    parts: &[&[u8]],
+    tail: [&[u8]; 2],
+    mut off: u64,
+) -> Result<(), Errno> {
+    let all = || {
+        core::iter::once(prefix)
+            .chain(parts.iter().copied())
+            .chain(tail)
+    };
+    let total = all().map(<[u8]>::len).fold(0usize, usize::saturating_add);
+    let mut done = 0usize;
+    while done < total {
+        let mut slices: [IoSlice<'_>; GATHER_IOV] = core::array::from_fn(|_| IoSlice::new(&[]));
+        let mut k = 0usize;
+        let mut skip = done;
+        for p in all() {
+            if k >= GATHER_IOV {
+                break;
+            }
+            if skip >= p.len() {
+                skip = skip.saturating_sub(p.len());
+                continue;
+            }
+            if let Some(slot) = slices.get_mut(k) {
+                *slot = IoSlice::new(p.get(skip..).unwrap_or(&[]));
+            }
+            skip = 0;
+            k = k.saturating_add(1);
+        }
+        let n = pwritev(fd, slices.get(..k).unwrap_or(&[]), off)?;
+        if n == 0 {
+            return Err(Errno::IO);
+        }
+        done = done.saturating_add(n);
         off = off
             .checked_add(u64::try_from(n).map_err(|_| Errno::OVERFLOW)?)
             .ok_or(Errno::OVERFLOW)?;
@@ -247,6 +301,84 @@ fn mismatch(why: &'static str) -> NvStxError {
 pub struct RecordWrite<'a> {
     pub header: RecordHeaderV1,
     pub payload: &'a [u8],
+}
+
+/// S6.27 (the PUT copy-cut): one record of a [`Lane::write_gathered`] batch, its stored payload in `parts` (the
+/// concatenation, in order). The same span as a [`RecordWrite`] of the joined payload: the same prefix, block table,
+/// padding and trailer, written with one `pwritev` over the parts as they are, never joined.
+pub struct GatherRecord<'a> {
+    pub header: RecordHeaderV1,
+    pub parts: &'a [&'a [u8]],
+}
+
+/// A batch record of either form: its header, mutable for the lane's physical fields, and its payload in parts (one
+/// part for a [`RecordWrite`]).
+trait LaneRecord {
+    fn split(&mut self) -> (&mut RecordHeaderV1, &[&[u8]]);
+    fn parts(&self) -> &[&[u8]];
+}
+
+impl LaneRecord for RecordWrite<'_> {
+    fn split(&mut self) -> (&mut RecordHeaderV1, &[&[u8]]) {
+        (&mut self.header, core::slice::from_ref(&self.payload))
+    }
+
+    fn parts(&self) -> &[&[u8]] {
+        core::slice::from_ref(&self.payload)
+    }
+}
+
+impl LaneRecord for GatherRecord<'_> {
+    fn split(&mut self) -> (&mut RecordHeaderV1, &[&[u8]]) {
+        (&mut self.header, self.parts)
+    }
+
+    fn parts(&self) -> &[&[u8]] {
+        self.parts
+    }
+}
+
+/// The payload length of `parts`, checked.
+fn parts_len(parts: &[&[u8]]) -> Option<usize> {
+    parts.iter().try_fold(0usize, |n, p| n.checked_add(p.len()))
+}
+
+/// [`block_crcs_into`] over a payload in parts: the CRC-32C of each `check_block_size` block of the joined payload, the
+/// last one possibly short. One part is exactly `block_crcs_into`; a block that spans parts is continued across them
+/// ([`crc32c_append`]), so the table equals the joined payload's.
+fn block_crcs_parts_into(
+    parts: &[&[u8]],
+    check_block_size: u32,
+    out: &mut Vec<u32>,
+) -> Result<(), FormatError> {
+    if let [one] = parts {
+        return block_crcs_into(one, check_block_size, out);
+    }
+    let b = usize::try_from(check_block_size).map_err(|_| FormatError::LengthOverflow("block"))?;
+    if b == 0 {
+        // the same refusal as the one-part form
+        return block_crcs_into(&[], check_block_size, out);
+    }
+    out.clear();
+    let (mut crc, mut fill) = (0u32, 0usize);
+    for part in parts {
+        let mut p: &[u8] = part;
+        while !p.is_empty() {
+            let take = b.saturating_sub(fill).min(p.len());
+            let (head, rest) = p.split_at(take);
+            crc = crc32c_append(crc, head);
+            fill = fill.saturating_add(take);
+            p = rest;
+            if fill == b {
+                out.push(crc);
+                (crc, fill) = (0, 0);
+            }
+        }
+    }
+    if fill > 0 {
+        out.push(crc);
+    }
+    Ok(())
 }
 
 /// What CP-014 knows when a record is durable: the PF-local fields of SEAM-04 §3.16. The SEAM-04 `DurabilityReceipt`
@@ -393,6 +525,23 @@ impl LaneSync {
         }
     }
 
+    /// S6.29 `data_write_dontneed`: advises `DONTNEED` over `[start, end)` of the segment, a span a successful
+    /// [`LaneSync::wait_durable`] already covers (so its pages are clean). Advisory: the caller ignores the error.
+    ///
+    /// # Errors
+    /// The `posix_fadvise` errno.
+    pub fn advise_dontneed(&self, start: u64, end: u64) -> Result<(), Errno> {
+        let fd = self
+            .state
+            .lock()
+            .map(|s| Arc::clone(&s.fd))
+            .map_err(|_| Errno::IO)?;
+        match std::num::NonZeroU64::new(end.saturating_sub(start)) {
+            Some(len) => rustix::fs::fadvise(&*fd, start, Some(len), rustix::fs::Advice::DontNeed),
+            None => Ok(()),
+        }
+    }
+
     /// The shared sync; in a `failpoints` build an armed `pf.lane.fdatasync` fails it (`EIO`) without running it.
     fn fdatasync(&self, fd: &OwnedFd) -> Result<(), Errno> {
         #[cfg(feature = "failpoints")]
@@ -433,6 +582,17 @@ pub struct Lane {
     /// each lane write and its sync ([`Lane::set_write_load`]). A lane outside a store keeps a load nobody enters, so it
     /// is never single-flight: a larger batch there never zeros ahead, small batches do.
     load: Arc<WriteLoad>,
+    /// S6.27 c): the pool's `data_write_direct` ([`Lane::with_io`]); `None` writes every record buffered.
+    io: Option<WriterIo>,
+}
+
+/// S6.27 c): a lane's share of its pool's data I/O ([`crate::data_io`]).
+struct WriterIo {
+    pool: Arc<PoolIo>,
+    /// The verified pool root, for the direct descriptor's open beneath it.
+    root: Arc<OwnedFd>,
+    /// The `O_DIRECT` descriptor, opened before the first batch with a record that writes direct.
+    direct: Option<OwnedFd>,
 }
 
 impl Lane {
@@ -471,6 +631,45 @@ impl Lane {
         if s_created {
             fsync(&alloc).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
         }
+        Self::open_written(seg, &ss, &name, header, first)
+    }
+
+    /// Opens a lane on a segment taken from its allocation's free list ([`crate::recycle`]): a reclaimed file of the
+    /// same pool, tenant, namespace, allocation, allocation generation and security domain, checked from its own
+    /// header (nv-stx7 C1). `header` gets the `RECYCLED` bit; it is written over the old header and made durable, the
+    /// file is renamed into `s/` and the directories synced, all before any record (INV-PF-11, INV-PF-43). Zero-ahead
+    /// starts past the file's old length: the extents below it are already written.
+    ///
+    /// `Ok(None)` when the free list holds no fitting file (each unfit one is unlinked, never reused): the caller
+    /// creates a fresh segment with [`Lane::create`].
+    ///
+    /// # Errors
+    /// As [`Lane::create`].
+    pub fn create_recycled(
+        pool_root: BorrowedFd<'_>,
+        mut header: SegmentHeaderV1,
+    ) -> Result<Option<Self>, NvStxError> {
+        header.required_features |= SEG_REQ_RECYCLED;
+        let image = encode_segment_header(&header)?;
+        let Some(taken) = crate::recycle::take(pool_root, &header, &image)? else {
+            return Ok(None);
+        };
+        let first = first_record_offset(header.record_alignment);
+        // the old life's extents are written to its length: zeros are owed only past it (O_DIRECT-aligned down)
+        let zeroed = first.max(taken.old_len & !4095);
+        Self::open_written(taken.seg, &taken.ss, &taken.name, header, zeroed).map(Some)
+    }
+
+    /// The lane over segment file `seg` (named `name` in directory `ss`), whose header is durable; zero-ahead may
+    /// start writing at `zeroed`.
+    fn open_written(
+        seg: OwnedFd,
+        ss: &OwnedFd,
+        name: &str,
+        header: SegmentHeaderV1,
+        zeroed: u64,
+    ) -> Result<Self, NvStxError> {
+        let first = first_record_offset(header.record_alignment);
         let clone_err = |e: std::io::Error| {
             NvStxError::builder(pf::PF_IO)
                 .source(Errno::from_io_error(&e).unwrap_or(Errno::IO))
@@ -484,8 +683,8 @@ impl Lane {
         // the lane runs without zero-ahead
         let open = |flags: OFlags| {
             openat2(
-                &ss,
-                name.as_str(),
+                ss,
+                name,
                 OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
                 Mode::empty(),
                 resolve(),
@@ -506,6 +705,7 @@ impl Lane {
                     return Err(mismatch("segment replaced while it was opened"));
                 }
                 ZeroAhead::new(Some(zero_fd), direct, first, header.target_size_bytes)
+                    .already_zeroed_to(zeroed)
             }
             None => ZeroAhead::new(None, false, first, header.target_size_bytes),
         };
@@ -524,7 +724,20 @@ impl Lane {
             pending: Vec::new(),
             zero,
             load: Arc::new(WriteLoad::default()),
+            io: None,
         })
+    }
+
+    /// S6.27 c): this lane takes `pool`'s `data_write_direct`; `root` is the pool root its segment lies beneath. With
+    /// the key off the lane keeps writing every record buffered.
+    pub(crate) fn with_io(&mut self, pool: Arc<PoolIo>, root: Arc<OwnedFd>) {
+        if pool.cfg.write_direct {
+            self.io = Some(WriterIo {
+                pool,
+                root,
+                direct: None,
+            });
+        }
     }
 
     /// Makes the lane read `load` (its store's, shared by every lane of the pool) when it decides whether a batch
@@ -618,6 +831,30 @@ impl Lane {
         reg: &dyn ReprRegistry,
         out: &mut Vec<LaneReceipt>,
     ) -> Result<u64, NvStxError> {
+        self.write_any(batch, reg, out)
+    }
+
+    /// S6.27 (the PUT copy-cut): [`Lane::write`] for records whose payload is in parts ([`GatherRecord`]). The same
+    /// checks, spans, receipts and bytes as `write` of the joined payloads; each span is one `pwritev` over the prefix,
+    /// the parts as they are, the padding and the trailer.
+    ///
+    /// # Errors
+    /// As [`Lane::write`].
+    pub fn write_gathered(
+        &mut self,
+        batch: &mut [GatherRecord<'_>],
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<u64, NvStxError> {
+        self.write_any(batch, reg, out)
+    }
+
+    fn write_any<W: LaneRecord>(
+        &mut self,
+        batch: &mut [W],
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<u64, NvStxError> {
         out.clear();
         // SEAM-04 INV-PF-12: a lane whose write or sync failed is sealed, never resumed
         if self.poisoned || self.sync.failed() {
@@ -632,6 +869,19 @@ impl Lane {
             return Ok(0);
         }
         self.prepare(batch, reg)?;
+        // S6.27 c): the direct descriptor, opened by the first batch with a record that writes direct; before any I/O
+        // and before zero-ahead's reservation, so an open error leaves the lane usable
+        if let Some(io) = self.io.as_mut()
+            && io.direct.is_none()
+            && self.pending.iter().any(|p| {
+                io.pool.writes_direct(p.receipt.stored_length) && direct_aligned(p.offset, p.span)
+            })
+        {
+            let path = segment_path(&self.header.allocation_id, &self.header.segment_id);
+            io.direct = io
+                .pool
+                .open_direct_write(io.root.as_fd(), &path, self.seg.as_fd())?;
+        }
         // zero-ahead: wait out a zeroer claim on these spans, reserve them, and wake the zeroer when the policy wants
         // zeros for this batch (small, or larger while the store's writes run one at a time); before any I/O, so a
         // refusal leaves the lane usable
@@ -666,9 +916,9 @@ impl Lane {
     }
 
     /// Pass 1, no I/O: owner checks, physical fields, block table, prefix and trailer for every record.
-    fn prepare(
+    fn prepare<W: LaneRecord>(
         &mut self,
-        batch: &mut [RecordWrite<'_>],
+        batch: &mut [W],
         reg: &dyn ReprRegistry,
     ) -> Result<(), NvStxError> {
         self.pending.clear();
@@ -677,7 +927,7 @@ impl Lane {
         let mut off = self.end;
         let mut seq = self.next_sequence;
         for r in batch.iter_mut() {
-            let rh = &mut r.header;
+            let (rh, parts) = r.split();
             // SEAM-04 INV-PF-06: one namespace and one security domain per segment; a record of another owner is
             // refused before anything is written
             if rh.tenant != h.tenant_id
@@ -688,12 +938,22 @@ impl Lane {
             {
                 return Err(mismatch("record owner differs from the segment"));
             }
-            let stored = u64::try_from(r.payload.len()).map_err(|_| overflow())?;
+            // SEAM-04 INV-PF-18: (nv-stx7 C2) a record of a recycled segment carries the segment's CSPRNG ID in its
+            // CRC'd prefix, so no earlier life's bytes, forged or not, verify as this life's; the store sets it, a
+            // caller never does
+            let binding = nv_stx_format::record::TLV_SEGMENT_BINDING;
+            rh.tlvs.retain(|t| t.typ != binding);
+            if h.is_recycled() {
+                rh.tlvs.push(h.binding_tlv());
+            }
+            let stored = parts_len(parts)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or_else(overflow)?;
             rh.stored_length = stored;
             rh.check_block_size = h.check_block_size;
             rh.segment_generation = h.segment_generation;
             rh.record_sequence = seq;
-            block_crcs_into(r.payload, h.check_block_size, &mut self.crcs)?;
+            block_crcs_parts_into(parts, h.check_block_size, &mut self.crcs)?;
             // one CRC pass per record: payload_crc32c (the CRC32C of the whole payload, §3.8) is combined from the
             // block table just computed over the same bytes, not a second pass over a payload gone cold by now (a
             // batch gathers several 4 MiB records); the value is identical, and a full read still checks it with its
@@ -750,7 +1010,7 @@ impl Lane {
     }
 
     /// Pass 2: each span as `[prefix, payload, zero padding, trailer]`.
-    fn write_pending(&self, batch: &[RecordWrite<'_>]) -> Result<(), Errno> {
+    fn write_pending<W: LaneRecord>(&self, batch: &[W]) -> Result<(), Errno> {
         #[cfg(feature = "failpoints")]
         let tear =
             crate::failpoints::hit(&self.header.pool_id, crate::failpoints::Failpoint::TornTail);
@@ -763,7 +1023,9 @@ impl Lane {
                 .prefixes
                 .get(p.prefix_start..p.prefix_start.saturating_add(p.prefix_len))
                 .ok_or(Errno::INVAL)?;
-            let body = u64::try_from(prefix.len().saturating_add(r.payload.len()))
+            let parts = r.parts();
+            let stored = parts_len(parts).ok_or(Errno::OVERFLOW)?;
+            let body = u64::try_from(prefix.len().saturating_add(stored))
                 .map_err(|_| Errno::OVERFLOW)?
                 .saturating_add(u64::try_from(TRAILER_LEN).map_err(|_| Errno::OVERFLOW)?);
             let pad = usize::try_from(p.span.checked_sub(body).ok_or(Errno::INVAL)?)
@@ -772,20 +1034,87 @@ impl Lane {
             // pf.lane.torn_tail: the prefix and half the payload reach the file, the trailer never does
             #[cfg(feature = "failpoints")]
             if tear && i == last {
-                let half = r
-                    .payload
-                    .get(..r.payload.len().checked_div(2).unwrap_or(0))
-                    .unwrap_or(&[]);
-                write_parts_at(self.seg.as_fd(), &[prefix, half, &[], &[]], p.offset)?;
+                if let [payload] = parts {
+                    let half = payload
+                        .get(..payload.len().checked_div(2).unwrap_or(0))
+                        .unwrap_or(&[]);
+                    write_parts_at(self.seg.as_fd(), &[prefix, half, &[], &[]], p.offset)?;
+                } else {
+                    Self::write_half_gathered(self.seg.as_fd(), prefix, parts, stored, p.offset)?;
+                }
                 return Err(Errno::IO);
             }
-            write_parts_at(
-                self.seg.as_fd(),
-                &[prefix, r.payload, zeros, &p.trailer],
-                p.offset,
-            )?;
+            // S6.27 c): a large record whose span is page-aligned goes out O_DIRECT (the same bytes at the same offset);
+            // one that is not stays buffered, never re-laid out
+            if let Some(io) = &self.io
+                && io.pool.writes_direct(p.receipt.stored_length)
+            {
+                if !direct_aligned(p.offset, p.span) {
+                    io.pool.counted_unaligned_write();
+                } else if let Some(fd) = &io.direct {
+                    let wrote = if io.pool.take_injected_write_refusal() {
+                        Err(Errno::INVAL)
+                    } else {
+                        write_direct_at(
+                            fd.as_fd(),
+                            prefix,
+                            parts,
+                            [zeros, &p.trailer],
+                            p.offset,
+                            p.span,
+                        )
+                    };
+                    match wrote {
+                        Ok(()) => {
+                            io.pool.counted_direct_write();
+                            continue;
+                        }
+                        // latched for the pool; this record is written buffered below, over the same span
+                        Err(e) if refusal(e) => io.pool.refuse_write(e, "pwritev"),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if let [payload] = parts {
+                write_parts_at(
+                    self.seg.as_fd(),
+                    &[prefix, payload, zeros, &p.trailer],
+                    p.offset,
+                )?;
+            } else {
+                // S6.27: the parts as they are, in one pwritev
+                write_gather_at(
+                    self.seg.as_fd(),
+                    prefix,
+                    parts,
+                    [zeros, &p.trailer],
+                    p.offset,
+                )?;
+            }
         }
         Ok(())
+    }
+
+    /// pf.lane.torn_tail for a payload in parts: the prefix and the first half of the joined payload.
+    #[cfg(feature = "failpoints")]
+    fn write_half_gathered(
+        fd: BorrowedFd<'_>,
+        prefix: &[u8],
+        parts: &[&[u8]],
+        stored: usize,
+        off: u64,
+    ) -> Result<(), Errno> {
+        let mut left = stored.checked_div(2).unwrap_or(0);
+        let mut kept: Vec<&[u8]> = Vec::new();
+        for &p in parts {
+            if left == 0 {
+                break;
+            }
+            let take = p.len().min(left);
+            kept.push(p.get(..take).unwrap_or(&[]));
+            left = left.saturating_sub(take);
+        }
+        write_gather_at(fd, prefix, &kept, [&[], &[]], off)
     }
 }
 
@@ -915,6 +1244,11 @@ pub enum ReplayEnd {
         offset: u64,
         code: nv_stx_errors::ErrorCode,
     },
+    /// A RECYCLED segment's end of log at `offset`: the first bytes that are not a record of this life (the earlier
+    /// life's, or a record of this life torn at the crash). Silent like [`ReplayEnd::Clean`]: a receipt covers only a
+    /// synced prefix (nv-stx R1), so nothing past it was acknowledged. A locator MD published at or past it is a
+    /// corruption alarm, never an absence: its read is refused (the prefix CRC or binding differs).
+    RecycledEnd { offset: u64 },
 }
 
 /// Option (A) (S6.20 E5): what [`scan_segment_for_replay`] read of one segment.
@@ -1031,25 +1365,29 @@ pub fn scan_segment(
             // SEAM-04 INV-PF-13: only a pure zero-ahead tail ends the log (owner's ruling for the reclaim scan, 7 Nov
             // 2026); any non-zero byte from here to EOF (a torn or unsupported record, or a record past a zero gap)
             // leaves the scan not clean, so the segment is reported and never reclaimed. Torn-tail-as-absent is
-            // recovery's (§3.19, with the RecordDirectory cross-check), never this scan's.
-            clean = zero_to_eof(seg.as_fd(), off, len)?;
+            // recovery's (§3.19, with the RecordDirectory cross-check), never this scan's. In a RECYCLED segment the
+            // log ends at the first offset that is not a complete record of this life (plan item 5, nv-stx R1: a
+            // receipt covers only a synced prefix, so nothing after it was ever acknowledged). A CRC-valid prefix bound
+            // to this segment that this reader cannot decode (a later writer's feature) is this life's record, so the
+            // scan is not clean and the segment is never reclaimed past it (XO ruling on #1900)
+            clean = if header.is_recycled() {
+                !bound_to(&buf, &header.segment_id)
+            } else {
+                zero_to_eof(seg.as_fd(), off, len)?
+            };
             break;
         };
         let h = &d.header;
-        if h.tenant != header.tenant_id
-            || h.namespace != header.namespace_id
-            || h.security_domain != header.security_domain_id
-            || h.allocation_id != header.allocation_id
-            || h.segment_generation != header.segment_generation
-        {
-            clean = false;
+        // SEAM-04 INV-PF-09: this segment's owner and generation, and in a recycled one its binding (INV-PF-18)
+        if !header.owns_record(h) {
+            clean = header.is_recycled() && !bound_to(&buf, &header.segment_id);
             break;
         }
         let span = u64::try_from(d.prefix_len)
             .ok()
             .and_then(|p| span_len(p, h.stored_length, header.record_alignment).ok());
         let Some(end) = span.and_then(|s| off.checked_add(s)).filter(|e| *e <= len) else {
-            clean = false;
+            clean = header.is_recycled();
             break;
         };
         records.push(ScannedSpan {
@@ -1073,7 +1411,6 @@ fn is_torn(code: nv_stx_errors::ErrorCode) -> bool {
 }
 
 /// What the length evidence of the bytes at a record start locates ([`prefix_span`]).
-#[cfg(feature = "object-meta")]
 enum PrefixSpan {
     /// The magic matches as far as the bytes reach, which end before a length field needed to locate the prefix.
     Unreadable,
@@ -1087,7 +1424,6 @@ enum PrefixSpan {
 /// SEAM-04 §3.8 lets a reader use before the CRC (the one structure that locates the checksummed span): the record
 /// magic, `total_header_len` (u32 at 12) inside its bounds, `stored_length` (u64 at 136) and `check_block_size`
 /// (u32 at 152), which fix the block table. Never used to accept a record.
-#[cfg(feature = "object-meta")]
 fn prefix_span(bytes: &[u8]) -> PrefixSpan {
     use nv_stx_format::record::{FIXED_HEADER_LEN, MAX_TOTAL_HEADER_LEN};
     let u32_at = |at: usize| {
@@ -1154,7 +1490,6 @@ fn raw_span_end(bytes: &[u8], off: u64, len: u64, align: u32) -> Option<u64> {
 /// broke a field the codec checks before its CRC (`header_format_version`, `fixed_header_len`): the codec's answer
 /// for those is unsupported, but SEAM-04 §3.8 lets nothing but the span-locating length evidence precede the CRC, so
 /// bytes whose CRC does not verify are no record, whatever field failed first.
-#[cfg(feature = "object-meta")]
 fn prefix_crc_verifies(bytes: &[u8]) -> bool {
     let PrefixSpan::End(end) = prefix_span(bytes) else {
         return false;
@@ -1166,6 +1501,46 @@ fn prefix_crc_verifies(bytes: &[u8]) -> bool {
     };
     let crc = crc32c_append(crc32c_append(crc32c(head), &[0; 4]), rest);
     stored == crc.to_le_bytes()
+}
+
+/// The first SEAM-04 `SEGMENT_BINDING` value in the TLV area of the record prefix at the start of `bytes`, walked by
+/// the v1 layout (TLVs from byte 192 to `total_header_len`; each type u16, flags u16, length u32, value, zero pad to
+/// 8) without decoding anything else. Read only from a prefix whose CRC verified ([`bound_to`]), never to accept a
+/// record.
+fn raw_binding(bytes: &[u8]) -> Option<[u8; 16]> {
+    use nv_stx_format::record::{FIXED_HEADER_LEN, TLV_SEGMENT_BINDING};
+    let u32_at = |at: usize| {
+        bytes
+            .get(at..at.checked_add(4)?)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    };
+    let total = usize::try_from(u32_at(12)?).ok()?;
+    let mut at = FIXED_HEADER_LEN;
+    while at < total {
+        let typ = bytes
+            .get(at..at.checked_add(2)?)
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map(u16::from_le_bytes)?;
+        let len = usize::try_from(u32_at(at.checked_add(4)?)?).ok()?;
+        let value = at.checked_add(8)?;
+        let end = value.checked_add(len)?;
+        if typ == TLV_SEGMENT_BINDING {
+            return bytes
+                .get(value..end)
+                .and_then(|v| <[u8; 16]>::try_from(v).ok());
+        }
+        at = end.checked_add(7)? & !7;
+    }
+    None
+}
+
+/// Whether the record prefix at the start of `bytes` is bound to segment `segment_id`: its prefix CRC verifies over
+/// the span its length evidence locates, and its raw `SEGMENT_BINDING` is that ID. Such bytes are this life's record
+/// in a RECYCLED segment even when this reader cannot decode them (a later writer's feature): they never end the log
+/// (XO ruling on #1900: a recycled log ends only where the raw binding is not this segment's).
+fn bound_to(bytes: &[u8], segment_id: &[u8; 16]) -> bool {
+    prefix_crc_verifies(bytes) && raw_binding(bytes).as_ref() == Some(segment_id)
 }
 
 /// Option (A) (S6.20 E5): reads segment `segment_id` of `allocation` the way SEAM-04 §3.19 step 3 recovery reads an
@@ -1313,7 +1688,22 @@ pub fn scan_segment_for_replay_quarantining(
     let mut quarantine = false;
     let mut end = ReplayEnd::Clean;
     while off < len {
-        match p.examine(off)? {
+        let examined = p.examine(off)?;
+        // SEAM-04 INV-PF-18: (plan item 5, nv-stx R1) in a RECYCLED segment the log ends at the first offset that is
+        // not a record of this life: a prefix that does not verify, or a CRC-valid one without this segment's binding
+        // or of another generation (the earlier life's bytes, or a forgery inside its payloads). Nothing is resynced
+        // past it, so no earlier byte is ever read as a record, and no such byte refuses the start. A receipt covers
+        // only a synced prefix, so nothing past the end was acknowledged
+        // a CRC-valid prefix bound to this segment never ends the log, decodable or not: it is this life's record, and
+        // one this reader cannot accept stops the start with a report below (XO ruling on #1900)
+        if header.is_recycled()
+            && ends_recycled_log(&examined)
+            && !bound_to(&p.buf, &header.segment_id)
+        {
+            end = ReplayEnd::RecycledEnd { offset: off };
+            break;
+        }
+        match examined {
             Examined::ZerosToEof => break,
             Examined::Complete {
                 end: rec_end,
@@ -1414,6 +1804,21 @@ pub fn scan_segment_for_replay_quarantining(
     })
 }
 
+/// Whether `e`, in a RECYCLED segment, ends the log: bytes that are not a record of this life. A prefix that does not
+/// verify, a CRC-valid one the segment does not own ([`SegmentHeaderV1::owns_record`]: no binding, another binding,
+/// another generation or owner), or one the codec refused before its identity could be checked. A record this life
+/// owns that this reader cannot accept still stops the start with a report (§3.19 step 3).
+#[cfg(feature = "object-meta")]
+fn ends_recycled_log(e: &Examined) -> bool {
+    match e {
+        Examined::PrefixTorn { .. } => true,
+        Examined::Unsupported {
+            code, record_id, ..
+        } => *code == pf::PF_OWNERSHIP_MISMATCH || record_id.is_none(),
+        _ => false,
+    }
+}
+
 /// What [`Prober::examine`] found at one offset.
 #[cfg(feature = "object-meta")]
 enum Examined {
@@ -1506,13 +1911,9 @@ impl Prober<'_> {
             .and_then(|p| {
                 span_len(p, h.stored_length, header.record_alignment).map_err(Into::into)
             });
-        // SEAM-04 INV-PF-09: a CRC-valid record of another owner or generation is never read for data
-        if h.tenant != header.tenant_id
-            || h.namespace != header.namespace_id
-            || h.security_domain != header.security_domain_id
-            || h.allocation_id != header.allocation_id
-            || h.segment_generation != header.segment_generation
-        {
+        // SEAM-04 INV-PF-09: a CRC-valid record of another owner or generation, or (recycled, INV-PF-18) without this
+        // segment's binding, is never read for data
+        if !header.owns_record(h) {
             return Ok(Examined::Unsupported {
                 code: pf::PF_OWNERSHIP_MISMATCH,
                 end: span
@@ -1664,6 +2065,17 @@ impl Prober<'_> {
 pub struct SegmentReader {
     seg: OwnedFd,
     header: SegmentHeaderV1,
+    /// S6.29: the pool's `dontneed` or `direct` read mode; `None` reads buffered ([`SegmentReader::open`] alone).
+    io: Option<ReaderIo>,
+}
+
+/// S6.29: a reader's share of its pool's data I/O ([`crate::data_io`]).
+pub(crate) struct ReaderIo {
+    pool: Arc<PoolIo>,
+    /// The verified pool root, for the direct descriptor's open beneath it.
+    root: Arc<OwnedFd>,
+    /// The `O_DIRECT` descriptor, opened on the first read that takes `direct` (never in the other modes).
+    direct: OnceLock<OwnedFd>,
 }
 
 impl SegmentReader {
@@ -1677,13 +2089,21 @@ impl SegmentReader {
         segment_id: &[u8; 16],
         owner: &SegmentOwner,
     ) -> Result<Self, NvStxError> {
-        let seg = openat2(
-            pool_root,
-            segment_path(&owner.allocation_id, segment_id).as_str(),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            resolve(),
-        )
+        let path = segment_path(&owner.allocation_id, segment_id);
+        let open = |noatime: OFlags| {
+            openat2(
+                pool_root,
+                path.as_str(),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | noatime,
+                Mode::empty(),
+                resolve(),
+            )
+        };
+        // S6.29: a read never updates the segment's atime; storage that does not own the file (EPERM) opens without
+        let seg = match open(OFlags::NOATIME) {
+            Err(Errno::PERM) => open(OFlags::empty()),
+            r => r,
+        }
         .map_err(open_err)?;
         let mut image = vec![0u8; SEGMENT_HEADER_LEN];
         read_exact_at(seg.as_fd(), &mut image, 0)?;
@@ -1699,12 +2119,78 @@ impl SegmentReader {
         {
             return Err(mismatch("segment owner differs from the reader's grant"));
         }
-        Ok(Self { seg, header })
+        Ok(Self {
+            seg,
+            header,
+            io: None,
+        })
+    }
+
+    /// S6.29: this reader takes `pool`'s read mode; `root` is the pool root it was opened beneath. A `buffered` pool
+    /// keeps the plain reader.
+    pub(crate) fn with_io(mut self, pool: Arc<PoolIo>, root: Arc<OwnedFd>) -> Self {
+        if pool.cfg.read_mode != ReadMode::Buffered {
+            self.io = Some(ReaderIo {
+                pool,
+                root,
+                direct: OnceLock::new(),
+            });
+        }
+        self
     }
 
     /// The verified segment header.
     pub fn header(&self) -> &SegmentHeaderV1 {
         &self.header
+    }
+
+    /// Reads exactly `dst.len()` payload bytes at `off` in the pool's read mode ([`crate::data_io`]); every check after
+    /// it runs on `dst` as on a buffered read.
+    fn read_payload(&self, dst: &mut [u8], off: u64) -> Result<(), NvStxError> {
+        let Some(io) = &self.io else {
+            return read_exact_at(self.seg.as_fd(), dst, off);
+        };
+        let len = u64::try_from(dst.len()).map_err(|_| overflow())?;
+        match io.pool.mode_for(len) {
+            ReadMode::Buffered => read_exact_at(self.seg.as_fd(), dst, off),
+            ReadMode::DontNeed => {
+                read_exact_at(self.seg.as_fd(), dst, off)?;
+                // the pages are clean: a record is readable only after its fdatasync
+                io.pool.advise_read(self.seg.as_fd(), off, len);
+                Ok(())
+            }
+            ReadMode::Direct => {
+                if let Some(fd) = self.direct_fd(io)? {
+                    match read_direct_exact(fd, dst, off) {
+                        Ok(()) => {
+                            io.pool.counted_direct_read();
+                            return Ok(());
+                        }
+                        Err(DirectFail::Failed(e)) => return Err(e),
+                        Err(DirectFail::Refused(e)) => io.pool.refuse(e, "preadv"),
+                    }
+                }
+                // refused (now latched for the pool): this read is served buffered, never an error to the client
+                read_exact_at(self.seg.as_fd(), dst, off)
+            }
+        }
+    }
+
+    /// The reader's `O_DIRECT` descriptor, opened on first use; `None` once the pool is refused.
+    fn direct_fd<'a>(&'a self, io: &'a ReaderIo) -> Result<Option<BorrowedFd<'a>>, NvStxError> {
+        if let Some(fd) = io.direct.get() {
+            return Ok(Some(fd.as_fd()));
+        }
+        let path = segment_path(&self.header.allocation_id, &self.header.segment_id);
+        let Some(fd) = io
+            .pool
+            .open_direct(io.root.as_fd(), &path, self.seg.as_fd())?
+        else {
+            return Ok(None);
+        };
+        // a reader is used from one thread; a lost race only drops the second descriptor
+        let _ = io.direct.set(fd);
+        Ok(io.direct.get().map(AsFd::as_fd))
     }
 
     /// Reads `out.len()` payload bytes of the record at `loc` from payload offset `start` into `out`, verifying every
@@ -1730,7 +2216,7 @@ impl SegmentReader {
         let ReadScratch { buf, prefix } = scratch;
         buf.clear();
         buf.resize(win_len, 0);
-        read_exact_at(self.seg.as_fd(), buf, p.file_off)?;
+        self.read_payload(buf, p.file_off)?;
         let d = prefix.as_ref().ok_or_else(overflow)?;
         self.check_window(d, &p, buf)?;
         let from = usize::try_from(start.saturating_sub(p.window.start)).map_err(|_| overflow())?;
@@ -1771,7 +2257,7 @@ impl SegmentReader {
             );
         }
         let window = out.get_mut(..win_len).ok_or_else(overflow)?;
-        read_exact_at(self.seg.as_fd(), window, p.file_off)?;
+        self.read_payload(window, p.file_off)?;
         let d = scratch.prefix.as_ref().ok_or_else(overflow)?;
         self.check_window(d, &p, window)?;
         let cbs = d.header.check_block_size;
@@ -1818,7 +2304,7 @@ impl SegmentReader {
                 "buffer shorter than the payload",
             ))
         })?;
-        read_exact_at(self.seg.as_fd(), payload, p.file_off)?;
+        self.read_payload(payload, p.file_off)?;
         let mut t = [0u8; TRAILER_LEN];
         read_exact_at(self.seg.as_fd(), &mut t, p.trailer_off)?;
         let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;
@@ -1867,14 +2353,8 @@ impl SegmentReader {
         let d = decode_record_prefix_into(buf, reg, DecodeOptions::default(), prefix)?;
         loc.check_prefix_crc(d.prefix_crc)?;
         let h = &d.header;
-        // SEAM-04 INV-PF-09: the record is the one the caller resolved, of this segment's owner
-        if h.record_id != *record_id
-            || h.tenant != self.header.tenant_id
-            || h.namespace != self.header.namespace_id
-            || h.security_domain != self.header.security_domain_id
-            || h.allocation_id != self.header.allocation_id
-            || h.segment_generation != self.header.segment_generation
-        {
+        // SEAM-04 INV-PF-09: the record is the one the caller resolved, of this segment's owner and life (INV-PF-18)
+        if h.record_id != *record_id || !self.header.owns_record(h) {
             return Err(mismatch("record identity differs from the locator's"));
         }
         let prefix_len = u64::try_from(d.prefix_len).map_err(|_| overflow())?;
@@ -2024,6 +2504,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(allocation_dir(&alloc))).unwrap();
         let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
         let sh = SegmentHeaderV1 {
+            required_features: 0,
             optional_features: 0,
             record_alignment: 4096,
             check_block_size: 4096,
@@ -2223,6 +2704,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(allocation_dir(&alloc))).unwrap();
         let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
         let sh = SegmentHeaderV1 {
+            required_features: 0,
             optional_features: 0,
             record_alignment,
             check_block_size: 4096,
@@ -2321,6 +2803,35 @@ mod tests {
             sync.wait_durable(end_c).unwrap(),
             2,
             "a record written after a sync needs the next one"
+        );
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// nv-stx R1 (segment recycling's precondition): receipts are prefix-ordered. Three records in flight on one lane;
+    /// the LAST one's writer waits first. Its receipt is issued only once the synced length covers every byte from the
+    /// first record offset to its end, so the two records before it are durable too: an acknowledged record never
+    /// stands behind an unsynced (tearable) one, and a recycled segment's end of log never hides an acknowledged
+    /// record.
+    #[test]
+    fn r1_a_receipt_covers_every_earlier_record_of_its_segment() {
+        let mut f = group_fixture("r1-prefix");
+        let payload = vec![0x3Du8; 64 << 10];
+        let (end_a, _) = put_record(&mut f, 0x94, &payload);
+        let (end_b, _) = put_record(&mut f, 0x95, &payload);
+        let (end_c, _) = put_record(&mut f, 0x96, &payload);
+        assert!(end_a < end_b && end_b < end_c);
+        let sync = f.lane.sync();
+        assert!(f.lane.synced_len() < end_a, "nothing durable before a sync");
+        sync.wait_durable(end_c).unwrap();
+        let synced = f.lane.synced_len();
+        assert!(
+            synced >= end_c,
+            "the last record's receipt covers the whole prefix: {synced} < {end_c}"
+        );
+        // the earlier records' waits find them covered: no second sync, the same sync_seq
+        assert_eq!(
+            sync.wait_durable(end_a).unwrap(),
+            sync.wait_durable(end_c).unwrap()
         );
         let _ = std::fs::remove_dir_all(&f.dir);
     }

@@ -75,7 +75,9 @@ pub(crate) mod import;
 pub(crate) mod issuer;
 pub(crate) mod jobs;
 pub(crate) mod local;
+pub(crate) mod operations;
 pub(crate) mod packages;
+pub(crate) mod profile;
 pub(crate) mod role;
 pub(crate) mod rollout;
 pub(crate) mod sources;
@@ -258,6 +260,14 @@ impl Console {
             // SEAM-12 INV-NET-28: the production policy and resolver, the only pair main can reach
             egress_policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
             resolver: Arc::new(nv_stx_net::egress::SystemResolver),
+        })
+        // slice 3a R3: an import still pending at open was interrupted by a restart; it fails, and the console does not
+        // start if that cannot be recorded. A store refused by the same-boot poison marker keeps the process up
+        // without reading or writing its state (every handler answers 503 until a reboot replays it), so it is not
+        // swept here: the sweep runs at the open that replays it.
+        .filter(|c| {
+            c.store.refused()
+                || crate::store::import_op::sweep_interrupted(&c.store, enroll::now_ms()).is_ok()
         })
     }
 
@@ -878,6 +888,27 @@ async fn route<S: AsyncRead + Unpin>(
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         };
     }
+    // WP-D1-02 task 8: the profile deployments, each a pinned set installed one job at a time
+    if let Some(p) = profile::path(&head.target) {
+        return match (head.method.as_str(), p) {
+            ("POST", profile::ProfilePath::Collection) => match packages::one_key(&head) {
+                Ok(key) => {
+                    profile::create(
+                        console,
+                        session.principal_id.to_text(),
+                        Some(*session.session_id.as_bytes()),
+                        key,
+                        body,
+                    )
+                    .await
+                }
+                Err(code) => Answer::Problem(code, None),
+            },
+            ("GET", profile::ProfilePath::Collection) => profile::list(console),
+            ("GET", profile::ProfilePath::Item(id)) => profile::get(console, id),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        };
+    }
     let device = head
         .target
         .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
@@ -1082,7 +1113,13 @@ async fn route<S: AsyncRead + Unpin>(
             .await
         }
         // WP-D3-29 task 2 slice 2: import by reference (console:packages.import)
-        ("POST", import::PLUGIN_PACKAGES_PATH) => import::import(&body, &session, console).await,
+        ("POST", import::PLUGIN_PACKAGES_PATH) => {
+            import::import(&body, &head.all("idempotency-key"), &session, console).await
+        }
+        // slice 3a: the caller's own import operation (console:packages.import)
+        ("GET", t) if operations::item(t).is_some() => {
+            operations::get(operations::item(t).unwrap_or_default(), &session, console)
+        }
         // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
         ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
         ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
@@ -1491,6 +1528,7 @@ const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

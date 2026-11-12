@@ -169,7 +169,7 @@ pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
     #[prost(
         oneof = "target_identity::Kind",
-        tags = "1, 2, 3, 4, 5, 7, 8, 9, 10, 11"
+        tags = "1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12"
     )]
     pub kind: Option<target_identity::Kind>,
 }
@@ -210,18 +210,141 @@ pub mod target_identity {
         /// (S4.6 writer locks, pilot) A WriterLock Acquire, Heartbeat or Release of one exact key, unary.
         #[prost(message, tag = "11")]
         WriterLock(super::WriterLockTarget),
+        /// (S4.7, pilot) A Put/Get/Delete/ListIdentityMappings on the namespace's SID realm, unary.
+        #[prost(message, tag = "12")]
+        IdentityMapping(super::IdentityMappingTarget),
+    }
+}
+
+/// (S4.7, WP-D3-07 task 2, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR) One namespace
+/// identity-mapping operation (SEAM-14 §3.14 SID realm), carrying a SEAM-14 kind 13 `BucketAdmin` token whose binding
+/// target is `IdentityAdmin`. `Dispatch.op` is the 2-byte big-endian `S3OperationId` of its operation (65-68). The
+/// subject and the SID are tenant data: `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct IdentityMappingTarget {
+    /// [`IDENTITY_MAPPING_OP_PUT`], [`IDENTITY_MAPPING_OP_GET`], [`IDENTITY_MAPPING_OP_DELETE`] or
+    /// [`IDENTITY_MAPPING_OP_LIST`]; 0 and every other code are refused.
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// PUT, GET, DELETE: [`SUBJECT_KIND_PRINCIPAL`] or [`SUBJECT_KIND_GROUP`]; LIST: the cursor's, 0 for none.
+    #[prost(uint32, tag = "2")]
+    pub subject_kind: u32,
+    /// PUT, GET, DELETE: the 16-byte `PrincipalId` or `GroupId`; LIST: the cursor's (strictly after it), or empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub subject: Vec<u8>,
+    /// PUT: the SID, MS-DTYP binary form, 12..=68 bytes; empty otherwise.
+    #[prost(bytes = "vec", tag = "4")]
+    pub sid: Vec<u8>,
+    /// LIST: 1..=[`IDENTITY_MAPPING_LIST_MAX`]; 0 otherwise.
+    #[prost(uint32, tag = "5")]
+    pub max_keys: u32,
+}
+
+impl core::fmt::Debug for IdentityMappingTarget {
+    // SEAM-18 INV-TEL-10: subjects and SIDs are tenant data; only lengths show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IdentityMappingTarget")
+            .field("op", &self.op)
+            .field("subject_kind", &self.subject_kind)
+            .field("subject_len", &self.subject.len())
+            .field("sid_len", &self.sid.len())
+            .field("max_keys", &self.max_keys)
+            .finish()
+    }
+}
+
+/// `IdentityMappingTarget.op`: PutIdentityMapping.
+pub const IDENTITY_MAPPING_OP_PUT: u32 = 1;
+/// `IdentityMappingTarget.op`: GetIdentityMapping.
+pub const IDENTITY_MAPPING_OP_GET: u32 = 2;
+/// `IdentityMappingTarget.op`: DeleteIdentityMapping.
+pub const IDENTITY_MAPPING_OP_DELETE: u32 = 3;
+/// `IdentityMappingTarget.op`: ListIdentityMappings.
+pub const IDENTITY_MAPPING_OP_LIST: u32 = 4;
+/// `subject_kind`: a principal (SEAM-03 `SubjectKind::Principal`).
+pub const SUBJECT_KIND_PRINCIPAL: u32 = 1;
+/// `subject_kind`: a group (SEAM-03 `SubjectKind::Group`).
+pub const SUBJECT_KIND_GROUP: u32 = 2;
+/// The largest LIST page (CP-019's scan bound).
+pub const IDENTITY_MAPPING_LIST_MAX: u32 = 256;
+
+/// (S4.7) What an `IdentityMappingTarget` answers. `Debug` shows counts only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct IdentityMappingDone {
+    /// PUT, GET: exactly the one stored mapping; DELETE: none; LIST: at most `max_keys`, in subject order.
+    #[prost(message, repeated, tag = "1")]
+    pub mappings: Vec<IdentityMappingEntry>,
+    /// LIST: more may follow the last entry; false otherwise.
+    #[prost(bool, tag = "2")]
+    pub truncated: bool,
+    /// PUT, DELETE: the 16-byte storage-minted `CommitId`; GET, LIST: empty.
+    #[prost(bytes = "vec", tag = "3")]
+    pub commit_id: Vec<u8>,
+}
+
+impl core::fmt::Debug for IdentityMappingDone {
+    // SEAM-18 INV-TEL-10: subjects and SIDs are tenant data; only counts show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IdentityMappingDone")
+            .field("mappings", &self.mappings.len())
+            .field("truncated", &self.truncated)
+            .field("commit_id_len", &self.commit_id.len())
+            .finish()
+    }
+}
+
+/// (S4.7) One stored subject row (SEAM-03 IdentityMapping `0x07`). `Debug` shows no subject or SID byte.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct IdentityMappingEntry {
+    /// [`SUBJECT_KIND_PRINCIPAL`] or [`SUBJECT_KIND_GROUP`].
+    #[prost(uint32, tag = "1")]
+    pub subject_kind: u32,
+    /// 16-byte `PrincipalId` or `GroupId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub subject: Vec<u8>,
+    /// The SID, MS-DTYP binary form, 12..=68 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub sid: Vec<u8>,
+    /// Start of validity, Unix ms.
+    #[prost(uint64, tag = "4")]
+    pub valid_from_ms: u64,
+    /// End of validity, Unix ms; 0 = no end.
+    #[prost(uint64, tag = "5")]
+    pub valid_until_ms: u64,
+    /// 16-byte `PrincipalId` of the administrator who wrote it.
+    #[prost(bytes = "vec", tag = "6")]
+    pub admin: Vec<u8>,
+    /// >= 1.
+    #[prost(uint64, tag = "7")]
+    pub generation: u64,
+}
+
+impl core::fmt::Debug for IdentityMappingEntry {
+    // SEAM-18 INV-TEL-10: subjects and SIDs are tenant data; only the kind, lengths and numbers show
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IdentityMappingEntry")
+            .field("subject_kind", &self.subject_kind)
+            .field("subject_len", &self.subject.len())
+            .field("sid_len", &self.sid.len())
+            .field("valid_from_ms", &self.valid_from_ms)
+            .field("valid_until_ms", &self.valid_until_ms)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
     }
 }
 
 /// (S4.6 writer locks, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR) One SEAM-06 §3.13 lock
 /// operation on one exact key, carrying a SEAM-14 kind 15 `WriterLock` token with exactly `LOCK`. `Dispatch.op` is the
-/// 2-byte big-endian `S3OperationId` of its operation (58, 59 or 60). `Debug` shows the lock token's length only, and
-/// the token is wiped on drop.
+/// 2-byte big-endian `S3OperationId` of its operation (58-62). `Debug` shows the lock token's and the reason's lengths
+/// only, and the token is wiped on drop.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 #[prost(skip_debug)]
 pub struct WriterLockTarget {
-    /// [`WRITER_LOCK_OP_ACQUIRE`], [`WRITER_LOCK_OP_HEARTBEAT`] or [`WRITER_LOCK_OP_RELEASE`]; 0 and every other code
-    /// are refused.
+    /// [`WRITER_LOCK_OP_ACQUIRE`], [`WRITER_LOCK_OP_HEARTBEAT`], [`WRITER_LOCK_OP_RELEASE`],
+    /// [`WRITER_LOCK_OP_RECONCILE`] or [`WRITER_LOCK_OP_BREAK`]; 0 and every other code are refused.
     #[prost(uint32, tag = "1")]
     pub op: u32,
     /// 16-byte `BucketId`.
@@ -230,19 +353,28 @@ pub struct WriterLockTarget {
     /// `ObjectKey` bytes, exactly as signed.
     #[prost(bytes = "vec", tag = "3")]
     pub key: Vec<u8>,
-    /// HEARTBEAT and RELEASE: the client's SEAM-06 §3.8 lock token, exactly 210 bytes; ACQUIRE: empty.
+    /// HEARTBEAT, RELEASE and RECONCILE: the client's SEAM-06 §3.8 lock token, exactly 210 bytes; ACQUIRE and BREAK:
+    /// empty.
     #[prost(bytes = "vec", tag = "4")]
     pub lock_token: Vec<u8>,
+    /// (slice 3) BREAK: the client's `expected_fencing_counter`, >= 1; every other op: 0.
+    #[prost(uint64, tag = "5")]
+    pub expected_counter: u64,
+    /// (slice 3) BREAK: the client's reason, 1..=1,024 printable ASCII bytes; every other op: empty.
+    #[prost(string, tag = "6")]
+    pub reason: String,
 }
 
 impl core::fmt::Debug for WriterLockTarget {
-    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows (the reason likewise: operator text)
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WriterLockTarget")
             .field("op", &self.op)
             .field("bucket_len", &self.bucket.len())
             .field("key_len", &self.key.len())
             .field("lock_token_len", &self.lock_token.len())
+            .field("expected_counter", &self.expected_counter)
+            .field("reason_len", &self.reason.len())
             .finish()
     }
 }
@@ -260,6 +392,10 @@ pub const WRITER_LOCK_OP_ACQUIRE: u32 = 1;
 pub const WRITER_LOCK_OP_HEARTBEAT: u32 = 2;
 /// `WriterLockTarget.op`: WriterLockRelease.
 pub const WRITER_LOCK_OP_RELEASE: u32 = 3;
+/// `WriterLockTarget.op`: WriterLockReconcile (slice 3).
+pub const WRITER_LOCK_OP_RECONCILE: u32 = 4;
+/// `WriterLockTarget.op`: WriterLockBreak (slice 3).
+pub const WRITER_LOCK_OP_BREAK: u32 = 5;
 
 /// (S4.6 tagging slice 2; the SEAM-08 §3.10 row is owed in the docs PR) A write of one resolved version's metadata,
 /// carrying a SEAM-14 kind 14 `ObjectMetadata` token with exactly `TAG` bound to the same version. `Dispatch.op` is the
@@ -278,15 +414,76 @@ pub struct MetadataTarget {
     /// 16-byte `InternalGenerationId`: the version the lb resolved as current and the token binds.
     #[prost(bytes = "vec", tag = "4")]
     pub generation: Vec<u8>,
-    /// PUT_TAGGING: the new tag set (0-10 tags, keys strictly ascending; empty removes the set); DELETE_TAGGING: none.
+    /// PUT_TAGGING: the new tag set (0-10 tags, keys strictly ascending; empty removes the set); every other op: none.
     #[prost(message, repeated, tag = "5")]
     pub tags: Vec<Tag>,
+    /// (S4.6 Object Lock slice 1) PUT_LEGAL_HOLD: [`LEGAL_HOLD_OFF`] or [`LEGAL_HOLD_ON`]; every other op: 0.
+    #[prost(uint32, tag = "6")]
+    pub legal_hold: u32,
+    /// (S4.6 Object Lock slice 2) PUT_RETENTION: [`RETENTION_MODE_NONE`] (clears), [`RETENTION_MODE_GOVERNANCE`] or
+    /// [`RETENTION_MODE_COMPLIANCE`]; every other op: 0.
+    #[prost(uint32, tag = "7")]
+    pub retention_mode: u32,
+    /// PUT_RETENTION: the RetainUntilDate in Unix ms, non-zero exactly when `retention_mode` is; every other op: 0.
+    #[prost(int64, tag = "8")]
+    pub retain_until_ms: i64,
+    /// PUT_RETENTION only: the lb authorized `s3:BypassGovernanceRetention` and the request carried the header; the
+    /// token must then carry `RETENTION_BYPASS`.
+    #[prost(bool, tag = "9")]
+    pub bypass_governance: bool,
 }
 
 /// `MetadataTarget.op`: PutObjectTagging (replace the version's tag set).
 pub const METADATA_OP_PUT_TAGGING: u32 = 1;
 /// `MetadataTarget.op`: DeleteObjectTagging (remove the version's tag set).
 pub const METADATA_OP_DELETE_TAGGING: u32 = 2;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 1): PutObjectLegalHold, with a kind 14 `LEGAL_HOLD` token; the version
+/// may be a named one (`generation` is the version the token binds). Answered `Committed`.
+pub const METADATA_OP_PUT_LEGAL_HOLD: u32 = 3;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 1): GetObjectLegalHold, with an `ObjectRead` token. Answered
+/// `LegalHoldDone`.
+pub const METADATA_OP_GET_LEGAL_HOLD: u32 = 4;
+/// `MetadataTarget.legal_hold` and `LegalHoldDone.status`: `OFF`.
+pub const LEGAL_HOLD_OFF: u32 = 1;
+/// `MetadataTarget.legal_hold` and `LegalHoldDone.status`: `ON`.
+pub const LEGAL_HOLD_ON: u32 = 2;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 2): PutObjectRetention, with a kind 14 `RETENTION` token (plus
+/// `RETENTION_BYPASS` when `bypass_governance`); the version may be a named one. Answered `Committed`.
+pub const METADATA_OP_PUT_RETENTION: u32 = 5;
+/// `MetadataTarget.op` (S4.6 Object Lock slice 2): GetObjectRetention, with an `ObjectRead` token. Answered
+/// `RetentionDone`.
+pub const METADATA_OP_GET_RETENTION: u32 = 6;
+/// `MetadataTarget.retention_mode` and `RetentionDone.mode`: no retention.
+pub const RETENTION_MODE_NONE: u32 = 0;
+/// `MetadataTarget.retention_mode` and `RetentionDone.mode`: GOVERNANCE.
+pub const RETENTION_MODE_GOVERNANCE: u32 = 1;
+/// `MetadataTarget.retention_mode` and `RetentionDone.mode`: COMPLIANCE.
+pub const RETENTION_MODE_COMPLIANCE: u32 = 2;
+
+/// (S4.6 Object Lock slice 1) The legal hold a `GET_LEGAL_HOLD` read.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct LegalHoldDone {
+    /// 16-byte `InternalGenerationId` of the version read (the one dispatched).
+    #[prost(bytes = "vec", tag = "1")]
+    pub internal_generation: Vec<u8>,
+    /// [`LEGAL_HOLD_OFF`] or [`LEGAL_HOLD_ON`].
+    #[prost(uint32, tag = "2")]
+    pub status: u32,
+}
+
+/// (S4.6 Object Lock slice 2) The retention a `GET_RETENTION` read.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RetentionDone {
+    /// 16-byte `InternalGenerationId` of the version read (the one dispatched).
+    #[prost(bytes = "vec", tag = "1")]
+    pub internal_generation: Vec<u8>,
+    /// [`RETENTION_MODE_NONE`], [`RETENTION_MODE_GOVERNANCE`] or [`RETENTION_MODE_COMPLIANCE`].
+    #[prost(uint32, tag = "2")]
+    pub mode: u32,
+    /// Unix ms, non-zero exactly when `mode` is.
+    #[prost(int64, tag = "3")]
+    pub retain_until_ms: i64,
+}
 
 /// (S1.14 task 3, pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR) A CreateTenantPrincipal
 /// target, carrying a SEAM-14 kind 13 token whose binding target is `CreatePrincipal`. It names nothing but the
@@ -313,7 +510,8 @@ pub struct BucketTarget {
     /// DELETE, PUT_POLICY and DELETE_POLICY: 16-byte `BucketId`; empty for CREATE.
     #[prost(bytes = "vec", tag = "3")]
     pub bucket: Vec<u8>,
-    /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; empty otherwise.
+    /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; PUT_VERSIONING: one
+    /// byte; PUT_LOCK_CONFIG (S4.6 Object Lock slice 2): the 6-byte configuration; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub document: Vec<u8>,
     /// CREATE_GRANT (WP-D2-05 task 2 PR-2): the extension release's 32-byte digest; empty otherwise.
@@ -322,6 +520,15 @@ pub struct BucketTarget {
     /// REVOKE_GRANT (WP-D2-05 task 2 PR-2): the 16-byte `DestinationGrantId`; empty otherwise.
     #[prost(bytes = "vec", tag = "6")]
     pub grant_id: Vec<u8>,
+    /// (SEAM-21 slice 1) PUT_LIMITS: the generation the request's `If-Match` names (`"lim-<generation>"`; 0 for a
+    /// bucket with no limits document yet); 0 for every other op. Its `document` is the SEAM-21 JSON change.
+    #[prost(uint64, tag = "7")]
+    pub expected_generation: u64,
+    /// CREATE only (S4.6 Object Lock slice 2; SEAM-08 co-owner ruling of 10 November 2026): an Object Lock enabled
+    /// bucket (S3 `x-amz-bucket-object-lock-enabled: true`). Set on any other op it is refused; sent only on a session
+    /// that negotiated `Feature::EXEC_OBJECT_LOCK_CONFIG`.
+    #[prost(bool, tag = "8")]
+    pub object_lock_enabled: bool,
 }
 
 /// `BucketTarget.op`: CreateBucket.
@@ -340,6 +547,17 @@ pub const BUCKET_OP_PUT_VERSIONING: u32 = 5;
 pub const BUCKET_OP_CREATE_GRANT: u32 = 6;
 /// `BucketTarget.op`: RevokeDestinationGrant (WP-D2-05 task 2 PR-2, pilot): the bucket and the 16-byte `grant_id`.
 pub const BUCKET_OP_REVOKE_GRANT: u32 = 7;
+/// `BucketTarget.op`: GetBucketLimits (SEAM-21 slice 1, pilot): the bucket alone; answered with the limits view.
+pub const BUCKET_OP_GET_LIMITS: u32 = 8;
+/// `BucketTarget.op`: PutBucketLimits (SEAM-21 slice 1, pilot): the bucket, the JSON change in `document` and the
+/// `expected_generation`.
+pub const BUCKET_OP_PUT_LIMITS: u32 = 9;
+/// `BucketTarget.op`: PutObjectLockConfiguration (S4.6 Object Lock slice 2): the bucket and the 6-byte configuration
+/// `document` (`exec::LOCK_CONFIG_LEN`); storage's version-lifecycle provider admits and encodes it.
+pub const BUCKET_OP_PUT_LOCK_CONFIG: u32 = 10;
+/// `BucketTarget.op`: GetObjectLockConfiguration (S4.6 Object Lock slice 2): the bucket only; `BucketDone.object_lock`
+/// answers the configuration.
+pub const BUCKET_OP_GET_LOCK_CONFIG: u32 = 11;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -525,8 +743,9 @@ pub struct RangeSpec {
     pub suffix_len: Option<u64>,
 }
 
-/// A PUT target.
+/// A PUT target. `Debug` shows the lock token's length only (S4.6 slice 3).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct PutTarget {
     /// 16-byte `BucketId`.
     #[prost(bytes = "vec", tag = "1")]
@@ -552,6 +771,28 @@ pub struct PutTarget {
     /// [`crate::exec::MAX_TAGS`] tags.
     #[prost(message, repeated, tag = "7")]
     pub tags: Vec<Tag>,
+    /// S4.6 slice 3: the holder's SEAM-06 §3.8 writer-lock token, exactly [`crate::exec::LOCK_TOKEN_LEN`] bytes, or
+    /// empty for none (zero wire bytes). The capability's SEAM-05 `io` names its `lock_token_fp`; storage compares the
+    /// two before anything opens the token.
+    #[prost(bytes = "vec", tag = "8")]
+    pub lock_token: Vec<u8>,
+}
+
+impl core::fmt::Debug for PutTarget {
+    // SEAM-06 INV-LK-40: a lock token never reaches a log; only its length shows. The other fields print as prost's
+    // derive printed them (the key and metadata were shown before; their own redaction is not this slice's)
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PutTarget")
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("declared_len", &self.declared_len)
+            .field("generation", &self.generation)
+            .field("content_type", &self.content_type)
+            .field("user_metadata", &self.user_metadata)
+            .field("tags", &self.tags)
+            .field("lock_token_len", &self.lock_token.len())
+            .finish()
+    }
 }
 
 /// One S3 tag (S4.6). `Debug` shows lengths only.
@@ -749,7 +990,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -779,11 +1020,21 @@ pub mod outcome {
         /// (S4.6 writer locks, pilot) A committed lock operation, with the new token on acquire.
         #[prost(message, tag = "7")]
         WriterLock(super::WriterLockDone),
+        /// (S4.6 Object Lock slice 1) A GetObjectLegalHold's answer.
+        #[prost(message, tag = "8")]
+        LegalHold(super::LegalHoldDone),
+        /// (S4.6 Object Lock slice 2) A GetObjectRetention's answer.
+        #[prost(message, tag = "9")]
+        Retention(super::RetentionDone),
+        /// (S4.7, pilot) An identity-mapping operation's answer.
+        #[prost(message, tag = "10")]
+        IdentityMapping(super::IdentityMappingDone),
     }
 }
 
-/// (S4.6 writer locks, pilot) The lock record a committed `WriterLockTarget` left. The acquire's new token is a bearer
-/// secret carried once from storage to the lb: `Debug` shows its length only, and it is wiped on drop.
+/// (S4.6 writer locks, pilot) The lock record a committed `WriterLockTarget` left: ACTIVE after acquire, heartbeat and
+/// reconcile, RELEASED after release and break. The acquire's or reconcile's new token is a bearer secret carried once
+/// from storage to the lb: `Debug` shows its length only, and it is wiped on drop.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 #[prost(skip_debug)]
 pub struct WriterLockDone {
@@ -799,7 +1050,7 @@ pub struct WriterLockDone {
     /// The record's `heartbeat_seq` after the operation.
     #[prost(uint64, tag = "4")]
     pub heartbeat_seq: u64,
-    /// ACQUIRE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty.
+    /// ACQUIRE and RECONCILE: the new SEAM-06 §3.8 token, exactly 210 bytes; otherwise empty.
     #[prost(bytes = "vec", tag = "5")]
     pub lock_token: Vec<u8>,
     /// 16-byte storage-minted `CommitId`.
@@ -886,6 +1137,18 @@ pub struct BucketDone {
     /// (WP-D2-05 task 2 PR-2) CREATE_GRANT: the storage-minted 16-byte `DestinationGrantId`; empty for every other op.
     #[prost(bytes = "vec", tag = "3")]
     pub grant_id: Vec<u8>,
+    /// (SEAM-21 slice 1) GET_LIMITS: the bucket's limits view (SEAM-21 JSON, storage-rendered); empty for every other
+    /// op. A read commits nothing, so a `BucketDone` with a document carries no `commit_id`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub document: Vec<u8>,
+    /// (SEAM-21 slice 1) GET_LIMITS: the limits document's generation (0: none); PUT_LIMITS: the new generation
+    /// (at least 1); 0 for every other op.
+    #[prost(uint64, tag = "5")]
+    pub limits_generation: u64,
+    /// (S4.6 Object Lock slice 2) GET_LOCK_CONFIG: the bucket's configuration, the 6-byte form of
+    /// `BucketTarget.document` (`exec::LOCK_CONFIG_LEN`); empty for every other op.
+    #[prost(bytes = "vec", tag = "6")]
+    pub object_lock: Vec<u8>,
 }
 
 /// A committed multipart part record (pilot).
@@ -931,6 +1194,11 @@ pub struct CommittedOutcome {
     /// 16-byte `CommitId`.
     #[prost(bytes = "vec", tag = "4")]
     pub commit_id: Vec<u8>,
+    /// S4.6 slice 2: a key DELETE wrote a delete marker (S3 `x-amz-delete-marker: true`); `public_version_id` is
+    /// then the marker's own version (`null` or its ID), and `internal_generation` stays the generation the DELETE was
+    /// dispatched for. `false` otherwise, and on every other outcome.
+    #[prost(bool, tag = "5")]
+    pub delete_marker: bool,
 }
 
 /// A completed read.
@@ -1122,6 +1390,145 @@ pub struct WindowPosted {
     /// CRC-32C of the window's bytes.
     #[prost(uint32, tag = "5")]
     pub crc32c: u32,
+}
+
+/// S6.27 (the PUT copy-cut): [`WindowPosted`] with `window` as a [`prost::bytes::Bytes`]. Same message, same tags, same
+/// wire bytes; only the decoded form differs: decoded from a `Bytes` frame body, `window` is a slice of that body (prost
+/// takes a `Bytes` field from a `Bytes` input without copying), never a copy of it. Decode-side only: nothing sends it.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct WindowPostedShared {
+    /// The window sequence number.
+    #[prost(uint32, tag = "1")]
+    pub seq: u32,
+    /// Logical offset of the window's first byte.
+    #[prost(uint64, tag = "2")]
+    pub logical_offset: u64,
+    /// Bytes in the window.
+    #[prost(uint32, tag = "3")]
+    pub len: u32,
+    /// SEAM-09 `WindowRef`; empty on local IPC. A slice of the frame it was decoded from.
+    #[prost(bytes = "bytes", tag = "4")]
+    pub window: ::prost::bytes::Bytes,
+    /// CRC-32C of the window's bytes.
+    #[prost(uint32, tag = "5")]
+    pub crc32c: u32,
+}
+
+impl WindowPostedShared {
+    /// The window's fields without its bytes (`window` empty): what the stream machines read (`seq`, the offset, `len`
+    /// and the CRC), with no copy.
+    pub fn fields(&self) -> WindowPosted {
+        WindowPosted {
+            seq: self.seq,
+            logical_offset: self.logical_offset,
+            len: self.len,
+            window: Vec::new(),
+            crc32c: self.crc32c,
+        }
+    }
+}
+
+impl From<WindowPosted> for WindowPostedShared {
+    /// Takes the `Vec`'s buffer as it is (`Bytes::from(Vec<u8>)` copies nothing).
+    fn from(w: WindowPosted) -> Self {
+        Self {
+            seq: w.seq,
+            logical_offset: w.logical_offset,
+            len: w.len,
+            window: ::prost::bytes::Bytes::from(w.window),
+            crc32c: w.crc32c,
+        }
+    }
+}
+
+impl From<WindowPostedShared> for WindowPosted {
+    /// Back to the owned form: the window's bytes are copied unless the `Bytes` uniquely owns a `Vec` buffer.
+    fn from(w: WindowPostedShared) -> Self {
+        Self {
+            seq: w.seq,
+            logical_offset: w.logical_offset,
+            len: w.len,
+            window: Vec::from(w.window),
+            crc32c: w.crc32c,
+        }
+    }
+}
+
+/// S6.27: [`StreamEvent`] decoded with its `WindowPosted` member as [`WindowPostedShared`]. The same oneof, the same
+/// tags (a body is read exactly as `StreamEvent` reads it, the last oneof member winning); only member 3's decoded form
+/// differs. Decode-side only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct StreamEventShared {
+    /// The event; `None` when absent or unknown to this release.
+    #[prost(oneof = "stream_event_shared::Event", tags = "1, 2, 3, 4, 5, 7, 8")]
+    pub event: Option<stream_event_shared::Event>,
+}
+
+/// `StreamEventShared` variants: [`stream_event::Event`]'s, with member 3 shared.
+pub mod stream_event_shared {
+    /// A `StreamEventShared` variant.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Event {
+        /// Worker: the execution started.
+        #[prost(message, tag = "1")]
+        Accepted(super::Accepted),
+        /// Receiver: windows granted.
+        #[prost(message, tag = "2")]
+        WindowGrant(super::WindowGrant),
+        /// Producer: a window holds bytes (a slice of the received frame).
+        #[prost(message, tag = "3")]
+        WindowPosted(super::WindowPostedShared),
+        /// Consumer: a window is free.
+        #[prost(message, tag = "4")]
+        WindowReleased(super::WindowReleased),
+        /// Producer: the payload ended.
+        #[prost(message, tag = "5")]
+        StreamEnd(super::StreamEnd),
+        /// LB: the final-validation permit.
+        #[prost(message, tag = "7")]
+        FinalValidationPermit(super::FinalValidationPermit),
+        /// LB: a continuation chunk of a Complete's part list (§3.3).
+        #[prost(message, tag = "8")]
+        CompleteParts(super::CompleteParts),
+    }
+}
+
+impl From<StreamEvent> for StreamEventShared {
+    /// Moves every member; a window's `Vec` becomes its `Bytes` without a copy.
+    fn from(ev: StreamEvent) -> Self {
+        use stream_event::Event as E;
+        use stream_event_shared::Event as S;
+        Self {
+            event: ev.event.map(|e| match e {
+                E::Accepted(x) => S::Accepted(x),
+                E::WindowGrant(x) => S::WindowGrant(x),
+                E::WindowPosted(x) => S::WindowPosted(x.into()),
+                E::WindowReleased(x) => S::WindowReleased(x),
+                E::StreamEnd(x) => S::StreamEnd(x),
+                E::FinalValidationPermit(x) => S::FinalValidationPermit(x),
+                E::CompleteParts(x) => S::CompleteParts(x),
+            }),
+        }
+    }
+}
+
+impl From<StreamEventShared> for StreamEvent {
+    /// Moves every member; only a window's bytes may be copied ([`WindowPosted`]'s `From<WindowPostedShared>`).
+    fn from(ev: StreamEventShared) -> Self {
+        use stream_event::Event as E;
+        use stream_event_shared::Event as S;
+        Self {
+            event: ev.event.map(|e| match e {
+                S::Accepted(x) => E::Accepted(x),
+                S::WindowGrant(x) => E::WindowGrant(x),
+                S::WindowPosted(x) => E::WindowPosted(x.into()),
+                S::WindowReleased(x) => E::WindowReleased(x),
+                S::StreamEnd(x) => E::StreamEnd(x),
+                S::FinalValidationPermit(x) => E::FinalValidationPermit(x),
+                S::CompleteParts(x) => E::CompleteParts(x),
+            }),
+        }
+    }
 }
 
 /// `WindowReleased`.

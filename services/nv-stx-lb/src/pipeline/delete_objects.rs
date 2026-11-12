@@ -38,7 +38,6 @@ use nv_stx_types::id::{RequestId, RequestKind};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use super::authn::GrantFacts;
-use super::exec::ExecClient;
 use super::{Pipeline, Stage, authz, create_bucket, relay};
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
@@ -220,7 +219,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         ))
     }
 
-    /// One entry on the pool's least-loaded session (D9-4c: its capability is minted under its key for that session).
+    /// One entry on the pool's least-loaded session, or its key's holder on a multi-target pool (D9-4c: its capability
+    /// is minted under its key for that session; E4b).
     /// A key DELETE never reads the body, so the entry gets an empty one of its own.
     async fn entry(
         &self,
@@ -229,9 +229,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         key: &[u8],
         budget: Duration,
     ) -> Result<(), Failed> {
-        let picked = self.exec.as_ref().map(super::exec::ExecPool::pick);
         let mut none = tokio::io::join(tokio::io::empty(), tokio::io::sink());
-        self.delete_entry(b, bucket, key, picked.as_deref(), budget, &mut none)
+        self.delete_entry(b, bucket, key, self.exec.as_ref(), budget, &mut none)
             .await
     }
 
@@ -259,7 +258,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         b: &Batch<'_, '_>,
         bucket: &[u8],
         key: &[u8],
-        exec: Option<&ExecClient>,
+        pool: Option<&super::exec::ExecPool>,
         budget: Duration,
         body: &mut R,
     ) -> Result<(), Failed> {
@@ -280,16 +279,27 @@ impl<C: MonotonicClock> Pipeline<C> {
             cluster: self.cluster,
             op: S3OperationId::DeleteObject,
             key: Some(key),
-            names_version: false,
             evidence: b.ev,
             grant: b.grant,
             restriction: b.restriction,
+            version_selected: false,
+            bypass_requested: false,
         };
-        // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe
+        // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe.
+        // nv-stx2's card profile (10 November 2026: two serial reads per key, 41.6 ms): the entries share the PutObject
+        // bucket hint, so the first entry's read #1 names the bucket and every later entry makes one read, of exactly
+        // read #2's keys at its own stripe; the hint decides nothing (authz::read_policy_state_hinted)
         let refused = |code: ErrorCode| Failed::Decision(S3Error::code(code));
-        let answer = authz::read_policy_state(&self.meta, &header, b.ev, bucket, Some(key))
-            .await
-            .map_err(refused)?;
+        let answer = authz::read_policy_state_hinted(
+            &self.bucket_hints,
+            &self.meta,
+            &header,
+            b.ev,
+            bucket,
+            Some(key),
+        )
+        .await
+        .map_err(refused)?;
         let decided = authz::decide(&parts, &answer).map_err(refused)?;
         #[cfg(test)]
         self.probe
@@ -317,7 +327,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // bucket answered the decision, so its name is valid)
         let normalized =
             delete::normalize_entry(b.p, b.ev, key, request_id).map_err(Failed::Delete)?;
-        let Some(exec) = exec else {
+        let Some(pool) = pool else {
             return Err(Failed::NotReady);
         };
         let r = relay::Relay {
@@ -329,10 +339,20 @@ impl<C: MonotonicClock> Pipeline<C> {
             key: None,
             close: false,
             before_accepted: None,
+            resolved: None,
+        };
+        // E4b: the entry's session (its key's holder on a multi-target pool), picked after its decision
+        let (exec, plan) = self
+            .route(pool, &r, S3OperationId::DeleteObject, key)
+            .await
+            .map_err(Failed::Delete)?;
+        let r = relay::Relay {
+            resolved: plan.as_ref(),
+            ..r
         };
         // the same path as `DELETE /{bucket}/{key}`: an absent key, a current delete marker and a key removed between
         // the resolution and the commit are all deleted (§3.14: idempotent)
-        self.relay_normalized(exec, r, normalized, key, body)
+        self.relay_normalized(&exec, r, normalized, key, body)
             .await
             .map(|_| ())
             .map_err(Failed::Delete)

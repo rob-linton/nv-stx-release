@@ -8,16 +8,25 @@
 //! - `desired_state` must be `"active"`; anything else is `unsupported_feature`.
 //! - `expected_generation` is a canonical decimal string, the installation generation `n` the caller expects current.
 //! - `target_instance` is checked here for its shape only; the agent admits only an entry of SEAM-19's closed
-//!   `HOSTABLE_PROVIDERS` list (this crate has no `nv-stx-config` edge).
+//!   `HOSTABLE_PROVIDERS` list.
+//!
+//! `POST …/{installation_id}/revoke` takes [`RevokeRequest`] (its `reason` checked by the `0x8032` key 25 rule of
+//! `nv-stx-config`, this crate's L1 same-layer edge) and answers [`InstallationRevoked`].
 //!
 //! The answer is SEAM-17 §3.14.3's 202 operation: [`InstallationAccepted`] carries the installation ID, the
 //! `plugin_installation` operation (poll `GET /v1/operations/{operation_id}`, also the `Location` header) and the
 //! §3.9 plugin-change warning, byte-identical to MVP §20 L1456 (INV-MGT-21). Pure: no I/O.
+//!
+//! `PATCH …/{installation_id}` (S2.2 task 5b) takes [`InstallationPatch`] and answers the same 202 shape, with the
+//! installation's new [`Revision`]; `GET …/{installation_id}` answers [`InstallationView`] with that revision as its
+//! `ETag`. The PATCH records the desired state only: the effective `state` follows the provider unit (SEAM-16 owner
+//! ruling; ADMIN §3 L103).
 
 use serde::{Deserialize, Serialize};
 
 use crate::auth::WarningView;
 use crate::config::DesiredGeneration;
+use crate::meta::Revision;
 use crate::operation::Operation;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::InstallationId;
@@ -122,6 +131,73 @@ impl InstallationCreate {
 /// `expected_generation` must be below this: SEAM-19's helper caps a generation at 2^53 - 1, so `n + 1` must fit.
 pub const MAX_EXPECTED_GENERATION_EXCLUSIVE: u64 = (1 << 53) - 1;
 
+/// [`InstallationPatch::desired_state`] that enables an installation (SEAM-17 §3.14.3 `DesiredState::Enabled`).
+pub const DESIRED_ENABLED: &str = "enabled";
+/// [`InstallationPatch::desired_state`] that disables an installation (`DesiredState::Disabled`).
+pub const DESIRED_DISABLED: &str = "disabled";
+/// SEAM-16's `DesiredInstallState::Removed`: the DELETE's, never this PATCH's (`unsupported_feature`); a removed
+/// installation's view shows it (S2.2 task 5d-a).
+pub const DESIRED_REMOVED: &str = "removed";
+
+/// The path of installation `id` (`PATCH` target, and the `plugin_installation` operation's `target`).
+#[must_use]
+pub fn installation_path(id: &InstallationId) -> String {
+    format!("{INSTALLATIONS_PATH}/{}", id.to_text())
+}
+
+/// `PATCH /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.update`, SEAM-17 §3.14.3;
+/// S2.2 task 5b, code first): v1 changes the desired state only. `If-Match` is required (the installation's revision,
+/// `"<n>"`).
+/// - `desired_state` is required: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] is
+///   `unsupported_feature` (removal is the DELETE, not served); any other value is `validation_failed`.
+/// - `release` and `config` may be present and are then `unsupported_feature`: a release change goes through a new
+///   `POST` at the next generation, and PCFG configuration is not served.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationPatch {
+    /// [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state: Option<String>,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<serde_json::Value>,
+    /// Refused when present (`unsupported_feature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+}
+
+/// What a checked [`InstallationPatch`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesiredChange {
+    /// `enabled`: the desired state becomes enabled, for the current pinned release at its current generation.
+    Enable,
+    /// `disabled`: the desired state becomes disabled, keeping the release and its generation.
+    Disable,
+}
+
+impl InstallationPatch {
+    /// The v1 checks, in order: the members v1 does not serve, then `desired_state`.
+    ///
+    /// # Errors
+    /// The first [`CreateRefusal`].
+    pub fn check(&self) -> Result<DesiredChange, CreateRefusal> {
+        for (present, field) in [
+            (self.release.is_some(), "release"),
+            (self.config.is_some(), "config"),
+        ] {
+            if present {
+                return Err(CreateRefusal::Unsupported(field));
+            }
+        }
+        match self.desired_state.as_deref() {
+            Some(DESIRED_ENABLED) => Ok(DesiredChange::Enable),
+            Some(DESIRED_DISABLED) => Ok(DesiredChange::Disable),
+            Some(DESIRED_REMOVED) => Err(CreateRefusal::Unsupported("desired_state")),
+            _ => Err(CreateRefusal::Field("desired_state")),
+        }
+    }
+}
+
 /// The 202 body: the installation, its operation and the §3.9 warning.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +208,195 @@ pub struct InstallationAccepted {
     pub operation: Operation,
     /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
     pub warnings: Vec<WarningView>,
+    /// The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded, the
+    /// next `If-Match` ([`Revision::etag`]). Absent on a create's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
+/// [`InstallationView::state_reason`] while the desired state is recorded and the effective state has not followed
+/// it: the provider unit edge is not served yet (S2.2 task 5b records the desired state only; SEAM-16 owner ruling).
+pub const STATE_REASON_PENDING_UNIT_EDGE: &str = "pending_unit_edge";
+
+/// [`InstallationView::state_reason`] and [`InstallationRemoved::state_reason`] of a removed installation (S2.2 task
+/// 5d-a): its release directory and active link are kept, their reclaim pending (a later slice reclaims them); the
+/// `0x8032` removal record says the same (key 22).
+pub const STATE_REASON_RELEASE_KEPT: &str = "release_kept_reclaim_pending";
+
+/// The `?teardown=` query word of `DELETE …/{installation_id}` (SEAM-17 §3.14.3).
+pub const TEARDOWN_PARAM: &str = "teardown";
+/// `?teardown=drain`, the default.
+pub const TEARDOWN_DRAIN: &str = "drain";
+/// `?teardown=cancel`.
+pub const TEARDOWN_CANCEL: &str = "cancel";
+
+/// The answer of `DELETE /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.delete`,
+/// SEAM-17 §3.14.3; S2.2 task 5d-a, code first): the installation removed. 200 with no operation when no provider was
+/// running from it, or when its running provider is cancelled (nothing in the runtime waits; the release files are
+/// kept, [`STATE_REASON_RELEASE_KEPT`]). 202 with `operation` (S2.2 task 5d-b-3, plan A4) when an active installation's
+/// running provider is drained: the operation ends `succeeded` once the provider closed its session after `SHUTDOWN`
+/// within the grace and was stopped, or `failed` with `EXT_PROVIDER_STOP_FORCED` when it was stopped without that (the
+/// removal itself is committed either way).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationRemoved {
+    /// The installation removed.
+    pub installation_id: InstallationId,
+    /// `removed`.
+    pub state: String,
+    /// The effective state read in the removing transaction (`failed`, or `active` for a disabled installation with
+    /// no provider running from its release).
+    pub prior_state: String,
+    /// [`TEARDOWN_DRAIN`] or [`TEARDOWN_CANCEL`], as asked for (default drain).
+    pub teardown: String,
+    /// [`STATE_REASON_RELEASE_KEPT`].
+    pub state_reason: String,
+    /// The installation's revision after the removal (the number of its journal records).
+    pub revision: Revision,
+    /// The drain's operation (S2.2 task 5d-b-3): present exactly when the answer is 202.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Operation>,
+    /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
+    pub warnings: Vec<WarningView>,
+}
+
+/// The action segment of `POST /v1/system/plugin-installations/{installation_id}/revoke` (SEAM-17 §3.14.3).
+pub const REVOKE_SUFFIX: &str = "/revoke";
+
+/// The path of installation `id`'s revoke action.
+#[must_use]
+pub fn revoke_path(id: &InstallationId) -> String {
+    format!("{}{REVOKE_SUFFIX}", installation_path(id))
+}
+
+/// The revoke's `mode` words: [`TEARDOWN_DRAIN`] (the default) and [`TEARDOWN_CANCEL`], exactly the words the removal's
+/// `?teardown=` takes.
+pub const REVOKE_MODES: [&str; 2] = [TEARDOWN_DRAIN, TEARDOWN_CANCEL];
+
+/// The request body of `POST …/{installation_id}/revoke` (SEAM-17 §3.14.3 `RevokeRequest { reason, mode }`; code
+/// first). Unknown members are refused, `deadline_s` among them (no stop path exists, so a drain deadline would be a
+/// promise the node cannot keep), and so is a `mode` that is not a string (SEAM-17's `Drain { deadline_s }` object).
+/// - `reason` is required: the `0x8032` key 25 rule ([`nv_stx_config::installation_record::reason_ok`]: 1..=256
+///   bytes of UTF-8 without a Unicode Cc or Cf character), stored exactly as received, and never shaped like a token
+///   or key ([`secret_shaped`]): otherwise `validation_failed` naming `reason`.
+/// - `mode` is optional: `drain` (the default) or `cancel`, the removal's teardown words; anything else is
+///   `validation_failed` naming `mode`. It is recorded (the audit details' `mode`) and has no other effect yet: the
+///   agent has no stop path to the hosted supervisors.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeRequest {
+    /// Why the installation is revoked: free operator text, kept in the record, never in the audit stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `drain` or `cancel`; absent is `drain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// A checked [`RevokeRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokeAsked {
+    /// The reason, exactly as received.
+    pub reason: String,
+    /// The mode asked for.
+    pub mode: nv_stx_config::installation_record::Teardown,
+}
+
+impl RevokeRequest {
+    /// The v1 checks, in order: `reason` (present, the key 25 rule, not secret-shaped), then `mode`.
+    ///
+    /// # Errors
+    /// [`CreateRefusal::Field`] naming the first member refused.
+    pub fn check(&self) -> Result<RevokeAsked, CreateRefusal> {
+        use nv_stx_config::installation_record::{Teardown, reason_ok};
+        let reason = match self.reason.as_deref() {
+            Some(r) if reason_ok(r) && !secret_shaped(r) => r.to_owned(),
+            _ => return Err(CreateRefusal::Field("reason")),
+        };
+        let mode = match self.mode.as_deref() {
+            None | Some(TEARDOWN_DRAIN) => Teardown::Drain,
+            Some(TEARDOWN_CANCEL) => Teardown::Cancel,
+            Some(_) => return Err(CreateRefusal::Field("mode")),
+        };
+        Ok(RevokeAsked { reason, mode })
+    }
+}
+
+/// Whether `text`, or any whitespace-separated word of it, is shaped like key or token material: nv-stxctl's rule for
+/// a secret-looking argument (`tools/nv-stxctl/src/recovery.rs` `looks_secret`, the broader of the CLI's two; a binary
+/// this crate cannot import), so a secret pasted as a reason is refused rather than journalled: a PEM armour line
+/// (`-----BEGIN`), an nv-stx token prefix (`nvx1`, SEAM-17 §3.24.1's shape), or 43 or more bytes of base64 or
+/// base64url alphabet only.
+#[must_use]
+pub fn secret_shaped(text: &str) -> bool {
+    let word = |a: &str| {
+        a.contains("-----BEGIN")
+            || a.starts_with("nvx1")
+            || (a.len() >= 43
+                && a.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_' | b'=')))
+    };
+    word(text) || text.split_whitespace().any(word)
+}
+
+/// The 202 of `POST /v1/system/plugin-installations/{installation_id}/revoke` (`system.plugin_installations.revoke`,
+/// SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 `Active -> Revoked`; code first): the installation is `revoked`, its
+/// revocation floor recorded (SEAM-16 §3.3 `RevocationFloor`), and its `plugin_installation` operation, already
+/// `succeeded` (the provider unit is not stopped by this slice). The request body is a [`RevokeRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationRevoked {
+    /// The installation revoked.
+    pub installation_id: InstallationId,
+    /// `revoked`.
+    pub state: String,
+    /// The effective state read in the revoking transaction (`active`).
+    pub prior_state: String,
+    /// The revocation floor the `0x8032` record holds (key 7): a release of this scope installs again only at a
+    /// manifest `security_version` at or above it. A canonical decimal string.
+    pub revocation_floor: DesiredGeneration,
+    /// The `plugin_installation` operation of the revoke.
+    pub operation: Operation,
+    /// The installation's revision after the revoke (the number of its journal records).
+    pub revision: Revision,
+    /// `[plugin_change_compatibility]`, the text of MVP §20 L1456 (INV-MGT-21).
+    pub warnings: Vec<WarningView>,
+}
+
+/// `GET /v1/system/plugin-installations/{installation_id}` (`system.plugin_installations.get`; S2.2 task 5b, code
+/// first): one installation. `ETag` is its revision ([`Revision::etag`]), the `If-Match` of its `PATCH`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationView {
+    /// The installation.
+    pub installation_id: InstallationId,
+    /// The hosted provider instance, e.g. `cp-023`.
+    pub target_instance: String,
+    /// The installed release (`sha256:<64 lowercase hex>`).
+    pub artifact_digest: ArtifactDigest,
+    /// The installation generation, a canonical decimal string.
+    pub generation: DesiredGeneration,
+    /// The effective state: `activating`, `active`, `failed`, `removed` or `revoked` (SEAM-19 §3.17's record state;
+    /// it follows the provider unit, never the desired state alone).
+    pub state: String,
+    /// The desired state the operator recorded: [`DESIRED_ENABLED`] or [`DESIRED_DISABLED`]; [`DESIRED_REMOVED`] once
+    /// the installation is removed (S2.2 task 5d-a).
+    pub desired_state: String,
+    /// The revision: the number of the installation's journal records, at least 1.
+    pub revision: Revision,
+    /// `failed` only: the registered SEAM-20 code name that failed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_code: Option<String>,
+    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]), or, for a removed
+    /// installation, that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_reason: Option<String>,
+    /// A revoked installation's revocation floor (`0x8032` key 7, kept by its removal too); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_floor: Option<DesiredGeneration>,
+    /// A revoked installation's reason, as its revoke received it (`0x8032` key 25); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// SEAM-17 §3.9's plugin-change warning (`code` and `text`; the `Warning` component carries no `change`/`subject`
@@ -226,5 +491,125 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&body("")).unwrap();
         v["extra"] = serde_json::json!(1);
         assert!(serde_json::from_value::<InstallationCreate>(v).is_err());
+    }
+
+    /// S2.2 task 5b. ALLOW: `enabled` and `disabled` read and check. DENY: `removed`, `release` and `config` are
+    /// unsupported; a missing or unknown desired state names the field; an unknown member does not read.
+    #[test]
+    fn the_v1_patch_and_its_refusals() {
+        let p = |s: &str| serde_json::from_str::<InstallationPatch>(s);
+        assert_eq!(
+            p(r#"{"desired_state":"enabled"}"#).unwrap().check(),
+            Ok(DesiredChange::Enable)
+        );
+        assert_eq!(
+            p(r#"{"desired_state":"disabled"}"#).unwrap().check(),
+            Ok(DesiredChange::Disable)
+        );
+        for (body, want) in [
+            (
+                r#"{"desired_state":"removed"}"#,
+                CreateRefusal::Unsupported("desired_state"),
+            ),
+            (
+                r#"{"desired_state":"enabled","release":{}}"#,
+                CreateRefusal::Unsupported("release"),
+            ),
+            (
+                r#"{"desired_state":"disabled","config":{}}"#,
+                CreateRefusal::Unsupported("config"),
+            ),
+            (r"{}", CreateRefusal::Field("desired_state")),
+            (
+                r#"{"desired_state":"active"}"#,
+                CreateRefusal::Field("desired_state"),
+            ),
+            (
+                r#"{"desired_state":"Enabled"}"#,
+                CreateRefusal::Field("desired_state"),
+            ),
+        ] {
+            assert_eq!(p(body).unwrap().check(), Err(want), "{body}");
+        }
+        assert!(p(r#"{"desired_state":"enabled","extra":1}"#).is_err());
+        assert!(p(r#"{"desired_state":1}"#).is_err());
+        assert_eq!(REVOKE_MODES, [TEARDOWN_DRAIN, TEARDOWN_CANCEL]);
+        let id = InstallationId::from_bytes([0x17; 16]).unwrap();
+        assert_eq!(
+            installation_path(&id),
+            format!("{INSTALLATIONS_PATH}/{}", id.to_text())
+        );
+    }
+
+    /// The revoke body: `reason` required (the key 25 rule, never secret-shaped), `mode` drain (default) or cancel,
+    /// unknown members (`deadline_s`) and a non-string `mode` refused by the parse.
+    #[test]
+    fn the_v1_revoke_body_and_its_refusals() {
+        use nv_stx_config::installation_record::Teardown;
+        let p = |s: &str| serde_json::from_str::<RevokeRequest>(s);
+        let ok = |s: &str| p(s).unwrap().check().unwrap();
+        assert_eq!(
+            ok(r#"{"reason":"credential leak"}"#),
+            RevokeAsked {
+                reason: "credential leak".into(),
+                mode: Teardown::Drain
+            }
+        );
+        assert_eq!(ok(r#"{"reason":"x","mode":"drain"}"#).mode, Teardown::Drain);
+        assert_eq!(
+            ok(r#"{"reason":"x","mode":"cancel"}"#).mode,
+            Teardown::Cancel
+        );
+        // 256 bytes of prose-shaped text (a single 256-byte base64-alphabet word would be secret-shaped)
+        let max = "r ".repeat(128);
+        assert_eq!(ok(&format!(r#"{{"reason":"{max}"}}"#)).reason, max);
+        assert_eq!(ok(r#"{"reason":"révoqué"}"#).reason, "révoqué");
+        let long = "r".repeat(257);
+        let cf_body = |c: u32| format!(r#"{{"reason":"a{}b"}}"#, char::from_u32(c).unwrap());
+        for (body, field) in [
+            ("{}", "reason"),
+            (r#"{"mode":"drain"}"#, "reason"),
+            (r#"{"reason":""}"#, "reason"),
+            (&*format!(r#"{{"reason":"{long}"}}"#), "reason"),
+            (r#"{"reason":"a\nb"}"#, "reason"),
+            (r#"{"reason":"a\u0000b"}"#, "reason"),
+            // U+202E and U+200B (Cf characters), built from their code points: a literal would hide them
+            (&*cf_body(0x202e), "reason"),
+            (&*cf_body(0x200b), "reason"),
+            (r#"{"reason":"nvx1a_0123456789abcdef"}"#, "reason"),
+            (r#"{"reason":"leaked nvx1r_abcdefghijklmnop"}"#, "reason"),
+            (r#"{"reason":"-----BEGIN CERTIFICATE-----"}"#, "reason"),
+            (
+                r#"{"reason":"key AKIAabcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"}"#,
+                "reason",
+            ),
+            (r#"{"reason":"x","mode":"bogus"}"#, "mode"),
+            (r#"{"reason":"x","mode":"Drain"}"#, "mode"),
+            (r#"{"reason":"x","mode":""}"#, "mode"),
+        ] {
+            assert_eq!(
+                p(body).unwrap().check(),
+                Err(CreateRefusal::Field(field)),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{"reason":"x","deadline_s":30}"#,
+            r#"{"reason":"x","mode":{"drain":{"deadline_s":30}}}"#,
+            r#"{"reason":7}"#,
+            r#"{"reason":"x","mode":2}"#,
+            "",
+        ] {
+            assert!(p(body).is_err(), "{body}");
+        }
+        // PRESERVE: ordinary prose, a short hex fragment and a 42-byte word are not secret-shaped
+        for text in [
+            "credential leak in release 0.5.0",
+            "CVE-2026-1234: see ticket OPS-77",
+            &"a".repeat(42),
+        ] {
+            assert!(!secret_shaped(text), "{text}");
+        }
+        assert!(secret_shaped(&"a".repeat(43)));
     }
 }

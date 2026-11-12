@@ -17,13 +17,18 @@ use core::num::NonZeroU16;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use core::num::NonZeroU64;
 use nv_stx_errors::{err, md};
+
 use nv_stx_metadata::broker::{
-    BrokerAnswer, BrokerOp, BrokerRequest, SearchHit, SearchKeyPrefix, SearchPage, Watermark,
-    decode_answer, decode_request, encode_answer, encode_request,
+    BrokerAnswer, BrokerOp, BrokerRequest, CountResult, FacetResult, FacetValue,
+    INDEX_FIELD_CONTENT_TYPE, IndexList, IndexStatus, ListIndexes, SearchHit, SearchKeyPrefix,
+    SearchPage, SizeRange, Watermark, decode_answer, decode_answer_for, decode_answer_for_op,
+    decode_request, encode_answer, encode_request,
 };
+use nv_stx_metadata::records::index::IndexState;
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::BucketName;
 
 struct Case {
@@ -84,8 +89,25 @@ fn request(
             page_size: NonZeroU16::new(page).unwrap(),
             cursor,
             content_type: None,
+            want_count: false,
+            facets: vec![],
+            size_range: None,
         }),
     }
+}
+
+fn sized(min: Option<u64>, max: Option<u64>) -> SizeRange {
+    SizeRange { min, max }
+}
+
+/// The first-page request (prefix a/, page 1000) with `size`.
+fn with_size(size: SizeRange) -> BrokerRequest {
+    let mut r = request(None, b"a/", 1000, None);
+    let BrokerOp::Search(s) = &mut r.op else {
+        panic!("request() builds a search")
+    };
+    s.size_range = Some(size);
+    r
 }
 
 fn expected_request(name: &str) -> BrokerRequest {
@@ -95,7 +117,53 @@ fn expected_request(name: &str) -> BrokerRequest {
         "request-empty-prefix" => request(None, b"", 1, None),
         "request-content-type" => {
             let mut r = request(None, b"a/", 10, None);
-            let BrokerOp::Search(s) = &mut r.op;
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
+            s.content_type = Some("text/plain".into());
+            r
+        }
+        "request-list-indexes" => BrokerRequest {
+            op: list_op(),
+            ..request(None, b"", 1, None)
+        },
+        "request-count-facets" => {
+            let mut r = request(None, b"a/", 1000, None);
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
+            s.want_count = true;
+            s.facets = vec!["content_type".to_owned()];
+            r
+        }
+        "request-content-type-count-facets" => {
+            let mut r = request(None, b"a/", 10, None);
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
+            s.content_type = Some("text/plain".into());
+            s.want_count = true;
+            s.facets = vec!["content_type".to_owned()];
+            r
+        }
+        "request-size-range" => {
+            let mut r = request(None, b"a/", 10, None);
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
+            s.want_count = true;
+            s.facets = vec!["content_type".to_owned()];
+            s.size_range = Some(sized(Some(1 << 20), Some(64 << 20)));
+            r
+        }
+        "request-size-min-zero" => with_size(sized(Some(0), None)),
+        "request-size-max-only" => with_size(sized(None, Some(u64::MAX))),
+        "request-size-one-value" => with_size(sized(Some(7), Some(7))),
+        "request-size-with-content-type" => {
+            let mut r = with_size(sized(Some(1), Some(2)));
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
             s.content_type = Some("text/plain".into());
             r
         }
@@ -103,34 +171,114 @@ fn expected_request(name: &str) -> BrokerRequest {
     }
 }
 
+fn list_op() -> BrokerOp {
+    BrokerOp::ListIndexes(ListIndexes {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+    })
+}
+
+fn content_type(state: IndexState, generation: u64, watermark: Option<Watermark>) -> IndexStatus {
+    IndexStatus {
+        field: INDEX_FIELD_CONTENT_TYPE.to_owned(),
+        state,
+        definition_generation: NonZeroU64::new(generation).unwrap(),
+        required: false,
+        watermark,
+    }
+}
+
+fn hit() -> SearchHit {
+    SearchHit {
+        key: b"a/1".to_vec(),
+        logical_length: 7,
+        etag: b"\"abc\"".to_vec(),
+        last_modified_ms: 1_700_000_000_000,
+    }
+}
+
+fn watermark() -> Watermark {
+    Watermark {
+        snapshot_ts: 7,
+        frontier: vec![3, 0, 9],
+    }
+}
+
+fn content_type_facet() -> FacetResult {
+    FacetResult {
+        field: "content_type".to_owned(),
+        values: vec![
+            FacetValue {
+                value: b"image/jpeg".to_vec(),
+                count: 2,
+            },
+            FacetValue {
+                value: b"text/plain".to_vec(),
+                count: 1,
+            },
+        ],
+        exact: true,
+    }
+}
+
 fn expected_answer(name: &str) -> BrokerAnswer {
     match name {
         "answer-page" => BrokerAnswer::Page(SearchPage {
-            hits: vec![SearchHit {
-                key: b"a/1".to_vec(),
-                logical_length: 7,
-                etag: b"\"abc\"".to_vec(),
-                last_modified_ms: 1_700_000_000_000,
-            }],
+            hits: vec![hit()],
             next: Some(vec![3; 20]),
-            watermark: None,
+            ..SearchPage::default()
         }),
         "answer-indexed-page" => BrokerAnswer::Page(SearchPage {
-            hits: vec![SearchHit {
-                key: b"a/1".to_vec(),
-                logical_length: 7,
-                etag: b"\"abc\"".to_vec(),
-                last_modified_ms: 1_700_000_000_000,
-            }],
+            hits: vec![hit()],
             next: None,
-            watermark: Some(Watermark {
-                snapshot_ts: 7,
-                frontier: vec![3, 0, 9],
+            watermark: Some(watermark()),
+            ..SearchPage::default()
+        }),
+        "answer-count-facets" | "answer-fits-count-facets" => BrokerAnswer::Page(SearchPage {
+            hits: vec![hit()],
+            next: None,
+            count: Some(CountResult {
+                value: 3,
+                exact: true,
             }),
+            facets: vec![content_type_facet()],
+            ..SearchPage::default()
+        }),
+        "answer-indexed-count-facets"
+        | "answer-fits-content-type-count-facets"
+        | "answer-fits-size-range" => BrokerAnswer::Page(SearchPage {
+            hits: vec![hit()],
+            next: None,
+            watermark: Some(watermark()),
+            count: Some(CountResult {
+                value: 3,
+                exact: true,
+            }),
+            facets: vec![content_type_facet()],
+        }),
+        "answer-count-inexact" => BrokerAnswer::Page(SearchPage {
+            count: Some(CountResult {
+                value: 0,
+                exact: false,
+            }),
+            ..SearchPage::default()
         }),
         "answer-empty-page" => BrokerAnswer::Page(SearchPage::default()),
         "answer-refused" => BrokerAnswer::Refused(err::ERR_CONCEALED_NOT_FOUND),
         "answer-refused-token" => BrokerAnswer::Refused(md::MD_TOKEN_INVALID),
+        "answer-indexes-building" => BrokerAnswer::Indexes(IndexList {
+            indexes: vec![content_type(IndexState::Building, 1, None)],
+        }),
+        "answer-indexes-ready" => BrokerAnswer::Indexes(IndexList {
+            indexes: vec![content_type(
+                IndexState::Ready,
+                2,
+                Some(Watermark {
+                    snapshot_ts: 9,
+                    frontier: vec![3, 0],
+                }),
+            )],
+        }),
+        "answer-indexes-empty" => BrokerAnswer::Indexes(IndexList::default()),
         other => panic!("no expected value for {other}"),
     }
 }
@@ -138,18 +286,56 @@ fn expected_answer(name: &str) -> BrokerAnswer {
 #[test]
 fn md_broker_wire_golden() {
     let all = cases();
-    let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
+    let count = |op: &str, ok: bool| {
+        all.iter()
+            .filter(|c| c.op.starts_with(op) && c.ok == ok)
+            .count()
+    };
     assert_eq!(
         (
             count("request", true),
             count("request", false),
             count("answer", true),
-            count("answer", false)
+            count("answer", false),
+            count("answer-to:", true),
+            count("answer-to:", false),
         ),
-        (4, 12, 5, 9),
+        (12, 21, 14, 31, 3, 6),
         "the fixture's case counts"
     );
+    // the pairing: a page answers only a search, an index list only a list of indexes; a refusal either
+    let bytes_of = |name: &str| &all.iter().find(|c| c.name == name).unwrap().bytes;
+    let search_op = request(None, b"a/", 1000, None).op;
+    assert!(decode_answer_for_op(bytes_of("answer-page"), &search_op).is_ok());
+    assert!(decode_answer_for_op(bytes_of("answer-page"), &list_op()).is_err());
+    assert!(decode_answer_for_op(bytes_of("answer-indexes-ready"), &list_op()).is_ok());
+    assert!(decode_answer_for_op(bytes_of("answer-indexes-ready"), &search_op).is_err());
+    for op in [&search_op, &list_op()] {
+        assert!(decode_answer_for_op(bytes_of("answer-refused"), op).is_ok());
+    }
+    // the search-only form refuses an index list too
+    let BrokerOp::Search(s) = &search_op else {
+        panic!("request() builds a search")
+    };
+    assert!(decode_answer_for(bytes_of("answer-indexes-ready"), s).is_err());
     for c in &all {
+        if let Some(to) = c.op.strip_prefix("answer-to:") {
+            let r = expected_request(to);
+            let BrokerOp::Search(s) = &r.op else {
+                panic!("an answer-to case answers a search")
+            };
+            // the bytes alone decode; only the request they answer refuses a reject case
+            let alone = decode_answer(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+            match decode_answer_for(&c.bytes, s) {
+                Ok(got) => {
+                    assert!(c.ok, "{} decoded for {to}", c.name);
+                    assert_eq!(got, alone, "{}", c.name);
+                    assert_eq!(got, expected_answer(&c.name), "{}", c.name);
+                }
+                Err(e) => assert!(!c.ok, "{}: {e}", c.name),
+            }
+            continue;
+        }
         match (c.op.as_str(), c.ok) {
             ("request", true) => {
                 let got = decode_request(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));

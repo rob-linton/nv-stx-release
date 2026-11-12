@@ -18,7 +18,9 @@ use prost::Message;
 pub use nv_stx_errors::ReconcileRef;
 
 use super::frame::{self, FrameType};
-use super::proto::{self, Dispatch, DispatchResult, Hello, HelloAck, SessionError, Shutdown};
+use super::proto::{
+    self, ConfigApply, Dispatch, DispatchResult, Hello, HelloAck, SessionError, Shutdown,
+};
 use super::{ReadError, read_frame, write_frame};
 use crate::errors::ExtError;
 
@@ -28,6 +30,11 @@ pub const ABI: u32 = 1;
 pub const KNOWN_FEATURES: u64 = 0;
 /// At most this many family offers in a `HELLO`.
 pub const MAX_FAMILIES: usize = 64;
+/// The `RESPONSE` status of a `REQUEST` for a method outside the family's `host_methods` (SEAM-20 `ERR_UNSUPPORTED`;
+/// §3.19.5 names `EXT_UNSUPPORTED`, which `ext.v1.toml` does not register).
+pub const STATUS_UNSUPPORTED: &str = "ERR_UNSUPPORTED";
+/// The `RESPONSE` status of an answer that does not fit `max_body` (SEAM-20 `ERR_LIMIT_EXCEEDED`).
+pub const STATUS_LIMIT_EXCEEDED: &str = "ERR_LIMIT_EXCEEDED";
 
 /// A contract family the host expects, matched by id and major version.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,12 +310,44 @@ fn sanitize(text: &str, max: usize) -> String {
         .collect()
 }
 
+/// A provider's `REQUEST` that passed the session checks, to be answered once with [`HostSession::respond`].
+#[derive(Debug)]
+pub struct HostRequest {
+    stream_id: u64,
+    /// The negotiated family index.
+    pub family: u16,
+    /// The host method, one of the caller's `host_methods`.
+    pub method: u16,
+    /// The family body.
+    pub body: Vec<u8>,
+}
+
+/// What [`HostSession::next_request`] read.
+#[derive(Debug)]
+pub enum Incoming {
+    /// Nothing arrived within the wait.
+    Idle,
+    /// A request for one of the caller's host methods.
+    Request(HostRequest),
+    /// A request for another method of a negotiated family; it was answered `ERR_UNSUPPORTED`.
+    Unsupported {
+        /// The family index.
+        family: u16,
+        /// The method asked for.
+        method: u16,
+    },
+}
+
 /// An open, negotiated session.
 #[derive(Debug)]
 pub struct HostSession {
     stream: UnixStream,
     /// For each offered family index: whether the host accepted it.
     accepted: Vec<bool>,
+    /// For each offered family index: its `(id, major)`.
+    offered: Vec<(String, u32)>,
+    /// For each offered family index: the minor version the provider offered.
+    minors: Vec<u32>,
     max_body: u32,
     next_stream: u64,
     next_request: u64,
@@ -410,6 +449,53 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
+/// The write half of [`DeadlineReader`]: a provider that stops reading fills the send buffer, and a blocking write
+/// would then outlive the dispatch deadline. Before each `write` the timeout is set to the time left; none left is
+/// `TimedOut`, and a full buffer at expiry is `WouldBlock`.
+struct DeadlineWriter<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl io::Write for DeadlineWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_write_timeout(Some(left))?;
+        (&*self.stream).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `write_frame` bounded by one absolute deadline for the whole frame; the stream's write timeout is cleared again
+/// afterwards, whatever the outcome.
+fn write_frame_until(
+    stream: &UnixStream,
+    frame_type: FrameType,
+    stream_id: u64,
+    body: &[u8],
+    until: Instant,
+) -> io::Result<()> {
+    let r = write_frame(
+        &mut DeadlineWriter { stream, until },
+        frame_type,
+        0,
+        stream_id,
+        body,
+    );
+    let _ = stream.set_write_timeout(None);
+    r
+}
+
+/// How long a best-effort `SESSION_ERROR` may wait for room in the send buffer: it is sent after a deadline or a
+/// refusal, so it has no budget of its own, and a provider that stopped reading must not hold the host.
+const SESSION_ERROR_WRITE_BOUND: Duration = Duration::from_millis(50);
+
 /// `read_frame` bounded by `within` from now, for the whole frame.
 fn read_frame_within(
     stream: &UnixStream,
@@ -445,7 +531,13 @@ fn send_session_error(stream: &mut UnixStream, status: &str, detail: &str) {
         extensions: Default::default(),
     }
     .encode_to_vec();
-    let _ = write_frame(stream, FrameType::SessionError, 0, 0, &body);
+    let _ = write_frame_until(
+        stream,
+        FrameType::SessionError,
+        0,
+        &body,
+        Instant::now() + SESSION_ERROR_WRITE_BOUND,
+    );
 }
 
 /// Refuses an expectation with no admitted release: an all-zero digest names no release, so no `HELLO` can be checked
@@ -666,9 +758,16 @@ impl HostSession {
         };
         write_frame(&mut stream, FrameType::HelloAck, 0, 0, &ack.encode_to_vec())
             .map_err(|e| unavailable(format!("HELLO_ACK: {e}")))?;
+        let minors = hello.families.iter().map(|f| f.minor).collect();
         Ok(HostSession {
             stream,
             accepted,
+            offered: hello
+                .families
+                .iter()
+                .map(|f| (f.id.clone(), f.major))
+                .collect(),
+            minors,
             max_body: frame::DEFAULT_MAX_BODY,
             next_stream: 1,
             next_request: 1,
@@ -778,6 +877,16 @@ impl HostSession {
             .unwrap_or(false)
     }
 
+    /// The minor version the provider offered for the family at this `HELLO` index, if the host accepted it. A
+    /// family's channel minor is the lower of this and the host's own.
+    pub fn offered_minor(&self, family: u16) -> Option<u32> {
+        let i = usize::from(family);
+        if !self.accepts(family) {
+            return None;
+        }
+        self.minors.get(i).copied()
+    }
+
     /// Sends one `DISPATCH`, carrying the correlation and trace of `ids` (built by [`DispatchIds::new`], so never
     /// all zeros), and waits for its `DISPATCH_RESULT` within `deadline`. A failure after the `DISPATCH` was written
     /// carries these `ids`, so `err.to_error()` reconciles by the identity that was sent.
@@ -827,11 +936,23 @@ impl HostSession {
         // unknown), carrying the ids this DISPATCH was sent with
         let sent = *ids;
         let interrupted = |detail: String| ChannelError::Interrupted { detail, ids: sent };
-        if let Err(e) = write_frame(&mut self.stream, FrameType::Dispatch, 0, stream_id, &header) {
+        // one deadline bounds the whole dispatch, the write as well as the read: a provider that stops reading must
+        // not hold the host past it once the send buffer is full
+        let until = Instant::now() + deadline.max(Duration::from_millis(1));
+        if let Err(e) =
+            write_frame_until(&self.stream, FrameType::Dispatch, stream_id, &header, until)
+        {
+            // a partial frame may be on the wire, so the session is closed and nothing more is written to it
             self.closed = true;
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                return Err(ChannelError::DeadlineExceeded { ids: sent });
+            }
             return Err(interrupted(format!("DISPATCH: {e}")));
         }
-        let (h, frame_body) = match read_frame_within(&self.stream, self.max_body, deadline) {
+        let (h, frame_body) = match read_frame_until(&self.stream, self.max_body, until) {
             Ok(x) => x,
             Err(ReadError::Io(e))
                 if matches!(
@@ -888,6 +1009,215 @@ impl HostSession {
         Ok(DispatchReply {
             status: r.status,
             body: r.body,
+        })
+    }
+
+    /// The `HELLO` index of the accepted family `(id, major)`, if the session negotiated it.
+    pub fn family_index(&self, id: &str, major: u32) -> Option<u16> {
+        self.offered
+            .iter()
+            .enumerate()
+            .find(|(i, (fid, m))| fid == id && *m == major && self.accepted.get(*i) == Some(&true))
+            .and_then(|(i, _)| u16::try_from(i).ok())
+    }
+
+    /// Sends `CONFIG_APPLY` (S4.22 S2b-2): `body`, the family's validated configuration, pinned to `generation` (at
+    /// least 1), on stream 0. There is no answer frame; the provider reports what it applied in its family's own bodies.
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`] on a closed session, a zero generation or a failed write (the session is then
+    /// closed); [`ChannelError::UnknownFamily`]; [`ChannelError::TooLarge`] over `max_body` (nothing sent).
+    pub fn config_apply(
+        &mut self,
+        family: u16,
+        generation: u64,
+        body: &[u8],
+    ) -> Result<(), ChannelError> {
+        if self.closed {
+            return Err(unavailable("session closed"));
+        }
+        if !self.accepts(family) {
+            return Err(ChannelError::UnknownFamily(format!(
+                "family {family} was not negotiated"
+            )));
+        }
+        // configuration crosses the channel only pinned to a generation, and generation 0 names none (SEAM-16 §3.19.5)
+        if generation == 0 {
+            return Err(unavailable("CONFIG_APPLY needs a generation of at least 1"));
+        }
+        let msg = ConfigApply {
+            family: u32::from(family),
+            generation,
+            body: body.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        if msg.len() > self.max_body as usize {
+            return Err(ChannelError::TooLarge(format!(
+                "CONFIG_APPLY of {} bytes is over max_body {}",
+                msg.len(),
+                self.max_body
+            )));
+        }
+        write_frame(&mut self.stream, FrameType::ConfigApply, 0, 0, &msg).map_err(|e| {
+            self.closed = true;
+            unavailable(format!("CONFIG_APPLY: {e}"))
+        })
+    }
+
+    /// Waits up to `wait` for the provider's next frame, which must be a `REQUEST` (S4.22 S2b-2; OD-EXT-29 (a)), and
+    /// reads it whole within `frame_within`. A `REQUEST` for a `(family, method)` in `host_methods` is handed back
+    /// for [`HostSession::respond`]; one for any other method of a negotiated family is answered `ERR_UNSUPPORTED`
+    /// here and reported as [`Incoming::Unsupported`]. Nothing arriving within `wait` is [`Incoming::Idle`].
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`], and the session is closed, when the provider closed or sent `SESSION_ERROR`,
+    /// a frame started but did not finish within `frame_within`, or anything but a valid `REQUEST` arrived (a
+    /// protocol violation, answered with `SESSION_ERROR`).
+    pub fn next_request(
+        &mut self,
+        wait: Duration,
+        frame_within: Duration,
+        host_methods: &[(u16, u16)],
+    ) -> Result<Incoming, ChannelError> {
+        if self.closed {
+            return Err(unavailable("session closed"));
+        }
+        self.stream
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+            .map_err(|e| unavailable(format!("read timeout: {e}")))?;
+        let mut first = [0u8; 1];
+        // wait for a frame's first byte without consuming it (the socket's receive timeout bounds the wait)
+        let peeked = rustix::net::recv(&self.stream, &mut first[..], rustix::net::RecvFlags::PEEK)
+            .map(|(n, _)| n)
+            .map_err(io::Error::from);
+        match peeked {
+            Ok(0) => {
+                self.closed = true;
+                return Err(unavailable("the provider closed the session"));
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(Incoming::Idle);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(Incoming::Idle),
+            Err(e) => {
+                self.closed = true;
+                return Err(unavailable(format!("session read failed: {e}")));
+            }
+        }
+        let (h, body) = match read_frame_within(&self.stream, self.max_body, frame_within) {
+            Ok(x) => x,
+            Err(e) => {
+                self.closed = true;
+                return Err(unavailable(format!("provider frame: {e:?}")));
+            }
+        };
+        if h.frame_type == FrameType::SessionError {
+            self.closed = true;
+            let e = SessionError::decode(body.as_slice()).unwrap_or_default();
+            return Err(unavailable(format!(
+                "provider ended the session: {} {}",
+                sanitize(&e.status, 64),
+                sanitize(&e.detail, 256)
+            )));
+        }
+        // provider-opened streams are even and never 0; BODY_FOLLOWS and the other flags are not in this subset
+        let is_request = h.frame_type == FrameType::Request
+            && h.stream_id != 0
+            && h.stream_id % 2 == 0
+            && h.flags == 0;
+        let req = if is_request {
+            Dispatch::decode(body.as_slice()).ok().filter(|d| {
+                d.body_total == d.body.len() as u64 && !proto::has_critical(&d.extensions)
+            })
+        } else {
+            None
+        };
+        let Some(d) = req else {
+            self.closed = true;
+            send_session_error(&mut self.stream, "protocol_violation", "unexpected frame");
+            return Err(unavailable(format!(
+                "unexpected {:?} on stream {} (flags {:#x})",
+                h.frame_type, h.stream_id, h.flags
+            )));
+        };
+        let family = u16::try_from(d.family).ok().filter(|f| self.accepts(*f));
+        let (Some(family), Ok(method)) = (family, u16::try_from(d.method)) else {
+            // an unknown family index is a protocol violation, never a silent drop (SEAM-16 §3.19.5)
+            self.closed = true;
+            send_session_error(
+                &mut self.stream,
+                "protocol_violation",
+                "REQUEST family or method",
+            );
+            return Err(unavailable(
+                "REQUEST for a family the session did not negotiate",
+            ));
+        };
+        let req = HostRequest {
+            stream_id: h.stream_id,
+            family,
+            method,
+            body: d.body,
+        };
+        // SEAM-16 INV-EXT-80: a provider calls only the host methods its family declares, on the session that negotiated
+        // it; anything else is answered ERR_UNSUPPORTED and never reaches a handler (OD-EXT-29 (a))
+        if !host_methods.contains(&(family, method)) {
+            self.respond(req, Err(STATUS_UNSUPPORTED))?;
+            return Ok(Incoming::Unsupported { family, method });
+        }
+        Ok(Incoming::Request(req))
+    }
+
+    /// Answers `req` with `RESPONSE` on its stream: the body on `Ok`, or the registered code name on `Err`. An answer
+    /// that does not fit `max_body` is sent as `ERR_LIMIT_EXCEEDED`, never truncated.
+    ///
+    /// # Errors
+    /// [`ChannelError::Unavailable`] on a closed session or a failed write (the session is then closed).
+    pub fn respond(
+        &mut self,
+        req: HostRequest,
+        result: Result<Vec<u8>, &str>,
+    ) -> Result<(), ChannelError> {
+        if self.closed {
+            return Err(unavailable("session closed"));
+        }
+        let (status, out) = match result {
+            Ok(b) => (String::new(), b),
+            Err(code) => (code.to_owned(), Vec::new()),
+        };
+        let mut msg = DispatchResult {
+            status,
+            body_total: out.len() as u64,
+            body: out,
+            extensions: Default::default(),
+        }
+        .encode_to_vec();
+        if msg.len() > self.max_body as usize {
+            msg = DispatchResult {
+                status: STATUS_LIMIT_EXCEEDED.to_owned(),
+                body_total: 0,
+                body: Vec::new(),
+                extensions: Default::default(),
+            }
+            .encode_to_vec();
+        }
+        write_frame(
+            &mut self.stream,
+            FrameType::Response,
+            0,
+            req.stream_id,
+            &msg,
+        )
+        .map_err(|e| {
+            self.closed = true;
+            unavailable(format!("RESPONSE: {e}"))
         })
     }
 
@@ -1160,23 +1490,7 @@ mod tests {
         echo: bool,
     ) -> (UnixStream, std::thread::JoinHandle<(FrameType, Vec<u8>)>) {
         let (host, mut prov) = UnixStream::pair().unwrap();
-        let hello = Hello {
-            release_digest: vec![5; 32],
-            families: families
-                .iter()
-                .map(|(id, major)| proto::FamilyOffer {
-                    id: (*id).to_owned(),
-                    major: *major,
-                    minor: 0,
-                })
-                .collect(),
-            service_identity_ref: String::new(),
-            abi_min: 1,
-            abi_max: 1,
-            features_required: 0,
-            features_optional: 0,
-            extensions: Default::default(),
-        };
+        let hello = hello_offering(families);
         let t = std::thread::spawn(move || {
             write_frame(&mut prov, FrameType::Hello, 0, 0, &hello.encode_to_vec()).unwrap();
             let (h, body) = read_frame(&mut prov, frame::HELLO_MAX).unwrap();
@@ -1202,6 +1516,27 @@ mod tests {
             (h.frame_type, body)
         });
         (host, t)
+    }
+
+    /// A `HELLO` offering `families` with digest `[5; 32]`.
+    fn hello_offering(families: &[(&str, u32)]) -> Hello {
+        Hello {
+            release_digest: vec![5; 32],
+            families: families
+                .iter()
+                .map(|(id, major)| proto::FamilyOffer {
+                    id: (*id).to_owned(),
+                    major: *major,
+                    minor: 0,
+                })
+                .collect(),
+            service_identity_ref: String::new(),
+            abi_min: 1,
+            abi_max: 1,
+            features_required: 0,
+            features_optional: 0,
+            extensions: Default::default(),
+        }
     }
 
     const MGMT: (&str, u32) = ("nv-stx.mgmt-handler.v1", 1);
@@ -1284,6 +1619,61 @@ mod tests {
         assert_eq!(r.status, "");
         assert_eq!(r.body, b"mgmt-echo");
         assert_eq!(t.join().unwrap().0, FrameType::HelloAck);
+    }
+
+    /// The write half of the dispatch deadline (the SEAM-20 owner's MED on #677): a provider that takes the
+    /// `HELLO_ACK` and then never reads leaves a `DISPATCH` larger than the host's send buffer blocked in `write`. The
+    /// dispatch still ends at its deadline as `DeadlineExceeded` with the ids it was sent with, and the session is
+    /// closed, never reused. The test's own bounded wait turns a regression into a failure, never a hung suite.
+    #[test]
+    fn a_dispatch_whose_provider_never_reads_meets_its_deadline() {
+        let (host, mut prov) = UnixStream::pair().unwrap();
+        // a small send buffer (the kernel raises it to its minimum), so the frame below cannot fit in it
+        rustix::net::sockopt::set_socket_send_buffer_size(&host, 4096).unwrap();
+        let hello = hello_offering(&[MGMT]);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let provider = std::thread::spawn(move || {
+            write_frame(&mut prov, FrameType::Hello, 0, 0, &hello.encode_to_vec()).unwrap();
+            let (h, _) = read_frame(&mut prov, frame::HELLO_MAX).unwrap();
+            assert_eq!(h.frame_type, FrameType::HelloAck);
+            // never reads again; the end stays open until the test is done (or its sender is dropped)
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        let mut s =
+            HostSession::handshake(host, &expect_families(&[MGMT]), Timeouts::default()).unwrap();
+        let sndbuf = rustix::net::sockopt::socket_send_buffer_size(&s.stream).unwrap();
+        // within max_body, and many times the send buffer
+        let body = vec![0xA5u8; 240 * 1024];
+        assert!(body.len() > 4 * sndbuf, "send buffer {sndbuf} bytes");
+        let deadline = Duration::from_millis(300);
+        let sent = ids(R);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let r = s.dispatch(0, 1, &body, deadline, &sent);
+            let _ = tx.send((r.map(|_| ()), start.elapsed(), s));
+        });
+        let (r, took, mut s) = rx
+            .recv_timeout(deadline + Duration::from_secs(5))
+            .expect("the dispatch was still blocked in its DISPATCH write long after its deadline");
+        let e = r.unwrap_err();
+        assert!(
+            matches!(&e, ChannelError::DeadlineExceeded { ids } if *ids == sent),
+            "{e:?}"
+        );
+        // it waited for room in the buffer until the deadline, and not much longer
+        assert!(
+            took >= deadline - Duration::from_millis(50)
+                && took < deadline + Duration::from_millis(500),
+            "the dispatch took {took:?}"
+        );
+        // a partial frame may be on the wire: the session is closed
+        assert!(matches!(
+            s.dispatch(0, 1, b"again", deadline, &sent),
+            Err(ChannelError::Unavailable(d)) if d.contains("session closed")
+        ));
+        release.send(()).unwrap();
+        provider.join().unwrap();
     }
 
     /// Provider text in a message is bounded and has no control or bidirectional-format characters.

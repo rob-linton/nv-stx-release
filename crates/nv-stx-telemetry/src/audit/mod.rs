@@ -17,6 +17,7 @@ pub mod batch;
 pub mod kinds;
 pub mod proto;
 pub mod reserve;
+pub mod s1;
 
 mod envelope;
 pub use envelope::{

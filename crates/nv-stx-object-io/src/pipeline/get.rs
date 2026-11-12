@@ -137,15 +137,56 @@ pub trait HeldRead {
     fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError>;
 }
 
-/// The admission checks of every GET, before any metadata read.
+/// S6.27 (the SEAM-04 owner's Q1 ruling, Option A, 12 November 2026): the kernel-issued READ scopes a GET reads its
+/// records under, one per allocation of the request's namespace on this node's pools, each minted by the host's own
+/// kernel scope path from the verified context and its allocation table (storage's `store_scope`). The engine never
+/// builds a scope, and a locator only selects among these. A record is read under the scope of its locator's
+/// allocation; a record on one of `local_pools` under an allocation no scope names is refused before any read with
+/// the concealed answer a missing allocation gets (`ERR_NOT_AVAILABLE`), and one on any other pool is another node's
+/// ([`GetError::NotLocal`], E4). One scope with no local pools is the single-scope GET of before S6.27.
+#[derive(Clone, Debug)]
+pub struct ReadScopes {
+    scopes: Vec<StoreScope>,
+    local_pools: Vec<[u8; 16]>,
+}
+
+impl ReadScopes {
+    /// The scopes (at least one) and the pools this node hosts; `None` for no scope.
+    pub fn new(scopes: Vec<StoreScope>, local_pools: Vec<[u8; 16]>) -> Option<Self> {
+        (!scopes.is_empty()).then_some(Self {
+            scopes,
+            local_pools,
+        })
+    }
+}
+
+impl From<StoreScope> for ReadScopes {
+    fn from(scope: StoreScope) -> Self {
+        Self {
+            scopes: vec![scope],
+            local_pools: Vec::new(),
+        }
+    }
+}
+
+/// The admission checks of every GET, before any metadata read: every scope is bound to the request for READ and
+/// carries no WRITE (SEAM-11 INV-TOP-12: a READ scope never doubles as a write grant).
 fn admit_and_bind(
     ctx: &RequestContext,
     req: &GetRequest,
-    store_scope: &StoreScope,
+    scopes: &ReadScopes,
 ) -> Result<(), GetError> {
     // SEAM-05 INV-IO-14: the request's bucket is the context's, so every key below is in its own namespace
     admit_get(ctx, req).map_err(|_| GetError::NotFound)?;
-    bind_store_scope(ctx, store_scope, StoreOps::READ).map_err(GetError::Scope)
+    for s in &scopes.scopes {
+        bind_store_scope(ctx, s, StoreOps::READ).map_err(GetError::Scope)?;
+        if s.ops.contains(StoreOps::WRITE) {
+            return Err(GetError::Scope(
+                NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why a GET refused something it was asked to read.
@@ -196,6 +237,10 @@ pub enum Integrity {
     WindowMismatch,
     /// The whole-object SHA-256 differs from the version's `payload_sha256`; the last chunk was withheld.
     PayloadDigest,
+    /// S4.12 slice 1: an erasure-coded record could not be served from its stripe: fewer than `k` usable members, a
+    /// rebuilt fragment that fails its recorded CRC32C, or a stripe of another tenant or namespace. No byte of the failed
+    /// window is released.
+    Stripe,
 }
 
 /// A GET's typed failure. [`GetError::into_error`] maps it to a registered code at the boundary (SEAM-20 INV-ERR-02).
@@ -211,6 +256,10 @@ pub enum GetError {
     Integrity(Integrity),
     /// The GET pool or the read path has no room (plan M2: a grant refusal fails the stream, it never waits).
     Backpressure,
+    /// E4 (multi-node bed): the version's records sit in another allocation than the request's store scope (another
+    /// node's pool), so this worker reads none of them. Found at planning, before any read or lease: SEAM-08
+    /// `SOURCE_MOVED` (refresh, then an alternate source for the same version).
+    NotLocal,
     /// The `StoreScope` handed in is not bound to the request's context (X5-b1 `bind_store_scope`).
     Scope(NvStxError),
     /// The GET's metadata snapshot outlived its bound: `MD_DEADLINE` (the request's deadline, or the snapshot's hold
@@ -268,6 +317,8 @@ fn boundary_code(e: &GetError) -> ErrorCode {
         // before the first byte; after it the failure is `Terminated` with this as its cause
         GetError::Integrity(_) => io::IO_INTEGRITY_FAILURE,
         GetError::Backpressure => err::ERR_RESERVE_EXHAUSTED,
+        // E4: not this worker's records; the transport status (SEAM-08 SOURCE_MOVED) is what the lb acts on
+        GetError::NotLocal => err::ERR_NOT_AVAILABLE,
         // before the first byte a snapshot bound is answered with its registered MD code as is
         GetError::Snapshot(e) => e.code(),
         GetError::Scope(e) | GetError::Metadata(e) | GetError::Store(e) => e.code(),
@@ -481,6 +532,46 @@ struct Window {
     /// (operator q44 R-E, read-into-slot) The relay slot this window is read into: the GET's slot-backed pool and the
     /// slot the lb granted for it. `None`: a lease from the read path's own pool.
     slot: Option<(HostPool, u32)>,
+    /// S4.12 slice 1: the erasure-coded stripe this window's record belongs to and its member index, when the engine
+    /// holds a parity coder; `None` reads as before.
+    #[cfg_attr(
+        not(feature = "ec-provisional"),
+        allow(dead_code, reason = "read only by the ec-provisional rebuild")
+    )]
+    ec: EcRef,
+    /// S4.12 slice 1: the record's pool is not open on this node, so the window is rebuilt from its stripe without a
+    /// read of its own (always `false` without a stripe).
+    #[cfg_attr(
+        not(feature = "ec-provisional"),
+        allow(dead_code, reason = "read only by the ec-provisional rebuild")
+    )]
+    degraded: bool,
+}
+
+/// S4.12 slice 1: a planned read's stripe and member index (cargo feature `ec-provisional`).
+#[cfg(feature = "ec-provisional")]
+type EcRef = Option<(Arc<ec::EcStripe>, usize)>;
+/// Without `ec-provisional` no read has a stripe.
+#[cfg(not(feature = "ec-provisional"))]
+type EcRef = Option<core::convert::Infallible>;
+
+/// S4.12 slice 1: the degraded read of an erasure-coded record (`ec-provisional`).
+#[cfg(feature = "ec-provisional")]
+#[path = "get_ec.rs"]
+mod ec;
+
+/// A window's read and verification, or (S4.12 slice 1) its record rebuilt from its stripe when that read fails or its
+/// pool is gone.
+async fn fetch_checked<S: EncodedStore>(
+    store: &S,
+    pool: &HostPool,
+    win: Window,
+) -> Result<Served, GetError> {
+    #[cfg(feature = "ec-provisional")]
+    if win.ec.is_some() {
+        return ec::fetch_or_rebuild(store, pool, win).await;
+    }
+    fetch(store, pool, win).await.and_then(verify_now)
 }
 
 /// A record read into a lease, not yet verified.
@@ -556,9 +647,9 @@ async fn fetch_verified<S: EncodedStore>(
 ) -> Result<Served, GetError> {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| h.block_on(fetch(store, pool, win)).and_then(verify_now))
+            tokio::task::block_in_place(|| h.block_on(fetch_checked(store, pool, win)))
         }
-        _ => fetch(store, pool, win).await.and_then(verify_now),
+        _ => fetch_checked(store, pool, win).await,
     }
 }
 
@@ -611,8 +702,7 @@ impl<S: EncodedStore> StoreInPlace<S> {
             // `Policy::Service`): `ERR_PANIC_CONTAINED`, never the caller's thread unwinding; its lease is dropped with
             // the unwound frame
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                h.block_on(fetch(&*self.store, &self.pool, win))
-                    .and_then(verify_now)
+                h.block_on(fetch_checked(&*self.store, &self.pool, win))
             }))
             .unwrap_or_else(|_| {
                 tracing::warn!(
@@ -632,6 +722,44 @@ fn in_place_runtime() -> bool {
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 
+/// (R-E read-into-slot; #1393 review M1) How long a window waits for the slot the lb granted it while a lease of an
+/// earlier GET on the same session still holds that slot.
+const STALE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Leases slot `index`, which the lb granted for `win`, to `win`'s request. A GET that ended early (an aborted stream)
+/// can leave a read in flight holding one of its slots after storage's terminal frame returned the slots to the lb, so
+/// the lb's grant for the next GET can name a slot whose old lease has not dropped yet. The ledger refuses that grant
+/// as out of turn (`TR_STALE_GENERATION`): the window then waits, for at most [`STALE_SLOT_WAIT`], for the old lease
+/// to drop, instead of failing the new GET with a 500. The old owner keeps the slot until then; the ledger never takes
+/// it from its owner (SEAM-09 INV-TR-31). Any other refusal, or a wait past the bound, is a protocol fault.
+fn grant_granted_slot(slots: &HostPool, index: u32, win: &Window) -> Result<HostLease, GetError> {
+    let started = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_micros(200);
+    loop {
+        match slots.grant_slot(index, &win.ctx, win.exec) {
+            Ok(lease) => return Ok(lease),
+            Err(e)
+                if e.code() == "TR_STALE_GENERATION"
+                    && started.elapsed() < STALE_SLOT_WAIT
+                    && win.live.load(Ordering::Acquire) =>
+            {
+                // `fetch` runs under `block_in_place` on the read path, where a short block is allowed
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    slot = index,
+                    code = e.code(),
+                    waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "get: the slot the lb granted cannot be leased"
+                );
+                return Err(GetError::Internal);
+            }
+        }
+    }
+}
+
 /// A lease granted from the window's own request context, filled by `read_record` under the window's own store scope.
 /// [`fetch_verified`] decides which thread runs it.
 async fn fetch<S: EncodedStore>(
@@ -649,9 +777,7 @@ async fn fetch<S: EncodedStore>(
     let mut lease = match &win.slot {
         // R-E read-into-slot: the lb granted this slot for this window; the ledger checks the slot may be leased to this
         // request (SEAM-09 INV-TR-05) and a refusal is a protocol fault, never backpressure
-        Some((slots, index)) => slots
-            .grant_slot(*index, &win.ctx, win.exec)
-            .map_err(|_| GetError::Internal)?,
+        Some((slots, index)) => grant_granted_slot(slots, *index, &win)?,
         None => pool
             .grant(&win.ctx, win.exec)
             .map_err(|_| GetError::Backpressure)?,
@@ -926,6 +1052,9 @@ pub struct GetEngine<M> {
     pool: HostPool,
     /// The read stage's work, for a one-window GET read on its own thread ([`ReadInPlace`]).
     in_place: Arc<dyn ReadInPlace>,
+    /// S4.12 slice 1: the parity coder the host injected ([`GetEngine::set_parity_coder`]); without one an
+    /// erasure-coded record is read as a plain one (healthy reads need no coder) and a lost one fails as before.
+    coder: std::sync::OnceLock<Arc<dyn super::ec::ParityCoder>>,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -994,6 +1123,8 @@ struct PlannedRead {
     len: u64,
     /// A piece of a whole record read in pieces (S6.9): the record's shared check, and this piece's index.
     whole: Option<(Arc<WholePieces>, usize)>,
+    /// S4.12 slice 1: the record's stripe and member index (see [`Window::ec`]).
+    ec: EcRef,
 }
 
 /// S6.9: the whole-record check of a record read in read-window pieces. Each piece is verified against its own table
@@ -1106,7 +1237,14 @@ impl<M: SnapshotSource> GetEngine<M> {
             path,
             pool: inline_pool,
             in_place,
+            coder: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.12 slice 1: injects the parity coder a degraded GET of an erasure-coded record rebuilds it with. Set once;
+    /// whether this call set it.
+    pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
+        self.coder.set(coder).is_ok()
     }
 
     /// The read path's stage meters (SEAM-18 §3.12.1).
@@ -1127,8 +1265,9 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// `ctx` was minted for this request and already admitted by the caller: the exec server verified the capability
     /// and the Dispatch (D9-1) before calling. In particular the context's bucket is the request's; this is
     /// `debug_assert!`ed, and the X5-a admission check inside enforces it in every build (a foreign bucket is the
-    /// concealed not-found). `store_scope` is the kernel-issued READ scope of the request's allocation, and `exec` the
-    /// execution generation every lease of this GET is granted under.
+    /// concealed not-found). `store_scope` is the kernel-issued READ scope of the request's allocation (S6.27: or its
+    /// [`ReadScopes`], one per pool holding the namespace's allocation), and `exec` the execution generation every
+    /// lease of this GET is granted under.
     ///
     /// # Errors
     /// [`GetError`]: nothing is read and no lease is granted for any of them.
@@ -1136,7 +1275,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        store_scope: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
     ) -> Result<GetSession, GetError> {
         self.get_with(ctx, req, store_scope, exec, WholeDigest::Verify)
@@ -1152,7 +1291,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        store_scope: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
         whole_digest: WholeDigest,
     ) -> Result<GetSession, GetError> {
@@ -1168,13 +1307,14 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        scopes: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
         whole_digest: WholeDigest,
     ) -> Result<GetSession, GetError> {
-        admit_and_bind(&ctx, req, &store_scope)?;
+        let scopes: ReadScopes = scopes.into();
+        admit_and_bind(&ctx, req, &scopes)?;
         let plan = self.plan(&ctx, req, whole_digest).await?;
-        self.open_session(ctx, store_scope, exec, plan)
+        self.open_session(ctx, scopes, exec, plan)
     }
 
     /// [`GetEngine::get_with`] reading at the timestamp of a snapshot the caller already holds from an earlier read of
@@ -1188,7 +1328,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         &self,
         ctx: Arc<RequestContext>,
         req: &GetRequest,
-        store_scope: StoreScope,
+        store_scope: impl Into<ReadScopes>,
         exec: ExecutionGeneration,
         whole_digest: WholeDigest,
         held: H,
@@ -1197,23 +1337,71 @@ impl<M: SnapshotSource> GetEngine<M> {
             ctx.bucket().is_some_and(|b| b.bucket == req.bucket),
             "GetEngine::get precondition: the caller admits the context for the request's bucket"
         );
-        admit_and_bind(&ctx, req, &store_scope)?;
+        let scopes: ReadScopes = store_scope.into();
+        admit_and_bind(&ctx, req, &scopes)?;
         let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
             .map_err(GetError::Metadata)?;
         // SEAM-03 INV-MD-62: the held snapshot is re-scoped under this request's own kernel-minted scope, so every
         // key below is built and checked under it, exactly as a fresh snapshot's would be
         let snap = held.scoped(&scope).map_err(md)?;
         let plan = self.plan_in(snap, &ctx, req, whole_digest).await?;
-        self.open_session(ctx, store_scope, exec, plan)
+        self.open_session(ctx, scopes, exec, plan)
     }
 
     fn open_session(
         &self,
         ctx: Arc<RequestContext>,
-        store_scope: StoreScope,
+        scopes: ReadScopes,
         exec: ExecutionGeneration,
         plan: Plan,
     ) -> Result<GetSession, GetError> {
+        // every read's scope, decided before any read or lease (S6.27, the SEAM-04 owner's Q1: the locator only selects
+        // among the kernel's scopes). E4 (multi-node bed): a version whose records sit in an allocation of another
+        // node's pool is not read here, so the lb routes the GET to the records' holder (SEAM-08 SOURCE_MOVED). A record
+        // on this node's pool under an allocation the request has no scope for is refused with the concealed answer.
+        let ReadScopes {
+            scopes,
+            local_pools,
+        } = scopes;
+        let scopes: Vec<Arc<StoreScope>> = scopes.into_iter().map(Arc::new).collect();
+        let mut chosen: Vec<Arc<StoreScope>> = Vec::with_capacity(plan.reads.len());
+        let mut degraded: Vec<bool> = Vec::with_capacity(plan.reads.len());
+        for r in &plan.reads {
+            let loc = &r.req.locator;
+            match scopes
+                .iter()
+                .find(|s| *s.allocation.as_bytes() == loc.allocation_id)
+            {
+                Some(s) => {
+                    chosen.push(Arc::clone(s));
+                    degraded.push(false);
+                }
+                None if local_pools.contains(&loc.pool_id) => {
+                    return Err(GetError::Scope(
+                        NvStxError::builder(err::ERR_NOT_AVAILABLE).build(),
+                    ));
+                }
+                // S4.12 slice 1: an erasure-coded record whose pool is not open here is rebuilt from its stripe (its
+                // window reads nothing under this placeholder scope); `ec::bind_stripes` refuses the GET below, before
+                // any byte, when the stripe cannot rebuild it
+                #[cfg(feature = "ec-provisional")]
+                None if r.ec.is_some() => {
+                    chosen.push(Arc::clone(scopes.first().ok_or(GetError::Internal)?));
+                    degraded.push(true);
+                }
+                None => return Err(GetError::NotLocal),
+            }
+        }
+        // S4.12 slice 1: every stripe's members under this GET's own scopes, and the beyond-m refusal before any byte
+        #[cfg(feature = "ec-provisional")]
+        ec::bind_stripes(
+            &ctx,
+            &scopes,
+            &local_pools,
+            &plan.reads,
+            &degraded,
+            &plan.meta.generation,
+        )?;
         let mut session = GetSession {
             meta: plan.meta,
             head: plan.head,
@@ -1266,13 +1454,14 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.ended = true;
             return Ok(session);
         }
-        let store_scope = Arc::new(store_scope);
         session.windows = plan
             .reads
             .into_iter()
-            .map(|p| Window {
+            .zip(chosen)
+            .zip(degraded)
+            .map(|((p, store_scope), degraded)| Window {
                 ctx: Arc::clone(&ctx),
-                store_scope: Arc::clone(&store_scope),
+                store_scope,
                 exec,
                 generation: plan.meta.generation,
                 req: p.req,
@@ -1282,6 +1471,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                 live: Arc::clone(&session.live),
                 whole: p.whole,
                 slot: None,
+                ec: p.ec,
+                degraded,
             })
             .collect();
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
@@ -1694,14 +1885,30 @@ impl<M: SnapshotSource> GetEngine<M> {
         if entries.len() != touched.len() {
             return Err(GetError::Internal);
         }
+        #[cfg(feature = "ec-provisional")]
+        let mut stripes = ec::StripeCache::default();
         for ((leaf, a, b, record), entry) in touched.into_iter().zip(entries) {
             let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
             let entry = entry
                 .ok_or(GetError::Integrity(Integrity::DirectoryMissing))
                 .map_err(at_leaf)?
                 .record;
+            #[cfg(feature = "ec-provisional")]
+            let first = reads.len();
             self.plan_record(leaf, record, &entry, a, b, reads)
                 .map_err(at_leaf)?;
+            // S4.12 slice 1: with a parity coder, the record's reads carry its stripe (read in this same snapshot)
+            #[cfg(feature = "ec-provisional")]
+            if let (Some(coder), Some(sref)) = (self.coder.get(), entry.stripe.as_ref())
+                && let Some((stripe, index)) = stripes
+                    .stripe_of(snap, req, coder, sref, &entry)
+                    .await
+                    .map_err(at_leaf)?
+            {
+                for r in reads.iter_mut().skip(first) {
+                    r.ec = Some((Arc::clone(&stripe), index));
+                }
+            }
         }
         Ok(())
     }
@@ -1760,6 +1967,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     start,
                     len,
                     whole: None,
+                    ec: None,
                 });
                 return Ok(());
             }
@@ -1781,6 +1989,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     start: s,
                     len: n,
                     whole: Some((Arc::clone(&pieces), i)),
+                    ec: None,
                 });
                 s = s.checked_add(n).ok_or(GetError::Internal)?;
             }
@@ -1808,6 +2017,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 start: piece.start,
                 len: piece.len,
                 whole: None,
+                ec: None,
             });
             s = next;
         }

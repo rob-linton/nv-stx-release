@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use super::cache_evict::CacheEviction;
 use super::groups::{self, DeviceGroup};
+use super::import_op::{self, ImportOperation};
 use super::sources::{self, PackageSource};
 use super::{
     REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT,
     REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_RUN, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
-    REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_OS_ACTION, REC_PACKAGE_CACHE,
-    REC_PACKAGE_SOURCE, REC_REGISTERED_DEVICE,
+    REC_DEVICE_GROUP, REC_DEVICE_ROLLOUT, REC_ENROLLMENT_GRANT, REC_IMPORT_OPERATION,
+    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_PACKAGE_SOURCE, REC_PROFILE_DEPLOYMENT,
+    REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -165,6 +167,20 @@ pub(crate) struct RegisteredDevice {
     /// `desired_state_revision_seen`). Absent while no HELLO carried it, and left out of the JSON while absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) desired_state_revision_seen: Option<u64>,
+    /// The roles the card's last admitted HELLO reported (key 20.3), the SEAM-11 `DeploymentRole` text forms it named
+    /// that this console knows, deduplicated, in code order (WP-D3-29 t6b; SEAM-23 owner rulings RE-1, RE-5, RE-6 of
+    /// 10 November 2026). Display and selection only, never authority (§3.7 DeviceObserved). Written when an accepted
+    /// HELLO changes it; left out of the JSON while empty, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) observed_roles: Vec<String>,
+    /// HELLO key 20.4 as last reported: whether the card has a role-assignment source (so that `observed_roles` is its
+    /// assignment). Deployment-job role eligibility keys off this field only (RE-3). Left out of the JSON while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) role_assignment: bool,
+    /// When the console last stored a change of `observed_roles` or `role_assignment`, Unix milliseconds. Absent while
+    /// no HELLO reported a role fact, and left out of the JSON while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) roles_as_of_unix_ms: Option<u64>,
 }
 
 /// What became of a desired-state receipt (WP-D1-01 T5).
@@ -634,6 +650,10 @@ pub(crate) enum Rec {
     InterimAudit(AuditRecord),
     /// A package source (`0xC012`, [`sources`]).
     Source(PackageSource),
+    /// A package import operation (`0xC015`, [`import_op`]).
+    ImportOp(ImportOperation),
+    /// A profile deployment (`0xC01A`).
+    Profile(ProfileDeployment),
 }
 
 /// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
@@ -720,6 +740,8 @@ impl Rec {
             // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
             Self::Audit(_) | Self::C1(_) => None,
             Self::Source(x) => Some((REC_PACKAGE_SOURCE, serde_json::to_vec(x).ok()?)),
+            Self::ImportOp(x) => Some((REC_IMPORT_OPERATION, serde_json::to_vec(x).ok()?)),
+            Self::Profile(x) => Some((REC_PROFILE_DEPLOYMENT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -753,6 +775,12 @@ impl Rec {
             REC_DEVICE_ROLLOUT => serde_json::from_slice(payload).ok().map(Self::Rollout),
             REC_CACHE_EVICTED => CacheEviction::decode(payload).map(Self::CacheEvicted),
             REC_PACKAGE_SOURCE => serde_json::from_slice(payload).ok().map(Self::Source),
+            // a record whose state and outcome disagree is damage, never an import to show
+            REC_IMPORT_OPERATION => serde_json::from_slice::<ImportOperation>(payload)
+                .ok()
+                .filter(ImportOperation::valid)
+                .map(Self::ImportOp),
+            REC_PROFILE_DEPLOYMENT => serde_json::from_slice(payload).ok().map(Self::Profile),
             _ => None,
         }
     }
@@ -821,14 +849,32 @@ pub(crate) struct DeploymentJob {
     pub(crate) artifact: String,
     /// SEAM-19 `artifact_kind` of the cache entry at create (empty when the digest was not cached).
     pub(crate) artifact_kind: String,
-    /// `stage`, or `core_upgrade` (WP-D1-02 task 6: SEAM-23 §3.19 `JobAction::CoreUpgrade`).
+    /// `stage`, `core_upgrade` (WP-D1-02 task 6: SEAM-23 §3.19 `JobAction::CoreUpgrade`), or `install`, `update`,
+    /// `set_state` (task 5: `JobAction::Install`, `Update`, `SetState`).
     pub(crate) action: String,
     /// `core_upgrade` only: whether the plan requires a drain (`JobAction::CoreUpgrade { drain }`); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) drain: Option<bool>,
+    /// `install` and `update` (WP-D1-02 task 5): the hosted provider instance the card's `InstallationCreate` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_instance: Option<String>,
+    /// `install` and `update`: the installation generation `n` the card must hold now (`0` for an install, `≥ 1` for an
+    /// update); the card's activation writes `n + 1`, which is the job's `desired_generation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_generation: Option<u64>,
+    /// `set_state`: the card's installation, `in_…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installation_id: Option<String>,
+    /// `set_state`: `enabled` or `disabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired_state: Option<String>,
+    /// `set_state`: the installation revision the change is pinned to (the card's `If-Match`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_revision: Option<String>,
     /// The frozen targets, `nd_…` (exactly one in this slice).
     pub(crate) targets: Vec<String>,
-    /// The desired generation written for each target (§3.18.1; 1 until desired-state receipts exist).
+    /// The desired generation written for each target (§3.18.1; 1 until desired-state receipts exist). An `install` or
+    /// `update` job's is the installation generation the card's activation writes, `expected_generation + 1`.
     pub(crate) desired_generation: u64,
     /// §3.18.4: `created` | `running` | `completed` | `failed`.
     pub(crate) state: String,
@@ -842,6 +888,53 @@ pub(crate) struct DeploymentJob {
     /// administrator with the same body answers this job; another body is `ERR_IDEMPOTENCY_KEY_REUSED`.
     pub(crate) idempotency_key: String,
     pub(crate) request_sha256: String,
+    /// The resolved targets the create excluded, each with its reason, in resolution order (SEAM-23 §3.18.1 "Target
+    /// resolution at create", INV-CON-45; WP-D3-29 task 6). Frozen at create; left out of the JSON while empty, so a
+    /// record written before the field decodes and re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) excluded: Vec<ExcludedTarget>,
+    /// The offline-safety verdict recorded at create (SEAM-23 §3.18.3, INV-CON-27): `not_applicable` for a job whose
+    /// action affects active roles (`core_upgrade`) on a console with no cluster association; absent for `stage` and
+    /// for records written before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) offline_safety: Option<String>,
+    /// The eligible targets whose role eligibility the create could not check, each with its reason
+    /// (`roles_unreported`: the card never reported a role-assignment source), in resolution order (WP-D3-29 t6b;
+    /// SEAM-23 owner ruling RE-3, RE-7). Frozen at create; a card is never both here and in `excluded`. Not
+    /// `warnings` (§3.18.1 reserves that for the plugin-change warning). Left out of the JSON while empty, so a record
+    /// written before the field decodes and re-encodes to the same bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) target_warnings: Vec<TargetWarning>,
+    /// How many resolved targets the create excluded, written only when that is more than `excluded` lists (the list
+    /// keeps the first `MAX_LISTED_TARGETS` in resolution order, so the record stays inside one journal frame); 0,
+    /// and left out, while the list is complete.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) excluded_total: u64,
+    /// The same for `target_warnings`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) target_warnings_total: u64,
+}
+
+/// One eligible target a deployment job could not check for role eligibility at create, and why (RE-3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TargetWarning {
+    /// `nd_…`.
+    pub(crate) device: String,
+    /// `roles_unreported`.
+    pub(crate) reason: String,
+}
+
+/// One resolved target a deployment job excluded at create, and why (SEAM-23 INV-CON-45: listed, never dropped).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExcludedTarget {
+    /// `nd_…`.
+    pub(crate) device: String,
+    /// `target_ineligible` (not registered, removed or revoked) | `action_not_delegated` (the artifact kind's channel
+    /// group is not delegated) | `role_ineligible` (the card reported a role-assignment source and none of its roles
+    /// may execute the artifact's kind, WP-D3-29 t6b RE-3).
+    pub(crate) reason: String,
 }
 
 /// One card's rollout in a job (SEAM-23 §3.18.2; `0xC00F`).
@@ -891,6 +984,68 @@ pub(crate) struct DeviceRollout {
     /// Unix milliseconds; `core_upgrade.reconnect_timeout_s` runs from here. Cleared by a reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) disconnected_unix_ms: Option<u64>,
+    /// `install`, `update`, `set_state` (WP-D1-02 task 5): the card's installation, `in_…`, once its answer named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) installation_id: Option<String>,
+    /// `install`, `update`, `set_state`: the card's `plugin_installation` operation, `op_…`, read for the outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operation_id: Option<String>,
+    /// `install`, `update`: the installation generation the card reported active (`n + 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_generation: Option<u64>,
+    /// The warning codes the card's installation answer carried (SEAM-23 INV-CON-50: copied, never acknowledged).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) warnings: Vec<String>,
+}
+
+/// A profile deployment (`0xC01A`; WP-D1-02 task 8, DEV-1 task 8): one card's pinned set of provider digests, ordered
+/// dependencies first, installed one `install` job (`0xC00E`) at a time. Nothing is auto-installed: every dependency is
+/// a member of the set. Created by one administrator under one `Idempotency-Key`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProfileDeployment {
+    /// `dj_…`, minted for the profile (never a job's ID).
+    pub(crate) id: String,
+    /// The card, `nd_…`.
+    pub(crate) device: String,
+    /// The members in install order (dependencies first; ties keep the request order).
+    pub(crate) steps: Vec<ProfileStep>,
+    /// `running` | `completed` | `failed`.
+    pub(crate) state: String,
+    /// The step that failed and its job's code, in `failed` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) failed: Option<ProfileFailure>,
+    /// The creating administrator, `pr_…` (each step's job is created in its name, its rights re-checked then).
+    pub(crate) created_by: String,
+    /// Unix milliseconds.
+    pub(crate) created_unix_ms: u64,
+    pub(crate) updated_unix_ms: u64,
+    /// Bumped on every write.
+    pub(crate) revision: u64,
+    /// The create's `Idempotency-Key` and the SHA-256 of its body (lowercase hex), as a job's.
+    pub(crate) idempotency_key: String,
+    pub(crate) request_sha256: String,
+}
+
+/// One member of a profile deployment and its install job once created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProfileStep {
+    /// `sha256:<hex>`, the pinned `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// The hosted provider instance the step's `InstallationCreate` names.
+    pub(crate) target_instance: String,
+    /// The step's install job, `dj_…`; absent until the step starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) job: Option<String>,
+}
+
+/// Why a profile deployment failed: the step's artifact and its job's (or its job create's) registered code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProfileFailure {
+    pub(crate) artifact: String,
+    pub(crate) code: String,
 }
 
 /// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
@@ -957,6 +1112,10 @@ pub(crate) struct Enrollment {
     pub(crate) refusal_ceiling_reached: bool,
     /// The package sources, tombstones included ([`sources`]).
     pub(crate) package_sources: Vec<PackageSource>,
+    /// The live import operations, at most 64 ([`import_op`]).
+    pub(crate) import_operations: Vec<ImportOperation>,
+    /// The profile deployments, in creation order.
+    pub(crate) profiles: Vec<ProfileDeployment>,
 }
 
 impl Enrollment {
@@ -1107,6 +1266,14 @@ impl Enrollment {
             }
             Rec::CacheEvicted(x) => x.apply(&mut self.cache),
             Rec::Source(x) => sources::apply(&mut self.package_sources, x),
+            Rec::ImportOp(x) => import_op::apply(&mut self.import_operations, x),
+            Rec::Profile(x) => {
+                if let Some(slot) = self.profiles.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.profiles.push(x);
+                }
+            }
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

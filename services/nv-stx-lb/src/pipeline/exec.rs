@@ -123,7 +123,7 @@ impl ExecSlot {
             let wake = until.map_or(window, |u| u.min(window));
             if let Ok(guard) = tokio::time::timeout_at(wake, &mut lock).await {
                 return Ok(Slot {
-                    _guard: guard,
+                    guard: std::sync::Arc::new(guard),
                     progress: std::sync::Arc::clone(&self.progress),
                 });
             }
@@ -158,9 +158,18 @@ pub(crate) struct PutMetadata {
     user_metadata: Vec<px::UserMetadataEntry>,
     /// S4.6, `PutTarget` field 7: the tag set, ascending by key; empty for none (zero wire bytes).
     tags: Vec<px::Tag>,
+    /// S4.6 slice 3, `PutTarget` field 8: the holder's writer-lock token (210 bytes) the capability's io names; empty
+    /// for none (zero wire bytes).
+    lock_token: Vec<u8>,
 }
 
 impl PutMetadata {
+    /// S4.6 slice 3: the writer-lock token a whole PutObject presents, after `check_plaintext` (`None`: none).
+    pub(crate) fn with_lock_token(mut self, token: Option<Zeroizing<Vec<u8>>>) -> PutMetadata {
+        self.lock_token = token.map(|t| t.to_vec()).unwrap_or_default();
+        self
+    }
+
     /// S4.6: the PutObject's `x-amz-tagging` set, as CP-021's `tagging::put_tagging` parsed, bounded and sorted it.
     pub(crate) fn with_tags(mut self, tags: Vec<(Vec<u8>, Vec<u8>)>) -> PutMetadata {
         self.tags = tags
@@ -197,6 +206,7 @@ impl PutMetadata {
                 .unwrap_or_default(),
             user_metadata,
             tags: Vec::new(),
+            lock_token: Vec::new(),
         }
     }
 
@@ -228,6 +238,8 @@ impl PutMetadata {
                     value: t.value.clone(),
                 })
                 .collect(),
+            // a COPY's destination write presents no lock token (owed; CP-021 refuses one on a COPY)
+            lock_token: Vec::new(),
         }
     }
 }
@@ -235,13 +247,44 @@ impl PutMetadata {
 /// A session's exec slot, held by one operation until it drops. Each step the operation makes, and its release, is
 /// progress for the relays waiting behind it ([`ExecSlot::take`]).
 pub(crate) struct Slot {
-    _guard: OwnedMutexGuard<()>,
+    /// The session's slot, shared with the operation's stream ([`Slot::link`]): it is released when both have gone.
+    guard: std::sync::Arc<OwnedMutexGuard<()>>,
     progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Slot {
     /// One step of the holder (a frame received, a window queued).
     fn step(&self) {
+        self.progress
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A hold on this slot for the operation's stream ([`Owned`]): an operation that ends before storage has ended
+    /// its stream keeps the session's slot through that stream's drain, bounded by [`BODY_IDLE`].
+    fn link(&self) -> SlotLink {
+        SlotLink {
+            _guard: std::sync::Arc::clone(&self.guard),
+            progress: std::sync::Arc::clone(&self.progress),
+            drain_idle: BODY_IDLE,
+        }
+    }
+}
+
+/// The session's exec slot as an operation's stream holds it ([`Slot::link`]). Storage serves one exec per session and
+/// refuses any other request while a stream is open (`DeclinedOverload`, a client 503), so a stream the operation gave
+/// up on keeps the slot until storage has ended it (S6.29 rt=4: an aborted GET's slot went at once, and the next
+/// relays' Dispatches were refused in bursts of up to 172 on one session).
+pub(crate) struct SlotLink {
+    _guard: std::sync::Arc<OwnedMutexGuard<()>>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// How long the drain waits for storage's next frame before it retires the session ([`BODY_IDLE`]; shorter in
+    /// tests).
+    drain_idle: Duration,
+}
+
+impl Drop for SlotLink {
+    fn drop(&mut self) {
+        // the slot's release (when this was its last hold) is progress for the relays waiting on it
         self.progress
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -523,6 +566,10 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     }
 }
 
+/// The rule of a GET whose client ended its connection during the body ([`client_gone`]): a client abort, not a server
+/// fault (`relay`'s stopped-after-head log line).
+pub(crate) const CLIENT_GONE: &str = "the client's connection ended during the GET's body";
+
 /// The client stopped taking the body: a stall past [`BODY_IDLE`] (#794 review LOW-1: logged as the deadline it is),
 /// or the connection gone.
 fn client_gone(e: std::io::Error) -> ExecFail {
@@ -532,10 +579,7 @@ fn client_gone(e: std::io::Error) -> ExecFail {
             "the client took no GET body bytes within the idle bound",
         )
     } else {
-        fail(
-            err::ERR_TRANSPORT_LOST,
-            "the client's connection ended during the GET's body",
-        )
+        fail(err::ERR_TRANSPORT_LOST, CLIENT_GONE)
     }
 }
 
@@ -593,11 +637,15 @@ impl core::fmt::Debug for ExecClient {
 pub(crate) struct ExecPool<T = ExecClient> {
     members: std::sync::Arc<[Member<T>]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// E4b: how many storage targets (nodes) the members are spread over; 1 on a single-node bed.
+    targets: usize,
 }
 
 /// One place in the pool: its current session, the relays in flight on that place, and whether its session is lost
 /// (set by `main` when the session ends after READY, cleared when [`ExecPool::replace`] fills the place again).
 struct Member<T> {
+    /// E4b: the storage target (configured socket) this place's sessions dial; re-established on the same one.
+    target: usize,
     now: std::sync::RwLock<std::sync::Arc<T>>,
     load: std::sync::atomic::AtomicUsize,
     lost: std::sync::atomic::AtomicBool,
@@ -619,6 +667,7 @@ impl<T> Clone for ExecPool<T> {
         ExecPool {
             members: std::sync::Arc::clone(&self.members),
             next: std::sync::Arc::clone(&self.next),
+            targets: self.targets,
         }
     }
 }
@@ -652,22 +701,40 @@ impl<T> Drop for Picked<'_, T> {
 }
 
 impl<T> ExecPool<T> {
-    /// The pool over `members`; `None` when there is none.
+    /// The pool over `members`, all on one storage target; `None` when there is none.
+    #[cfg(test)]
     pub(crate) fn new(members: Vec<T>) -> Option<Self> {
+        Self::with_targets(members.into_iter().map(|m| (0, m)).collect())
+    }
+
+    /// E4b: the pool over `members`, each tagged with the storage target it dials; `None` when there is none.
+    pub(crate) fn with_targets(members: Vec<(usize, T)>) -> Option<Self> {
         if members.is_empty() {
             return None;
         }
+        let targets = members
+            .iter()
+            .map(|(t, _)| *t)
+            .max()
+            .map_or(1, |t| t.saturating_add(1));
         Some(ExecPool {
             members: members
                 .into_iter()
-                .map(|m| Member {
+                .map(|(target, m)| Member {
+                    target,
                     now: std::sync::RwLock::new(std::sync::Arc::new(m)),
                     load: std::sync::atomic::AtomicUsize::new(0),
                     lost: std::sync::atomic::AtomicBool::new(false),
                 })
                 .collect(),
             next: std::sync::Arc::default(),
+            targets,
         })
+    }
+
+    /// E4b: how many storage targets the pool spans (1 on a single-node bed, where nothing routes by holder).
+    pub(crate) fn targets(&self) -> usize {
+        self.targets
     }
 
     /// Puts `m` in place `i` (a re-established session in a lost one's place); relays already holding the old member
@@ -715,30 +782,75 @@ impl<T> ExecPool<T> {
     /// the live sessions, never a 503 from the lost one); only when every place is lost is one picked, and its relay
     /// fails (the 503 a request then deserves).
     pub(crate) fn pick(&self) -> Picked<'_, T> {
+        loop {
+            if let Some(p) = self.pick_among(|_| true) {
+                return p;
+            }
+        }
+    }
+
+    /// E4b: [`ExecPool::pick`] among the places of storage target `t` only (multipart on a multi-target pool stays on
+    /// target 0 until the upload names its node, E4b-2); `None` when the pool has no place on `t`.
+    pub(crate) fn pick_target(&self, t: usize) -> Option<Picked<'_, T>> {
+        self.pick_among(|m| m.target == t)
+    }
+
+    /// E4b: [`ExecPool::pick`] among the places whose current session satisfies `f`; `None` when no place does.
+    pub(crate) fn pick_where(&self, f: impl Fn(&T) -> bool) -> Option<Picked<'_, T>> {
+        self.pick_among(|m| f(&m.current()))
+    }
+
+    /// E4b: the session a resolved read runs on. No holder named (a plan with no candidate: SEAM-03 §3.16 lets the lb
+    /// take any eligible worker): the least-loaded of all. A named holder: its least-loaded place (`is` matches a
+    /// member to it), `None` when no place is it (the caller's 503, never another node's read).
+    pub(crate) fn pick_for_holder<W>(
+        &self,
+        holder: Option<W>,
+        is: impl Fn(&T, &W) -> bool,
+    ) -> Option<Picked<'_, T>> {
+        match holder {
+            None => Some(self.pick()),
+            Some(w) => self.pick_where(|m| is(m, &w)),
+        }
+    }
+
+    /// E4b: where a multipart step writes on a multi-target pool: target 0 (sticky until E4b-2 records the upload's
+    /// node); `None` on a single-target pool (the caller keeps the session it has).
+    pub(crate) fn pick_upload_writer(&self) -> Option<Picked<'_, T>> {
+        (self.targets > 1).then(|| self.pick_target(0).unwrap_or_else(|| self.pick()))
+    }
+
+    /// The least-loaded eligible place (lost ones passed over while an eligible one is live), claimed; `None` when no
+    /// place is eligible.
+    fn pick_among(&self, eligible: impl Fn(&Member<T>) -> bool) -> Option<Picked<'_, T>> {
         use std::sync::atomic::Ordering;
         let n = self.members.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         loop {
-            let any_live = self.members.iter().any(|m| !m.lost.load(Ordering::Acquire));
-            let mut best = start;
+            let ok: Vec<bool> = self.members.iter().map(&eligible).collect();
+            let any_live = self
+                .members
+                .iter()
+                .zip(&ok)
+                .any(|(m, ok)| *ok && !m.lost.load(Ordering::Acquire));
+            let mut best = None;
             let mut best_load = usize::MAX;
             for k in 0..n {
                 let i = (start + k) % n;
-                let l = self.members.get(i).map_or(usize::MAX, |m| {
-                    if any_live && m.lost.load(Ordering::Acquire) {
-                        usize::MAX
-                    } else {
-                        m.load.load(Ordering::Acquire)
-                    }
-                });
-                if l < best_load {
-                    best = i;
+                let (Some(m), Some(true)) = (self.members.get(i), ok.get(i)) else {
+                    continue;
+                };
+                let l = if any_live && m.lost.load(Ordering::Acquire) {
+                    usize::MAX
+                } else {
+                    m.load.load(Ordering::Acquire)
+                };
+                if best.is_none() || l < best_load {
+                    best = Some(i);
                     best_load = l;
                 }
             }
-            let Some(member) = self.members.get(best) else {
-                continue;
-            };
+            let member = self.members.get(best?)?;
             let load = &member.load;
             // claimed only if no other relay took it since it was read; otherwise look again
             if load
@@ -752,12 +864,23 @@ impl<T> ExecPool<T> {
             {
                 // Quiet placement (SEAM-19 §3.10): one relay in flight more (a no-op when it is off)
                 nv_stx_runtime::placement::enter();
-                return Picked {
+                return Some(Picked {
                     member: member.current(),
                     load,
-                };
+                });
             }
         }
+    }
+}
+
+impl ExecPool<ExecClient> {
+    /// E4b: [`ExecPool::pick_for_holder`] by the admitted storage instance, the holder a C2 `ResolveRead` named (`None`:
+    /// no candidate, any session); `None` back when no session of the pool is that instance (the caller's 503).
+    pub(crate) fn pick_holder(
+        &self,
+        worker: Option<nv_stx_types::topology::InstanceRef>,
+    ) -> Option<Picked<'_, ExecClient>> {
+        self.pick_for_holder(worker, |c, w| c.peer.storage.instance == *w)
     }
 }
 
@@ -774,6 +897,11 @@ impl ExecClient {
     /// The session's exec facts (the capability holder, the keys).
     pub(crate) fn peer(&self) -> &ExecPeer {
         &self.peer
+    }
+
+    /// (S4.6 slice 3c) The session negotiated `f` (SEAM-08 §3.6: both peers offered it).
+    pub(crate) fn negotiated(&self, f: nv_stx_rpc::features::Feature) -> bool {
+        self.session.features().contains(f)
     }
 
     /// Takes the session's one exec slot as `wait` says ([`SlotWait`]) and returns it with the header the operation
@@ -1072,6 +1200,8 @@ impl ExecClient {
             content_type: metadata.content_type,
             user_metadata: metadata.user_metadata,
             tags: metadata.tags,
+            // S4.6 slice 3: the token the capability's io fingerprint names; storage compares the two before opening it
+            lock_token: metadata.lock_token,
         });
         self.begin_stream(
             h,
@@ -1142,7 +1272,7 @@ impl ExecClient {
         let timer = crate::spans::Timer::start();
         let dispatched = self.dispatch(h, parts, target, grant, false, early).await;
         timer.end("exec.dispatch", dispatched.is_ok());
-        let stream = Owned(dispatched?, None);
+        let stream = Owned(dispatched?, None, Some(held.slot.link()));
         let until = until(h.deadline);
         let scope = h.scope.clone();
         let mut put = PutStream {
@@ -1289,6 +1419,8 @@ impl ExecClient {
             dispatched?,
             // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
             slots,
+            // and so does its hold on the session's exec slot
+            Some(held.slot.link()),
         );
         // relay slots whose window went to the client, not yet granted again
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
@@ -1586,6 +1718,31 @@ impl ExecClient {
         }
     }
 
+    /// (S4.7) One identity-mapping operation (`target.op`): a unary `Dispatch` with the `IdentityMapping` target whose
+    /// only answer is `Completed` with `IdentityMappingDone`. Never replayed (a session lost after `Dispatched` is
+    /// outcome-unknown), as a principal create.
+    pub(crate) async fn identity_mapping(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::IdentityMappingTarget,
+    ) -> Result<px::IdentityMappingDone, ExecFail> {
+        let op = Operation::identity_mapping(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::IdentityMapping(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::IdentityMapping(done) => Ok(done),
+            _ => Err(internal("an identity-mapping Completed outside its shape")),
+        }
+    }
+
     /// One CreateBucket (bucket ops PR2b): reserve a Write grant, then a unary `Dispatch` with the `Bucket` target
     /// whose only answer is `Completed` with `BucketDone`. Never replayed: a lost session or a deadline is a retryable
     /// refusal, and a client retry of a create that had committed answers 409 BucketAlreadyOwnedByYou.
@@ -1611,6 +1768,7 @@ impl ExecClient {
             )
             .await?,
             None,
+            Some(held.slot.link()),
         );
         match recv_until(&mut stream, until).await? {
             Inbound::Response { body, .. } => {
@@ -1632,15 +1790,17 @@ impl ExecClient {
 
     /// One key DELETE of `target.generation`, the current version the lb resolved (XO ruling R2): reserve, then a
     /// unary `Dispatch` whose only answer is `Completed`. The pilot never replays it: a lost session or a deadline is a
-    /// retryable refusal, and the client's retry resolves again.
+    /// retryable refusal, and the client's retry resolves again. `Some` is the delete marker's version (S4.6 slice 2),
+    /// which the machine checked is SEAM-02 text.
     pub(crate) async fn delete(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
         target: px::DeleteTarget,
-    ) -> Result<(), ExecFail> {
+    ) -> Result<Option<Vec<u8>>, ExecFail> {
         let op = Operation::delete(h.scope.clone(), target.generation.clone());
-        // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
+        // nv-stx6 #739 LOW-2: the generation it was dispatched for, and a public version only with a delete marker (the
+        // machine's checks)
         match self
             .unary(
                 h,
@@ -1651,7 +1811,7 @@ impl ExecClient {
             )
             .await?
         {
-            px::outcome::Kind::Committed(_) => Ok(()),
+            px::outcome::Kind::Committed(o) => Ok(o.delete_marker.then_some(o.public_version_id)),
             _ => Err(internal("a DELETE Completed outside its shape")),
         }
     }
@@ -1677,7 +1837,56 @@ impl ExecClient {
             .await?
         {
             px::outcome::Kind::Committed(_) => Ok(()),
-            _ => Err(internal("a tag write Completed outside its shape")),
+            // a write's answer is Committed only; a LegalHoldDone never stands in for it
+            _ => Err(internal("a metadata write Completed outside its shape")),
+        }
+    }
+
+    /// (S4.6 Object Lock slice 1) One GetObjectLegalHold of `target.generation`: reserve (read), then a unary
+    /// `Dispatch` whose only answer is `LegalHoldDone` naming that generation; `true` for a hold ON.
+    pub(crate) async fn legal_hold_read(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<bool, ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::LegalHold(done) => Ok(done.status == px::LEGAL_HOLD_ON),
+            _ => Err(internal("a legal-hold read Completed outside its shape")),
+        }
+    }
+
+    /// (S4.6 Object Lock slice 2) One unary GetObjectRetention `Metadata` dispatch. Its only answer is `Completed` with
+    /// `RetentionDone` (validated: a mode exactly with a non-zero date). Never replayed.
+    pub(crate) async fn retention_read(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<px::RetentionDone, ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::Retention(done) => Ok(done),
+            _ => Err(internal("a retention read Completed outside its shape")),
         }
     }
 
@@ -1783,10 +1992,18 @@ impl ExecClient {
         let h = &held.header;
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
-        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
+        // S4.6 Object Lock slice 1: a GetObjectLegalHold is a read, paid from a Read grant (storage refuses a Write one)
+        let class = match &target {
+            px::target_identity::Kind::Metadata(m) if m.op == px::METADATA_OP_GET_LEGAL_HOLD => {
+                OP_CLASS_READ
+            }
+            _ => OP_CLASS_WRITE,
+        };
+        let grant = self.reserve(h, &mut op, class, 0).await?;
         let mut stream = Owned(
             self.dispatch(h, parts, target, grant, false, 0).await?,
             None,
+            Some(held.slot.link()),
         );
         let n = trailer.len();
         for (i, ev) in trailer.into_iter().enumerate() {
@@ -1835,7 +2052,12 @@ struct PartPermit {
 /// granted slots until it ends its half, so they go back to the pool when the drain reaches that frame, and are retired
 /// for the session's life (`StreamSlots`' drop) only if it never comes. Before, every aborted GET retired all of the
 /// session's slots, and that session's later GETs ran inline (R-E review M1).
-struct Owned(Stream, Option<StreamSlots>);
+///
+/// The third field holds the session's exec slot ([`SlotLink`]) the same way: a stream storage has not ended keeps it
+/// until the drain reaches storage's terminal frame, so the session's next Dispatch never meets the open stream (which
+/// storage refuses, one exec per session). A drain that hears nothing from storage for [`SlotLink`]'s bound retires
+/// the session and then releases the slot ([`Stream::abandon_within`]).
+struct Owned(Stream, Option<StreamSlots>, Option<SlotLink>);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -1846,9 +2068,21 @@ impl Drop for Owned {
             detail: String::new(),
         };
         let cancel = Zeroizing::new(cancel.encode_to_vec());
-        match self.1.take() {
-            Some(slots) => self.0.abandon_then(cancel, move || slots.finish()),
-            None => self.0.abandon(cancel),
+        // storage ended the stream (a completed operation): the slot goes now, with no drain
+        let ended = self.0.is_ended();
+        let link = self.2.take().filter(|_| !ended);
+        match (self.1.take(), link) {
+            (slots, Some(link)) => {
+                let idle = link.drain_idle;
+                self.0.abandon_within(cancel, Some(idle), move || {
+                    if let Some(slots) = slots {
+                        slots.finish();
+                    }
+                    drop(link);
+                });
+            }
+            (Some(slots), None) => self.0.abandon_then(cancel, move || slots.finish()),
+            (None, None) => self.0.abandon(cancel),
         }
     }
 }
@@ -2821,6 +3055,81 @@ mod pool_tests {
             "every place lost: one is still picked"
         );
     }
+
+    /// E4b (multi-node bed): members tagged by target. ALLOW: a pick by target or by member takes only an eligible
+    /// place, least-loaded among them, and a plain pick spans every target. DENY: no eligible place is `None` (the
+    /// relay's 503), never another node's session; a lost eligible place is still the answer when it is the only one
+    /// (its relay fails), never a live place of another target.
+    #[test]
+    fn e4b_a_pick_by_target_or_holder_never_takes_another_nodes_session() {
+        let pool = ExecPool::with_targets(vec![(0, 10_u32), (0, 11), (1, 20), (1, 21)]).unwrap();
+        assert_eq!(pool.targets(), 2);
+        assert_eq!(ExecPool::new(vec![1_u32, 2]).unwrap().targets(), 1);
+        let held: Vec<_> = (0..2).map(|_| pool.pick_target(1).unwrap()).collect();
+        let mut on1: Vec<u32> = held.iter().map(|p| **p).collect();
+        on1.sort_unstable();
+        assert_eq!(on1, vec![20, 21], "least-loaded within target 1 only");
+        drop(held);
+        assert!(pool.pick_target(2).is_none(), "no place on target 2");
+        for _ in 0..6 {
+            assert_eq!(*pool.pick_where(|m| *m == 11).unwrap(), 11);
+        }
+        assert!(pool.pick_where(|m| *m == 99).is_none(), "no holder: None");
+        let all: Vec<_> = (0..4).map(|_| pool.pick()).collect();
+        let mut any: Vec<u32> = all.iter().map(|p| **p).collect();
+        any.sort_unstable();
+        assert_eq!(any, vec![10, 11, 20, 21], "a PUT spans every target");
+        drop(all);
+        assert!(pool.mark_lost(2));
+        assert!(pool.mark_lost(3));
+        assert!(
+            [20, 21].contains(&*pool.pick_target(1).unwrap()),
+            "target 1 all lost: still its own place, never target 0's"
+        );
+        assert!(
+            [10, 11].contains(&*pool.pick()),
+            "a plain pick skips the lost places"
+        );
+    }
+
+    /// E4b-1 review H1/H2. ALLOW: a plan with no candidate (inline, empty, multi-page) is read on any session, never a
+    /// 503; a named holder on its own place. DENY: a holder no place is gives `None` (503). A multipart write (a part
+    /// copy's included) goes to target 0 whichever node held the source; a single-target pool keeps its session.
+    #[test]
+    fn e4b_no_candidate_reads_anywhere_and_a_part_copy_writes_on_target_zero() {
+        let pool = ExecPool::with_targets(vec![(0, 10_u32), (1, 20)]).unwrap();
+        let is = |m: &u32, w: &u32| m == w;
+        let held: Vec<_> = (0..2)
+            .map(|_| {
+                pool.pick_for_holder(None, is)
+                    .expect("no candidate: any session")
+            })
+            .collect();
+        let mut any: Vec<u32> = held.iter().map(|p| **p).collect();
+        any.sort_unstable();
+        assert_eq!(any, vec![10, 20], "spread over both targets");
+        drop(held);
+        for _ in 0..4 {
+            assert_eq!(*pool.pick_for_holder(Some(20), is).unwrap(), 20);
+        }
+        assert!(
+            pool.pick_for_holder(Some(99), is).is_none(),
+            "unknown holder: 503"
+        );
+        for _ in 0..4 {
+            let _source = pool.pick_for_holder(Some(20), is).unwrap();
+            assert_eq!(
+                *pool.pick_upload_writer().unwrap(),
+                10,
+                "the part is staged on target 0"
+            );
+        }
+        let one = ExecPool::new(vec![7_u32]).unwrap();
+        assert!(
+            one.pick_upload_writer().is_none(),
+            "one target: the reading session writes"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3306,6 +3615,21 @@ mod peer_fail_tests {
             );
         }
     }
+
+    /// S2.7 card step B (10 November 2026): storage refused a PUT with `FAILED` carrying `EXT_HOOK_DENIED` (its
+    /// `put.admit` gate's veto) and the client saw `403 AccessDenied` with no `x-nv-stx-error-code`. The lb keeps the
+    /// carried code, so CP-021 renders it (its exposed list, `ct_s3_49_error_code_header_names_only_exposed_codes`):
+    /// the code is the gate's, and its S3 answer is the authorization denial's 403 without being that code.
+    #[test]
+    fn a_gate_veto_keeps_ext_hook_denied() {
+        let f = peer_fail(
+            RpcStatus::Failed,
+            carried(nv_stx_errors::ext::EXT_HOOK_DENIED.get()),
+            "refused",
+        );
+        assert_eq!(f.code, nv_stx_errors::ext::EXT_HOOK_DENIED);
+        assert_eq!(s3(f.code), (s3(nv_stx_errors::auz::AUZ_DENIED).0, 403));
+    }
 }
 
 #[cfg(test)]
@@ -3454,6 +3778,95 @@ mod copy_metadata_tests {
         let none = PutMetadata::from_stored(b"", &[], &[]);
         assert!(
             none.content_type.is_empty() && none.user_metadata.is_empty() && none.tags.is_empty()
+        );
+    }
+}
+
+#[cfg(all(test, feature = "bed-file-identity"))]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod abandoned_stream_slot_tests {
+    use super::*;
+    use crate::session::streams;
+    use crate::session::tests::acceptor::{Answer, Script};
+    use crate::session::tests::{case, lookup_envelope, with_streams};
+    use crate::session::{Held, SessionError};
+
+    /// A wait for the slot that finds no release within it ends in `ERR_DEADLINE_EXCEEDED`.
+    const SHORT: Duration = Duration::from_millis(150);
+
+    /// S6.29 rt=4 (XO, 12 November 2026): an operation that gives up before storage has ended its stream (a client
+    /// abort) keeps the session's exec slot until storage's terminal frame, since storage refuses any other request on
+    /// the session while that stream is open (`DeclinedOverload`, a client 503). Before the fix the slot was free at once
+    /// and the next relay's Dispatch was refused.
+    #[test]
+    fn an_abandoned_streams_slot_stays_taken_until_storage_ends_the_stream() {
+        let (c, storage) = case("slot-held");
+        let (release, held_answer) = std::sync::mpsc::channel();
+        let mut script = Script::meta(
+            &storage,
+            vec![Answer::Golden("meta-response-credential-answer")],
+        );
+        script.release = Some(held_answer);
+        let ((before, after), held, _) =
+            with_streams(&c, storage, script, async |client: streams::Client| {
+                let one = ExecSlot::default();
+                let slot = one.take(SHORT, None).await.expect("the free slot");
+                let s = client.open(lookup_envelope(1), false).await.expect("open");
+                let sent = s
+                    .queue_event(Zeroizing::new(vec![0xD0, 0x01]), true)
+                    .await
+                    .expect("queued");
+                sent.sent().await.expect("sent");
+                // the operation gives up while storage's half is still open
+                drop(Owned(s, None, Some(slot.link())));
+                drop(slot);
+                let before = one.take(SHORT, None).await.is_ok();
+                release.send(()).expect("release the answer");
+                let after = one.take(Duration::from_secs(5), None).await.is_ok();
+                (before, after)
+            });
+        assert!(
+            !before,
+            "DENY: the slot stays the abandoned stream's while storage's half is open"
+        );
+        assert!(after, "ALLOW: the slot is free at storage's terminal frame");
+        assert_eq!(
+            held,
+            Held::Stopped,
+            "a stream storage ended keeps its session"
+        );
+    }
+
+    /// The drain is bounded (XO, 12 November 2026): a stream storage never ends releases the slot after the drain's
+    /// idle bound, and its session is retired (lost, so `main` re-establishes it), never left with a hung stream.
+    #[test]
+    fn a_stream_storage_never_ends_frees_its_slot_at_the_bound_and_retires_the_session() {
+        let (c, storage) = case("slot-bound");
+        let script = Script::meta(&storage, vec![Answer::Never]);
+        let ((freed, waited, reopened), held, _) =
+            with_streams(&c, storage, script, async |client: streams::Client| {
+                let one = ExecSlot::default();
+                let slot = one.take(SHORT, None).await.expect("the free slot");
+                let s = client.open(lookup_envelope(1), false).await.expect("open");
+                let mut link = slot.link();
+                link.drain_idle = SHORT;
+                let start = Instant::now();
+                drop(Owned(s, None, Some(link)));
+                drop(slot);
+                let freed = one.take(Duration::from_secs(5), None).await.is_ok();
+                let waited = start.elapsed();
+                let reopened = client.open(lookup_envelope(2), false).await.is_ok();
+                (freed, waited, reopened)
+            });
+        assert!(freed, "ALLOW: the slot is released at the drain's bound");
+        assert!(waited >= SHORT, "DENY: not before the bound ({waited:?})");
+        assert!(
+            !reopened,
+            "DENY: the retired session opens no further stream"
+        );
+        assert!(
+            matches!(held, Held::Lost(SessionError::Local(_))),
+            "the session was retired: {held:?}"
         );
     }
 }

@@ -6,7 +6,10 @@
 use super::*;
 
 use nv_stx_metadata::authority::{Record, RecordDirectoryKey, RecordKey};
-use nv_stx_metadata::records::policy_state::BucketState;
+use nv_stx_metadata::records::policy_state::{BucketState, Versioning};
+use nv_stx_metadata::records::publication::PublicVersionKind;
+
+use crate::pipeline::versioning::{PublicVersion, VersionPolicy};
 use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
 use nv_stx_types::Cbe;
 
@@ -16,6 +19,14 @@ use nv_stx_format::manifest::{LEAF_RECORD_KIND_DATA, LeafEntry};
 
 const UPLOAD: u8 = 0x55;
 const OTHER_KEY: &[u8] = b"photos/b.jpg";
+
+/// (S6.25) The IDs of a test Complete's T1 `io.object.published` record.
+pub(crate) fn complete_audit() -> CompleteAudit {
+    CompleteAudit {
+        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xE7; 16]).unwrap(),
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE8; 16]).unwrap(),
+    }
+}
 
 pub(crate) fn upload_id() -> UploadId {
     UploadId::from_bytes([UPLOAD; 16]).unwrap()
@@ -52,6 +63,17 @@ pub(crate) fn seed_bucket_in(
     versioning: Versioning,
     state: BucketState,
 ) {
+    seed_bucket_lock(md, ctx, versioning, state, Vec::new());
+}
+
+/// [`seed_bucket_in`] with field 64 `field64` (S4.6 Object Lock slice 2: present = lock-enabled).
+fn seed_bucket_lock(
+    md: &Mem,
+    ctx: &RequestContext,
+    versioning: Versioning,
+    state: BucketState,
+    field64: Vec<u8>,
+) {
     let b = bucket_ctx();
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),
@@ -64,6 +86,7 @@ pub(crate) fn seed_bucket_in(
         bucket_policy_generation: 1,
         state: state as i32,
         context: b.to_cbe_vec(),
+        provider_attachment: field64,
     };
     let k = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))
@@ -85,6 +108,8 @@ fn upload_req<'a>(ctx: &'a RequestContext, k: &'a ObjectKey, commit: u8) -> Uplo
         placement_generation: 7,
         checksum_alg: 0,
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
+        versioning: None,
+        retention_time: None,
     }
 }
 
@@ -230,22 +255,51 @@ fn the_requested_checksum_algorithm_is_recorded_and_a_part_of_another_is_refused
     part_alg(&md, &ctx, 1, 0x31, 0xD1, 1).expect("no algorithm requested");
 }
 
-/// DENY: a versioned or suspended bucket is `ERR_UNSUPPORTED` (versioned multipart is out of the pilot), and nothing
-/// is written.
+/// [`create`] with `p` bound as the version-lifecycle provider (S4.6 slice 2b).
+fn create_bound(
+    md: &Mem,
+    ctx: &RequestContext,
+    p: Option<&dyn VersionPolicy>,
+) -> Result<(), NvStxError> {
+    let k = key(KEY);
+    let req = UploadRequest {
+        versioning: p,
+        ..upload_req(ctx, &k, 0xC1)
+    };
+    block_on(create_upload(md, &req))
+}
+
+/// DENY (S4.6 slice 2b, fail closed as the PUT): a versioned or suspended bucket with no provider bound is 501
+/// `ERR_FEATURE_NOT_INSTALLED`; a bound provider that cannot decide is 503; a provider declaring an attachment is
+/// refused by core. Nothing is written. ALLOW: the same bucket with a bound, answering provider creates the upload.
 #[test]
-fn create_deny_versioned_bucket_is_unsupported_and_writes_nothing() {
+fn create_on_a_versioned_bucket_needs_a_bound_answering_provider() {
+    use crate::pipeline::versioning::tests::{Aws, Down};
+    let declaring = Aws { attachment: true };
+    let answering = Aws { attachment: false };
     for v in [Versioning::Enabled, Versioning::Suspended] {
         let ctx = context();
         let md = Mem::default();
         seed_bucket(&md, &ctx, v);
         let before = rows(&md);
-        assert_eq!(
-            create(&md, &ctx, KEY).unwrap_err().code(),
-            err::ERR_UNSUPPORTED,
-            "{v:?}"
-        );
-        assert_eq!(rows(&md), before);
-        assert!(md.0.lock().unwrap().markers.is_empty());
+        for (p, code) in [
+            (None, err::ERR_FEATURE_NOT_INSTALLED),
+            (
+                Some(&Down as &dyn VersionPolicy),
+                err::ERR_PROVIDER_UNAVAILABLE,
+            ),
+            (Some(&declaring as &dyn VersionPolicy), err::ERR_INTERNAL),
+        ] {
+            assert_eq!(
+                create_bound(&md, &ctx, p).unwrap_err().code(),
+                code,
+                "{v:?}"
+            );
+            assert_eq!(rows(&md), before);
+            assert!(md.0.lock().unwrap().markers.is_empty());
+        }
+        create_bound(&md, &ctx, Some(&answering)).expect("a bound provider decides");
+        assert_eq!(state(&md, &ctx), UploadState::Initiated);
     }
 }
 
@@ -606,6 +660,12 @@ fn complete_event(
             placement_generation: 7,
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
             committed_event_id,
+            audit: crate::pipeline::multipart::tests::complete_audit(),
+            metadata: None,
+            gated: None,
+            gate: None,
+            versioning: None,
+            retention_time: None,
         },
     ))
 }
@@ -666,6 +726,10 @@ fn complete_allow_publishes_the_assembly_and_completes_the_upload() {
     assert_eq!(out.etag, ETAG_E1_E2.to_vec());
     assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
     assert_eq!(out.generation, complete_gen());
+    assert_eq!(
+        out.public_version, None,
+        "an unversioned bucket names no version"
+    );
     assert_eq!(out.version_seq, 1);
     assert_eq!(out.commit_id, CommitId::from_bytes([0xC5; 16]).unwrap());
     assert_eq!(md.0.lock().unwrap().commits, commits + 1);
@@ -728,13 +792,43 @@ fn complete_allow_publishes_the_assembly_and_completes_the_upload() {
             sha256(page_of(&md, &ctx, m).as_bytes())
         );
     }
-    // head, version, order, release, root page and the marker; the upload row is rewritten, no RecordDirectory row
-    assert_eq!(rows(&md), before + 6);
+    // head, version, order, release, root page and the marker, and (S6.25, SEAM-05 E11) the T1 io.object.published
+    // outbox event with its partition head; the upload row is rewritten, no RecordDirectory row
+    assert_eq!(rows(&md), before + 8);
     let s = md.0.lock().unwrap();
     let m = s.markers.last().unwrap();
     assert_eq!(m.commit_id, vec![0xC5; 16]);
     assert_eq!(m.generation, vec![COMPLETE_GEN; 16]);
     assert_eq!(m.key, KEY.to_vec());
+}
+
+/// SEAM-21 R7 (F8: UploadPart reserves nothing): a Complete is charged in its own transaction against the bucket's
+/// `logical_total_bytes` ceiling. DENY one byte short: `ADM_QUOTA_EXCEEDED`, nothing written, the upload still
+/// `Initiated`. ALLOW at the ceiling: completed, and the shard counts the assembly's length.
+#[test]
+fn complete_is_charged_against_the_bucket_quota() {
+    use crate::pipeline::quota::tests::{seed_limit, shard};
+    use nv_stx_admission::LimitValue;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let b = bucket_ctx().bucket;
+    seed_limit(&md, &ctx, b, LimitValue::Max(MIN_PART_SIZE + 6));
+    let before = md.0.lock().unwrap().rows.clone();
+    let e = complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::adm::ADM_QUOTA_EXCEEDED);
+    assert_eq!(
+        md.0.lock().unwrap().rows,
+        before,
+        "a refused Complete writes nothing"
+    );
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    seed_limit(&md, &ctx, b, LimitValue::Max(MIN_PART_SIZE + 7));
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC6).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    let len = i64::try_from(MIN_PART_SIZE + 7).unwrap();
+    assert_eq!(shard(&md, &ctx, b), Some((len, 0)));
 }
 
 /// DENY (C1, tenancy): Complete of another key's upload, an aborted upload, an absent one, or an already completed one
@@ -939,23 +1033,256 @@ fn deleting_bucket_refuses_create_and_complete_as_not_found() {
     assert_eq!(state(&md, &ctx), UploadState::Completed);
 }
 
-/// DENY: a bucket that became versioned after Create is `ERR_UNSUPPORTED` (versioned multipart is outside the pilot);
-/// nothing is written.
+/// [`complete`] of parts 1 and 2 with `p` bound as the version-lifecycle provider (S4.6 slice 2b).
+fn complete_bound(
+    md: &Mem,
+    ctx: &RequestContext,
+    p: Option<&dyn VersionPolicy>,
+) -> Result<CompleteOutcome, NvStxError> {
+    let k = key(KEY);
+    let listed: Vec<ListedPart<'_>> = [(1, E1), (2, E2)]
+        .iter()
+        .map(|(n, e)| ListedPart {
+            part_number: *n,
+            etag: e,
+            checksum_alg: 0,
+            checksum: &[],
+        })
+        .collect();
+    block_on(complete_upload(
+        md,
+        &CompleteRequest {
+            ctx,
+            bucket: bucket_ctx().bucket,
+            key: &k,
+            upload_id: upload_id(),
+            generation: complete_gen(),
+            commit_id: CommitId::from_bytes([0xC5; 16]).unwrap(),
+            audit: crate::pipeline::multipart::tests::complete_audit(),
+            manifest_id: ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap(),
+            parts: &listed,
+            committed_at_ns: 1_762_000_000_000_000_001,
+            placement_generation: 7,
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            committed_event_id: None,
+            metadata: None,
+            gated: None,
+            gate: None,
+            versioning: p,
+            retention_time: None,
+        },
+    ))
+}
+
+/// S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): CompleteMultipartUpload publishes through its own
+/// transaction, so G11 runs there too. RACE/DENY: an upload begun in a lock-enabled bucket with no rule, whose bucket
+/// then gets a default rule, is refused `LK_TIME_UNQUALIFIED` at Complete: nothing is written and the upload stays
+/// `Initiated` (never published unprotected). Create judges the rule too (advisory): with the rule present a Create is
+/// refused the same way and writes nothing. ALLOW: with no rule the same upload completes as an Enabled bucket's
+/// version.
 #[test]
-fn complete_deny_versioned_bucket_is_unsupported() {
+fn complete_and_create_refuse_a_default_rule_without_qualified_time() {
+    use crate::pipeline::versioning::tests::{Locking, lock_enabled_field64, rule_field64};
     let ctx = context();
     let md = Mem::default();
     two_parts(&md, &ctx);
-    seed_bucket(&md, &ctx, Versioning::Enabled);
+    seed_bucket_lock(
+        &md,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        rule_field64(),
+    );
     let before = rows(&md);
     assert_eq!(
-        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+        complete_bound(&md, &ctx, Some(&Locking))
             .unwrap_err()
             .code(),
-        err::ERR_UNSUPPORTED
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
     );
-    assert_eq!(rows(&md), before);
+    assert_eq!(rows(&md), before, "Complete published nothing");
     assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // Create, advisory: refused before it writes an upload
+    let md2 = Mem::default();
+    seed_bucket_lock(
+        &md2,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        rule_field64(),
+    );
+    let k = key(KEY);
+    let req = UploadRequest {
+        versioning: Some(&Locking),
+        ..upload_req(&ctx, &k, 0xC1)
+    };
+    let before = rows(&md2);
+    assert_eq!(
+        block_on(create_upload(&md2, &req)).unwrap_err().code(),
+        nv_stx_errors::lk::LK_TIME_UNQUALIFIED
+    );
+    assert_eq!(rows(&md2), before, "Create wrote nothing");
+    // ALLOW: the rule gone (a lock-enabled bucket with none), the same upload completes
+    seed_bucket_lock(
+        &md,
+        &ctx,
+        Versioning::Enabled,
+        BucketState::Active,
+        lock_enabled_field64(),
+    );
+    complete_bound(&md, &ctx, Some(&Locking)).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
+/// The generations of the PUTs the versioned Complete tests publish before it. `Case` numbers its records from the
+/// generation's low nibble, so these avoid the nibbles of [`two_parts`]' parts (0x21, 0x22): a shared record ID would
+/// conflict on its RecordOwner row.
+const NULL_PUT: u8 = 0x53;
+const VERSIONED_PUT: u8 = 0x54;
+
+/// Publishes a 5-byte PUT of KEY at generation `g` (commit `c`), with `p` bound.
+fn put_bound(md: &Mem, ctx: &RequestContext, g: u8, c: u8, p: Option<&dyn VersionPolicy>) {
+    let case = Case::new(g, c, &[5]);
+    let req = PublishRequest {
+        versioning: p,
+        ..case.req(ctx)
+    };
+    block_on(crate::pipeline::publication::publish(md, &req)).unwrap();
+}
+
+/// The object's head and the assembled version.
+fn head_and_assembly(md: &Mem, ctx: &RequestContext) -> (ObjectHead, ObjectVersion) {
+    let b = bucket_ctx().bucket;
+    let head = read::<ObjectHead>(
+        md,
+        ctx,
+        &ObjectHeadKey {
+            bucket: b,
+            key: key(KEY),
+        },
+    )
+    .unwrap()
+    .record;
+    let v = read::<ObjectVersion>(
+        md,
+        ctx,
+        &ObjectVersionKey {
+            bucket: b,
+            key: key(KEY),
+            generation: complete_gen(),
+        },
+    )
+    .unwrap()
+    .record;
+    (head, v)
+}
+
+/// Whether KEY's version at generation byte `g` exists.
+fn version_exists(md: &Mem, ctx: &RequestContext, g: u8) -> bool {
+    read::<ObjectVersion>(
+        md,
+        ctx,
+        &ObjectVersionKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            generation: InternalGenerationId::from_bytes([g; 16]).unwrap(),
+        },
+    )
+    .is_some()
+}
+
+/// DENY (S4.6 slice 2b, fail closed as the PUT): a bucket that became versioned after Create, with no provider bound, is
+/// 501 `ERR_FEATURE_NOT_INSTALLED`; a bound provider that cannot decide is 503; a declaring provider is refused by core.
+/// Nothing is written and the upload stays `Initiated`.
+#[test]
+fn complete_on_a_versioned_bucket_without_an_answering_provider_writes_nothing() {
+    use crate::pipeline::versioning::tests::{Aws, Down};
+    let declaring = Aws { attachment: true };
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let ctx = context();
+        let md = Mem::default();
+        two_parts(&md, &ctx);
+        seed_bucket(&md, &ctx, v);
+        let before = rows(&md);
+        for (p, code) in [
+            (None, err::ERR_FEATURE_NOT_INSTALLED),
+            (
+                Some(&Down as &dyn VersionPolicy),
+                err::ERR_PROVIDER_UNAVAILABLE,
+            ),
+            (Some(&declaring as &dyn VersionPolicy), err::ERR_INTERNAL),
+        ] {
+            assert_eq!(
+                complete_bound(&md, &ctx, p).unwrap_err().code(),
+                code,
+                "{v:?}"
+            );
+            assert_eq!(rows(&md), before);
+            assert_eq!(state(&md, &ctx), UploadState::Initiated);
+        }
+    }
+}
+
+/// ALLOW (S4.6 slice 2b): on an Enabled bucket with a bound provider, Complete publishes a `Versioned` version as a PUT
+/// would: it becomes current, the key's null version stays readable and stays the head's null version, nothing is
+/// handed to CP-017, and the version carries no provider state (SEAM-03 R5 field 64: the provider declares none).
+#[test]
+fn an_enabled_complete_publishes_a_versioned_version_and_keeps_the_null_one() {
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::versioning::tests::Aws;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put_bound(&md, &ctx, NULL_PUT, 0x61, None);
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let before = handoffs(&md, &ctx).len();
+    let out = complete_bound(&md, &ctx, Some(&p)).unwrap();
+    assert_eq!(out.generation, complete_gen());
+    assert_eq!(out.public_version, Some(PublicVersion::Versioned));
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    let (head, v) = head_and_assembly(&md, &ctx);
+    assert_eq!(head.current, vec![COMPLETE_GEN; 16]);
+    assert_eq!(head.null_version, vec![NULL_PUT; 16]);
+    assert_eq!(v.public_version, PublicVersionKind::Versioned as i32);
+    assert!(v.provider_attachment.is_empty());
+    assert!(version_exists(&md, &ctx, NULL_PUT));
+    assert_eq!(handoffs(&md, &ctx).len(), before);
+}
+
+/// ALLOW (S4.6 slice 2b): on a Suspended bucket, Complete publishes the `null` version: it replaces the key's old null
+/// version, which alone is handed to CP-017, while a `Versioned` noncurrent version stays.
+#[test]
+fn a_suspended_complete_replaces_only_the_null_version() {
+    use crate::pipeline::gc_handoff::Handoff;
+    use crate::pipeline::publication::tests::handoffs;
+    use crate::pipeline::versioning::tests::Aws;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put_bound(&md, &ctx, NULL_PUT, 0x61, None);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    put_bound(&md, &ctx, VERSIONED_PUT, 0x62, Some(&p));
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let before = handoffs(&md, &ctx).len();
+    let out = complete_bound(&md, &ctx, Some(&p)).unwrap();
+    assert_eq!(out.public_version, Some(PublicVersion::Null));
+    let (head, v) = head_and_assembly(&md, &ctx);
+    assert_eq!(head.current, vec![COMPLETE_GEN; 16]);
+    assert_eq!(head.null_version, vec![COMPLETE_GEN; 16]);
+    assert_eq!(v.public_version, PublicVersionKind::Null as i32);
+    assert!(v.provider_attachment.is_empty());
+    let after = handoffs(&md, &ctx);
+    assert_eq!(after.len(), before + 1);
+    assert!(matches!(
+        &after.last().unwrap().2,
+        Handoff::Superseded { generation: g, .. }
+            if *g == InternalGenerationId::from_bytes([NULL_PUT; 16]).unwrap()
+    ));
+    assert!(version_exists(&md, &ctx, VERSIONED_PUT));
 }
 
 /// DENY (C2): the upload pinned another pipeline generation (`ERR_UNSUPPORTED`: the pilot cannot re-encode) or
@@ -1081,13 +1408,14 @@ fn concurrent_multiparts_of_two_keys_create_and_complete_in_one_attempt() {
     );
     assert_eq!(state(&md, &ctx), UploadState::Completed);
 
-    // the same held locks on a versioned bucket: Create and Complete are still refused, writing nothing
+    // the same held locks on a versioned bucket with no provider bound (S4.6 slice 2b): Create and Complete are still
+    // refused (501), writing nothing
     let md = Mem::default();
     seed_bucket(&md, &ctx, Versioning::Enabled);
     hold_another_keys_multipart(&md, &ctx);
     assert_eq!(
         create(&md, &ctx, KEY).unwrap_err().code(),
-        err::ERR_UNSUPPORTED
+        err::ERR_FEATURE_NOT_INSTALLED
     );
     let md = Mem::default();
     two_parts(&md, &ctx);
@@ -1098,7 +1426,7 @@ fn concurrent_multiparts_of_two_keys_create_and_complete_in_one_attempt() {
         complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
             .unwrap_err()
             .code(),
-        err::ERR_UNSUPPORTED
+        err::ERR_FEATURE_NOT_INSTALLED
     );
     assert_eq!(rows(&md), before);
     assert_eq!(state(&md, &ctx), UploadState::Initiated);
@@ -1597,6 +1925,283 @@ fn abort_commits_its_gc_handoff_and_a_refused_abort_writes_none() {
     );
 }
 
+/// WP-D2-03 task 4 (SEAM-05 INV-IO-05): a Complete's [`PublishGate`] runs inside the Complete's transaction, once per
+/// attempt, on that attempt's own BucketRecord and NsPolicy stripe 0. DENY: a refusal ends the Complete with its code,
+/// nothing committed and the upload still `Initiated`. ALLOW: an admitting gate lets the Complete publish.
+#[test]
+fn a_complete_s_gate_runs_in_its_transaction_on_its_own_reads() {
+    #[derive(Debug)]
+    struct Seen(bool, std::sync::Mutex<Vec<(bool, Option<u64>)>>);
+    impl PublishGate for Seen {
+        fn admit(&self, f: &GateFacts<'_>) -> Result<(), NvStxError> {
+            self.1.lock().unwrap().push((
+                f.bucket.is_some(),
+                f.policy_stripe0.map(|s| s.policy_generation),
+            ));
+            if self.0 {
+                Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    for refuse in [true, false] {
+        let ctx = context();
+        let md = Mem::default();
+        two_parts(&md, &ctx);
+        let mut body = Vec::new();
+        PolicyStripe {
+            policy_generation: 4,
+        }
+        .encode_body(&mut body)
+        .unwrap();
+        let stripe = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode(&MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap())
+        .unwrap();
+        md.0.lock().unwrap().rows.insert(stripe, (body, 1));
+        let k = key(KEY);
+        let listed = [
+            ListedPart {
+                part_number: 1,
+                etag: E1,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+            ListedPart {
+                part_number: 2,
+                etag: E2,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+        ];
+        let before = rows(&md);
+        let gate = Seen(refuse, std::sync::Mutex::new(Vec::new()));
+        let mut req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+        req.gate = Some(&gate);
+        let out = block_on(complete_upload(&md, &req));
+        assert_eq!(gate.1.lock().unwrap().as_slice(), [(true, Some(4))]);
+        if refuse {
+            assert_eq!(out.unwrap_err().code(), io::IO_PUBLISH_CONFLICT);
+            assert_eq!(rows(&md), before, "nothing committed");
+            assert_eq!(state(&md, &ctx), UploadState::Initiated);
+        } else {
+            out.unwrap();
+            assert_eq!(state(&md, &ctx), UploadState::Completed);
+        }
+    }
+}
+
+/// A Complete of KEY's two parts naming `metadata` and the gated candidate `gated` (WP-D2-02).
+fn gated_req<'a>(
+    ctx: &'a RequestContext,
+    k: &'a ObjectKey,
+    listed: &'a [ListedPart<'a>],
+    commit: u8,
+    metadata: Option<&'a PutMetadata>,
+    gated: Option<&'a CompleteCandidate>,
+) -> CompleteRequest<'a> {
+    CompleteRequest {
+        versioning: None,
+        retention_time: None,
+        ctx,
+        bucket: bucket_ctx().bucket,
+        key: k,
+        upload_id: upload_id(),
+        generation: complete_gen(),
+        commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap(),
+        parts: listed,
+        committed_at_ns: 1_762_000_000_000_000_001,
+        placement_generation: 7,
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+        committed_event_id: None,
+        audit: crate::pipeline::multipart::tests::complete_audit(),
+        metadata,
+        gated,
+        gate: None,
+    }
+}
+
+/// WP-D2-02 (SEAM-05 INV-IO-26, SEAM-16 INV-EXT-17): the candidate a pre-publish gate is shown is read without locks
+/// and writes nothing; a Complete gated on another candidate (length or ETag) is refused as a publish conflict with
+/// nothing committed (DENY); a Complete gated on its own candidate publishes it with the gate's metadata (ALLOW).
+#[test]
+fn a_gated_complete_publishes_only_its_candidate_with_the_gates_metadata() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let cand = block_on(complete_candidate(
+        &md,
+        &gated_req(&ctx, &k, &listed, 0xC5, None, None),
+    ))
+    .unwrap();
+    assert_eq!(
+        (cand.len, cand.etag.as_slice()),
+        (MIN_PART_SIZE + 7, ETAG_E1_E2)
+    );
+    // WP-D2-03 task 3 (b): the parts digest is set, and a second read of the same assembly gives the same one
+    assert_ne!(cand.parts_digest, [0u8; 32]);
+    let again = block_on(complete_candidate(
+        &md,
+        &gated_req(&ctx, &k, &listed, 0xC5, None, None),
+    ))
+    .unwrap();
+    assert_eq!(again, cand);
+    assert_eq!(rows(&md), before, "the candidate pass writes nothing");
+    assert_eq!(md.0.lock().unwrap().commits, commits);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    let mut other_parts = cand.parts_digest;
+    other_parts[0] ^= 0xFF;
+    for other in [
+        CompleteCandidate {
+            len: cand.len + 1,
+            ..cand.clone()
+        },
+        CompleteCandidate {
+            etag: b"0123456789abcdef0123456789abcdef-2".to_vec(),
+            ..cand.clone()
+        },
+        // DENY (task 3 (b)): the same length and ETag over other parts is another candidate
+        CompleteCandidate {
+            parts_digest: other_parts,
+            ..cand.clone()
+        },
+    ] {
+        let e = block_on(complete_upload(
+            &md,
+            &gated_req(&ctx, &k, &listed, 0xC6, None, Some(&other)),
+        ))
+        .unwrap_err();
+        assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT, "{other:?}");
+        assert_eq!(rows(&md), before, "nothing committed");
+        assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    }
+
+    let meta = PutMetadata {
+        content_type: b"text/csv".to_vec(),
+        user_metadata: vec![(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())],
+        tags: Vec::new(),
+    };
+    let out = block_on(complete_upload(
+        &md,
+        &gated_req(&ctx, &k, &listed, 0xC5, Some(&meta), Some(&cand)),
+    ))
+    .unwrap();
+    assert_eq!(
+        (out.logical_length, out.etag.clone()),
+        (cand.len, cand.etag)
+    );
+    let v = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            generation: complete_gen(),
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(v.content_type, b"text/csv");
+    let stored: Vec<(Vec<u8>, Vec<u8>)> = v
+        .user_metadata
+        .iter()
+        .map(|e| (e.name.clone(), e.value.clone()))
+        .collect();
+    assert_eq!(stored, meta.user_metadata);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
+/// WP-D2-02: `complete_upload_gated`, the orchestration storage runs with a bound pre-publish gate. The gate is shown
+/// the assembled candidate once. DENY: its refusal comes back with its code, nothing committed and the upload still
+/// `Initiated`. ALLOW: the published version carries exactly the gate's metadata.
+#[test]
+fn a_gate_denies_or_annotates_a_complete_with_nothing_published_on_a_deny() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let mut shown = Vec::new();
+    let e = block_on(complete_upload_gated(&md, &req, |c| {
+        shown.push(c.clone());
+        Err(NvStxError::builder(nv_stx_errors::ext::EXT_HOOK_DENIED).build())
+    }))
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::ext::EXT_HOOK_DENIED);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(
+        (shown[0].len, shown[0].etag.as_slice()),
+        (MIN_PART_SIZE + 7, ETAG_E1_E2)
+    );
+    assert_eq!(rows(&md), before, "a denied Complete publishes nothing");
+    assert_eq!(md.0.lock().unwrap().commits, commits);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    let meta = PutMetadata {
+        content_type: Vec::new(),
+        user_metadata: vec![(b"x-nvstx-plugin-dev-schema-version".to_vec(), b"3".to_vec())],
+        tags: Vec::new(),
+    };
+    let out = block_on(complete_upload_gated(&md, &req, |_| Ok(meta.clone()))).unwrap();
+    assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
+    let v = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            generation: complete_gen(),
+        },
+    )
+    .unwrap()
+    .record;
+    let stored: Vec<(Vec<u8>, Vec<u8>)> = v
+        .user_metadata
+        .iter()
+        .map(|e| (e.name.clone(), e.value.clone()))
+        .collect();
+    assert_eq!(stored, meta.user_metadata);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
 // =====================================================================================================================
 // q87 MP2a: the one-sync Complete's read-only plan, its ordered publication, holds (design v2 H1-H3)
 // =====================================================================================================================
@@ -1610,6 +2215,7 @@ fn complete_req<'a>(
     commit: u8,
 ) -> CompleteRequest<'a> {
     CompleteRequest {
+        versioning: None,
         ctx,
         bucket: bucket_ctx().bucket,
         key: k,
@@ -1622,6 +2228,11 @@ fn complete_req<'a>(
         placement_generation: 7,
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
         committed_event_id: None,
+        audit: crate::pipeline::multipart::tests::complete_audit(),
+        metadata: None,
+        gated: None,
+        gate: None,
+        retention_time: None,
     }
 }
 
@@ -1643,13 +2254,25 @@ pub(crate) fn plan(
     ctx: &RequestContext,
     parts: &[(u32, &[u8])],
 ) -> Result<CompletePlan, NvStxError> {
-    let k = key(KEY);
-    let listed = listed_of(parts);
-    block_on(plan_complete(md, &complete_req(ctx, &k, &listed, 0xC5)))
+    plan_as(md, ctx, parts, COMPLETE_MANIFEST)
 }
 
-/// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, manifest `commit ^ 0x60`) at
-/// order `T0 + at`.
+/// [`plan`] under the assembly manifest `[manifest; 16]` (storage mints a fresh one for every Complete).
+pub(crate) fn plan_as(
+    md: &Mem,
+    ctx: &RequestContext,
+    parts: &[(u32, &[u8])],
+    manifest: u8,
+) -> Result<CompletePlan, NvStxError> {
+    let k = key(KEY);
+    let listed = listed_of(parts);
+    let mut req = complete_req(ctx, &k, &listed, 0xC5);
+    req.manifest_id = ManifestId::from_bytes([manifest; 16]).unwrap();
+    block_on(plan_complete(md, &req))
+}
+
+/// The ordered publication of `plan` as commit `commit` (generation `commit ^ 0x0F`, under the manifest its pinned root
+/// names) at order `T0 + at`.
 pub(crate) fn ordered(
     md: &Mem,
     ctx: &RequestContext,
@@ -1675,7 +2298,15 @@ pub(crate) fn ordered(
             upload_id: upload_id(),
             generation: InternalGenerationId::from_bytes([commit ^ 0x0F; 16]).unwrap(),
             commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
-            manifest_id: ManifestId::from_bytes([commit ^ 0x60; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes(
+                nv_stx_format::manifest::decode_manifest_page(
+                    root_page,
+                    nv_stx_format::manifest::AuthTagPolicy::Absent,
+                )
+                .unwrap()
+                .manifest_id,
+            )
+            .unwrap(),
             order_ns: T0 + at,
             placement_generation: 7,
             root_page,
@@ -1684,6 +2315,7 @@ pub(crate) fn ordered(
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([commit ^ 0x30; 16])
                 .unwrap(),
             committed_event_id: None,
+            audit: crate::pipeline::multipart::tests::complete_audit(),
         },
     ))
 }
@@ -1742,10 +2374,13 @@ fn mp2a_a_planned_complete_publishes_by_order_and_records_its_completion() {
     assert_eq!(u.completions.len(), 1);
     assert_eq!(u.completions[0].commit_id, vec![0xD1; 16]);
     assert_eq!(u.completions[0].order_ts, (T0 + 100) as u64);
+    // review M1: a retried Complete mints its own manifest, so its root bytes differ; the same parts make it a repeat,
+    // answered with the generation the first published
     assert_eq!(
-        plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap(),
+        plan_as(&md, &ctx, &[(1, E1), (2, E2)], 0x6B).unwrap(),
         CompletePlan::Repeated {
-            etag: ETAG_E1_E2.to_vec()
+            etag: ETAG_E1_E2.to_vec(),
+            generation: InternalGenerationId::from_bytes([0xD1 ^ 0x0F; 16]).unwrap(),
         }
     );
     assert_eq!(
@@ -1756,16 +2391,20 @@ fn mp2a_a_planned_complete_publishes_by_order_and_records_its_completion() {
 
 /// q87 MP2a DENY (design v2 H1, same list): two acked Completes of one list publish one version: the second commits
 /// its marker only (`Repeated`), writes no version and leaves the head and the completion set as the first left them.
+/// Review M1: the two were planned while the upload was `Initiated`, each under its own fresh manifest (as storage
+/// mints one per Complete), so their root bytes differ; the same parts make the second a repeat.
 #[test]
 fn mp2a_h1_a_second_complete_of_the_same_list_commits_its_marker_only() {
     let ctx = context();
     let md = Mem::default();
     two_parts(&md, &ctx);
     let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let again = plan_as(&md, &ctx, &[(1, E1), (2, E2)], 0x6A).unwrap();
+    assert_ne!(p, again, "another manifest pins other root bytes");
     ordered(&md, &ctx, &p, 0xD1, 100).unwrap();
     let before = rows(&md);
     assert_eq!(
-        ordered(&md, &ctx, &p, 0xD2, 200).unwrap(),
+        ordered(&md, &ctx, &again, 0xD2, 200).unwrap(),
         (CompleteFate::Repeated, false)
     );
     assert_eq!(rows(&md), before + 1, "its marker row only");
@@ -1793,7 +2432,7 @@ fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
     // the second list (part 2 alone) was planned while the upload was Initiated, as two acked Completes are
-    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let one = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 100).unwrap();
     assert_eq!(
         ordered(&md, &ctx, &one, 0xD2, 200).unwrap(),
@@ -1836,6 +2475,63 @@ fn mp2a_h1_a_later_complete_of_another_list_supersedes_a_linked_sibling() {
     );
 }
 
+/// q87 MP2b DENY (review M2): an ordered Complete whose pinned page is not its own root (another manifest's page, or the
+/// right page with another assembled length) is an integrity failure that writes nothing. ALLOW: its own page publishes.
+#[test]
+fn mp2b_an_ordered_complete_refuses_a_pinned_page_that_is_not_its_own_root() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let CompletePlan::Assembled {
+        root_page,
+        logical_length,
+        etag,
+    } = &p
+    else {
+        panic!("{p:?}")
+    };
+    let k = key(KEY);
+    let run = |manifest: u8, len: u64| {
+        block_on(complete_upload_ordered(
+            &md,
+            &OrderedComplete {
+                ctx: &ctx,
+                bucket: bucket_ctx().bucket,
+                key: &k,
+                upload_id: upload_id(),
+                generation: InternalGenerationId::from_bytes([0xDE; 16]).unwrap(),
+                commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
+                manifest_id: ManifestId::from_bytes([manifest; 16]).unwrap(),
+                order_ns: T0 + 100,
+                placement_generation: 7,
+                root_page,
+                logical_length: len,
+                etag,
+                handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xE1; 16]).unwrap(),
+                committed_event_id: None,
+                audit: crate::pipeline::multipart::tests::complete_audit(),
+            },
+        ))
+    };
+    let before = rows(&md);
+    for (manifest, len) in [
+        (0x6E, *logical_length),
+        (COMPLETE_MANIFEST, logical_length + 1),
+    ] {
+        assert_eq!(
+            run(manifest, len).unwrap_err().code(),
+            io::IO_INTEGRITY_FAILURE
+        );
+        assert_eq!(rows(&md), before, "nothing written");
+    }
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    assert_eq!(
+        run(COMPLETE_MANIFEST, *logical_length).unwrap(),
+        (CompleteFate::Published, false)
+    );
+}
+
 /// q87 MP2a DENY: an acked Complete whose order is older than the key's current head never replaces it
 /// (`Superseded`, no version); its upload still completes. ALLOW: the later one stays current.
 #[test]
@@ -1844,14 +2540,56 @@ fn mp2a_an_older_ordered_complete_never_replaces_a_later_head() {
     let md = Mem::default();
     two_parts(&md, &ctx);
     let both = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
-    let one = plan(&md, &ctx, &[(2, E2)]).unwrap();
+    let one = plan_as(&md, &ctx, &[(2, E2)], 0x6C).unwrap();
     ordered(&md, &ctx, &both, 0xD1, 200).unwrap();
     assert_eq!(
         ordered(&md, &ctx, &one, 0xD2, 100).unwrap(),
         (CompleteFate::Superseded, false)
     );
     assert_eq!(head_current(&md, &ctx), vec![0xD1 ^ 0x0F; 16]);
-    assert_eq!(upload_row(&md, &ctx).completions.len(), 1);
+    // nv-stx8's MP2c MED: the superseded Complete is recorded too (its version never written, so the gate finds it dead)
+    let u = upload_row(&md, &ctx);
+    assert_eq!(u.completions.len(), 2);
+    assert_eq!(u.completions[1].commit_id, vec![0xD2; 16]);
+}
+
+/// q87 MP2b DENY (nv-stx8's MP2c review MED): an acked Complete superseded by a later PUT of its key (the upload's only
+/// Complete) never leaves the upload `Completed` with an empty completion set, which the upload-level gate would keep
+/// whole as a pre-MP2 upload (its parts leaked for good): the completion is recorded, and its version is never written.
+#[test]
+fn mp2b_a_complete_superseded_by_a_later_put_still_records_its_completion() {
+    use nv_stx_metadata::records::publication::ObjectVersion;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    // the PUT, ordered after the Complete's T_c (T0 + 100), published first
+    let case = Case::new(0x43, 0x83, &[5]);
+    let mut put = case.req(&ctx);
+    put.committed_at_ns = T0 + 150;
+    put.tso_ordered = true;
+    block_on(crate::pipeline::publication::publish(&md, &put)).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Superseded, false)
+    );
+    let u = upload_row(&md, &ctx);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+    assert_eq!(u.completions.len(), 1, "never Completed with an empty set");
+    assert_eq!(u.completions[0].generation, vec![0xD1 ^ 0x0F; 16]);
+    assert!(
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                generation: InternalGenerationId::from_bytes([0xD1 ^ 0x0F; 16]).unwrap(),
+            },
+        )
+        .is_none(),
+        "the superseded Complete's version is never written"
+    );
 }
 
 /// q87 MP2a ALLOW (the override, design v2 §3.4 step 2): an Abort answered within an acked Complete's lag is
@@ -1928,6 +2666,328 @@ fn mp2a_h2_the_two_sync_complete_records_its_completion() {
     assert_eq!(u.completions[0].generation, vec![COMPLETE_GEN; 16]);
 }
 
+/// q87 MP1: an order-ruled ([`commit_part_ordered`]) part of number `n` from candidate `(g, c)` stamped `t`.
+fn part_at(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    g: u8,
+    c: u8,
+    t: i64,
+) -> (PartOutcome, PartFate) {
+    let case = Case::new(g, c, &[5]);
+    let mut staged = case.req(ctx);
+    staged.committed_at_ns = t;
+    block_on(commit_part_ordered(
+        md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: n,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+    .unwrap()
+}
+
+/// q87 MP1 ALLOW + DENY: a re-uploaded part wins by its order stamp, not by which publication lands first. The later
+/// stamp published first stays; the earlier one landing after it commits its marker only (`Superseded`, the row
+/// unchanged); a still later one replaces it. The part generation is the stamp.
+#[test]
+fn mp1_a_reuploaded_part_wins_by_its_order_stamp_whichever_lands_first() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let (o, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 200);
+    assert_eq!((o.part_generation, f), (T as u64 + 200, PartFate::Stored));
+    // DENY: the earlier answer lands later; it never replaces the later part
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x22, 0x32, T + 100);
+    assert_eq!(f, PartFate::Superseded);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 200);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x21, 0x31, &[5]).manifest.as_bytes().to_vec()
+    );
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "a superseded part writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x32; 16]),
+        "its marker committed: the publication settles"
+    );
+    // ALLOW: a later stamp replaces it
+    let (_, f) = part_at(&md, &ctx, 1, 0x23, 0x33, T + 300);
+    assert_eq!(f, PartFate::Stored);
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(p.part_generation, T as u64 + 300);
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x23, 0x33, &[5]).manifest.as_bytes().to_vec()
+    );
+}
+
+/// q87 MP1 DENY: a part answered before an Abort and published after it is an orphan: only its marker commits, no
+/// part row, page or directory entry is written, so no reader ever sees it. PRESERVE: the two-sync commit still
+/// refuses it with the concealed miss.
+#[test]
+fn mp1_a_part_published_after_abort_is_an_orphan_never_visible() {
+    const T: i64 = 1_762_000_000_000_000_000;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let rows_before = rows(&md);
+    let (_, f) = part_at(&md, &ctx, 1, 0x21, 0x31, T + 100);
+    assert_eq!(f, PartFate::Orphaned);
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
+    assert_eq!(
+        rows(&md),
+        rows_before + 1,
+        "an orphan writes its marker row only"
+    );
+    assert!(
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .any(|m| m.commit_id == vec![0x31; 16]),
+        "its marker committed: the publication settles"
+    );
+    assert_eq!(
+        part(&md, &ctx, 1, 0x22, 0x32).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}
+
+/// q87 MP1 PRESERVE: the two-sync commit is unchanged: a re-upload replaces by arrival (g+1), whatever its stamp.
+#[test]
+fn mp1_the_two_sync_part_commit_still_replaces_by_arrival() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let case = Case::new(0x21, 0x31, &[5]);
+    let mut late = case.req(&ctx);
+    late.committed_at_ns = 1_762_000_000_000_000_900;
+    let req = |staged| PartCommitRequest {
+        staged,
+        upload_id: upload_id(),
+        part_number: 1,
+        checksum_alg: 0,
+        checksum: None,
+    };
+    assert_eq!(
+        block_on(commit_part(&md, &req(&late)))
+            .unwrap()
+            .part_generation,
+        1
+    );
+    let case2 = Case::new(0x22, 0x32, &[5]);
+    let mut early = case2.req(&ctx);
+    early.committed_at_ns = 1_762_000_000_000_000_100;
+    assert_eq!(
+        block_on(commit_part(&md, &req(&early)))
+            .unwrap()
+            .part_generation,
+        2
+    );
+    let p = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record;
+    assert_eq!(
+        p.staged_manifest_id,
+        Case::new(0x22, 0x32, &[5]).manifest.as_bytes().to_vec()
+    );
+}
 // q87 MP2c (lane nv-stx8): CP-017's upload-level reclaim gate over these helpers
 #[path = "multipart_mp2c_tests.rs"]
 mod mp2c;
+
+/// S6.25: a stored outbox event as (partition, commit order, type, outbox event ID, payload).
+type StoredEvent = (u16, u64, String, Vec<u8>, Vec<u8>);
+
+/// S6.25: every outbox event in the store as (partition, commit order, type, outbox event ID, payload), in key order,
+/// read back through SEAM-03's outbox codec.
+fn outbox_events(md: &Mem, ctx: &RequestContext) -> Vec<StoredEvent> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope(ctx), p, 0).unwrap();
+        for (k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            let order = u64::from_be_bytes(k[k.len() - 24..k.len() - 16].try_into().unwrap());
+            out.push((p, order, ev.r#type, ev.id, ev.data));
+        }
+    }
+    out
+}
+
+/// S6.25: the T1 records the test Complete's IDs name (`complete_audit`), each decoded through SEAM-18's audit codec
+/// (independent of the producer's builder): (partition, order, the decoded event).
+fn complete_records(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Vec<(u16, u64, nv_stx_telemetry::audit::proto::AuditEvent)> {
+    outbox_events(md, ctx)
+        .into_iter()
+        .filter(|(_, _, t, id, _)| t == "nvstx.audit.required.v1" && id == &vec![0xE8; 16])
+        .map(|(p, o, _, _, data)| {
+            (
+                p,
+                o,
+                nv_stx_telemetry::audit::decode(&data)
+                    .unwrap()
+                    .event()
+                    .clone(),
+            )
+        })
+        .collect()
+}
+
+/// S6.25: `e` is the T1 `io.object.published` record of commit `commit`, generation `generation`, at `version_seq`,
+/// in stream partition `p`, and is the last event its Complete committed in `p` (the builder's order).
+fn assert_complete_record(
+    md: &Mem,
+    ctx: &RequestContext,
+    rec: &(u16, u64, nv_stx_telemetry::audit::proto::AuditEvent),
+    commit: [u8; 16],
+    generation: [u8; 16],
+    version_seq: u64,
+) {
+    let (p, order, e) = rec;
+    assert_eq!(
+        *p,
+        crate::pipeline::committed_event::partition_of(bucket_ctx().bucket, &key(KEY)),
+        "the object's partition"
+    );
+    assert_eq!(
+        e.kind_code,
+        nv_stx_telemetry::audit::kinds::IO_OBJECT_PUBLISHED
+    );
+    assert_eq!(e.event_id, vec![0xE7; 16]);
+    let stream = e.stream.as_ref().unwrap();
+    assert_eq!(
+        stream.stream_kind,
+        nv_stx_telemetry::audit::proto::StreamKind::T1 as i32
+    );
+    assert_eq!(stream.partition, p.to_be_bytes().to_vec());
+    match e.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(nv_stx_telemetry::audit::proto::audit_details::Details::IoObjectPublished(d)) => {
+            assert_eq!(d.commit_id, commit.to_vec());
+            assert_eq!(d.internal_generation, generation.to_vec());
+            assert_eq!(
+                (d.public_version_id.as_str(), d.version_seq),
+                ("null", version_seq)
+            );
+        }
+        other => panic!("not io.object.published details: {other:?}"),
+    }
+    let last = outbox_events(md, ctx)
+        .into_iter()
+        .filter(|(q, ..)| q == p)
+        .map(|(_, o, ..)| o)
+        .max();
+    assert_eq!(
+        last,
+        Some(*order),
+        "the record is the partition's last event"
+    );
+}
+
+/// S6.25 (SEAM-05 E11; SEAM-18 owner's ruling of 11 November 2026) ALLOW, two-sync: a published Complete commits
+/// exactly one T1 `io.object.published` record of its version, with its `object.committed` and in the same
+/// transaction (one commit), LAST in the object's partition. Before S6.25 it committed none (nv-stx2's finding (1) on
+/// #1946).
+#[test]
+fn s625_a_two_sync_complete_commits_one_io_object_published_record_last() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let commits = md.0.lock().unwrap().commits;
+    let listed = listed_of(&[(1, E1), (2, E2)]);
+    let feed = nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap();
+    let out = complete_event(&md, &ctx, KEY, &listed, 0xC5, Some(feed)).unwrap();
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one transaction");
+    let recs = complete_records(&md, &ctx);
+    assert_eq!(recs.len(), 1, "one record per committed version");
+    assert_complete_record(
+        &md,
+        &ctx,
+        &recs[0],
+        [0xC5; 16],
+        *complete_gen().as_bytes(),
+        out.version_seq,
+    );
+    // its object.committed is in the same partition, before the record
+    let committed = outbox_events(&md, &ctx)
+        .into_iter()
+        .find(|(.., t, id, _)| t == "nvstx.object.committed.v1" && id == &vec![0x26; 16])
+        .expect("the object.committed event");
+    assert_eq!(committed.0, recs[0].0);
+    assert!(committed.1 < recs[0].1);
+}
+
+/// S6.25 ALLOW and the SEAM-18 owner's conditions 2 and 3, one-sync: the ordered publication of an acked Complete
+/// commits exactly one T1 record (last in its partition), under the IDs its carrier named; a re-run of the same
+/// Complete (a replay or settle) writes no second record, and nothing refused or aborted is audited.
+#[test]
+fn s625_an_ordered_complete_commits_one_record_and_a_rerun_writes_no_second() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Published, false)
+    );
+    let recs = complete_records(&md, &ctx);
+    assert_eq!(recs.len(), 1);
+    assert_complete_record(&md, &ctx, &recs[0], [0xD1; 16], [0xD1 ^ 0x0F; 16], 1);
+    // condition 2: the same Complete again (its marker settles it) writes no second record
+    let _ = ordered(&md, &ctx, &p, 0xD1, 100);
+    assert_eq!(
+        complete_records(&md, &ctx).len(),
+        1,
+        "a re-run wrote a second record"
+    );
+    // condition 3: a refused Complete (its upload is now Completed by another list) audits nothing
+    assert!(complete(&md, &ctx, KEY, &[(1, E1)], 0xC9).is_err());
+    assert_eq!(complete_records(&md, &ctx).len(), 1);
+}
+
+/// S6.25 PRESERVE: an acked Complete superseded by a later PUT of its key publishes no version, so it writes no record
+/// (the PUT has its own).
+#[test]
+fn s625_a_superseded_ordered_complete_writes_no_record() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let p = plan(&md, &ctx, &[(1, E1), (2, E2)]).unwrap();
+    let case = Case::new(0x43, 0x83, &[5]);
+    let mut put = case.req(&ctx);
+    put.committed_at_ns = T0 + 150;
+    put.tso_ordered = true;
+    block_on(crate::pipeline::publication::publish(&md, &put)).unwrap();
+    assert_eq!(
+        ordered(&md, &ctx, &p, 0xD1, 100).unwrap(),
+        (CompleteFate::Superseded, false)
+    );
+    assert!(complete_records(&md, &ctx).is_empty());
+}

@@ -106,6 +106,14 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// A send blocked on a full socket fails only after this long: SEAM-08 §3.18's 60 s exec idle, the same rule as the lb's
 /// send (lane nv-stx8), so a slow but live peer under load never loses its session to a 1 s stall.
 const SEND_IDLE: Duration = Duration::from_secs(60);
+/// The first pause after a send the kernel refused for want of memory (`ENOBUFS`, `ENOMEM`): S6.29 arm B (i8ge, 724 GB of
+/// page cache) saw 7,070 GET window sends fail with ENOBUFS, a transient shortage, and each one lost its GET.
+const SHORT_FIRST: Duration = Duration::from_millis(1);
+/// The longest pause between those retries (each pause doubles up to it).
+const SHORT_CAP: Duration = Duration::from_millis(64);
+/// How long the retries of one packet may go on (within the send's `idle` bound): past it the send fails as
+/// short-of-memory, and the stream answers a retryable overload, never a lost transport.
+const SHORT_BUDGET: Duration = Duration::from_secs(5);
 /// SEAM-08 §3.25 `rpc.max_streams_per_session` default.
 const MAX_STREAMS: u32 = 1_024;
 /// Control-event credits granted per stream (no SEAM-08 tunable names it yet; no stream carries events before D9-1).
@@ -337,10 +345,12 @@ impl core::fmt::Debug for OwnAdmission {
 
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 impl OwnAdmission {
-    /// Storage's admission if its own decision verifies now, `None` (logged at warn with the generation and the
+    /// Storage's admission if its own decision verifies now, `Err` (logged at warn with the generation and the
     /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
     /// Time is the identity's clock: on a bed [`bed_system_clock`], the SEAM-13 §3.15a stand-in for trusted time.
-    pub(crate) fn admitted_now(&self) -> Option<nv_stx_types::context::AdmissionRef> {
+    pub(crate) fn admitted_now(
+        &self,
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         // SEAM-13 INV-ID-57: the identity's clock (the bed's §3.15a stand-in, or a product path's SEAM-06 time)
         let (now_ms, _) = (self.clock)();
         let keys = self.peers.member_keys();
@@ -379,9 +389,9 @@ impl OwnAdmission {
     fn logged(
         &self,
         answer: Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted>,
-    ) -> Option<nv_stx_types::context::AdmissionRef> {
+    ) -> Result<nv_stx_types::context::AdmissionRef, own_admission::NotAdmitted> {
         match answer {
-            Ok(a) => Some(a),
+            Ok(a) => Ok(a),
             Err(why) => {
                 tracing::warn!(
                     generation = self.generation,
@@ -389,7 +399,7 @@ impl OwnAdmission {
                     clock = self.clock_label,
                     "storage's own admission is not current; no recovery context is minted"
                 );
-                None
+                Err(why)
             }
         }
     }
@@ -1300,10 +1310,18 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         // CRCs (exec::put `PutExec::window`)
         .with(Feature::PERMIT_CRC32C)
         // bit 12 (OD-RPC-15 (b)): a Dispatch may reserve its own credit at check e (exec `admit`, `GrantSlot::reserve_inline`)
-        .with(Feature::EXEC_RESERVE_INLINE);
+        .with(Feature::EXEC_RESERVE_INLINE)
+        // S4.6 slice 3c: a DELETE whose context names a version removes exactly it (object-io `delete_named`)
+        .with(Feature::EXEC_DELETE_VERSION)
+        // S4.6 Object Lock slice 2: a lock-enabled CreateBucket (BucketTarget.object_lock_enabled) and bucket ops 8/9
+        // (exec::serve `put_lock_config` / `get_lock_config`); with no lock provider bound each is answered 501 here
+        .with(Feature::EXEC_OBJECT_LOCK_CONFIG);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
-        supported = supported.with(Feature::META_POLICY_STATE);
+        // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
+        supported = supported
+            .with(Feature::META_POLICY_STATE)
+            .with(Feature::META_LIST_VERSIONS);
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay_offered() {
@@ -1418,6 +1436,9 @@ pub(crate) trait ExecConn: Send {
         kind: nv_stx_rpc::exec::TargetKind,
         io: &mut dyn crate::exec::route_put::StreamIo,
     ) -> proto::ResponseEnvelope;
+    /// After the terminal answer `resp` to `env` was sent (SEAM-18 §3.7: a refusal's S1 record is handed over after
+    /// the answer, never before and never waited on). Nothing by default.
+    fn answered(&mut self, _env: &proto::Envelope, _resp: &proto::ResponseEnvelope) {}
 }
 
 /// SEAM-13 §3.15a checks 1-3 on a peer's credentials, on `ident`'s clock and peer trust (the bed's signers file or the
@@ -1529,8 +1550,43 @@ enum Recv {
     Wake,
 }
 
+/// The two sends [`send_packet`] makes, so a test can stand in a socket the kernel refuses for want of memory.
+trait PacketSend {
+    fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError>;
+    fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError>;
+    /// The socket's `SO_SNDBUF` as the kernel reports it, for the log of a refusal; `None` when unknown.
+    fn sndbuf(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl PacketSend for SeqpacketSocket {
+    fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError> {
+        SeqpacketSocket::try_send_vectored(self, parts)
+    }
+    fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
+        SeqpacketSocket::send_vectored(self, parts)
+    }
+    fn sndbuf(&self) -> Option<usize> {
+        rustix::net::sockopt::socket_send_buffer_size(self.as_fd()).ok()
+    }
+}
+
+/// `true` for a send the kernel refused for want of memory now (`ENOBUFS`, `ENOMEM`): nothing was sent, and the same
+/// packet may go once memory is free again (S6.29 arm B: a large packet's buffer could not be allocated under page-cache
+/// fragmentation). Never a lost peer.
+fn short_of_memory(e: &SeqpacketError) -> bool {
+    matches!(e, SeqpacketError::Io(io) if io.raw_os_error().is_some_and(|n| {
+        n == rustix::io::Errno::NOBUFS.raw_os_error() || n == rustix::io::Errno::NOMEM.raw_os_error()
+    }))
+}
+
 /// Sends one packet: `try_send` first; on a full socket, blocking sends in `SO_SNDTIMEO` slices ([`SEND_TIMEOUT`]) until
 /// the packet goes or `idle` has passed since the socket was found full. Returns how long it waited, with the error.
+///
+/// A send refused for want of memory ([`short_of_memory`]) sent nothing: the same packet goes again after a pause that
+/// starts at [`SHORT_FIRST`] and doubles up to [`SHORT_CAP`], for at most [`SHORT_BUDGET`] (or `idle`, if shorter) from
+/// the first refusal; past that the send fails with that error, which the stream answers as a retryable overload.
 ///
 /// The session runs on this one thread, so while a send blocks nothing is read: the last packet received from the peer
 /// is never later than the send's start, and the idle clock starts there (the lb's rule, "fail only after 60 s with no
@@ -1538,18 +1594,30 @@ enum Recv {
 /// nothing and the same packet goes again.
 ///
 /// The packet is `parts` joined in order (one `sendmsg`), so a GET window's payload is sent from its own buffer.
-fn send_packet(
-    sock: &SeqpacketSocket,
+fn send_packet<S: PacketSend + ?Sized>(
+    sock: &S,
     parts: &[IoSlice<'_>],
     idle: Duration,
 ) -> Result<Duration, (SeqpacketError, Duration)> {
     let start = Instant::now();
+    let mut short = Short::new(idle);
     loop {
         match sock.try_send_vectored(parts) {
-            Ok(true) => return Ok(Duration::ZERO),
+            Ok(true) => {
+                return Ok(if short.since.is_some() {
+                    start.elapsed()
+                } else {
+                    Duration::ZERO
+                });
+            }
             Ok(false) => break,
             // a signal interrupted the call: nothing was sent
             Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if short_of_memory(&e) => {
+                if !short.wait(sock, parts, &e) {
+                    return Err((e, start.elapsed()));
+                }
+            }
             Err(e) => return Err((e, start.elapsed())),
         }
     }
@@ -1563,8 +1631,64 @@ fn send_packet(
             // one slice passed with no room: the peer has not read yet
             Err(SeqpacketError::Io(e))
                 if e.kind() == std::io::ErrorKind::WouldBlock && full.elapsed() < idle => {}
+            Err(e) if short_of_memory(&e) => {
+                if !short.wait(sock, parts, &e) {
+                    return Err((e, full.elapsed()));
+                }
+            }
             Err(e) => return Err((e, full.elapsed())),
         }
+    }
+}
+
+/// The retries of one packet the kernel refused for want of memory ([`send_packet`]).
+struct Short {
+    /// When the first refusal came.
+    since: Option<Instant>,
+    /// The next pause.
+    pause: Duration,
+    /// How long the retries may go on.
+    budget: Duration,
+}
+
+impl Short {
+    fn new(idle: Duration) -> Self {
+        Self {
+            since: None,
+            pause: SHORT_FIRST,
+            budget: idle.min(SHORT_BUDGET),
+        }
+    }
+
+    /// Pauses before the next try and returns `true`, or returns `false` when the budget is spent. The first refusal of
+    /// a packet is logged with the packet's size and the socket's `SO_SNDBUF` (the XO's instrumentation of the S6.29 arm
+    /// B ENOBUFS: which of the frame size, the send buffer or memory pressure refuses it is not yet known).
+    fn wait<S: PacketSend + ?Sized>(
+        &mut self,
+        sock: &S,
+        parts: &[IoSlice<'_>],
+        e: &SeqpacketError,
+    ) -> bool {
+        if self.since.is_none() {
+            tracing::warn!(
+                bytes = parts.iter().map(|p| p.len()).sum::<usize>(),
+                sndbuf = sock.sndbuf(),
+                errno = ?match e {
+                    SeqpacketError::Io(io) => io.raw_os_error(),
+                    _ => None,
+                },
+                budget_ms = u64::try_from(self.budget.as_millis()).unwrap_or(u64::MAX),
+                "storage: a frame send was refused for want of memory; retrying it"
+            );
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        let left = self.budget.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(self.pause.min(left));
+        self.pause = self.pause.saturating_mul(2).min(SHORT_CAP);
+        true
     }
 }
 
@@ -1577,6 +1701,9 @@ struct Conn {
     /// Since when `recv` has found a packet already waiting on every call (the timer deferred); `None` once it found
     /// none, and after a send that blocked (its packets queued unread, so the window starts again).
     reading_since: std::cell::Cell<Option<Instant>>,
+    /// `true` when the last frame send failed for want of memory ([`short_of_memory`]), not for a lost peer: a stream
+    /// answers it as a retryable overload.
+    send_short: std::cell::Cell<bool>,
     /// The one packet buffer of the GET `WindowPosted` frames ([`Conn::send_window`]), reused for every window and
     /// wiped once, when the connection drops. Every other frame gets its own packet, wiped after its send.
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
@@ -1588,6 +1715,7 @@ struct Conn {
     #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
     /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
     /// (operator q44 R-E) Reads take a passed descriptor: set at Ready when bit 19 was negotiated, cleared at the bind.
     take_fd: bool,
@@ -1617,6 +1745,27 @@ const UNIX_PACKET_OVERHEAD: usize = 32;
 /// `len`, the window's key and length, and `crc32c`, each at its longest varint (41 bytes), rounded up.
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 const WINDOW_EVENT_OVERHEAD: usize = 64;
+
+/// The largest packet, header included, that a GET `WindowPosted` frame is sent in, whatever `SO_SNDBUF` allows.
+/// Linux's `unix_dgram_sendmsg` puts at most `MAX_SKB_FRAGS` pages of a packet in page fragments, and the rest in one
+/// linear head from a single kmalloc charged to the sender's memory cgroup (`GFP_KERNEL_ACCOUNT`). When that
+/// allocation fails, the send fails with ENOBUFS. A 512 KiB window, which a host with a large `wmem_max` allowed,
+/// needs a head of about 450 KB, an order-7 page allocation; under page-cache pressure that failed thousands of times
+/// a minute on the S6.29 arm B host, 12 November 2026. At this size the head stays near 16 KB (4 KiB pages, 17
+/// fragments), well inside a non-costly allocation, and the window, rounded down to a power of two, is 64 KiB.
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+pub(crate) const INLINE_PACKET_SAFE: usize = 81_920;
+
+/// The most window bytes one GET `WindowPosted` frame carries: the session's agreed frame bound (`body_bound`), the
+/// socket's packet cap (`send_cap`, a body length) and [`INLINE_PACKET_SAFE`], whichever is lowest, less the event's
+/// own fields.
+#[cfg_attr(not(feature = "data-path"), allow(dead_code))]
+fn window_cap_of(body_bound: usize, send_cap: usize) -> usize {
+    body_bound
+        .min(send_cap)
+        .min(INLINE_PACKET_SAFE.saturating_sub(HEADER_LEN))
+        .saturating_sub(WINDOW_EVENT_OVERHEAD)
+}
 
 thread_local! {
     /// Whether this session thread holds one unit of quiet-placement load (each session runs on its own thread).
@@ -1704,6 +1853,8 @@ impl Conn {
             // the send blocked: what the peer sent meanwhile is read before the timer runs (`recv`)
             self.reading_since.set(None);
         }
+        self.send_short
+            .set(sent.as_ref().is_err_and(|(e, _)| short_of_memory(e)));
         match sent {
             Ok(waited) => {
                 if waited >= SEND_TIMEOUT {
@@ -1725,6 +1876,9 @@ impl Conn {
                         _ => None,
                     },
                     waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    short_of_memory = short_of_memory(&e),
+                    bytes = parts.iter().map(|p| p.len()).sum::<usize>(),
+                    send_cap = self.send_cap,
                     error = %e,
                     "storage: a frame send failed"
                 );
@@ -1813,11 +1967,63 @@ impl Conn {
         self.recv_inner(stop, wake, true)
     }
 
+    /// S6.27 (`put_zero_copy`): [`Conn::recv`] that receives a packet of at most `frame_pool::FRAME_LEN` bytes into a
+    /// pooled buffer of its own, handed back in `frame` (header included): its bytes never touch the connection's
+    /// buffer, so a window decoded from it is a slice of the received memory. A larger packet, one whose length cannot
+    /// be peeked, and every packet while a descriptor may ride (`take_fd`) are received into the connection's buffer as
+    /// [`Conn::recv`] receives them (`frame` stays `None`).
+    #[cfg(feature = "data-path")]
+    fn recv_owned(&mut self, stop: &AtomicBool, frame: &mut Option<prost::bytes::Bytes>) -> Recv {
+        self.recv_into(stop, None, false, Some(frame))
+    }
+
+    /// One packet into a pooled buffer ([`Conn::recv_owned`]): `None` when the packet is not for one (too large, or its
+    /// length could not be peeked), and the plain receive then reads it.
+    #[cfg(feature = "data-path")]
+    fn recv_pooled(
+        &self,
+        frame: &mut Option<prost::bytes::Bytes>,
+    ) -> Option<Result<usize, SeqpacketError>> {
+        // MSG_PEEK | MSG_TRUNC: the waiting packet's full length, nothing consumed (one reader per socket)
+        let mut none: [u8; 0] = [];
+        let peeked = rustix::net::recv(
+            self.sock.as_fd(),
+            &mut none[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
+        );
+        let len = match peeked {
+            Ok((_, len)) if len > 0 && len <= frame_pool::FRAME_LEN => len,
+            _ => return None,
+        };
+        let mut buf = frame_pool::take();
+        match self.sock.recv(&mut buf) {
+            Ok(n) => {
+                debug_assert_eq!(n, len);
+                *frame = Some(frame_pool::freeze(buf, n));
+                Some(Ok(n))
+            }
+            Err(e) => {
+                frame_pool::give_back(buf);
+                Some(Err(e))
+            }
+        }
+    }
+
     fn recv_inner(
         &mut self,
         stop: &AtomicBool,
         wake: Option<BorrowedFd<'_>>,
         idle_wait: bool,
+    ) -> Recv {
+        self.recv_into(stop, wake, idle_wait, None)
+    }
+
+    fn recv_into(
+        &mut self,
+        stop: &AtomicBool,
+        wake: Option<BorrowedFd<'_>>,
+        idle_wait: bool,
+        mut frame: Option<&mut Option<prost::bytes::Bytes>>,
     ) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -1853,7 +2059,20 @@ impl Conn {
                     Err(_) => return Recv::Closed,
                 }
             }
-            let got = if self.take_fd {
+            // S6.27: a fresh receive; the previous call's pooled frame (if any) was the caller's
+            if let Some(f) = frame.as_deref_mut() {
+                *f = None;
+            }
+            #[cfg(feature = "data-path")]
+            let pooled = match frame.as_deref_mut() {
+                Some(f) if !self.take_fd => self.recv_pooled(f),
+                _ => None,
+            };
+            #[cfg(not(feature = "data-path"))]
+            let pooled: Option<Result<usize, SeqpacketError>> = None;
+            let got = if let Some(got) = pooled {
+                got
+            } else if self.take_fd {
                 // operator q44 R-E: until the bind, a packet may carry the relay pool's descriptor (one, CLOEXEC; a
                 // packet with more, or with other control data, is refused by recv_with_fd)
                 self.sock.recv_with_fd(&mut self.buf).map(|(n, fd)| {
@@ -1884,8 +2103,12 @@ impl Conn {
                 Err(_) => return Recv::Closed,
             };
             let limits = self.session.decode_limits();
-            let decoded = frame::decode_datagram(self.buf.get(..n).unwrap_or_default(), limits)
-                .map(|(h, _)| h);
+            // S6.27: a pooled packet is decoded from its own buffer; every other one from the connection's
+            let packet = match frame.as_deref() {
+                Some(Some(f)) => f.get(..n).unwrap_or_default(),
+                _ => self.buf.get(..n).unwrap_or_default(),
+            };
+            let decoded = frame::decode_datagram(packet, limits).map(|(h, _)| h);
             // Quiet placement (SEAM-19 §3.10): a REQUEST makes this session thread one unit of load until it next waits
             if decoded
                 .as_ref()
@@ -1896,7 +2119,11 @@ impl Conn {
             match decoded {
                 Ok(h) => return Recv::Frame(h, n),
                 Err(e) => {
-                    self.wipe(n);
+                    // a pooled packet is wiped as its buffer goes back (`frame_pool`)
+                    match frame.as_deref_mut() {
+                        Some(f) if f.is_some() => *f = None,
+                        _ => self.wipe(n),
+                    }
                     if let Disposition::SessionError(st) = e.disposition() {
                         self.send_session_error(st, &session_error_for(st));
                     }
@@ -1915,6 +2142,14 @@ impl Conn {
     fn feed(&mut self, h: FrameHeader, n: usize) -> bool {
         let now = self.now();
         let body = self.buf.get(HEADER_LEN..n).unwrap_or_default();
+        let actions = self.session.on_frame(h, body, now);
+        self.exec(actions)
+    }
+
+    /// S6.27: [`Conn::feed`] for a frame received into a pooled buffer ([`Conn::recv_owned`]), `body` its body.
+    #[cfg(feature = "data-path")]
+    fn feed_body(&mut self, h: FrameHeader, body: &[u8]) -> bool {
+        let now = self.now();
         let actions = self.session.on_frame(h, body, now);
         self.exec(actions)
     }
@@ -2006,6 +2241,7 @@ fn serve_admitted(
         started: Instant::now(),
         buf: Zeroizing::new(Vec::new()),
         reading_since: std::cell::Cell::new(None),
+        send_short: std::cell::Cell::new(false),
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         send_cap,
         relay: None,
@@ -2787,7 +3023,21 @@ fn answer_exec(
             body: None,
         },
     };
-    send_terminal(conn, stream_id, &resp)
+    send_then_answered(|r| send_terminal(conn, stream_id, r), exec, env, &resp)
+}
+
+/// Sends an exec request's terminal answer, then hands it to [`ExecConn::answered`]: a refusal's S1 record follows
+/// the answer, never precedes it (SEAM-18 §3.7 "Integrity alarms"; nv-stx3's ruling 4). Gives what `send` gave.
+#[cfg(feature = "data-path")]
+fn send_then_answered(
+    send: impl FnOnce(&proto::ResponseEnvelope) -> bool,
+    exec: &mut dyn ExecConn,
+    env: &proto::Envelope,
+    resp: &proto::ResponseEnvelope,
+) -> bool {
+    let sent = send(resp);
+    exec.answered(env, resp);
+    sent
 }
 
 /// D9-4 PILOT: one `Dispatch` stream's EVENT frames over the session: each one received returns one event credit to
@@ -2834,6 +3084,69 @@ impl Drop for ConnStream<'_> {
     }
 }
 
+/// An event of this stream as [`ConnStream::pump_any`] decoded it: from the connection's buffer (its window a `Vec`
+/// copy), or (S6.27) from a pooled packet of its own (its window a `Bytes` slice of that packet).
+#[cfg(feature = "data-path")]
+enum Held {
+    Plain(nv_stx_rpc::proto::exec::StreamEvent),
+    Shared(nv_stx_rpc::proto::exec::StreamEventShared),
+}
+
+#[cfg(feature = "data-path")]
+impl Held {
+    fn into_plain(self) -> nv_stx_rpc::proto::exec::StreamEvent {
+        match self {
+            Self::Plain(e) => e,
+            Self::Shared(e) => e.into(),
+        }
+    }
+
+    fn into_shared(self) -> nv_stx_rpc::proto::exec::StreamEventShared {
+        match self {
+            Self::Plain(e) => e.into(),
+            Self::Shared(e) => e,
+        }
+    }
+
+    fn is_window(&self) -> bool {
+        match self {
+            Self::Plain(e) => payload_window(e),
+            Self::Shared(e) => matches!(
+                e.event,
+                Some(nv_stx_rpc::proto::exec::stream_event_shared::Event::WindowPosted(_))
+            ),
+        }
+    }
+}
+
+/// Wipes the frame just handled: a pooled packet by dropping it (its buffer is wiped as it goes back, `frame_pool`),
+/// any other in the connection's buffer ([`Conn::wipe`]), as before.
+#[cfg(feature = "data-path")]
+fn wipe_frame(conn: &mut Conn, n: usize, frame: &mut Option<prost::bytes::Bytes>) {
+    if frame.take().is_none() {
+        conn.wipe(n);
+    }
+}
+
+/// The body of the frame just received: the pooled packet's, or the connection buffer's ([`Conn::body`]).
+#[cfg(feature = "data-path")]
+fn frame_body<'a>(conn: &'a Conn, frame: Option<&'a prost::bytes::Bytes>, n: usize) -> &'a [u8] {
+    match frame {
+        Some(f) => f.get(HEADER_LEN..n).unwrap_or_default(),
+        None => conn.body(n),
+    }
+}
+
+/// A pooled packet's body as a `Bytes` slice of it (empty for a packet shorter than its header).
+#[cfg(feature = "data-path")]
+fn frame_body_bytes(f: &prost::bytes::Bytes, n: usize) -> prost::bytes::Bytes {
+    if HEADER_LEN <= n && n <= f.len() {
+        f.slice(HEADER_LEN..n)
+    } else {
+        prost::bytes::Bytes::new()
+    }
+}
+
 #[cfg(feature = "data-path")]
 impl ConnStream<'_> {
     /// Reads one frame and handles it. `Err` when the session ended; `Ok(Some(ev))` for an event of this stream.
@@ -2841,30 +3154,66 @@ impl ConnStream<'_> {
         &mut self,
     ) -> Result<Option<nv_stx_rpc::proto::exec::StreamEvent>, crate::exec::route_put::StreamClosed>
     {
+        self.pump_any(false).map(|e| e.map(Held::into_plain))
+    }
+
+    /// [`Self::pump`]; with `owned` (S6.27, [`StreamIo::recv_event_shared`]) the frame is received into a pooled buffer
+    /// of its own ([`Conn::recv_owned`]) and an event of this stream is decoded from it as a [`Held::Shared`], its
+    /// window a slice of that buffer. Without `owned` (every other read) this is the connection-buffer path as it was.
+    fn pump_any(
+        &mut self,
+        owned: bool,
+    ) -> Result<Option<Held>, crate::exec::route_put::StreamClosed> {
         use crate::exec::route_put::StreamClosed;
+        let mut frame: Option<prost::bytes::Bytes> = None;
         let (h, n) = loop {
-            match self.conn.recv(self.stop) {
+            let got = if owned {
+                self.conn.recv_owned(self.stop, &mut frame)
+            } else {
+                self.conn.recv(self.stop)
+            };
+            match got {
                 Recv::Frame(h, n) => break (h, n),
                 // never without a wake descriptor
                 Recv::Wake => continue,
                 Recv::Closed | Recv::Stop => return Err(StreamClosed),
             }
         };
-        if self.conn.feed(h, n) {
-            self.conn.wipe(n);
+        let closed = match &frame {
+            Some(f) => self
+                .conn
+                .feed_body(h, f.get(HEADER_LEN..n).unwrap_or_default()),
+            None => self.conn.feed(h, n),
+        };
+        if closed {
+            wipe_frame(self.conn, n, &mut frame);
             return Err(StreamClosed);
         }
         let other = h.stream_id();
         let ft = h.frame_type();
         if other == self.id && ft == FrameType::Event {
-            let ev = nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n));
+            let ev = match &frame {
+                // S6.27: decoded from the pooled packet itself, so the window is a slice of it (no copy)
+                Some(f) => {
+                    nv_stx_rpc::proto::exec::StreamEventShared::decode(frame_body_bytes(f, n))
+                        .map(Held::Shared)
+                }
+                None => {
+                    nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n)).map(Held::Plain)
+                }
+            };
             // a PUT window's bytes (object bytes only, already copied out by the decode) stay until the next frame
-            // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped
-            if ev.as_ref().is_ok_and(payload_window) {
-                self.unwiped = self.unwiped.max(n);
-            } else {
-                self.conn.wipe(n);
+            // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped.
+            // S6.27: a pooled packet is never in the connection's buffer: a window's slices keep it, and it is wiped
+            // when the last of them drops (`frame_pool`); any other event's goes back wiped with `frame` here
+            if frame.is_none() {
+                if ev.as_ref().is_ok_and(Held::is_window) {
+                    self.unwiped = self.unwiped.max(n);
+                } else {
+                    self.conn.wipe(n);
+                }
             }
+            drop(frame);
             // the event is consumed: its credit goes back to the lb in batches of half the window
             // (`machine::credit_batch`), so the lb always keeps more than half its allowance and a small PUT's events
             // cost no STREAM_CREDIT (SEAM-08 §3.6 rule 9; the bound is unchanged: one credit per event received)
@@ -2880,16 +3229,16 @@ impl ConnStream<'_> {
             return ev.map(Some).map_err(|_| StreamClosed);
         }
         if other == self.id && ft == FrameType::Cancel {
-            self.conn.wipe(n);
+            wipe_frame(self.conn, n, &mut frame);
             return Err(StreamClosed);
         }
         let opened = ft == FrameType::Request
             && other != self.id
             && self.conn.session.open_streams().contains(&other);
         // as in the Ready loop: a META REQUEST's envelope is decoded before the wipe
-        let env =
-            (opened && self.meta.is_some()).then(|| proto::Envelope::decode(self.conn.body(n)));
-        self.conn.wipe(n);
+        let env = (opened && self.meta.is_some())
+            .then(|| proto::Envelope::decode(frame_body(self.conn, frame.as_ref(), n)));
+        wipe_frame(self.conn, n, &mut frame);
         if !opened {
             return Ok(None);
         }
@@ -3035,6 +3384,10 @@ fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
 
 #[cfg(feature = "data-path")]
 impl crate::exec::route_put::StreamIo for ConnStream<'_> {
+    fn send_failed_short(&self) -> bool {
+        self.conn.send_short.get()
+    }
+
     fn recv_event(
         &mut self,
     ) -> Result<nv_stx_rpc::proto::exec::StreamEvent, crate::exec::route_put::StreamClosed> {
@@ -3044,6 +3397,22 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
         loop {
             if let Some(ev) = self.pump()? {
                 return Ok(ev);
+            }
+        }
+    }
+
+    // S6.27 (`put_zero_copy`): each frame into a pooled buffer of its own, the window decoded as a slice of it. An event
+    // already held (an early window the session read meanwhile) was decoded as before and is converted, uncopied.
+    fn recv_event_shared(
+        &mut self,
+    ) -> Result<nv_stx_rpc::proto::exec::StreamEventShared, crate::exec::route_put::StreamClosed>
+    {
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(ev.into());
+        }
+        loop {
+            if let Some(ev) = self.pump_any(true)? {
+                return Ok(ev.into_shared());
             }
         }
     }
@@ -3221,13 +3590,12 @@ impl Conn {
         }
     }
 
-    /// The most window bytes one GET `WindowPosted` frame can carry on this connection: the session's agreed frame
-    /// bound or the socket's packet cap, whichever is lower, less the event's own fields.
+    /// The most window bytes one GET `WindowPosted` frame can carry on this connection ([`window_cap_of`]).
     fn window_cap(&self) -> usize {
-        usize::try_from(self.session.decode_limits().body_bound())
-            .unwrap_or(0)
-            .min(self.send_cap)
-            .saturating_sub(WINDOW_EVENT_OVERHEAD)
+        window_cap_of(
+            usize::try_from(self.session.decode_limits().body_bound()).unwrap_or(0),
+            self.send_cap,
+        )
     }
 }
 
@@ -3373,6 +3741,10 @@ fn serve(
 #[cfg(test)]
 pub(crate) mod product_tests;
 
+// S6.27 (`put_zero_copy`): each shared PUT window's frame in a receive buffer of its own (`StreamIo::recv_event_shared`)
+#[cfg(feature = "data-path")]
+mod frame_pool;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3450,16 +3822,21 @@ mod tests {
         assert!(s.contains(Feature::PERMIT_SHA256));
         // §3.3: the continued Complete part list is supported, never required
         assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
+        // S4.6 Object Lock slice 2: bit 23 (lock-enabled create, bucket ops 8/9) is supported, never required
+        assert!(s.contains(Feature::EXEC_OBJECT_LOCK_CONFIG));
         assert!(!s.contains(Feature::META_POLICY_STATE));
+        assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert_eq!(o.role, ServiceRole::Storage);
-        // PRESERVE (Q8): with a META host, bit 15 is supported and still never required; nothing else changes
+        // PRESERVE (Q8): with a META host, bits 15 and 21 (the versions-mode ListObjects the host answers) are
+        // supported and still never required; nothing else changes
         let m = local_hello(true).expect("offer");
         assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
         assert_eq!(m.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
         assert_eq!(
             m.offer.supported(),
-            s.with(Feature::META_POLICY_STATE),
-            "bit 15 is the only difference"
+            s.with(Feature::META_POLICY_STATE)
+                .with(Feature::META_LIST_VERSIONS),
+            "bits 15 and 21 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
     }
@@ -3855,6 +4232,7 @@ mod tests {
                 .expect("clock"),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -3940,6 +4318,86 @@ mod tests {
             usize::MAX,
             "the packet arrived"
         );
+    }
+
+    /// A socket whose first `refusals` sends fail with `errno` (nothing sent), then take every packet whole.
+    struct NoMem {
+        errno: rustix::io::Errno,
+        refusals: std::cell::Cell<u32>,
+        tries: std::cell::Cell<u32>,
+        sent: std::cell::RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl NoMem {
+        fn new(errno: rustix::io::Errno, refusals: u32) -> Self {
+            Self {
+                errno,
+                refusals: std::cell::Cell::new(refusals),
+                tries: std::cell::Cell::new(0),
+                sent: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PacketSend for NoMem {
+        fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError> {
+            self.tries.set(self.tries.get() + 1);
+            let left = self.refusals.get();
+            if left > 0 {
+                self.refusals.set(left - 1);
+                return Err(self.errno.into());
+            }
+            self.sent
+                .borrow_mut()
+                .push(parts.iter().flat_map(|p| p.iter().copied()).collect());
+            Ok(true)
+        }
+        fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
+            match self.try_send_vectored(parts)? {
+                true => Ok(()),
+                false => Err(SeqpacketError::Io(std::io::ErrorKind::WouldBlock.into())),
+            }
+        }
+    }
+
+    /// S6.29 arm B: sends the kernel refuses for want of memory (ENOBUFS, then ENOMEM) are retried after a pause, and
+    /// the packet then goes exactly once with its bytes intact; the send reports that it waited.
+    #[test]
+    fn a_send_refused_for_want_of_memory_goes_once_memory_is_free() {
+        for errno in [rustix::io::Errno::NOBUFS, rustix::io::Errno::NOMEM] {
+            let sock = NoMem::new(errno, 3);
+            let waited = send_packet(
+                &sock,
+                &[IoSlice::new(b"the "), IoSlice::new(b"window")],
+                Duration::from_secs(10),
+            )
+            .expect("sent after the refusals");
+            assert_eq!(sock.tries.get(), 4, "{errno:?}");
+            assert_eq!(*sock.sent.borrow(), [b"the window".to_vec()], "{errno:?}");
+            assert!(waited > Duration::ZERO, "{errno:?}: {waited:?}");
+        }
+    }
+
+    /// A shortage that outlasts the retry budget (here the 300 ms idle bound) fails the send as short-of-memory, after
+    /// several paced tries and within the bound; any other error (a lost peer) fails at once, never retried.
+    #[test]
+    fn a_shortage_past_the_budget_fails_as_short_of_memory_and_another_error_is_not_retried() {
+        let sock = NoMem::new(rustix::io::Errno::NOBUFS, u32::MAX);
+        let start = Instant::now();
+        let (e, _) = send_packet(&sock, &[IoSlice::new(b"x")], Duration::from_millis(300))
+            .expect_err("never sent");
+        let took = start.elapsed();
+        assert!(short_of_memory(&e), "{e:?}");
+        assert!(took >= Duration::from_millis(300), "took {took:?}");
+        assert!(took < Duration::from_secs(2), "took {took:?}");
+        assert!(sock.tries.get() > 3, "tries {}", sock.tries.get());
+        assert!(sock.sent.borrow().is_empty());
+
+        let lost = NoMem::new(rustix::io::Errno::PIPE, u32::MAX);
+        let (e, _) = send_packet(&lost, &[IoSlice::new(b"x")], Duration::from_secs(10))
+            .expect_err("a lost peer");
+        assert!(!short_of_memory(&e), "{e:?}");
+        assert_eq!(lost.tries.get(), 1);
     }
 
     #[test]
@@ -4095,6 +4553,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4161,6 +4620,115 @@ mod tests {
         assert!(w.window.iter().all(|b| *b == 0), "the held copy reads zero");
     }
 
+    /// S6.27 (the PUT copy-cut, item a, `put_zero_copy`): a PUT window read with `recv_event_shared` is received into
+    /// a pooled buffer of its own and decoded as a slice of it: the window's bytes are the very memory the packet was
+    /// received into (the `frame_pool` test seam names it), never the connection's buffer, which stays all zero. A copy
+    /// anywhere between the `recv` and the decoded window (a decode into a `Vec`, a staging buffer) moves the window's
+    /// address out of the received packet and fails this. DENY (the oracle discriminates): the same frame read with
+    /// `recv_event` is decoded from the connection's buffer into a `Vec` copy, outside the packet's memory.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn s627_a_shared_window_is_a_slice_of_the_packet_it_was_received_into() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        use px::stream_event_shared::Event as Shared;
+        let (me, peer) = pair("s627-shared");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            relay_slots: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let bytes: Vec<u8> = (0..61_440u32).map(|i| (i % 251) as u8).collect();
+        let window = |seq: u32| px::StreamEvent {
+            event: Some(Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset: u64::from(seq) * 61_440,
+                len: 61_440,
+                window: bytes.clone(),
+                crc32c: 7,
+            })),
+        };
+        for seq in 0..2 {
+            let body = window(seq).encode_to_vec();
+            let len = u32::try_from(body.len()).expect("len");
+            let eh = FrameHeader::new(FrameType::Event, 0, id, len, DecodeLimits::PRE_HELLO)
+                .expect("hdr");
+            peer.send(&[&eh.encode()[..], &body[..]].concat())
+                .expect("window");
+        }
+        let n = HEADER_LEN + window(0).encode_to_vec().len();
+        let within = |p: &[u8], (at, len): (usize, usize)| {
+            let a = p.as_ptr() as usize;
+            a >= at && a + p.len() <= at + len
+        };
+        let mut io = ConnStream {
+            conn: &mut conn,
+            id,
+            stop: &stop,
+            meta: None,
+            keys: &keys,
+            pending: std::collections::VecDeque::new(),
+            owed: 0,
+            unwiped: 0,
+        };
+        // ALLOW: the shared read
+        let ev = crate::exec::route_put::StreamIo::recv_event_shared(&mut io).expect("window 0");
+        let Some(Shared::WindowPosted(w)) = ev.event else {
+            panic!("a window");
+        };
+        let packet = frame_pool::tests::last_frame().expect("received into a pooled buffer");
+        assert_eq!(packet.1, n, "the whole packet");
+        assert_eq!(&w.window[..], bytes.as_slice(), "the window's bytes");
+        assert_eq!((w.seq, w.len, w.crc32c), (0, 61_440, 7));
+        assert!(
+            within(&w.window, packet),
+            "the window is a slice of the received packet"
+        );
+        let cbuf = (io.conn.buf.as_ptr() as usize, io.conn.buf.len());
+        assert!(!within(&w.window, cbuf));
+        assert!(
+            io.conn.buf.iter().all(|b| *b == 0),
+            "the connection's buffer never held the window"
+        );
+        // DENY: the plain read of the next window decodes a Vec copy out of the connection's buffer
+        let ev = crate::exec::route_put::StreamIo::recv_event(&mut io).expect("window 1");
+        let Some(Event::WindowPosted(p)) = ev.event else {
+            panic!("a window");
+        };
+        assert_eq!(p.window, bytes);
+        assert_eq!(
+            frame_pool::tests::last_frame(),
+            Some(packet),
+            "no pooled receive for the plain read"
+        );
+        assert!(
+            !within(&p.window, packet) && !within(&p.window, cbuf),
+            "a copy"
+        );
+    }
+
     /// D36 per-window cost, receive side (the rule agreed with lane nv-stx8). PRESERVE: a received PUT window's frame
     /// bytes are not wiped (the decode copied them out; the next frame overwrites them). DENY: every other event
     /// (`Accepted`, with its payload-channel token) and a frame that fails to decode are wiped after the decode.
@@ -4181,6 +4749,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4279,6 +4848,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4397,6 +4967,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4476,6 +5047,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4598,6 +5170,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4680,6 +5253,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4805,6 +5379,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -4891,6 +5466,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
@@ -5058,6 +5634,39 @@ mod tests {
         }
     }
 
+    /// S6.29 ENOBUFS: a GET window packet stays within [`INLINE_PACKET_SAFE`] whatever the socket and the session
+    /// allow. Before the cap, a host whose `wmem_max` let `send_cap` reach the 1 MiB frame bound got a window of
+    /// 1 MiB − 64 (512 KiB after the power-of-two round), whose packet needed an order-7 kernel allocation. A session
+    /// before HELLO (64 KiB) and a small socket still bind below the cap.
+    #[test]
+    fn a_get_window_packet_stays_within_the_kernel_safe_size_whatever_the_socket_allows() {
+        let bound = usize::try_from(HARD_MAX_FRAME_BODY).expect("bound");
+        for send_cap in [
+            usize::MAX,
+            2 * 128 * 1024 * 1024,
+            bound,
+            425_952 - HEADER_LEN,
+        ] {
+            let cap = window_cap_of(bound, send_cap);
+            assert!(
+                HEADER_LEN + cap + WINDOW_EVENT_OVERHEAD <= INLINE_PACKET_SAFE,
+                "send_cap {send_cap}: window cap {cap}"
+            );
+            // the power-of-two window a GET then takes (serve.rs `inline_window`) is 64 KiB
+            assert_eq!(
+                1usize << (usize::BITS - 1 - cap.leading_zeros()),
+                65_536,
+                "send_cap {send_cap}"
+            );
+        }
+        // a lower bound still binds: the 64 KiB pre-HELLO session and a small socket
+        assert_eq!(
+            window_cap_of(65_536, usize::MAX),
+            65_536 - WINDOW_EVENT_OVERHEAD
+        );
+        assert_eq!(window_cap_of(bound, 40_000), 40_000 - WINDOW_EVENT_OVERHEAD);
+    }
+
     /// Stage 1 (XO GO, 7 November 2026): a GET window at the lb's 256 KiB plan size. DENY: on a socket with the default
     /// send buffer the packet is refused (it exceeds `SO_SNDBUF` − 32), and a session before HELLO caps a window under
     /// 64 KiB. ALLOW: after [`send_cap`]'s raise the same frame crosses in one packet, decodes as prost's `WindowPosted`
@@ -5094,6 +5703,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_short: std::cell::Cell::new(false),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: cap,
             relay: None,
@@ -5116,5 +5726,53 @@ mod tests {
         }
         // DENY: before HELLO the session's 64 KiB bound caps the window, whatever the socket takes
         assert_eq!(conn.window_cap(), 65_536 - WINDOW_EVENT_OVERHEAD);
+    }
+
+    /// An exec connection that only records when its answer hook runs.
+    #[cfg(feature = "data-path")]
+    struct OrderExec(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+    #[cfg(feature = "data-path")]
+    impl ExecConn for OrderExec {
+        fn reserve(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::ReserveCredits,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn dispatch(
+            &mut self,
+            _: &proto::Envelope,
+            _: &nv_stx_rpc::proto::exec::Dispatch,
+            _: nv_stx_rpc::exec::TargetKind,
+            _: &mut dyn crate::exec::route_put::StreamIo,
+        ) -> proto::ResponseEnvelope {
+            unreachable!("not called")
+        }
+        fn answered(&mut self, _: &proto::Envelope, _: &proto::ResponseEnvelope) {
+            self.0.lock().unwrap().push("answered");
+        }
+    }
+
+    /// SEAM-18 §3.7 (nv-stx3's ruling 4): the S1 hand-over runs after the answer was sent, also when the send failed.
+    #[cfg(feature = "data-path")]
+    #[test]
+    fn an_exec_answer_is_sent_before_it_is_handed_to_the_audit() {
+        for ok in [true, false] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut exec = OrderExec(Arc::clone(&log));
+            let sent = send_then_answered(
+                |_| {
+                    log.lock().unwrap().push("sent");
+                    ok
+                },
+                &mut exec,
+                &proto::Envelope::default(),
+                &proto::ResponseEnvelope::default(),
+            );
+            assert_eq!(sent, ok);
+            assert_eq!(*log.lock().unwrap(), ["sent", "answered"]);
+        }
     }
 }

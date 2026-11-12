@@ -29,18 +29,37 @@ fn plugin() -> ArtifactDigest {
 
 /// Journals a production-verified `provider` and `plugin` release and their staged trees under `d`.
 fn stage(d: &Path) {
+    stage_releases(
+        d,
+        &[
+            (ArtifactKind::Provider, PROVIDER_MANIFEST, "0.3.0"),
+            (ArtifactKind::Plugin, PLUGIN_MANIFEST, "0.3.0"),
+        ],
+    );
+}
+
+/// Journals one more production-verified `provider` release of package `name` at `version` (its digest the SHA-256
+/// of `manifest`) and its staged tree under `d`, before the test's host opens; returns its digest.
+fn stage_provider(d: &Path, manifest: &[u8], name: &str, version: &str) -> ArtifactDigest {
+    stage_named(d, &[(ArtifactKind::Provider, manifest, version)], name);
+    ArtifactDigest(sha256(manifest))
+}
+
+/// [`stage`]'s body: each `(kind, manifest, version)` of package `nv-stx-fixture`.
+fn stage_releases(d: &Path, releases: &[(ArtifactKind, &[u8], &str)]) {
+    stage_named(d, releases, "nv-stx-fixture");
+}
+
+fn stage_named(d: &Path, releases: &[(ArtifactKind, &[u8], &str)], name: &str) {
     let h = host(d, card_facts());
     let p = h.packages.as_ref().unwrap();
     let mut journal = p.journal.lock().unwrap();
-    for (digest, kind) in [
-        (provider(), ArtifactKind::Provider),
-        (plugin(), ArtifactKind::Plugin),
-    ] {
+    for (kind, manifest, version) in releases {
         let rec = StagedArtifactRecord {
-            artifact: digest.0,
-            kind,
-            name: "nv-stx-fixture".to_owned(),
-            version: "0.3.0".to_owned(),
+            artifact: sha256(manifest),
+            kind: *kind,
+            name: name.to_owned(),
+            version: (*version).to_owned(),
             mode: Mode::Production,
             development_epoch: None,
             signature_status: SignatureCode::Verified,
@@ -55,7 +74,8 @@ fn stage(d: &Path) {
             staged_state: StagedState::Staged,
             upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
             owner: PrincipalId::from_bytes([2; 16]).unwrap(),
-            release_id: "fixture-0.3.0".to_owned(),
+            release_id: format!("fixture-{version}"),
+            removal: None,
         };
         journal
             .append_batch(&[(
@@ -66,7 +86,8 @@ fn stage(d: &Path) {
             .unwrap();
     }
     drop(journal);
-    for (digest, m) in [(provider(), PROVIDER_MANIFEST), (plugin(), PLUGIN_MANIFEST)] {
+    for (_, m, _) in releases {
+        let digest = ArtifactDigest(sha256(m));
         let staged_dir = d.join("packages/staged");
         fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
         staged_manifest::write(&staged_dir, &digest, m, "t").unwrap();
@@ -155,6 +176,16 @@ impl FakeHelper {
             .map(|r| r.action.verb())
             .collect()
     }
+
+    /// The verbs once at least `n` requests were taken (or after 10 s, whatever they are then): an installation's
+    /// `UnitControl` start is queued after its operation settles (S2.2 task 5d-b-1).
+    fn verbs_after(&self, n: usize) -> Vec<&'static str> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.seen.lock().unwrap().len() < n && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.verbs()
+    }
 }
 
 impl Drop for FakeHelper {
@@ -216,7 +247,8 @@ fn install_audits(h: &Arc<ClaimHost>) -> Vec<(u32, String)> {
                     | Details::ExtInstallationActivated(c)
                     | Details::ExtInstallationFailed(c),
                 ) => {
-                    assert_eq!(e.action, 25);
+                    // the registry row's audit_code (73; 25 was the console's administrators.role_change)
+                    assert_eq!(e.action, 73);
                     assert_eq!(c.instance, "cp-023");
                     assert_eq!(c.artifact, provider().0.to_vec());
                     Some((e.kind_code, c.code.clone()))
@@ -225,6 +257,21 @@ fn install_audits(h: &Arc<ClaimHost>) -> Vec<(u32, String)> {
             }
         })
         .collect()
+}
+
+/// The install records' `action` is the compiled registry row's `audit_code` (SEAM-17 §3.2), never a second copy:
+/// the row moved from 25, which the console's `administrators.role_change` holds, to 73.
+#[test]
+fn the_install_action_is_the_registry_rows_audit_code() {
+    let row = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == "system.plugin_installations.create")
+        .expect("the plugin-installation row");
+    assert_eq!(
+        row.audit_code.map(u32::from),
+        Some(crate::mgmt::installations::ACTION_PLUGIN_INSTALLATION)
+    );
+    assert_eq!(crate::mgmt::installations::ACTION_PLUGIN_INSTALLATION, 73);
 }
 
 /// The operation `id` once it has left `running` (or after 10 s, whatever it is then).
@@ -389,7 +436,10 @@ fn the_idempotency_key_is_required_and_a_replay_never_mints_again() {
         assert_eq!(detail(&r), "ERR_IDEMPOTENCY_KEY_REUSED", "{s} {r}");
     }
     assert_eq!(journal_frames(&h).len(), journalled);
-    assert_eq!(helper.verbs(), ["install_release", "activate_generation"]);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
     drop(helper);
     // ALLOW across a restart: the journalled key replays the same installation ID
     drop(h);
@@ -453,9 +503,13 @@ fn an_install_journals_activating_then_active() {
             (kinds::EXT_INSTALLATION_ACTIVATED, String::new())
         ]
     );
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
     {
         let seen = helper.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         assert_eq!(
             seen[0].action,
             HelperAction::InstallRelease {
@@ -476,8 +530,10 @@ fn an_install_journals_activating_then_active() {
             .find(|f| f.record_type == irec::RECORD_TYPE)
             .unwrap()
             .seq;
-        assert!(seen.iter().all(|r| r.journal_seq == seq));
+        assert!(seen[..2].iter().all(|r| r.journal_seq == seq));
     }
+    // the next generation's three requests are taken before any count below is read
+    let asked_first = helper.verbs().len();
     assert!(
         d.0.join("packages/staged")
             .join(provider().to_string())
@@ -499,6 +555,7 @@ fn an_install_journals_activating_then_active() {
         (InstallationState::Active, 2)
     );
     assert_ne!(recs[3].installation_id, recs[0].installation_id);
+    assert_eq!(helper.verbs_after(asked_first + 3).len(), asked_first + 3);
     // DENY: a stale expected generation
     let (journalled, asked) = (journal_frames(&h).len(), helper.verbs().len());
     let (_, _, r) = create(
@@ -510,6 +567,371 @@ fn an_install_journals_activating_then_active() {
     assert_eq!(detail(&r), "DEP_GENERATION_CONFLICT", "{r}");
     assert_eq!(journal_frames(&h).len(), journalled);
     assert_eq!(helper.verbs().len(), asked);
+}
+
+/// S2.2 task 5d-b-1. After `active` is journalled the agent queues exactly one `UnitControl Start` of
+/// `nv-stx-provider@cp-023.socket`: `journal_seq` is the `active` record's seq (not the `activating` one the install
+/// verbs carried), `expected_release` the installed artifact, no instance token, the installation's epoch. The run set
+/// then adds CP-023's supervisor: its state leaves `not_installed` (here `unavailable`: no provider answers in the bed).
+/// DENY: a failed installation queues no start and adds no supervisor.
+#[test]
+fn s22_5db1_after_active_a_start_is_queued_with_the_active_records_seq() {
+    use crate::mgmt::providers::{ProviderSet, ProviderState, SupervisorConfig};
+    use std::os::unix::fs::MetadataExt as _;
+    let set_for = |d: &Path| {
+        let (dir, uid) = (d.to_path_buf(), fs::metadata(d).unwrap().uid());
+        Arc::new(ProviderSet::new(
+            nv_stx_config::bootstrap::Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        ))
+    };
+    let d = tmp("install-start");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let set = set_for(&d.0);
+    h.packages.as_ref().unwrap().set_providers(Arc::clone(&set));
+    assert!(h.packages.as_ref().unwrap().providers().is_some());
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    let seqs: Vec<(u64, InstallationState)> = journal_frames(&h)
+        .iter()
+        .filter(|f| f.record_type == irec::RECORD_TYPE)
+        .map(|f| {
+            (
+                f.seq,
+                irec::decode(&f.payload, f.payload_version).unwrap().state,
+            )
+        })
+        .collect();
+    let [
+        (activating, InstallationState::Activating),
+        (active, InstallationState::Active),
+    ] = seqs[..]
+    else {
+        panic!("{seqs:?}");
+    };
+    {
+        let seen = helper.seen.lock().unwrap();
+        let start = &seen[2];
+        assert_eq!(start.journal_seq, active);
+        assert_ne!(start.journal_seq, activating);
+        assert_eq!(
+            start.expected_development_epoch,
+            seen[0].expected_development_epoch
+        );
+        assert_eq!(start.node_id, seen[0].node_id);
+        assert_ne!(start.request_id, seen[1].request_id);
+        match &start.action {
+            HelperAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token,
+            } => {
+                assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
+                assert_eq!(*op, nv_stx_config::helper::UnitOp::Start);
+                assert_eq!(*expected_release, provider());
+                assert_eq!(*instance_token, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        // the request the helper reads is the wire form, with no entrypoint or path member
+        let wire: serde_json::Value = serde_json::from_slice(&start.to_json()).unwrap();
+        let mut keys: Vec<&str> = wire["action"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["expected_release", "op", "unit", "verb"]);
+    }
+    // the run set took the active record: CP-023 is supervised
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") == ProviderState::NotInstalled && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(set.state("cp-023"), ProviderState::Unavailable);
+    assert_eq!(set.state("cp-020"), ProviderState::NotInstalled);
+    set.stop_all();
+    drop(helper);
+
+    // DENY: a refused install is failed{1}: no start is queued, no supervisor added
+    let d = tmp("install-start-failed");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let set = set_for(&d.0);
+    h.packages.as_ref().unwrap().set_providers(Arc::clone(&set));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, refuses_install);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Failed);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(helper.verbs(), ["install_release"]);
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+}
+
+/// The `UnitControl` requests [`refuses_the_first_start`] has answered (only the test below uses it).
+static STARTS_ANSWERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Executes everything but the first `UnitControl`, which it refuses as the card's helper did (fsp01, 10 November
+/// 2026: no `/usr/local/lib/systemd/system`).
+fn refuses_the_first_start(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    match req.action {
+        HelperAction::UnitControl { .. } if STARTS_ANSWERED.fetch_add(1, Ordering::SeqCst) == 0 => {
+            (Outcome::Refused, Some("DEP_HELPER_REFUSED"))
+        }
+        _ => (Outcome::Executed, None),
+    }
+}
+
+/// S2.2 task 5d-b-1 fix (fsp01, 10 November 2026: a refused Start was never re-issued). The helper refuses the
+/// installation's `UnitControl Start`; the provider set, its supervisor finding no socket, re-issues it through the
+/// same store, bound to the `active` record's seq with the installed artifact, and the second attempt executes. The
+/// provider then listens (as systemd's socket start would make it) and the supervisor's session comes up: `running`.
+/// Nothing more is re-issued once the socket is there.
+#[test]
+fn s22_5db1_a_refused_start_is_reissued_and_the_second_executes() {
+    use crate::mgmt::providers::{ProviderSet, ProviderState, SupervisorConfig};
+    use nv_stx_cp_023_admin::provider::{self as cp023, ProviderConfig};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-restart");
+    stage(&d.0);
+    // the admitted release the supervisor derives before it dials (the helper's ActivateGeneration lays it out)
+    crate::release::tests::lay_out(&d.0, &[]);
+    fs::create_dir_all(d.0.join("run/providers/cp-023")).unwrap();
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = h.packages.as_ref().unwrap();
+    let uid = fs::metadata(&d.0).unwrap().uid();
+    let dir = d.0.clone();
+    let set = Arc::new(
+        ProviderSet::new(
+            nv_stx_config::bootstrap::Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        // the first re-issue is at once (none before); the interval keeps a third from racing the socket's bind below
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(20)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(p),
+    );
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, refuses_the_first_start);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    // the refused start does not fail the installation: it is active
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(4),
+        [
+            "install_release",
+            "activate_generation",
+            "unit_control",
+            "unit_control"
+        ]
+    );
+    let active = journal_frames(&h)
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE
+                && irec::decode(&f.payload, f.payload_version).unwrap().state
+                    == InstallationState::Active
+        })
+        .unwrap()
+        .seq;
+    {
+        let seen = helper.seen.lock().unwrap();
+        let (first, again) = (&seen[2], &seen[3]);
+        assert_ne!(first.request_id, again.request_id);
+        for start in [first, again] {
+            assert_eq!(start.journal_seq, active);
+            assert_eq!(start.node_id, seen[0].node_id);
+            assert_eq!(
+                start.expected_development_epoch,
+                seen[0].expected_development_epoch
+            );
+            match &start.action {
+                HelperAction::UnitControl {
+                    unit,
+                    op,
+                    expected_release,
+                    instance_token,
+                } => {
+                    assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
+                    assert_eq!(*op, nv_stx_config::helper::UnitOp::Start);
+                    assert_eq!(*expected_release, provider());
+                    assert_eq!(*instance_token, None);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    // the start path: the socket now listens, and the supervisor's verified session comes up
+    let listener =
+        std::os::unix::net::UnixListener::bind(d.0.join("run/providers/cp-023/nvpv.sock")).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s2 = Arc::clone(&stop);
+    let release = crate::release::tests::D;
+    let mut digest = [0u8; 32];
+    for (i, b) in digest.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&release[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let cfg = ProviderConfig {
+        release_digest: digest,
+        host_uid: uid,
+    };
+    let served = std::thread::spawn(move || cp023::serve_listener(&listener, &cfg, &s2));
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while set.state("cp-023") != ProviderState::Running && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(set.state("cp-023"), ProviderState::Running);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        helper.verbs().len(),
+        4,
+        "a start was re-issued with the socket up"
+    );
+    set.stop_all();
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(d.0.join("run/providers/cp-023/nvpv.sock"));
+    assert!(served.join().unwrap() >= 1);
+    drop(helper);
+}
+
+/// S2.2 task 5d-b, the reconcile-driven Stop over the real store and journal. CP-023 is installed and its socket
+/// listens; a `revoked` record is then journalled (the record a revoke writes; this branch has no revoke writer yet, so
+/// the test appends one the codec accepts) and the store reconciles. The provider set ends CP-023's supervision and
+/// queues one helper `UnitControl Stop` of `nv-stx-provider@cp-023.socket`, bound to the revoked record's seq, with
+/// the installed artifact, the node and the persisted epoch. Once executed it is not asked again for that record.
+#[test]
+fn s22_5db_a_revoked_installation_gets_a_helper_stop_bound_to_its_record() {
+    use crate::mgmt::providers::{ProviderSet, ProviderState, SupervisorConfig};
+    use std::os::unix::fs::MetadataExt as _;
+    let d = tmp("install-stop");
+    stage(&d.0);
+    crate::release::tests::lay_out(&d.0, &[]);
+    fs::create_dir_all(d.0.join("run/providers/cp-023")).unwrap();
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let p = h.packages.as_ref().unwrap();
+    let uid = fs::metadata(&d.0).unwrap().uid();
+    let dir = d.0.clone();
+    let set = Arc::new(
+        ProviderSet::new(
+            nv_stx_config::bootstrap::Providers::default(),
+            Box::new(move |spec| SupervisorConfig::bed(&dir, uid, spec)),
+        )
+        .with_restart_timing(Duration::from_secs(60), Duration::from_millis(20)),
+    );
+    p.set_providers(Arc::clone(&set));
+    set.set_stopper(crate::mgmt::installations::stopper(p));
+    set.start_restarts(
+        Arc::clone(&p.journal),
+        crate::mgmt::installations::starter(p),
+    );
+    // the socket unit listens throughout, as the executed Start leaves it (so no Start is re-issued); with no record,
+    // then an `activating` one, nothing is stopped
+    let _live =
+        std::os::unix::net::UnixListener::bind(d.0.join("run/providers/cp-023/nvpv.sock")).unwrap();
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while set.state("cp-023") == ProviderState::NotInstalled && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(set.state("cp-023"), ProviderState::NotInstalled);
+    // revoked: the latest record of CP-023 no longer runs
+    let mut revoked = installs(&h).last().unwrap().clone();
+    assert_eq!(revoked.state, InstallationState::Active);
+    revoked.state = InstallationState::Revoked;
+    revoked.floor = Some(revoked.generation);
+    p.journal
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            irec::RECORD_TYPE,
+            irec::PAYLOAD_VERSION,
+            irec::encode(&revoked).unwrap(),
+        )])
+        .unwrap();
+    // the oracle is the journal's own frame, not the appender's answer
+    let revoked_seq = journal_frames(&h)
+        .iter()
+        .rev()
+        .find(|f| {
+            f.record_type == irec::RECORD_TYPE
+                && irec::decode(&f.payload, f.payload_version).unwrap().state
+                    == InstallationState::Revoked
+        })
+        .unwrap()
+        .seq;
+    p.reconcile_providers();
+    assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
+    assert_eq!(
+        helper.verbs_after(4),
+        [
+            "install_release",
+            "activate_generation",
+            "unit_control",
+            "unit_control"
+        ]
+    );
+    {
+        let seen = helper.seen.lock().unwrap();
+        let stop = &seen[3];
+        assert_eq!(stop.journal_seq, revoked_seq);
+        assert_eq!(stop.node_id, seen[0].node_id);
+        assert_eq!(
+            stop.expected_development_epoch,
+            seen[0].expected_development_epoch
+        );
+        match &stop.action {
+            HelperAction::UnitControl {
+                unit,
+                op,
+                expected_release,
+                instance_token,
+            } => {
+                assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
+                assert_eq!(*op, nv_stx_config::helper::UnitOp::Stop);
+                assert_eq!(*expected_release, provider());
+                assert_eq!(*instance_token, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // executed: neither the ticker nor another reconcile asks again for the same record
+    std::thread::sleep(Duration::from_millis(300));
+    p.reconcile_providers();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(helper.verbs().len(), 4);
+    set.stop_all();
+    drop(helper);
 }
 
 fn refuses_install(req: &HelperRequest) -> (Outcome, Option<&'static str>) {
@@ -597,7 +1019,10 @@ fn a_helper_refusal_journals_failed_and_a_new_create_mints_a_fresh_id() {
         ),
         (InstallationState::Active, 1, fresh)
     );
-    assert_eq!(helper.verbs(), ["install_release", "activate_generation"]);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
 }
 
 /// Refused before any queue write, each with nothing journalled: a `plugin` release for cp-023 is
@@ -643,6 +1068,94 @@ fn refusals_queue_and_journal_nothing() {
     assert_eq!(s, 202, "{r}");
 }
 
+/// SEAM-17 §3.14.2: a `native-dependency` release belongs to `/v1/system/service-upgrades`, so a reference from this
+/// route fails with kind `validation_failed`. DENY: a staged, verified `native-dependency`, `core`, `data-service` and
+/// `profile` release (the other service kinds take the same arm of `kind_refusal`) are each 422 `validation_failed`
+/// `MGT_FIELD_INVALID` naming `release.artifact_digest`, with no frame journalled and no helper request queued; a
+/// `plugin` keeps `DEP_HELPER_REFUSED`. PRESERVE: the provider release is then accepted and reaches `active` through
+/// `install_release` and `activate_generation`.
+#[test]
+fn native_dependency_is_refused_on_plugin_installations_with_validation_failed() {
+    let d = tmp("install-kind-refusal");
+    const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
+    const CORE: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core"}"#;
+    const DATA: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-storage"}"#;
+    const PROFILE: &[u8] = br#"{"artifact_kind":"profile","name":"p"}"#;
+    stage(&d.0);
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::NativeDependency, NATIVE, "1.0.0"),
+            (ArtifactKind::Core, CORE, "1.0.0"),
+            (ArtifactKind::DataService, DATA, "1.0.0"),
+            (ArtifactKind::Profile, PROFILE, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let journalled = journal_frames(&h).len();
+    for (n, (manifest, kind)) in [
+        (NATIVE, "native-dependency"),
+        (CORE, "core"),
+        (DATA, "data-service"),
+        (PROFILE, "profile"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let digest = ArtifactDigest(sha256(manifest));
+        let key = format!("ik_install_kind_{n:04}");
+        let (s, _, r) = create(&h, &admin, &key, &body(&digest, "cp-023", "0"));
+        let p = json(&r);
+        assert_eq!(s, 422, "{kind}: {r}");
+        assert_eq!(p["code"], "validation_failed", "{kind}: {r}");
+        assert_eq!(p["detail_code"], "MGT_FIELD_INVALID", "{kind}: {r}");
+        assert_eq!(
+            p["field_errors"][0]["field_id"], "release.artifact_digest",
+            "{kind}: {r}"
+        );
+        assert_eq!(
+            p["field_errors"][0]["pointer"], "/release/artifact_digest",
+            "{kind}: {r}"
+        );
+        assert_eq!(queued(&d.0), 0, "{kind}: nothing queued");
+        assert!(helper.verbs().is_empty(), "{kind}: no helper request");
+        assert_eq!(
+            journal_frames(&h).len(),
+            journalled,
+            "{kind}: nothing journalled"
+        );
+    }
+    // a plugin is not this slice's: the helper's own code, unchanged
+    let (_, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_kind_plugin",
+        &body(&plugin(), "cp-023", "0"),
+    );
+    assert_eq!(json(&r)["detail_code"], "DEP_HELPER_REFUSED", "{r}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "plugin: nothing journalled"
+    );
+    assert!(helper.verbs().is_empty(), "no helper request on a refusal");
+    // PRESERVE: the provider release still installs
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    assert_eq!(
+        installs(&h).last().unwrap().state,
+        InstallationState::Active
+    );
+}
+
 /// No result in time: the outcome is unknown, so the `activating` record stands and the operation is
 /// `awaiting_reconciliation` (never failed or succeeded). While it is in flight, another create on the node is
 /// `ERR_FAILED_PREREQUISITE` with nothing journalled.
@@ -673,3 +1186,11 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
     // the one request it queued was never taken, and helper::submit withdrew it: it can never sit beside the next
     assert_eq!(queued(&d.0), 0);
 }
+
+// S2.2 task 5b: the update route, and both routes and the operation read over the console channel
+mod channel;
+mod provider_edge;
+mod removal;
+mod revoke;
+mod service_upgrades;
+mod updates;

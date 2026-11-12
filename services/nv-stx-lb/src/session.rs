@@ -163,36 +163,40 @@ impl core::fmt::Debug for Inputs {
 }
 
 impl Inputs {
-    /// Reads the trust bundle (a regular file, no symlink, at most 64 KiB, PEM certificates, each a trust anchor).
+    /// Reads the trust bundle (a regular file, no symlink, at most 64 KiB, PEM certificates, each a trust anchor), once
+    /// for each storage target (E4b: [`LbConfig::storage_rpc_sockets`], in configured order).
     ///
     /// # Errors
     /// A field refusal of `identity.files.trust_bundle`.
     #[cfg(feature = "bed-file-identity")]
-    pub(crate) fn load(cfg: &LbConfig) -> Result<Inputs, LbConfigError> {
-        Inputs::read(
-            cfg.storage_rpc_socket(),
-            &cfg.identity.trust_bundle,
-            cfg.topology.clone(),
-        )
+    pub(crate) fn load_targets(cfg: &LbConfig) -> Result<Vec<Inputs>, LbConfigError> {
+        cfg.storage_rpc_sockets()
+            .into_iter()
+            .map(|path| Inputs::read(path, &cfg.identity.trust_bundle, cfg.topology.clone()))
+            .collect()
     }
 
-    /// A product build's inputs (S1.23): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the
-    /// start resolved, both checked at load.
+    /// A product build's inputs (S1.23), one per storage target (S5.6: [`LbConfig::storage_rpc_sockets`], in configured
+    /// order): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the start resolved, both checked
+    /// at load, the same for every target.
     #[cfg(not(feature = "bed-file-identity"))]
-    pub(crate) fn product(
+    pub(crate) fn product_targets(
         cfg: &LbConfig,
-        anchors: Vec<TrustAnchor<'static>>,
+        anchors: &[TrustAnchor<'static>],
         storage_uid: u32,
-    ) -> Inputs {
-        Inputs {
-            path: cfg.storage_rpc_socket(),
-            anchors,
-            topology: cfg.topology.clone(),
-            peer: PeerRule::Account { uid: storage_uid },
-        }
+    ) -> Vec<Inputs> {
+        cfg.storage_rpc_sockets()
+            .into_iter()
+            .map(|path| Inputs {
+                path,
+                anchors: anchors.to_vec(),
+                topology: cfg.topology.clone(),
+                peer: PeerRule::Account { uid: storage_uid },
+            })
+            .collect()
     }
 
-    /// [`Inputs::load`] from its parts.
+    /// One target's inputs ([`Inputs::load_targets`]) from its parts.
     #[cfg(feature = "bed-file-identity")]
     fn read(
         path: PathBuf,
@@ -367,6 +371,145 @@ impl SessionError {
             | SessionError::Drained => {
                 tracing::error!(phase = when, class = self.class(), "storage session ended")
             }
+        }
+    }
+}
+
+/// The start's log line when storage ends a session before it is Ready with no SESSION_ERROR ([`StartError`]).
+pub(crate) const SESSION_LIMIT_HINT: &str = "storage closed a new session before it was ready: storage's session limit (40) may be exhausted by other lbs on the same storage; set lbs_per_storage to the number of lbs that dial each storage process";
+
+/// A storage session at start (the first, an exec-pool one or a META-only one) that did not form, with where it was
+/// going: the start ends with its [`SessionError`]'s exit code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartError {
+    /// The start's step (`"start"`, `"start (exec pool)"`, `"start (META sessions)"`).
+    pub(crate) phase: &'static str,
+    /// The storage target's index in `storage_targets` (0: the one registry socket).
+    pub(crate) target: usize,
+    /// Its socket.
+    pub(crate) socket: PathBuf,
+    /// The sessions this lb already held on that target.
+    pub(crate) opened: u32,
+    /// The configured `lbs_per_storage`.
+    pub(crate) lbs_per_storage: u32,
+    /// Why the session did not form.
+    pub(crate) error: SessionError,
+}
+
+impl StartError {
+    /// Whether storage ended the connection before the session was Ready without a SESSION_ERROR (an EOF, or a send
+    /// or receive failure on its close): what storage does to a connection over its session limit, so that limit may
+    /// be the cause (other lbs may hold the sessions), but it is not proven.
+    pub(crate) fn session_limit_suspected(&self) -> bool {
+        matches!(
+            self.error,
+            SessionError::Closed | SessionError::Transport(_)
+        )
+    }
+
+    /// The exit code: the session error's own (75, or 70 for a local failure).
+    pub(crate) fn exit_code(&self) -> u8 {
+        self.error.exit_code()
+    }
+
+    /// Logs the refusal: a suspected session limit by name ([`SESSION_LIMIT_HINT`]), anything else as the session
+    /// error logs itself.
+    pub(crate) fn log(&self) {
+        if !self.session_limit_suspected() {
+            self.error.log(self.phase);
+            return;
+        }
+        let why = match self.error {
+            SessionError::Transport(w) => w,
+            _ => "eof",
+        };
+        tracing::error!(
+            phase = self.phase,
+            class = self.error.class(),
+            why,
+            target = self.target,
+            socket = %self.socket.display(),
+            opened = self.opened,
+            lbs_per_storage = self.lbs_per_storage,
+            storage_max_sessions = crate::config::STORAGE_MAX_SESSIONS,
+            "{SESSION_LIMIT_HINT}"
+        );
+    }
+}
+
+/// The sessions a start forms beside the first (`targets[0]`'s, already Ready): `exec` exec sessions on every target in
+/// turn (target 0's first is that one), then `meta` META-only sessions spread over the targets. All before READY.
+///
+/// # Errors
+/// The first session that did not form, as a [`StartError`].
+#[cfg(feature = "provider-cp-021")]
+pub(crate) async fn establish_pool(
+    me: &Identity,
+    targets: &[Inputs],
+    p: &StartParams,
+    exec: u32,
+    meta: u32,
+    lbs_per_storage: u32,
+) -> Result<(Vec<(usize, Ready)>, Vec<(usize, Ready)>), StartError> {
+    let mut opened = vec![0u32; targets.len()];
+    if let Some(o) = opened.first_mut() {
+        *o = 1;
+    }
+    let refused = |phase, t: usize, ins: &Inputs, opened: &[u32], error| StartError {
+        phase,
+        target: t,
+        socket: ins.path.clone(),
+        opened: opened.get(t).copied().unwrap_or(0),
+        lbs_per_storage,
+        error,
+    };
+    let mut more = Vec::new();
+    // E4b: `exec` sessions on every target (target 0's first is the Ready one)
+    for (t, ins) in targets.iter().enumerate() {
+        let n = if t == 0 { 1 } else { 0 };
+        for _ in n..exec {
+            match establish(me, ins, p).await {
+                Ok(r) => {
+                    more.push((t, r));
+                    if let Some(o) = opened.get_mut(t) {
+                        *o = o.saturating_add(1);
+                    }
+                }
+                Err(e) => return Err(refused("start (exec pool)", t, ins, &opened, e)),
+            }
+        }
+    }
+    let mut meta_only = Vec::new();
+    // E4b: the META-only sessions spread over every target in turn (any node serves META once E4c lets a pool-less
+    // node do so), so one node down leaves META on the others
+    for m in 0..meta as usize {
+        let t = m % targets.len().max(1);
+        let Some(ins) = targets.get(t) else {
+            break;
+        };
+        match establish_as(me, ins, p, SessionKind::Meta).await {
+            Ok(r) => {
+                meta_only.push((t, r));
+                if let Some(o) = opened.get_mut(t) {
+                    *o = o.saturating_add(1);
+                }
+            }
+            Err(e) => return Err(refused("start (META sessions)", t, ins, &opened, e)),
+        }
+    }
+    Ok((more, meta_only))
+}
+
+impl Inputs {
+    /// A [`StartError`] for the first session on this target (`targets[0]`), which [`establish_pool`] does not open.
+    pub(crate) fn first_refused(&self, lbs_per_storage: u32, error: SessionError) -> StartError {
+        StartError {
+            phase: "start",
+            target: 0,
+            socket: self.path.clone(),
+            opened: 0,
+            lbs_per_storage,
+            error,
         }
     }
 }
@@ -1098,6 +1241,13 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256)
         .with(Feature::META_POLICY_STATE)
+        // S4.6 slice 3b: a versions-mode ListObjects is sent only on a session that negotiated bit 21
+        .with(Feature::META_LIST_VERSIONS)
+        // S4.6 slice 3c: a DELETE naming a version is sent only on a session that negotiated bit 22
+        .with(Feature::EXEC_DELETE_VERSION)
+        // S4.6 Object Lock slice 2: a lock-enabled CreateBucket and bucket ops 8/9 are sent only on a session that
+        // negotiated bit 23; on any other the lb answers 501 itself (pipeline::create_bucket)
+        .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
         .with(Feature::EXEC_COMPLETE_CONTINUATION)
         // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too

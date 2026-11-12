@@ -29,8 +29,14 @@ use crate::serve::{StopSource, serve_until_stop};
 
 // ---- doubles --------------------------------------------------------------------------------------------------
 
-/// An opened pool: never read here (engine health needs no read).
-struct TestPool;
+/// An opened pool, with its registration's pool ID: never read here (engine health needs no read).
+struct TestPool([u8; 16]);
+
+impl crate::drives::PoolIdOf for TestPool {
+    fn pool_id(&self) -> [u8; 16] {
+        self.0
+    }
+}
 
 impl EncodedStore for TestPool {
     async fn write_records(
@@ -118,7 +124,7 @@ impl PoolLifecycle for Lc {
             .unwrap()
             .push((mount.to_path_buf(), *reg));
         match self.acts.get(mount).copied().unwrap_or(Act::Refuse) {
-            Act::Open => Ok(TestPool),
+            Act::Open => Ok(TestPool(reg.pool_id)),
             Act::Refuse => Err(NvStxError::builder(pf::PF_POOL_UNAVAILABLE).build()),
             Act::Hang => {
                 let _flag = DropFlag(Arc::clone(&self.dropped));
@@ -255,6 +261,32 @@ fn row(mount: &str, pool: u8, declared: AttachmentClass) -> ConfiguredRow {
         pool_id: [pool; 16],
         fs_uuid: [pool.wrapping_add(100); 16],
     }
+}
+
+/// E4 (multi-node bed): the bed file lists every node's pool rows, and storage opens only its own. ALLOW: this node's
+/// row of a mount opens even when another node's row names the same mount path (another host's filesystem). DENY: a
+/// mount only another node's row names is `foreign-node`, never opened. Red with the single-node `row_for` (two rows
+/// for one mount were `duplicate-mount`).
+#[test]
+fn e4_row_for_opens_only_this_nodes_row_of_a_mount() {
+    let theirs = |mount: &str, pool: u8| ConfiguredRow {
+        node_id: [9; 16],
+        ..row(mount, pool, AttachmentClass::DpuPcie)
+    };
+    let rows = vec![
+        theirs(A, 2),
+        row(A, 1, AttachmentClass::DpuPcie),
+        theirs(B, 3),
+    ];
+    assert_eq!(row_for(Path::new(A), &rows, OWN).unwrap().pool_id, [1; 16]);
+    assert_eq!(
+        row_for(Path::new(B), &rows, OWN).err(),
+        Some("foreign-node")
+    );
+    assert_eq!(
+        row_for(Path::new("/pools/none"), &rows, OWN).err(),
+        Some("no-registration-row")
+    );
 }
 
 fn mounts(ms: &[&str]) -> Vec<PathBuf> {
@@ -760,6 +792,8 @@ async fn the_product_opening_opens_nothing_without_a_catalog() {
         Handle::current(),
         CatalogPoolRows::NONE,
         Some(OWN),
+        None,
+        Default::default(),
         Box::new(Unhosted),
     );
     let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL * 2).await;
@@ -894,23 +928,60 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     let _ = std::fs::remove_dir_all(&mount);
 }
 
-/// Lane nv-stx's Q3 ruling. DENY: with two pools open the GET engine is not hosted and the role reads
-/// `engine_stage_no_worker`; the pools stay open (they are what is kept).
+/// S6.27 (lifts lane nv-stx's Q3 one-pool ruling under `drive_writers`). ALLOW: with `drive_writers` on and two pools
+/// open the GET engine is hosted over both (one `DriveSet` drive each) and the role is ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_open_pools_host_no_engine() {
+async fn two_open_pools_host_the_engine_over_both() {
     let mut o = get_opening(
         &[(A, Act::Open), (B, Act::Open)],
         &[A, B],
-        GetHost::new(NoMeta, Handle::current()),
+        GetHost::new(NoMeta, Handle::current()).with_drive_writers(true),
     );
     let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
-    assert_eq!(r.statuses, vec![not_open(), no_worker()]);
-    let keep = r.hosted.expect("hosted");
-    assert!(!keep.is::<GetEngine<NoMeta>>());
     assert_eq!(
-        keep.downcast::<Vec<TestPool>>().expect("the pools").len(),
-        2
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
     );
+    let keep = r.hosted.expect("hosted");
+    assert!(
+        keep.is::<Arc<GetEngine<NoMeta>>>(),
+        "the engine is what is kept"
+    );
+}
+
+/// S6.27 (XO, 12 November 2026; on by default since the i4i re-run). DENY: with `drive_writers = false`, two open
+/// pools host no engine (lane nv-stx's Q3 one-pool rule, as before this change). PRESERVE: one pool with it off is hosted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drive_writers_off_keeps_the_one_pool_rule() {
+    let mut h = GetHost::new(NoMeta, Handle::current());
+    let r = h.host(vec![TestPool([0x81; 16]), TestPool([0x82; 16])]);
+    assert!(
+        r.sources.read.is_none(),
+        "no engine health over two pools with drive_writers off"
+    );
+    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    let mut h = GetHost::new(NoMeta, Handle::current());
+    let r = h.host(vec![TestPool([0x81; 16])]);
+    assert!(
+        r.keep.is::<Arc<GetEngine<NoMeta>>>(),
+        "one pool is hosted with drive_writers off"
+    );
+}
+
+/// S6.27 DENY: two open pools with one pool ID are not driven (a locator could not tell them apart): no engine, and the
+/// role reads `engine_stage_no_worker`. Also no engine over an empty set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_pools_with_one_id_or_none_host_no_engine() {
+    let mut h = GetHost::new(NoMeta, Handle::current()).with_drive_writers(true);
+    let r = h.host(vec![TestPool([0x81; 16]), TestPool([0x81; 16])]);
+    assert!(r.sources.read.is_none(), "no engine health");
+    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    let mut h = GetHost::new(NoMeta, Handle::current());
+    let r = Host::<TestPool>::host(&mut h, Vec::new());
+    assert!(r.sources.read.is_none());
+    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
 }
 
 /// DENY: an open role whose GET lease pool cannot be allocated hosts no engine and reads `engine_stage_no_worker`.
@@ -1093,6 +1164,12 @@ fn no_write_path_reaches_an_opened_pool() {
             "crates/nv-stx-object-io/src/pipeline/durable.rs",
             concat!("pub fn spawn", "_batch_stage"),
         ),
+        (
+            // S6.27: a per-drive write job, the batch `DriveIo::write` runs on a drive's worker
+            concat!("Write", "Job"),
+            "crates/nv-stx-object-io/src/pipeline/drive_io.rs",
+            concat!("pub struct Write", "Job"),
+        ),
     ];
     for (_, file, decl) in needles {
         let src = std::fs::read_to_string(ws.join(file)).unwrap();
@@ -1168,9 +1245,10 @@ fn no_write_path_reaches_an_opened_pool() {
         scanned += 1;
         let lines = code_lines(&std::fs::read_to_string(f).unwrap());
         // D9 pilot (MASTER_PLAN "INTEGRATE FIRST"): the PUT path is product code, and these files alone may name a
-        // write path (the same list as `tests/q5_product_sources.rs`'s `PUT_PATH`)
+        // write path (the same list as `tests/q5_product_sources.rs`'s `PUT_PATH`). S6.27 R4: `drives.rs` is the PUT
+        // path's per-drive submission (its workers run the PUT's `write_records` batches)
         let put_path = f.strip_prefix(crate_dir.join("src")).is_ok_and(|r| {
-            ["exec/put.rs", "exec/route_put.rs"]
+            ["exec/put.rs", "exec/route_put.rs", "drives.rs"]
                 .iter()
                 .any(|p| r == std::path::Path::new(p))
         });

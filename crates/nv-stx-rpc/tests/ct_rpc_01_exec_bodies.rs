@@ -175,6 +175,12 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
                 TargetKind::Principal,
                 &COMMIT,
             )),
+            // S4.7: unary, so no Accepted commit to compare (storage's own commit is checked as an ID when present)
+            "completed-identity" => verdict(ex::validate_completed(
+                &round(name, &bytes),
+                TargetKind::IdentityMapping,
+                &COMMIT,
+            )),
             "reconcile-fence" => verdict(ex::validate_reconcile_result(&round(name, &bytes), true)),
             "reconcile-nofence" => {
                 verdict(ex::validate_reconcile_result(&round(name, &bytes), false))
@@ -222,8 +228,8 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
         assert_eq!(got, want, "{name}");
         *seen.entry(message.to_owned()).or_default() += 1;
     }
-    // 19 before S1.14 task 3 added completed-principal
-    assert_eq!(seen.len(), 20, "{seen:?}");
+    // 19 before S1.14 task 3 added completed-principal; 20 before S4.7 added completed-identity
+    assert_eq!(seen.len(), 21, "{seen:?}");
     // §3.28: the shared encoder writes exactly the reference's MAC input, and signing reproduces the reference's tag.
     let p = signed_ok.expect("permit-signed-ok");
     assert_eq!(
@@ -278,7 +284,7 @@ fn ct_rpc_02_exec_bodies_truncated() {
             "accepted-put" | "accepted-read" => truncations::<px::Accepted>(name, &bytes),
             "event" => truncations::<px::StreamEvent>(name, &bytes),
             "permit" | "permit-binding" => truncations::<px::FinalValidationPermit>(name, &bytes),
-            "completed-put" | "completed-read" | "completed-principal" => {
+            "completed-put" | "completed-read" | "completed-principal" | "completed-identity" => {
                 truncations::<px::Completed>(name, &bytes)
             }
             "reconcile-fence" | "reconcile-nofence" => {
@@ -292,9 +298,11 @@ fn ct_rpc_02_exec_bodies_truncated() {
         n += 1;
     }
     // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
-    // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases
+    // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases;
+    // 120 before S4.7's thirteen identity-mapping cases; 133 before S4.6 Object Lock slice 2's five bucket-target
+    // cases (BucketTarget.object_lock_enabled, tag 8)
     assert_eq!(
-        n, 120,
+        n, 138,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -418,6 +426,10 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     // WP-D2-05 task 2 PR-2 (pilot): the destination-grant writes
     ("exec", "BucketTarget", "release_digest", 5),
     ("exec", "BucketTarget", "grant_id", 6),
+    // Slice 1 of SEAM-21 (pilot): the bucket-limits write's If-Match generation
+    ("exec", "BucketTarget", "expected_generation", 7),
+    // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the CREATE-only lock flag (bit 23)
+    ("exec", "BucketTarget", "object_lock_enabled", 8),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),
@@ -428,12 +440,46 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "MetadataTarget", "key", 3),
     ("exec", "MetadataTarget", "generation", 4),
     ("exec", "MetadataTarget", "tags", 5),
+    // S4.6 Object Lock slice 1: PutObjectLegalHold / GetObjectLegalHold
+    ("exec", "MetadataTarget", "legal_hold", 6),
+    ("exec", "Outcome", "legal_hold", 8),
+    ("exec", "LegalHoldDone", "internal_generation", 1),
+    ("exec", "LegalHoldDone", "status", 2),
+    // S4.6 Object Lock slice 2: PutObjectRetention / GetObjectRetention
+    ("exec", "MetadataTarget", "retention_mode", 7),
+    ("exec", "MetadataTarget", "retain_until_ms", 8),
+    ("exec", "MetadataTarget", "bypass_governance", 9),
+    ("exec", "Outcome", "retention", 9),
+    ("exec", "RetentionDone", "internal_generation", 1),
+    ("exec", "RetentionDone", "mode", 2),
+    ("exec", "RetentionDone", "retain_until_ms", 3),
     // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release
     ("exec", "TargetIdentity", "writer_lock", 11),
     ("exec", "WriterLockTarget", "op", 1),
     ("exec", "WriterLockTarget", "bucket", 2),
     ("exec", "WriterLockTarget", "key", 3),
     ("exec", "WriterLockTarget", "lock_token", 4),
+    // S4.6 writer locks slice 3: the break's expected counter and reason
+    ("exec", "WriterLockTarget", "expected_counter", 5),
+    ("exec", "WriterLockTarget", "reason", 6),
+    // S4.7 (pilot): Put/Get/Delete/ListIdentityMappings
+    ("exec", "TargetIdentity", "identity_mapping", 12),
+    ("exec", "IdentityMappingTarget", "op", 1),
+    ("exec", "IdentityMappingTarget", "subject_kind", 2),
+    ("exec", "IdentityMappingTarget", "subject", 3),
+    ("exec", "IdentityMappingTarget", "sid", 4),
+    ("exec", "IdentityMappingTarget", "max_keys", 5),
+    ("exec", "Outcome", "identity_mapping", 10),
+    ("exec", "IdentityMappingDone", "mappings", 1),
+    ("exec", "IdentityMappingDone", "truncated", 2),
+    ("exec", "IdentityMappingDone", "commit_id", 3),
+    ("exec", "IdentityMappingEntry", "subject_kind", 1),
+    ("exec", "IdentityMappingEntry", "subject", 2),
+    ("exec", "IdentityMappingEntry", "sid", 3),
+    ("exec", "IdentityMappingEntry", "valid_from_ms", 4),
+    ("exec", "IdentityMappingEntry", "valid_until_ms", 5),
+    ("exec", "IdentityMappingEntry", "admin", 6),
+    ("exec", "IdentityMappingEntry", "generation", 7),
     ("exec", "DeleteTarget", "bucket", 1),
     ("exec", "DeleteTarget", "key", 2),
     ("exec", "DeleteTarget", "generation", 3),
@@ -453,6 +499,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "PutTarget", "content_type", 5),
     ("exec", "PutTarget", "user_metadata", 6),
     ("exec", "PutTarget", "tags", 7),
+    // S4.6 slice 3: the holder's writer-lock token on its own PutObject
+    ("exec", "PutTarget", "lock_token", 8),
     ("exec", "Tag", "key", 1),
     ("exec", "Tag", "value", 2),
     ("exec", "UserMetadataEntry", "name", 1),
@@ -497,6 +545,10 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketDone", "bucket", 1),
     ("exec", "BucketDone", "commit_id", 2),
     ("exec", "BucketDone", "grant_id", 3),
+    ("exec", "BucketDone", "document", 4),
+    ("exec", "BucketDone", "limits_generation", 5),
+    // S4.6 Object Lock slice 2: GetObjectLockConfiguration's answer
+    ("exec", "BucketDone", "object_lock", 6),
     ("exec", "Outcome", "principal", 6),
     ("exec", "PrincipalDone", "principal_id", 1),
     ("exec", "PrincipalDone", "access_key_id", 2),
@@ -513,6 +565,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CommittedOutcome", "public_version_id", 2),
     ("exec", "CommittedOutcome", "etag", 3),
     ("exec", "CommittedOutcome", "commit_id", 4),
+    ("exec", "CommittedOutcome", "delete_marker", 5),
     ("exec", "ReadDone", "bytes_sent", 1),
     ("exec", "ReadDone", "checksum_verified", 2),
     ("exec", "AuditEvidence", "required", 1),

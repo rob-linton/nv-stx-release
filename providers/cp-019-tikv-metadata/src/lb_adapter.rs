@@ -48,7 +48,7 @@ use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
 use nv_stx_metadata::records::policy_state::{
-    AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById,
+    AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, Versioning,
     assemble_bucket,
 };
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
@@ -63,6 +63,10 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_indexes.rs"]
+mod indexes;
+#[path = "lb_adapter_limits.rs"]
+mod limits;
 #[path = "lb_adapter_list.rs"]
 mod listing;
 #[path = "lb_adapter_mpl.rs"]
@@ -169,6 +173,43 @@ pub trait PolicySnapshot: Send {
         end: Vec<u8>,
         limit: u32,
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send;
+
+    /// (S6.28 step 2) A LIST's read of the ObjectHead range `[start, end)`: at most `limit` heads, and how many stored
+    /// rows it walked. Under a head-in-group layout it walks each object's other grouped rows too, so it stops after a
+    /// bounded number of them and names where to resume ([`HeadBatch::resume`]); the page charges the walked rows to
+    /// its scan budget (`list::PageBuilder::charge`). The default is [`PolicySnapshot::scan`]: every walked row a head.
+    ///
+    /// # Errors
+    /// As [`PolicySnapshot::scan`].
+    fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<HeadBatch, MdError>> + Send {
+        async move {
+            let rows = self.scan(start, end, limit).await?;
+            let walked = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+            Ok(HeadBatch {
+                rows,
+                walked,
+                resume: None,
+            })
+        }
+    }
+}
+
+/// (S6.28 step 2) One [`PolicySnapshot::scan_heads`] read.
+#[derive(Debug, Default)]
+pub struct HeadBatch {
+    /// The heads read, `(logical key, value)` in key order.
+    pub rows: ScanPairs,
+    /// The stored rows the read walked, heads included.
+    pub walked: u32,
+    /// `Some(head key)`: the read stopped on its row budget before `limit` heads or the range's end. Every head up to
+    /// and including that object's was read; the next read starts strictly after that object. `None`: `rows` is the
+    /// whole answer (`limit` heads, or the range's end).
+    pub resume: Option<Vec<u8>>,
 }
 
 /// A borrowed snapshot reads as the snapshot itself (so a [`Prefetch`] can wrap either `&mut P` or an owned one).
@@ -206,6 +247,15 @@ impl<P: PolicySnapshot> PolicySnapshot for &mut P {
         limit: u32,
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send {
         (**self).scan(start, end, limit)
+    }
+
+    fn scan_heads(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<HeadBatch, MdError>> + Send {
+        (**self).scan_heads(start, end, limit)
     }
 }
 
@@ -382,7 +432,21 @@ pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     /// True while the last `LookupCredential` found no `s3-credential-seal` ring held: the outage warning is written
     /// once per transition into that state, never once per request.
     ring_missing: AtomicBool,
+    /// The authorization providers admitted on this host, for the broker's search (SEAM-14 INV-AUZ-62). `None`, the
+    /// default, admits none: a namespace that selects a provider is then refused, never decided owner-only.
+    authz_providers: Option<AuthzProviders>,
+    /// The heads one search page may examine (SEAM-03 §3.11: [`nv_stx_metadata::list::SEARCH_SCAN_BUDGET`]).
+    search_scan_budget: u32,
 }
+
+/// The host's admitted, healthy instance of an authorization provider, if any (`resolve_evaluator`'s `admitted`).
+pub type AuthzProviders = std::sync::Arc<
+    dyn Fn(
+            &nv_stx_types::ProviderRef,
+        ) -> Option<std::sync::Arc<dyn nv_stx_auth::decision::AuthorizationEvaluator>>
+        + Send
+        + Sync,
+>;
 
 /// Most credential records the integrity alarm remembers (nv-stx3's interim ruling as SEAM-18 owner, 5 November 2026).
 pub const INTEGRITY_ALARM_KEYS: usize = 1_024;
@@ -669,7 +733,25 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
             sealer: TokenSealer::new(),
             alarm: IntegrityAlarm::default(),
             ring_missing: AtomicBool::new(false),
+            authz_providers: None,
+            search_scan_budget: nv_stx_metadata::list::SEARCH_SCAN_BUDGET,
         }
+    }
+
+    /// The same adapter with the host's admitted authorization providers, which the broker's search resolves a
+    /// namespace's selected provider through (SEAM-14 INV-AUZ-62).
+    #[must_use]
+    pub fn with_authz_providers(mut self, providers: AuthzProviders) -> Self {
+        self.authz_providers = Some(providers);
+        self
+    }
+
+    /// The same adapter with a smaller search scan budget: a test of the budget-ended page.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_search_scan_budget(mut self, heads: u32) -> Self {
+        self.search_scan_budget = heads.max(1);
+        self
     }
 
     /// The ports the adapter was built with.
@@ -1104,9 +1186,10 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `LookupLimits`, `AppendMeterCheckpoint`,
-    ///   `ReadTimeState`); refused before any read.
-    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served).
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `AppendMeterCheckpoint`, `ReadTimeState`); refused
+    ///   before any read.
+    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
+    ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
         &self,
         peer: &ServiceInstanceRef,
@@ -1148,10 +1231,14 @@ where
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
+            method::LOOKUP_LIMITS => self
+                .lookup_limits(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
             // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
             method::PAGE_WINDOW
             | method::SUBSCRIBE_INVALIDATIONS
-            | method::LOOKUP_LIMITS
             | method::APPEND_METER_CHECKPOINT
             | method::READ_TIME_STATE => {
                 Err(ServeMetaError::Failed(error(err::ERR_FEATURE_DISABLED)))
@@ -1280,13 +1367,16 @@ where
                 let read = read_guard(&mut snap, &scope, &k, stand_ins, stripe0).await?;
                 guards.push((k, read));
             }
-            let (bucket, bucket_policy, bucket_owner) = match (&req.bucket, name_key) {
-                (Some(name), Some(key)) => match read_bucket(&mut snap, &scope, name, key).await? {
-                    Some((a, p)) => (Some(a.context), Some(p), Some(a.owner)),
-                    None => (None, None, None),
-                },
-                _ => (None, None, None),
-            };
+            let (bucket, bucket_policy, bucket_owner, bucket_versioning) =
+                match (&req.bucket, name_key) {
+                    (Some(name), Some(key)) => {
+                        match read_bucket(&mut snap, &scope, name, key).await? {
+                            Some((a, p, v)) => (Some(a.context), Some(p), Some(a.owner), Some(v)),
+                            None => (None, None, None, None),
+                        }
+                    }
+                    _ => (None, None, None, None),
+                };
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1298,6 +1388,7 @@ where
                 // the one view field read at the snapshot; the other eight are the stand-in's (OD-MD-36)
                 namespace_authority: authority
                     .view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?),
+                bucket_versioning,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1811,7 +1902,7 @@ async fn read_bucket<P: PolicySnapshot>(
     scope: &NamespaceScope,
     name: &[u8],
     name_key: Vec<u8>,
-) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning)>, MdError> {
     // SEAM-03 INV-MD-05: a name of another namespace is simply not under this namespace's key; the same answer as none
     let Some(catalog) = read_record::<BucketNameEntry, _>(snap, name_key).await? else {
         return Ok(None);
@@ -1827,6 +1918,12 @@ async fn read_bucket<P: PolicySnapshot>(
         .await?
         .ok_or_else(malformed)?;
     let assembled = assemble_bucket(name, &catalog, &record)?;
+    // SEAM-03 INV-MD-38: (S4.6 slice 2, field 7) the record's stored versioning, from this same read; 0 or an unknown
+    // value is malformed state, never a default
+    let versioning = match Versioning::try_from(record.versioning) {
+        Ok(v @ (Versioning::Unversioned | Versioning::Enabled | Versioning::Suspended)) => v,
+        _ => return Err(malformed()),
+    };
     let stripe = read_record::<PolicyStripe, _>(
         snap,
         PolicyStripeKey {
@@ -1854,7 +1951,34 @@ async fn read_bucket<P: PolicySnapshot>(
             generation,
             document,
         },
+        versioning,
     )))
+}
+
+/// The bucket of ID `id` (an ADMIN `B/` route's), read as [`read_bucket`] reads a name: its record `0x03` under the
+/// namespace's key gives the name, and the catalog read by that name must name this very ID. No record, no catalog
+/// entry (a bucket no longer `Active`) or a name that now names another bucket is `None`, the same concealed answer as
+/// an absent name (SEAM-14 INV-AUZ-18).
+async fn read_bucket_by_id<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    id: BucketId,
+) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+    // SEAM-03 INV-MD-05: an ID of another namespace is simply not under this namespace's key; the same answer as none
+    let Some(record) =
+        read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let name_key = BucketNameKey {
+        name: record.name.clone(),
+    }
+    .encode_in(scope)?;
+    let found = read_bucket(snap, scope, &record.name, name_key).await?;
+    Ok(found
+        .filter(|(b, _, _)| b.context.bucket == id)
+        .map(|(b, p, _versioning)| (b, p)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

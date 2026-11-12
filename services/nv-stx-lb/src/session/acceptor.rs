@@ -283,6 +283,15 @@ pub(crate) struct Script {
     /// With [`Script::responder`]: the EVENT bodies sent on a request's stream, each with a credit of the acceptor's
     /// machine, before the responder's RESPONSE (an EXEC GET's `Accepted`, windows and `StreamEnd`).
     pub(crate) events: Option<EventsFor>,
+    /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
+    /// does; off, it is an older storage that would answer a versions request with a head page.
+    pub(crate) list_versions: bool,
+    /// (S4.6 slice 3c) Storage offers bit 22 `exec.delete-version`, as every storage of slice 3c does; off, it is an
+    /// older storage that would run a version DELETE as a key DELETE.
+    pub(crate) delete_version: bool,
+    /// (S4.6 Object Lock slice 2) Storage offers bit 23 `exec.object-lock-config`, as every storage of slice 2 does;
+    /// off, it is an older storage that would read a lock-enabled create as a plain one and refuse ops 8/9.
+    pub(crate) object_lock: bool,
 }
 
 /// The EVENT bodies (encoded `StreamEvent`s, by the test's own prost mirror) a stream carries before its RESPONSE.
@@ -324,6 +333,9 @@ impl Script {
             exec_offer: false,
             reserve_inline: false,
             events: None,
+            list_versions: true,
+            delete_version: true,
+            object_lock: true,
         }
     }
 
@@ -391,6 +403,15 @@ fn storage_hello(s: &Script) -> LocalHello {
         .with(Feature::PERMIT_SHA256);
     if s.policy_state {
         supported = supported.with(Feature::META_POLICY_STATE);
+    }
+    if s.policy_state && s.list_versions {
+        supported = supported.with(Feature::META_LIST_VERSIONS);
+    }
+    if s.delete_version {
+        supported = supported.with(Feature::EXEC_DELETE_VERSION);
+    }
+    if s.object_lock {
+        supported = supported.with(Feature::EXEC_OBJECT_LOCK_CONFIG);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
@@ -545,6 +566,66 @@ pub(crate) fn spawn_away_then(
             return (one, Report::default());
         };
         (one, serve(&sock, &path, &id, &then))
+    })
+}
+
+/// What [`spawn_limited`]'s storage did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LimitReport {
+    /// Sessions that reached Ready (the lb's HELLO_FINISH verified), all held open until the stop.
+    pub(crate) ready: usize,
+    /// Connections over the limit, closed at once with nothing read or sent.
+    pub(crate) refused: usize,
+}
+
+/// Storage's session limit (nv-stx-storage `acceptor::MAX_SESSIONS`, a further connection closed at once with no
+/// wire signal): binds `path` and serves conformant handshakes ([`Script::conformant`], [`After::Close`]) to the first
+/// `limit` connections, holding each socket open until `stop`, and closes every later connection as soon as it is
+/// accepted. The connections are served one at a time, as the lb's start forms its sessions one after another.
+#[allow(
+    dead_code,
+    reason = "only the session-share start tests run storage's session limit"
+)]
+pub(crate) fn spawn_limited(
+    path: &Path,
+    id: StorageId,
+    limit: usize,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<LimitReport> {
+    use std::sync::atomic::Ordering;
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("socket dir");
+    let _ = std::fs::remove_file(path);
+    let listener = SeqpacketListener::bind(path, 0o600).expect("bind");
+    rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+    let path: PathBuf = path.to_path_buf();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut held = Vec::new();
+        let mut r = LimitReport::default();
+        // bounded: a test that never stops it still ends
+        while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(120) {
+            let Ok(sock) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            if held.len() >= limit {
+                r.refused += 1;
+                drop(sock);
+                continue;
+            }
+            rustix::net::sockopt::set_socket_timeout(
+                &sock,
+                rustix::net::sockopt::Timeout::Recv,
+                Some(Duration::from_secs(30)),
+            )
+            .expect("timeout");
+            let seen = serve(&sock, &path, &id, &Script::conformant(&id));
+            if seen.finish_verified == Some(true) {
+                r.ready += 1;
+            }
+            held.push(sock);
+        }
+        r
     })
 }
 

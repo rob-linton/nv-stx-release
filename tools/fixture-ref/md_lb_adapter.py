@@ -239,12 +239,15 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
             + f_varint(6, sfv) + f_bytes(7, sel) + f_varint(8, ra) + f_varint(9, sppg))
 
 
-def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO):
+def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
+                        versioning=AUTO):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
     bytes: those bytes. `ns_owner` (0.18, field 5): None: no field 5; bytes: those bytes.
-    `view` (0.25, field 6, required) AUTO: the valid default view; None: no field 6; bytes: that message body."""
+    `view` (0.25, field 6, required) AUTO: the valid default view; None: no field 6; bytes: that message body.
+    `versioning` (S4.6 slice 2, field 7, `optional uint32`) AUTO: 1 (Unversioned) exactly when a bucket context is
+    answered; None: no field 7; int: that value, written even when 0 (explicit presence)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -257,7 +260,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     if view is AUTO:
         view = ns_authority()
     v = b"" if view is None else f_present(6, view)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v
+    if versioning is AUTO:
+        versioning = None if bucket_ctx is None else 1
+    w = b"" if versioning is None else key(7, 0) + varint(versioning)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -360,11 +366,61 @@ def list_buckets_answer(entries=None):
     return f_repeated(1, entries)
 
 
+def quota_scope(kind=4, sid=BUCKET):
+    """QuotaScope (SEAM-21 slice 1): kind 1 (SEAM-21 §3.3 scope_kind 3, 4 or 6), id 2 (empty for the namespace)."""
+    return f_varint(1, kind) + f_bytes(2, sid)
+
+
+def lookup_limits(ctx=b"default", scopes=None):
+    """LookupLimitsRequest (C2 method 6): ctx 1, repeated QuotaScope 2 (exactly one). None scopes: one bucket scope."""
+    ctx = lb_ctx() if ctx == b"default" else ctx
+    scopes = [quota_scope()] if scopes is None else scopes
+    return (b"" if ctx is None else f_present(1, ctx)) + f_repeated(2, scopes)
+
+
+def limit_value(mode, n=None):
+    """SEAM-21 §3.5 LimitValue record form: tag 1 Disabled, 2 UnlimitedWithinParent, 3 Max + u64 BE."""
+    return bytes([{"disabled": 1, "unlimited": 2, "max": 3}[mode]]) + (u64(n) if mode == "max" else b"")
+
+
+def burst(mode, n=None):
+    """SEAM-21 slice 1 BurstPolicy record form (INVENTED): tag 1 None, 2 UpToCeiling, 3 Max + u64 BE."""
+    return bytes([{"none": 1, "up_to_ceiling": 2, "max": 3}[mode]]) + (u64(n) if mode == "max" else b"")
+
+
+def terms(ceiling, guaranteed=0, b=None):
+    """SEAM-21 slice 1 LimitTerms record form (INVENTED): ceiling || guaranteed u64 BE || burst."""
+    return ceiling + u64(guaranteed) + (burst("none") if b is None else b)
+
+
+def limit_term(scope=b"default", dim=0x10, t=None):
+    """LimitTerm: scope 1 (a message, written when present), dimension 2, terms 3."""
+    scope = quota_scope() if scope == b"default" else scope
+    t = terms(limit_value("unlimited")) if t is None else t
+    return (b"" if scope is None else f_present(1, scope)) + f_varint(2, dim) + f_bytes(3, t)
+
+
+# A bucket at generation 2: request_rate Max(100) burst UpToCeiling, the other three at their default.
+RATE_TERMS = [
+    limit_term(dim=0x10, t=terms(limit_value("max", 100), 0, burst("up_to_ceiling"))),
+    limit_term(dim=0x11),
+    limit_term(dim=0x12),
+    limit_term(dim=0x13),
+]
+DEFAULT_TERMS = [limit_term(dim=d) for d in (0x10, 0x11, 0x12, 0x13)]
+
+
+def limits_answer(entries=None, gen=2):
+    """LimitsAnswer: repeated LimitTerm 1, limits_generation 2 (0: no document, omitted)."""
+    return f_repeated(1, RATE_TERMS if entries is None else entries) + f_varint(2, gen)
+
+
 # --- cases ----------------------------------------------------------------------------------------------------------
 
 LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy-state", "policy-state-answer",
                           "resolve-read", "lb-read-plan")
 LB, LBA = "list-buckets", "list-buckets-answer"
+LL, LA = "lookup-limits", "limits-answer"
 
 
 def cases():
@@ -391,10 +447,18 @@ def cases():
         ("policy-state-answer-stripe-5", PA, "read-policy-state-stripe-5", "stripe 5 equals the view's policy generation (0.25)", policy_state_answer(guards=[(gk_ns(5), 1, 11)])),
         ("policy-state-answer-no-ns-policy", PA, "read-policy-state-no-ns-policy", "no NsPolicy named: any valid view generation (0.25)", policy_state_answer(guards=[(gk_tenant_mirror(), 1, 4)], view=ns_authority(pg=99))),
         ("policy-state-answer-provider-view", PA, "read-policy-state", "a selected provider, read audit required, storage format 65535 (0.25)", policy_state_answer(bucket_ctx=bucket_context(), view=ns_authority(sel=sel_provider(), ra=2, sfv=65535))),
+        # S4.6 slice 2: field 7, the bucket's versioning (1 Unversioned is every bucket answer above)
+        ("policy-state-answer-versioning-enabled", PA, "read-policy-state", "bucket_versioning 2 Enabled (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=2)),
+        ("policy-state-answer-versioning-suspended", PA, "read-policy-state", "bucket_versioning 3 Suspended (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=3)),
         # ListBuckets (C2 method 11)
         ("list-buckets", LB, "-", "the verified context", list_buckets()),
         ("list-buckets-answer", LBA, "-", "two buckets in name order, names with '-' and '.'", list_buckets_answer()),
         ("list-buckets-answer-empty", LBA, "-", "an empty namespace: zero bytes", list_buckets_answer([])),
+        # LookupLimits (C2 method 6; SEAM-21 slice 1)
+        ("lookup-limits", LL, "-", "the verified context and one bucket scope", lookup_limits()),
+        ("lookup-limits-namespace", LL, "-", "the namespace scope, no id", lookup_limits(scopes=[quota_scope(3, b"")])),
+        ("limits-answer", LA, "-", "a bucket's four rate terms at generation 2, request_rate Max(100) up to ceiling", limits_answer()),
+        ("limits-answer-no-document", LA, "-", "the four defaults, no document: generation 0 omitted", limits_answer(DEFAULT_TERMS, gen=0)),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -435,6 +499,10 @@ def cases():
         ("pa-owner-15", PA, "read-policy-state", "bucket owner of 15 bytes (0.18)", policy_state_answer(bucket_ctx=bucket_context(), owner=BUCKET_OWNER[:15])),
         ("pa-ns-owner-zero", PA, "read-policy-state", "namespace owner all zero (0.18)", policy_state_answer(ns_owner=bytes(16))),
         ("pa-ns-owner-17", PA, "read-policy-state", "namespace owner of 17 bytes (0.18)", policy_state_answer(ns_owner=NAMESPACE_OWNER + b"\x5b")),
+        ("pa-versioning-0", PA, "read-policy-state", "bucket_versioning 0, unspecified (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=0)),
+        ("pa-versioning-4", PA, "read-policy-state", "bucket_versioning 4, unknown (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=4)),
+        ("pa-versioning-without-bucket", PA, "read-policy-state", "bucket_versioning with no bucket context (S4.6 slice 2)", policy_state_answer(versioning=2)),
+        ("pa-bucket-without-versioning", PA, "read-policy-state", "a bucket context with no bucket_versioning (S4.6 slice 2)", policy_state_answer(bucket_ctx=bucket_context(), versioning=None)),
         ("rr-no-ctx", RR, "-", "ctx absent", resolve_read(ctx=None)),
         ("rr-window-0", RR, "-", "window_pages 0", resolve_read(window=0)),
         ("rr-window-17", RR, "-", "window_pages 17", resolve_read(window=17)),
@@ -525,6 +593,21 @@ def cases():
         ("lba-zero-owner", LBA, "-", "owner_principal all zero", list_buckets_answer([listed_bucket(owner=bytes(16))])),
         ("lba-owner-absent", LBA, "-", "owner_principal absent", list_buckets_answer([listed_bucket(owner=b"")])),
         ("lba-zero-policy-generation", LBA, "-", "policy_generation 0 (omitted): the owner's fence is required", list_buckets_answer([listed_bucket(pgen=0)])),
+        # LookupLimits (C2 method 6; SEAM-21 slice 1), one broken rule each
+        ("ll-no-ctx", LL, "-", "ctx absent", lookup_limits(ctx=None)),
+        ("ll-no-scope", LL, "-", "no scope", lookup_limits(scopes=[])),
+        ("ll-two-scopes", LL, "-", "two scopes", lookup_limits(scopes=[quota_scope(), quota_scope(4, ident(0x46))])),
+        ("ll-scope-kind-5", LL, "-", "scope kind 5 (Principal, outside the namespace)", lookup_limits(scopes=[quota_scope(5, PRINCIPAL)])),
+        ("ll-scope-kind-0", LL, "-", "scope kind 0 (omitted)", lookup_limits(scopes=[quota_scope(0, BUCKET)])),
+        ("ll-namespace-with-id", LL, "-", "a namespace scope with an id", lookup_limits(scopes=[quota_scope(3, NS)])),
+        ("ll-zero-bucket", LL, "-", "a bucket scope with an all-zero id", lookup_limits(scopes=[quota_scope(4, bytes(16))])),
+        ("la-dimension-0x14", LA, "-", "dimension 0x0014, outside 0x0010-0x0013", limits_answer([limit_term(dim=0x14)])),
+        ("la-dimension-0x10010", LA, "-", "dimension 0x10010 (above u16, low bits a rate code)", limits_answer([limit_term(dim=0x10010)])),
+        ("la-term-empty", LA, "-", "a term of zero bytes (omitted)", limits_answer([limit_term(t=b"")])),
+        ("la-term-27", LA, "-", "a term of 27 bytes", limits_answer([limit_term(t=bytes([2]) * 27)])),
+        ("la-five-terms", LA, "-", "five terms", limits_answer(RATE_TERMS + [limit_term(scope=quota_scope(3, b""))])),
+        ("la-twice", LA, "-", "request_rate twice for the bucket", limits_answer([limit_term(), limit_term()])),
+        ("la-scope-absent", LA, "-", "a term without its scope", limits_answer([limit_term(scope=None)])),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

@@ -16,13 +16,36 @@ path = "src/main.rs"
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-provider-sdk = { workspace = true }
+# S4.22 S2a: the accept loop logs refused and ended nvpv/1 sessions (SEAM-18 owns the fields; CLAUDE.md: log with
+# tracing::). Already in this crate's graph through nv-stx-runtime; no crate or feature enters the lock file
+tracing = { workspace = true }
+# S4.22 S2b-2: the exporter's E-10 egress grants, `egress::connect` and the `tls.external` client config (SEAM-12
+# §3.5; nv-stx8's Q12/Q13). An L2 crate; rustls and rustix are already in its graph
+nv-stx-net = { workspace = true }
+# S4.22 S2b-2: the family bodies (`export::channel`), the sink re-check and the OTLP profile v1 encoder (L1)
+nv-stx-telemetry = { workspace = true }
+# S4.22 S2b-2: the grant's `ConfigGeneration` (SEAM-02); already in the graph through nv-stx-net
+nv-stx-types = { workspace = true }
+# S4.22 S2b-2: TLS 1.3 to the collector over the std socket egress::connect returns ([library]; aws-lc-rs provider,
+# SEAM-01 INV-WS-52), and the status request's encoding (prost, the workspace pin). Both already in the lock file
+rustls = { workspace = true }
+prost = { workspace = true }
+
+[dev-dependencies]
+# S4.22 S2b-2: the exporter tests' collector certificates, generated in memory per run (aws-lc-rs backend, no `ring`;
+# confined in dependency-policy.toml)
+rcgen = { workspace = true }
+# tests: the host end (`HostSession`) of a HELLO and a DISPATCH with the provider's serve loop and with the real binary
+# under socket activation. An L2 crate already in this crate's normal graph through nv-stx-provider-sdk; no crate
+# enters the lock file
+nv-stx-extension-api = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-16", "SEAM-18", "SEAM-19"]
+seams-consumed = ["SEAM-02", "SEAM-12", "SEAM-16", "SEAM-18", "SEAM-19"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"

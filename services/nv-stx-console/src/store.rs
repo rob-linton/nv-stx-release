@@ -37,7 +37,10 @@
 //!   job, its wait reason or error code and the card's upload session, JSON. WP-D1-02 task 6 adds optional members
 //!   (absent in older records, read as absent): `staged_unix_ms`, and for a `core_upgrade` job the card's
 //!   `upgrade_id`, `upgrade_started`, the `loaded_digest` it reported and `disconnected_unix_ms`; `0xC00E` gains
-//!   `drain` (a `core_upgrade` job only).
+//!   `drain` (a `core_upgrade` job only). WP-D1-02 task 5 adds optional members the same way: `0xC00E`
+//!   `target_instance` and `expected_generation` (`install`, `update`), `installation_id`, `desired_state` and
+//!   `expected_revision` (`set_state`); `0xC00F` the card's `installation_id`, `operation_id`, `effective_generation`
+//!   and `warnings`.
 //! - `0xC00C` `audit` (append): the console's C1 audit stream (SEAM-18 §3.7; WP-D1-01 C1a, nv-stx3's rulings of 8
 //!   November 2026), each record written in the same batch as the change it records, before the answer. Payload v2:
 //!   `index u64 ‖ prev [32] ‖ event`, one canonical SEAM-18 `AuditEvent` on stream C1, the index assigned at write
@@ -49,6 +52,12 @@
 //!   ([`cache_evict`]), JSON. A later `0xC00D` for the digest adds the entry again.
 //! - `0xC012` `package_source` (upsert by `po`, tombstone on delete; WP-D3-29 task 2): a package source, JSON
 //!   ([`sources`]).
+//! - `0xC015` `import_operation` (upsert by `op`, tombstone when the 64-record bound removes it; WP-D3-29 task 2 slice
+//!   3a): a package import operation, JSON ([`import_op`]).
+//! - `0xC01A` `profile_deployment` (upsert by its `dj`; WP-D1-02 task 8): a profile deployment, one card's pinned set of
+//!   provider digests in dependency order, each step's install job (`0xC00E`) once created, its state and how it was
+//!   created, JSON. The code skips `0xC013`, `0xC016`, `0xC018` and `0xC019`, held or named on open branches
+//!   (12 November 2026).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -78,6 +87,7 @@ mod cache_evict;
 mod enrollment;
 pub(crate) mod groups;
 pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
+pub(crate) mod import_op;
 pub(crate) mod sources;
 pub(crate) mod trust;
 pub(crate) use enrollment::{
@@ -85,8 +95,9 @@ pub(crate) use enrollment::{
     CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DeploymentJob, DesiredInstallation,
     DesiredNodeConfig, DesiredReceipt, DesiredState, DevArtifact, DevBuild, DevBundle, DevRun,
     DevSession, DevSessionState, DeviceAuthorization, DeviceRollout, Enrollment, EnrollmentGrant,
-    GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation, Rec, ReceiptState,
-    RegisteredDevice, RunHeartbeat, RunOutcome, RunState, TxnError,
+    ExcludedTarget, GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation,
+    ProfileDeployment, ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice,
+    RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -132,6 +143,10 @@ pub(crate) const REC_DEVICE_ROLLOUT: u16 = 0xC00F;
 pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
 /// A package source (SEAM-23 §3.16.1, upsert by `po`; JSON payload, WP-D3-29 task 2).
 pub(crate) const REC_PACKAGE_SOURCE: u16 = 0xC012;
+/// A package import operation (SEAM-23 §3.16.2, upsert by `op`; JSON payload, WP-D3-29 task 2 slice 3a).
+pub(crate) const REC_IMPORT_OPERATION: u16 = 0xC015;
+/// A profile deployment (upsert by its `dj`; JSON payload, WP-D1-02 task 8).
+pub(crate) const REC_PROFILE_DEPLOYMENT: u16 = 0xC01A;
 /// The only payload version slice 1 writes or reads.
 use enrollment::{PAYLOAD_C1, PAYLOAD_V1};
 /// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
@@ -817,7 +832,9 @@ impl ConsoleStore {
                             | REC_DEPLOYMENT_JOB
                             | REC_DEVICE_ROLLOUT
                             | REC_CACHE_EVICTED
-                            | REC_PACKAGE_SOURCE,
+                            | REC_PACKAGE_SOURCE
+                            | REC_IMPORT_OPERATION
+                            | REC_PROFILE_DEPLOYMENT,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, f.payload_version, &f.payload)

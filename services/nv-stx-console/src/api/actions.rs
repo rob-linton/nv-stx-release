@@ -146,6 +146,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
     // WP-D3-29 task 2 slice 2: import by reference (§11 `S/plugin-packages` POST); not a read
     row("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
+    // slice 3a: the caller's own import operation; the only console operations are imports, so the import action
+    row("GET", "/v1/operations/*", PACKAGES_IMPORT, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -206,6 +208,11 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         JOBS_READ,
         true,
     ),
+    // WP-D1-02 task 8: a profile deployment creates install jobs, so its create, list and detail are a job's,
+    // `console:jobs.run`
+    row("GET", "/v1/system/profile-deployments", JOBS_RUN, false),
+    row("POST", "/v1/system/profile-deployments", JOBS_RUN, false),
+    row("GET", "/v1/system/profile-deployments/*", JOBS_RUN, false),
     // §11 `S/audit` (`console:audit.read`), its `request_id` lookup only: a read (IDs, kind names and times, no details)
     row("GET", "/v1/system/audit", AUDIT_READ, true),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
@@ -434,6 +441,7 @@ mod tests {
             false,
         ),
         ("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
+        ("GET", "/v1/operations/op_x", PACKAGES_IMPORT, false),
         (
             "POST",
             "/v1/system/console-administrators",
@@ -562,6 +570,14 @@ mod tests {
             "/v1/system/deployment-jobs/dj_x/devices",
             JOBS_READ,
             true,
+        ),
+        ("GET", "/v1/system/profile-deployments", JOBS_RUN, false),
+        ("POST", "/v1/system/profile-deployments", JOBS_RUN, false),
+        (
+            "GET",
+            "/v1/system/profile-deployments/dj_x",
+            JOBS_RUN,
+            false,
         ),
         (
             "DELETE",

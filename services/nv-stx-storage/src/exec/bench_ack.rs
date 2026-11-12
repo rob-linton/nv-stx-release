@@ -40,7 +40,7 @@
 //! its prefix after its `start-after`, and `ListUploads`/`ListParts` for the bucket ([`BenchAck::meta_barrier`], S6.25).
 //! Reads served by any other process do not see it (single node only).
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -49,14 +49,18 @@ use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_errors::{Effect, NvStxError, io};
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_object_io::pipeline::engine::PutRequest;
+use nv_stx_object_io::pipeline::multipart::{
+    CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
+};
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
-    AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId,
+    AuditEventId, BucketId, CommitId, ManifestId, OutboxEventId, StagingLeaseId, UploadId,
 };
 
 use super::put::{Publish, Reconciled};
@@ -139,6 +143,79 @@ struct State {
     floors: HashMap<u64, (BucketId, u64)>,
     total: usize,
     next: u64,
+    /// q87 MP2b: the latest TSO [`BenchAck::window_floor`] observed (0 before the first).
+    seen_tso: u64,
+    /// q87 MP2b: each unfinished ticket's floor, `seen_tso` when it was admitted. Its write's order stamp is a TSO taken
+    /// after its admission, so it is above its floor. (Not q90's `floors`, which a bed's node window lists.)
+    lwm_floors: BTreeMap<u64, u64>,
+}
+
+/// S6.23 (q81, eventual cross-node visibility): the publication lag, from a one-sync PUT's answer to its background
+/// publication's commit, over every committed publication since the start. Bounded and lock-free: power-of-two
+/// buckets of microseconds (bucket `i` counts lags below `2^(i+1)` µs and at least `2^i`, bucket 0 everything under 2
+/// µs, the last everything from `2^(LAG_BUCKETS-1)` µs, about 36 min, up), so a quantile is answered as its bucket's
+/// upper bound (at most 2x high, never low). Read through `BenchAck::log_counts`'s `lag_*` fields.
+#[derive(Debug, Default)]
+pub(crate) struct PublicationLag {
+    buckets: [AtomicU64; LAG_BUCKETS],
+    max_us: AtomicU64,
+}
+
+/// The buckets of [`PublicationLag`].
+const LAG_BUCKETS: usize = 32;
+
+impl PublicationLag {
+    /// Counts one publication that became visible `lag` after its answer.
+    pub(crate) fn record(&self, lag: Duration) {
+        let us = u64::try_from(lag.as_micros()).unwrap_or(u64::MAX);
+        let i = (u64::BITS - us.leading_zeros()).saturating_sub(1) as usize;
+        self.buckets[i.min(LAG_BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// How many publications were counted.
+    pub(crate) fn count(&self) -> u64 {
+        self.buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The largest lag counted, in µs.
+    pub(crate) fn max_us(&self) -> u64 {
+        self.max_us.load(Ordering::Relaxed)
+    }
+
+    /// An upper bound, in µs, of the `permille`/1000 quantile (500 the median, 990 p99): the upper edge of the bucket
+    /// holding it, capped at [`PublicationLag::max_us`]. `None` before any publication.
+    pub(crate) fn quantile_us(&self, permille: u64) -> Option<u64> {
+        let counts: Vec<u64> = self
+            .buckets
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .collect();
+        let n = counts.iter().copied().fold(0, u64::saturating_add);
+        if n == 0 {
+            return None;
+        }
+        // the rank of the quantile, 1-based: ceil(n * permille / 1000), at least 1
+        let rank = (u128::from(n) * u128::from(permille.min(1000)))
+            .div_ceil(1000)
+            .max(1);
+        let mut seen = 0u128;
+        for (i, c) in counts.iter().enumerate() {
+            seen += u128::from(*c);
+            if seen >= rank {
+                let upper = if i + 1 >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << (i + 1)) - 1
+                };
+                return Some(upper.min(self.max_us()));
+            }
+        }
+        Some(self.max_us())
+    }
 }
 
 impl State {
@@ -178,6 +255,9 @@ pub(crate) struct BenchAck {
     lost: AtomicU64,
     /// Eligible PUTs that found no early place and took the normal path (review M1).
     fallbacks: AtomicU64,
+    /// S6.23 (q81): how long each committed background publication took from its PUT's answer, the time another node
+    /// may still miss the write (the "small delay" q81 accepts).
+    lag: PublicationLag,
     /// E3b-2 HIGH safety net: answered PUTs whose live publication found a newer version current (superseded after
     /// their answer). On a single node each is also an integrity alarm ([`publish_answered`]), unreachable while every
     /// key writer takes [`fence_key_writer`]; the name stays generic because a cluster build (S6.23) makes it a
@@ -188,6 +268,9 @@ pub(crate) struct BenchAck {
     /// S6.25 slice 1 item 1: eligible PUTs whose permit view held a writer lock on the key (`KeyLock::Refuses`),
     /// taken two-sync.
     locked: AtomicU64,
+    /// S4.6 Object Lock slice 2 step 2d (OL2 D1): eligible PUTs whose permit view held the bucket's field 64 (a
+    /// lock-enabled bucket), taken two-sync.
+    lock_enabled: AtomicU64,
     /// S6.25 slice 1 (note 1, S6.22 v5 §8): answered PUTs whose publication a writer lock refused after the answer;
     /// each is an integrity alarm ([`publish_answered`]), unreachable while every writer of the key's lock record fences
     /// the key first ([`fence_key_writer`]) and the permit view reads the lock.
@@ -201,9 +284,382 @@ pub(crate) struct BenchAck {
     /// Option (A): the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
     /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
     replayed: std::sync::atomic::AtomicBool,
+    /// S6.20 E3b-3: the T1 audit sealer whose reserve a one-sync PUT reads before its place and before its answer
+    /// (`super::audit_reserve`); set once by the exec host (`ExecHost::with_bench`). Unset: no reserve check (tests
+    /// of the bench path alone).
+    sealer: std::sync::OnceLock<Arc<super::audit_sealer::AuditSealer>>,
+    /// SEAM-21 slice 2 R6 (flag F1: per process, so one storage node's in-process admissions are not seen by
+    /// another's W1): each limited bucket's in-process admitted bytes `P`, behind its own gate; every W1 of the bucket
+    /// runs holding it ([`Self::quota_gate`]).
+    quota_pending: Mutex<HashMap<BucketId, Arc<Mutex<u64>>>>,
     /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
     #[cfg(feature = "bed-config-source")]
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+    /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
+    pool: PublisherPool,
+    /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
+    groups: Grouper,
+    /// S6.28 L1: whether [`Grouper`] is used at all (`object_meta_group_publication`; off by default).
+    group_publication: std::sync::atomic::AtomicBool,
+}
+
+/// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
+type PublishTask = Box<dyn FnOnce() + Send>;
+
+/// S6.28 L0 (card profile of 12 November 2026: one OS thread was created and torn down per answered one-sync PUT, ~510
+/// a second at c32 on 8 cores): the publication threads are kept and reused. Each task still runs on a thread of its
+/// own, never queued behind another, because a task blocks in its key's turn ([`BenchAck::wait_turn`]) on an earlier
+/// task of the same key; queueing could leave every thread waiting on a task that has none. The cap is
+/// [`MAX_PENDING`]: `admit` holds at most that many places, and each task holds one, so a place never lacks a thread
+/// except in the instant a finished thread takes to report itself idle (the PUT then takes the normal path, as when a
+/// thread could not be spawned before).
+#[derive(Debug)]
+struct PublisherPool {
+    /// The idle threads' inboxes (a thread puts its own back after each task).
+    idle: Arc<Mutex<Vec<mpsc::SyncSender<PublishTask>>>>,
+    /// Threads alive (spawned, not yet ended).
+    alive: Arc<std::sync::atomic::AtomicUsize>,
+    /// Threads ever spawned (tests: reuse).
+    spawned: std::sync::atomic::AtomicUsize,
+    /// The most threads alive at once.
+    cap: usize,
+}
+
+impl Default for PublisherPool {
+    fn default() -> Self {
+        Self::with_cap(MAX_PENDING)
+    }
+}
+
+/// Counts a publisher thread out however it ends (a panicking task included).
+struct Alive(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// S6.28 L1 (group publication): answered PUTs at the front of their key's queue publish together, several in ONE
+/// metadata transaction (`publication::publish_group_in`: one transaction and one commit for the group; each member still takes its own
+/// lock request inside it). Leader and followers,
+/// with no thread of its own and no wait added: each publication thread queues its job; while no group is in flight,
+/// one of them leads, takes the queued jobs that may share a transaction ([`Grouper::take`]) and publishes them, then
+/// hands the lead on. So jobs group only while an earlier group is committing: at low concurrency every group is one
+/// job, which takes the single path unchanged. A member the group gives back (its own refusal, a group that did not
+/// commit or whose outcome is unknown) also takes the single path, whose own marker read settles it.
+#[derive(Debug, Default)]
+pub(crate) struct Grouper {
+    state: Mutex<GroupState>,
+    changed: Condvar,
+    /// Members published in a group, and the groups that committed.
+    pub(crate) grouped: AtomicU64,
+    pub(crate) groups: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct GroupState {
+    next: u64,
+    queue: VecDeque<(u64, Arc<Job>)>,
+    /// Each decided job: `true` when its group committed it.
+    done: HashMap<u64, bool>,
+    leading: bool,
+}
+
+/// Removes a publication thread's own job from the queue (and any decision for it) when its call ends.
+struct Own<'a> {
+    grouper: &'a Grouper,
+    id: u64,
+}
+
+impl Drop for Own<'_> {
+    fn drop(&mut self) {
+        let mut s = self.grouper.lock();
+        s.queue.retain(|(i, _)| *i != self.id);
+        s.done.remove(&self.id);
+    }
+}
+
+/// Ends a lead, panicking or not: every member still undecided is given back (`false`), and the lead is handed on.
+struct Lead<'a> {
+    grouper: &'a Grouper,
+    ids: Vec<u64>,
+    results: Vec<bool>,
+}
+
+impl Drop for Lead<'_> {
+    fn drop(&mut self) {
+        let mut s = self.grouper.lock();
+        for (i, id) in self.ids.iter().enumerate() {
+            s.done
+                .insert(*id, self.results.get(i).copied().unwrap_or(false));
+        }
+        s.leading = false;
+        drop(s);
+        self.grouper.changed.notify_all();
+    }
+}
+
+impl Grouper {
+    fn lock(&self) -> MutexGuard<'_, GroupState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tests: queues `job` as a publication thread waiting for its group would (its ID).
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&self, job: Arc<Job>) -> u64 {
+        let mut s = self.lock();
+        let id = s.next;
+        s.next = s.next.wrapping_add(1);
+        s.queue.push_back((id, job));
+        id
+    }
+
+    /// Tests: the decision of queued job `id`, once its group decided it.
+    #[cfg(test)]
+    pub(crate) fn decided(&self, id: u64) -> Option<bool> {
+        self.lock().done.get(&id).copied()
+    }
+
+    /// Tests: the jobs still queued.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.lock().queue.len()
+    }
+
+    /// Whether `job` may publish in a group: group publication is on (`object_meta_group_publication`), and `job` is a
+    /// plain answered PUT (no part, no Complete) whose answer settles (C1).
+    pub(crate) fn eligible(ack: &BenchAck, job: &Job) -> bool {
+        ack.group_publication.load(Ordering::Relaxed)
+            && ack.settles().is_some()
+            && job.part.is_none()
+            && job.complete.is_none()
+    }
+
+    /// Whether `a` and `b` may share a group transaction: one scope (INV-MD-04), distinct keys and distinct outbox
+    /// partitions (`publication::may_group`).
+    pub(crate) fn compatible(a: &Job, b: &Job) -> bool {
+        use nv_stx_metadata::authority::MetadataScope;
+        use nv_stx_object_io::pipeline::committed_event::partition_of;
+        let d = super::bench_replay::deadline();
+        (a.put.bucket, &a.put.key) != (b.put.bucket, &b.put.key)
+            && partition_of(a.put.bucket, &a.put.key) != partition_of(b.put.bucket, &b.put.key)
+            && MetadataScope::for_maintenance(&a.ctx, d)
+                .same_authority(&MetadataScope::for_maintenance(&b.ctx, d))
+    }
+
+    /// The group a lead publishes: the front job and, in queue order, every queued job compatible with all taken so
+    /// far, at most `MAX_GROUP`. The others stay queued, in order.
+    fn take(queue: &mut VecDeque<(u64, Arc<Job>)>) -> Vec<(u64, Arc<Job>)> {
+        use nv_stx_object_io::pipeline::publication::MAX_GROUP;
+        let mut taken: Vec<(u64, Arc<Job>)> = Vec::new();
+        let mut left = VecDeque::with_capacity(queue.len());
+        while let Some(e) = queue.pop_front() {
+            if taken.len() < MAX_GROUP && taken.iter().all(|t| Self::compatible(&t.1, &e.1)) {
+                taken.push(e);
+            } else {
+                left.push_back(e);
+            }
+        }
+        *queue = left;
+        taken
+    }
+
+    /// Publishes `job` in a group: `true` when a group transaction committed it (its own CommitId and generation),
+    /// `false` when it was given back (the caller publishes it alone). Blocks until it is decided.
+    pub(crate) fn publish(
+        &self,
+        publisher: &dyn BgPublish,
+        rt: &tokio::runtime::Handle,
+        job: &Arc<Job>,
+    ) -> bool {
+        let id = {
+            let mut s = self.lock();
+            let id = s.next;
+            s.next = s.next.wrapping_add(1);
+            s.queue.push_back((id, Arc::clone(job)));
+            id
+        };
+        // review M3: however this call ends (a panic while leading included), its job leaves the queue with it: no
+        // later lead publishes a job whose thread, read barrier and record hold are gone. Declared before the lock
+        // below, so it drops after it
+        let _own = Own { grouper: self, id };
+        let mut s = self.lock();
+        loop {
+            if let Some(r) = s.done.remove(&id) {
+                return r;
+            }
+            if s.leading {
+                s = self.changed.wait(s).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            s.leading = true;
+            let group = Self::take(&mut s.queue);
+            drop(s);
+            let mut lead = Lead {
+                grouper: self,
+                ids: group.iter().map(|g| g.0).collect(),
+                results: Vec::new(),
+            };
+            lead.results = self.publish_group(publisher, rt, &group);
+            drop(lead);
+            s = self.lock();
+        }
+    }
+
+    /// One lead's publication of `group`: each member's decision, in order. A group of one is given back (the single
+    /// path, unchanged); a member the group refuses on its own is given back and the rest are grouped again.
+    fn publish_group(
+        &self,
+        publisher: &dyn BgPublish,
+        rt: &tokio::runtime::Handle,
+        group: &[(u64, Arc<Job>)],
+    ) -> Vec<bool> {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        use nv_stx_object_io::pipeline::publication::GroupOutcome;
+        let mut results = vec![false; group.len()];
+        // last writer wins, as `settle_with` publishes each answered PUT: G3 on the locked head
+        let guarded: Vec<PutRequest> = group
+            .iter()
+            .map(|(_, j)| PutRequest {
+                conditional: PutCondition::HeadOlderThan(j.committed_at_ns),
+                ..j.put.clone()
+            })
+            .collect();
+        let mut live: Vec<usize> = (0..group.len()).collect();
+        while live.len() > 1 {
+            let reqs: Vec<PublishRequest<'_>> = live
+                .iter()
+                .map(|&i| publish_request(&group[i].1, &guarded[i]))
+                .collect();
+            match publisher.publish_group_until_on(rt, &reqs, super::bench_replay::deadline()) {
+                GroupOutcome::Committed(outs) => {
+                    let mut n = 0u64;
+                    for (o, &i) in outs.iter().zip(&live) {
+                        let j = &group[i].1;
+                        // only this job's own commit counts as its publication
+                        results[i] = o.commit_id == j.commit_id && o.generation == j.put.generation;
+                        n += u64::from(results[i]);
+                    }
+                    self.grouped.fetch_add(n, Ordering::Relaxed);
+                    self.groups.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                GroupOutcome::Member(k, e) => {
+                    tracing::debug!(code = %e.code(), "S6.28 L1: a group member was refused on its own; it publishes alone");
+                    live.remove(k);
+                }
+                GroupOutcome::Failed(e) => {
+                    tracing::debug!(code = %e.code(), members = live.len(), "S6.28 L1: a group did not commit; each member publishes alone");
+                    break;
+                }
+            }
+        }
+        results
+    }
+}
+
+impl PublisherPool {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            idle: Arc::default(),
+            alive: Arc::default(),
+            spawned: std::sync::atomic::AtomicUsize::new(0),
+            cap,
+        }
+    }
+
+    /// Runs `task` on an idle thread, else on a new one while fewer than `cap` are alive.
+    ///
+    /// # Errors
+    /// The task back, not run, when every thread is busy at the cap or none could be spawned.
+    fn run(&self, task: PublishTask) -> Result<(), PublishTask> {
+        let mut task = task;
+        loop {
+            let next = self
+                .idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop();
+            let Some(inbox) = next else { break };
+            // a thread that ended (a panicked task) left its inbox closed: try the next
+            match inbox.send(task) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(t)) => task = t,
+            }
+        }
+        if self
+            .alive
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.cap).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(task);
+        }
+        let (inbox, tasks) = mpsc::sync_channel::<PublishTask>(1);
+        let idle = Arc::clone(&self.idle);
+        let alive = Alive(Arc::clone(&self.alive));
+        let first = Arc::new(Mutex::new(Some(task)));
+        let first_in = Arc::clone(&first);
+        let spawned = std::thread::Builder::new()
+            .name("bench-publish".into())
+            .spawn(move || {
+                let _alive = alive;
+                let first = first_in
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(t) = first {
+                    t();
+                }
+                loop {
+                    idle.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(inbox.clone());
+                    let Ok(t) = tasks.recv() else { return };
+                    t();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.spawned.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            // the closure (and its Alive) is dropped unrun: the count is back, and the task is still in `first`
+            Err(_) => Err(first
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .unwrap_or_else(|| Box::new(|| {}))),
+        }
+    }
+}
+
+/// R6: one in-process admission's bytes, counted in its bucket's pending total until dropped (after its publication
+/// ends, committed or not; with the PUT when it never reached one).
+#[derive(Debug)]
+pub(crate) struct QuotaHold {
+    gate: Arc<Mutex<u64>>,
+    len: u64,
+}
+
+impl QuotaHold {
+    /// Counts `len` in `pending`, the value behind `gate`, whose lock the caller holds.
+    pub(crate) fn take(gate: &Arc<Mutex<u64>>, pending: &mut u64, len: u64) -> Self {
+        *pending = pending.saturating_add(len);
+        Self {
+            gate: Arc::clone(gate),
+            len,
+        }
+    }
+}
+
+impl Drop for QuotaHold {
+    fn drop(&mut self) {
+        let mut p = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        *p = p.saturating_sub(self.len);
+    }
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -219,6 +675,20 @@ impl super::node_window::PendingPlaces for BenchAck {
             }
         }
         (busy, floor)
+    }
+}
+
+impl BenchAck {
+    /// S6.28 L1: turns group publication on or off (`object_meta_group_publication`, read at start); one WARN when on.
+    pub(crate) fn set_group_publication(&self, on: bool) {
+        self.group_publication.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_GROUP_PUBLICATION_KEY,
+                "S6.28 L1: answered one-sync PUTs that wait while a group commits publish several per metadata \
+                 transaction (up to 8); off by default until the card and arm64 A/Bs"
+            );
+        }
     }
 }
 
@@ -286,22 +756,6 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<
          windows",
     );
     Some(ack)
-}
-
-/// S6.25 (slice 1 narrows the 9 November interim to the locked keys on ONE storage node only): a lock transaction
-/// fences only its own node's answered PUTs (`fence_key_writer`), so with more than one storage node and writer-lock
-/// acquire on, every PUT of the process takes two-sync until slice 2b drains every member (q90's cross-node barrier,
-/// #1830, plus the in-transaction `0x1B` check). It is separate from [`cluster_window`] on purpose: q90 (#1830)
-/// removed the single-node rule this used to ride on, and this one must survive that (nv-stx5, 10 November 2026). `true`
-/// means the fallback applies.
-#[cfg(feature = "bed-config-source")]
-pub(crate) fn writer_lock_multi_node_fallback(
-    one_sync: bool,
-    acquire: bool,
-    holders: usize,
-) -> bool {
-    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock it was not drained for
-    one_sync && acquire && holders > 1
 }
 
 /// Option (A)'s versioning rule (XO, 9 November 2026): the crash replay calls a mark whose head holds a newer generation
@@ -461,6 +915,29 @@ thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST ONLY (E3b-3 thread-gone test): when set, the next [`Slot::send`] on this thread finds its background
+    /// publication thread gone. The slot's job channel is closed (the thread's `recv` fails and it ends with nothing
+    /// published, as a panicked one has), so the real send fails and the job comes back. Never compiled outside
+    /// `cfg(test)`.
+    pub(crate) static PUBLISHER_THREAD_GONE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// TEST ONLY: [`PUBLISHER_THREAD_GONE`]'s effect on a slot's job channel (cleared once taken).
+#[cfg(test)]
+fn thread_gone(
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
+) -> mpsc::SyncSender<(Instant, Box<Job>, Pending)> {
+    if !PUBLISHER_THREAD_GONE.with(|g| g.replace(false)) {
+        return jobs;
+    }
+    // the thread's only sender: dropping it ends the thread before it takes a job
+    drop(jobs);
+    let (dead, _) = mpsc::sync_channel(1);
+    dead
+}
+
 /// TEST ONLY: runs and clears this thread's [`AFTER_PERMIT_VIEW`] hook, if one is set.
 #[cfg(test)]
 pub(crate) fn after_permit_view() {
@@ -478,6 +955,15 @@ pub(crate) struct Ticket {
 }
 
 impl BenchAck {
+    /// R6: `bucket`'s quota gate, holding its in-process admitted bytes.
+    pub(crate) fn quota_gate(&self, bucket: BucketId) -> Arc<Mutex<u64>> {
+        let mut gates = self
+            .quota_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(gates.entry(bucket).or_default())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -542,6 +1028,8 @@ impl BenchAck {
         let seq = s.next;
         s.next = s.next.wrapping_add(1);
         s.total = s.total.saturating_add(1);
+        let floor = s.seen_tso;
+        s.lwm_floors.insert(seq, floor);
         s.buckets.entry(bucket).or_default().insert(seq);
         s.keys.entry(k).or_default().push_back(seq);
         // q90 Q2 (H4): the place's floor, a TSO completed before it was taken, so at most its own order TSO
@@ -553,6 +1041,21 @@ impl BenchAck {
             key: key.to_vec(),
             seq,
         })
+    }
+
+    /// q87 MP2b: the local window's floor (CP-017's low-water mark on one node) for a pass that took the TSO `now`: every
+    /// one-sync write answered with an order stamp below it is published. That is `now`, lowered to the floor of the
+    /// oldest unfinished ticket (an answered or answering write, whose stamp lies above its floor but may lie below
+    /// `now`). `now` is remembered, so a ticket admitted later floors at it: its own stamp is a later TSO. The start's
+    /// replay publishes every acked record before the first pass, so none is outside the window.
+    pub(crate) fn window_floor(&self, now: u64) -> u64 {
+        let mut s = self.lock();
+        s.seen_tso = s.seen_tso.max(now);
+        s.lwm_floors
+            .values()
+            .copied()
+            .min()
+            .map_or(now, |f| f.min(now))
     }
 
     /// Blocks until every earlier publication of the ticket's key has finished.
@@ -600,6 +1103,7 @@ impl BenchAck {
             s.buckets.remove(&t.bucket);
         }
         s.total = s.total.saturating_sub(1);
+        s.lwm_floors.remove(&t.seq);
         #[cfg(feature = "bed-config-source")]
         s.floors.remove(&t.seq);
         drop(s);
@@ -649,6 +1153,33 @@ impl BenchAck {
         self.lock().buckets.get(&bucket).map_or(0, BTreeSet::len)
     }
 
+    /// S6.20 E3b-3 (nv-stx5, exact pending): [`Self::pending`] summed over EVERY bucket this process holds places
+    /// for, in one pass under one lock. Not restricted to the buckets a namespace's reading has seen, so a place of a
+    /// bucket the reserve never noted counts at once (other namespaces' places count too: an overcount, the safe
+    /// direction).
+    pub(crate) fn pending_all(&self) -> u64 {
+        self.lock().buckets.values().fold(0u64, |n, q| {
+            n.saturating_add(u64::try_from(q.len()).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// S6.20 E3b-3: sets the T1 audit sealer whose reserve one-sync PUTs read (once; a second call is ignored).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_sealer(&self, sealer: Arc<super::audit_sealer::AuditSealer>) {
+        let _ = self.sealer.set(sealer);
+    }
+
+    /// S6.20 E3b-3: the T1 audit sealer, when the host set one.
+    pub(crate) fn sealer(&self) -> Option<&Arc<super::audit_sealer::AuditSealer>> {
+        self.sealer.get()
+    }
+
+    /// Review M1, S6.20 E3b-3: the eligible PUTs that took no early place (a full window, a fence, an Unknown reserve,
+    /// or a refusal at a reserve floor).
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks.load(Ordering::Relaxed)
+    }
+
     /// (published, lost): the background publications that committed, and those that did not after their answer.
     pub(crate) fn counts(&self) -> (u64, u64) {
         (
@@ -657,7 +1188,8 @@ impl BenchAck {
         )
     }
 
-    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path.
+    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path. S6.20
+    /// E3b-3: also an eligible PUT refused at a T1 reserve floor, or sent to two-sync by an Unknown reserve.
     pub(crate) fn fell_back(&self) {
         let n = self
             .fallbacks
@@ -684,6 +1216,22 @@ impl BenchAck {
     #[cfg(test)]
     pub(crate) fn pre_tso_count(&self) -> u64 {
         self.pre_tso.load(Ordering::Relaxed)
+    }
+
+    /// S4.6 Object Lock slice 2 step 2d (OL2 D1): an eligible PUT's permit view held its bucket's field 64, so it took
+    /// two-sync (one-sync is off for lock-enabled buckets).
+    pub(crate) fn lock_enabled_two_sync(&self) {
+        let n = self
+            .lock_enabled
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, "OL2 D1: a lock-enabled bucket; this PUT takes two-sync");
+    }
+
+    /// The count of [`Self::lock_enabled_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn lock_enabled_count(&self) -> u64 {
+        self.lock_enabled.load(Ordering::Relaxed)
     }
 
     /// S6.25 slice 1 item 1: an eligible PUT's permit view held a writer lock on its key that the publication guard
@@ -720,6 +1268,10 @@ impl BenchAck {
             published = self.published.load(Ordering::Relaxed),
             lost = self.lost.load(Ordering::Relaxed),
             fallbacks = self.fallbacks.load(Ordering::Relaxed),
+            lag_n = self.lag.count(),
+            lag_p50_us = self.lag.quantile_us(500).unwrap_or(0),
+            lag_p99_us = self.lag.quantile_us(990).unwrap_or(0),
+            lag_max_us = self.lag.max_us(),
             answered_publications_superseded = self
                 .answered_publications_superseded
                 .load(Ordering::Relaxed),
@@ -728,8 +1280,17 @@ impl BenchAck {
             answered_publications_lock_refused = self
                 .answered_publications_lock_refused
                 .load(Ordering::Relaxed),
+            orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
+            grouped = self.groups.grouped.load(Ordering::Relaxed),
+            groups = self.groups.groups.load(Ordering::Relaxed),
             "BENCH CEILING counts"
         );
+    }
+
+    /// S6.23 (q81): the publication lag so far (cumulative since the start).
+    #[cfg(test)]
+    pub(crate) fn lag(&self) -> &PublicationLag {
+        &self.lag
     }
 
     /// E3b-2 HIGH safety net: the answered PUTs whose live publication was superseded after their answer (on a single
@@ -1144,8 +1705,9 @@ impl Drop for KeyWriterFence {
 ///
 /// Scope: this storage node. The marks, places and commit clock this gate orders are this process's; with more than
 /// one storage node (q90, [`cluster_window`]) the other nodes' answered PUTs are ordered by [`cross_node_barrier`],
-/// which callers run after this fence, and writer-lock acquire keeps the process two-sync
-/// ([`writer_lock_multi_node_fallback`]) until S6.25 slice 2b. The start's crash replay runs before anything is served ([`replay_write_gate`]), so no writer races it.
+/// which callers run after this fence (a writer-lock change also checks the other nodes' window rows inside its
+/// transaction, S6.25 slice 2b: `super::writer_lock::lock_change`). The start's crash replay runs before anything is
+/// served ([`replay_write_gate`]), so no writer races it.
 ///
 /// `Ok(None)` with no `ack` (no early answers: nothing to order against).
 ///
@@ -1193,7 +1755,8 @@ pub(crate) fn fence_key_writer(
 /// seeded (a Complete then replaced by the replay's older answered PUT under a stepped-back clock). So until the replay
 /// ended (`replayed`, set by `hosted` whatever `object_meta_one_sync` says), every kind but a GET is refused with the
 /// retryable `MD_AUTHORITY_UNAVAILABLE`, as the META reads and DeleteBucket are: PUT, UploadPart, Complete, Create and
-/// Abort upload, DELETE, bucket ops and CreateTenantPrincipal (no CopyObject target exists: `exec.proto` reserves it). A
+/// Abort upload, DELETE, bucket ops, CreateTenantPrincipal and the identity-mapping operations (their get and list
+/// too; no CopyObject target exists: `exec.proto` reserves it). A
 /// GET is not held here: its arm refuses without the data path, which is set only after the replay.
 ///
 /// # Errors
@@ -1330,17 +1893,41 @@ pub(crate) fn cross_node_barrier(
     scope: &nv_stx_types::NamespaceScope,
     bucket: BucketId,
 ) -> bool {
+    cross_node_barrier_within(ack, scope, bucket, READ_BARRIER)
+}
+
+/// [`cross_node_barrier`] bounded by `bound` (at most [`READ_BARRIER`]): S6.25 slice 2b's lock change spends one bound,
+/// `min(READ_BARRIER, its deadline)`, over all its barrier rounds.
+pub(crate) fn cross_node_barrier_within(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    bucket: BucketId,
+    bound: Duration,
+) -> bool {
     #[cfg(feature = "bed-config-source")]
     {
         ack.window
             .get()
-            .is_none_or(|w| w.hold_for(scope, bucket, READ_BARRIER, &std::thread::sleep))
+            .is_none_or(|w| w.hold_for(scope, bucket, bound.min(READ_BARRIER), &std::thread::sleep))
     }
     #[cfg(not(feature = "bed-config-source"))]
     {
-        let _ = (ack, scope, bucket);
+        let _ = (ack, scope, bucket, bound);
         true
     }
+}
+
+/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
+/// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
+/// window row read). `own` is this node's service identity, never its window: a node with no window of its own
+/// (two-sync at its start, or one-sync off) still drains the others, whose answered one-sync PUTs it cannot see
+/// (pilot review HIGH-1).
+pub(crate) fn lock_window(
+    own: nv_stx_types::id::NodeId,
+    holders: &[nv_stx_types::id::NodeId],
+) -> Option<(nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>)> {
+    let others: Vec<_> = holders.iter().copied().filter(|n| *n != own).collect();
+    (!others.is_empty()).then_some((own, others))
 }
 
 /// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's
@@ -1394,10 +1981,47 @@ pub(crate) struct Job {
     /// carrier, whose stamp may predate A2 (lifted), so its head reads pre-TSO and the key's next PUT takes two-sync.
     pub(crate) tso_ordered: bool,
     pub(crate) placement_generation: u64,
+    /// SEAM-21 slice 2: the W1 decision (an in-process admission, or none) its publication carries to E8.
+    pub(crate) quota: Option<QuotaCommit>,
+    /// R6: the bytes the PUT holds in its bucket's pending total, released when the job is dropped.
+    pub(crate) hold: Option<QuotaHold>,
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
+    /// q87 MP1: `Some` for an early-answered UploadPart, whose publication is the order-ruled part commit
+    /// (`multipart::commit_part_ordered`), never a version.
+    pub(crate) part: Option<JobPart>,
+    /// q87 MP2b: `Some` for an early-answered CompleteMultipartUpload, whose publication is the order-ruled
+    /// `multipart::complete_upload_ordered` over its pinned root page (never `put`'s version, never a part).
+    pub(crate) complete: Option<JobComplete>,
 }
+
+/// q87 MP2b: the Complete a [`Job`] publishes. `Job.put` names its key and token-bound generation, `Job.manifest_id`
+/// its assembly manifest, `Job.etag` the multipart ETag and `Job.committed_at_ns` its order stamp `T_c`.
+#[derive(Clone, Debug)]
+pub(crate) struct JobComplete {
+    pub(crate) upload_id: UploadId,
+    /// The ASSEMBLY root page pinned before the answer (the carrier record's payload).
+    pub(crate) root_page: Vec<u8>,
+    /// The assembled object's length.
+    pub(crate) logical_length: u64,
+}
+
+/// q87 MP1: the part a [`Job`] commits.
+#[derive(Clone, Debug)]
+pub(crate) struct JobPart {
+    pub(crate) upload_id: UploadId,
+    pub(crate) part_number: u16,
+    /// `PartTarget.checksum_alg` (0 = none).
+    pub(crate) checksum_alg: u32,
+    /// The checksum value the lb matched, kept with the part for the Complete.
+    pub(crate) checksum: Option<Vec<u8>>,
+}
+
+/// q87 MP1: early-answered parts whose publication found their upload closed (aborted or completed first): committed
+/// as their marker alone, never visible (`PartFate::Orphaned`; `nvstx_multipart_orphaned_parts_total` when SEAM-18
+/// registers it). Process-wide, logged with the counts.
+pub(crate) static ORPHANED_PARTS: AtomicU64 = AtomicU64::new(0);
 
 /// The publication port as a background thread drives it: blocking on the runtime `rt`.
 pub(crate) trait BgPublish: Send + Sync {
@@ -1435,6 +2059,26 @@ pub(crate) trait BgPublish: Send + Sync {
         commit_id: CommitId,
     ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
 
+    /// q87 MP1: [`Publish::commit_part_ordered`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The part commit's.
+    fn commit_part_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, PartFate), NvStxError>;
+
+    /// q87 MP2b: [`Publish::complete_upload_ordered`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The ordered Complete's.
+    fn complete_upload_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &OrderedComplete<'_>,
+    ) -> Result<(CompleteFate, bool), NvStxError>;
+
     /// Option (A): [`Publish::publish_until`], run to its end on `rt`.
     ///
     /// # Errors
@@ -1446,6 +2090,15 @@ pub(crate) trait BgPublish: Send + Sync {
         req: &PublishRequest<'_>,
         deadline: nv_stx_errors::Deadline,
     ) -> Result<PublishOutcome, NvStxError>;
+
+    /// S6.28 L1: [`Publish::publish_group_until`], run to its end on `rt`.
+    #[cfg(feature = "data-path")]
+    fn publish_group_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> nv_stx_object_io::pipeline::publication::GroupOutcome;
 
     /// Option (A): [`Publish::marker_until`], run to its end on `rt`.
     ///
@@ -1463,6 +2116,22 @@ pub(crate) trait BgPublish: Send + Sync {
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
+    fn commit_part_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &PartCommitRequest<'_>,
+    ) -> Result<(PartOutcome, PartFate), NvStxError> {
+        rt.block_on(self.commit_part_ordered(req))
+    }
+
+    fn complete_upload_ordered_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        req: &OrderedComplete<'_>,
+    ) -> Result<(CompleteFate, bool), NvStxError> {
+        rt.block_on(self.complete_upload_ordered(req))
+    }
+
     fn publish_on(
         &self,
         rt: &tokio::runtime::Handle,
@@ -1499,6 +2168,16 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         deadline: nv_stx_errors::Deadline,
     ) -> Result<PublishOutcome, NvStxError> {
         rt.block_on(self.publish_until(req, deadline))
+    }
+
+    #[cfg(feature = "data-path")]
+    fn publish_group_until_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        reqs: &[PublishRequest<'_>],
+        deadline: nv_stx_errors::Deadline,
+    ) -> nv_stx_object_io::pipeline::publication::GroupOutcome {
+        rt.block_on(self.publish_group_until(reqs, deadline))
     }
 
     #[cfg(feature = "data-path")]
@@ -1755,79 +2434,98 @@ fn settle_with(
         // replayed publication's bound), or the store would refuse every transaction after the outage (MD_DEADLINE)
         let deadline = super::bench_replay::deadline();
         let req = publish_request(job, &guarded);
-        match publisher.publish_until_on(rt, &req, deadline) {
-            Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
-                settled(stalled, attempt);
-                return Ok(Settled::Committed);
+        // q87 MP2b: a Complete publishes by order over its pinned root; whatever its fate, its marker committed
+        if let Some(c) = &job.complete {
+            match complete_job(publisher, rt, job, c) {
+                Ok(()) => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::Committed);
+                }
+                Err(e) => last = e,
             }
-            Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
-            // a newer version of the key is current: this answer was superseded, and nothing was written
-            Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
-                tracing::debug!(
-                    "OPTION (A): a late publication found a newer version current; superseded"
-                );
-                settled(stalled, attempt);
-                return Ok(Settled::Superseded);
+        } else if let Some(part) = &job.part {
+            match commit_part_job(publisher, rt, job, &req, part) {
+                Ok(()) => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::Committed);
+                }
+                Err(e) => last = e,
             }
-            // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
-            // transaction; every retry would meet the same lock, so it is never retried without end. SEAM-05
-            // INV-IO-21: settled by the marker under this CommitId, read only (one transaction that writes nothing).
-            // SEAM-05 INV-IO-44: the marker is never CASed or withdrawn here (C1, SEAM-05 owner ruling (c)): an absent
-            // one stays absent, so the next start's replay retries the publication (and alarms again if it is refused).
-            Err(e) if writer_lock_refusal(&e) => {
-                let absent = |read_failure: Option<&NvStxError>| {
-                    tracing::error!(
-                        commit_id = ?job.commit_id,
-                        bucket = ?job.put.bucket,
-                        generation = ?job.put.generation,
-                        code = %e.code(),
-                        audit_kind = "0x00020003",
-                        committed_at_ns = job.committed_at_ns,
-                        marker_read_failure = ?read_failure.map(|r| r.code()),
-                        "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
-                         answer; dropped for this process (marker absent and unwritten, head untouched, never \
-                         retried here; the next start's replay retries it)"
+        } else {
+            match publisher.publish_until_on(rt, &req, deadline) {
+                Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
+                    settled(stalled, attempt);
+                    return Ok(Settled::Committed);
+                }
+                Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
+                // a newer version of the key is current: this answer was superseded, and nothing was written
+                Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
+                    tracing::debug!(
+                        "OPTION (A): a late publication found a newer version current; superseded"
                     );
-                    Ok(Settled::LockRefused(e.code()))
-                };
-                let mut reads = 0u32;
-                loop {
-                    match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
-                        // an earlier attempt of this job landed (the read checks its bucket, key and generation)
-                        Ok(MarkerState::Committed) => {
-                            settled(stalled, attempt);
-                            return Ok(Settled::Committed);
-                        }
-                        Ok(MarkerState::Absent) => return absent(None),
-                        Ok(MarkerState::Abandoned) => {
-                            tracing::error!(
-                                commit_id = ?job.commit_id,
-                                bucket = ?job.put.bucket,
-                                generation = ?job.put.generation,
-                                code = %e.code(),
-                                audit_kind = "0x00020003",
-                                committed_at_ns = job.committed_at_ns,
-                                "OPTION (A) INTEGRITY ALARM: integrity breach, an answered PUT's marker is Abandoned (it \
-                                 was withdrawn) and a writer lock refused its publication; nothing written"
-                            );
-                            return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
-                        }
-                        // a marker naming another candidate (the read's own check)
-                        Err(r) if r.code() == io::IO_INTEGRITY_FAILURE => return Err(r),
-                        // SEAM-05 INV-IO-44: (owner condition on ruling (c)) a failed read is only re-read, never
-                        // re-published or CASed, within the settle budget, transient or not; once it is spent the job
-                        // ends as an absent marker does (alarm, count, dropped), never an endless hold on the slot
-                        Err(r) => {
-                            if started.elapsed() >= budget {
-                                return absent(Some(&r));
+                    settled(stalled, attempt);
+                    return Ok(Settled::Superseded);
+                }
+                // SEAM-06 INV-LK-04: S6.25 note 1 (S6.22 v5 §8), a writer lock refused the publication inside its
+                // transaction; every retry would meet the same lock, so it is never retried without end. SEAM-05
+                // INV-IO-21: settled by the marker under this CommitId, read only (one transaction that writes nothing).
+                // SEAM-05 INV-IO-44: the marker is never CASed or withdrawn here (C1, SEAM-05 owner ruling (c)): an absent
+                // one stays absent, so the next start's replay retries the publication (and alarms again if it is refused).
+                Err(e) if writer_lock_refusal(&e) => {
+                    let absent = |read_failure: Option<&NvStxError>| {
+                        tracing::error!(
+                            commit_id = ?job.commit_id,
+                            bucket = ?job.put.bucket,
+                            generation = ?job.put.generation,
+                            code = %e.code(),
+                            audit_kind = "0x00020003",
+                            committed_at_ns = job.committed_at_ns,
+                            marker_read_failure = ?read_failure.map(|r| r.code()),
+                            "OPTION (A) INTEGRITY ALARM: a writer lock refused an answered PUT's publication after its \
+                             answer; dropped for this process (marker absent and unwritten, head untouched, never \
+                             retried here; the next start's replay retries it)"
+                        );
+                        Ok(Settled::LockRefused(e.code()))
+                    };
+                    let mut reads = 0u32;
+                    loop {
+                        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
+                            // an earlier attempt of this job landed (the read checks its bucket, key and generation)
+                            Ok(MarkerState::Committed) => {
+                                settled(stalled, attempt);
+                                return Ok(Settled::Committed);
                             }
-                            reads = reads.saturating_add(1);
-                            std::thread::sleep(pause(reads));
+                            Ok(MarkerState::Absent) => return absent(None),
+                            Ok(MarkerState::Abandoned) => {
+                                tracing::error!(
+                                    commit_id = ?job.commit_id,
+                                    bucket = ?job.put.bucket,
+                                    generation = ?job.put.generation,
+                                    code = %e.code(),
+                                    audit_kind = "0x00020003",
+                                    committed_at_ns = job.committed_at_ns,
+                                    "OPTION (A) INTEGRITY ALARM: integrity breach, an answered PUT's marker is Abandoned (it \
+                                     was withdrawn) and a writer lock refused its publication; nothing written"
+                                );
+                                return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+                            }
+                            // a marker naming another candidate (the read's own check)
+                            Err(r) if r.code() == io::IO_INTEGRITY_FAILURE => return Err(r),
+                            // SEAM-05 INV-IO-44: (owner condition on ruling (c)) a failed read is only re-read, never
+                            // re-published or CASed, within the settle budget, transient or not; once it is spent the job
+                            // ends as an absent marker does (alarm, count, dropped), never an endless hold on the slot
+                            Err(r) => {
+                                if started.elapsed() >= budget {
+                                    return absent(Some(&r));
+                                }
+                                reads = reads.saturating_add(1);
+                                std::thread::sleep(pause(reads));
+                            }
                         }
                     }
                 }
+                Err(e) => last = e,
             }
-            Err(e) => last = e,
         }
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
         match publisher.marker_until_on(rt, &job.ctx, &job.put, job.commit_id, deadline) {
@@ -1938,7 +2636,13 @@ pub(crate) fn publish_job(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<(), NvStxError> {
+    if let Some(c) = &job.complete {
+        return complete_job(publisher, rt, job, c);
+    }
     let req = publish_request(job, &job.put);
+    if let Some(part) = &job.part {
+        return commit_part_job(publisher, rt, job, &req, part);
+    }
     match publisher.publish_on(rt, &req) {
         Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => Ok(()),
         Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
@@ -1957,6 +2661,97 @@ pub(crate) fn publish_job(
     }
 }
 
+/// q87 MP1: `job`'s part, committed by order once. `Ok` for every fate (stored, superseded by a later part of its number,
+/// or orphaned under a closed upload: counted in [`ORPHANED_PARTS`]); the marker committed in each.
+///
+/// # Errors
+/// The part commit's.
+fn commit_part_job(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    staged: &PublishRequest<'_>,
+    part: &JobPart,
+) -> Result<(), NvStxError> {
+    // the part is never a version and carries no head-age guard (`HeadOlderThan`): its own request, unguarded
+    let unguarded = PublishRequest {
+        put: &job.put,
+        ..staged.clone()
+    };
+    let req = PartCommitRequest {
+        staged: &unguarded,
+        upload_id: part.upload_id,
+        part_number: part.part_number,
+        checksum_alg: part.checksum_alg,
+        checksum: part.checksum.as_deref(),
+    };
+    let (_, fate) = publisher.commit_part_ordered_on(rt, &req)?;
+    match fate {
+        PartFate::Stored => {}
+        PartFate::Superseded => {
+            tracing::debug!(
+                "q87 MP1: an answered part found a later part of its number; superseded"
+            );
+        }
+        PartFate::Orphaned => {
+            let n = ORPHANED_PARTS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::warn!(
+                upload_id = %part.upload_id.to_text(),
+                part_number = part.part_number,
+                orphaned_parts = n,
+                "q87 MP1: an answered part published after its upload closed (aborted or completed); an orphan, \
+                 never visible, its records left to CP-017"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// q87 MP2b: the ordered publication of `job`'s Complete `c` (object-io `complete_upload_ordered`, which settles its
+/// own ambiguity through its marker). Every fate commits that marker, so each is settled: `Published` (the head),
+/// `Superseded` (a later write is current; its completion recorded), `Repeated` (a Complete of the same parts was
+/// published first). An override of an Abort in the Complete's lag is counted by object-io.
+fn complete_job(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+    c: &JobComplete,
+) -> Result<(), NvStxError> {
+    let req = OrderedComplete {
+        ctx: &job.ctx,
+        bucket: job.put.bucket,
+        key: &job.put.key,
+        upload_id: c.upload_id,
+        generation: job.put.generation,
+        commit_id: job.commit_id,
+        manifest_id: job.manifest_id,
+        order_ns: job.committed_at_ns,
+        placement_generation: job.placement_generation,
+        root_page: &c.root_page,
+        logical_length: c.logical_length,
+        etag: &job.etag,
+        handoff_event_id: job.handoff_event_id,
+        // the publication port draws the object.committed event's ID when a feed or an index is on (as a PUT's)
+        committed_event_id: None,
+        // S6.25: the T1 record's IDs are the ones the acked answer's carrier named (a replay re-run settles through the
+        // marker as Repeated and writes no second record)
+        audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id: job.audit_event_id,
+            outbox_event_id: job.outbox_event_id,
+        },
+    };
+    let (fate, overrode) = publisher.complete_upload_ordered_on(rt, &req)?;
+    tracing::debug!(
+        upload_id = %c.upload_id.to_text(),
+        fate = ?fate,
+        overrode,
+        "q87 MP2b: an answered Complete published by order"
+    );
+    Ok(())
+}
+
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
 fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
     PublishRequest {
@@ -1969,10 +2764,18 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
         // never chunked (`PutExec::early_eligible`)
         inline: job.ready.inline(),
+        // S4.6 slice 2a: the bound provider decides as for a two-sync PUT; a bucket that became versioned since the
+        // ack fails closed rather than taking the unversioned row
+        versioning: super::put::version_policy(),
+        // S4.6 Object Lock slice 2 step 2d (OL2 D1): G11 was decided at the PUT's order stamp, on the permit view that
+        // admitted it one-sync with no field 64 (`PutExec::permit_early_with`); never re-judged after the answer
+        retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::DecidedAtStamp,
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
         tso_ordered: job.tso_ordered,
         placement_generation: job.placement_generation,
+        // R6: an in-process admission commits as AdmittedLocal (never refused: the PUT was answered)
+        quota: job.quota,
         chunks: &[],
         audit_event_id: job.audit_event_id,
         outbox_event_id: job.outbox_event_id,
@@ -1980,8 +2783,16 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         staged_event_id: None,
         // the publisher with an object.committed feed names it (`MdPublisher`)
         committed_event_id: None,
+        // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`, which `MdBackground` is)
+        metering_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
+        // a client PUT, never a derived output (WP-D2-05)
+        job: None,
+        // S4.6 slice 3: a PUT presenting a writer-lock token is never eligible (`PutExec::early_eligible`), so an
+        // early-answered one holds no lock and publishes under NoWriterLock
+        writer: None,
+        ec: None,
     }
 }
 
@@ -2010,7 +2821,8 @@ impl core::fmt::Debug for BenchPut {
 /// publishes nothing and the place is released.
 #[derive(Debug)]
 pub(crate) struct Slot {
-    jobs: mpsc::SyncSender<(Box<Job>, Pending)>,
+    /// The job, with the instant it was handed over (its PUT's answer, S6.23 publication lag) and its place.
+    jobs: mpsc::SyncSender<(Instant, Box<Job>, Pending)>,
     /// E3b-2 HIGH fix: the request holds its key's place until the job is handed to the thread, so a dead thread
     /// never lets the place go before the inline fallback has published ([`Unsent`]).
     place: Pending,
@@ -2030,9 +2842,21 @@ impl Slot {
     /// The job back, its place still held, when the thread is gone (it never is unless it panicked); the caller then
     /// publishes it itself ([`Unsent::publish_inline`]).
     pub(crate) fn send(self, job: Box<Job>) -> Result<(), Unsent> {
-        self.jobs
-            .send((job, self.place))
-            .map_err(|mpsc::SendError((job, place))| Unsent { job, place })
+        let Self { jobs, place } = self;
+        #[cfg(test)]
+        let jobs = thread_gone(jobs);
+        jobs.send((Instant::now(), job, place))
+            .map_err(|mpsc::SendError((_, job, place))| Unsent { job, place })
+    }
+
+    /// S6.20 E3b-3: keeps `job` and the place on the request (the thread ends with nothing published), so the caller
+    /// publishes it before the answer ([`Unsent::publish_inline`]): the T1 reserve turned Unknown between the place
+    /// and the answer, and an Unknown reserve never answers one-sync.
+    pub(crate) fn hold(self, job: Box<Job>) -> Unsent {
+        Unsent {
+            job,
+            place: self.place,
+        }
     }
 }
 
@@ -2108,26 +2932,38 @@ impl BenchPut {
         #[cfg(not(feature = "bed-config-source"))]
         let _ = scope;
         let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
-        let (jobs, rx) = mpsc::sync_channel::<(Box<Job>, Pending)>(1);
+        let (jobs, rx) = mpsc::sync_channel::<(Instant, Box<Job>, Pending)>(1);
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
-        let spawned = std::thread::Builder::new()
-            .name("bench-publish".into())
-            .spawn(move || {
+        // S6.28 L0: on a reused publisher thread ([`PublisherPool`]), still one thread per publication while it runs
+        let spawned = self.ack.pool.run(Box::new(move || {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
                 let _hold = live.as_ref().map(|r| r.live().hold(lease));
                 let _ = held_tx.send(());
-                // the place arrives with the job; a slot dropped without one released it already
-                let Ok((job, pending)) = rx.recv() else {
+                // the job is handed over as its PUT is answered (`route_put`), stamped on the sending side, so the lag
+                // runs from the answer, never from this thread's wake-up; the place arrives with the job, and a slot
+                // dropped without one released it already
+                let Ok((answered, job, pending)) = rx.recv() else {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
+                let job: Arc<Job> = Arc::from(job);
+                // S6.28 L1: at the front of its key's queue, the job may publish in a group transaction; given back,
+                // it takes the single path below
+                let grouped = Grouper::eligible(&pending.ack, &job)
+                    && pending.ack.groups.publish(&*publisher, &rt, &job);
                 // option (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
                 // withdrawn (an unsettled one is left to the next start's replay); one arm selector (C1)
-                let published = publish_answered(&*publisher, &rt, &job, &pending.ack);
+                let published = if grouped {
+                    Ok(())
+                } else {
+                    publish_answered(&*publisher, &rt, &job, &pending.ack)
+                };
                 match published {
                     Ok(()) => {
+                        // S6.23 (q81): visible on every node from now on
+                        pending.ack.lag.record(answered.elapsed());
                         let n = pending
                             .ack
                             .published
@@ -2172,10 +3008,10 @@ impl BenchPut {
                         );
                     }
                 }
-            });
+            }));
         match spawned {
             // the thread holds the lease (or ended); the request holds the place until it hands the job over
-            Ok(_) => {
+            Ok(()) => {
                 let _ = held_rx.recv();
                 Some(Slot { jobs, place })
             }
@@ -2187,5 +3023,98 @@ impl BenchPut {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod publisher_pool_tests {
+    use super::*;
+
+    /// Runs `n` tasks one after the other on `pool`, each waited for until its thread is idle again (a thread reports
+    /// itself idle only after its task returns, so the next `run` must not race that report).
+    fn run_waited(pool: &PublisherPool, n: usize) {
+        for _ in 0..n {
+            let (done, wait) = mpsc::sync_channel::<()>(1);
+            assert!(
+                pool.run(Box::new(move || {
+                    let _ = done.send(());
+                }))
+                .is_ok()
+            );
+            wait.recv().unwrap();
+            while pool.idle.lock().unwrap().len() < pool.alive.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// S6.28 L0: publications one after another reuse one thread; none is created per publication.
+    #[test]
+    fn sequential_publications_reuse_one_thread() {
+        let pool = PublisherPool::with_cap(8);
+        run_waited(&pool, 50);
+        assert_eq!(pool.spawned.load(Ordering::Relaxed), 1);
+    }
+
+    /// S6.28 L0: the cap bounds the threads. With `cap` tasks running, one more is refused (handed back unrun: the PUT
+    /// takes the normal path), and once they end, `cap` more run on the same threads, none spawned.
+    #[test]
+    fn the_pool_size_caps_the_thread_count() {
+        let cap = 3;
+        let pool = PublisherPool::with_cap(cap);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        for _ in 0..cap {
+            let (rx, started) = (Arc::clone(&release_rx), started_tx.clone());
+            assert!(
+                pool.run(Box::new(move || {
+                    started.send(()).unwrap();
+                    let _ = rx.lock().unwrap().recv();
+                }))
+                .is_ok()
+            );
+        }
+        for _ in 0..cap {
+            started_rx.recv().unwrap();
+        }
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        assert!(
+            pool.run(Box::new(move || flag.store(true, Ordering::SeqCst)))
+                .is_err(),
+            "at the cap: refused"
+        );
+        assert!(!ran.load(Ordering::SeqCst), "a refused task never runs");
+        assert_eq!(pool.alive.load(Ordering::SeqCst), cap);
+        for _ in 0..cap {
+            release_tx.send(()).unwrap();
+        }
+        // every thread reports itself idle again
+        while pool.idle.lock().unwrap().len() < cap {
+            std::thread::yield_now();
+        }
+        run_waited(&pool, cap);
+        assert_eq!(
+            pool.spawned.load(Ordering::Relaxed),
+            cap,
+            "no thread beyond the cap"
+        );
+        assert!(pool.alive.load(Ordering::SeqCst) <= cap);
+    }
+
+    /// A task that panics ends its thread only: the thread is counted out and the next task runs on a new one.
+    #[test]
+    fn a_panicking_publication_frees_its_slot() {
+        let pool = PublisherPool::with_cap(1);
+        assert!(
+            pool.run(Box::new(|| panic!("a publication panicked")))
+                .is_ok()
+        );
+        while pool.alive.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        run_waited(&pool, 1);
+        assert_eq!(pool.spawned.load(Ordering::Relaxed), 2);
     }
 }

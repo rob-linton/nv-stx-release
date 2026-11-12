@@ -13,6 +13,7 @@ L0  = ["nv-stx-errors", "nv-stx-types",
 L1  = ["nv-stx-kernel-clock",   # SEAM-06 OD-LK-25 widened: one read-only adjtimex(2) through libc ([library], so L1, not L0: INV-WS-38); nv-stx-lb and nv-stx-storage only, never a core-only graph (INV-WS-09)
        "nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
+       "nv-stx-md5x",   # S6.27 b1 (XO ruling, 12 Nov 2026): the MD5 block function with run-time AVX2/AVX-512 dispatch, std only; nv-stx-lb only
        "nv-stx-dcbor"]   # nv-stx-dcbor: SEAM-02 §3.16b nvstx-dcbor-v1 + COSE_Sign1 (0.17); consumers add [same-layer] edges
 L2  = ["nv-stx-metadata", "nv-stx-encoded-store", "nv-stx-locks", "nv-stx-s3", "nv-stx-transport",
        "nv-stx-topology", "nv-stx-net", "nv-stx-identity", "nv-stx-auth", "nv-stx-kms-client", "nv-stx-admission",
@@ -30,7 +31,8 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-cp-022-kms-adapters", "nv-stx-cp-023-admin", "nv-stx-authn-reference", "nv-stx-fabric-transport",
        "nv-stx-cuobject-rdma",   # cuObject direct-client RDMA over dlopened verbs, no CP number (XO ruling (b), 7 Nov 2026)
        "nv-stx-attest-tpm", "nv-stx-attest-bf3",   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
-       "nv-stx-dev-gate"]   # the bed-only development gate, storage's `dev-gate` feature only (check-layers, WP-D1-07)
+       "nv-stx-dev-gate",   # the bed-only development gate, storage's `dev-gate` feature only (check-layers, WP-D1-07)
+       "nv-stx-version-lifecycle-reference"]   # reference version-lifecycle provider (AWS versioning table), no CP number; storage's provider-version-lifecycle feature only (S4.6)
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output",
@@ -160,8 +162,11 @@ allowed-literals = [
 # issues at reservation (SEAM-17 §3.14.2; SEAM-02 §3.2).
 # WP-D0-09 slice 1 (XO GO of 7 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds ConsoleBindingId 0x001A: the binding ID `POST /v1/system/console-bindings` issues with its pending 0x8021 (SEAM-17 §3.17.2; SEAM-23 §3.3).
 # S1.6 task 3 (XO GO; nv-stx ruling (a) of 8 November 2026, code first; the SEAM-01 row follows in the docs PR) adds OperationId 0x0017: the operation ID the management host journals for an accepted asynchronous request (SEAM-17 operations; SEAM-02 §3.2)
+# WP-D3-07 slice 4b (XO GO option 4, code first; the SEAM-01 row follows in the docs PR) adds LoginTransactionId 0x00D5: the
+# challenge_id of POST /v1/auth/challenges, issued by the node realm's login broker the agent hosts (SEAM-14 §3.5; SEAM-02
+# §3.2 issuer "Broker"; SEAM-17 §3.10.1)
 # WP-D0-07 S1.7 PR-2 (nv-stx ruling of 10 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds InstallationId 0x0042: minted once per accepted `POST /v1/system/plugin-installations`, from the OS CSPRNG through the kind's generate path, inside the batch that journals its 0x8032 record; a replay returns the stored ID (SEAM-17 §3.14.3; SEAM-16)
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E", "0x00A3", "0x00D0"]
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x0042", "0x004E", "0x00A3", "0x00D0", "0x00D5"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"
@@ -187,7 +192,7 @@ allowed-literals = [
                    "nv-stx-dcbor",                      # core-update (#1323): nv-stx-config's updater step-record codec
                    "nv-stx-mgmt-api"]                   # core-update (#1323): nv-stx-package's pcfg, pure code (no `client`)
                   # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
-"nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
+"nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-md5x", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",
                    "nv-stx-topology", "nv-stx-metadata", "nv-stx-locks", "nv-stx-admission", "nv-stx-kms-client",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
@@ -203,7 +208,9 @@ allowed-literals = [
                    "nv-stx-cp-014-xfs-store", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-013-placement",
                    "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
                    "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
-                   "nv-stx-dev-gate"]           # only under the bed feature dev-gate, never a release graph (check-layers)
+                   "nv-stx-dev-gate",           # only under the bed feature dev-gate, never a release graph (check-layers)
+                   "nv-stx-journal",            # 0.77: linked through the kernel's audit-spool only, never a direct edge (INV-WS-61)
+                   "nv-stx-version-lifecycle-reference"]   # only under the off-by-default feature provider-version-lifecycle (SEAM-01 §3.6)
 "nv-stx-kms"    = ["nv-stx-runtime", "nv-stx-kms-core", "nv-stx-kms-proto", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
                    "nv-stx-errors", "nv-stx-cp-022-kms-adapters",
@@ -226,7 +233,9 @@ allowed-literals = [
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
-"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint"]   # recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
+"nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint",
+                    "audit-spool"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
+# nv-stx-storage's other kernel features: recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]
@@ -259,10 +268,16 @@ rule = "INV-WS-61"         # 0.48 (nv-stx ruling, 3 November 2026): the NVJ1 cod
                            # every provider, the CP ones and nv-stx-authn-reference and nv-stx-fabric-transport alike.
                            # WP-D0-10 slice 1 (code first; the SEAM-01 text follows in the docs PR): nv-stx-console left
                            # the row, because SEAM-23 §3.24 / OD-CON-01 (a) closed its ConsoleStore as a local NVJ1
-                           # journal reusing the SEAM-19 frame; it is the third [artifacts] row that names the crate
+                           # journal reusing the SEAM-19 frame; it is the third [artifacts] row that names the crate.
+                           # 0.77 (nv-stx's OK, 10 November 2026; SEAM-18 S1 node spool): the kernel's optional edge,
+                           # enabled only by its feature `audit-spool`, which only nv-stx-storage may enable; storage
+                           # itself stays in `from`, so a direct or other transitive edge is still refused. The lb,
+                           # kms and verifier graphs are checked resolved: `check-deps` refuses nv-stx-journal and
+                           # the kernel's `audit-spool` in them
 from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-verifier", "@L5"]
 to = ["nv-stx-journal"]
 transitive = true
+optional_via = { package = "nv-stx-kernel", feature = "audit-spool", grantees = ["nv-stx-storage"] }
 
 [[forbidden]]
 rule = "INV-WS-19"

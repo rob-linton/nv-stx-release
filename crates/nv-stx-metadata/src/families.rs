@@ -100,9 +100,11 @@ pub enum Shape {
 pub const GROUPED: [u8; 7] = [0x11, 0x12, 0x16, 0x19, 0x20, 0x22, 0x81];
 
 /// The families a ReadLease row may lease (SEAM-03 §3.4.4 `0x1A`; `md_registry.py` checks the document's list).
-/// ObjectTags `0x15` since #1662 (CP-019 leases it: every held GET reads its version's tag row).
-pub const READ_LEASED: [u8; 11] = [
-    0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x45, 0x81,
+/// ObjectTags `0x15` since #1662 (CP-019 leases it: every held GET reads its version's tag row). StripeDescriptor
+/// `0x25` since S4.12 (code first; the document's list follows in the daily docs PR): a GET of an erasure-coded object
+/// reads its stripe's descriptor, so without it no such GET's reads were leasable.
+pub const READ_LEASED: [u8; 12] = [
+    0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x25, 0x45, 0x81,
 ];
 
 /// One registry row.

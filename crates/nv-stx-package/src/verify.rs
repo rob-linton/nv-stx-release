@@ -26,6 +26,7 @@ use crate::extension::ceilings::{
     check_ceilings,
 };
 use crate::extension::manifest::{ExtensionManifest, HostingModeKind, Privileges};
+use crate::generated::vendor_pins::VENDOR_PINNED_NAMES;
 use crate::json::{jcs, parse_strict};
 use crate::manifest::{
     ArtifactKind, ArtifactManifest, DeploymentProfile, Encoding, MAX_ARTIFACT_BYTES, MAX_FILES,
@@ -82,6 +83,13 @@ pub struct PlatformFacts {
     pub installed_abis: BTreeMap<String, Vec<String>>,
     /// Admitted dependency artifact digests.
     pub installed_dependencies: Vec<ArtifactDigest>,
+    /// SEAM-19 §3.28.2 step 7: the dependency digests whose own verification found them vendor-linked
+    /// ([`Verified::vendor_linked`]), and every installed or supplied digest whose status the caller does not know
+    /// (unknown counts as linked, fail closed). A generic-host core artifact pinning one is refused at step 7; every
+    /// artifact pinning one is itself vendor-linked, which makes the rule transitive. Verification input only, never a
+    /// node fact: the footprint report's closed `platform` object never shows it.
+    #[serde(skip)]
+    pub vendor_linked_dependencies: Vec<ArtifactDigest>,
 }
 
 /// SEAM-19 0.16 §3.28.2: `bluefield` ⇒ a card and no host class; `generic-host` ⇒ no card and the host class of the
@@ -386,6 +394,11 @@ pub struct Verified {
     pub trust_generation: u64,
     pub trust_timestamp_sequence: Option<u64>,
     pub platform_match: Vec<&'static str>,
+    /// SEAM-19 §3.28.2 step 7, computed for every kind and profile: a shipped file's base name, or an ELF's
+    /// `DT_SONAME` or `DT_NEEDED`, is vendor-pinned, or an ELF's names cannot be read (fail closed); or one of its
+    /// `dependencies[]` digests is in [`PlatformFacts::vendor_linked_dependencies`] (transitive). What the agent puts
+    /// in that set for an artifact that pins this one.
+    pub vendor_linked: bool,
 }
 
 impl Verified {
@@ -472,6 +485,10 @@ struct FileSeen {
     /// nor a declared `soname` (V8 rules b and c), decided when the file ended.
     undeclared_cxx: Option<String>,
     undeclared_other: Option<String>,
+    /// Every ELF file of every artifact (step 7, SEAM-19 §3.28.2): its first vendor-pinned `DT_SONAME` or `DT_NEEDED`
+    /// name, or why its names cannot be read; decided when the file ended. Step 7 refuses on it for a generic-host core
+    /// artifact, and every artifact's [`Verified::vendor_linked`] reads it.
+    pinned_link: Option<Result<Option<&'static str>, &'static str>>,
 }
 
 impl FileSeen {
@@ -637,7 +654,9 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             sink: &mut *sink,
             decoded: Hasher::new(),
             full: keep_full.then(Vec::new),
-            elf: ep_paths.contains(&e.path).then(|| ElfCapture::new(triple)),
+            // every file: step 7's vendor-pins read covers any shipped ELF of any artifact (SEAM-19 §3.28.2); one
+            // bounded capture at a time (SEAM-19 §3.23)
+            elf: Some(ElfCapture::new(triple)),
             magic: Vec::with_capacity(4),
             out: 0,
             limit: shape.size,
@@ -693,19 +712,27 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
             ..
         } = col;
         sink.end_file().map_err(VerifyError::Sink)?;
+        // step 7's vendor-pins read of any ELF file (SEAM-19 §3.28.2), from the same capture
+        let pinned_link = elf
+            .as_ref()
+            .filter(|c| c.prefix.starts_with(b"\x7fELF"))
+            .map(|c| c.pinned_link(vendor_pinned));
         // decide the entrypoint's ELF verdict and V8 classes now and drop its capture: one capture at a time (SEAM-19
-        // §3.23)
-        let (head, elf_check, glibc_need, undeclared_cxx, undeclared_other) =
-            match elf.map(|c| c.finish_classified(|name| v8_class(name, triple, &declared))) {
-                Some(f) => (
-                    f.head,
-                    Some(f.verdict),
-                    Some(f.glibc_need),
-                    f.undeclared_cxx,
-                    f.undeclared_other,
-                ),
-                None => (Vec::new(), None, None, None, None),
-            };
+        // §3.23); a non-entrypoint capture is dropped here with nothing else kept
+        let is_entrypoint = ep_paths.contains(&e.path);
+        let (head, elf_check, glibc_need, undeclared_cxx, undeclared_other) = match elf
+            .filter(|_| is_entrypoint)
+            .map(|c| c.finish_classified(|name| v8_class(name, triple, &declared)))
+        {
+            Some(f) => (
+                f.head,
+                Some(f.verdict),
+                Some(f.glibc_need),
+                f.undeclared_cxx,
+                f.undeclared_other,
+            ),
+            None => (Vec::new(), None, None, None, None),
+        };
         files.insert(
             e.path,
             FileSeen {
@@ -718,6 +745,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
                 magic,
                 undeclared_cxx,
                 undeclared_other,
+                pinned_link,
             },
         );
     }
@@ -1314,6 +1342,14 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
         // ruling R2 (ADMIN §5.2 L196, L200): staging checks the platform release's host ABIs, installation the installed
         // host's; the policy names which, and a key the selected inventory lacks refuses either way
         step6_abis(&m, pf, p.abi_basis)?;
+        // SEAM-19 INV-DEP-58: a generic-host core artifact carries no DOCA, cuObject, verbs/UCX stack or NVIDIA shim
+        // (§3.28.2 step 7, D35 item 2), checked before any dependency's presence
+        if vendor_pins_apply(
+            m.artifact_kind,
+            m.target.deployment_profile.unwrap_or_default(),
+        ) {
+            step7_vendor_pins(&m, &seen, pf)?;
+        }
         for d in &m.dependencies {
             if !parse_artifact_digest(&d.artifact_digest)
                 .is_some_and(|x| pf.installed_dependencies.contains(&x))
@@ -1568,6 +1604,15 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
         return reject(DepCode::DevOnlyArtifact, "development_only artifact");
     }
     matched.sort_unstable();
+    // SEAM-19 INV-DEP-58: every kind and profile reports whether it carries or links vendor-pinned code, itself or
+    // through a dependency the caller knows to be linked, so a core artifact pinning it can be refused at step 7
+    let vendor_linked = m
+        .files
+        .iter()
+        .any(|f| file_vendor_link(&f.path, seen(&f.path).and_then(|s| s.pinned_link)).is_some())
+        || m.dependencies
+            .iter()
+            .any(|d| dependency_vendor_linked(&d.artifact_digest, p.platform));
     Ok(Verified {
         artifact_digest: s.digest,
         manifest: m,
@@ -1580,6 +1625,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>, target: bool) -> Result<Ver
         trust_generation: p.trust.map_or(0, |t| t.generation),
         trust_timestamp_sequence: p.trust.map(|t| t.freshness.sequence),
         platform_match: matched,
+        vendor_linked,
     })
 }
 
@@ -1596,6 +1642,167 @@ const V8_BASE: [&[u8]; 7] = [
 ];
 /// `DT_NEEDED` prefixes of C++ runtimes, V8 rule b.
 const V8_CXX_RUNTIMES: [&[u8]; 3] = [b"libstdc++.so", b"libc++.so", b"libc++abi.so"];
+
+/// `name` exactly as one of the SEAM-10 vendor-pins names (the set compiled from `native/nvidia-shim/vendor-pins.toml`
+/// by `cargo xtask codegen`; never read at run time), or `None`.
+fn vendor_pinned(name: &[u8]) -> Option<&'static str> {
+    let name = std::str::from_utf8(name).ok()?;
+    let i = VENDOR_PINNED_NAMES.binary_search(&name).ok()?;
+    VENDOR_PINNED_NAMES.get(i).copied()
+}
+
+/// The kinds SEAM-19 §3.28.2 step 7's vendor-pins rule covers on a `generic-host` target: the core (owner ruling nv-stx
+/// with the XO, 12 Nov 2026; the zero-plugin core carries no vendor code, while plugins and providers, generic
+/// EFA/libfabric ones included, may). Selected by the declared kind and target, never by name.
+const STEP7_CORE_KINDS: [ArtifactKind; 4] = [
+    ArtifactKind::Core,
+    ArtifactKind::DataService,
+    ArtifactKind::KmsService,
+    ArtifactKind::ManagementService,
+];
+
+/// Whether step 7's vendor-pins rule applies: a [`STEP7_CORE_KINDS`] artifact (core, data-service, kms-service,
+/// management-service) on a `generic-host` target. The agent asks this before it builds
+/// [`PlatformFacts::vendor_linked_dependencies`], which only this rule reads.
+pub fn vendor_pins_apply(kind: ArtifactKind, profile: DeploymentProfile) -> bool {
+    profile == DeploymentProfile::GenericHost && STEP7_CORE_KINDS.contains(&kind)
+}
+
+/// How one shipped file meets step 7's rule (c) (SEAM-19 §3.28.2).
+enum VendorLink {
+    /// Its base name is vendor-pinned.
+    Named(&'static str),
+    /// It is an ELF whose `DT_SONAME` or `DT_NEEDED` is vendor-pinned.
+    Links(&'static str),
+    /// It is an ELF whose names cannot be read within step 9's bounds (fail closed).
+    Unreadable(&'static str),
+}
+
+/// Rule (c) for the file at `path`, given its ELF read (`None` for a file that is not an ELF): `None` when it is clean.
+/// The one classification step 7's refusal, [`Verified::vendor_linked`] and [`files_vendor_linked`] share.
+fn file_vendor_link(
+    path: &str,
+    link: Option<Result<Option<&'static str>, &'static str>>,
+) -> Option<VendorLink> {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    if let Some(p) = vendor_pinned(base.as_bytes()) {
+        return Some(VendorLink::Named(p));
+    }
+    match link {
+        None | Some(Ok(None)) => None,
+        Some(Ok(Some(p))) => Some(VendorLink::Links(p)),
+        Some(Err(why)) => Some(VendorLink::Unreadable(why)),
+    }
+}
+
+/// Whether the dependency pinned at `digest` is in the caller's vendor-linked set. A digest that does not parse never
+/// gets here (step 3 refuses it); it counts as linked all the same (fail closed).
+fn dependency_vendor_linked(digest: &str, pf: &PlatformFacts) -> bool {
+    parse_artifact_digest(digest).is_none_or(|x| pf.vendor_linked_dependencies.contains(&x))
+}
+
+/// SEAM-19 §3.28.2 step 7's own-file half of [`Verified::vendor_linked`], over an already verified and unpacked tree:
+/// whether a file `m` lists has a vendor-pinned base name, or is an ELF (magic `\x7fELF`) whose `DT_SONAME` or
+/// `DT_NEEDED` is vendor-pinned or whose names cannot be read within step 9's bounds. `open(path)` gives each listed
+/// file's decoded bytes; a file that cannot be opened or read counts as linked (fail closed). The same ELF reader and
+/// rules as verification; the dependency half (the caller's [`PlatformFacts::vendor_linked_dependencies`]) is the
+/// caller's, so the agent can compute a staged dependency's status on demand.
+pub fn files_vendor_linked<R: Read>(
+    m: &ArtifactManifest,
+    mut open: impl FnMut(&str) -> io::Result<R>,
+) -> bool {
+    let triple = TargetTriple::parse(&m.target.triple);
+    m.files.iter().any(|f| {
+        if file_vendor_link(&f.path, None).is_some() {
+            return true;
+        }
+        let Ok(mut r) = open(&f.path) else {
+            return true;
+        };
+        let mut cap = ElfCapture::new(triple);
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => cap.push(buf.get(..n).unwrap_or(&[])),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return true,
+            }
+            if (cap.prefix.len() >= 4 && !cap.prefix.starts_with(b"\x7fELF")) || cap.complete() {
+                break;
+            }
+        }
+        let link = cap
+            .prefix
+            .starts_with(b"\x7fELF")
+            .then(|| cap.pinned_link(vendor_pinned));
+        file_vendor_link(&f.path, link).is_some()
+    })
+}
+
+/// SEAM-19 §3.28.2 step 7 (D35 item 2) for a core artifact on a `generic-host` target ([`vendor_pins_apply`]):
+/// `DEP_PRIVILEGE_EXCEEDED` at step 7 when (a) any `dependencies[]` entry, whatever its kind, has a vendor-pinned name,
+/// so nothing reaches the core through a non-core kind; or (c) a shipped file, entrypoint or not, has a pinned base
+/// name, or is an ELF with a pinned `DT_SONAME` or `DT_NEEDED` or names that cannot be read within step 9's bounds
+/// (fail closed). Rule (c) covers every file of every dependency the artifact pins, transitively, whatever the
+/// dependency's kind or name (XO ruling, 12 Nov 2026): a `dependencies[]` digest in `pf.vendor_linked_dependencies`
+/// (its own verification found it vendor-linked, or the caller does not know its status) is refused, checked after
+/// (a) and before the artifact's own files. Every match is exact; dependencies and files in manifest order;
+/// `tools/fixture-ref/nvx.py` applies the same rule. Every other kind and every `bluefield` artifact passes step 7
+/// whatever it carries or pins.
+fn step7_vendor_pins<'a>(
+    m: &ArtifactManifest,
+    seen: &impl Fn(&str) -> Option<&'a FileSeen>,
+    pf: &PlatformFacts,
+) -> Result<(), Rejection> {
+    let refuse = |detail: String| {
+        let mut r = Rejection::new(DepCode::PrivilegeExceeded, detail);
+        r.raised_at = Some(7);
+        Err(r)
+    };
+    for d in &m.dependencies {
+        if let Some(p) = vendor_pinned(d.name.as_bytes()) {
+            return refuse(format!(
+                "dependency {p} ({}) is vendor-pinned (SEAM-10), not allowed on a generic-host core artifact",
+                d.artifact_kind.as_str()
+            ));
+        }
+    }
+    for d in &m.dependencies {
+        if dependency_vendor_linked(&d.artifact_digest, pf) {
+            return refuse(format!(
+                "dependency {} ({}) carries or links vendor-pinned code (SEAM-10), itself or through its own \
+                 dependencies, or its status is unknown; not allowed on a generic-host core artifact",
+                d.name,
+                d.artifact_kind.as_str()
+            ));
+        }
+    }
+    for f in &m.files {
+        match file_vendor_link(&f.path, seen(&f.path).and_then(|s| s.pinned_link)) {
+            None => {}
+            Some(VendorLink::Named(p)) => {
+                return refuse(format!(
+                    "{} ships vendor-pinned {p} (SEAM-10), not allowed on a generic-host core artifact",
+                    f.path
+                ));
+            }
+            Some(VendorLink::Links(p)) => {
+                return refuse(format!(
+                    "{} links vendor-pinned {p} (DT_SONAME or DT_NEEDED; SEAM-10), not allowed on a generic-host core artifact",
+                    f.path
+                ));
+            }
+            Some(VendorLink::Unreadable(why)) => {
+                return refuse(format!(
+                    "{}: its DT_SONAME and DT_NEEDED names cannot be checked against the vendor pins: {why}",
+                    f.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// V8's class for one `DT_NEEDED` name: `None` when it is in the base set or names a declared `soname` exactly
 /// (OD-EXT-33 (a)), else a C++ runtime (rule b) or another library (rule c). The loader is the triple's own; with no
@@ -1952,6 +2159,7 @@ mod ct_dep_11_step5 {
                 .map(|(k, v)| (k.to_owned(), vec![v.to_owned()]))
                 .into(),
             installed_dependencies: Vec::new(),
+            vendor_linked_dependencies: Vec::new(),
         }
     }
 
@@ -2082,5 +2290,455 @@ mod ct_dep_11_step5 {
         assert!(!version_le(&[6, 8, 1], &[6, 8]));
         assert!(version_le(&[2, 35], &[2, 39]));
         assert!(!version_le(&[2, 40], &[2, 39]));
+    }
+}
+
+/// SEAM-19 §3.28.2 step 7 (D35 item 2): vendor-pinned names on a `generic-host` artifact, on the reference's goldens
+/// (`tools/fixture-ref/nvx.py` v15; `tests/ct_dep_11_nvx_golden.rs` holds every run equal to the reference).
+#[cfg(test)]
+mod step7_vendor_pins {
+    use super::{
+        AbiBasis, AdmissionMode, InstallAuthority, PlatformFacts, VENDOR_PINNED_NAMES,
+        VerificationPolicy, verify_slice,
+    };
+    use crate::error::DepCode;
+    use crate::manifest::DeploymentProfile;
+    use std::num::NonZeroU64;
+
+    macro_rules! golden {
+        ($name:literal) => {
+            include_bytes!(concat!(
+                "../../../schemas/formats/fixtures/artifact/",
+                $name,
+                ".nvx"
+            ))
+        };
+    }
+
+    /// `platform-generic-x86_64-nvme.json`.
+    fn generic_x86() -> PlatformFacts {
+        PlatformFacts {
+            deployment_profile: DeploymentProfile::GenericHost,
+            host_class: Some("generic-x86_64-nvme".into()),
+            triple: "x86_64-unknown-linux-gnu".into(),
+            cpu_features: ["aes", "avx2", "sse4.2"].map(String::from).to_vec(),
+            glibc: "2.35".into(),
+            kernel: "6.8".into(),
+            os: "ubuntu-22.04".into(),
+            installed_abis: [("mgmt_api", "1.0"), ("supervisor", "1.0")]
+                .map(|(k, v)| (k.to_owned(), vec![v.to_owned()]))
+                .into(),
+            ..PlatformFacts::default()
+        }
+    }
+
+    /// `platform-fixture.json` (the card).
+    fn card() -> PlatformFacts {
+        PlatformFacts {
+            deployment_profile: DeploymentProfile::Bluefield,
+            triple: "aarch64-unknown-linux-gnu".into(),
+            cpu_features: ["aes", "crc", "lse", "neon", "sha2"]
+                .map(String::from)
+                .to_vec(),
+            glibc: "2.39".into(),
+            kernel: "6.8".into(),
+            os: "ubuntu-24.04".into(),
+            bsp: "BF-BSP-4.16.0".into(),
+            doca: Some("3.5.0".into()),
+            card: "bf3-b3220".into(),
+            installed_abis: [("mgmt_api", "1.0"), ("supervisor", "1.0")]
+                .map(|(k, v)| (k.to_owned(), vec![v.to_owned()]))
+                .into(),
+            ..PlatformFacts::default()
+        }
+    }
+
+    /// `Ok(())`, or the refusal's code and step.
+    fn verdict(blob: &[u8], pf: &PlatformFacts) -> Result<(), (DepCode, u8)> {
+        let vp = VerificationPolicy {
+            mode: AdmissionMode::Development {
+                epoch: NonZeroU64::MIN.saturating_add(1),
+            },
+            trust: None,
+            platform: pf,
+            abi_basis: AbiBasis::InstalledHost,
+            staging_budget_bytes: 2_147_483_648,
+            expected_digest: None,
+            now_unix_s: Some(1_793_491_200),
+            // step 7 refuses the providers before step 8 would read ceilings; native-dependency needs none
+            install_authority: InstallAuthority::Node,
+            ceilings: None,
+        };
+        verify_slice(blob, &vp).map(|_| ()).map_err(|e| {
+            let r = e
+                .rejection()
+                .unwrap_or_else(|| panic!("not a verdict: {e}"));
+            (r.code, r.step())
+        })
+    }
+
+    const REFUSED: Result<(), (DepCode, u8)> = Err((DepCode::PrivilegeExceeded, 7));
+
+    /// The compiled set is sorted and duplicate-free, as `binary_search` needs, and holds the vendor names.
+    #[test]
+    fn step7_the_compiled_set_is_sorted_and_holds_the_vendor_names() {
+        assert!(
+            VENDOR_PINNED_NAMES
+                .windows(2)
+                .all(|w| matches!(w, [a, b] if a < b))
+        );
+        for n in [
+            "libdoca_common.so.2",
+            "libdoca-common",
+            "libcuobjserver.so.2",
+            "libibverbs.so.1",
+            "libnvstx_nvidia_shim.so.1",
+        ] {
+            assert_eq!(super::vendor_pinned(n.as_bytes()), Some(n), "{n}");
+        }
+        for n in ["libzstd.so.1", "libdoca_common.so.20", "libdoca_common.so"] {
+            assert_eq!(super::vendor_pinned(n.as_bytes()), None, "{n}");
+        }
+        // the owner ruling of 12 Nov 2026: no form of libnuma, libnl-3 or libnl-route-3 is pinned
+        for n in VENDOR_PINNED_NAMES {
+            assert!(
+                !(n.starts_with("libnuma") || n.starts_with("libnl-")),
+                "{n} is pinned"
+            );
+        }
+        assert_eq!(VENDOR_PINNED_NAMES.len(), 52);
+    }
+
+    /// The rule covers exactly the core kinds on a generic-host target.
+    #[test]
+    fn step7_applies_to_generic_host_core_kinds_only() {
+        use crate::manifest::ArtifactKind;
+        for k in ArtifactKind::ALL {
+            let core = matches!(
+                k,
+                ArtifactKind::Core
+                    | ArtifactKind::DataService
+                    | ArtifactKind::KmsService
+                    | ArtifactKind::ManagementService
+            );
+            assert_eq!(
+                super::vendor_pins_apply(k, DeploymentProfile::GenericHost),
+                core,
+                "{k:?}"
+            );
+            assert!(!super::vendor_pins_apply(k, DeploymentProfile::Bluefield));
+        }
+    }
+
+    /// DENY (a): a generic-host data-service pinning the native-dependency libdoca-common, and one pinning a
+    /// third-party-runtime named libibverbs (any dependency kind). PRESERVE: the same data-service pinning libzstd
+    /// passes the rule and is refused only for the missing dependency.
+    #[test]
+    fn step7_deny_generic_core_dependency_with_a_pinned_name() {
+        let pf = generic_x86();
+        assert_eq!(
+            verdict(golden!("generic-step7-dependency-unpinned"), &pf),
+            Err((DepCode::DependencyMissing, 7)),
+            "paired control"
+        );
+        assert_eq!(
+            verdict(golden!("generic-step7-dependency-pinned"), &pf),
+            REFUSED
+        );
+        assert_eq!(
+            verdict(golden!("generic-step7-dependency-third-party-pinned"), &pf),
+            REFUSED
+        );
+        // a soname-shaped dependency name never reaches step 7: it is not an artifact name
+        assert_eq!(
+            verdict(golden!("generic-step7-dependency-soname-text"), &pf),
+            Err((DepCode::ManifestUnknownRequired, 3))
+        );
+    }
+
+    /// DENY (c): a generic-host data-service shipping a renamed .so (lib/libfoo.so.1) whose DT_SONAME is pinned, one
+    /// shipping a file named libcuobjserver.so.2, and one whose ELF names cannot be read (fail closed).
+    #[test]
+    fn step7_deny_generic_data_service_shipping_a_pinned_library() {
+        let pf = generic_x86();
+        for g in [
+            golden!("generic-step7-data-service-renamed-soname").as_slice(),
+            golden!("generic-step7-data-service-ships-pinned-name"),
+            golden!("generic-step7-data-service-unreadable"),
+        ] {
+            assert_eq!(verdict(g, &pf), REFUSED);
+        }
+    }
+
+    /// DENY (c): a generic-host data-service whose entrypoint has DT_NEEDED libibverbs.so.1. PRESERVE: the same with
+    /// libnuma.so.1 (excluded from the set) is admitted.
+    #[test]
+    fn step7_deny_generic_core_entrypoint_needing_libibverbs() {
+        let pf = generic_x86();
+        assert_eq!(
+            verdict(golden!("generic-step7-data-service-needs-libnuma"), &pf),
+            Ok(()),
+            "paired control"
+        );
+        assert_eq!(
+            verdict(golden!("generic-step7-entrypoint-needs-pinned"), &pf),
+            REFUSED
+        );
+    }
+
+    /// ALLOW: a generic-host provider whose entrypoint links libibverbs.so.1 is not refused at step 7 (not a core
+    /// kind); SEAM-16 V8 then refuses the undeclared library at step 8.
+    #[test]
+    fn step7_allow_generic_provider_linking_libibverbs() {
+        assert_eq!(
+            verdict(
+                golden!("generic-step7-provider-needs-libibverbs"),
+                &generic_x86()
+            ),
+            Err((DepCode::ExtPackageRejected, 8))
+        );
+    }
+
+    /// ALLOW: generic-host native-dependencies pass step 7 whatever they ship: a file named libcuobjserver.so.2, a
+    /// renamed .so whose DT_SONAME is pinned, an ELF with unreadable names, and libzstd.
+    #[test]
+    fn step7_allow_generic_native_dependencies() {
+        let pf = generic_x86();
+        for g in [
+            golden!("generic-step7-native-dep-ships-cuobjserver").as_slice(),
+            golden!("generic-step7-native-dep-renamed-soname"),
+            golden!("generic-step7-native-dep-unreadable"),
+            golden!("generic-step7-native-dep-libzstd"),
+        ] {
+            assert_eq!(verdict(g, &pf), Ok(()));
+        }
+    }
+
+    /// ALLOW: a bluefield native-dependency shipping libcuobjserver.so.2 (pinned soname and DT_NEEDED) is admitted on
+    /// the card: step 7's rule is generic-host only.
+    #[test]
+    fn step7_allow_bluefield_native_dependency_shipping_a_pinned_library() {
+        assert_eq!(
+            verdict(golden!("bluefield-step7-native-dep-pinned"), &card()),
+            Ok(())
+        );
+    }
+
+    /// The accepted outcome of `blob` on `pf`, with every decoded file it shipped (path → bytes).
+    fn verified(
+        blob: &[u8],
+        pf: &PlatformFacts,
+    ) -> (super::Verified, std::collections::HashMap<String, Vec<u8>>) {
+        #[derive(Default)]
+        struct Keep {
+            files: std::collections::HashMap<String, Vec<u8>>,
+            at: Option<String>,
+        }
+        impl super::StagingSink for Keep {
+            fn begin_file(&mut self, path: &str, _: u64) -> std::io::Result<()> {
+                self.files.insert(path.to_owned(), Vec::new());
+                self.at = Some(path.to_owned());
+                Ok(())
+            }
+            fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+                if let Some(f) = self.at.as_ref().and_then(|p| self.files.get_mut(p)) {
+                    f.extend_from_slice(data);
+                }
+                Ok(())
+            }
+            fn end_file(&mut self) -> std::io::Result<()> {
+                self.at = None;
+                Ok(())
+            }
+        }
+        // the interim node ceilings, as the reference's default run and the agent's node-scope staging (a provider
+        // is refused without them)
+        let ceilings = crate::Ceilings::interim_node().expect("interim node ceilings");
+        let vp = VerificationPolicy {
+            mode: AdmissionMode::Development {
+                epoch: NonZeroU64::MIN.saturating_add(1),
+            },
+            trust: None,
+            platform: pf,
+            abi_basis: AbiBasis::InstalledHost,
+            staging_budget_bytes: 2_147_483_648,
+            expected_digest: None,
+            now_unix_s: Some(1_793_491_200),
+            install_authority: InstallAuthority::Node,
+            ceilings: Some(&ceilings),
+        };
+        let mut keep = Keep::default();
+        let v = super::verify_stream(blob, &vp, &mut keep).expect("accepted");
+        (v, keep.files)
+    }
+
+    /// The generic-host x86_64 node with `installed`, and the vendor-linked set an agent builds from their outcomes.
+    fn with_deps(installed: &[&super::Verified]) -> PlatformFacts {
+        PlatformFacts {
+            installed_dependencies: installed.iter().map(|v| v.artifact_digest).collect(),
+            vendor_linked_dependencies: installed
+                .iter()
+                .filter(|v| v.vendor_linked)
+                .map(|v| v.artifact_digest)
+                .collect(),
+            ..generic_x86()
+        }
+    }
+
+    /// DENY (the XO's ruling, 12 Nov 2026): a generic-host data-service pinning rdma-helper, a native-dependency with
+    /// an unpinned name whose ELF NEEDs libibverbs.so.1, is refused at step 7 once rdma-helper's own outcome
+    /// (`vendor_linked`) puts its digest in the set. PRESERVE: the same bytes with rdma-helper installed and the set
+    /// empty are admitted, so the set is the cause.
+    #[test]
+    fn step7_deny_generic_data_service_pinning_a_native_dependency_that_needs_libibverbs() {
+        let (rdma, _) = verified(
+            golden!("generic-step7-native-dep-needs-libibverbs"),
+            &generic_x86(),
+        );
+        assert!(rdma.vendor_linked, "rdma-helper's own outcome");
+        let pf = with_deps(&[&rdma]);
+        assert_eq!(pf.vendor_linked_dependencies, vec![rdma.artifact_digest]);
+        let ds = golden!("generic-step7-data-service-pins-linked-dep");
+        assert_eq!(verdict(ds, &pf), REFUSED);
+        let unlinked = PlatformFacts {
+            vendor_linked_dependencies: Vec::new(),
+            ..pf
+        };
+        assert_eq!(verdict(ds, &unlinked), Ok(()), "paired control");
+    }
+
+    /// DENY transitive: data-service → storage-helper (clean files) → verbs-wrap (NEEDs libibverbs.so.1).
+    /// storage-helper's outcome is vendor_linked because verbs-wrap's digest is in the set (and not with an empty
+    /// set), and the data-service is refused at step 7.
+    #[test]
+    fn step7_deny_generic_data_service_pinning_a_transitively_linked_native_dependency() {
+        let (verbs, _) = verified(
+            golden!("generic-step7-native-dep-verbs-wrap"),
+            &generic_x86(),
+        );
+        assert!(verbs.vendor_linked);
+        let helper = golden!("generic-step7-native-dep-transitive");
+        let (a, files) = verified(helper, &with_deps(&[&verbs]));
+        assert!(a.vendor_linked, "transitive through verbs-wrap");
+        // its own files are clean: the dependency alone makes it linked
+        assert!(!super::files_vendor_linked(&a.manifest, |p| Ok(
+            std::io::Cursor::new(files.get(p).cloned().unwrap_or_default())
+        )));
+        let (a_unlinked, _) = verified(
+            helper,
+            &PlatformFacts {
+                vendor_linked_dependencies: Vec::new(),
+                ..with_deps(&[&verbs])
+            },
+        );
+        assert!(!a_unlinked.vendor_linked);
+        let ds = golden!("generic-step7-data-service-pins-transitive-dep");
+        assert_eq!(verdict(ds, &with_deps(&[&a, &verbs])), REFUSED);
+        assert_eq!(
+            verdict(
+                ds,
+                &PlatformFacts {
+                    vendor_linked_dependencies: Vec::new(),
+                    ..with_deps(&[&a, &verbs])
+                }
+            ),
+            Ok(()),
+            "paired control"
+        );
+    }
+
+    /// ALLOW: the same linked rdma-helper pinned by a generic-host provider: not a core kind, so step 7 passes and the
+    /// provider is admitted; its own outcome is vendor_linked through the dependency.
+    #[test]
+    fn step7_allow_generic_provider_pinning_a_linked_native_dependency() {
+        let (rdma, _) = verified(
+            golden!("generic-step7-native-dep-needs-libibverbs"),
+            &generic_x86(),
+        );
+        let pf = with_deps(&[&rdma]);
+        assert!(
+            pf.vendor_linked_dependencies
+                .contains(&rdma.artifact_digest)
+        );
+        let (prov, _) = verified(golden!("generic-step7-provider-pins-linked-dep"), &pf);
+        assert!(prov.vendor_linked);
+    }
+
+    /// ALLOW: a generic-host data-service pinning numa-helper, whose ELF NEEDs only libnuma.so.1, is admitted: the
+    /// dependency's own outcome is not vendor_linked, so the set the agent builds stays empty.
+    #[test]
+    fn step7_allow_generic_data_service_pinning_a_libnuma_native_dependency() {
+        let (numa, _) = verified(
+            golden!("generic-step7-native-dep-needs-libnuma"),
+            &generic_x86(),
+        );
+        assert!(!numa.vendor_linked);
+        let pf = with_deps(&[&numa]);
+        assert!(pf.vendor_linked_dependencies.is_empty());
+        let (ds, _) = verified(golden!("generic-step7-data-service-pins-numa-dep"), &pf);
+        assert!(!ds.vendor_linked);
+    }
+
+    /// The agent's on-demand path ([`super::files_vendor_linked`] over an unpacked tree) gives the verifier's own-file
+    /// answer on every rule-(c) form: a pinned NEEDED, a pinned base name, a pinned SONAME, unreadable names, and clean
+    /// files. A file that cannot be opened counts as linked (fail closed).
+    #[test]
+    fn step7_files_vendor_linked_agrees_with_the_verifier() {
+        let gx = generic_x86();
+        for (g, pf, want) in [
+            (
+                golden!("generic-step7-native-dep-needs-libibverbs").as_slice(),
+                &gx,
+                true,
+            ),
+            (
+                golden!("generic-step7-native-dep-ships-cuobjserver").as_slice(),
+                &gx,
+                true,
+            ),
+            (
+                golden!("generic-step7-native-dep-renamed-soname").as_slice(),
+                &gx,
+                true,
+            ),
+            (
+                golden!("generic-step7-native-dep-unreadable").as_slice(),
+                &gx,
+                true,
+            ),
+            (
+                golden!("generic-step7-native-dep-libzstd").as_slice(),
+                &gx,
+                false,
+            ),
+            (
+                golden!("generic-step7-native-dep-needs-libnuma").as_slice(),
+                &gx,
+                false,
+            ),
+            (
+                golden!("bluefield-step7-native-dep-pinned").as_slice(),
+                &card(),
+                true,
+            ),
+        ] {
+            let (v, files) = verified(g, pf);
+            assert_eq!(v.vendor_linked, want, "{}", v.manifest.name);
+            let tree = super::files_vendor_linked(&v.manifest, |p| {
+                files
+                    .get(p)
+                    .cloned()
+                    .map(std::io::Cursor::new)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+            });
+            assert_eq!(tree, want, "{}: the tree reader", v.manifest.name);
+        }
+        let (v, _) = verified(golden!("generic-step7-native-dep-libzstd"), &gx);
+        assert!(super::files_vendor_linked(&v.manifest, |_| Err::<
+            std::io::Cursor<Vec<u8>>,
+            _,
+        >(
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        )));
     }
 }

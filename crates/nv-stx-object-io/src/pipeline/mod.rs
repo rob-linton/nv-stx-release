@@ -28,24 +28,37 @@ pub(crate) mod capture;
 pub mod committed_event;
 pub mod delete;
 pub mod digest;
+// S6.27: the write path's per-drive submission (storage's `drives::DriveSet` implements it)
+pub mod drive_io;
 pub mod durable;
+// S4.12 slice 1: one-stripe erasure coding (the injected ParityCoder, the EC plan, the stripe rows)
+pub mod ec;
 pub mod engine;
 pub mod export;
 pub mod failstop;
 pub mod gc_handoff;
 pub mod get;
 pub mod health;
+pub mod legal_hold;
 pub(crate) mod manifest_walk;
+pub(crate) mod metering_event;
 pub mod multipart;
 #[cfg(test)]
 pub(crate) mod paged_manifest_fixture;
 pub mod publication;
 pub(crate) mod published_audit;
 pub mod put;
+pub mod quota;
 pub mod read;
 pub mod reclaim;
 pub mod reconcile;
+pub mod removed_event;
+pub mod retention;
 pub mod stage;
 pub mod tagging;
+// S4.6 slice 2: the publication coupling of a bucket's versioning (SEAM-05 destructive_gate)
+pub mod versioning;
+pub(crate) mod withdrawn_audit;
 pub mod write;
 pub mod writer_lock;
+pub mod writer_lock_events;

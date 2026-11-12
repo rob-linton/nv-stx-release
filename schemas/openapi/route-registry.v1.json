@@ -5,13 +5,18 @@
   "registry_version": 1,
   "description": "The compiled management route registry (SEAM-17 §3.2). One row per route: the 20 nv-stx-agent serves today (19 on agent.mgmt, local.node.claim on agent.mgmt.local), the three discovery routes and two Reserved rows. Each row's fields are §3.2's RouteSpec fields; request_schema and response_schema name components.schemas entries of schemas/openapi/components.v1.json; audit_code is §3.2's; the openapi object holds documentation only (summary, success response, problem statuses, extra headers) and never reaches ROUTES. path_params gives the schema of every template parameter. `cargo xtask codegen` (generator route-registry) generates crates/nv-stx-mgmt-api/src/generated/routes.rs and schemas/openapi/nv-stx-management.v1.openapi.json from this file; adding a row is a seam change (§13).",
   "path_params": {
+    "challenge_id": { "type": "string", "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$" },
     "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
     "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
     "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
+    "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
+    "artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-    "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
+    "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+    "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
     {
@@ -36,6 +41,58 @@
       "response_schema": "LoginResponse",
       "openapi": {
         "summary": "Local-account login (SEAM-17 §3.10.1; SEAM-14 §3.4)",
+        "success": { "status": 201, "description": "Session issued" },
+        "problems": [400, 401, 429, 503]
+      }
+    },
+    {
+      "operation": "auth.challenges.create",
+      "method": "POST",
+      "path_template": "/v1/auth/challenges",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:auth.challenges.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "ChallengeRequest",
+      "response_schema": "ChallengeResponse",
+      "openapi": {
+        "summary": "Begin a provider-mechanism login transaction (SEAM-17 §3.10.1; SEAM-14 §3.5)",
+        "success": { "status": 201, "description": "Transaction begun; its first challenge" },
+        "problems": [400, 422, 429, 503]
+      }
+    },
+    {
+      "operation": "auth.challenges.complete",
+      "method": "POST",
+      "path_template": "/v1/auth/challenges/{challenge_id}/complete",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:auth.challenges.complete" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B03",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 8,
+      "request_schema": "ChallengeCompleteRequest",
+      "response_schema": "LoginResponse",
+      "openapi": {
+        "summary": "Complete a login transaction's step (SEAM-17 §3.10.1; SEAM-14 §3.5)",
         "success": { "status": 201, "description": "Session issued" },
         "problems": [400, 401, 429, 503]
       }
@@ -237,6 +294,31 @@
       }
     },
     {
+      "operation": "system.config.export",
+      "method": "POST",
+      "path_template": "/v1/system/config/export",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.export" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeConfigExport",
+      "openapi": {
+        "summary": "This node's desired configuration as a redacted document (SEAM-17 §3.22; export v1): node_id, authority_scope, generation \"0\" and document null while no desired document has been applied. Never carries a secret value; with the typed document, certificates stay references and secret fields are replaced by their references (INV-MGT-13). Takes no body (empty or {}; any other body is 422 MGT_FIELD_INVALID) and has no side effect. Needs an unrestricted node.admin session; an unreadable account store is 503",
+        "success": { "status": 200, "description": "NodeConfigExport v1" },
+        "problems": [401, 403, 422, 503]
+      }
+    },
+    {
       "operation": "system.nodes.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}",
@@ -387,6 +469,56 @@
       }
     },
     {
+      "operation": "system.nodes.reservations.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/reservations",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.reservations.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeReservations",
+      "openapi": {
+        "summary": "This node's package staging reservations (SEAM-17 §3.12 node routes, self only; view v1, owner rulings G1-R1/R2): staging.budget_bytes is the staging budget the agent enforces (the value resource-policy shows under enforced.staging_budget_bytes), staging.reserved_bytes the sum of total_size over the upload sessions the reserve check counts (the same sum it enforces) and staging.sessions how many sessions that sum covers; byte counts are decimal strings. Node-wide: no upload ID, principal or name. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never zeros. No ETag",
+        "success": { "status": 200, "description": "The node's staging budget and reservations" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "system.nodes.inventory.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/inventory",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.inventory.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeInventory",
+      "openapi": {
+        "summary": "This node's inventory report (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner rulings G2-R1..R3): built only by the topology crate's report builder (bluefield) or generic-host builder from the agent's one startup probe snapshot and its startup MemTotal and interface-name probes (nothing is probed at request time, SEAM-11 INV-TOP-43), and passing the report's own validation. schema, node_id, report_seq (the host journal's committed head at startup, a decimal string), agent_build, host, dpu (bluefield) or host_class (generic-host), the other null, nics, each claimed value with its claim {class, source, observed_at}, and content_digest sha256:<hex> of the report's canonical body. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no startup facts held, or a report that fails validation, is 503, never a partial report. No ETag",
+        "success": { "status": 200, "description": "The node's inventory report" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.audit.list",
       "method": "GET",
       "path_template": "/v1/system/audit",
@@ -409,6 +541,82 @@
         "summary": "This node's SEAM-18 audit events from its host journal (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1), oldest first: the compacted audit- files and the live log, each record once, position = the journal sequence number as a decimal string. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version or is bound to another principal, node or filter is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. A record that does not decode is an item {position, unreadable: true}, never skipped. sealed and verified are false, independent_copy none. Needs an unrestricted node.admin session; an unreadable journal is 503, never an empty list",
         "success": { "status": 200, "description": "One page of the node's audit events" },
         "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.logs.list",
+      "method": "GET",
+      "path_template": "/v1/system/logs",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.logs.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": { "min": 1, "max": 500 },
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "LogRecordList",
+      "openapi": {
+        "summary": "This node agent's own nvstx.log.v1 records (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1, owner rulings G1-R3..R5), oldest first: the rotated file, then the current one (at most 4 MiB together). Each item is a stored record exactly as written, already through SEAM-18's encoder and its deny-by-default sensitivity filter: never re-rendered, no member added. A stored line that is not a nvstx.log.v1 JSON object is never served, only counted in skipped. Query: page_size 1..=500 (default 100) and cursor as for /v1/system/audit, plus min_level (error, warn or info; absent serves every record); any other parameter or value is 422 validation_failed, never clamped. A cursor that does not decode, has the wrong version, is bound to another principal, node, filter or file, or names a position rotated away is 400 MGT_INVALID_CURSOR, identically, never a silent skip. Needs an unrestricted node.admin session; an unreadable log directory is 503, never an empty list",
+        "success": { "status": 200, "description": "One page of the node agent's log records" },
+        "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.support_bundles.create",
+      "method": "POST",
+      "path_template": "/v1/system/support-bundles",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.support_bundles.create" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "SupportBundleRequest",
+      "response_schema": "SupportBundle",
+      "openapi": {
+        "summary": "A node-local support bundle, built now and answered synchronously (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21 Support bundles; SupportBundle v1, owner rulings G2-R4/R5; interim deviation from §3.6's asynchronous OperationKind::SupportBundle: the node-local bundle is small and bounded, the asynchronous form and SupportBundleId minting come with larger content). It changes no state: no Idempotency-Key, no audit record. The request body is empty or exactly {}; anything else is 422 validation_failed. The bundle is {node_id, created_at, manifest, files}: files node.json (the GET node view), readiness.json (the node readiness), inventory.json (the inventory view; when that route would answer 503 the file is absent and its manifest entry says unavailable true, bytes 0, no sha256) and logs.json (the newest stored nvstx.log.v1 records the logs route serves, oldest first, at most 500, trimmed oldest-first so the bundle stays at most 1 MiB). Every manifest entry is sensitivity system (SEAM-18 §3.2 S1) with bytes and sha256 over the file's compact JSON exactly as emitted under files. No audit records, configuration, secrets or namespace data. Needs an unrestricted node.admin session; an unreadable log directory is 503",
+        "success": { "status": 200, "description": "The support bundle" },
+        "problems": [401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "events.subscribe",
+      "method": "GET",
+      "path_template": "/v1/events",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:events.subscribe" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "openapi": {
+        "summary": "Server-sent events of the node's administrative events (SEAM-17 §3.12 Evidence row, L3081; owner rulings G1-R6..R9), text/event-stream: each event is one J1 audit record /v1/system/audit serves, in the same projection: id the record's audit position (decimal), event audit, data the same JSON item the audit list serves. Last-Event-ID resumes after that position; absent, the stream starts from now (new records only). A position the node does not hold, or a malformed one, gets exactly one event reset with data {} first, then the stream from the oldest retained record. The node polls at most once per second, sends a ': hb' comment every 15 s and closes the stream after at most 300 s (reconnect with Last-Event-ID). Authorization is re-evaluated before every write: an expired or revoked session or a lost node.admin ends the stream. At most 4 streams per agent; another is 503 ERR_RESERVE_EXHAUSTED. Needs an unrestricted node.admin session",
+        "success": { "status": 200, "description": "The event stream (text/event-stream)" },
+        "headers": [{ "name": "Last-Event-ID", "required": false, "schema": { "type": "string" } }],
+        "problems": [401, 403, 500, 503]
       }
     },
     {
@@ -457,9 +665,103 @@
       "request_schema": "TelemetrySinksDocument",
       "response_schema": "TelemetrySinksValidation",
       "openapi": {
-        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
+        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A sink carrying a credential_ref member (a secret reference, SEAM-18 §3.29) is 501 unsupported_feature with detail_code ERR_FEATURE_PLANNED naming the first such sink (S4.22 ruling Q5), checked after the document's shape and before its values. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
         "success": { "status": 200, "description": "The document is valid for this node's system scope" },
-        "problems": [401, 403, 413, 422, 500, 503]
+        "problems": [401, 403, 413, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.observability.config.get",
+      "method": "GET",
+      "path_template": "/v1/system/observability/config",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.config.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "ObservabilityConfigView",
+      "openapi": {
+        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. provider is the export provider process, instance cp-006, in the state its /services entry nv-stx-provider@cp-006 reports (not_installed, unavailable or running; S4.22 S2a). With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
+        "success": {
+          "status": 200,
+          "description": "The stored configuration, or generation \"0\" with no sinks",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the quoted decimal generation, `\"<generation>\"` (`\"0\"` while none is stored)"
+            }
+          ]
+        },
+        "problems": [401, 403, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.observability.config.update",
+      "method": "PUT",
+      "path_template": "/v1/system/observability/config",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.config.update" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 61440 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 81,
+      "request_schema": "TelemetrySinksDocument",
+      "response_schema": "ObservabilityConfigView",
+      "openapi": {
+        "summary": "Replace this node's export-sink configuration with a nv-stx.telemetry-sinks.v1 document (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29, §3.32, INV-TEL-02, INV-TEL-06, CT-TEL-11 management half). Guard order: an unrestricted node.admin session (401, 403) before the body is read; Idempotency-Key (16-128 of [A-Za-z0-9._~-]); no query (422 MGT_FIELD_INVALID on query); the body at most 61440 bytes, the 0x80B0 record's document ceiling (413); a replay of the same principal and key with the same body answers the first 200 with Idempotent-Replayed: true, another body is 409 ERR_IDEMPOTENCY_KEY_REUSED; If-Match must be the current ETag (412 stale; once a configuration is stored a missing If-Match is 428, while generation is 0 it may be omitted or be \"0\"); then the document, checked as the validate subresource checks it (422 MGT_FIELD_INVALID, 422 TEL_AUDIT_SINK_UNQUALIFIED, 501 ERR_FEATURE_PLANNED for a credential_ref). A refusal stores nothing and journals nothing. Accepted, the next generation's 0x80B0 ObservabilityConfig record and its tel.observability.config_changed audit record are one journal batch, acknowledged only after its fdatasync (INV-MGT-07); at the audit reserve's mutation-floor the change is refused 503 TEL_AUDIT_RESERVE_FULL with nothing written, a journal that refuses the batch is 503 MGT_LOCAL_PERSIST_FAILED and a write whose durability is unknown is 500 ERR_OUTCOME_UNKNOWN. Sinks are keyed by name: no ExportSinkId is minted and nothing is connected or exported (S2a/S2b). Never channel-delegable",
+        "success": {
+          "status": 200,
+          "description": "The stored configuration (or the replay of the same key and body, with Idempotent-Replayed: true)",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the quoted decimal generation of the stored configuration, `\"<generation>\"`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 412, 413, 422, 428, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.observability.alerts.list",
+      "method": "GET",
+      "path_template": "/v1/system/observability/alerts",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.alerts.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "ObservabilityAlertsView",
+      "openapi": {
+        "summary": "This node's built-in alerts (S4.22 S6; SEAM-17 §3.12 Observability row, the system /alerts; SEAM-18 §3.29 Alerts row, ruling Q7: readable here only in DEV-3, with no delivery and no rule configuration). Always the three rules AuditReserveLow, AuditExportLag and TelemetryCoverageIncomplete, in that order, each with state firing, ok or not_evaluated, since and detail. AuditReserveLow is evaluated at request time from the host journal's audit-share tier (SEAM-18 §3.9, nv_stx_telemetry::audit::reserve::tier_of): firing at warn (free at most 25 %), mutation-floor or recovery-floor, ok at normal, and not_evaluated when the journal reports no tier. AuditExportLag and TelemetryCoverageIncomplete are not_evaluated (R2 delivery and coverage reporting are later stages), never ok. since is the first evaluation this agent process made in the current state (so at the latest the agent's start), null while not_evaluated. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403)",
+        "success": { "status": 200, "description": "The three built-in alerts" },
+        "problems": [401, 403, 422, 500, 503]
       }
     },
     {
@@ -712,7 +1014,7 @@
       "method": "GET",
       "path_template": "/v1/recovery/evidence",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.evidence.get" },
       "roles": [],
       "body": { "kind": "none" },
@@ -724,10 +1026,11 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "response_schema": "RecoveryEvidence",
       "openapi": {
-        "summary": "Recovery evidence (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 200, "description": "The evidence" },
-        "problems": [401, 501]
+        "summary": "Journal state, identity, floors, provider and install states, pending operations and the last admission, each read or refused on its own, for a recovery session on agent.recovery.local (SEAM-17 §3.19)",
+        "success": { "status": 200, "description": "The recovery evidence" },
+        "problems": [400, 401, 403, 421, 503]
       }
     },
     {
@@ -735,10 +1038,10 @@
       "method": "POST",
       "path_template": "/v1/recovery/bundles",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.bundles.create" },
       "roles": [],
-      "body": { "kind": "none" },
+      "body": { "kind": "json", "max_bytes": 16384 },
       "idempotency": "not_applicable",
       "revision": "none",
       "async_kind": null,
@@ -747,10 +1050,13 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 87,
+      "request_schema": "RecoveryBundleImport",
+      "response_schema": "RecoveryBundleImported",
       "openapi": {
-        "summary": "Import a signed recovery bundle (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 202, "description": "Staged" },
-        "problems": [401, 501]
+        "summary": "Verify a staged release, configuration or recovery bundle (its staged_artifact_digest from the §3.14.2 uploads) under the node's policy now, for a recovery session on agent.recovery.local (SEAM-17 §3.19 Import bundle): a profile and each artifact it pins, any other kind alone; each is re-checked staged and eligible at the node's mode and epoch, its kept manifest against its digest, its signer against the trust policy in force, and a pin's kind and name against the pin. Stages only: nothing is installed, activated, staged or removed. The verdict's audit record (ext.package.verified when importable, else ext.package.rejected; action 87, the recovery-role origin flag) is written before the answer; a journal that cannot persist it refuses the request. Works without quorum, CP-019, CP-023 or TiKV",
+        "success": { "status": 200, "description": "The bundle's verdict and each member's; importable only when every one is staged" },
+        "problems": [400, 401, 403, 404, 413, 421, 500, 503]
       }
     },
     {
@@ -758,22 +1064,34 @@
       "method": "POST",
       "path_template": "/v1/recovery/providers",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.providers.create" },
       "roles": [],
-      "body": { "kind": "none" },
-      "idempotency": "not_applicable",
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
       "revision": "none",
-      "async_kind": null,
+      "async_kind": "plugin_installation",
       "feature": "API-B24",
       "channel_delegable": false,
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 84,
+      "request_schema": "InstallationCreate",
+      "response_schema": "InstallationAccepted",
       "openapi": {
-        "summary": "Reinstall an admitted provider (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 202, "description": "Accepted" },
-        "problems": [401, 501]
+        "summary": "Reinstall an operator-supplied, staged and verified provider release at node authority, for a recovery session on agent.recovery.local (SEAM-17 §3.19 Reinstall provider): the same installation create as POST /v1/system/plugin-installations (v1 InstallationCreate body, the staged release's artifact_digest, target_instance and expected_generation), for the recovery principal with origin recovery. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record with action 84 and the recovery-role origin flag) before the 202 and before any helper request; a journal that cannot persist it refuses the request and queues nothing. Works without quorum, CP-019, CP-023 or TiKV: no provider callback, no tenant state written",
+        "success": {
+          "status": 202,
+          "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 421, 422, 500, 501, 503]
       }
     },
     {
@@ -804,10 +1122,10 @@
       "method": "POST",
       "path_template": "/v1/recovery/journal/rebuild",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.journal.rebuild" },
       "roles": [],
-      "body": { "kind": "none" },
+      "body": { "kind": "json", "max_bytes": 1024 },
       "idempotency": "not_applicable",
       "revision": "none",
       "async_kind": null,
@@ -816,10 +1134,13 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 88,
+      "request_schema": "RecoveryJournalRebuild",
+      "response_schema": "RecoveryJournalRebuildReport",
       "openapi": {
-        "summary": "Rebuild the host journal (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 202, "description": "Accepted" },
-        "problems": [401, 501]
+        "summary": "Rebuild in place a host journal that is read-only after an I/O error, for a recovery session on agent.recovery.local (SEAM-17 §3.19 Journal rebuild: from the last valid snapshot and readable frames; never resets identity or floors). A restart of nv-stx-agent is the documented first remedy; this is the in-place alternative. apply false is Phase A only: it reports what would be kept and cut and writes nothing. apply true cuts the unacknowledged tail back to the last acknowledged frame boundary (ftruncate, fdatasync, directory fsync), reopens the journal on fresh descriptors, refuses unless every acknowledged frame's seq and CRC and the identity, floors and recovery policy are byte-identical and nothing complete lies past the acknowledged boundary, then writes its audit record (mgt.recovery.journal_rebuilt, action 88, the recovery-role origin flag) as the first append; on any refusal the journal stays read-only with nothing appended. A journal damaged at open is refused. Works without quorum, CP-019, CP-023 or TiKV",
+        "success": { "status": 200, "description": "What the rebuild found or did, with what it keeps, cuts and preserves" },
+        "problems": [400, 401, 403, 413, 421, 500, 503]
       }
     },
     {
@@ -827,7 +1148,7 @@
       "method": "POST",
       "path_template": "/v1/recovery/resume",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.resume" },
       "roles": [],
       "body": { "kind": "none" },
@@ -839,10 +1160,12 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 83,
+      "response_schema": "RecoveryResumed",
       "openapi": {
-        "summary": "Re-evaluate readiness and resume (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 200, "description": "Re-evaluated" },
-        "problems": [401, 501]
+        "summary": "Re-evaluate readiness and resume, for a recovery session on agent.recovery.local (SEAM-17 §3.19): the mgt.recovery.resumed record is written first, then the provider ticker is asked to recompute the run set from the journal; a journal that cannot persist the record refuses the request and nothing is asked",
+        "success": { "status": 200, "description": "Readiness re-evaluated" },
+        "problems": [400, 401, 403, 421, 500, 503]
       }
     },
     {
@@ -1134,6 +1457,30 @@
       }
     },
     {
+      "operation": "system.plugin_packages.staged.delete",
+      "method": "DELETE",
+      "path_template": "/v1/system/plugin-packages/staged/{artifact_digest}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_packages.staged.delete" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 75,
+      "openapi": {
+        "summary": "Remove a staged artifact no installation references and reclaim its staged tree (SEAM-16 §3.7.1 Staged -> [*]; DIST §4 L119; S2.2 task 5c, code first). No body and no If-Match; Idempotency-Key required (the same key replays the 204, the key used for another digest is ERR_IDEMPOTENCY_KEY_REUSED). An installation in any state but removed that pins the digest (revoked and failed included), or an upload of the same digest still open, is 409 EXT_PACKAGE_REFERENCED, journalling nothing and keeping the tree; the check and the removal are one host-journal lock. Otherwise one host-journal batch (the 0x8030 record, payload version 2, state removed, with the remover and the key; ext.package.staged_removed, action 75) before the tree is removed and the 204. A re-upload of the same artifact stages it again. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that uploaded it: ownership is checked before the artifact is looked up, and another binding's or a node administrator's artifact, an unknown or a malformed digest is the same concealed 404 (INV-MGT-09)",
+        "success": { "status": 204, "description": "Removed (or the replay of the same key)" },
+        "problems": [400, 401, 403, 404, 409, 500, 503]
+      }
+    },
+    {
       "operation": "system.upgrades.list",
       "method": "GET",
       "path_template": "/v1/system/upgrades",
@@ -1174,11 +1521,11 @@
       "channel_group": "core_upgrade",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": null,
+      "audit_code": 82,
       "request_schema": "UpgradePlanRequest",
       "response_schema": "UpgradeView",
       "openapi": {
-        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one 0x8041 planned record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
+        "summary": "Plan a core upgrade to a staged, verified core artifact (SEAM-17 §3.15; WP-D1-03 T6a). expected_config_generation must be present (\"0\": no config applied). The expected values must be the node's (ERR_REVISION_CONFLICT) and every plan check must pass (else its code; nothing is journalled); one host-journal batch of the 0x8041 planned record and its dep.upgrade.planned audit record. Needs an unrestricted node.admin session, or a console channel request in group core_upgrade",
         "success": { "status": 201, "description": "Planned (or the replay of the same key and body)" },
         "problems": [400, 401, 403, 409, 422, 500, 503]
       }
@@ -1225,12 +1572,136 @@
       "channel_group": "core_upgrade",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": null,
+      "audit_code": 78,
       "response_schema": "UpgradeView",
       "openapi": {
-        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one 0x8041 started record and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
+        "summary": "Start a planned core upgrade (SEAM-17 §3.15): the plan's values and checks are re-evaluated, then one host-journal batch of the 0x8041 started record and its dep.upgrade.started audit record, and one updater request. No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE",
         "success": { "status": 202, "description": "Started (or the replay of the same key)" },
         "problems": [400, 401, 403, 404, 409, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.service_upgrades.list",
+      "method": "GET",
+      "path_template": "/v1/system/service-upgrades",
+      "authorities": ["node"],
+      "class": { "kind": "reserved", "stage": "D1" },
+      "action": { "fixed": "mgmt:system.service_upgrades.list" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B28",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "openapi": {
+        "summary": "The node's role and provider upgrades of staged data-service, kms-service, management-service, native-dependency, third-party-runtime and profile artifacts (SEAM-17 §3.12, §3.14.2; SEAM-19 §3.19). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "success": { "status": 200, "description": "Service upgrades" },
+        "problems": [401, 403, 501, 503]
+      }
+    },
+    {
+      "operation": "system.service_upgrades.create",
+      "method": "POST",
+      "path_template": "/v1/system/service-upgrades",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.service_upgrades.create" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B28",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 85,
+      "request_schema": "ServiceUpgradePlanRequest",
+      "response_schema": "ServiceUpgradeView",
+      "openapi": {
+        "summary": "Plan the install of a staged, verified native-dependency artifact (SEAM-17 §3.12; SEAM-19 §3.19, joint ruling of 12 November 2026: InstallRelease only, the result is installed, never activated; S2.2 task 7b). artifact_kind must be native-dependency: core, plugin and provider are 422 MGT_FIELD_INVALID on artifact_kind (they have their own routes), and data-service, kms-service, management-service, third-party-runtime and profile are 501 ERR_UNSUPPORTED. A digest that is not a served staged native-dependency is 422 on staged_artifact_digest; a development artifact outside its epoch is DEP_DEV_ONLY_ARTIFACT. One host-journal batch of the service_upgrade operation (0x0040, queued), its Idempotency-Key record (0x0042) and its dep.upgrade.planned audit record (action 85). Needs an unrestricted node.admin session",
+        "success": { "status": 201, "description": "Planned (or the replay of the same key and body)" },
+        "problems": [400, 401, 403, 409, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.service_upgrades.get",
+      "method": "GET",
+      "path_template": "/v1/system/service-upgrades/{upgrade_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.service_upgrades.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B28",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "ServiceUpgradeView",
+      "openapi": {
+        "summary": "A native-dependency service upgrade's state (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): planned, installing (InstallRelease asked for, outcome not yet journalled), installed (with installed_path, /var/lib/nv-stx/releases/native-deps/<name>/<release_id>) or failed (with the helper's code); never activated, a dependent provider binds the release at its own ActivateGeneration. The ETag is the operation's revision. An unknown or malformed ID is the concealed 404",
+        "success": { "status": 200, "description": "Service upgrade" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "system.service_upgrades.start",
+      "method": "POST",
+      "path_template": "/v1/system/service-upgrades/{upgrade_id}/start",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.service_upgrades.start" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B28",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 86,
+      "response_schema": "ServiceUpgradeView",
+      "openapi": {
+        "summary": "Start a planned native-dependency service upgrade (SEAM-17 §3.12; SEAM-19 §3.19 steps 1 and 4's InstallRelease; S2.2 task 7b). No body (an empty JSON object is tolerated). An upgrade that is not planned is ERR_FAILED_PREREQUISITE; a development epoch other than the plan's is DEP_MODE_EPOCH_STALE. One host-journal batch of the operation's running revision, its Idempotency-Key record and its dep.upgrade.started audit record (action 86), then one helper InstallRelease; its outcome is journalled as installed or failed. A restart re-asks an unsettled one (InstallRelease verifies an installed tree and never overwrites it)",
+        "success": { "status": 202, "description": "Started (or the replay of the same key)" },
+        "problems": [400, 401, 403, 404, 409, 500, 503]
+      }
+    },
+    {
+      "operation": "system.service_upgrades.cancel",
+      "method": "POST",
+      "path_template": "/v1/system/service-upgrades/{upgrade_id}/cancel",
+      "authorities": ["node"],
+      "class": { "kind": "reserved", "stage": "D1" },
+      "action": { "fixed": "mgmt:system.service_upgrades.cancel" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B28",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "openapi": {
+        "summary": "Cancel a role or provider upgrade before its unsafe boundary (SEAM-17 §3.12, §3.15's rule). Reserved until D1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "success": { "status": 202, "description": "Cancelled" },
+        "problems": [401, 403, 501, 503]
       }
     },
     {
@@ -1250,7 +1721,7 @@
       "channel_group": "installations",
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 25,
+      "audit_code": 73,
       "request_schema": "InstallationCreate",
       "response_schema": "InstallationAccepted",
       "openapi": {
@@ -1266,6 +1737,136 @@
           ]
         },
         "problems": [400, 401, 403, 409, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.plugin_installations.update",
+      "method": "PATCH",
+      "path_template": "/v1/system/plugin-installations/{installation_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.update" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": "plugin_installation",
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 74,
+      "request_schema": "InstallationPatch",
+      "response_schema": "InstallationAccepted",
+      "openapi": {
+        "summary": "Record an installation's desired state (SEAM-17 §3.14.3; SEAM-16 §3.7.2; ADMIN §3 L103; S2.2 task 5b, code first). v1 body: desired_state enabled or disabled only (removed, release and config are unsupported_feature). Only the desired state is recorded: the effective state (activating, active, failed, removed, revoked) follows the provider unit and is never changed here (the unit edge is a later slice). If-Match is required: the installation's revision as its ETag, \"r<n>\" with n the number of its 0x8032 records (GET /v1/system/plugin-installations/{installation_id}); missing is 428 ERR_PRECONDITION_REQUIRED, stale 412 ERR_REVISION_CONFLICT. While an install of the installation is pending (activating, or its operation not terminal) the PATCH is 409 DEP_GENERATION_CONFLICT. disabled is gated by nothing else (authorization, If-Match and Idempotency-Key only): any state, except a revoked installation whose record carries its revoke reason (0x8032 payload version 4, which holds no desired state: 403 DEP_ARTIFACT_REVOKED, nothing journalled). enabled is refused on a revoked installation (403 DEP_ARTIFACT_REVOKED), on a failed one (501 ERR_UNSUPPORTED: the retry edge is a later slice), on a removed or replaced one (ERR_FAILED_PREREQUISITE), and needs its pinned release still staged (ERR_FAILED_PREREQUISITE) and eligible under the node's mode (DEP_DEV_ONLY_ARTIFACT); it keeps the release and its generation. The desired state it already has is an idempotent no-op that journals nothing and answers the operation that set it with the current revision. Otherwise one host-journal batch (the 0x8032 record with the new desired state, payload version 2 when disabled; the plugin_installation operation already succeeded; ext.installation.disabled or ext.installation.enabled, action 74) before the 202, whose revision is the next If-Match. Needs an unrestricted node.admin session, or the console channel's installations group as the console delegate of the binding that created the installation (another binding's is the concealed 404)",
+        "success": {
+          "status": 202,
+          "description": "Recorded (or the replay of the same key and body, or the no-op of the desired state it already has): the installation ID, the plugin_installation operation that set that desired state, the plugin-change warning and the installation's revision",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 412, 422, 428, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "system.plugin_installations.get",
+      "method": "GET",
+      "path_template": "/v1/system/plugin-installations/{installation_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "observe",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "InstallationView",
+      "openapi": {
+        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it, and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
+        "success": {
+          "status": 200,
+          "description": "The installation",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the installation's revision, `\"r<n>\"`, the If-Match of `PATCH /v1/system/plugin-installations/{installation_id}`"
+            }
+          ]
+        },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "system.plugin_installations.delete",
+      "method": "DELETE",
+      "path_template": "/v1/system/plugin-installations/{installation_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.delete" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 76,
+      "response_schema": "InstallationRemoved",
+      "openapi": {
+        "summary": "Remove an installation, draining a running provider first (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). A key this principal used on another operation of the installation (its revoke included) is ERR_IDEMPOTENCY_KEY_REUSED with nothing journalled. Removable: an active installation (desired enabled or disabled), or a failed or revoked one with no provider session from its release; anything else (activating or pending, a failed or revoked installation's live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record, for teardown=drain with a provider session up from the release its plugin_installation operation (running), and ext.installation.removed (action 76), before the answer. S2.2 task 5d-b-3 (plan A4): a running provider is then drained (SHUTDOWN, up to the drain grace) and stopped; the operation ends succeeded, or failed EXT_PROVIDER_STOP_FORCED when the provider was stopped without closing its session in time; teardown=cancel stops it at once with no operation. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "success": { "status": 200, "description": "Removed (or the replay of the same key): the installation, its prior state, the teardown mode, the kept release files and the plugin-change warning" },
+        "query": [{"name": "teardown", "required": false, "schema": {"type": "string", "enum": ["drain", "cancel"], "default": "drain"}}],
+        "problems": [400, 401, 403, 404, 409, 422, 500, 503]
+      }
+    },
+    {
+      "operation": "system.plugin_installations.revoke",
+      "method": "POST",
+      "path_template": "/v1/system/plugin-installations/{installation_id}/revoke",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.plugin_installations.revoke" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": "plugin_installation",
+      "feature": "API-B29",
+      "channel_delegable": true,
+      "channel_group": "installations",
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 77,
+      "request_schema": "RevokeRequest",
+      "response_schema": "InstallationRevoked",
+      "openapi": {
+        "summary": "Revoke an active installation (SEAM-17 §3.14.3 and §3.7; SEAM-16 §3.7.2 Active -> Revoked and §3.3 RevocationFloor; code first). v1 body RevokeRequest: reason required (1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key; otherwise 422 MGT_FIELD_INVALID naming reason), mode drain (default) or cancel (otherwise 422 naming mode; recorded in the audit details only: no provider unit is stopped yet); unknown members (deadline_s among them) are 422. No If-Match; Idempotency-Key required, replayed from the journal (the same key with the same reason and mode on the same installation answers the first revoke and writes nothing; any other use is ERR_IDEMPOTENCY_KEY_REUSED). A release whose kept manifest has no readable security_version is refused 422 DEP_MANIFEST_UNKNOWN_REQUIRED with nothing journalled (no floor is guessed). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or a removed ID is the same concealed 404). Revocable: an active installation (desired enabled or disabled) with nothing pending; activating or pending, failed, or already revoked is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. The revocation floor is the revoked release's manifest security_version + 1, raised to the highest floor already recorded for the installation's instance or the release's package and never lowered. One host-journal batch (the 0x8032 version-4 revoked record with the floor as key 7 and the reason as key 25, the plugin_installation operation already succeeded, ext.installation.revoked action 77 with the mode and never the reason) before the 202. A later create of a release in that scope (the same instance, or the same package name) below the floor is 403 DEP_ROLLBACK_REFUSED, after removal too; the revoked digest itself stays 403 DEP_ARTIFACT_REVOKED, and the revoked installation takes no desired-state change (403 DEP_ARTIFACT_REVOKED). GET shows the reason and the floor. The provider unit is not stopped by this slice (the unit edge is a later slice)",
+        "success": {
+          "status": 202,
+          "description": "Revoked (or the replay of the same key and body): the installation, state revoked, its prior state, the revocation floor, the plugin_installation operation, the installation's revision and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 409, 422, 500, 503]
       }
     },
     {
@@ -1306,14 +1907,14 @@
       "revision": "none",
       "async_kind": null,
       "feature": "API-B24",
-      "channel_delegable": false,
-      "channel_group": null,
+      "channel_delegable": true,
+      "channel_group": "observe",
       "page_bounds": null,
       "dev_only": false,
       "audit_code": null,
       "response_schema": "Operation",
       "openapi": {
-        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
+        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404. Over the console channel (group observe; S2.2 task 5b) a binding sees only the operations its own console delegate initiated, never a node administrator's or another binding's (the same concealed 404)",
         "success": { "status": 200, "description": "The operation" },
         "problems": [401, 404, 500, 503]
       }
@@ -1342,6 +1943,34 @@
         "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
         "success": { "status": 200, "description": "One page of hits and the next cursor" },
         "problems": [400, 401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.buckets.metadata_indexes.list",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.metadata_indexes.list" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B09",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "IndexList",
+      "openapi": {
+        "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable is 503",
+        "success": { "status": 200, "description": "The bucket's indexes" },
+        "problems": [400, 401, 403, 404, 500, 503],
+        "query": [
+          { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } }
+        ]
       }
     }
   ]

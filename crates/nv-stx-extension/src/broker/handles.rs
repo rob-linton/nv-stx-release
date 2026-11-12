@@ -33,6 +33,103 @@ pub struct Handle {
     pub kind: HandleKind,
 }
 
+/// Where a session's `read_range` (S3.2) reads object bytes from: the host's view of the objects it grants handles for.
+/// `read` is asked only for the object the invocation's own Source handle names, within that object's length, so an
+/// implementation never needs to authorize; it answers exactly `len` bytes at `offset`, or an error.
+pub trait SourceBytes: Send {
+    /// `len` bytes of `object` at `offset` (`offset + len` is within `object.size`).
+    fn read(
+        &self,
+        object: &crate::rpc::proto::PermittedMetadata,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, ExtError>;
+}
+
+/// One object's bytes in memory, as a [`SourceBytes`] (local development's `--body`, and tests). It answers only for
+/// the object named at construction: any other bucket or key is `EXT_HANDLE_INVALID`.
+#[derive(Clone)]
+pub struct MemorySource {
+    bucket: String,
+    key: String,
+    bytes: Vec<u8>,
+}
+
+impl MemorySource {
+    /// The bytes of `bucket`/`key`.
+    pub fn new(bucket: &str, key: &str, bytes: Vec<u8>) -> MemorySource {
+        MemorySource {
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
+            bytes,
+        }
+    }
+}
+
+impl std::fmt::Debug for MemorySource {
+    // the object's bytes are tenant data: never printed
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemorySource")
+            .field("bucket", &self.bucket)
+            .field("key", &self.key)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl SourceBytes for MemorySource {
+    fn read(
+        &self,
+        object: &crate::rpc::proto::PermittedMetadata,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, ExtError> {
+        if object.bucket != self.bucket || object.key != self.key {
+            return Err(ExtError::HandleInvalid);
+        }
+        let start = usize::try_from(offset).map_err(|_| ExtError::WorkerResourceExceeded)?;
+        let end = start
+            .checked_add(usize::try_from(len).map_err(|_| ExtError::WorkerResourceExceeded)?)
+            .ok_or(ExtError::WorkerResourceExceeded)?;
+        self.bytes
+            .get(start..end)
+            .map(<[u8]>::to_vec)
+            .ok_or(ExtError::DependencyUnavailable)
+    }
+}
+
+/// The length of a `HandleRef`, a handle as it travels on `nvwk/1` (S3.2; `worker.proto` `DescribeArgs`).
+pub const HANDLE_REF_LEN: usize = 17;
+
+/// A Source handle's kind byte in a `HandleRef` (the only kind issued to a worker so far).
+const REF_KIND_SOURCE: u8 = 1;
+
+/// The `HandleRef` of a Source handle `h` issued by the session tagged `session_tag`: kind (1) | slot (u32 BE) |
+/// generation (u32 BE) | session tag (u64 BE). Opaque to the worker: no address, MR or rkey (INV-EXT-32).
+pub fn handle_ref(h: Handle, session_tag: u64) -> [u8; HANDLE_REF_LEN] {
+    let mut r = [0u8; HANDLE_REF_LEN];
+    r[0] = REF_KIND_SOURCE;
+    r[1..5].copy_from_slice(&h.slot.to_be_bytes());
+    r[5..9].copy_from_slice(&h.generation.to_be_bytes());
+    r[9..17].copy_from_slice(&session_tag.to_be_bytes());
+    r
+}
+
+/// The Source handle a `HandleRef` names in the session tagged `session_tag`; `None` for any other length, kind or
+/// session tag (a handle of another session never names anything here). The result still has to resolve
+/// ([`HandleTable::resolve`]).
+pub fn parse_handle_ref(bytes: &[u8], session_tag: u64) -> Option<Handle> {
+    let r: &[u8; HANDLE_REF_LEN] = bytes.try_into().ok()?;
+    let word = |a: usize| u32::from_be_bytes([r[a], r[a + 1], r[a + 2], r[a + 3]]);
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&r[9..17]);
+    (r[0] == REF_KIND_SOURCE && u64::from_be_bytes(tag) == session_tag).then(|| Handle {
+        slot: word(1),
+        generation: word(5),
+        kind: HandleKind::Source,
+    })
+}
+
 #[derive(Debug)]
 struct Entry {
     kind: HandleKind,

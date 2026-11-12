@@ -34,8 +34,8 @@ fn tmp(tag: &str) -> PathBuf {
 
 static N: AtomicU32 = AtomicU32::new(0);
 
-/// PEM of one DER certificate (test-side encoder, checked by the parser the client uses).
-fn pem(der: &[u8]) -> String {
+/// PEM of one DER certificate (test-side encoder, checked by the parser the client uses; also the grant tests').
+pub(crate) fn pem(der: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for c in der.chunks(3) {
@@ -335,7 +335,6 @@ fn the_token_file_is_0600_and_becomes_the_bearer() {
         token_file(&d, "empty", "", 0o600),
         token_file(&d, "inject", "nvx1a_a\rX-Injected: 1", 0o600),
         link,
-        d.join("absent"),
     ] {
         let mut r = remote(1, ca.clone());
         r.token_file = Some(bad.clone());
@@ -359,6 +358,58 @@ fn the_token_file_is_0600_and_becomes_the_bearer() {
     ])
     .unwrap();
     assert_eq!(ok.token_file.as_deref(), Some(Path::new("/t")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// SEAM-20 §3.26 (S0.2): exit 3 is "Not authenticated". DENY: a `--token-file` that does not exist is no session, so
+/// the verb exits 3, naming the file and `nv-stxctl login`, before any connection (nothing listens on port 1).
+/// ALLOW (the usage exit stays): a file that exists but breaks the token rules (a wider mode, a symlink, another
+/// owner) exits 2, never 3; a good file passes `load_bearer` unchanged.
+#[test]
+fn a_missing_token_file_exits_unauthenticated_and_a_refused_one_stays_usage() {
+    use std::os::unix::fs::MetadataExt;
+    let d = tmp("tokexit");
+    std::fs::create_dir_all(&d).unwrap();
+    let (_cfg, ca) = card(&d);
+
+    // DENY: absent
+    let absent = d.join("absent.token");
+    let mut r = remote(1, ca.clone());
+    r.token_file = Some(absent.clone());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(code, 3, "{err_s}");
+    assert!(err_s.contains(&absent.display().to_string()), "{err_s}");
+    assert!(
+        err_s.contains("no session") && err_s.contains("nv-stxctl login"),
+        "{err_s}"
+    );
+    assert!(out.is_empty());
+
+    // ALLOW: an existing file refused by the token rules keeps exit 2
+    let good = token_file(&d, "good", "nvx1a_secretvalue\n", 0o600);
+    let link = d.join("link");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    for bad in [token_file(&d, "wide", "nvx1a_secretvalue\n", 0o644), link] {
+        let mut r = remote(1, ca.clone());
+        r.token_file = Some(bad.clone());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&r, &mut out, &mut err), EXIT_USAGE, "{bad:?}");
+        assert!(!String::from_utf8_lossy(&err).contains("secretvalue"));
+    }
+    let me = std::fs::metadata(&good).unwrap().uid();
+    let other = move |m: &std::fs::Metadata| m.uid() == me.wrapping_add(1);
+    let mut r = remote(1, ca.clone());
+    r.token_file = Some(good.clone());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(run_with(&r, &other, &mut out, &mut err), EXIT_USAGE);
+    assert_eq!(load_bearer(&good, &other).unwrap_err().0, EXIT_USAGE);
+    assert_eq!(load_bearer(&absent, &process_owns).unwrap_err().0, 3);
+    assert_eq!(
+        load_bearer(&good, &process_owns).unwrap(),
+        "nvx1a_secretvalue"
+    );
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -685,7 +736,9 @@ fn operation_of(request: &str) -> &'static str {
     let line = request.lines().next().unwrap();
     let mut it = line.split(' ');
     let (method, target) = (it.next().unwrap(), it.next().unwrap());
-    nv_stx_mgmt_api::route::resolve(method, target)
+    // the router matches the path without its query, as the agent does
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    nv_stx_mgmt_api::route::resolve(method, path)
         .unwrap_or_else(|| panic!("{line}: no registry row"))
         .0
         .operation
@@ -733,6 +786,14 @@ fn cli_calls_resolve_to_their_operations() {
         ("plugins uploads show", client.session(PU).unwrap()),
         ("plugins uploads delete", client.delete(PU).unwrap()),
         ("plugins install", client.install_head(key, 2).unwrap()),
+        (
+            "service-upgrades plan",
+            client.service_upgrade_plan_head(key, 2).unwrap(),
+        ),
+        (
+            "service-upgrades start",
+            client.service_upgrade_start(OP, key).unwrap(),
+        ),
         (
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
@@ -797,13 +858,62 @@ fn cli_calls_resolve_to_their_operations() {
                 cursor: None,
             }),
         ),
+        // G1-R2: node reservations show without --node reads readiness first, then the item
+        (
+            "node reservations show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node reservations show",
+            get(Command::NodeReservations(Some(ND.to_owned()))),
+        ),
+        // G2-R1: node inventory show without --node reads readiness first, then the item
+        (
+            "node inventory show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node inventory show",
+            get(Command::NodeInventory(Some(ND.to_owned()))),
+        ),
+        // G2-R4: the bundle's POST, the head run_with sends
+        (
+            "system support-bundle create",
+            client.support_bundle_head().unwrap(),
+        ),
+        (
+            "system logs list",
+            get(Command::SystemLogsList {
+                page_size: None,
+                cursor: None,
+                min_level: None,
+            }),
+        ),
+        // G1-R6: the watch builds its own head (Last-Event-ID), the same one events_watch sends
+        (
+            "events watch",
+            events_request("h:1", None, "t", Some("7")).unwrap(),
+        ),
         ("system health show", get(Command::SystemHealthShow)),
         ("system metrics", get(Command::SystemMetrics)),
         (
             "system observability validate",
             client.observability_validate_head(2).unwrap(),
         ),
+        (
+            "system observability apply",
+            client.observability_apply_head(Some(1), key, 2).unwrap(),
+        ),
+        ("system observability show", get(Command::ObservabilityShow)),
+        (
+            "system observability alerts",
+            get(Command::ObservabilityAlerts),
+        ),
         ("config show", get(Command::ConfigShow)),
+        (
+            "config export",
+            nv_stx_mgmt_api::config::export_request("h:1", None, "t").unwrap(),
+        ),
         ("accounts list", get(Command::AccountsList)),
         (
             "accounts create",
@@ -819,6 +929,7 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
+        ("index list", get(index_list_command())),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -1284,6 +1395,175 @@ fn plugins_install_sends_the_v1_body_under_its_key() {
     }
 }
 
+/// Runs `command` once against a double answering `answer`: (exit code, stdout, stderr, the request bytes).
+fn run_once(tag: &str, command: Command, answer: (u16, String)) -> (u8, String, String, Vec<u8>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let (port, rx) = serve_trust(cfg, vec![Some(answer)]);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = command;
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+        req,
+    )
+}
+
+/// `service-upgrades plan` (S2.2 task 7b). The verb parses with and without `--idempotency-key`; a malformed digest,
+/// an invalid key and `--instance` on it are usage errors. It sends `POST /v1/system/service-upgrades` with the session
+/// token, the key given (or a generated `ik_…` one), the JSON Content-Type and exactly the native-dependency body, which
+/// the server's own strict `ServiceUpgradePlanRequest` reads. The 201 exits 0 with the body on stdout.
+#[test]
+fn service_upgrades_plan_sends_the_native_dependency_body_under_its_key() {
+    use nv_stx_mgmt_api::service_upgrade::ServiceUpgradePlanRequest;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let plan = |key: Option<&str>| Command::ServiceUpgradePlan {
+        artifact: INSTALL_DIGEST.to_owned(),
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(
+        parse(&["service-upgrades", "plan", INSTALL_DIGEST]),
+        Ok(plan(None))
+    );
+    assert_eq!(
+        parse(&[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--idempotency-key",
+            "ik_service_key_000001"
+        ]),
+        Ok(plan(Some("ik_service_key_000001")))
+    );
+    for bad in [
+        &["service-upgrades", "plan", "sha256:XYZ"][..],
+        &[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--idempotency-key",
+            "short",
+        ],
+        &[
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--instance",
+            "cp-023",
+        ],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let planned = r#"{"upgrade_id":"op_x","state":"planned"}"#;
+    for (key, tag) in [(Some("ik_service_key_000001"), "su-key"), (None, "su-gen")] {
+        let (code, out, err, req) = run_once(tag, plan(key), (201, planned.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/service-upgrades HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert_eq!(operation_of(&text), "system.service_upgrades.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "artifact_kind": "native-dependency",
+                "staged_artifact_digest": INSTALL_DIGEST,
+            })
+        );
+        let parsed: ServiceUpgradePlanRequest = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            parsed.artifact_kind,
+            nv_stx_types::ArtifactKind::NativeDependency
+        );
+        assert_eq!((code, out.as_str()), (0, planned), "{err}");
+        assert!(key_lines(&err).is_empty(), "{err}");
+    }
+}
+
+/// `service-upgrades start` (S2.2 task 7b). The verb parses with and without `--idempotency-key`; a malformed upgrade
+/// ID is a usage error. It sends `POST /v1/system/service-upgrades/{upgrade_id}/start` with the session token, the key
+/// and no body. The 202 exits 0 with the body on stdout; a refusal exits non-zero and ends with the key line naming the
+/// replay.
+#[test]
+fn service_upgrades_start_sends_no_body_under_its_key() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let start = |key: Option<&str>| Command::ServiceUpgradeStart {
+        upgrade_id: OP.to_owned(),
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(parse(&["service-upgrades", "start", OP]), Ok(start(None)));
+    assert_eq!(
+        parse(&[
+            "service-upgrades",
+            "start",
+            OP,
+            "--idempotency-key",
+            "ik_service_key_000002"
+        ]),
+        Ok(start(Some("ik_service_key_000002")))
+    );
+    assert!(parse(&["service-upgrades", "start", "op_X/../x"]).is_err());
+    let started = r#"{"upgrade_id":"op_x","state":"installing"}"#;
+    let refused = r#"{"type":"about:blank","title":"t","status":409,"detail_code":"ERR_FAILED_PREREQUISITE"}"#;
+    for (key, answer, tag) in [
+        (Some("ik_service_key_000002"), (202, started), "su-start"),
+        (None, (409, refused), "su-start-409"),
+    ] {
+        let (code, out, err, req) = run_once(tag, start(key), (answer.0, answer.1.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with(&format!(
+                "POST /v1/system/service-upgrades/{OP}/start HTTP/1.1\r\n"
+            )),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-length: 0"));
+        assert!(body.is_empty(), "{body}");
+        assert_eq!(operation_of(&text), "system.service_upgrades.start");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        if answer.0 == 202 {
+            assert_eq!((code, out.as_str()), (0, started), "{err}");
+            assert!(key_lines(&err).is_empty(), "{err}");
+        } else {
+            assert_ne!(code, 0);
+            assert_eq!(
+                key_lines(&err),
+                [format!(
+                    "idempotency key: {sent} (replay: nv-stxctl ... service-upgrades start {OP} --idempotency-key {sent})"
+                )
+                .as_str()]
+            );
+        }
+    }
+}
+
 /// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
 /// hands the request bytes over, then answers `(status, body)`, or with `None` drops the connection without a byte of
 /// answer.
@@ -1335,6 +1615,122 @@ fn serve_trust(
         }
     });
     (port, rx)
+}
+
+/// One run of the account verb `command` against [`serve_trust`] answering `answer`: exit, stderr and the requests.
+fn run_account(
+    command: Command,
+    answer: Option<(u16, String)>,
+    tag: &str,
+) -> (u8, String, Vec<Vec<u8>>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let (port, rx) = serve_trust(cfg, vec![answer]);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = match command {
+        Command::AccountCreate {
+            login, roles, key, ..
+        } => Command::AccountCreate {
+            login,
+            roles,
+            password_file: token_file(&d, "pw", "correct horse battery staple\n", 0o600),
+            key,
+        },
+        c => c,
+    };
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let mut requests = Vec::new();
+    while let Ok(q) = rx.recv_timeout(Duration::from_millis(500)) {
+        requests.push(q);
+    }
+    let _ = std::fs::remove_dir_all(d);
+    (code, String::from_utf8(err).unwrap(), requests)
+}
+
+fn account_create(key: Option<&str>) -> Command {
+    Command::AccountCreate {
+        login: "ro".to_owned(),
+        roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
+        password_file: PathBuf::new(),
+        key: key.map(str::to_owned),
+    }
+}
+
+/// ALLOW (WP-D1-14 task 3): `accounts disable` without `--idempotency-key` sends a generated key that passes the
+/// validator, and a 2xx exits 0 with no key line on stderr.
+#[test]
+fn accounts_disable_sends_a_generated_key_and_a_2xx_prints_no_key_line() {
+    let cmd = Command::AccountDisable {
+        principal: "pr_00000000000000000000000017".to_owned(),
+        key: None,
+    };
+    let (code, err, reqs) = run_account(cmd, Some((200, "{}".to_owned())), "acctgen");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert!(generated_shape(&k), "{k}");
+    assert!(key_lines(&err).is_empty(), "{err}");
+}
+
+/// The caller's `--idempotency-key` is sent unchanged (never replaced by a generated one).
+#[test]
+fn accounts_create_sends_the_callers_key() {
+    let key = "ik_accounts000000000000001";
+    let (code, err, reqs) = run_account(
+        account_create(Some(key)),
+        Some((201, "{}".to_owned())),
+        "acctown",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(idempotency_key_of(&reqs[0]).as_deref(), Some(key));
+}
+
+/// DENY (SEAM-20 §3.26): a refused `accounts create` with a generated key exits non-zero and ends with the key it
+/// sent and the command that replays it; the line never echoes the password or the password file's path.
+#[test]
+fn a_refused_accounts_create_names_its_generated_key_and_replay() {
+    let problem = r#"{"type":"about:blank","title":"x","status":500,"code":"MGT_INTERNAL"}"#;
+    let (code, err, reqs) = run_account(
+        account_create(None),
+        Some((500, problem.to_owned())),
+        "acctfail",
+    );
+    assert_ne!(code, 0, "{err}");
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert!(generated_shape(&k), "{k}");
+    assert_eq!(
+        key_lines(&err),
+        [format!(
+            "idempotency key: {k} (replay: nv-stxctl ... accounts create --login ro --roles node.read-only,node.operator \
+             --password-file <same file> --idempotency-key {k})"
+        )
+        .as_str()]
+    );
+    assert!(
+        !err.contains("correct horse") && !err.contains("/pw"),
+        "{err}"
+    );
+}
+
+/// DENY (SEAM-20 INV-ERR-14): a lost answer to `accounts disable` is never success and names the key that replays it.
+#[test]
+fn a_lost_accounts_disable_answer_names_the_key_that_replays_it() {
+    let pr = "pr_00000000000000000000000017";
+    let cmd = Command::AccountDisable {
+        principal: pr.to_owned(),
+        key: None,
+    };
+    let (code, err, reqs) = run_account(cmd, None, "acctlost");
+    assert_ne!(code, 0, "{err}");
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert_eq!(
+        key_lines(&err),
+        [format!("idempotency key: {k} (replay: nv-stxctl ... accounts disable {pr} --idempotency-key {k})").as_str()]
+    );
 }
 
 /// One `trust update --if-match 7` run with `key` against [`serve_trust`]: exit, stdout, stderr and the request's
@@ -2254,6 +2650,52 @@ fn config_show_runs_against_the_double() {
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
         "config-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+const EXPORT: &str = r#"{"node_id":"nd_0000000000000000000000000r","authority_scope":"node","generation":"0","document":null}"#;
+
+/// `config export` parses with no option and runs end to end against the serving double: one
+/// `POST /v1/system/config/export` and no GET; the table prints the JSON body and a newline, `--output json` the body
+/// byte-equal, and a 401 prints the raw problem and exits 3.
+#[test]
+fn config_export_runs_against_the_double() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["config", "export"]), Ok(Command::ConfigExport));
+    assert!(parse(&["config", "export", "x"]).is_err());
+    assert!(parse(&["config", "export", "--page-size", "1"]).is_err());
+    assert_eq!(get_target(&Command::ConfigExport), None, "not a GET");
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigExport,
+        Output::Table,
+        vec![(200, EXPORT.to_owned())],
+        "export-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["POST /v1/system/config/export HTTP/1.1".to_owned()]
+    );
+    assert_eq!(out, format!("{EXPORT}\n").into_bytes());
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigExport,
+        Output::Json,
+        vec![(200, EXPORT.to_owned())],
+        "export-json",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert_eq!(out, EXPORT.as_bytes(), "json is the body unchanged");
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigExport,
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "export-401",
     );
     assert_eq!((code, lines.len()), (3, 1));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
@@ -3572,6 +4014,9 @@ fn the_search_verb_parses_and_renders_its_table() {
             page_size: Some(5),
             cursor: Some("ab01".to_owned()),
             content_type: None,
+            want_count: false,
+            facets: vec![],
+            size: None,
         }))
     );
     // S4.2 (d): --content-type rides in the body
@@ -3585,8 +4030,70 @@ fn the_search_verb_parses_and_renders_its_table() {
             page_size: None,
             cursor: None,
             content_type: Some("text/plain".to_owned()),
+            want_count: false,
+            facets: vec![],
+            size: None,
         }))
     );
+    // S4.2 f: --count and a repeatable --facet ride in the same body
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--count", "--facet", "content_type", "--facet", "size"]
+            ]
+            .concat()
+        ),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: true,
+            facets: vec!["content_type".to_owned(), "size".to_owned()],
+            size: None,
+        }))
+    );
+    // S4.2 h: --size-min / --size-max ride in the body as the `size` filter, each bound alone or both
+    let sized = |min: Option<&str>, max: Option<&str>| {
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: false,
+            facets: vec![],
+            size: Some(nv_stx_mgmt_api::search::SizeFilter {
+                min: min.map(str::to_owned),
+                max: max.map(str::to_owned),
+            }),
+        }))
+    };
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--size-min", "1048576", "--size-max", "67108864"]
+            ]
+            .concat()
+        ),
+        sized(Some("1048576"), Some("67108864"))
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-min", "0"]].concat()),
+        sized(Some("0"), None)
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-max", "18446744073709551615"]].concat()),
+        sized(None, Some("18446744073709551615"))
+    );
+    assert!(USAGE.contains("[--size-min <bytes>] [--size-max <bytes>]"));
     assert!(
         USAGE.contains("search --tenant <tenant_id> --namespace <namespace_id> --bucket <name>")
     );
@@ -3596,6 +4103,17 @@ fn the_search_verb_parses_and_renders_its_table() {
         &["trust", "show", "--bucket", "photos"],
         &["health", "show", "--prefix", "a"],
         &["trust", "show", "--content-type", "text/plain"],
+        &["health", "show", "--count"],
+        &["config", "show", "--facet", "content_type"],
+        &[&base[..], &["--count", "--count"]].concat(),
+        &[&base[..], &["--facet"]].concat(),
+        &[&base[..], &["--size-min", "01"]].concat(),
+        &[&base[..], &["--size-max", "-1"]].concat(),
+        &[&base[..], &["--size-max", "18446744073709551616"]].concat(),
+        &[&base[..], &["--size-min", "1", "--size-min", "2"]].concat(),
+        &[&base[..], &["--size-max"]].concat(),
+        &["health", "show", "--size-min", "1"],
+        &["config", "show", "--size-max", "1"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
@@ -3605,6 +4123,12 @@ fn the_search_verb_parses_and_renders_its_table() {
         "KEY  SIZE  ETAG  LAST-MODIFIED-MS\na/1  4000  \"e1\"  5\n"
     );
     assert!(search_table(b"{}").is_none());
+    let counted = br#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":false},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":2},{"value":"text/plain","count":1}],"exact":true}]}"#;
+    assert_eq!(
+        search_table(counted).unwrap(),
+        "KEY  SIZE  ETAG  LAST-MODIFIED-MS\nCOUNT 3 (at least: the search budget ended early)\nFACET content_type\n\
+         VALUE       COUNT\nimage/jpeg  2\ntext/plain  1\n"
+    );
 }
 
 /// A canonical principal ID.
@@ -3638,20 +4162,46 @@ fn the_accounts_verbs() {
             login: "ro".to_owned(),
             roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
             password_file: PathBuf::from("/p"),
-            key: key.to_owned(),
+            key: Some(key.to_owned()),
         })
     );
     assert_eq!(
         parse(&["accounts", "disable", PR, "--idempotency-key", key]),
         Ok(Command::AccountDisable {
             principal: PR.to_owned(),
-            key: key.to_owned()
+            key: Some(key.to_owned())
+        })
+    );
+    // WP-D1-14 task 3: without --idempotency-key the key is generated when the request is built
+    assert_eq!(
+        parse(&["accounts", "disable", PR]),
+        Ok(Command::AccountDisable {
+            principal: PR.to_owned(),
+            key: None
+        })
+    );
+    assert_eq!(
+        parse(&[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only",
+            "--password-file",
+            "/p"
+        ]),
+        Ok(Command::AccountCreate {
+            login: "ro".to_owned(),
+            roles: vec!["node.read-only".to_owned()],
+            password_file: PathBuf::from("/p"),
+            key: None,
         })
     );
     for u in [
         "accounts list",
-        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>",
-        "accounts disable <principal_id> --idempotency-key <key>",
+        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]",
+        "accounts disable <principal_id> [--idempotency-key <key>]",
     ] {
         assert!(USAGE.contains(u), "{u}");
     }
@@ -3690,7 +4240,7 @@ fn the_accounts_verbs() {
             "--idempotency-key",
             "short",
         ],
-        &["accounts", "disable", PR],
+        &["accounts", "disable", PR, "--idempotency-key", "short"],
         &["accounts", "disable", "pr_x", "--idempotency-key", key],
         &["accounts", "disable", "/../x", "--idempotency-key", key],
         &["accounts", "list", "--login", "ro"],
@@ -3873,6 +4423,690 @@ fn the_me_show_verb() {
     for bad in [extra.as_str(), r#"{"node_id":"nd_x"}"#, "not json"] {
         assert_eq!(me_table(bad.as_bytes()), None, "{bad}");
     }
+}
+
+fn tenant_text() -> String {
+    TenantId::from_bytes([0x11; 16]).unwrap().to_text()
+}
+
+fn namespace_text() -> String {
+    NamespaceId::from_bytes([0x22; 16]).unwrap().to_text()
+}
+
+fn bucket_id_text() -> String {
+    BucketId::from_bytes([0x42; 16]).unwrap().to_text()
+}
+
+fn index_list_command() -> Command {
+    Command::IndexList {
+        tenant: tenant_text(),
+        namespace: namespace_text(),
+        bucket_id: bucket_id_text(),
+    }
+}
+
+/// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, and the answer renders as
+/// FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows (`-` for no watermark). DENY: a missing option, a value
+/// that is no ID of its kind (it would reach the target), a bucket name for `--bucket-id`, `--bucket` (search's) and
+/// `--prefix` on this verb, and `--bucket-id` on `search` are usage errors; the concealed 404 exits non-zero with the
+/// problem.
+#[test]
+fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let base = [
+        "index",
+        "list",
+        "--tenant",
+        tn,
+        "--namespace",
+        ns,
+        "--bucket-id",
+        bk,
+    ];
+    assert_eq!(parse(&base), Ok(index_list_command()));
+    assert!(USAGE.contains(
+        "index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>"
+    ));
+    let other_tenant = format!("{tn}&namespace_id={ns}");
+    let other_bucket = format!("{bk}/../{bk}");
+    let index_list = |t: &'static str, v: &str| -> Vec<String> {
+        let mut words: Vec<String> = base.iter().map(|w| (*w).to_owned()).collect();
+        let at = words.iter().position(|w| w == t).unwrap() + 1;
+        v.clone_into(&mut words[at]);
+        words
+    };
+    let swapped = [
+        index_list("--tenant", "tn_x"),
+        index_list("--tenant", &other_tenant),
+        index_list("--namespace", bk),
+        index_list("--bucket-id", "photos"),
+        index_list("--bucket-id", ns),
+        index_list("--bucket-id", &other_bucket),
+    ];
+    for bad in &swapped {
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+    for bad in [
+        &base[..6],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+        ],
+        &[&base[..], &["--bucket", "photos"]].concat(),
+        &[&base[..], &["--prefix", "a/"]].concat(),
+        &[&base[..], &["--page-size", "5"]].concat(),
+        &[
+            "search",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+            "--bucket-id",
+            bk,
+        ],
+        &["trust", "show", "--bucket-id", bk],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let body = r#"{"indexes":[{"field":"content_type","state":"ready","definition_generation":"2","required":false,"watermark":{"snapshot_ts":"77","frontier":["5","0"]}},{"field":"size","state":"building","definition_generation":"1","required":false,"watermark":null}]}"#;
+    let table = "FIELD         STATE     GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n\
+                 content_type  ready     2           false     77            5,0\n\
+                 size          building  1           false     -             -\n";
+    assert_eq!(index_table(body.as_bytes()).unwrap(), table);
+    assert!(index_table(b"{}").is_none());
+    // the round trip: one GET of the documented target, the table on stdout
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, body.to_owned())],
+        "index-list",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!(
+            "GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1"
+        )]
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), table);
+    // DENY: the broker's concealed refusal is a 404 problem, never an empty table
+    let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
+    let (code, out, _) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(404, problem.to_owned())],
+        "index-list-404",
+    );
+    assert_ne!(code, 0);
+    assert!(!String::from_utf8(out).unwrap().contains("FIELD"));
+}
+
+/// `index list`'s other answers. ALLOW: an empty list (no definition: the index is disabled for the namespace) is the
+/// header alone and exit 0; `failed` and `dropping` render by name; `--output json` parses on this verb and prints the
+/// body unchanged, with no table. DENY: the concealed 404 prints its problem document as is, never a table, and exits
+/// 5 (`not_found`), whatever `--output` says.
+#[test]
+fn the_index_list_verb_renders_an_empty_list_every_state_json_and_its_problem() {
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let mut argv = vec!["--endpoint", "https://h:1", "--ca-file", "/c"];
+    argv.extend(["--output", "json", "index", "list", "--tenant", &tn]);
+    argv.extend(["--namespace", &ns, "--bucket-id", &bk]);
+    let r = parse_argv(&argv).unwrap();
+    assert_eq!((r.command, r.output), (index_list_command(), Output::Json));
+    let header = "FIELD  STATE  GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n";
+    let empty = r#"{"indexes":[]}"#;
+    assert_eq!(index_table(empty.as_bytes()).unwrap(), header);
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, empty.to_owned())],
+        "index-list-empty",
+    );
+    let target =
+        format!("GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1");
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(String::from_utf8(out).unwrap(), header);
+    let states = r#"{"indexes":[{"field":"content_type","state":"failed","definition_generation":"3","required":true,"watermark":null},{"field":"size","state":"dropping","definition_generation":"18446744073709551615","required":false,"watermark":{"snapshot_ts":"9","frontier":["1"]}}]}"#;
+    assert_eq!(
+        index_table(states.as_bytes()).unwrap(),
+        "FIELD         STATE     GENERATION            REQUIRED  WATERMARK-TS  FRONTIER\n\
+         content_type  failed    3                     true      -             -\n\
+         size          dropping  18446744073709551615  false     9             1\n"
+    );
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Json,
+        vec![(200, states.to_owned())],
+        "index-list-json",
+    );
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(out, states.as_bytes(), "json is the body unchanged");
+    // DENY: the problem document, as search's, whatever --output says (a concealed not_found carries no detail_code:
+    // schemas/errors/fixtures/err/problem/invalid-concealed-detail-code.json)
+    let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+    for (output, tag) in [
+        (Output::Table, "index-list-404-t"),
+        (Output::Json, "index-list-404-j"),
+    ] {
+        let (code, out, lines, err) = run_seq_err(
+            index_list_command(),
+            output,
+            vec![(404, problem.to_owned())],
+            tag,
+        );
+        assert_eq!(lines, vec![target.clone()]);
+        // not_found with effect none exits 5 (the CLI exit table, nv_stx_errors::map::cli)
+        assert_eq!(code, 5, "{tag}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(problem), "{out}");
+        assert!(!out.contains("FIELD"), "{out}");
+        assert!(err.contains("HTTP 404"), "{err}");
+    }
+}
+
+/// A node reservations view v1 body (G1-R2).
+const RESV: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","staging":{"budget_bytes":"2147483648","reserved_bytes":"12","sessions":2}}"#;
+
+/// `node reservations show [--node <node_id>]` (G1-R2). ALLOW: it parses with and without `--node`; without it the run
+/// sends readiness, then the item under readiness's `node_id`, and prints NODE, BUDGET, RESERVED and SESSIONS with the
+/// exact integers; `--output json` prints the body unchanged. DENY: a bad `--node`, an extra word or another verb's
+/// option is a usage error; a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_reservations_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "reservations", "show"]),
+        Ok(Command::NodeReservations(None))
+    );
+    assert_eq!(
+        parse(&["node", "reservations", "show", "--node", ND]),
+        Ok(Command::NodeReservations(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "reservations", "show", "--node", "x"][..],
+        &["node", "reservations", "show", ND],
+        &["node", "reservations"],
+        &["node", "reservations", "show", "--page-size", "1"],
+        &["node", "reservations", "show", "--min-level", "warn"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node reservations show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeReservations(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/reservations"))
+    );
+    assert_eq!(get_target(&Command::NodeReservations(None)), None);
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = reservations_table(RESV.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("BUDGET", "2147483648"),
+            row("RESERVED", "12"),
+            row("SESSIONS", "2"),
+        ]
+    );
+    assert_eq!(reservations_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/reservations HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeReservations(None),
+        Output::Table,
+        vec![(200, ready), (200, RESV.to_owned())],
+        "resv-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeReservations(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, RESV.to_owned())],
+        "resv-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, RESV.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeReservations(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "resv-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A log list body (G1-R5): two records as the agent's sink writes them, one with a newline and an escape in its
+/// message.
+const LOGS: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","items":[{"schema":"nvstx.log.v1","ts":"2026-11-10T01:00:00.000000001Z","sev":"WARN","svc":"agent","msg":"journal share low"},{"schema":"nvstx.log.v1","ts":"2026-11-10T01:00:01.000000001Z","sev":"ERROR","svc":"agent","msg":"line\nforged \u001b[2J"}],"next_cursor":"01ab","skipped":1}"#;
+
+/// `system logs list` (G1-R4, G1-R5). ALLOW: the query words parse into `page_size`, `cursor` and `min_level` in that
+/// order; the table is TIME SEV SVC MESSAGE with control characters shown as `?` (a record cannot add a row); the
+/// cursor and the skipped count go to stderr, never stdout; `--output json` is the body unchanged. DENY: a level
+/// outside error|warn|info, a query-shaping value, `--min-level` on another verb, and `--page-size` on `events watch`
+/// are usage errors.
+#[test]
+fn the_logs_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let list = |p: Option<&str>, c: Option<&str>, l: Option<MinLevel>| Command::SystemLogsList {
+        page_size: p.map(str::to_owned),
+        cursor: c.map(str::to_owned),
+        min_level: l,
+    };
+    assert_eq!(
+        parse(&["system", "logs", "list"]),
+        Ok(list(None, None, None))
+    );
+    assert_eq!(
+        parse(&[
+            "system",
+            "logs",
+            "list",
+            "--min-level",
+            "error",
+            "--cursor",
+            "01ab",
+            "--page-size",
+            "2"
+        ]),
+        Ok(list(Some("2"), Some("01ab"), Some(MinLevel::Error)))
+    );
+    for bad in [
+        &["system", "logs", "list", "--min-level", "debug"][..],
+        &["system", "logs", "list", "--min-level", "WARN"],
+        &["system", "logs", "list", "--page-size", "2&x=1"],
+        &["system", "logs", "list", "--cursor", "a&kind=x"],
+        &["system", "logs", "list", "extra"],
+        &["system", "audit", "list", "--min-level", "warn"],
+        &["events", "watch", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains(
+        "system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]"
+    ));
+    assert_eq!(
+        get_target(&list(None, None, None)),
+        Some("/v1/system/logs".to_owned())
+    );
+    assert_eq!(
+        get_target(&list(Some("0"), Some("01ab"), Some(MinLevel::Info))),
+        Some("/v1/system/logs?page_size=0&cursor=01ab&min_level=info".to_owned()),
+        "the server, not the CLI, refuses a page size outside 1..=500"
+    );
+    let t = logs_table(LOGS.as_bytes()).unwrap();
+    assert_eq!(
+        t,
+        "TIME                            SEV    SVC    MESSAGE\n\
+         2026-11-10T01:00:00.000000001Z  WARN   agent  journal share low\n\
+         2026-11-10T01:00:01.000000001Z  ERROR  agent  line?forged ?[2J\n"
+    );
+    assert_eq!(logs_table(br#"{"x":1}"#), None);
+
+    let cmd = || list(Some("2"), None, Some(MinLevel::Warn));
+    let (code, out, lines, err) =
+        run_seq_err(cmd(), Output::Table, vec![(200, LOGS.to_owned())], "logs-t");
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/system/logs?page_size=2&min_level=warn HTTP/1.1".to_owned()]
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), t);
+    assert!(err.contains("next cursor: 01ab\n"), "{err}");
+    assert!(err.contains("skipped: 1 unreadable line(s)\n"), "{err}");
+    let (code, out, _, err) =
+        run_seq_err(cmd(), Output::Json, vec![(200, LOGS.to_owned())], "logs-j");
+    assert_eq!(code, 0);
+    assert_eq!(out, LOGS.as_bytes(), "json is the body unchanged");
+    assert!(err.contains("next cursor: 01ab\n"), "{err}");
+    let (code, out, _, err) = run_seq_err(
+        cmd(),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "logs-401",
+    );
+    assert_eq!(code, 3);
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+    assert!(!err.contains("next cursor"), "{err}");
+}
+
+/// An event stream body: an audit event, a heartbeat, a reset, and an event whose data carries an escape sequence.
+const SSE: &str = "id: 7\nevent: audit\ndata: {\"position\":\"7\"}\n\n: hb\n\nevent: reset\ndata: {}\n\nid: 9\nevent: audit\ndata: x\u{1b}[2Jy\n\n";
+
+/// `events watch` (G1-R6, G1-R7). ALLOW: it parses (`--max-seconds` defaults to 300); against the double it sends
+/// `GET /v1/events` with the session and prints one line per event, heartbeats dropped and control characters shown as
+/// `?`, exiting 0 when the node ends the stream; with `--last-event-id` the head carries `Last-Event-ID`, and against a
+/// node that keeps the stream open it stops at `--max-seconds` and exits 0. DENY: a non-decimal or oversized ID, a
+/// `--max-seconds` outside 1..=300, the options on another verb, a 401 (the raw problem, exit 3, no event lines).
+#[test]
+fn the_events_watch_verb_parses_prints_and_stops() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let watch = |l: Option<&str>, s: u64| Command::EventsWatch {
+        last_event_id: l.map(str::to_owned),
+        max_seconds: s,
+    };
+    assert_eq!(parse(&["events", "watch"]), Ok(watch(None, 300)));
+    assert_eq!(
+        parse(&[
+            "events",
+            "watch",
+            "--last-event-id",
+            "42",
+            "--max-seconds",
+            "5"
+        ]),
+        Ok(watch(Some("42"), 5))
+    );
+    for bad in [
+        &["events", "watch", "--last-event-id", "4 2"][..],
+        &["events", "watch", "--last-event-id", "-1"],
+        &[
+            "events",
+            "watch",
+            "--last-event-id",
+            "123456789012345678901",
+        ],
+        &["events", "watch", "--max-seconds", "0"],
+        &["events", "watch", "--max-seconds", "301"],
+        &["events", "watch", "--max-seconds", "+5"],
+        &["events", "watch", "extra"],
+        &["system", "audit", "list", "--last-event-id", "1"],
+        &["health", "show", "--max-seconds", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("events watch [--last-event-id <n>] [--max-seconds <s>]"));
+    assert_eq!(get_target(&watch(None, 300)), None);
+
+    let (code, out, lines) = run_seq(
+        watch(None, 300),
+        Output::Table,
+        vec![(200, SSE.to_owned())],
+        "watch-end",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(lines, vec!["GET /v1/events HTTP/1.1".to_owned()]);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "7 audit {\"position\":\"7\"}\n- reset {}\n9 audit x?[2Jy\n"
+    );
+    let (code, out, _) = run_seq(
+        watch(None, 300),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "watch-401",
+    );
+    assert_eq!(code, 3);
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+
+    // a node that keeps the stream open: the watch ends itself at --max-seconds
+    let d = tmp("watch-open");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if tls.read(&mut b).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(b[0]);
+        }
+        let _ = tx.send(String::from_utf8(head).unwrap());
+        let _ = tls.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+              id: 3\nevent: audit\ndata: {}\n\n",
+        );
+        let _ = tls.flush();
+        std::thread::sleep(Duration::from_secs(4));
+    });
+    let mut r = remote(port, ca);
+    r.command = watch(Some("2"), 1);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let started = Instant::now();
+    let code = run_paced(&r, &process_owns, Pace::REAL, &mut out, &mut err);
+    let took = started.elapsed();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(String::from_utf8(out).unwrap(), "3 audit {}\n");
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(3_000),
+        "{took:?}"
+    );
+    let head = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(head.starts_with("GET /v1/events HTTP/1.1\r\n"), "{head}");
+    assert!(head.contains("\r\nLast-Event-ID: 2\r\n"), "{head}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A node inventory view v1 body (G2-R2), with a control character in the OS name.
+const INV: &str = r#"{"schema":"nv-stx.top.node-inventory-report/1","node_id":"nd_00000000000000000000000001","report_seq":"42","agent_build":"0.1.0+abc","host":{"os":"ubuntu\u001b[2J","kernel":"6.8.0-1030-bluefield","bsp_release":"4.16.0","cpu":"","memory_bytes":"17179869184","machine":"aarch64"},"dpu":{"part_number":"900-9D3B6-00CV-AA0","psid":"MT_0000000884","firmware":"32.50.1002","execution_mode":"dpu","dpu_class":"bf3_dpu","claim":{"class":"runtime_observed","source":"agent_probe:mlxconfig-flint","observed_at":{"boot_id":"00000000000000000000000000000000","monotonic_ns":"0","wall_clock_advisory":null}}},"host_class":null,"nics":[{"name":"p0","kind":"uplink","claim":{"class":"runtime_observed","source":"agent_probe:netlink-links","observed_at":{"boot_id":"00000000000000000000000000000000","monotonic_ns":"0","wall_clock_advisory":null}}}],"content_digest":"sha256:00","later":1}"#;
+
+/// `node inventory show [--node <node_id>]` (G2-R1). ALLOW: it parses with and without `--node`; without it the run
+/// sends readiness, then the item under readiness's `node_id`, and prints the key/value rows with the exact byte count,
+/// an empty CPU as `-`, a null host class as `-` and a control character as `?` (an unknown member is ignored);
+/// `--output json` prints the body unchanged. DENY: a bad `--node`, an extra word or another verb's option is a usage
+/// error; a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_inventory_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "inventory", "show"]),
+        Ok(Command::NodeInventory(None))
+    );
+    assert_eq!(
+        parse(&["node", "inventory", "show", "--node", ND]),
+        Ok(Command::NodeInventory(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "inventory", "show", "--node", "x"][..],
+        &["node", "inventory", "show", ND],
+        &["node", "inventory"],
+        &["node", "inventory", "show", "--output-file", "/tmp/x"],
+        &["node", "inventory", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node inventory show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeInventory(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/inventory"))
+    );
+    assert_eq!(get_target(&Command::NodeInventory(None)), None);
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = inventory_table(INV.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("SCHEMA", "nv-stx.top.node-inventory-report/1"),
+            row("REPORT-SEQ", "42"),
+            row("AGENT-BUILD", "0.1.0+abc"),
+            row("OS", "ubuntu?[2J"),
+            row("KERNEL", "6.8.0-1030-bluefield"),
+            row("BSP", "4.16.0"),
+            row("CPU", "-"),
+            row("MACHINE", "aarch64"),
+            row("MEMORY", "17179869184"),
+            row("DPU", "900-9D3B6-00CV-AA0 bf3_dpu dpu 32.50.1002"),
+            row("HOST-CLASS", "-"),
+            row("NICS", "p0:uplink"),
+            row("DIGEST", "sha256:00"),
+        ]
+    );
+    assert_eq!(inventory_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/inventory HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeInventory(None),
+        Output::Table,
+        vec![(200, ready), (200, INV.to_owned())],
+        "inv-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeInventory(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, INV.to_owned())],
+        "inv-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, INV.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeInventory(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "inv-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// `system support-bundle create [--output-file <path>]` (G2-R4). ALLOW: it parses with and without the file; it
+/// sends `POST /v1/system/support-bundles` with `Content-Length: 0`, the session's token and no Idempotency-Key; the
+/// bundle goes to stdout (byte-equal with `--output json`), or into a new file of mode 0600 holding exactly the body,
+/// with nothing on stdout. DENY: `--output-file` on another verb and an extra word are usage errors; an existing path
+/// (a regular file or a symlink) is refused with exit 2 before anything is sent and is left unchanged; a 403 writes no
+/// file and exits by its kind.
+#[test]
+fn the_support_bundle_verb_writes_stdout_or_a_new_private_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let create = |p: Option<&str>| Command::SupportBundleCreate {
+        output_file: p.map(PathBuf::from),
+    };
+    assert_eq!(
+        parse(&["system", "support-bundle", "create"]),
+        Ok(create(None))
+    );
+    assert_eq!(
+        parse(&[
+            "system",
+            "support-bundle",
+            "create",
+            "--output-file",
+            "/b.json"
+        ]),
+        Ok(create(Some("/b.json")))
+    );
+    for bad in [
+        &["system", "support-bundle", "create", "extra"][..],
+        &["system", "support-bundle"],
+        &["system", "logs", "list", "--output-file", "/b.json"],
+        &["system", "support-bundle", "create", "--node", ND],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("system support-bundle create [--output-file <path>]"));
+    assert_eq!(get_target(&create(None)), None);
+
+    let bundle = r#"{"node_id":"nd_00000000000000000000000001","created_at":"2026-11-10T00:00:00.000Z","manifest":[],"files":{}}"#;
+    let (code, out, lines, _) = run_seq_err(
+        create(None),
+        Output::Json,
+        vec![(200, bundle.to_owned())],
+        "bundle-stdout",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["POST /v1/system/support-bundles HTTP/1.1".to_owned()]
+    );
+    assert_eq!(out, bundle.as_bytes());
+    let head = UploadClient {
+        host_header: "h:1",
+        bearer: Some("t"),
+        user_agent: "u",
+    }
+    .support_bundle_head()
+    .unwrap();
+    assert!(head.contains("\r\nContent-Length: 0\r\n"), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("idempotency-key"),
+        "{head}"
+    );
+
+    let d = tmp("bundle-file");
+    std::fs::create_dir_all(&d).unwrap();
+    let target = d.join("bundle.json");
+    let (code, out, lines, _) = run_seq_err(
+        create(Some(target.to_str().unwrap())),
+        Output::Table,
+        vec![(200, bundle.to_owned())],
+        "bundle-file-run",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert!(out.is_empty(), "the bundle goes to the file only");
+    assert_eq!(std::fs::read(&target).unwrap(), bundle.as_bytes());
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // an existing file, then a symlink: refused before any request, left unchanged
+    let link = d.join("link.json");
+    std::os::unix::fs::symlink(d.join("elsewhere.json"), &link).unwrap();
+    for existing in [&target, &link] {
+        let (code, out, lines, err) = run_seq_err(
+            create(Some(existing.to_str().unwrap())),
+            Output::Table,
+            vec![(200, bundle.to_owned())],
+            "bundle-exists",
+        );
+        assert_eq!(code, 2, "{err}");
+        assert!(lines.is_empty(), "nothing is sent: {lines:?}");
+        assert!(out.is_empty());
+        assert!(err.contains("exists"), "{err}");
+    }
+    assert_eq!(std::fs::read(&target).unwrap(), bundle.as_bytes());
+    assert!(
+        !d.join("elsewhere.json").exists(),
+        "the symlink is never followed"
+    );
+
+    // a refusal writes no file
+    let fresh = d.join("refused.json");
+    let (code, _, lines, _) = run_seq_err(
+        create(Some(fresh.to_str().unwrap())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "bundle-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
+    assert!(!fresh.exists());
+    let _ = std::fs::remove_dir_all(d);
 }
 
 // `plugins import-dir <dir>` (WP-D3-29 task 3, card-direct half)
@@ -4738,6 +5972,241 @@ qualified sink with durable acknowledgment.\",\"request_id\":\"rq_00000000000000
     )
     .unwrap();
     let (code, out, req) = run_once(200, answer, Output::Table, &big);
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// S4.22 S6: `system observability alerts`.
+/// - Parse ALLOW: no option. DENY: any option or stray word.
+/// - Run ALLOW: a bodiless GET of the alerts path whose 2xx body is printed byte for byte. DENY: a 403 exits non-zero.
+#[test]
+fn the_observability_alerts_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["system", "observability", "alerts"]),
+        Ok(Command::ObservabilityAlerts)
+    );
+    assert!(USAGE.contains("system observability alerts"));
+    for bad in [
+        &["system", "observability", "alerts", "--file", "/s.json"][..],
+        &["system", "observability", "alerts", "--if-match", "1"],
+        &["system", "observability", "alerts", "x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("obsalerts");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::ObservabilityAlerts;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, req)
+    };
+    let answer = r#"{"alerts":[{"name":"AuditReserveLow","state":"ok","since":"2026-11-10T20:00:00.000Z","detail":"d"},{"name":"AuditExportLag","state":"not_evaluated","since":null,"detail":"d"},{"name":"TelemetryCoverageIncomplete","state":"not_evaluated","since":null,"detail":"d"}]}"#;
+    let (code, out, req) = run_once(200, answer);
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let req = req.unwrap();
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let (head, body) = (std::str::from_utf8(&req[..at + 4]).unwrap(), &req[at + 4..]);
+    assert!(
+        head.starts_with("GET /v1/system/observability/alerts HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+    let (code, _, req) = run_once(
+        403,
+        r#"{"type":"about:blank","title":"Forbidden","status":403,"code":"permission_denied","detail_code":"AUZ_DENIED"}"#,
+    );
+    assert!(req.is_some());
+    assert_ne!(code, 0);
+}
+
+/// S4.22 S1: `system observability apply` and `show`.
+/// - Parse ALLOW: apply with only --file, with --if-match and a key; show with no option. DENY: no --file, a
+///   non-decimal or signed --if-match, a bad key, a stray word, --retry, and options on `show`.
+/// - Run ALLOW: the PUT carries the file's exact bytes, `Idempotency-Key` (the given one) and `If-Match: "<g>"` only
+///   when given; `show` is a bodiless GET of the config path. DENY: a 412 exits by its problem and names the key to
+///   replay with; an oversized file is refused before anything is sent.
+#[test]
+fn the_observability_apply_and_show_verbs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let apply = ["system", "observability", "apply"];
+    let key = "abcdefghijklmnop";
+    assert_eq!(
+        parse(&[&apply[..], &["--file", "/s.json"]].concat()),
+        Ok(Command::ObservabilityApply {
+            file: PathBuf::from("/s.json"),
+            if_match: None,
+            key: None,
+        })
+    );
+    assert_eq!(
+        parse(
+            &[
+                &apply[..],
+                &[
+                    "--file",
+                    "/s.json",
+                    "--if-match",
+                    "3",
+                    "--idempotency-key",
+                    key
+                ]
+            ]
+            .concat()
+        ),
+        Ok(Command::ObservabilityApply {
+            file: PathBuf::from("/s.json"),
+            if_match: Some(3),
+            key: Some(key.to_owned()),
+        })
+    );
+    assert_eq!(
+        parse(&["system", "observability", "show"]),
+        Ok(Command::ObservabilityShow)
+    );
+    assert!(USAGE.contains("system observability apply --file <sinks.json>"));
+    assert!(USAGE.contains("system observability show"));
+    for bad in [
+        &apply[..],
+        &[&apply[..], &["--if-match", "3"]].concat(),
+        &[&apply[..], &["--file", "/s.json", "--if-match", "+3"]].concat(),
+        &[&apply[..], &["--file", "/s.json", "--if-match", "x"]].concat(),
+        &[
+            &apply[..],
+            &["--file", "/s.json", "--idempotency-key", "short"],
+        ]
+        .concat(),
+        &[&apply[..], &["--file", "/s.json", "x"]].concat(),
+        &[&apply[..], &["--file", "/s.json", "--retry"]].concat(),
+        &["system", "observability", "show", "--file", "/s.json"],
+        &["system", "observability", "show", "--if-match", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("obsapply");
+    std::fs::create_dir_all(&d).unwrap();
+    let doc = br#"{ "schema":"nv-stx.telemetry-sinks.v1","sinks":[] }"#.to_vec();
+    let file = d.join("sinks.json");
+    std::fs::write(&file, &doc).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str, command: Command| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = command;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, String::from_utf8(err).unwrap(), req)
+    };
+    let split = |req: &[u8]| {
+        let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            std::str::from_utf8(&req[..at + 4]).unwrap().to_owned(),
+            req[at + 4..].to_vec(),
+        )
+    };
+    let answer = r#"{"generation":"1","sinks":[]}"#;
+
+    // ALLOW: the first apply, no If-Match, the given key, the file's exact bytes
+    let (code, out, _, req) = run_once(
+        200,
+        answer,
+        Command::ObservabilityApply {
+            file: file.clone(),
+            if_match: None,
+            key: Some(key.to_owned()),
+        },
+    );
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let (head, body) = split(&req.expect("the request was sent"));
+    assert!(
+        head.starts_with("PUT /v1/system/observability/config HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("\r\nIdempotency-Key: {key}\r\n")),
+        "{head}"
+    );
+    assert!(!head.contains("If-Match"), "{head}");
+    assert_eq!(body, doc, "the file's exact bytes");
+
+    // ALLOW: a replace names the generation; a generated key is sent when none is given
+    let (code, _, _, req) = run_once(
+        200,
+        answer,
+        Command::ObservabilityApply {
+            file: file.clone(),
+            if_match: Some(1),
+            key: None,
+        },
+    );
+    assert_eq!(code, 0);
+    let (head, _) = split(&req.unwrap());
+    assert!(head.contains("\r\nIf-Match: \"1\"\r\n"), "{head}");
+    assert!(head.contains("\r\nIdempotency-Key: "), "{head}");
+
+    // DENY: a stale generation exits by its problem and names the key to replay with
+    let stale = "{\"type\":\"urn:nv-stx:problem:revision_conflict\",\"title\":\"Revision conflict\",\"status\":412,\
+\"code\":\"revision_conflict\",\"detail_code\":\"ERR_REVISION_CONFLICT\",\"detail\":\"Stale.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"refresh\"},\"effect\":\"none\"}";
+    let (code, _, err, req) = run_once(
+        412,
+        stale,
+        Command::ObservabilityApply {
+            file: file.clone(),
+            if_match: Some(1),
+            key: Some(key.to_owned()),
+        },
+    );
+    assert!(req.is_some());
+    assert_ne!(code, 0);
+    assert!(err.contains(&format!("idempotency key: {key}")), "{err}");
+    assert!(err.contains("--if-match 1"), "{err}");
+    assert!(
+        // the file's path is never echoed (the pin line names the CA file, which also sits under `d`)
+        !err.contains(&*file.to_string_lossy()),
+        "{err}"
+    );
+
+    // ALLOW: show is a bodiless GET of the config path
+    let (code, out, _, req) = run_once(200, answer, Command::ObservabilityShow);
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let (head, body) = split(&req.unwrap());
+    assert!(
+        head.starts_with("GET /v1/system/observability/config HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(body.is_empty());
+
+    // DENY (usage): an oversized file is refused before anything is sent
+    let big = d.join("big.json");
+    std::fs::write(
+        &big,
+        vec![b' '; nv_stx_mgmt_api::observability::MAX_CONFIG_BYTES + 1],
+    )
+    .unwrap();
+    let (code, out, _, req) = run_once(
+        200,
+        answer,
+        Command::ObservabilityApply {
+            file: big,
+            if_match: None,
+            key: None,
+        },
+    );
     assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
     let _ = std::fs::remove_dir_all(d);
 }

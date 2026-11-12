@@ -11,6 +11,8 @@
     clippy::arithmetic_side_effects
 )]
 
+// S6.29: the data-file read modes (buffered, dontneed, direct) and write DONTNEED, per pool.
+pub mod data_io;
 pub mod discovery;
 // D36 WP-D0-15 task 6: torn-tail and fdatasync fault points, `failpoints` builds only (development_only).
 #[cfg(feature = "failpoints")]
@@ -21,6 +23,9 @@ pub mod lane;
 pub mod lifecycle;
 pub mod pool_identity;
 pub mod probe;
+// Segment recycling (XO format approval, 10 Nov 2026): a dead segment's file reused by the next segment of its
+// allocation and security domain, so each pool byte is written once per file life.
+pub mod recycle;
 // Option (A), S6.20 E5: the replay floor's I/O, which bounds the start's crash-replay scan (`object-meta` builds only).
 #[cfg(feature = "object-meta")]
 pub mod replay_floor;
