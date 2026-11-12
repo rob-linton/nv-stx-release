@@ -48,9 +48,14 @@ const DOMAIN: &[u8] = b"nv-stx/authn/ref-keypair/v1\0";
 /// provider's challenge (32).
 const MIN_CHALLENGE: usize = DOMAIN.len() + 16 + 32 + 16 + 2 + 32;
 
-/// Whether `m` is shaped as a `ref-keypair` message: the domain tag, at least the fixed fields, an audience length that
-/// matches the rest.
-pub(super) fn is_ref_keypair_message(m: &[u8]) -> bool {
+/// The audience a node's `agent.mgmt` pins into every login it begins (`nv_stx_auth::realm::Audience::NodeMgmt`'s text):
+/// this prefix and the node's `NodeId` text.
+pub(crate) const NODE_AUDIENCE_PREFIX: &str = "nv-stx-mgmt:node:";
+
+/// Whether `m` is a `ref-keypair` message for `audience`: the domain tag, at least the fixed fields, an audience length
+/// that matches the rest, and that audience byte for byte. The client knows the node it pinned, so a signature it makes
+/// answers a login on that node only: a node that relays another node's challenge gets nothing signed (S4.7 review M1).
+pub(super) fn is_ref_keypair_message(m: &[u8], audience: &[u8]) -> bool {
     if m.len() < MIN_CHALLENGE || m.len() > MAX_CHALLENGE || !m.starts_with(DOMAIN) {
         return false;
     }
@@ -58,7 +63,7 @@ pub(super) fn is_ref_keypair_message(m: &[u8]) -> bool {
     let aud = m.get(at..at + 2).map_or(usize::MAX, |b| {
         usize::from(u16::from_be_bytes([b[0], b[1]]))
     });
-    m.len() == MIN_CHALLENGE + aud
+    m.len() == MIN_CHALLENGE + aud && m.get(at + 2..at + 2 + aud) == Some(audience)
 }
 
 /// The usage error for a key given as an argument (per SEAM-17 §3.24.1, INV-MGT-37).
@@ -228,9 +233,12 @@ pub(super) fn path_safe(id: &str) -> bool {
     })
 }
 
-/// `login --subject <s> --key-file <p>`: everything that can be refused is refused before the connection.
+/// `login --subject <s> --key-file <p>`: everything that can be refused is refused before the connection. `audience` is
+/// the pinned node's ([`NODE_AUDIENCE_PREFIX`] and its `NodeId`): a challenge for any other is never signed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_key_login(
     w: &impl Wire,
+    audience: &str,
     subject: &str,
     key_file: &Path,
     owned: &OwnerCheck,
@@ -293,16 +301,16 @@ pub(crate) fn run_key_login(
             return EXIT_INTERNAL;
         }
     };
-    // bounded before decoding, then shaped as a ref-keypair message, or nothing is signed
+    // bounded before decoding, then a ref-keypair message for the pinned node's audience, or nothing is signed
     let message = (challenge.challenge.len() <= 2 * MAX_CHALLENGE)
         .then(|| unhex(&challenge.challenge))
         .flatten()
-        .filter(|m| is_ref_keypair_message(m));
+        .filter(|m| is_ref_keypair_message(m, audience.as_bytes()));
     let Some(message) = message else {
         w.identity(err);
         let _ = writeln!(
             err,
-            "nv-stxctl: HTTP {status}: the challenge is not a ref-keypair message; nothing was signed"
+            "nv-stxctl: HTTP {status}: the challenge is not a ref-keypair message for {audience}; nothing was signed"
         );
         return EXIT_INTERNAL;
     };

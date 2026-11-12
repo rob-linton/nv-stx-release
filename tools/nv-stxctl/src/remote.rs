@@ -2703,8 +2703,10 @@ pub(crate) fn run_paced(
             );
         }
         Command::KeyLogin { subject, key_file } => {
+            // the audience the node pins into the login, from the MK pin (never from the answer)
+            let audience = format!("{}{}", login::NODE_AUDIENCE_PREFIX, pin.node_id.to_text());
             let w = login::NodeWire { r, pin };
-            return login::run_key_login(&w, subject, key_file, owned, out, err);
+            return login::run_key_login(&w, &audience, subject, key_file, owned, out, err);
         }
         Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}
