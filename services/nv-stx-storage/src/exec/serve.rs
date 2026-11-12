@@ -400,6 +400,11 @@ impl DataPath {
         read_scopes(&self.pools, ctx, capability)
     }
 
+    /// S6.29-AIS-L1 option C: [`allocated`] over this node's pools.
+    fn allocated(&self, scope: &NamespaceScope) -> bool {
+        allocated(&self.pools, scope)
+    }
+
     /// S6.27: [`write_scopes`] over this node's pools.
     fn write_scopes(
         &self,
@@ -442,6 +447,21 @@ fn read_scopes(
         .filter_map(|p| store_scope(&p.allocations, ctx, capability, StoreOps::READ))
         .collect();
     ReadScopes::new(scopes, pools.iter().map(|p| p.id).collect())
+}
+
+/// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026): whether any pool of `pools` holds an
+/// allocation of `scope`'s (tenant, namespace), from the in-memory allocation tables only (no metadata read, nothing
+/// reserved, checked or logged). A `Write` reservation it answers `false` is declined `DECLINED_INELIGIBLE`; an
+/// allocation the capacity gate refuses still counts, and its PUT keeps its `Dispatch`-time answer.
+fn allocated(pools: &[PoolData], scope: &NamespaceScope) -> bool {
+    pools.iter().any(|p| {
+        allocation_of(
+            &p.allocations,
+            *scope.tenant.as_bytes(),
+            *scope.namespace.as_bytes(),
+        )
+        .is_some()
+    })
 }
 
 /// S6.27: the kernel WRITE store scope of a request on every pool of `pools` whose allocation of the namespace has a
@@ -5871,7 +5891,13 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         }
         // D37 item 4: no CP-019 view (one TSO and one TiKV read per operation, used only as a liveness check); the
         // reservation's tenancy check is row 1, and the Dispatch's own view runs row 0 before any work
-        match self.session.reserve_credits(env, r, Instant::now()) {
+        // S6.29-AIS-L1 option C: a Write reservation is declined when no open pool holds the namespace (no data path
+        // open yet: unknown, never declined on that)
+        let data = self.host.data.get();
+        match self
+            .session
+            .reserve_credits(env, r, Instant::now(), |s| data.map(|d| d.allocated(s)))
+        {
             Ok(g) => ok_with(proto::response_envelope::Body::CreditGrant(g)),
             Err(refused) => refused.to_response(),
         }
