@@ -723,6 +723,8 @@ pub const RECOVERY_CHALLENGES_PATH: &str = "/v1/recovery/challenges";
 pub const RECOVERY_SESSIONS_PATH: &str = "/v1/recovery/sessions";
 /// The evidence route (slice 2), behind the recovery session.
 pub const RECOVERY_EVIDENCE_PATH: &str = "/v1/recovery/evidence";
+/// The resume route (slice 3), behind the recovery session.
+pub const RECOVERY_RESUME_PATH: &str = "/v1/recovery/resume";
 /// The domain string that starts every signed recovery-login message (nv-stx7's SEAM-14 ruling 3).
 pub const LOGIN_DOMAIN: &[u8] = b"nv-stx/recovery-login/v1";
 /// The length of a challenge nonce.
@@ -1102,6 +1104,21 @@ pub struct RecoveryEvidence {
     pub providers: EvidenceSection<ProvidersEvidence>,
     pub pending_operations: EvidenceSection<PendingOperationsEvidence>,
     pub last_admission: EvidenceSection<AdmissionEvidence>,
+}
+
+/// The 200 of `POST /v1/recovery/resume` (SEAM-17 §3.19 Resume row): the readiness re-evaluated after the resume was
+/// audited, and whether the provider ticker was asked to recompute the run set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryResumed {
+    pub node_id: String,
+    pub resumed_at: crate::meta::Rfc3339Millis,
+    /// `false` when the agent has no provider set or packages store to ask.
+    pub reconcile_requested: bool,
+    /// The installed providers, as [`RecoveryEvidence::providers`] reports them.
+    pub providers: EvidenceSection<ProvidersEvidence>,
+    /// The body `GET /v1/readiness` answers.
+    pub readiness: crate::discovery::Readiness,
 }
 
 #[cfg(test)]

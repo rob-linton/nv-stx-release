@@ -1485,75 +1485,7 @@
               { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
             ]
           },
-          "providers": {
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "available": { "enum": [true], "type": "boolean" },
-                  "value": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "installations": {
-                        "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
-                        "items": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "artifact_digest": { "type": "string" },
-                            "dep_code": {
-                              "description": "the registered code of a failed installation; null otherwise",
-                              "type": ["string", "null"]
-                            },
-                            "generation": { "description": "a decimal string", "type": "string" },
-                            "installation_id": { "type": "string" },
-                            "instance": { "description": "a SEAM-19 HOSTABLE_PROVIDERS instance", "type": "string" },
-                            "state": {
-                              "enum": ["activating", "active", "failed", "removed", "revoked"],
-                              "type": "string"
-                            }
-                          },
-                          "required": [
-                            "installation_id",
-                            "instance",
-                            "artifact_digest",
-                            "generation",
-                            "state",
-                            "dep_code"
-                          ],
-                          "type": "object"
-                        },
-                        "type": "array"
-                      },
-                      "providers": {
-                        "items": {
-                          "additionalProperties": false,
-                          "properties": {
-                            "name": {
-                              "description": "the SEAM-19 §3.2 service name, nv-stx-provider@<instance>",
-                              "type": "string"
-                            },
-                            "release": {
-                              "description": "the artifact digest of the instance's latest installation record; null while it has none",
-                              "type": ["string", "null"]
-                            },
-                            "state": { "enum": ["running", "unavailable", "not_installed"], "type": "string" }
-                          },
-                          "required": ["name", "release", "state"],
-                          "type": "object"
-                        },
-                        "type": "array"
-                      }
-                    },
-                    "required": ["providers", "installations"],
-                    "type": "object"
-                  }
-                },
-                "required": ["available", "value"],
-                "type": "object"
-              },
-              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
-            ]
-          },
+          "providers": { "$ref": "#/components/schemas/RecoveryProvidersSection" },
           "session": {
             "additionalProperties": false,
             "properties": {
@@ -1652,6 +1584,95 @@
           }
         },
         "required": ["generation", "keys"],
+        "type": "object"
+      },
+      "RecoveryProvidersSection": {
+        "description": "The installed providers, as GET /v1/recovery/evidence and POST /v1/recovery/resume report them",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "available": { "enum": [true], "type": "boolean" },
+              "value": {
+                "additionalProperties": false,
+                "properties": {
+                  "installations": {
+                    "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "artifact_digest": { "type": "string" },
+                        "dep_code": {
+                          "description": "the registered code of a failed installation; null otherwise",
+                          "type": ["string", "null"]
+                        },
+                        "generation": { "description": "a decimal string", "type": "string" },
+                        "installation_id": { "type": "string" },
+                        "instance": { "description": "a SEAM-19 HOSTABLE_PROVIDERS instance", "type": "string" },
+                        "state": {
+                          "enum": ["activating", "active", "failed", "removed", "revoked"],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "installation_id",
+                        "instance",
+                        "artifact_digest",
+                        "generation",
+                        "state",
+                        "dep_code"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "providers": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "name": {
+                          "description": "the SEAM-19 §3.2 service name, nv-stx-provider@<instance>",
+                          "type": "string"
+                        },
+                        "release": {
+                          "description": "the artifact digest of the instance's latest installation record; null while it has none",
+                          "type": ["string", "null"]
+                        },
+                        "state": { "enum": ["running", "unavailable", "not_installed"], "type": "string" }
+                      },
+                      "required": ["name", "release", "state"],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": ["providers", "installations"],
+                "type": "object"
+              }
+            },
+            "required": ["available", "value"],
+            "type": "object"
+          },
+          { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+        ]
+      },
+      "RecoveryResumed": {
+        "additionalProperties": false,
+        "description": "Written after the resume's audit record (kind 0x0007000F) is durable. No key bytes, token or nonce.",
+        "properties": {
+          "node_id": { "type": "string" },
+          "providers": { "$ref": "#/components/schemas/RecoveryProvidersSection" },
+          "readiness": {
+            "description": "The GET /v1/readiness body, re-evaluated after the resume",
+            "type": "object"
+          },
+          "reconcile_requested": {
+            "description": "the provider ticker was asked to recompute the run set from the journal; false when the agent has no provider set or packages store",
+            "type": "boolean"
+          },
+          "resumed_at": { "format": "date-time", "type": "string" }
+        },
+        "required": ["node_id", "resumed_at", "reconcile_requested", "providers", "readiness"],
         "type": "object"
       },
       "RecoverySessionRequest": {

@@ -24,6 +24,9 @@
 //! - **evidence** (slice 2, ruling D118c-E8) sends the same token file's token, on the same socket default, as the
 //!   bearer of `GET /v1/recovery/evidence` and prints the evidence (`--output table|json`). A non-200 answer prints the
 //!   problem to stderr and exits with its SEAM-20 exit code (`problem_exit`). The token is never printed.
+//! - **resume** (slice 3) sends the same token file's token, on the same socket default, as the bearer of a bodiless
+//!   `POST /v1/recovery/resume` (`content-length: 0`) and prints the answer (`--output table|json`): whether a reconcile
+//!   was requested, the providers and the readiness. A refusal is handled as for `evidence`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -32,10 +35,10 @@ use std::path::{Path, PathBuf};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use nv_stx_mgmt_api::recovery::{
     self as rp, ALG_ED25519, AlgInput, EvidenceSection, LOCAL_RECOVERY_POLICY_PATH, NONCE_LEN,
-    RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH, RECOVERY_SESSIONS_PATH,
-    RecoveryChallenge, RecoveryChallengeRequest, RecoveryEvidence, RecoveryKeyInput,
-    RecoveryPolicyRequest, RecoveryPolicyView, RecoverySessionRequest, RecoveryStatus,
-    b64_std_decode, b64url_encode,
+    ProvidersEvidence, RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH,
+    RECOVERY_RESUME_PATH, RECOVERY_SESSIONS_PATH, RecoveryChallenge, RecoveryChallengeRequest,
+    RecoveryEvidence, RecoveryKeyInput, RecoveryPolicyRequest, RecoveryPolicyView, RecoveryResumed,
+    RecoverySessionRequest, RecoveryStatus, b64_std_decode, b64url_encode,
 };
 
 use crate::local::{DEFAULT_SOCKET, EXIT_INTERNAL, EXIT_TRANSPORT, exchange, idempotency_key};
@@ -46,7 +49,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl recovery policy set --public-ke
      [--if-match <generation>] [--socket <path>]\n       nv-stxctl recovery policy show [--output table|json] [--socket <path>]\
      \n       nv-stxctl recovery login --key-file <path> [--token-file <path>] [--socket <path>]\
      \n       nv-stxctl recovery status [--token-file <path>] [--output table|json] [--socket <path>]\
-     \n       nv-stxctl recovery evidence [--token-file <path>] [--output table|json] [--socket <path>]";
+     \n       nv-stxctl recovery evidence [--token-file <path>] [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery resume [--token-file <path>] [--output table|json] [--socket <path>]";
 
 /// `agent.recovery.local` (SEAM-12 row 0x0003, SEAM-19 `/run/nv-stx/agent/recovery.sock`).
 pub(crate) const RECOVERY_SOCKET: &str = "/run/nv-stx/agent/recovery.sock";
@@ -92,6 +96,11 @@ pub(crate) enum Cmd {
         output: Output,
         socket: PathBuf,
     },
+    Resume {
+        token_file: Option<PathBuf>,
+        output: Output,
+        socket: PathBuf,
+    },
 }
 
 /// Whether `argv` is a `recovery` command.
@@ -124,13 +133,13 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
         ["recovery", "policy", verb @ ("set" | "show"), rest @ ..] => (*verb, rest),
         [
             "recovery",
-            verb @ ("login" | "status" | "evidence"),
+            verb @ ("login" | "status" | "evidence" | "resume"),
             rest @ ..,
         ] => (*verb, rest),
         _ => {
             return Err(
-                "expected `recovery policy set|show`, `recovery login`, `recovery status` or \
-                 `recovery evidence`"
+                "expected `recovery policy set|show`, `recovery login`, `recovery status`, \
+                 `recovery evidence` or `recovery resume`"
                     .into(),
             );
         }
@@ -160,12 +169,12 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                     return Err("--key-file given twice".into());
                 }
             }
-            ("login" | "status" | "evidence", "--token-file") => {
+            ("login" | "status" | "evidence" | "resume", "--token-file") => {
                 if token_file.replace(PathBuf::from(value)).is_some() {
                     return Err("--token-file given twice".into());
                 }
             }
-            ("show" | "status" | "evidence", "--output") => {
+            ("show" | "status" | "evidence" | "resume", "--output") => {
                 let o = match value {
                     "table" => Output::Table,
                     "json" => Output::Json,
@@ -219,6 +228,11 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
             socket: recovery(),
         }),
         "evidence" => Ok(Cmd::Evidence {
+            token_file,
+            output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
+        "resume" => Ok(Cmd::Resume {
             token_file,
             output: output.unwrap_or(Output::Table),
             socket: recovery(),
@@ -572,6 +586,69 @@ fn unavailable_line<T>(name: &str, s: &EvidenceSection<T>) -> Option<String> {
     }
 }
 
+/// The providers section as table lines (the evidence's and the resume answer's): one per provider and installation,
+/// or the section's unavailable line.
+fn provider_lines(s: &EvidenceSection<ProvidersEvidence>) -> Vec<String> {
+    let EvidenceSection::Available(p) = s else {
+        return unavailable_line("providers", s).into_iter().collect();
+    };
+    let mut l: Vec<String> = p
+        .providers
+        .iter()
+        .map(|p| {
+            format!(
+                "provider {} {} release {}",
+                p.name,
+                p.state,
+                p.release.as_deref().unwrap_or("none")
+            )
+        })
+        .collect();
+    l.extend(p.installations.iter().map(|i| {
+        format!(
+            "installation {} {} generation {} {} release {}{}",
+            i.instance,
+            i.installation_id,
+            i.generation,
+            i.state,
+            i.artifact_digest,
+            i.dep_code
+                .as_deref()
+                .map_or_else(String::new, |c| format!(" ({c})"))
+        )
+    }));
+    l
+}
+
+/// The resume answer as table lines: the node and time, the reconcile, the providers, then the readiness.
+fn resumed_lines(r: &RecoveryResumed) -> Vec<String> {
+    let mut l = vec![
+        format!("node {} resumed_at {}", r.node_id, r.resumed_at.as_str()),
+        format!("reconcile_requested {}", r.reconcile_requested),
+    ];
+    l.extend(provider_lines(&r.providers));
+    let rd = &r.readiness;
+    l.push(format!(
+        "readiness management {} data {} ({}) development {} epoch {}",
+        if rd.management.ready {
+            "ready"
+        } else {
+            "not_ready"
+        },
+        if rd.data.ready { "ready" } else { "not_ready" },
+        rd.data.state,
+        rd.development.mode,
+        rd.development.development_epoch
+    ));
+    l.extend(rd.roles.iter().map(|role| {
+        format!(
+            "role {} assigned {} ready {}",
+            role.role, role.assigned, role.ready
+        )
+    }));
+    l
+}
+
 /// The evidence as table lines: one per section, the unavailable ones with their reason.
 fn evidence_lines(e: &RecoveryEvidence) -> Vec<String> {
     let mut l = vec![
@@ -608,32 +685,7 @@ fn evidence_lines(e: &RecoveryEvidence) -> Vec<String> {
         ),
         s => unavailable_line("floors", s).unwrap_or_default(),
     });
-    match &e.providers {
-        EvidenceSection::Available(p) => {
-            l.extend(p.providers.iter().map(|p| {
-                format!(
-                    "provider {} {} release {}",
-                    p.name,
-                    p.state,
-                    p.release.as_deref().unwrap_or("none")
-                )
-            }));
-            l.extend(p.installations.iter().map(|i| {
-                format!(
-                    "installation {} {} generation {} {} release {}{}",
-                    i.instance,
-                    i.installation_id,
-                    i.generation,
-                    i.state,
-                    i.artifact_digest,
-                    i.dep_code
-                        .as_deref()
-                        .map_or_else(String::new, |c| format!(" ({c})"))
-                )
-            }));
-        }
-        s => l.extend(unavailable_line("providers", s)),
-    }
+    l.extend(provider_lines(&e.providers));
     match &e.pending_operations {
         EvidenceSection::Available(p) => {
             l.extend(
@@ -714,6 +766,66 @@ fn evidence(
         },
         Output::Table => {
             for line in evidence_lines(&e) {
+                let _ = writeln!(out, "{line}");
+            }
+            0
+        }
+    }
+}
+
+/// `recovery resume`: a bodiless `POST /v1/recovery/resume` with the token file's token (WP-D1-18 slice 3). A non-200
+/// answer prints the problem to stderr and exits with its SEAM-20 code; the token is never printed.
+fn resume(
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let req = format!(
+        "POST {RECOVERY_RESUME_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+         content-length: 0\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let body = match exchange(socket, &req) {
+        Ok((200, body)) => body,
+        // a refusal: its problem goes to stderr, and the exit code follows the problem's kind
+        Ok((status, body)) => {
+            let _ = writeln!(err, "HTTP {status}");
+            let _ = err.write_all(&body);
+            let _ = writeln!(err);
+            return problem_exit(&body);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            return EXIT_TRANSPORT;
+        }
+    };
+    let Ok(r) = serde_json::from_slice::<RecoveryResumed>(&body) else {
+        let _ = writeln!(err, "nv-stxctl: the resume answer does not decode");
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&r) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Output::Table => {
+            for line in resumed_lines(&r) {
                 let _ = writeln!(out, "{line}");
             }
             0
@@ -900,6 +1012,11 @@ pub(crate) fn run_with(
             output,
             socket,
         } => evidence(token_file.as_ref(), *output, socket, ctx, out, err),
+        Cmd::Resume {
+            token_file,
+            output,
+            socket,
+        } => resume(token_file.as_ref(), *output, socket, ctx, out, err),
         Cmd::Show { output, socket } => send(socket, &show_request(), *output, out, err),
         Cmd::Set {
             files,
@@ -1709,6 +1826,132 @@ mod tests {
         let tf = d.join("rec.token");
         write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
         assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::Evidence {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        });
+    }
+
+    /// Slice 3: `resume` parses with the recovery socket default and its options; it sends the token file's token as
+    /// the bearer of one `POST /v1/recovery/resume` with an empty body (`content-length: 0`) and prints the answer as a
+    /// table (the node, the reconcile, the providers, the readiness and its roles) or as JSON, never the token. DENY: a
+    /// 503 problem is printed to stderr only, with the SEAM-20 exit code of its kind and nothing on stdout; a token file
+    /// others can read is exit 2 before any connection.
+    #[test]
+    fn recovery_resume_posts_with_the_token_file_as_the_bearer_and_prints_the_answer() {
+        assert_eq!(
+            parse(&["recovery", "resume"]),
+            Ok(Cmd::Resume {
+                token_file: None,
+                output: Output::Table,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "resume",
+                "--output",
+                "json",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::Resume {
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        for bad in [
+            &["recovery", "resume", "--key-file", "a"][..],
+            &["recovery", "resume", "--output", "yaml"],
+            &["recovery", "resume", "--token-file", "nvx1v_0123456789"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","resumed_at":"2026-11-12T01:02:03.004Z","reconcile_requested":true,"providers":{"available":true,"value":{"providers":[{"name":"nv-stx-provider@cp-023","release":"sha256:abab","state":"running"}],"installations":[{"installation_id":"in_0123456789abcdefghjkmnpqrs","instance":"cp-023","artifact_digest":"sha256:abab","generation":"2","state":"active","dep_code":null}]}},"readiness":{"authority_scope":"node","node_id":"nd_0123456789abcdefghjkmnpqrs","as_of":"2026-11-12T01:02:03.004Z","management":{"ready":true,"listeners":["agent.mgmt","agent.recovery.local"]},"data":{"ready":false,"state":"unconfigured","reasons":["no_storage_profile_installed"]},"roles":[{"role":"lb","assigned":false,"ready":false}],"installed_count":0,"development":{"mode":"production","development_epoch":"1"}}}"#;
+        let token = "nvx1v_cmVzdW1lc2Vzc2lvbnRva2VubWF0ZXJpYWw";
+        let mine: &OwnerCheck = &remote::process_owns;
+        for output in [Output::Table, Output::Json] {
+            let d = dir("resume");
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply(200, body)]);
+            let cmd = Cmd::Resume {
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_with(&cmd, (&no_env, mine), &mut out, &mut err),
+                0,
+                "{}",
+                String::from_utf8_lossy(&err)
+            );
+            let req = server.join().unwrap().remove(0);
+            assert!(
+                req.starts_with("POST /v1/recovery/resume HTTP/1.1\r\n"),
+                "{req}"
+            );
+            assert!(
+                req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{req}"
+            );
+            assert!(req.contains("\r\ncontent-length: 0\r\n"), "{req}");
+            assert!(req.ends_with("\r\n\r\n"), "a body was sent: {req:?}");
+            let printed = String::from_utf8(out).unwrap();
+            assert!(!printed.contains(token) && !String::from_utf8_lossy(&err).contains(token));
+            match output {
+                Output::Table => {
+                    for want in [
+                        "node nd_0123456789abcdefghjkmnpqrs resumed_at 2026-11-12T01:02:03.004Z\n",
+                        "reconcile_requested true\n",
+                        "provider nv-stx-provider@cp-023 running release sha256:abab\n",
+                        "installation cp-023 in_0123456789abcdefghjkmnpqrs generation 2 active release sha256:abab\n",
+                        "readiness management ready data not_ready (unconfigured) development production epoch 1\n",
+                        "role lb assigned false ready false\n",
+                    ] {
+                        assert!(printed.contains(want), "{want:?} in {printed}");
+                    }
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["reconcile_requested"], true);
+                    assert_eq!(v["readiness"]["data"]["state"], "unconfigured");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // DENY: the problem goes to stderr with its kind's exit code, stdout stays empty
+        let problem = r#"{"type":"urn:nv-stx:problem:resource_exhausted","title":"Resource exhausted","status":503,"code":"resource_exhausted","detail_code":"MGT_LOCAL_PERSIST_FAILED","detail":"The node could not durably record the change or its audit record; nothing was applied.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"after_change"},"effect":"none"}"#;
+        let d = dir("resume-refused");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+        let (sock, server) = serve_seq(&d, vec![reply(503, problem)]);
+        let cmd = Cmd::Resume {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(&cmd, (&no_env, mine), &mut out, &mut err);
+        server.join().unwrap();
+        assert_eq!(code, problem_exit(problem.as_bytes()));
+        assert_ne!(code, 0);
+        assert_ne!(code, EXIT_INTERNAL, "the problem did not decode");
+        assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+        let printed = String::from_utf8(err).unwrap();
+        assert!(printed.contains("MGT_LOCAL_PERSIST_FAILED") && printed.contains("HTTP 503"));
+        assert!(!printed.contains(token));
+        let _ = std::fs::remove_dir_all(&d);
+        // DENY: a loose token file
+        let d = dir("resume-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        assert_loose_token_file_sends_nothing(d, tf, token, |tf, sock| Cmd::Resume {
             token_file: Some(tf),
             output: Output::Table,
             socket: sock,

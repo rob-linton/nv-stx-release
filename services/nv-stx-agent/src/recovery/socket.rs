@@ -11,15 +11,18 @@
 //! - **Order** (R3): head refusals; the two pre-authentication `POST`s; the bearer (anything but a valid `nvx1v_` for
 //!   `Recovery(this node)` is 401); `route::resolve` (no row: concealed 404; a row of another class: 421
 //!   `MGT_AUTHORITY_MISMATCH`); a reserved Recovery row: 501 `ERR_FEATURE_PLANNED`; the handler (`GET /v1/recovery`,
-//!   or `GET /v1/recovery/evidence` since slice 2), which runs the policy standing check first.
+//!   `GET /v1/recovery/evidence` since slice 2, or the bodiless `POST /v1/recovery/resume` since slice 3), which runs
+//!   the policy standing check first.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, mgt};
 use nv_stx_mgmt_api::recovery::{
-    RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH, RECOVERY_SESSIONS_PATH,
+    RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH, RECOVERY_RESUME_PATH,
+    RECOVERY_SESSIONS_PATH,
 };
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix, read_group_gid};
@@ -28,13 +31,14 @@ use nv_stx_net::plane::NetworkPlane;
 use nv_stx_net::registry::{
     EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
 };
+use nv_stx_types::id::RequestId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::login::{self, Reply};
 use crate::mgmt::listener::{mint_request_id, request_line};
 use crate::mgmt::local::{
     ClaimHost, Gate, Headers, MAX_BODY_BYTES, MAX_HEAD_BYTES, REQUEST_DEADLINE, Refusal,
-    parse_headers, problem_body, reason, response, response_with,
+    parse_headers, problem_body, problem_body_reconciled, reason, response, response_with,
 };
 use crate::mgmt::session_audit::LoginRefusal;
 
@@ -252,8 +256,14 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Result<Input, Refusal>
     })
 }
 
-/// Steps 3-6 of the order for a request that is not a login `POST`.
-fn authenticated(host: &ClaimHost, method: &str, target: &str, headers: &Headers) -> Reply {
+/// Steps 3-6 of the order for a request that is not a login `POST`; `rq` is the request's ID.
+fn authenticated(
+    host: &ClaimHost,
+    method: &str,
+    target: &str,
+    headers: &Headers,
+    rq: &RequestId,
+) -> Reply {
     // 3. SEAM-17 §3.19: node-root alone cannot call a recovery route; only this node's recovery session
     let session = match login::verify(host, headers) {
         Ok(v) => v,
@@ -278,6 +288,9 @@ fn authenticated(host: &ClaimHost, method: &str, target: &str, headers: &Headers
         RouteClass::Recovery { stage: None } if path == RECOVERY_EVIDENCE_PATH => {
             super::evidence::evidence(host, &session)
         }
+        RouteClass::Recovery { stage: None } if path == RECOVERY_RESUME_PATH => {
+            super::resume::resume(host, &session, rq)
+        }
         RouteClass::Recovery { stage: None } => {
             Reply::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND))
         }
@@ -293,6 +306,18 @@ fn problem_response(
 ) -> Option<Vec<u8>> {
     problem_body(code, status, None, rq, None)
         .map(|(st, b)| response_with(st, reason(st), "application/problem+json", extra, &b))
+}
+
+/// A refusal's problem, with the `reconcile` reference its call site chose (SEAM-20 INV-ERR-13: an `ERR_OUTCOME_UNKNOWN`
+/// renders only with one).
+fn refusal_response(
+    code: ErrorCode,
+    status: Option<u16>,
+    reconcile: Option<ProblemReconcile>,
+    rq: &str,
+) -> Option<Vec<u8>> {
+    problem_body_reconciled(code, status, None, rq, None, None, reconcile)
+        .map(|(st, b)| response_with(st, reason(st), "application/problem+json", "", &b))
 }
 
 /// Answers one request from a peer of `uid` on `s`, then closes it; a refused login is audited after the answer.
@@ -316,7 +341,7 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                     method,
                     target,
                     headers,
-                } => authenticated(&h, &method, &target, &headers),
+                } => authenticated(&h, &method, &target, &headers, &rq),
             })
             .await
             .unwrap_or(Reply::Refused(Refusal::problem(
@@ -333,9 +358,12 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             Some(response(status, reason(status), "application/json", &body))
         }
         Reply::Refused(Refusal::Close) => None,
-        Reply::Refused(Refusal::Problem { code, status, .. }) => {
-            problem_response(code, status, &text, "")
-        }
+        Reply::Refused(Refusal::Problem {
+            code,
+            status,
+            reconcile,
+            ..
+        }) => refusal_response(code, status, reconcile, &text),
         Reply::Throttled { after_s, audited } => {
             if audited {
                 audit = Some((LoginRefusal::Throttled, auz::AUZ_RATE_LIMITED));

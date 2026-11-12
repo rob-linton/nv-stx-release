@@ -2048,6 +2048,12 @@ impl PackageHost {
         }
     }
 
+    /// Whether a provider set is attached, so [`Self::request_provider_reconcile`] asks one (set once at start, never
+    /// unset; `POST /v1/recovery/resume` reports it before it asks).
+    pub(crate) fn has_provider_set(&self) -> bool {
+        self.providers.get().is_some()
+    }
+
     /// Hands the provider set a committed revoke's `mode` for `instance`'s `revoked` record at `seq` (S2.2 M3,
     /// `ProviderSet::note_revoke`); non-blocking. Unset (a test's store): nothing, so the stop is a cancel.
     pub(crate) fn note_revoke(
