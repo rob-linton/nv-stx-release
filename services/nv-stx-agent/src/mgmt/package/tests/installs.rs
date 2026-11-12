@@ -1068,6 +1068,94 @@ fn refusals_queue_and_journal_nothing() {
     assert_eq!(s, 202, "{r}");
 }
 
+/// SEAM-17 §3.14.2: a `native-dependency` release belongs to `/v1/system/service-upgrades`, so a reference from this
+/// route fails with kind `validation_failed`. DENY: a staged, verified `native-dependency`, `core`, `data-service` and
+/// `profile` release (the other service kinds take the same arm of `kind_refusal`) are each 422 `validation_failed`
+/// `MGT_FIELD_INVALID` naming `release.artifact_digest`, with no frame journalled and no helper request queued; a
+/// `plugin` keeps `DEP_HELPER_REFUSED`. PRESERVE: the provider release is then accepted and reaches `active` through
+/// `install_release` and `activate_generation`.
+#[test]
+fn native_dependency_is_refused_on_plugin_installations_with_validation_failed() {
+    let d = tmp("install-kind-refusal");
+    const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
+    const CORE: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core"}"#;
+    const DATA: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-storage"}"#;
+    const PROFILE: &[u8] = br#"{"artifact_kind":"profile","name":"p"}"#;
+    stage(&d.0);
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::NativeDependency, NATIVE, "1.0.0"),
+            (ArtifactKind::Core, CORE, "1.0.0"),
+            (ArtifactKind::DataService, DATA, "1.0.0"),
+            (ArtifactKind::Profile, PROFILE, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let journalled = journal_frames(&h).len();
+    for (n, (manifest, kind)) in [
+        (NATIVE, "native-dependency"),
+        (CORE, "core"),
+        (DATA, "data-service"),
+        (PROFILE, "profile"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let digest = ArtifactDigest(sha256(manifest));
+        let key = format!("ik_install_kind_{n:04}");
+        let (s, _, r) = create(&h, &admin, &key, &body(&digest, "cp-023", "0"));
+        let p = json(&r);
+        assert_eq!(s, 422, "{kind}: {r}");
+        assert_eq!(p["code"], "validation_failed", "{kind}: {r}");
+        assert_eq!(p["detail_code"], "MGT_FIELD_INVALID", "{kind}: {r}");
+        assert_eq!(
+            p["field_errors"][0]["field_id"], "release.artifact_digest",
+            "{kind}: {r}"
+        );
+        assert_eq!(
+            p["field_errors"][0]["pointer"], "/release/artifact_digest",
+            "{kind}: {r}"
+        );
+        assert_eq!(queued(&d.0), 0, "{kind}: nothing queued");
+        assert!(helper.verbs().is_empty(), "{kind}: no helper request");
+        assert_eq!(
+            journal_frames(&h).len(),
+            journalled,
+            "{kind}: nothing journalled"
+        );
+    }
+    // a plugin is not this slice's: the helper's own code, unchanged
+    let (_, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_kind_plugin",
+        &body(&plugin(), "cp-023", "0"),
+    );
+    assert_eq!(json(&r)["detail_code"], "DEP_HELPER_REFUSED", "{r}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "plugin: nothing journalled"
+    );
+    assert!(helper.verbs().is_empty(), "no helper request on a refusal");
+    // PRESERVE: the provider release still installs
+    let (s, _, r) = create(&h, &admin, KEY, &body(&provider(), "cp-023", "0"));
+    assert_eq!(s, 202, "{r}");
+    let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(
+        helper.verbs_after(3),
+        ["install_release", "activate_generation", "unit_control"]
+    );
+    assert_eq!(
+        installs(&h).last().unwrap().state,
+        InstallationState::Active
+    );
+}
+
 /// No result in time: the outcome is unknown, so the `activating` record stands and the operation is
 /// `awaiting_reconciliation` (never failed or succeeded). While it is in flight, another create on the node is
 /// `ERR_FAILED_PREREQUISITE` with nothing journalled.

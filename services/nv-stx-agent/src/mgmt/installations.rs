@@ -30,8 +30,11 @@
 //!   3. `expected_generation` must be the instance's current generation `n` (the newest `active` record's, else 0):
 //!      otherwise `DEP_GENERATION_CONFLICT`, with nothing journalled;
 //!   4. the artifact must be a served, eligible staged record (`ERR_CONCEALED_NOT_FOUND`, `DEP_DEV_ONLY_ARTIFACT`),
-//!      of kind `provider`: any other kind is refused `DEP_HELPER_REFUSED`, the helper's own code for it, before any
-//!      queue write;
+//!      of kind `provider`, refused before any journal or queue write otherwise ([`kind_refusal`]): `core` and the
+//!      service kinds (`data-service`, `kms-service`, `management-service`, `native-dependency`,
+//!      `third-party-runtime`, `profile`) are `validation_failed` (`MGT_FIELD_INVALID` on
+//!      `release.artifact_digest`), since SEAM-17 §3.14.2 gives them to `/v1/system/upgrades` and
+//!      `/v1/system/service-upgrades`; a `plugin` stays `DEP_HELPER_REFUSED`, the helper's own code for it;
 //!   5. the `InstallationId` (0x0042) and `OperationId` are drawn from the OS CSPRNG, and one batch journals the
 //!      `0x8032` `activating{n + 1}` record, the `plugin_installation` operation (`running`) and the
 //!      `ext.installation.activating` audit record. The 202 is answered only after that batch's `fdatasync`
@@ -403,7 +406,37 @@ pub(crate) async fn create(
             spawn(p, *started);
             Answer::Located(status, body, location)
         }
+        // the store step's only MGT_FIELD_INVALID is the release's kind (kind_refusal): name the member
+        Err(code) if code == mgt::MGT_FIELD_INVALID => refuse(Refusal::field(RELEASE_DIGEST_FIELD)),
         Err(code) => refuse(Refusal::problem(code)),
+    }
+}
+
+/// The create body's member that names the release: a `validation_failed` refusal of the release's kind names it.
+pub(crate) const RELEASE_DIGEST_FIELD: &str = "release.artifact_digest";
+
+/// Why a staged release of `kind` is not installed here, or `None` for a `provider` (module doc, step 4).
+///
+/// - `core` and the service kinds: SEAM-17 §3.14.2, "A reference from any other route fails with kind
+///   `validation_failed`": `core` belongs to `/v1/system/upgrades` and the service kinds to
+///   `/v1/system/service-upgrades` (SEAM-19 §3.19), so the request names the wrong release for this route.
+///   `MGT_FIELD_INVALID`, which [`create`] answers on [`RELEASE_DIGEST_FIELD`] (as `upgrades.rs` answers a non-core
+///   `staged_artifact_digest`).
+/// - `plugin`: SEAM-17 does give it to this route, but it is not served: the helper's `ActivateGeneration` refuses a
+///   plugin release (SEAM-16 INV-EXT-01: an installation is a provider process; `nv-stx-helper` `install.rs`), and its
+///   target is an entry of the closed provider list. Serving it needs plugin hosting, not a change here, so it keeps
+///   `DEP_HELPER_REFUSED`, the code the helper itself would answer.
+const fn kind_refusal(kind: ArtifactKind) -> Option<ErrorCode> {
+    match kind {
+        ArtifactKind::Provider => None,
+        ArtifactKind::Plugin => Some(dep::DEP_HELPER_REFUSED),
+        ArtifactKind::Core
+        | ArtifactKind::DataService
+        | ArtifactKind::KmsService
+        | ArtifactKind::ManagementService
+        | ArtifactKind::NativeDependency
+        | ArtifactKind::ThirdPartyRuntime
+        | ArtifactKind::Profile => Some(mgt::MGT_FIELD_INVALID),
     }
 }
 
@@ -544,9 +577,9 @@ fn accept(p: &PackageHost, t: InstallTxn<'_>, a: &Ask<'_>) -> Result<Accepted, E
     if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
         return Err(dep::DEP_DEV_ONLY_ARTIFACT);
     }
-    // SEAM-16 INV-EXT-01: an installation is a provider process; the helper refuses any other kind with this code
-    if rec.kind != ArtifactKind::Provider {
-        return Err(dep::DEP_HELPER_REFUSED);
+    // SEAM-16 INV-EXT-01: an installation is a provider process; every other kind is refused here, before any write
+    if let Some(code) = kind_refusal(rec.kind) {
+        return Err(code);
     }
     // 4b. SEAM-16 §3.3 RevocationFloor: a release below the highest floor in its node scope (the same instance, or the
     // same package name) never installs; equal to the floor is admitted. No floor in scope reads no version
