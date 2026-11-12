@@ -1440,6 +1440,122 @@ fn serve_trust(
     (port, rx)
 }
 
+/// One run of the account verb `command` against [`serve_trust`] answering `answer`: exit, stderr and the requests.
+fn run_account(
+    command: Command,
+    answer: Option<(u16, String)>,
+    tag: &str,
+) -> (u8, String, Vec<Vec<u8>>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let (port, rx) = serve_trust(cfg, vec![answer]);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = match command {
+        Command::AccountCreate {
+            login, roles, key, ..
+        } => Command::AccountCreate {
+            login,
+            roles,
+            password_file: token_file(&d, "pw", "correct horse battery staple\n", 0o600),
+            key,
+        },
+        c => c,
+    };
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let mut requests = Vec::new();
+    while let Ok(q) = rx.recv_timeout(Duration::from_millis(500)) {
+        requests.push(q);
+    }
+    let _ = std::fs::remove_dir_all(d);
+    (code, String::from_utf8(err).unwrap(), requests)
+}
+
+fn account_create(key: Option<&str>) -> Command {
+    Command::AccountCreate {
+        login: "ro".to_owned(),
+        roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
+        password_file: PathBuf::new(),
+        key: key.map(str::to_owned),
+    }
+}
+
+/// ALLOW (WP-D1-14 task 3): `accounts disable` without `--idempotency-key` sends a generated key that passes the
+/// validator, and a 2xx exits 0 with no key line on stderr.
+#[test]
+fn accounts_disable_sends_a_generated_key_and_a_2xx_prints_no_key_line() {
+    let cmd = Command::AccountDisable {
+        principal: "pr_00000000000000000000000017".to_owned(),
+        key: None,
+    };
+    let (code, err, reqs) = run_account(cmd, Some((200, "{}".to_owned())), "acctgen");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert!(generated_shape(&k), "{k}");
+    assert!(key_lines(&err).is_empty(), "{err}");
+}
+
+/// The caller's `--idempotency-key` is sent unchanged (never replaced by a generated one).
+#[test]
+fn accounts_create_sends_the_callers_key() {
+    let key = "ik_accounts000000000000001";
+    let (code, err, reqs) = run_account(
+        account_create(Some(key)),
+        Some((201, "{}".to_owned())),
+        "acctown",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(idempotency_key_of(&reqs[0]).as_deref(), Some(key));
+}
+
+/// DENY (SEAM-20 §3.26): a refused `accounts create` with a generated key exits non-zero and ends with the key it
+/// sent and the command that replays it; the line never echoes the password or the password file's path.
+#[test]
+fn a_refused_accounts_create_names_its_generated_key_and_replay() {
+    let problem = r#"{"type":"about:blank","title":"x","status":500,"code":"MGT_INTERNAL"}"#;
+    let (code, err, reqs) = run_account(
+        account_create(None),
+        Some((500, problem.to_owned())),
+        "acctfail",
+    );
+    assert_ne!(code, 0, "{err}");
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert!(generated_shape(&k), "{k}");
+    assert_eq!(
+        key_lines(&err),
+        [format!(
+            "idempotency key: {k} (replay: nv-stxctl ... accounts create --login ro --roles node.read-only,node.operator \
+             --password-file <same file> --idempotency-key {k})"
+        )
+        .as_str()]
+    );
+    assert!(
+        !err.contains("correct horse") && !err.contains("/pw"),
+        "{err}"
+    );
+}
+
+/// DENY (SEAM-20 INV-ERR-14): a lost answer to `accounts disable` is never success and names the key that replays it.
+#[test]
+fn a_lost_accounts_disable_answer_names_the_key_that_replays_it() {
+    let pr = "pr_00000000000000000000000017";
+    let cmd = Command::AccountDisable {
+        principal: pr.to_owned(),
+        key: None,
+    };
+    let (code, err, reqs) = run_account(cmd, None, "acctlost");
+    assert_ne!(code, 0, "{err}");
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert_eq!(
+        key_lines(&err),
+        [format!("idempotency key: {k} (replay: nv-stxctl ... accounts disable {pr} --idempotency-key {k})").as_str()]
+    );
+}
+
 /// One `trust update --if-match 7` run with `key` against [`serve_trust`]: exit, stdout, stderr and the request's
 /// `Idempotency-Key` value (`None` when no request arrived).
 fn run_trust(
@@ -3869,20 +3985,46 @@ fn the_accounts_verbs() {
             login: "ro".to_owned(),
             roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
             password_file: PathBuf::from("/p"),
-            key: key.to_owned(),
+            key: Some(key.to_owned()),
         })
     );
     assert_eq!(
         parse(&["accounts", "disable", PR, "--idempotency-key", key]),
         Ok(Command::AccountDisable {
             principal: PR.to_owned(),
-            key: key.to_owned()
+            key: Some(key.to_owned())
+        })
+    );
+    // WP-D1-14 task 3: without --idempotency-key the key is generated when the request is built
+    assert_eq!(
+        parse(&["accounts", "disable", PR]),
+        Ok(Command::AccountDisable {
+            principal: PR.to_owned(),
+            key: None
+        })
+    );
+    assert_eq!(
+        parse(&[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only",
+            "--password-file",
+            "/p"
+        ]),
+        Ok(Command::AccountCreate {
+            login: "ro".to_owned(),
+            roles: vec!["node.read-only".to_owned()],
+            password_file: PathBuf::from("/p"),
+            key: None,
         })
     );
     for u in [
         "accounts list",
-        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>",
-        "accounts disable <principal_id> --idempotency-key <key>",
+        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]",
+        "accounts disable <principal_id> [--idempotency-key <key>]",
     ] {
         assert!(USAGE.contains(u), "{u}");
     }
@@ -3921,7 +4063,7 @@ fn the_accounts_verbs() {
             "--idempotency-key",
             "short",
         ],
-        &["accounts", "disable", PR],
+        &["accounts", "disable", PR, "--idempotency-key", "short"],
         &["accounts", "disable", "pr_x", "--idempotency-key", key],
         &["accounts", "disable", "/../x", "--idempotency-key", key],
         &["accounts", "list", "--login", "ro"],

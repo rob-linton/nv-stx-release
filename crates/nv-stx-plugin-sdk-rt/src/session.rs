@@ -551,5 +551,6 @@ with_extensions!(
     proto::HostResult,
     proto::StateGetValue,
     proto::StateCasValue,
+    proto::PermittedMetadata,
     proto::StreamWindow
 );

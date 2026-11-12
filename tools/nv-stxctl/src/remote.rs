@@ -60,15 +60,18 @@
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
-//! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> --idempotency-key <k>` and
-//!   `accounts disable <principal_id> --idempotency-key <k>` (S0.7 WP-M0-07 task 7): the node's local accounts
-//!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv;
+//! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> [--idempotency-key <k>]` and
+//!   `accounts disable <principal_id> [--idempotency-key <k>]` (S0.7 WP-M0-07 task 7): the node's local accounts
+//!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv. Without
+//!   `--idempotency-key` a key is generated (WP-D1-14 task 3), and a failure ends with the key and its replay command;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only);
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
 //!   the file, or else typed at a prompt on stdin with echo off when stdin is a terminal (WP-D1-14 (15)); `POST
 //!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
-//!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer.
+//!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer;
+//! - `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
+//!   provider login, the challenge signed with the Ed25519 key in the file (0600, owned), the token written as above.
 //!
 //! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
 //!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
@@ -193,8 +196,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      accounts list\n          \
-     accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
-     accounts disable <principal_id> --idempotency-key <key>\n          \
+     accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent)\n          \
+     accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
@@ -224,6 +227,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
+     login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node or console authority)\n          \
      profile list\n          \
      profile show [<name>]";
@@ -483,10 +487,15 @@ pub(crate) enum Command {
         login: String,
         roles: Vec<String>,
         password_file: PathBuf,
-        key: String,
+        /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
+        key: Option<String>,
     },
     /// `accounts disable <principal_id>` (S0.7 WP-M0-07 task 7): `POST /v1/system/accounts/{principal_id}/disable`.
-    AccountDisable { principal: String, key: String },
+    AccountDisable {
+        principal: String,
+        /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
+        key: Option<String>,
+    },
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
@@ -528,6 +537,10 @@ pub(crate) enum Command {
         username: String,
         password_file: Option<PathBuf>,
     },
+    /// `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
+    /// provider login, `POST /v1/auth/challenges` then `.../complete`, signed with the Ed25519 key in the file; the
+    /// access token goes to the token file.
+    KeyLogin { subject: String, key_file: PathBuf },
     /// `logout` (WP-D1-14 task 2, [`login`]): `DELETE /v1/auth/sessions/current`, then the token file is removed.
     Logout,
 }
@@ -1198,6 +1211,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
+        | Command::KeyLogin { .. }
         | Command::Logout
         | Command::TrustUpdate { .. }
         | Command::AccountCreate { .. }
@@ -1319,7 +1333,7 @@ pub(crate) struct Remote {
     pub(crate) command: Command,
     /// `--output` (S6-R9).
     pub(crate) output: Output,
-    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only: how long [`wait_operation`] polls for a terminal state.
+    /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only (the console's `console deploy` takes it too): how long [`wait_operation`] polls for a terminal state.
     pub(crate) wait: Option<Duration>,
 }
 
@@ -1338,7 +1352,7 @@ pub(crate) fn is_wait_flag(a: &str) -> bool {
 ///
 /// # Errors
 /// A usage message.
-fn wait_limit(a: &str) -> Result<Duration, String> {
+pub(crate) fn wait_limit(a: &str) -> Result<Duration, String> {
     let Some(n) = a.strip_prefix("--wait=") else {
         return Ok(WAIT_DEFAULT);
     };
@@ -1462,6 +1476,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     // WP-D1-14 task 2: `login`'s own options
     let (mut username, mut password_file) = (None, None);
+    // S4.7: `login`'s ref-keypair options
+    let (mut subject, mut key_file) = (None, None);
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
     let (mut file, mut if_match, mut key) = (None, None, None);
@@ -1521,10 +1537,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--resume" => &mut resume,
             "--username" => &mut username,
             "--password-file" => &mut password_file,
+            "--subject" => &mut subject,
+            "--key-file" => &mut key_file,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
             "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
             _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
                 return Err(login::PASSWORD_ARGUMENT.to_owned());
+            }
+            "--key" | "--private-key" => return Err(login::KEY_FILE_ARGUMENT.to_owned()),
+            _ if a.starts_with("--key=")
+                || a.starts_with("--private-key=")
+                || a.starts_with("--key-file=") =>
+            {
+                return Err(login::KEY_FILE_ARGUMENT.to_owned());
             }
             _ if a.starts_with("--") && a.contains('=') => {
                 return Err(format!(
@@ -1620,15 +1645,6 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if !matches!(words.as_slice(), ["accounts", "create"]) && (login, roles) != (None, None) {
         return Err("--login and --roles belong to `accounts create` only".to_owned());
     }
-    // S0.7 WP-M0-07 task 7: the account verbs require the key (the same validator)
-    let account_key = |k: &str| {
-        nv_stx_mgmt_api::package::idempotency(k)
-            .map(|_| k.to_owned())
-            .map_err(|_| {
-                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
-                    .to_owned()
-            })
-    };
     if retry && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--retry belongs to `trust update` only".to_owned());
     }
@@ -1813,11 +1829,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["config", "export"], None) => Command::ConfigExport,
         (["accounts", "list"], None) => Command::AccountsList,
         (["accounts", "create"], None) => {
-            let (Some(l), Some(r), Some(f), Some(k)) = (login, roles, password_file, key) else {
-                return Err(
-                    "accounts create needs --login, --roles, --password-file and --idempotency-key"
-                        .to_owned(),
-                );
+            let (Some(l), Some(r), Some(f)) = (login, roles, password_file) else {
+                return Err("accounts create needs --login, --roles and --password-file".to_owned());
             };
             // the node decides which roles are grantable; the CLI only splits the list
             let roles: Vec<String> = r.split(',').map(str::to_owned).collect();
@@ -1828,18 +1841,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 login: l.to_owned(),
                 roles,
                 password_file: PathBuf::from(f),
-                key: account_key(k)?,
+                key: valid_key(key)?,
             }
         }
-        (["accounts", "disable", id], None) => {
-            let Some(k) = key else {
-                return Err("accounts disable needs --idempotency-key".to_owned());
-            };
-            Command::AccountDisable {
-                principal: principal_id(id)?,
-                key: account_key(k)?,
-            }
-        }
+        (["accounts", "disable", id], None) => Command::AccountDisable {
+            principal: principal_id(id)?,
+            key: valid_key(key)?,
+        },
         (["me", "show"], None) => Command::MeShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
@@ -1901,6 +1909,25 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
         (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
             return Err("an argument looks like a token: a secret is never an argument".to_owned());
+        }
+        (["login"], None) if subject.is_some() || key_file.is_some() => {
+            // S4.7: the ref-keypair login; a password is not part of it
+            if username.is_some() || password_file.is_some() {
+                return Err(
+                    "login takes --username [--password-file] or --subject --key-file, not both"
+                        .to_owned(),
+                );
+            }
+            let (Some(s), Some(k)) = (subject, key_file) else {
+                return Err(format!(
+                    "login --subject <subject> needs --key-file <path>, and --key-file needs --subject; {}",
+                    login::KEY_FILE_ARGUMENT
+                ));
+            };
+            Command::KeyLogin {
+                subject: login::subject(s)?,
+                key_file: PathBuf::from(k),
+            }
         }
         (["login"], None) => {
             let Some(u) = username else {
@@ -1983,6 +2010,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     if bucket_id.is_some() && !matches!(command, Command::IndexList { .. }) {
         return Err("--bucket-id belongs to `index list` only".to_owned());
+    }
+    if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
+        return Err("--subject and --key-file belong to `login` only".to_owned());
     }
     if (username.is_some() || password_file.is_some())
         && !matches!(command, Command::Login { .. })
@@ -2751,6 +2781,10 @@ pub(crate) fn run_paced(
                 err,
             );
         }
+        Command::KeyLogin { subject, key_file } => {
+            let w = login::NodeWire { r, pin };
+            return login::run_key_login(&w, subject, key_file, owned, out, err);
+        }
         Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}
     }
@@ -2903,6 +2937,14 @@ pub(crate) fn run_paced(
             password_file,
             key,
         } => {
+            // WP-D1-14 task 3: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
             let password = match load_password(password_file, owned) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2918,10 +2960,21 @@ pub(crate) fn run_paced(
                 Ok(b) => b,
                 Err(_) => return EXIT_INTERNAL,
             };
-            (client.account_create_head(key, payload.len()), true)
+            replay = Some(account_create_replay_line(&key, login, roles));
+            (client.account_create_head(&key, payload.len()), true)
         }
         Command::AccountDisable { principal, key } => {
-            (client.account_disable(principal, key), true)
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... accounts disable {principal} --idempotency-key {key})"
+            ));
+            (client.account_disable(principal, &key), true)
         }
         // S4.2 c: the search body is the request's JSON
         Command::Search(q) => {
@@ -3157,6 +3210,16 @@ pub(crate) fn install_replay_line(
     format!(
         "idempotency key: {key} (replay: nv-stxctl ... plugins install {artifact} --instance {instance} \
          --expected-generation {expected_generation} --idempotency-key {key})"
+    )
+}
+
+/// The stderr line a failed `accounts create` ends with (WP-D1-14 task 3): the key and the command that replays it. A
+/// fixed form: the password file's path is never echoed, and the password never leaves its file.
+pub(crate) fn account_create_replay_line(key: &str, login: &str, roles: &[String]) -> String {
+    format!(
+        "idempotency key: {key} (replay: nv-stxctl ... accounts create --login {login} --roles {} \
+         --password-file <same file> --idempotency-key {key})",
+        roles.join(",")
     )
 }
 

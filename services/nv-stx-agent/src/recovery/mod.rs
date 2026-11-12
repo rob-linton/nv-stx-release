@@ -1,12 +1,16 @@
 //! The node's recovery surface (SEAM-17 §3.19; WP-D1-18). Slice 1a provisions the recovery policy ([`policy`]):
 //! `POST|GET /local/v1/recovery/policy` on `agent.mgmt.local`, node-root only, and the `0x8012` record. Slice 1b
 //! (rulings D118b-R1..R10) adds the recovery socket `agent.recovery.local` ([`socket`]) and the login and status over
-//! it ([`login`]): `POST /v1/recovery/challenges`, `POST /v1/recovery/sessions` and `GET /v1/recovery`.
+//! it ([`login`]): `POST /v1/recovery/challenges`, `POST /v1/recovery/sessions` and `GET /v1/recovery`. Slice 2
+//! (rulings D118c-E1..E9) adds `GET /v1/recovery/evidence` ([`evidence`]).
 
+pub(crate) mod evidence;
 pub(crate) mod login;
 pub(crate) mod policy;
 pub(crate) mod socket;
 
+#[cfg(test)]
+mod evidence_tests;
 #[cfg(test)]
 mod login_tests;
 #[cfg(test)]

@@ -180,6 +180,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             generation: plan.generation.as_bytes().to_vec(),
             tags: Vec::new(),
             legal_hold: hold,
+            ..Default::default()
         };
         let outcome = if put {
             exec.metadata(&eh, parts, target).await.map_err(exec_err)?;

@@ -120,6 +120,11 @@ impl OperationStore {
             .any(|l| l.as_ref().is_some_and(|(_, t)| t == target))
     }
 
+    /// The operations marked corrupt (S6-R18), in id order: their ids only, never a record or payload.
+    pub(crate) fn corrupt_ids(&self) -> Vec<OperationId> {
+        self.corrupt.keys().copied().collect()
+    }
+
     /// Whether a `0x0040` record named no operation (S6-R18b: the store is unreadable for the life of this process).
     pub(crate) fn unreadable(&self) -> bool {
         self.unreadable

@@ -394,6 +394,48 @@ fn d2_deny_a_refused_delete_withdraws_nothing() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
 }
 
+/// S6.23 GATE (single node: no resurrection of a deleted key), end to end through the default build's code. An answered
+/// one-sync PUT whose publication was given up (`GEN_B`, commit 0xE1), then a committed DELETE of its key, then that
+/// PUT's late publication, as a later start's replay would attempt it. DENY: the late publication is refused (its
+/// marker key is taken by the withdrawal) and the key stays deleted: no head and no `GEN_B` version. PRESERVE (the
+/// oracle): the same sequence with a DELETE that withdraws nothing lets the late publication land, so the key comes
+/// back; the withdrawal is what stops it.
+#[test]
+fn s623_gate_a_deleted_key_never_comes_back_from_a_given_up_put() {
+    let ctx = context();
+    let late = Case::new(GEN_B, 0xE1, &[5]);
+    // the key's current version (an unversioned DELETE keeps the head, with no current version)
+    let current = |md: &Mem| {
+        read::<ObjectHead>(md, &ctx, &head_key())
+            .map(|h| h.record.current)
+            .unwrap_or_default()
+    };
+
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete_withdrawing(&md, &ctx, GEN_A, &[given_up(0xE1, GEN_B)]).unwrap();
+    assert!(current(&md).is_empty(), "deleted");
+    assert!(
+        block_on(publish(&md, &late.req(&ctx))).is_err(),
+        "the given-up PUT never publishes after the DELETE"
+    );
+    assert!(current(&md).is_empty(), "the key stays deleted");
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).is_none());
+
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert!(current(&md).is_empty(), "deleted");
+    block_on(publish(&md, &late.req(&ctx))).unwrap();
+    assert_eq!(
+        current(&md),
+        generation(GEN_B).as_bytes().to_vec(),
+        "without the withdrawal the key comes back"
+    );
+}
+
 /// The marker row of given-up commit `w` (its withdrawal), as an earlier DELETE left it: (key, body).
 fn settled_row(ctx: &RequestContext, w: (CommitId, InternalGenerationId)) -> (Vec<u8>, Vec<u8>) {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
@@ -1704,4 +1746,191 @@ fn a_held_null_version_is_never_displaced() {
     let e = hold(&md, PublicVersionSelector::Null, GEN_A, LegalHold::On).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::lk::LK_OBJECT_LOCK_NOT_ENABLED);
     block_on(publish(&md, &req)).unwrap();
+}
+
+// ---- S4.6 Object Lock retention (retention.rs) ----
+
+use crate::pipeline::retention::{RetentionRequest, get_retention, put_retention};
+use crate::pipeline::versioning::{Retention, RetentionMode};
+use nv_stx_errors::lk;
+use nv_stx_locks::retention::RetentionAuthz;
+use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, TimeState, TimeUnavailable, UnixMillis};
+
+/// A qualified "now" of [1 000 000, 1 000 040] ms.
+const NOW_LOWER: i64 = 1_000_000;
+const NOW_UPPER: i64 = 1_000_040;
+
+fn qualified() -> QualifiedNow {
+    QualifiedNow::new(
+        UnixMillis::from_millis(NOW_LOWER),
+        UnixMillis::from_millis(NOW_UPPER),
+        nv_stx_types::generation::TimePolicyGeneration::new(1).unwrap(),
+        TimeEvidenceId::new(1).unwrap(),
+        nv_stx_types::id::NodeId::from_bytes([7; 16]).unwrap(),
+    )
+    .unwrap()
+}
+
+const PUT_ONLY: RetentionAuthz = RetentionAuthz {
+    may_put_retention: true,
+    may_bypass_governance: false,
+    bypass_header: false,
+};
+const BYPASS: RetentionAuthz = RetentionAuthz {
+    may_put_retention: true,
+    may_bypass_governance: true,
+    bypass_header: true,
+};
+
+fn ret(mode: RetentionMode, until: i64) -> Retention {
+    Retention {
+        mode,
+        retain_until: UnixMillis::from_millis(until),
+    }
+}
+
+/// A retention write on GEN_B by version ID, under a fresh commit ID; `time` false: this node has no trusted time.
+fn set_ret(
+    md: &Mem,
+    r: Option<Retention>,
+    authz: RetentionAuthz,
+    time: bool,
+) -> Result<(), NvStxError> {
+    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x01);
+    let c = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ctx = crate::pipeline::publication::tests::context_naming(id_of(GEN_B));
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let q = qualified();
+    let now = if time {
+        Ok(&q)
+    } else {
+        Err(TimeUnavailable {
+            state: TimeState::Unqualified,
+        })
+    };
+    block_on(put_retention(
+        md,
+        &RetentionRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(GEN_B),
+            commit_id: CommitId::from_bytes([0xD0, c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .unwrap(),
+            versioning: Some(&Locking),
+        },
+        r,
+        &authz,
+        now,
+    ))
+    .map(|_| ())
+}
+
+fn ret_of(md: &Mem) -> Option<Retention> {
+    let ctx = crate::pipeline::publication::tests::context_naming(id_of(GEN_B));
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(get_retention(
+        md,
+        &RetentionRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(GEN_B),
+            commit_id: CommitId::from_bytes([0xDF; 16]).unwrap(),
+            versioning: Some(&Locking),
+        },
+    ))
+    .unwrap()
+}
+
+/// ALLOW: a first COMPLIANCE retention with a future date is stored and read back, beside a legal hold that stays;
+/// an extension needs no trusted time. DENY, each with the stored retention unchanged: shortening COMPLIANCE, even
+/// with the bypass permission and header (`LK_COMPLIANCE_IMMUTABLE`); a date not after now
+/// (`LK_RETAIN_UNTIL_NOT_FUTURE`); a first set without trusted time (`LK_TIME_UNQUALIFIED`, the product answer); and
+/// DELETE ?versionId of the retained version (`LK_COMPLIANCE_IMMUTABLE`, every row kept).
+#[test]
+fn compliance_retention_is_set_extended_and_never_shortened() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    let first = ret(RetentionMode::Compliance, NOW_UPPER + 60_000);
+    let e = set_ret(&md, Some(first), PUT_ONLY, false).unwrap_err();
+    assert_eq!(e.code(), lk::LK_TIME_UNQUALIFIED);
+    assert_eq!(ret_of(&md), None);
+    let e = set_ret(
+        &md,
+        Some(ret(RetentionMode::Compliance, NOW_UPPER)),
+        PUT_ONLY,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), lk::LK_RETAIN_UNTIL_NOT_FUTURE);
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    set_ret(&md, Some(first), PUT_ONLY, true).unwrap();
+    assert_eq!(ret_of(&md), Some(first));
+    assert_eq!(hold_of(&md, id_of(GEN_B), GEN_B).unwrap(), LegalHold::On);
+    for (r, authz) in [
+        (
+            Some(ret(RetentionMode::Compliance, NOW_UPPER + 1_000)),
+            BYPASS,
+        ),
+        (
+            Some(ret(RetentionMode::Governance, NOW_UPPER + 120_000)),
+            BYPASS,
+        ),
+        (None, BYPASS),
+    ] {
+        let e = set_ret(&md, r, authz, true).unwrap_err();
+        assert_eq!(e.code(), lk::LK_COMPLIANCE_IMMUTABLE, "{r:?}");
+        assert_eq!(ret_of(&md), Some(first));
+    }
+    let longer = ret(RetentionMode::Compliance, NOW_UPPER + 120_000);
+    set_ret(&md, Some(longer), PUT_ONLY, false).unwrap();
+    assert_eq!(ret_of(&md), Some(longer));
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    assert_eq!(
+        ret_of(&md),
+        Some(longer),
+        "the hold's removal keeps the retention"
+    );
+    let e = delete_named(&md, id_of(GEN_B), GEN_B, Some(&Locking)).unwrap_err();
+    assert_eq!(e.code(), lk::LK_COMPLIANCE_IMMUTABLE);
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+}
+
+/// DENY + ALLOW (INV-LK-24): weakening active GOVERNANCE needs both the bypass permission and the header: neither is
+/// `LK_RETENTION_ACTIVE`, one is `LK_BYPASS_NOT_PERMITTED`, both shorten it and then remove it (field 64 removed
+/// once nothing is left). Outside an Enabled bucket a retention is refused (`LK_OBJECT_LOCK_NOT_ENABLED`).
+#[test]
+fn governance_retention_weakens_only_with_permission_and_header() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    let g = ret(RetentionMode::Governance, NOW_UPPER + 60_000);
+    set_ret(&md, Some(g), PUT_ONLY, true).unwrap();
+    let shorter = ret(RetentionMode::Governance, NOW_UPPER + 1_000);
+    let perm_only = RetentionAuthz {
+        bypass_header: false,
+        ..BYPASS
+    };
+    let header_only = RetentionAuthz {
+        may_bypass_governance: false,
+        ..BYPASS
+    };
+    let e = set_ret(&md, Some(shorter), PUT_ONLY, true).unwrap_err();
+    assert_eq!(e.code(), lk::LK_RETENTION_ACTIVE);
+    for a in [perm_only, header_only] {
+        let e = set_ret(&md, Some(shorter), a, true).unwrap_err();
+        assert_eq!(e.code(), lk::LK_BYPASS_NOT_PERMITTED);
+    }
+    assert_eq!(ret_of(&md), Some(g));
+    set_ret(&md, Some(shorter), BYPASS, true).unwrap();
+    assert_eq!(ret_of(&md), Some(shorter));
+    set_ret(&md, None, BYPASS, true).unwrap();
+    assert_eq!(ret_of(&md), None);
+    let row = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
+    assert!(row.record.provider_attachment.is_empty());
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let e = set_ret(&md, Some(g), PUT_ONLY, true).unwrap_err();
+    assert_eq!(e.code(), lk::LK_OBJECT_LOCK_NOT_ENABLED);
 }

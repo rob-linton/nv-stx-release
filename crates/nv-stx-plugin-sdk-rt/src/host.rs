@@ -57,6 +57,8 @@ pub const LOG_MAX_VALUE: usize = 256;
 pub const LOG_CALLS_PER_INVOCATION: u32 = 32;
 /// Host method 0x000A `emit_metric` (SEAM-16 §3.12.4; capability `metric.emit`; WP-D2-02 slice 7).
 pub const METHOD_EMIT_METRIC: u16 = 0x000A;
+/// Host method 0x0002 `describe` (SEAM-16 §3.12.4; capability `metadata.read`; S3.2).
+pub const METHOD_DESCRIBE: u16 = 0x0002;
 /// `EmitMetricArgs.kind` of a counter: the value is a delta ≥ 0.
 pub const METRIC_KIND_COUNTER: u32 = 1;
 /// `EmitMetricArgs.kind` of a gauge: the value is any i64.
@@ -285,6 +287,23 @@ fn state_key(key: &[u8]) -> Result<(), HostError> {
         return Err(HostError::Refused("a binding key is 1 to 256 bytes"));
     }
     Ok(())
+}
+
+/// Host method 0x0002 `describe` (S3.2): the metadata of the object `source_handle` was issued for, as the broker
+/// keeps it. The handle is the opaque `source_handle` of this invocation's input; an empty one is refused before
+/// sending. The broker refuses any handle it did not issue for this invocation (`EXT_HANDLE_INVALID`).
+pub fn describe(source_handle: &[u8]) -> Result<proto::PermittedMetadata, HostError> {
+    if source_handle.is_empty() {
+        return Err(HostError::Refused(
+            "this invocation was given no source handle",
+        ));
+    }
+    let args = proto::DescribeArgs {
+        source_handle: source_handle.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    call_decoded(METHOD_DESCRIBE, &args)
 }
 
 /// Host method 0x0006 `state_get`: this binding's version and value of `key`, or `None` when the key is absent. A key

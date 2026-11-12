@@ -47,6 +47,8 @@ use crate::session::tests::{case, with_streams};
 // S4.6 tagging slice 2: its own file, a child of this module so it reuses these helpers
 #[path = "legal_hold_tests.rs"]
 mod legal_hold_tests;
+#[path = "retention_tests.rs"]
+mod retention_tests;
 #[path = "tag_write_tests.rs"]
 mod tag_write_tests;
 
@@ -7055,7 +7057,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("x-nv-stx-lock-reason", "owner host lost"),
     ];
     const LIMITS: Headers = &[("content-length", "64"), ("if-match", "\"lim-0\"")];
-    let cases: [Case; 41] = [
+    let cases: [Case; 43] = [
         (O::GetBucketLimits, "GET", "/own", "x-nv-stx-limits", &[]),
         (O::PutBucketLimits, "PUT", "/own", "x-nv-stx-limits", LIMITS),
         (
@@ -7152,6 +7154,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             TAG_DOC,
         ),
         (O::GetObjectLegalHold, "GET", "/own/k", "legal-hold", &[]),
+        // S4.6 Object Lock slice 2: a Retention document is required, a named version allowed
+        (O::PutObjectRetention, "PUT", "/own/k", "retention", TAG_DOC),
+        (O::GetObjectRetention, "GET", "/own/k", "retention", &[]),
         (O::DeleteObject, "DELETE", "/own/k", "", &[]),
         (O::CreateMultipartUpload, "POST", "/own/k", "uploads", &[]),
         (
@@ -7266,6 +7271,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::adapter::put_object_legal_hold_args(p).map(|_| ())
             } else if p.op() == O::GetObjectLegalHold {
                 nv_stx_cp_021_s3::adapter::get_object_legal_hold_args(p).map(|_| ())
+            } else if p.op() == O::PutObjectRetention {
+                // S4.6 Object Lock slice 2: a Metadata target, never normalized: CP-021's retention checks
+                nv_stx_cp_021_s3::adapter::put_object_retention_args(p).map(|_| ())
+            } else if p.op() == O::GetObjectRetention {
+                nv_stx_cp_021_s3::adapter::get_object_retention_args(p).map(|_| ())
             } else if p.op() == O::UploadPartCopy {
                 // S4.6: relayed as a ranged GET of the source and an UploadPart, never normalized: CP-021's checks
                 nv_stx_cp_021_s3::adapter::upload_part_copy_args(p).map(|_| ())
@@ -7665,6 +7675,7 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
             S3OperationId::CompleteMultipartUpload,
             S3OperationId::PutBucketPolicy,
             S3OperationId::PutObjectLegalHold,
+            S3OperationId::PutObjectRetention,
             S3OperationId::PutBucketLimits
         ]
     );
