@@ -692,6 +692,52 @@ fn a_helper_refusal_fails_the_upgrade_and_only_a_failed_one_releases_its_artifac
     );
 }
 
+/// The pilot review's HIGH: a restart never installs a planned upgrade that was not started. DENY: after a plan and a
+/// restart (a new host over the same journal, whose open reconciles the operation store, then the agent's start-time
+/// [`resume`]) the upgrade is still `planned`, its operation has only its `queued` rev, nothing is queued for the
+/// helper and no `dep.upgrade.started` is journalled. ALLOW: the `/start` then answers 202 and the upgrade reaches
+/// `installed` with one `InstallRelease`.
+#[test]
+fn a_restart_leaves_a_planned_upgrade_planned_until_its_start() {
+    let d = tmp("su-planned-restart");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let id = {
+        let h = install_host(&d.0, Duration::from_secs(10));
+        let (_, admin) = tokens(&h);
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            SU_KEY,
+            &plan_body("native-dependency", &native().to_string()),
+        );
+        assert_eq!(s, 201, "{b}");
+        upgrade_id(&b)
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    resume(h.packages.as_ref().unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    let admin = login(&h);
+    let (s, _, b) = show(&h, Some(&admin), &id);
+    assert_eq!(
+        (s, json(&b)["state"].as_str()),
+        (200, Some("planned")),
+        "{b}"
+    );
+    assert_eq!(revs(&h, &id), vec![(1, OperationState::Queued)]);
+    assert_eq!(queued(&d.0), 0, "nothing asked of the helper");
+    assert_eq!(
+        su_audits(&h).iter().map(|a| a.1).collect::<Vec<_>>(),
+        vec![85],
+        "no start audited"
+    );
+    // ALLOW
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "installed");
+    assert_eq!(helper.verbs(), vec!["install_release"]);
+}
+
 /// SEAM-20 INV-ERR-13 and the restart rule. A helper that never answers leaves the upgrade `installing` (the operation
 /// `awaiting_reconciliation`, never failed or installed). After a restart (a new host over the same journal) the view
 /// still says `installing`, and the agent's start-time [`resume`] asks `InstallRelease` again, bound to the latest
