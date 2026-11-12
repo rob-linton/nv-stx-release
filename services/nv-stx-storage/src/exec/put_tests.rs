@@ -3071,7 +3071,7 @@ mod bed_rerun {
                 rt: &tokio::runtime::Runtime,
                 limits: EngineLimits,
                 store: &MemStore,
-                policy: nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+                policy: impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore,
                 edit: impl FnOnce(&mut px::PutTarget),
             ) -> Result<px::Completed, PutFailure> {
                 let stand_ins = bed_view::fixture();
@@ -8584,6 +8584,186 @@ mod bed_rerun {
                 );
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
                 (r, held.seen().len(), sync.count(), ack.locked_count())
+            }
+
+            /// S6.28 A′: a policy-state store a test changes while a PUT's body streams (a revoke), read as
+            /// [`MemPolicyStore`] snapshots it.
+            struct Revocable(Arc<Mutex<nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore>>);
+
+            impl nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore for Revocable {
+                type Snapshot = nv_stx_cp_019_tikv_metadata::test_doubles::MemSnapshot;
+                fn snapshot(
+                    &self,
+                ) -> impl core::future::Future<
+                    Output = Result<Self::Snapshot, nv_stx_metadata::authority::MdError>,
+                > + Send {
+                    // an in-memory snapshot is ready at once: taken under the lock, never held across an await
+                    let snap = {
+                        let m = self.0.lock().unwrap();
+                        let mut f = core::pin::pin!(m.snapshot());
+                        match f.as_mut().poll(&mut core::task::Context::from_waker(
+                            core::task::Waker::noop(),
+                        )) {
+                            core::task::Poll::Ready(s) => s,
+                            core::task::Poll::Pending => panic!("an in-memory snapshot waited"),
+                        }
+                    };
+                    async move { snap }
+                }
+            }
+
+            /// S6.28 A′: one eligible 3-byte PUT over a [`Revocable`] copy of `bed_view::store`, its early view used
+            /// only within `bound`, under `limits`, with `during` run while its body streams (given the store and the
+            /// BenchAck). Answers the PUT's result, the store's snapshots, the background publications and the
+            /// normal-path publications.
+            fn a_prime_put(
+                bound: Duration,
+                limits: EngineLimits,
+                during: impl FnOnce(
+                    &Mutex<nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore>,
+                    &BenchAck,
+                ) + 'static,
+            ) -> (Result<px::Completed, PutFailure>, usize, usize, usize) {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                let sync = Pub::new(Then::Commit);
+                let policy = Arc::new(Mutex::new(bed_view::store(BucketState::Active)));
+                let (hooked, hooked_ack) = (Arc::clone(&policy), Arc::clone(&ack));
+                crate::exec::route_put::DURING_BODY.with(|h| {
+                    *h.borrow_mut() = Some(Box::new(move || during(&hooked, &hooked_ack)));
+                });
+                crate::exec::put::EARLY_VIEW_BOUND.with(|b| b.set(Some(bound)));
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let r = serve_bench_policy(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    limits,
+                    &MemStore::default(),
+                    Revocable(Arc::clone(&policy)),
+                    |_| {},
+                );
+                crate::exec::put::EARLY_VIEW_BOUND.with(|b| b.set(None));
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let snapshots = policy.lock().unwrap().snapshots();
+                (r, snapshots, held.seen().len(), sync.count())
+            }
+
+            /// S6.28 A′: the namespace's policy moved (NsPolicy stripe 0 from 4, the PUT's carried generation, to 5): a
+            /// revoke of what the PUT was admitted under.
+            fn revoke(m: &Mutex<nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore>) {
+                use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+                use nv_stx_metadata::authority::{NamespaceKey as _, PolicyStripeKey, StripeScope};
+                let key = PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                }
+                .encode_in(&ns(A))
+                .unwrap();
+                let value = encode_owned(&ns(A), &key, &bed_view::stripe0(5)).unwrap();
+                m.lock().unwrap().insert(key, value);
+            }
+
+            /// S6.28 A′ (XO ruling (a), (d); SEAM-14 INV-AUZ-29). ALLOW: a valid permit passes: the PUT is answered
+            /// early from the permit view read while its body streamed (one snapshot: the permit read nothing more)
+            /// and published in the background; with no time left in the bound the early view is discarded and the
+            /// view is read after the body as before (two snapshots), and the PUT still passes. DENY: a revoke while
+            /// the body streams, with the body outlasting the bound, is refused: the view read after the body sees the
+            /// moved policy, and nothing is answered early or published on either port.
+            #[test]
+            fn s628_a_prime_a_revoke_during_a_body_past_the_bound_is_refused_and_a_valid_permit_passes()
+             {
+                // ALLOW: the early view answers (no other snapshot)
+                let (r, snapshots, background, sync) =
+                    a_prime_put(Duration::from_secs(2), RECORD_PATH, |_, _| {});
+                assert!(r.is_ok(), "{r:?}");
+                assert_eq!(
+                    snapshots, 1,
+                    "the permit used the view read while the body streamed"
+                );
+                assert_eq!(
+                    (background, sync),
+                    (1, 0),
+                    "answered early, published in the background"
+                );
+                // ALLOW: past the bound the early view is discarded and read again after the body (the fallback)
+                let (r, snapshots, background, sync) =
+                    a_prime_put(Duration::ZERO, RECORD_PATH, |_, _| {});
+                assert!(r.is_ok(), "{r:?}");
+                assert_eq!(
+                    snapshots, 2,
+                    "the stale early view was discarded and the view read after the body"
+                );
+                assert_eq!((background, sync), (1, 0));
+                // DENY: a revoke while the body streams, the body held past the bound
+                let (r, snapshots, background, sync) =
+                    a_prime_put(Duration::from_millis(20), RECORD_PATH, |m, _| {
+                        revoke(m);
+                        std::thread::sleep(Duration::from_millis(60));
+                    });
+                assert!(
+                    r.is_err(),
+                    "a PUT whose policy was revoked during its body was answered"
+                );
+                assert_eq!(snapshots, 2, "the view was read again after the body");
+                assert_eq!(
+                    (background, sync),
+                    (0, 0),
+                    "nothing answered early or published"
+                );
+            }
+
+            /// S6.28 A′ review MED-1 (XO, 12 Nov 2026). DENY: an overwrite larger than one held record takes no early
+            /// place, so a GET of its key while its body streams is not held behind it: the GET's read barrier
+            /// (`bench_ack::read_barrier`, `wait_key`) passes at once, where before the fix it waited out
+            /// `READ_BARRIER` (5 s) and the GET was answered 503. The overwrite still succeeds, on the normal path.
+            /// PRESERVE: a one-record PUT still takes its early place at admit, and the same probe sees that place
+            /// while its body streams (so the probe watches places), and it is still answered early.
+            #[test]
+            fn s628_a_prime_a_get_during_a_larger_overwrite_is_not_held_by_its_place() {
+                let probe = |seen: Arc<Mutex<Option<bool>>>| {
+                    move |_: &Mutex<_>, ack: &BenchAck| {
+                        let passed = ack.wait_key(
+                            tid(BUCKET),
+                            crate::exec::tests::KEY,
+                            Duration::from_millis(50),
+                        );
+                        *seen.lock().unwrap() = Some(passed);
+                    }
+                };
+                // DENY: a 3-byte body planned as two 2-byte records is not held as one record
+                let seen = Arc::new(Mutex::new(None));
+                let larger = EngineLimits {
+                    record_size: 2,
+                    ..RECORD_PATH
+                };
+                let (r, _, background, sync) =
+                    a_prime_put(Duration::from_secs(2), larger, probe(Arc::clone(&seen)));
+                assert!(r.is_ok(), "{r:?}");
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    Some(true),
+                    "a GET of the key waited on the place of a larger overwrite while its body streamed"
+                );
+                assert_eq!((background, sync), (0, 1), "published on the normal path");
+                // PRESERVE: one held record: the early place is there while the body streams
+                let seen = Arc::new(Mutex::new(None));
+                let (r, _, background, sync) = a_prime_put(
+                    Duration::from_secs(2),
+                    RECORD_PATH,
+                    probe(Arc::clone(&seen)),
+                );
+                assert!(r.is_ok(), "{r:?}");
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    Some(false),
+                    "a one-record PUT's early place is held while its body streams"
+                );
+                assert_eq!((background, sync), (1, 0), "answered early");
             }
 
             /// S6.25 slice 1 item 1, H1 (SEAM-06 §3.9 rows 9-13, INV-LK-04, INV-LK-47). DENY: a one-sync-eligible PUT
