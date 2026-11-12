@@ -197,6 +197,16 @@ pub trait RecordIds {
     /// # Errors
     /// The minter's entropy error, unchanged; never a fallback.
     fn record_id(&mut self) -> Result<RecordId, NvStxError>;
+
+    /// S4.12 slice 1: a fresh stripe ID (SEAM-02 `EcGroupId`, from the OS CSPRNG through the kernel's mint, SEAM-04
+    /// INV-PF-34) for an erasure-coded PUT. A minter that draws none refuses (`ERR_INTERNAL`), and the PUT fails before
+    /// any record of its stripe is written.
+    ///
+    /// # Errors
+    /// The minter's entropy error, unchanged; `ERR_INTERNAL` from a minter that draws no stripe ID.
+    fn ec_group_id(&mut self) -> Result<nv_stx_types::id::EcGroupId, NvStxError> {
+        Err(refuse(err::ERR_INTERNAL))
+    }
 }
 
 /// What a finished body hands to permit matching and publication. Built only by [`PutSession::finish`]; its fields are
@@ -207,6 +217,8 @@ pub struct PutReady {
     sha256: [u8; 32],
     receipts: Vec<DurabilityReceipt>,
     inline: Option<InlineBody>,
+    /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity records); `None` for every other body.
+    ec: Option<super::ec::EcRows>,
 }
 
 /// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
@@ -314,6 +326,11 @@ impl PutReady {
     /// The records' durability receipts, in object order.
     pub fn receipts(&self) -> &[DurabilityReceipt] {
         &self.receipts
+    }
+    /// S4.12 slice 1: an erasure-coded PUT's stripe rows (descriptor and parity receipts), which its publication
+    /// writes beside the data records' rows ([`super::publication::PublishRequest::ec`]); `None` for every other body.
+    pub fn ec(&self) -> Option<&super::ec::EcRows> {
+        self.ec.as_ref()
     }
     /// B4: the body when it is carried inline (then there are no receipts).
     pub fn inline(&self) -> Option<&InlineBody> {
@@ -614,7 +631,15 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// written here; [`PutSession::finish_deferred`] hands it to the caller, which writes it after the verdict.
     #[cfg(feature = "object-meta")]
     defer: bool,
+    /// S4.12 slice 1: the stripe of an erasure-coded PUT, when [`Self::set_ec`] made one.
+    #[cfg(feature = "ec-provisional")]
+    ec: Option<ec_session::EcState<'s>>,
 }
+
+/// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
+#[cfg(feature = "ec-provisional")]
+#[path = "put_ec.rs"]
+mod ec_session;
 
 impl<St: EncodedStore> core::fmt::Debug for PutSession<'_, St> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -770,6 +795,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             failed: false,
             #[cfg(feature = "object-meta")]
             defer: false,
+            #[cfg(feature = "ec-provisional")]
+            ec: None,
         })
     }
 
@@ -1094,6 +1121,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 
     /// Writes every gathered record in one `write_records` call (one `fdatasync`), or over the stripe (S6.27).
     async fn write_pending(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        #[cfg(feature = "ec-provisional")]
+        if self.ec.is_some() {
+            return self.write_ec(ids).await;
+        }
         if self.stripe.is_some() {
             return self.write_striped(ids).await;
         }
@@ -1228,6 +1259,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 sha256,
                 receipts: Vec::new(),
                 inline: Some(InlineBody { bytes, sha256 }),
+                ec: None,
             });
         }
         // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt (a stripe's job in flight included)
@@ -1237,11 +1269,24 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         {
             return Err(refuse(err::ERR_INTERNAL));
         }
+        // S4.12 slice 1: an erasure-coded PUT's stripe rows, from the stripe it wrote and the engine's own digest
+        #[cfg(feature = "ec-provisional")]
+        let ec = ec_session::rows(
+            self.ec.as_ref(),
+            &self.scope,
+            self.security_domain,
+            self.record_size,
+            &sha256,
+            logical_length,
+        )?;
+        #[cfg(not(feature = "ec-provisional"))]
+        let ec = None;
         Ok(PutReady {
             logical_length,
             sha256,
             receipts: self.receipts,
             inline: None,
+            ec,
         })
     }
 }
@@ -1346,6 +1391,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                         bytes: bytes.clone(),
                         sha256,
                     }),
+                    ec: None,
                 },
                 Some(DeferredRecord {
                     lane,
@@ -1370,6 +1416,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 sha256,
                 receipts: Vec::new(),
                 inline: None,
+                ec: None,
             },
             Some(DeferredRecord {
                 lane: CommitLane {
@@ -1509,6 +1556,7 @@ impl PutReady {
                 sha256,
                 receipts: vec![receipt],
                 inline: None,
+                ec: None,
             },
             PermitVerdict {
                 commit_id,

@@ -7,14 +7,16 @@
 //!   per uid, 15 non-root), keys the throttle and the refusal fold, and binds a challenge. Only a recovery session
 //!   reaches a recovery operation; node-root alone gets 401.
 //! - **Framing** as `agent.mgmt.local`: one request per connection within 10 s, head at most 64 KiB, a body only on the
-//!   two login `POST`s and (slice 4) `POST /v1/recovery/providers`, by `Content-Length`, at most 16 KiB (the providers
-//!   row's `max_bytes`).
+//!   two login `POST`s, (slice 4) `POST /v1/recovery/providers`, (slice 5) `POST /v1/recovery/bundles` and (S2.18)
+//!   `POST /v1/recovery/journal/rebuild`, by `Content-Length`, at most 16 KiB (each row's `max_bytes`).
 //! - **Order** (R3): head refusals; the two pre-authentication `POST`s; the bearer (anything but a valid `nvx1v_` for
 //!   `Recovery(this node)` is 401); `route::resolve` (no row: concealed 404; a row of another class: 421
 //!   `MGT_AUTHORITY_MISMATCH`); a reserved Recovery row: 501 `ERR_FEATURE_PLANNED`; the handler (`GET /v1/recovery`,
-//!   `GET /v1/recovery/evidence` since slice 2, the bodiless `POST /v1/recovery/resume` since slice 3, or `POST
-//!   /v1/recovery/providers` since slice 4), which runs the policy standing check first. The providers create then runs
-//!   on the runtime, outside the blocking task (it waits on the blocking pool itself).
+//!   `GET /v1/recovery/evidence` since slice 2, the bodiless `POST /v1/recovery/resume` since slice 3, `POST
+//!   /v1/recovery/providers` since slice 4, `POST /v1/recovery/bundles` since slice 5, or `POST
+//!   /v1/recovery/journal/rebuild` since S2.18), which runs the policy standing
+//!   check first. The providers create then runs on the runtime, outside the blocking task (it waits on the blocking
+//!   pool itself).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,8 +25,9 @@ use std::time::Duration;
 use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, mgt};
 use nv_stx_mgmt_api::recovery::{
-    RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH, RECOVERY_PATH, RECOVERY_PROVIDERS_PATH,
-    RECOVERY_RESUME_PATH, RECOVERY_SESSIONS_PATH,
+    RECOVERY_BUNDLES_PATH, RECOVERY_CHALLENGES_PATH, RECOVERY_EVIDENCE_PATH,
+    RECOVERY_JOURNAL_REBUILD_PATH, RECOVERY_PATH, RECOVERY_PROVIDERS_PATH, RECOVERY_RESUME_PATH,
+    RECOVERY_SESSIONS_PATH,
 };
 use nv_stx_mgmt_api::route::{self, BodyKind, RouteClass};
 use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix, read_group_gid};
@@ -175,7 +178,8 @@ pub(crate) fn serve(l: &UnixListenerHandle, host: &Arc<ClaimHost>, rt: &tokio::r
 enum Input {
     Challenge(Vec<u8>),
     Session(Vec<u8>),
-    /// Any other request: authenticated, then resolved; `body` is empty but for `POST /v1/recovery/providers`.
+    /// Any other request: authenticated, then resolved; `body` is empty but for `POST /v1/recovery/providers`, `POST
+    /// /v1/recovery/bundles` and `POST /v1/recovery/journal/rebuild`.
     Other {
         method: String,
         target: String,
@@ -184,10 +188,18 @@ enum Input {
     },
 }
 
-/// The body bound of a session route that takes a JSON body: `POST /v1/recovery/providers` only, its registry row's
-/// `max_bytes` (never above the socket's [`MAX_BODY_BYTES`]); `None` for every other request.
+/// The body bound of a session route that takes a JSON body: `POST /v1/recovery/providers`, `POST
+/// /v1/recovery/bundles` and `POST /v1/recovery/journal/rebuild` only, its registry row's `max_bytes` (never above the socket's [`MAX_BODY_BYTES`]); `None` for
+/// every other request.
 fn session_body_bound(method: &str, target: &str) -> Option<usize> {
-    if method != "POST" || target != RECOVERY_PROVIDERS_PATH {
+    if method != "POST"
+        || ![
+            RECOVERY_PROVIDERS_PATH,
+            RECOVERY_BUNDLES_PATH,
+            RECOVERY_JOURNAL_REBUILD_PATH,
+        ]
+        .contains(&target)
+    {
         return None;
     }
     match route::resolve(method, target)?.0.body {
@@ -198,7 +210,8 @@ fn session_body_bound(method: &str, target: &str) -> Option<usize> {
     }
 }
 
-/// Reads one request: the head, and the body of the two login `POST`s and `POST /v1/recovery/providers` only.
+/// Reads one request: the head, and the body of the two login `POST`s, `POST /v1/recovery/providers` and `POST
+/// /v1/recovery/bundles` only.
 async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Result<Input, Refusal> {
     // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
     let mut buf = Vec::with_capacity(1024);
@@ -299,7 +312,7 @@ impl From<Reply> for Routed {
 }
 
 /// Steps 3-6 of the order for a request that is not a login `POST`; `rq` is the request's ID and `body` the one
-/// `POST /v1/recovery/providers` carries.
+/// `POST /v1/recovery/providers` or `POST /v1/recovery/bundles` carries.
 fn authenticated(
     host: &ClaimHost,
     method: &str,
@@ -340,6 +353,12 @@ fn authenticated(
                 Ok(a) => Routed::Install(Box::new(a)),
                 Err(r) => r.into(),
             }
+        }
+        RouteClass::Recovery { stage: None } if path == RECOVERY_BUNDLES_PATH => {
+            super::bundles::import(host, &session, &body, rq).into()
+        }
+        RouteClass::Recovery { stage: None } if path == RECOVERY_JOURNAL_REBUILD_PATH => {
+            super::journal_rebuild::rebuild(host, &session, &body, rq).into()
         }
         RouteClass::Recovery { stage: None } => {
             Reply::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)).into()

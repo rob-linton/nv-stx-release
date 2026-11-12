@@ -598,7 +598,9 @@ fn publish_req<'a>(
         gate: None,
         job: None,
         versioning: None,
+        retention: Default::default(),
         writer: None,
+        ec: None,
     }
 }
 
@@ -1271,6 +1273,8 @@ async fn preserve_complete_then_get_round_trip() {
             placement_generation: 7,
             checksum_alg: 0,
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
+            versioning: None,
+            retention_time: None,
         },
     )
     .await
@@ -1318,7 +1322,9 @@ async fn preserve_complete_then_get_round_trip() {
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         };
         commit_part(
             &md,
@@ -1365,6 +1371,8 @@ async fn preserve_complete_then_get_round_trip() {
             metadata: None,
             gated: None,
             gate: None,
+            versioning: None,
+            retention_time: None,
         },
     )
     .await
@@ -1554,7 +1562,9 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         },
     )
     .await
@@ -1725,7 +1735,9 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         gate: None,
         job: None,
         versioning: None,
+        retention: Default::default(),
         writer: None,
+        ec: None,
     };
     // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
@@ -1849,7 +1861,9 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         },
     ))
     .unwrap();
@@ -1966,7 +1980,9 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
+            ec: None,
         },
     )
     .await
@@ -2217,7 +2233,9 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         gate: None,
         job: None,
         versioning: None,
+        retention: Default::default(),
         writer: None,
+        ec: None,
     };
     // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {

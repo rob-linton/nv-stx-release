@@ -29,6 +29,11 @@ pub enum Op {
     GetBucketVersioning,
     /// (S4.6 slice 1) `PUT /{b}?versioning` (SEAM-07 §3.8 row 7): decided by the version-lifecycle provider.
     PutBucketVersioning,
+    /// (S4.6 Object Lock slice 2) `PUT /{b}?object-lock` (SEAM-07 §3.8 row 40): the bucket's Object Lock
+    /// configuration, from the `ObjectLockConfiguration` document in the body.
+    PutObjectLockConfiguration,
+    /// (S4.6 Object Lock slice 2) `GET /{b}?object-lock` (SEAM-07 §3.8 row 41).
+    GetObjectLockConfiguration,
     PutBucketPolicy,
     GetBucketPolicy,
     DeleteBucketPolicy,
@@ -323,6 +328,9 @@ pub fn classify<'a>(
             // Slice 1 of SEAM-21: exactly `x-nv-stx-limits` with no value or an empty one (names are case-sensitive)
             b"GET" if only_flag(&ps, b"x-nv-stx-limits") => Op::GetBucketLimits,
             b"PUT" if only_flag(&ps, b"x-nv-stx-limits") => Op::PutBucketLimits,
+            // S4.6 Object Lock slice 2: exactly `object-lock`, with no value or an empty one
+            b"GET" if only_flag(&ps, b"object-lock") => Op::GetObjectLockConfiguration,
+            b"PUT" if only_flag(&ps, b"object-lock") => Op::PutObjectLockConfiguration,
             b"GET"
                 if ps
                     .iter()
@@ -479,6 +487,20 @@ mod tests {
                 Some("versioning"),
                 false,
                 Op::PutBucketVersioning,
+            ),
+            (
+                "PUT",
+                "/b",
+                Some("object-lock"),
+                false,
+                Op::PutObjectLockConfiguration,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("object-lock="),
+                false,
+                Op::GetObjectLockConfiguration,
             ),
             ("PUT", "/b", Some("policy"), false, Op::PutBucketPolicy),
             ("GET", "/b", Some("policy="), false, Op::GetBucketPolicy),
@@ -1092,7 +1114,12 @@ mod tests {
             ("GET", "/b", Some("versioning=x"), false), // GetBucketVersioning takes no value
             ("GET", "/b", Some("versioning&acl"), false), // nor a second parameter
             ("GET", "/b/k", Some("versioning"), false), // nor a key
-            ("GET", "/b/k", Some("tagging=x"), false),  // GetObjectTagging takes no value
+            ("PUT", "/b", Some("object-lock=x"), false), // PutObjectLockConfiguration takes no value
+            ("GET", "/b", Some("object-lock&acl"), false), // nor a second parameter
+            ("PUT", "/b/k", Some("object-lock"), false), // nor a key
+            ("GET", "/b/k", Some("object-lock"), false),
+            ("DELETE", "/b", Some("object-lock"), false), // there is no DeleteObjectLockConfiguration
+            ("GET", "/b/k", Some("tagging=x"), false),    // GetObjectTagging takes no value
             ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
             ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
             ("PUT", "/b/k", Some("tagging&versionId=1abc"), false), // a version's PutObjectTagging

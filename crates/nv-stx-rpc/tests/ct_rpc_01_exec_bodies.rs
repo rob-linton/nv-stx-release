@@ -299,9 +299,10 @@ fn ct_rpc_02_exec_bodies_truncated() {
     }
     // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
     // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases;
-    // 120 before S4.7's thirteen identity-mapping cases
+    // 120 before S4.7's thirteen identity-mapping cases; 133 before S4.6 Object Lock slice 2's five bucket-target
+    // cases (BucketTarget.object_lock_enabled, tag 8)
     assert_eq!(
-        n, 133,
+        n, 138,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -427,6 +428,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketTarget", "grant_id", 6),
     // Slice 1 of SEAM-21 (pilot): the bucket-limits write's If-Match generation
     ("exec", "BucketTarget", "expected_generation", 7),
+    // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, 10 November 2026): the CREATE-only lock flag (bit 23)
+    ("exec", "BucketTarget", "object_lock_enabled", 8),
     // S1.14 task 3 (pilot): CreateTenantPrincipal
     ("exec", "TargetIdentity", "principal", 10),
     ("exec", "PrincipalTarget", "op", 1),
@@ -544,6 +547,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketDone", "grant_id", 3),
     ("exec", "BucketDone", "document", 4),
     ("exec", "BucketDone", "limits_generation", 5),
+    // S4.6 Object Lock slice 2: GetObjectLockConfiguration's answer
+    ("exec", "BucketDone", "object_lock", 6),
     ("exec", "Outcome", "principal", 6),
     ("exec", "PrincipalDone", "principal_id", 1),
     ("exec", "PrincipalDone", "access_key_id", 2),

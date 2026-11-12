@@ -1312,7 +1312,10 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         // bit 12 (OD-RPC-15 (b)): a Dispatch may reserve its own credit at check e (exec `admit`, `GrantSlot::reserve_inline`)
         .with(Feature::EXEC_RESERVE_INLINE)
         // S4.6 slice 3c: a DELETE whose context names a version removes exactly it (object-io `delete_named`)
-        .with(Feature::EXEC_DELETE_VERSION);
+        .with(Feature::EXEC_DELETE_VERSION)
+        // S4.6 Object Lock slice 2: a lock-enabled CreateBucket (BucketTarget.object_lock_enabled) and bucket ops 8/9
+        // (exec::serve `put_lock_config` / `get_lock_config`); with no lock provider bound each is answered 501 here
+        .with(Feature::EXEC_OBJECT_LOCK_CONFIG);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
@@ -3819,6 +3822,8 @@ mod tests {
         assert!(s.contains(Feature::PERMIT_SHA256));
         // §3.3: the continued Complete part list is supported, never required
         assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
+        // S4.6 Object Lock slice 2: bit 23 (lock-enabled create, bucket ops 8/9) is supported, never required
+        assert!(s.contains(Feature::EXEC_OBJECT_LOCK_CONFIG));
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert!(!s.contains(Feature::META_LIST_VERSIONS));
         assert_eq!(o.role, ServiceRole::Storage);

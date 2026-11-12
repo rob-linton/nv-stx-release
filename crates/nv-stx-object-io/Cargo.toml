@@ -55,6 +55,11 @@ bytes = { workspace = true }
 # Option (A) (small-put-parity.md; XO 8 and 9 November 2026): `PutSession::finish_keeping_lane` and `CommitLane`,
 # which write a PUT's OBJECT_META record (its commit mark) after the verdict. Enabled by nv-stx-storage's data path.
 object-meta = ["nv-stx-format/object-meta"]
+# S4.12 slice 1 (XO approval, 12 November 2026, option (a)): erasure-coded single-stripe PUTs and their degraded GET
+# (`pipeline::ec`): the SEAM-04 §3.12 stripe descriptor codec and SEAM-03's StripeDescriptor `0x25` record and
+# RecordDirectory `stripe` reference. Coding scheme 0x8001 is OD-PF-14 provisional (generic-host only, replaceable at
+# M2). Enabled by nv-stx-storage's data path; without it no EC code is compiled and R11 still refuses `stripe`.
+ec-provisional = ["nv-stx-format/ec-provisional", "nv-stx-metadata/ec-provisional"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

@@ -665,6 +665,15 @@ impl DevMode {
         self.floors.load()
     }
 
+    /// Refolds the floor store after an in-place journal rebuild (`POST /v1/recovery/journal/rebuild`), as a restart
+    /// would ([`JournalFloorStore::refold_after_rebuild`]). Takes the floor store's locks only, never the state's.
+    ///
+    /// # Errors
+    /// The floor store's refusal (a poisoned lock).
+    pub(crate) fn refold_floors_after_rebuild(&self) -> Result<(), FloorError> {
+        self.floors.refold_after_rebuild()
+    }
+
     /// The armed failpoints (WP-D1-11): `dev.faults.arm` arms into it holding [`Self::read`].
     #[cfg(any(test, feature = "dev-failpoints"))]
     pub(crate) fn faults(&self) -> &FaultRegistry {

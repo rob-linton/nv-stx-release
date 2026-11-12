@@ -510,7 +510,8 @@ pub struct BucketTarget {
     /// DELETE, PUT_POLICY and DELETE_POLICY: 16-byte `BucketId`; empty for CREATE.
     #[prost(bytes = "vec", tag = "3")]
     pub bucket: Vec<u8>,
-    /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; empty otherwise.
+    /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; PUT_VERSIONING: one
+    /// byte; PUT_LOCK_CONFIG (S4.6 Object Lock slice 2): the 6-byte configuration; empty otherwise.
     #[prost(bytes = "vec", tag = "4")]
     pub document: Vec<u8>,
     /// CREATE_GRANT (WP-D2-05 task 2 PR-2): the extension release's 32-byte digest; empty otherwise.
@@ -523,6 +524,11 @@ pub struct BucketTarget {
     /// bucket with no limits document yet); 0 for every other op. Its `document` is the SEAM-21 JSON change.
     #[prost(uint64, tag = "7")]
     pub expected_generation: u64,
+    /// CREATE only (S4.6 Object Lock slice 2; SEAM-08 co-owner ruling of 10 November 2026): an Object Lock enabled
+    /// bucket (S3 `x-amz-bucket-object-lock-enabled: true`). Set on any other op it is refused; sent only on a session
+    /// that negotiated `Feature::EXEC_OBJECT_LOCK_CONFIG`.
+    #[prost(bool, tag = "8")]
+    pub object_lock_enabled: bool,
 }
 
 /// `BucketTarget.op`: CreateBucket.
@@ -546,6 +552,12 @@ pub const BUCKET_OP_GET_LIMITS: u32 = 8;
 /// `BucketTarget.op`: PutBucketLimits (SEAM-21 slice 1, pilot): the bucket, the JSON change in `document` and the
 /// `expected_generation`.
 pub const BUCKET_OP_PUT_LIMITS: u32 = 9;
+/// `BucketTarget.op`: PutObjectLockConfiguration (S4.6 Object Lock slice 2): the bucket and the 6-byte configuration
+/// `document` (`exec::LOCK_CONFIG_LEN`); storage's version-lifecycle provider admits and encodes it.
+pub const BUCKET_OP_PUT_LOCK_CONFIG: u32 = 10;
+/// `BucketTarget.op`: GetObjectLockConfiguration (S4.6 Object Lock slice 2): the bucket only; `BucketDone.object_lock`
+/// answers the configuration.
+pub const BUCKET_OP_GET_LOCK_CONFIG: u32 = 11;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -1133,6 +1145,10 @@ pub struct BucketDone {
     /// (at least 1); 0 for every other op.
     #[prost(uint64, tag = "5")]
     pub limits_generation: u64,
+    /// (S4.6 Object Lock slice 2) GET_LOCK_CONFIG: the bucket's configuration, the 6-byte form of
+    /// `BucketTarget.document` (`exec::LOCK_CONFIG_LEN`); empty for every other op.
+    #[prost(bytes = "vec", tag = "6")]
+    pub object_lock: Vec<u8>,
 }
 
 /// A committed multipart part record (pilot).

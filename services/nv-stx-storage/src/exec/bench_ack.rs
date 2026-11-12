@@ -268,6 +268,9 @@ pub(crate) struct BenchAck {
     /// S6.25 slice 1 item 1: eligible PUTs whose permit view held a writer lock on the key (`KeyLock::Refuses`),
     /// taken two-sync.
     locked: AtomicU64,
+    /// S4.6 Object Lock slice 2 step 2d (OL2 D1): eligible PUTs whose permit view held the bucket's field 64 (a
+    /// lock-enabled bucket), taken two-sync.
+    lock_enabled: AtomicU64,
     /// S6.25 slice 1 (note 1, S6.22 v5 §8): answered PUTs whose publication a writer lock refused after the answer;
     /// each is an integrity alarm ([`publish_answered`]), unreachable while every writer of the key's lock record fences
     /// the key first ([`fence_key_writer`]) and the permit view reads the lock.
@@ -1213,6 +1216,22 @@ impl BenchAck {
     #[cfg(test)]
     pub(crate) fn pre_tso_count(&self) -> u64 {
         self.pre_tso.load(Ordering::Relaxed)
+    }
+
+    /// S4.6 Object Lock slice 2 step 2d (OL2 D1): an eligible PUT's permit view held its bucket's field 64, so it took
+    /// two-sync (one-sync is off for lock-enabled buckets).
+    pub(crate) fn lock_enabled_two_sync(&self) {
+        let n = self
+            .lock_enabled
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, "OL2 D1: a lock-enabled bucket; this PUT takes two-sync");
+    }
+
+    /// The count of [`Self::lock_enabled_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn lock_enabled_count(&self) -> u64 {
+        self.lock_enabled.load(Ordering::Relaxed)
     }
 
     /// S6.25 slice 1 item 1: an eligible PUT's permit view held a writer lock on its key that the publication guard
@@ -2748,6 +2767,9 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // S4.6 slice 2a: the bound provider decides as for a two-sync PUT; a bucket that became versioned since the
         // ack fails closed rather than taking the unversioned row
         versioning: super::put::version_policy(),
+        // S4.6 Object Lock slice 2 step 2d (OL2 D1): G11 was decided at the PUT's order stamp, on the permit view that
+        // admitted it one-sync with no field 64 (`PutExec::permit_early_with`); never re-judged after the answer
+        retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::DecidedAtStamp,
         etag: job.etag.clone(),
         committed_at_ns: job.committed_at_ns,
         tso_ordered: job.tso_ordered,
@@ -2770,6 +2792,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // S4.6 slice 3: a PUT presenting a writer-lock token is never eligible (`PutExec::early_eligible`), so an
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
+        ec: None,
     }
 }
 

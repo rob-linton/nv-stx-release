@@ -764,7 +764,12 @@ pub(crate) async fn product_prestart(
                 )
                 .with_cluster(start.identity.cluster())
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
-                .with_put_zero_copy(cfg.put_zero_copy);
+                .with_put_zero_copy(cfg.put_zero_copy)
+                // S4.12 slice 1: `ec_layout` with the injected coder; set with none injected, the start is refused
+                .with_ec(
+                    crate::ec::at_start(cfg.ec_layout, crate::ec::installed_coder())
+                        .map_err(StartError::Config)?,
+                );
                 // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
                 // with the start-time crash replay above. Its fallbacks come from the signed catalog before anything is
                 // served: more than one `holders[]` node, or a bucket versioning that cannot be read, sends every PUT
@@ -1098,6 +1103,11 @@ async fn start_and_serve(
             .with_drive_writers(cfg.drive_writers)
             // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
             .with_put_zero_copy(cfg.put_zero_copy)
+            // S4.12 slice 1: `ec_layout` with the injected coder; set with none injected, the start is refused
+            .with_ec(
+                crate::ec::at_start(cfg.ec_layout, crate::ec::installed_coder())
+                    .map_err(StartError::Config)?,
+            )
             .with_cluster(ident.cluster())
             .with_writer_lock_acquire(cfg.writer_lock_acquire)
             .with_builtin_indexes(crate::exec::index_feed::IndexFields {
@@ -1406,7 +1416,7 @@ async fn start_and_serve(
             drop(read);
             Box::new(crate::pools::Unhosted)
         };
-        // S6.29: the data I/O keys are data-path keys; a build without a data path keeps CP-014's buffered default
+        // S6.29: the data I/O keys are data-path keys; a build without a data path keeps CP-014's default
         #[cfg(feature = "data-path")]
         let data_io = cfg.data_io;
         #[cfg(not(feature = "data-path"))]

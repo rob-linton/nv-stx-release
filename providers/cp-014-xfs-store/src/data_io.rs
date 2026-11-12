@@ -4,17 +4,17 @@
 //! Under rt=4 PUT/GET load the host reclaimed directly (allocstall, pgscan_direct) while every GET read its segment
 //! through the page cache. Three storage keys select the I/O, per pool ([`DataIo`]):
 //! - `data_read_mode` ([`ReadMode`]):
-//!   - `buffered` (the default): the read as before; the segment is opened `O_NOATIME` (without it on `EPERM`).
+//!   - `buffered`: the read as before; the segment is opened `O_NOATIME` (without it on `EPERM`).
 //!   - `dontneed`: the same read, then `posix_fadvise(DONTNEED)` over the span just read. The pages are clean: a
 //!     record is readable only after its `fdatasync`. An advice error is ignored and counted.
-//!   - `direct`: a second, lazily opened `O_DIRECT` descriptor of the segment; the aligned superset of the span is read
-//!     into a thread-local bounce buffer of 4096-aligned pages, and only the exact span is copied out
-//!     ([`read_direct_exact`]). The CRC checks then run on the caller's bytes exactly as on a buffered read
+//!   - `direct` (the default, [`DataIo::default`]): a second, lazily opened `O_DIRECT` descriptor of the segment; the
+//!     aligned superset of the span is read into a thread-local bounce buffer of 4096-aligned pages, and only the exact
+//!     span is copied out ([`read_direct_exact`]). The CRC checks then run on the caller's bytes exactly as on a buffered read
 //!     (SEAM-04 §3.17: verify before release is unchanged).
 //! - `data_direct_min_bytes`: only a read of at least this many bytes uses `dontneed` or `direct`; smaller reads stay
 //!   buffered in every mode.
-//! - `data_write_dontneed`: after a batch's covering `fdatasync` returned OK, and before its receipts, the batch's span
-//!   is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
+//! - `data_write_dontneed` (on by default): after a batch's covering `fdatasync` returned OK, and before its receipts,
+//!   the batch's span is advised `DONTNEED` (advisory: an error is ignored and counted; never on a failed sync).
 //!
 //! - `data_write_direct` (S6.27 c)): a record whose payload is at least `data_direct_min_bytes`, and whose span starts
 //!   and ends on a 4096-byte boundary, is written through a second, lazily opened `O_DIRECT` descriptor of the segment
@@ -107,8 +107,9 @@ pub struct DataIo {
 impl Default for DataIo {
     fn default() -> Self {
         DataIo {
-            read_mode: ReadMode::Buffered,
-            write_dontneed: false,
+            // S6.29 p1ab (12 Nov 2026): direct reads and write-side DONTNEED held AU at rt=4 where buffered failed
+            read_mode: ReadMode::Direct,
+            write_dontneed: true,
             direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
             write_direct: false,
         }
@@ -764,8 +765,8 @@ mod tests {
         for w in ["", "Buffered", "DIRECT", "mmap", "dont-need"] {
             assert_eq!(ReadMode::parse(w), None, "{w}");
         }
-        assert_eq!(DataIo::default().read_mode, ReadMode::Buffered);
-        assert!(!DataIo::default().write_dontneed);
+        assert_eq!(DataIo::default().read_mode, ReadMode::Direct);
+        assert!(DataIo::default().write_dontneed);
         assert_eq!(DataIo::default().direct_min_bytes, 1 << 20);
     }
 

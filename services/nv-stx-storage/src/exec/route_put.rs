@@ -811,6 +811,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// S6.27: the stripe over the node's pools (`scope` is its home), set right after the bench hold so a held record
     /// never stripes; `None` writes every record through `store` under `scope`.
     pub(crate) stripe: Option<nv_stx_object_io::pipeline::put::StripePlan<'a>>,
+    /// S4.12 slice 1: the node's EC plan (`ec_layout`), tried before `stripe`; a PUT it applies to is written as one
+    /// erasure-coded stripe and takes no `stripe`. `None` (the default: no `ec_layout`) changes nothing.
+    pub(crate) ec: Option<nv_stx_object_io::pipeline::ec::EcPlan<'a>>,
     /// The publication port: in product `MdPublisher` over the metadata store the GET engine reads.
     pub(crate) publisher: &'a Pb,
     /// The runtime the async engine and metadata calls run on.
@@ -895,6 +898,8 @@ where
         return Err(failure(RpcStatus::Failed, err::ERR_FEATURE_NOT_INSTALLED));
     }
     let write_scope = a.scope.clone();
+    // S4.12 slice 1: a whole-object PUT that fits one stripe is cut into exactly k records (`super::ec::limits`)
+    let (ec_plan, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let mut put = PutExec::accept(
         a.session,
         a.admitted,
@@ -902,7 +907,7 @@ where
         a.scope,
         a.lb,
         Timeouts::default(),
-        &a.limits,
+        &limits,
         entropy,
         Instant::now(),
     )?;
@@ -934,7 +939,15 @@ where
     }
     // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is a host bug, answered
     // before any byte (fail closed, never a silent fallback to one pool)
-    if let Some(plan) = a.stripe
+    let coded = match ec_plan.map(|plan| put.set_ec(plan)) {
+        None => false,
+        Some(Ok(on)) => on,
+        Some(Err(e)) => {
+            tracing::error!(err.code = %e.code(), "exec: a PUT's EC plan was refused before any byte");
+            return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL));
+        }
+    };
+    if let Some(plan) = a.stripe.filter(|_| !coded)
         && let Err(e) = put.set_stripe(plan)
     {
         tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
@@ -1338,6 +1351,13 @@ where
             Early::Locked(code) => {
                 drop(slot);
                 bench.ack.locked_two_sync(code);
+            }
+            // SEAM-05 INV-IO-01: one-sync is off for lock-enabled buckets (OL2 D1, nv-stx5 + nv-stx-8c, 10 Nov 2026);
+            // the slot is dropped (nothing published, its place released), and the PUT is a key writer on the normal
+            // path below, answered only after its publication
+            Early::LockEnabled => {
+                drop(slot);
+                bench.ack.lock_enabled_two_sync();
             }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
