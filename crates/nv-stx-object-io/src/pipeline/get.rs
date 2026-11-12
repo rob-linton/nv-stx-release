@@ -534,9 +534,17 @@ struct Window {
     slot: Option<(HostPool, u32)>,
     /// S4.12 slice 1: the erasure-coded stripe this window's record belongs to and its member index, when the engine
     /// holds a parity coder; `None` reads as before.
+    #[cfg_attr(
+        not(feature = "ec-provisional"),
+        allow(dead_code, reason = "read only by the ec-provisional rebuild")
+    )]
     ec: EcRef,
     /// S4.12 slice 1: the record's pool is not open on this node, so the window is rebuilt from its stripe without a
     /// read of its own (always `false` without a stripe).
+    #[cfg_attr(
+        not(feature = "ec-provisional"),
+        allow(dead_code, reason = "read only by the ec-provisional rebuild")
+    )]
     degraded: bool,
 }
 
