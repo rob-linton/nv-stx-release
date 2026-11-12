@@ -22,9 +22,9 @@
 //! method without an implementation answers `EXT_UNSUPPORTED`, never a fake success. S3.2 adds 0x0002 `describe`
 //! (`metadata.read`): an `object.pre-publish` or `object.committed` invocation whose allowlist holds it gets one Source
 //! handle (a `HandleRef` bound to this session and invocation, `broker::handles`) for the object it is invoked on, and
-//! `describe` answers that object's metadata for that handle only; any other handle is `EXT_HANDLE_INVALID`. The invocation's deadline keeps
-//! running through its host calls. A `HOST_RESULT` that would not fit the worker's `max_control_body` answers
-//! `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
+//! `describe` answers that object's metadata for that handle only; any other handle is `EXT_HANDLE_INVALID`. The
+//! invocation's deadline keeps running through its host calls. A `HOST_RESULT` that would not fit the worker's
+//! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
 //!
 //! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
 //! `notify` refuse any other value before anything is sent.
@@ -625,7 +625,7 @@ impl<T: Transport> BrokerSession<T> {
         self.exchanges = self.exchanges.saturating_add(1);
         let invocation = self.exchanges;
         let r = self.exchange_in(invocation, invoked, context, input, window, deadline, map);
-        // SEAM-16 §3.14.3: an invocation's handles are revoked when it ends, however it ends
+        // SEAM-16 INV-EXT-32: an invocation's handles are revoked when it ends, however it ends (§3.14.3)
         self.handles.end_invocation(invocation);
         r
     }
@@ -1169,9 +1169,9 @@ fn host_describe(
         Ok(a) if !a.unknown_critical => a,
         _ => return Err(ExtError::WorkerResourceExceeded),
     };
-    // SEAM-16 INV-EXT-32 §3.14.3: a handle grants only its operation, scope and lifetime: one issued by another session
-    // (another binding: another bucket or namespace), for an earlier invocation, or forged, never resolves, and the
-    // refusal carries nothing of any object
+    // SEAM-16 INV-EXT-32: a handle grants only its operation, scope and lifetime (§3.14.3): one issued by another
+    // session (another binding: another bucket or namespace), for an earlier invocation, or forged, never resolves,
+    // and the refusal carries nothing of any object
     let h =
         handles::parse_handle_ref(a.source_handle, session_tag).ok_or(ExtError::HandleInvalid)?;
     table.resolve(h, HandleKind::Source, inv.invocation, now)?;
