@@ -171,6 +171,7 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutObjectLegalHold
             | S3OperationId::PutObjectRetention
             | S3OperationId::PutBucketLimits
+            | S3OperationId::PutObjectLockConfiguration
     )
 }
 

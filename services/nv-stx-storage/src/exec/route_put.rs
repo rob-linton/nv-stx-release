@@ -1339,6 +1339,13 @@ where
                 drop(slot);
                 bench.ack.locked_two_sync(code);
             }
+            // SEAM-05 INV-IO-01: one-sync is off for lock-enabled buckets (OL2 D1, nv-stx5 + nv-stx-8c, 10 Nov 2026);
+            // the slot is dropped (nothing published, its place released), and the PUT is a key writer on the normal
+            // path below, answered only after its publication
+            Early::LockEnabled => {
+                drop(slot);
+                bench.ack.lock_enabled_two_sync();
+            }
             // dropping the slot ends its thread with nothing published
             Early::Answer(PutAnswer::Completed(c)) => return BenchStep::Done(Ok(*c)),
             // a refusal after the mark became durable: its commit is withdrawn while `slot` still holds the key's

@@ -1,0 +1,903 @@
+//! S2.2 task 7b: `/v1/system/service-upgrades` for `native-dependency` (`super::super::super::service_upgrades`) over a
+//! real packages store and host journal, with the fake helper (`FakeHelper`) answering `InstallRelease` as the real
+//! one would (its tree writing is nv-stx-helper's own `native_dep_tests.rs`). A restart is a new host over the same
+//! directory, and the agent's start-time [`resume`] is called as `lifecycle::serve` calls it.
+//!
+//! The independent side of each check is the journal and the helper queue: the `0x0040` records, the `0x0100` audit
+//! records and the requests the helper took, never the route's own answer alone.
+
+use nv_stx_mgmt_api::operation::{self as mop, OperationKind};
+use nv_stx_mgmt_api::package::STAGED_PATH;
+use nv_stx_mgmt_api::service_upgrade::SERVICE_UPGRADES_PATH;
+use nv_stx_package::manifest::FileMode;
+use nv_stx_package::{ArtifactManifest, ArtifactWriter, WriterFile};
+
+use super::*;
+use crate::mgmt::package::service_upgrades::resume;
+
+const NATIVE: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libfixture"}"#;
+const NATIVE2: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libother"}"#;
+const SU_KEY: &str = "ik_service_upgrade_plan_01";
+const START_KEY: &str = "ik_service_upgrade_start_1";
+
+fn native() -> ArtifactDigest {
+    ArtifactDigest(sha256(NATIVE))
+}
+
+fn plan_body(kind: &str, digest: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "artifact_kind": kind,
+        "staged_artifact_digest": digest,
+    }))
+    .unwrap()
+}
+
+fn key_header(key: Option<&str>) -> String {
+    key.map_or_else(String::new, |k| format!("idempotency-key: {k}\r\n"))
+}
+
+/// `POST /v1/system/service-upgrades`.
+fn plan(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, body: &[u8]) -> (u16, String, String) {
+    ask(
+        h,
+        request(
+            "POST",
+            SERVICE_UPGRADES_PATH,
+            token,
+            &key_header(Some(key)),
+            body,
+        ),
+    )
+}
+
+/// `POST /v1/system/service-upgrades/{id}/start` with no body.
+fn start(h: &Arc<ClaimHost>, token: Option<&str>, key: &str, id: &str) -> (u16, String, String) {
+    ask(
+        h,
+        request(
+            "POST",
+            &format!("{SERVICE_UPGRADES_PATH}/{id}/start"),
+            token,
+            &key_header(Some(key)),
+            b"",
+        ),
+    )
+}
+
+/// `GET /v1/system/service-upgrades/{id}`.
+fn show(h: &Arc<ClaimHost>, token: Option<&str>, id: &str) -> (u16, String, String) {
+    ask(
+        h,
+        request(
+            "GET",
+            &format!("{SERVICE_UPGRADES_PATH}/{id}"),
+            token,
+            "",
+            b"",
+        ),
+    )
+}
+
+/// The view once it has left `installing` (or after 10 s, whatever it is then).
+fn settled_upgrade(h: &Arc<ClaimHost>, token: &str, id: &str) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (s, _, b) = show(h, Some(token), id);
+        assert_eq!(s, 200, "{b}");
+        let v = json(&b);
+        if v["state"] != "installing" || std::time::Instant::now() >= deadline {
+            return v;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The journal's service-upgrade `0x0040` records with their seqs, in order.
+fn su_ops(h: &Arc<ClaimHost>) -> Vec<(u64, OperationRecord)> {
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == mop::RECORD_TYPE)
+        .map(|f| {
+            (
+                f.seq,
+                mop::decode_operation_record(&f.payload, f.payload_version).unwrap(),
+            )
+        })
+        .filter(|(_, r)| r.kind == OperationKind::ServiceUpgrade)
+        .collect()
+}
+
+/// One `dep.upgrade.*` audit record: (kind, action, target resource kind, operation ID, to_digest).
+type SuAudit = (u32, u32, String, Vec<u8>, Vec<u8>);
+
+/// The `dep.upgrade.*` audit records, in order.
+fn su_audits(h: &Arc<ClaimHost>) -> Vec<SuAudit> {
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .filter_map(|f| {
+            let ev = nv_stx_telemetry::audit::decode(&f.payload).unwrap();
+            let e = ev.event();
+            let to = match e.details.as_ref().and_then(|d| d.details.as_ref()) {
+                Some(Details::DepUpgradePlanned(d)) => d.to_digest.clone(),
+                Some(Details::DepUpgradeStarted(d)) => {
+                    assert!(!d.drain_required, "a native dependency drains nothing");
+                    d.to_digest.clone()
+                }
+                _ => return None,
+            };
+            let target = e.target.as_ref().unwrap();
+            Some((
+                e.kind_code,
+                e.action,
+                target.resource_kind.clone(),
+                e.operation_id.clone(),
+                to,
+            ))
+        })
+        .collect()
+}
+
+/// The upgrade ID of a plan's 201 body.
+fn upgrade_id(body: &str) -> String {
+    json(body)["upgrade_id"].as_str().unwrap().to_owned()
+}
+
+/// The stored records of the upgrade `id`'s operation, by rev.
+fn revs(h: &Arc<ClaimHost>, id: &str) -> Vec<(u64, OperationState)> {
+    let id = OperationId::parse_text(id).unwrap();
+    su_ops(h)
+        .into_iter()
+        .filter(|(_, r)| r.operation_id == id)
+        .map(|(_, r)| (r.rev, r.state))
+        .collect()
+}
+
+/// SEAM-19 §3.19 joint ruling (12 November 2026), ALLOW end to end: a staged, verified native dependency is planned
+/// (201, `planned`, nothing asked of the helper), started (202, `installing`) and settles `installed` with the
+/// release's name, release ID, digest and its `releases/native-deps/<name>/<release_id>` path, never `activated`.
+/// The journal holds the operation's three revs (queued, running, succeeded); the helper took exactly one request,
+/// `InstallRelease` of the digest, bound to the `running` record's seq and the plan's epoch; the audit holds
+/// `dep.upgrade.planned` (action 85) and `dep.upgrade.started` (action 86) on the `service_upgrade` target and no
+/// outcome record (the outcome is unaudited, like a core upgrade's completion).
+#[test]
+fn a_native_dependency_plans_starts_and_reaches_installed() {
+    let d = tmp("su-installed");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let digest = native().to_string();
+    let (s, head, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("native-dependency", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+    assert!(head.contains("etag: \"r1\""), "{head}");
+    let v = json(&b);
+    let id = upgrade_id(&b);
+    assert_eq!(v["state"], "planned", "{v}");
+    assert_eq!(v["kind"], "service_upgrade");
+    assert_eq!(v["request"]["artifact_kind"], "native-dependency");
+    assert_eq!(v["release"]["name"], "nv-stx-fixture");
+    assert_eq!(v["release"]["release_id"], "fixture-1.0.0");
+    assert_eq!(v["release"]["artifact_digest"], digest.as_str());
+    assert!(v.get("installed_path").is_none(), "{v}");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        helper.verbs().is_empty(),
+        "a plan asks nothing of the helper"
+    );
+    let (s, head, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    assert!(head.contains("etag: \"r2\""), "{head}");
+    assert_eq!(json(&b)["state"], "installing", "{b}");
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "installed", "{v}");
+    assert_eq!(v["lifecycle_state"], "installed");
+    assert_eq!(
+        v["installed_path"],
+        "/var/lib/nv-stx/releases/native-deps/nv-stx-fixture/fixture-1.0.0"
+    );
+    assert!(v.get("failure").is_none(), "{v}");
+    assert!(!v.to_string().contains("activ"), "never activated: {v}");
+    // the journal: three revs of one operation, its target the staged artifact
+    assert_eq!(
+        revs(&h, &id),
+        vec![
+            (1, OperationState::Queued),
+            (2, OperationState::Running),
+            (3, OperationState::Succeeded)
+        ]
+    );
+    let ops = su_ops(&h);
+    assert_eq!(ops[0].1.target, format!("{STAGED_PATH}/{digest}"));
+    let running_seq = ops.iter().find(|(_, r)| r.rev == 2).unwrap().0;
+    // the helper: one InstallRelease of the digest, bound to the running record and the plan's epoch
+    let seen = helper.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        seen[0].action,
+        HelperAction::InstallRelease { artifact: native() }
+    );
+    assert_eq!(seen[0].journal_seq, running_seq);
+    assert_eq!(
+        seen[0].expected_development_epoch,
+        ops[0].1.development_epoch
+    );
+    // the audit: the plan's and the start's, nothing for the outcome
+    let up = OperationId::parse_text(&id).unwrap().as_bytes().to_vec();
+    assert_eq!(
+        su_audits(&h),
+        vec![
+            (
+                kinds::DEP_UPGRADE_PLANNED,
+                85,
+                "service_upgrade".to_owned(),
+                up.clone(),
+                native().0.to_vec()
+            ),
+            (
+                kinds::DEP_UPGRADE_STARTED,
+                86,
+                "service_upgrade".to_owned(),
+                up,
+                native().0.to_vec()
+            ),
+        ]
+    );
+    // the registry rows' audit_code is the action, never a second copy
+    for (op, action) in [
+        ("system.service_upgrades.create", 85),
+        ("system.service_upgrades.start", 86),
+    ] {
+        let row = nv_stx_mgmt_api::ROUTES
+            .iter()
+            .find(|r| r.operation.0 == op)
+            .unwrap();
+        assert_eq!(row.audit_code.map(u32::from), Some(action), "{op}");
+    }
+    // a started upgrade is not started again; an unknown ID is the concealed 404
+    let (s, _, b) = start(&h, Some(&admin), "ik_service_upgrade_start_2", &id);
+    assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{s} {b}");
+    let (s, _, b) = show(&h, Some(&admin), "op_00000000000000000000000001");
+    assert_eq!(s, 404, "{b}");
+    assert_eq!(helper.verbs(), vec!["install_release"]);
+}
+
+/// SEAM-14 INV-AUZ-13 (the rows' `node.admin`). DENY: without a session the plan, the start and the view are 401; the
+/// claim's restricted session (no unrestricted `node.admin`) is 403 `AUZ_DENIED`; neither journals or queues
+/// anything. ALLOW: the administrator's session plans (201), starts (202) and reads (200).
+#[test]
+fn the_service_upgrade_routes_need_an_unrestricted_node_admin() {
+    let d = tmp("su-authz");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (restricted, admin) = tokens(&h);
+    let body = plan_body("native-dependency", &native().to_string());
+    let id = "op_00000000000000000000000001";
+    let before = journal_frames(&h).len();
+    for (who, token, status, code) in [
+        ("no session", None, 401, "AUZ_TOKEN_INVALID"),
+        ("restricted", Some(restricted.as_str()), 403, "AUZ_DENIED"),
+    ] {
+        for (route, (s, _, b)) in [
+            ("plan", plan(&h, token, SU_KEY, &body)),
+            ("start", start(&h, token, START_KEY, id)),
+            ("view", show(&h, token, id)),
+        ] {
+            assert_eq!(
+                (s, detail(&b)),
+                (status, code.to_owned()),
+                "{who} {route}: {b}"
+            );
+        }
+    }
+    assert_eq!(
+        journal_frames(&h).len(),
+        before,
+        "a refusal journals nothing"
+    );
+    assert_eq!(queued(&d.0), 0);
+    let (s, _, b) = plan(&h, Some(&admin), SU_KEY, &body);
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "installed");
+}
+
+/// SEAM-17 §3.12 and the joint ruling. DENY, each journalling and queueing nothing: `core`, `provider` and `plugin`
+/// are 422 `validation_failed` (`MGT_FIELD_INVALID` on `artifact_kind`: they have their own routes); the other service
+/// kinds (`data-service`, `kms-service`, `management-service`, `third-party-runtime`, `profile`) are 501
+/// `unsupported_feature` (`ERR_UNSUPPORTED` on `artifact_kind`); a retired or unknown kind is 422 on `artifact_kind`;
+/// `native-dependency` naming a staged provider is 422 on `staged_artifact_digest`. PRESERVE: the native dependency is
+/// then planned.
+#[test]
+fn other_kinds_are_refused_and_nothing_is_journalled() {
+    let d = tmp("su-kinds");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::NativeDependency, NATIVE, "1.0.0"),
+            (ArtifactKind::Provider, PROVIDER_MANIFEST, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let digest = native().to_string();
+    let mut cases: Vec<(String, String, u16, &str, &str)> = Vec::new();
+    for k in ["core", "provider", "plugin"] {
+        cases.push((
+            k.to_owned(),
+            digest.clone(),
+            422,
+            "MGT_FIELD_INVALID",
+            "artifact_kind",
+        ));
+    }
+    for k in [
+        "data-service",
+        "kms-service",
+        "management-service",
+        "third-party-runtime",
+        "profile",
+    ] {
+        cases.push((
+            k.to_owned(),
+            digest.clone(),
+            501,
+            "ERR_UNSUPPORTED",
+            "artifact_kind",
+        ));
+    }
+    for k in ["debug-tool", "native_dependency"] {
+        cases.push((
+            k.to_owned(),
+            digest.clone(),
+            422,
+            "MGT_FIELD_INVALID",
+            "artifact_kind",
+        ));
+    }
+    cases.push((
+        "native-dependency".to_owned(),
+        provider().to_string(),
+        422,
+        "MGT_FIELD_INVALID",
+        "staged_artifact_digest",
+    ));
+    for (n, (kind, digest, status, code, field)) in cases.iter().enumerate() {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_service_kind_{n:010}"),
+            &plan_body(kind, digest),
+        );
+        let p = json(&b);
+        assert_eq!(
+            (s, p["detail_code"].as_str()),
+            (*status, Some(*code)),
+            "{kind}: {b}"
+        );
+        assert_eq!(p["field_errors"][0]["field_id"], *field, "{kind}: {b}");
+    }
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert_eq!(queued(&d.0), 0, "nothing queued");
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("native-dependency", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+}
+
+/// Journals one development-verified native dependency at development epoch 7 (the node stays in production at its
+/// own epoch, so the record is not eligible: S1.8 ruling R2) and its staged tree.
+fn stage_dev(d: &Path, manifest: &[u8]) {
+    let h = host(d, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    let rec = StagedArtifactRecord {
+        artifact: sha256(manifest),
+        kind: ArtifactKind::NativeDependency,
+        name: "libdev".to_owned(),
+        version: "1.0.0".to_owned(),
+        mode: Mode::Development,
+        development_epoch: Some(7),
+        signature_status: SignatureCode::NotRequiredDevelopment,
+        provenance_status: ProvenanceCode::Unverified,
+        signers: Vec::new(),
+        builder: None,
+        trust_generation: 1,
+        trust_timestamp_sequence: None,
+        platform_match: vec![PlatformFact::Triple],
+        verified_at_journal_seq: 1,
+        verifier_version: VERIFIER_VERSION.to_owned(),
+        staged_state: StagedState::Staged,
+        upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+        owner: PrincipalId::from_bytes([2; 16]).unwrap(),
+        release_id: "dev-1.0.0".to_owned(),
+        removal: None,
+    };
+    p.journal
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            staged_rec::RECORD_TYPE,
+            staged_rec::PAYLOAD_VERSION,
+            staged_rec::encode(&rec).unwrap(),
+        )])
+        .unwrap();
+    let digest = ArtifactDigest(sha256(manifest));
+    let staged_dir = d.join("packages/staged");
+    fs::create_dir_all(staged_dir.join(digest.to_string())).unwrap();
+    staged_manifest::write(&staged_dir, &digest, manifest, "t").unwrap();
+}
+
+/// SEAM-19 §3.19 step (1) and INV-DEP-14. DENY, each journalling nothing: a digest no staged record names, a malformed
+/// digest (422 on `staged_artifact_digest`), a development-verified native dependency outside its epoch
+/// (`DEP_DEV_ONLY_ARTIFACT`), a body with an extra member or none at all (`MGT_FIELD_INVALID`), and a plan without an
+/// `Idempotency-Key` (400). PRESERVE: the production-verified native dependency is planned.
+#[test]
+fn an_unstaged_or_ineligible_digest_is_refused() {
+    const DEV: &[u8] = br#"{"artifact_kind":"native-dependency","name":"libdev"}"#;
+    let d = tmp("su-unstaged");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    stage_dev(&d.0, DEV);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let unknown = ArtifactDigest(sha256(b"never staged")).to_string();
+    let dev = ArtifactDigest(sha256(DEV)).to_string();
+    for (n, (body, code)) in [
+        (
+            plan_body("native-dependency", &unknown),
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            plan_body("native-dependency", "sha256:XYZ"),
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            plan_body("native-dependency", &dev),
+            "DEP_DEV_ONLY_ARTIFACT",
+        ),
+        (
+            serde_json::to_vec(&serde_json::json!({
+                "artifact_kind": "native-dependency",
+                "staged_artifact_digest": native().to_string(),
+                "drain": {"mode": "not_required"},
+            }))
+            .unwrap(),
+            "MGT_FIELD_INVALID",
+        ),
+        (b"{}".to_vec(), "MGT_FIELD_INVALID"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_service_unstaged_{n:06}"),
+            &body,
+        );
+        assert_eq!(detail(&b), code, "{n}: {s} {b}");
+    }
+    let (s, _, b) = ask(
+        &h,
+        request(
+            "POST",
+            SERVICE_UPGRADES_PATH,
+            Some(&admin),
+            "",
+            &plan_body("native-dependency", &native().to_string()),
+        ),
+    );
+    assert_eq!(s, 400, "no Idempotency-Key: {b}");
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("native-dependency", &native().to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+}
+
+/// SEAM-17 INV-MGT-10, SEAM-20 §3.16. ALLOW: the same key and body replay the plan's 201 and the start's 202
+/// (`Idempotent-Replayed`, the same body and entity tag), after the upgrade has moved on and after a restart (a new
+/// host over the same journal: the `0x0042` records are the store); the replays journal nothing and ask the helper
+/// nothing more. DENY: the plan's key with another body, and the start's key on the plan's route, are
+/// `ERR_IDEMPOTENCY_KEY_REUSED`.
+#[test]
+fn a_replay_answers_again_after_a_restart_and_a_reused_key_conflicts() {
+    let d = tmp("su-replay");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::NativeDependency, NATIVE, "1.0.0"),
+            (ArtifactKind::NativeDependency, NATIVE2, "2.0.0"),
+        ],
+    );
+    let body = plan_body("native-dependency", &native().to_string());
+    let (plan_first, start_first, id) = {
+        let h = install_host(&d.0, Duration::from_secs(10));
+        let _helper = FakeHelper::start(&d.0, executes);
+        let (_, admin) = tokens(&h);
+        let (s, head, b) = plan(&h, Some(&admin), SU_KEY, &body);
+        assert_eq!(s, 201, "{b}");
+        assert!(!head.contains("idempotent-replayed"), "{head}");
+        let id = upgrade_id(&b);
+        let (s, _, b2) = start(&h, Some(&admin), START_KEY, &id);
+        assert_eq!(s, 202, "{b2}");
+        assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "installed");
+        (b, b2, id)
+    };
+    // give the worker thread its last instant to drop its hold of the store
+    std::thread::sleep(Duration::from_millis(200));
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let admin = login(&h);
+    let before = journal_frames(&h).len();
+    let (s, head, b) = plan(&h, Some(&admin), SU_KEY, &body);
+    assert_eq!(
+        (s, &b),
+        (201, &plan_first),
+        "the plan replays after a restart"
+    );
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+    assert!(head.contains("etag: \"r1\""), "{head}");
+    let (s, head, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(
+        (s, &b),
+        (202, &start_first),
+        "the start replays after a restart"
+    );
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        before,
+        "a replay journals nothing"
+    );
+    // DENY: the plan's key with another body; the start's key on another route
+    let other = plan_body(
+        "native-dependency",
+        &ArtifactDigest(sha256(NATIVE2)).to_string(),
+    );
+    let (_, _, b) = plan(&h, Some(&admin), SU_KEY, &other);
+    assert_eq!(detail(&b), "ERR_IDEMPOTENCY_KEY_REUSED", "{b}");
+    let (_, _, b) = plan(&h, Some(&admin), START_KEY, &body);
+    assert_eq!(detail(&b), "ERR_IDEMPOTENCY_KEY_REUSED", "{b}");
+    assert_eq!(
+        journal_frames(&h).len(),
+        before,
+        "a conflict journals nothing"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(helper.verbs().is_empty(), "no second InstallRelease");
+}
+
+fn refuses_with_mismatch(_: &HelperRequest) -> (Outcome, Option<&'static str>) {
+    (Outcome::Refused, Some("DEP_ARTIFACT_DIGEST_MISMATCH"))
+}
+
+/// The `DELETE …/staged/{digest}` of `digest` with the admin `token` and `key`: (status, body).
+fn remove_staged(
+    h: &Arc<ClaimHost>,
+    token: &str,
+    key: &str,
+    digest: &ArtifactDigest,
+) -> (u16, String) {
+    let (s, _, b) = ask(
+        h,
+        request(
+            "DELETE",
+            &format!("{STAGED_PATH}/{digest}"),
+            Some(token),
+            &key_header(Some(key)),
+            b"",
+        ),
+    );
+    (s, b)
+}
+
+/// The helper's refusal is the upgrade's failure, and the staged-removal pin follows the state. ALLOW: a refused
+/// `InstallRelease` journals `failed` with the helper's registered code, which the view's `failure` names (no
+/// installed path); the failed upgrade's artifact can then be removed (204). DENY: a planned upgrade's artifact and an
+/// installed upgrade's artifact are 409 `EXT_PACKAGE_REFERENCED` and stay staged.
+#[test]
+fn a_helper_refusal_fails_the_upgrade_and_only_a_failed_one_releases_its_artifact() {
+    let d = tmp("su-refused");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::NativeDependency, NATIVE, "1.0.0"),
+            (ArtifactKind::NativeDependency, NATIVE2, "2.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let native2 = ArtifactDigest(sha256(NATIVE2));
+    // a planned upgrade pins its artifact
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        "ik_service_refused_plan2",
+        &plan_body("native-dependency", &native2.to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+    let (s, b) = remove_staged(&h, &admin, "ik_service_refused_rm_02", &native2);
+    assert_eq!(s, 409, "a planned upgrade pins its artifact: {b}");
+    assert_eq!(detail(&b), "EXT_PACKAGE_REFERENCED", "{b}");
+    // the helper refuses the install
+    {
+        let _helper = FakeHelper::start(&d.0, refuses_with_mismatch);
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            SU_KEY,
+            &plan_body("native-dependency", &native().to_string()),
+        );
+        assert_eq!(s, 201, "{b}");
+        let id = upgrade_id(&b);
+        let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+        assert_eq!(s, 202, "{b}");
+        let v = settled_upgrade(&h, &admin, &id);
+        assert_eq!(v["state"], "failed", "{v}");
+        assert_eq!(
+            v["failure"]["detail_code"], "DEP_ARTIFACT_DIGEST_MISMATCH",
+            "{v}"
+        );
+        assert!(v.get("installed_path").is_none(), "{v}");
+        let last = su_ops(&h)
+            .into_iter()
+            .rev()
+            .find(|(_, r)| r.operation_id.to_text() == id)
+            .unwrap()
+            .1;
+        assert_eq!(
+            (last.state, last.error_detail_code.as_deref()),
+            (OperationState::Failed, Some("DEP_ARTIFACT_DIGEST_MISMATCH"))
+        );
+    }
+    // ALLOW: a failed upgrade no longer pins its artifact
+    let (s, b) = remove_staged(&h, &admin, "ik_service_refused_rm_01", &native());
+    assert_eq!(s, 204, "{b}");
+    // DENY: an installed upgrade pins it
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (s, _, b) = start(&h, Some(&admin), "ik_service_refused_start2", &{
+        su_ops(&h)
+            .into_iter()
+            .find(|(_, r)| r.target.ends_with(&native2.to_string()))
+            .unwrap()
+            .1
+            .operation_id
+            .to_text()
+    });
+    assert_eq!(s, 202, "{b}");
+    let id2 = upgrade_id(&b);
+    assert_eq!(settled_upgrade(&h, &admin, &id2)["state"], "installed");
+    let (s, b) = remove_staged(&h, &admin, "ik_service_refused_rm_03", &native2);
+    assert_eq!(s, 409, "an installed upgrade pins its artifact: {b}");
+    assert_eq!(detail(&b), "EXT_PACKAGE_REFERENCED", "{b}");
+    assert!(
+        staged(&d.0).contains(&native2.to_string()),
+        "the installed dependency's artifact stays staged"
+    );
+}
+
+/// The pilot review's HIGH: a restart never installs a planned upgrade that was not started. DENY: after a plan and a
+/// restart (a new host over the same journal, whose open reconciles the operation store, then the agent's start-time
+/// [`resume`]) the upgrade is still `planned`, its operation has only its `queued` rev, nothing is queued for the
+/// helper and no `dep.upgrade.started` is journalled. ALLOW: the `/start` then answers 202 and the upgrade reaches
+/// `installed` with one `InstallRelease`.
+#[test]
+fn a_restart_leaves_a_planned_upgrade_planned_until_its_start() {
+    let d = tmp("su-planned-restart");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let id = {
+        let h = install_host(&d.0, Duration::from_secs(10));
+        let (_, admin) = tokens(&h);
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            SU_KEY,
+            &plan_body("native-dependency", &native().to_string()),
+        );
+        assert_eq!(s, 201, "{b}");
+        upgrade_id(&b)
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    resume(h.packages.as_ref().unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    let admin = login(&h);
+    let (s, _, b) = show(&h, Some(&admin), &id);
+    assert_eq!(
+        (s, json(&b)["state"].as_str()),
+        (200, Some("planned")),
+        "{b}"
+    );
+    assert_eq!(revs(&h, &id), vec![(1, OperationState::Queued)]);
+    assert_eq!(queued(&d.0), 0, "nothing asked of the helper");
+    assert_eq!(
+        su_audits(&h).iter().map(|a| a.1).collect::<Vec<_>>(),
+        vec![85],
+        "no start audited"
+    );
+    // ALLOW
+    let helper = FakeHelper::start(&d.0, executes);
+    let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+    assert_eq!(s, 202, "{b}");
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "installed");
+    assert_eq!(helper.verbs(), vec!["install_release"]);
+}
+
+/// SEAM-20 INV-ERR-13 and the restart rule. A helper that never answers leaves the upgrade `installing` (the operation
+/// `awaiting_reconciliation`, never failed or installed). After a restart (a new host over the same journal) the view
+/// still says `installing`, and the agent's start-time [`resume`] asks `InstallRelease` again, bound to the latest
+/// record's seq; the helper's answer then settles it `installed`.
+#[test]
+fn no_helper_result_stays_installing_and_a_restart_reinstalls() {
+    let d = tmp("su-restart");
+    stage_releases(&d.0, &[(ArtifactKind::NativeDependency, NATIVE, "1.0.0")]);
+    let id = {
+        let h = install_host(&d.0, Duration::from_millis(300));
+        let (_, admin) = tokens(&h);
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            SU_KEY,
+            &plan_body("native-dependency", &native().to_string()),
+        );
+        assert_eq!(s, 201, "{b}");
+        let id = upgrade_id(&b);
+        let (s, _, b) = start(&h, Some(&admin), START_KEY, &id);
+        assert_eq!(s, 202, "{b}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while revs(&h, &id).last().map(|r| r.1) != Some(OperationState::AwaitingReconciliation)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            revs(&h, &id),
+            vec![
+                (1, OperationState::Queued),
+                (2, OperationState::Running),
+                (3, OperationState::AwaitingReconciliation)
+            ]
+        );
+        assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "installing");
+        id
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let (s, _, b) = show(&h, Some(&admin), &id);
+    assert_eq!(
+        (s, json(&b)["state"].as_str()),
+        (200, Some("installing")),
+        "{b}"
+    );
+    let helper = FakeHelper::start(&d.0, executes);
+    resume(h.packages.as_ref().unwrap());
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "installed", "{v}");
+    assert_eq!(
+        revs(&h, &id).last().unwrap(),
+        &(4, OperationState::Succeeded)
+    );
+    let awaiting_seq = su_ops(&h).into_iter().find(|(_, r)| r.rev == 3).unwrap().0;
+    // the first attempt's request was still queued: the fake helper answers it too, then the restart's
+    let seen = helper.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .all(|r| r.action == HelperAction::InstallRelease { artifact: native() }),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|r| r.journal_seq == awaiting_seq),
+        "the restart's request is bound to the latest record: {seen:?}"
+    );
+}
+
+/// SEAM-19 §3.15 in development mode, end to end through the upload routes (the GO's "staging works" check): a
+/// native-dependency `.nvx` written by `nv-stx-package`'s writer (unsigned; no entrypoint, a `0444` file outside
+/// `bin/`, the config descriptor and SBOM of the generic fixture) is reserved, uploaded, completed and `verified` in
+/// `Development` (epoch 2), staged with a `0x8030` record of kind `native-dependency`; the service-upgrade plan then
+/// takes it (201, its signature status `not_required_development`).
+#[test]
+fn a_native_dependency_is_staged_through_the_upload_routes_in_development() {
+    let d = tmp("su-upload");
+    let (h, c) = dev_pkg_host_with(&d.0, generic_facts());
+    let (_, admin) = tokens(&h);
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let config: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
+    let sbom: &[u8] = br#"{"bomFormat":"CycloneDX","components":[],"specVersion":"1.6"}"#;
+    let lib: &[u8] = b"nv-stx native-dependency fixture (not ELF)\n";
+    let template: ArtifactManifest = serde_json::from_value(serde_json::json!({
+        "schema": "nv-stx.artifact.v1",
+        "artifact_kind": "native-dependency",
+        "name": "nv-stx-fixture",
+        "version": "0.3.0",
+        "release_id": "fixture-0.3.0",
+        "publisher": {"display": "nv-stx golden fixtures", "id": "fixture-publisher"},
+        "execution_class": "integration-adapter",
+        "target": {
+            "bsp": [], "cards": [], "cpu_features": ["sse4.2"], "deployment_profile": "generic-host",
+            "glibc_max": "2.35", "kernel_min": "5.15", "os": [], "triple": "x86_64-unknown-linux-gnu"
+        },
+        "abi": {},
+        "files": [],
+        "dependencies": [],
+        "privileges": {},
+        "resources": {"cpu_milli": 0, "disk_bytes": 0, "hugepages_2m": 0, "memlock_bytes": 0, "memory_bytes": 0},
+        "config": {"descriptor_path": "share/config.schema.json", "schema_sha256": hex(&sha256(config))},
+        "build": {
+            "lockfile_sha256": "2".repeat(64),
+            "records": [],
+            "source_revision": "0123456789abcdef0123456789abcdef01234567",
+            "source_tree_sha256": "1".repeat(64),
+            "toolchain_rustc": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\nhost: aarch64-unknown-linux-gnu\nrelease: 1.98.1"
+        },
+        "sbom": {"format": "cyclonedx-json", "path": "share/sbom.cdx.json"},
+        "license": {"redistribution": false, "spdx": "LicenseRef-nv-stx-fixture"},
+        "development_only": false,
+        "security_version": 1,
+        "total_size_bytes": 0
+    }))
+    .unwrap();
+    let files = vec![
+        WriterFile {
+            path: "lib/libfixture.so".to_owned(),
+            mode: FileMode::ReadOnly,
+            source: &lib,
+        },
+        WriterFile {
+            path: "share/config.schema.json".to_owned(),
+            mode: FileMode::ReadOnly,
+            source: &config,
+        },
+        WriterFile {
+            path: "share/sbom.cdx.json".to_owned(),
+            mode: FileMode::ReadOnly,
+            source: &sbom,
+        },
+    ];
+    let w = ArtifactWriter::new(template, files).unwrap();
+    let digest = w.artifact_digest().to_string();
+    let mut artifact = Vec::new();
+    w.write_to(&mut artifact, &[]).unwrap();
+    let body = reservation("native-dependency", "0.3.0", &digest, artifact.len());
+    let v = upload(&h, &admin, "ik_su_upload_0123456789", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(v["verification"]["artifact_digest"], digest.as_str(), "{v}");
+    assert_eq!(staged(&d.0), vec![digest.clone()]);
+    let recs = staged_records(&c);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (recs[0].kind, recs[0].mode, recs[0].development_epoch),
+        (ArtifactKind::NativeDependency, Mode::Development, Some(2))
+    );
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        SU_KEY,
+        &plan_body("native-dependency", &digest),
+    );
+    assert_eq!(s, 201, "{b}");
+    let v = json(&b);
+    assert_eq!(v["state"], "planned", "{v}");
+    assert_eq!(v["signature_status"], "not_required_development", "{v}");
+}

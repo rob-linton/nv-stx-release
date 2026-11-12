@@ -75,7 +75,7 @@ use nv_stx_config::upload_progress::{self as progress, ProgressState, UploadProg
 use nv_stx_errors::{ErrorCode, auz, dep, err, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_mgmt_api::operation::{OperationRecord, OperationState};
+use nv_stx_mgmt_api::operation::{OperationKind, OperationRecord, OperationState};
 use nv_stx_mgmt_api::package::{
     ByteRange, CHUNK_SHA256_HEADER, DEFAULT_EXPIRES_IN_S, MAX_EXPIRES_IN_S, MAX_TOTAL_SIZE,
     ReleaseIdentity, UPLOADS_PATH, UploadFailure, UploadReservation, UploadSession, UploadState,
@@ -906,7 +906,10 @@ impl PackageHost {
             store.newest()
         };
         for rec in reconcile {
-            if rec.state.is_terminal() {
+            // S2.2 task 7b: a service upgrade is `service_upgrades::resume`'s alone. A planned one stays planned
+            // until its /start, and a running one is re-asked there; reconciling it here would make resume install
+            // an upgrade that was never started
+            if rec.state.is_terminal() || rec.kind == OperationKind::ServiceUpgrade {
                 continue;
             }
             let outcome = ops::upload_of_target(&rec.target)
@@ -1510,6 +1513,40 @@ impl PackageHost {
             return Err(StagedRefusal::Ineligible(dep::DEP_DEV_ONLY_ARTIFACT));
         }
         Ok(rec.clone())
+    }
+
+    /// The served `0x8030` record of `digest` whatever its eligibility, with whether it is eligible under the node's
+    /// mode now (ruling R2): for the recovery import's re-verification (`crate::recovery::bundles`), which names the
+    /// record it finds ineligible. Anything that installs reads [`Self::staged_record`] instead.
+    pub(crate) fn served_record(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<(StagedArtifactRecord, bool)> {
+        let inner = self.lock();
+        let rec = inner.staged.get(&digest.0)?;
+        Some((
+            rec.clone(),
+            eligible(rec.mode, rec.development_epoch, self.mode_now()),
+        ))
+    }
+
+    /// The `dependencies[]` of the staged `digest`'s kept manifest ([`staged_manifest::read`]: its bytes re-checked
+    /// against the digest, so they are the bytes the verifier admitted); `None` when the manifest is missing, does not
+    /// hash to the digest, or its `dependencies` (absent: none) do not parse. A `profile`'s pins (SEAM-19 #1613).
+    pub(crate) fn kept_dependencies(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Option<Vec<nv_stx_package::manifest::Dependency>> {
+        /// Only the member this reader needs: the verifier already checked the whole manifest at staging.
+        #[derive(serde::Deserialize)]
+        struct Pins {
+            #[serde(default)]
+            dependencies: Vec<nv_stx_package::manifest::Dependency>,
+        }
+        let bytes = staged_manifest::read(&self.staged, digest).ok()?;
+        serde_json::from_slice::<Pins>(&bytes)
+            .ok()
+            .map(|p| p.dependencies)
     }
 
     /// `core update` (WP-D1-03; `crate::upgrade::start`): plans the upgrade to the staged core `digest`, journals its
@@ -4158,6 +4195,8 @@ pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
     }
 }
 
+/// S2.2 task 7b: `/v1/system/service-upgrades` for native-dependency (InstallRelease only).
+pub(crate) mod service_upgrades;
 pub(crate) mod staged_manifest;
 pub(crate) mod staged_remove;
 

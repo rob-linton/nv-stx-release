@@ -289,6 +289,9 @@ pub(crate) struct Script {
     /// (S4.6 slice 3c) Storage offers bit 22 `exec.delete-version`, as every storage of slice 3c does; off, it is an
     /// older storage that would run a version DELETE as a key DELETE.
     pub(crate) delete_version: bool,
+    /// (S4.6 Object Lock slice 2) Storage offers bit 23 `exec.object-lock-config`, as every storage of slice 2 does;
+    /// off, it is an older storage that would read a lock-enabled create as a plain one and refuse ops 8/9.
+    pub(crate) object_lock: bool,
 }
 
 /// The EVENT bodies (encoded `StreamEvent`s, by the test's own prost mirror) a stream carries before its RESPONSE.
@@ -332,6 +335,7 @@ impl Script {
             events: None,
             list_versions: true,
             delete_version: true,
+            object_lock: true,
         }
     }
 
@@ -405,6 +409,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.delete_version {
         supported = supported.with(Feature::EXEC_DELETE_VERSION);
+    }
+    if s.object_lock {
+        supported = supported.with(Feature::EXEC_OBJECT_LOCK_CONFIG);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);

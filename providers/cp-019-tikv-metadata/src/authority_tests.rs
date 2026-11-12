@@ -791,6 +791,7 @@ fn a_bucket_catalog_entry_never_changes_without_its_record() {
             bucket_policy_generation: 1,
             state: state as i32,
             context: nv_stx_types::canon::Cbe::to_cbe_vec(&ctx),
+            provider_attachment: Vec::new(),
         })
         .unwrap()
     };

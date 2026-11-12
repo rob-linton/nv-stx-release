@@ -1,0 +1,895 @@
+//! `/v1/system/service-upgrades` for `native-dependency` (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b): the plan
+//! (`POST`), its `/start` and the view (`GET /{upgrade_id}`). The list and `/cancel` stay Reserved rows
+//! (`ERR_FEATURE_PLANNED`).
+//!
+//! The SEAM-19 joint ruling of the owner nv-stx and the co-owner nv-stx3 (accepted by the XO, 12 November 2026): a
+//! native-dependency service upgrade is `InstallRelease` only. Of §3.19's per-node steps, (1) staged + verified and the
+//! `InstallRelease` half of (4) run; (2), (3), the `InstallUnit`/`ActivateGeneration` half of (4), (5), (6) and (7) do
+//! not apply; (8) reports the installed release. The result is `installed`, never `activated`: a dependent provider
+//! binds the release at its own `ActivateGeneration` (nv-stx-helper `install.rs`, step 4 of that verb).
+//!
+//! - **Who.** An unrestricted `node.admin` session on `agent.mgmt` (SEAM-14 INV-AUZ-13). Not channel-delegable yet.
+//! - **Record.** One `0x0040` operation of kind `service_upgrade` per upgrade (its ID the `upgrade_id`), whose `target`
+//!   is the staged artifact it installs (`/v1/system/plugin-packages/staged/<digest>`). Its states: `queued` is
+//!   planned, `running` and `awaiting_reconciliation` installing, `succeeded` installed, `failed` failed.
+//! - **Plan.** `Idempotency-Key` from the head; the strict `ServiceUpgradePlanRequest`; the kind
+//!   ([`kind_refusal`]): only `native-dependency` is served, `core`, `plugin` and `provider` are `validation_failed`
+//!   (`MGT_FIELD_INVALID` on `artifact_kind`, their own routes), every other service kind `ERR_UNSUPPORTED`. Then
+//!   under one hold of the store, the mode and the journal ([`PackageHost::install_txn`]): a replay of the key (the
+//!   `0x0042` store, so a restart keeps it), the staged artifact (served, of kind `native-dependency`, else
+//!   `MGT_FIELD_INVALID` on `staged_artifact_digest`; eligible now, else `DEP_DEV_ONLY_ARTIFACT`), then one batch of
+//!   the operation (`queued`, rev 1), its `0x0042` record and its `dep.upgrade.planned` audit record (action 85) before
+//!   the 201.
+//! - **Start.** An empty body (or `{}`); the upgrade must be planned (`ERR_FAILED_PREREQUISITE`), the node's epoch the
+//!   plan's (`DEP_MODE_EPOCH_STALE`) and its artifact still served and eligible. One batch of the `running` rev, its
+//!   `0x0042` record and `dep.upgrade.started` (action 86), then the 202, then one helper `InstallRelease` of the
+//!   artifact on a worker thread, bound to the persisted epoch and to the `running` record's seq. Its outcome is one
+//!   more rev: `succeeded`, or `failed` with the helper's registered code; no result in time is
+//!   `awaiting_reconciliation`. The outcome writes no audit record (like a core upgrade's completion; residual).
+//! - **Restart** ([`resume`]): at agent start every service upgrade left `running` or `awaiting_reconciliation` gets
+//!   its `InstallRelease` again. That is a reconciliation, not a blind retry (SEAM-20 INV-ERR-13): the helper verifies
+//!   an installed tree against the manifest, answers Executed on a match and never overwrites one.
+//! - **View** ([`view`]): the operation's latest rev, the staged record's name, release ID and statuses, and for an
+//!   installed upgrade the path `InstallRelease` wrote. The `ETag` is the operation's revision.
+//! - **Pin** ([`pins`]): a service upgrade that has not failed keeps its staged artifact: removing it is
+//!   `EXT_PACKAGE_REFERENCED` (`super::staged_remove`), since a dependent's `ActivateGeneration` reads the
+//!   dependency's staged manifest.
+
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU64;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use aws_lc_rs::rand::SystemRandom;
+use nv_stx_config::helper::{self, HelperAction, HelperRequest, Outcome};
+use nv_stx_config::staged_artifact::{CodeTable, StagedArtifactRecord};
+use nv_stx_errors::{ErrorCode, dep, err, registry};
+use nv_stx_journal::frame::Frame;
+use nv_stx_mgmt_api::meta::{
+    AuthorityScopeWire, Link, ParentRef, ResourceKind, ResourceMeta, Revision, Rfc3339Millis,
+};
+use nv_stx_mgmt_api::operation::{
+    self as mop, OperationKind, OperationRecord, OperationState, Origin,
+};
+use nv_stx_mgmt_api::package::STAGED_PATH;
+use nv_stx_mgmt_api::service_upgrade::{
+    SERVICE_UPGRADE_KIND, SERVICE_UPGRADES_PATH, ServiceRelease, ServiceUpgradePlanRequest,
+    ServiceUpgradeState, ServiceUpgradeView, installed_path,
+};
+use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_types::id::{NodeId, OperationId, RequestId};
+use nv_stx_types::{ArtifactDigest, ArtifactKind};
+use tokio::io::AsyncRead;
+
+use super::{InstallTxn, PackageHost, eligible, idempotency_key};
+use crate::journal::store::PersistPhase;
+use crate::mgmt::idempotency::{self as idem, Prior};
+use crate::mgmt::listener::OsEntropy;
+use crate::mgmt::local::{ClaimHost, MAX_BODY_BYTES, Refusal, request_reconcile};
+use crate::mgmt::operations as ops;
+use crate::mgmt::session::{Answer, Head, read_body};
+use crate::mgmt::upgrade_audit::{self, Origin as AuditOrigin, ServiceStep, UpgradeActor};
+
+/// The plan's operation name (route registry `system.service_upgrades.create`), its idempotency binding's operation.
+const CREATE_OPERATION: &str = "system.service_upgrades.create";
+/// The start's operation name (`system.service_upgrades.start`).
+const START_OPERATION: &str = "system.service_upgrades.start";
+/// The text a view shows for a release or status whose staged record is gone.
+const UNAVAILABLE: &str = "unavailable";
+
+/// Whether `method` and `target` are one of this module's served routes. The list (`GET` of the collection) and
+/// `/cancel` are not: they fall through to their Reserved rows.
+pub(crate) fn is_route(method: &str, target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    let Some(rest) = path.strip_prefix(SERVICE_UPGRADES_PATH) else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    matches!(
+        (method, parts.as_slice()),
+        ("POST", [""]) | ("POST", ["", _, "start"]) | ("GET", ["", _])
+    )
+}
+
+/// The target of a service upgrade's operation: the staged artifact it installs.
+pub(crate) fn staged_target(digest: &ArtifactDigest) -> String {
+    format!("{STAGED_PATH}/{digest}")
+}
+
+/// The staged artifact a service upgrade's target names.
+fn digest_of_target(target: &str) -> Option<ArtifactDigest> {
+    let text = target.strip_prefix(STAGED_PATH)?.strip_prefix('/')?;
+    ArtifactDigest::from_str(text).ok()
+}
+
+/// The routes on `agent.mgmt`: an unrestricted `node.admin` session (SEAM-14 INV-AUZ-13).
+pub(crate) async fn route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &nv_stx_auth::session::VerifiedSession,
+    host: &ClaimHost,
+    request: &RequestId,
+) -> Answer {
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    // SEAM-17 INV-MGT-34: no packages store is an error, never a silent success
+    let Some(p) = host.packages.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let by = UpgradeActor {
+        principal: session.principal_id,
+        origin: AuditOrigin::Node,
+        request: *request,
+    };
+    serve(s, head, &by, p).await
+}
+
+/// The routes for `by`, once authorized.
+async fn serve<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    by: &UpgradeActor,
+    p: &Arc<PackageHost>,
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    let path = head
+        .target
+        .split_once('?')
+        .map_or(head.target.as_str(), |(p, _)| p)
+        .to_owned();
+    let rest = path.strip_prefix(SERVICE_UPGRADES_PATH).unwrap_or_default();
+    let parts: Vec<&str> = rest.split('/').collect();
+    let id = |t: &str| OperationId::parse_text(t).ok();
+    match (head.method.as_str(), parts.as_slice()) {
+        ("POST", [""]) => {
+            // SEAM-17 INV-MGT-10: the key is read from the head, before the body
+            let key = match idempotency_key(&head) {
+                Ok(k) => k,
+                Err(r) => return refuse(r),
+            };
+            match read_body(s, &head, MAX_BODY_BYTES).await {
+                Ok(body) => plan(p, by, &key, &body),
+                Err(r) => refuse(r),
+            }
+        }
+        ("POST", ["", u, "start"]) => {
+            let key = match idempotency_key(&head) {
+                Ok(k) => k,
+                Err(r) => return refuse(r),
+            };
+            let body = match read_body(s, &head, MAX_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(r) => return refuse(r),
+            };
+            match id(u) {
+                Some(u) => start(p, by, &key, u, &body),
+                None => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+            }
+        }
+        ("GET", ["", u]) => match id(u) {
+            Some(u) => get(p, &u, &by.request),
+            None => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+        },
+        // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found
+        _ => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+}
+
+/// `unsupported_feature` naming `field` (the installation create's form, SEAM-17 owner ruling of 10 November 2026).
+fn unsupported(field: &'static str) -> Refusal {
+    Refusal::Problem {
+        code: err::ERR_UNSUPPORTED,
+        status: None,
+        field: Some(field),
+        reconcile: None,
+    }
+}
+
+/// Why an `artifact_kind` is not this route's (SEAM-17 §3.12, the joint ruling): `None` for `native-dependency`.
+/// `core` has `/v1/system/upgrades` and `plugin`/`provider` the installation routes, so they are `validation_failed`;
+/// the other service kinds belong here but are not served, so they are `unsupported_feature`.
+fn kind_refusal(kind: ArtifactKind) -> Option<Refusal> {
+    match kind {
+        ArtifactKind::NativeDependency => None,
+        ArtifactKind::Core | ArtifactKind::Plugin | ArtifactKind::Provider => {
+            Some(Refusal::field("artifact_kind"))
+        }
+        ArtifactKind::DataService
+        | ArtifactKind::KmsService
+        | ArtifactKind::ManagementService
+        | ArtifactKind::ThirdPartyRuntime
+        | ArtifactKind::Profile => Some(unsupported("artifact_kind")),
+    }
+}
+
+/// The plan body: each member read first, so a refusal names it; then the strict request.
+fn read_plan(body: &[u8]) -> Result<ServiceUpgradePlanRequest, Refusal> {
+    let raw: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID))?;
+    let Some(k) = raw.get("artifact_kind") else {
+        return Err(Refusal::field("artifact_kind"));
+    };
+    let kind: ArtifactKind =
+        serde_json::from_value(k.clone()).map_err(|_| Refusal::field("artifact_kind"))?;
+    if let Some(r) = kind_refusal(kind) {
+        return Err(r);
+    }
+    match raw.get("staged_artifact_digest") {
+        Some(d) if serde_json::from_value::<ArtifactDigest>(d.clone()).is_ok() => {}
+        _ => return Err(Refusal::field("staged_artifact_digest")),
+    }
+    serde_json::from_value(raw).map_err(|_| Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID))
+}
+
+/// The node of the journal `t` holds.
+fn node_of(t: &InstallTxn<'_>) -> Result<([u8; 16], NodeId), ErrorCode> {
+    let node = t.journal.node_id().ok_or(err::ERR_INTERNAL)?;
+    Ok((
+        node,
+        NodeId::from_bytes(node).map_err(|_| err::ERR_INTERNAL)?,
+    ))
+}
+
+/// Every decodable `0x0040` record of `id` in `frames`, in journal order.
+fn history(frames: &[Frame], id: &OperationId) -> Vec<(u64, OperationRecord)> {
+    frames
+        .iter()
+        .filter(|f| f.record_type == mop::RECORD_TYPE)
+        .filter_map(|f| {
+            mop::decode_operation_record(&f.payload, f.payload_version)
+                .ok()
+                .filter(|r| r.operation_id == *id)
+                .map(|r| (f.seq, r))
+        })
+        .collect()
+}
+
+/// Whether a service upgrade that has not failed (or been cancelled) names `digest`: the staged artifact stays.
+pub(crate) fn pins(frames: &[Frame], digest: &[u8; 32]) -> bool {
+    let target = staged_target(&ArtifactDigest(*digest));
+    let mut latest: BTreeMap<OperationId, OperationState> = BTreeMap::new();
+    for f in frames.iter().filter(|f| f.record_type == mop::RECORD_TYPE) {
+        if let Ok(r) = mop::decode_operation_record(&f.payload, f.payload_version)
+            && r.kind == OperationKind::ServiceUpgrade
+            && r.target == target
+        {
+            latest.insert(r.operation_id, r.state);
+        }
+    }
+    latest
+        .values()
+        .any(|s| !matches!(s, OperationState::Failed | OperationState::Cancelled))
+}
+
+/// The view's state of an operation state.
+const fn state_of(s: OperationState) -> ServiceUpgradeState {
+    match s {
+        OperationState::Queued => ServiceUpgradeState::Planned,
+        OperationState::Running
+        | OperationState::Cancelling
+        | OperationState::AwaitingReconciliation => ServiceUpgradeState::Installing,
+        OperationState::Succeeded => ServiceUpgradeState::Installed,
+        OperationState::Failed | OperationState::Cancelled => ServiceUpgradeState::Failed,
+    }
+}
+
+/// The problem document a failed view's `failure` carries for `code`.
+fn problem_of(code: ErrorCode, request: &RequestId) -> Option<nv_stx_mgmt_api::Problem> {
+    let (_, body) = crate::mgmt::local::problem_body_reconciled(
+        code,
+        None,
+        None,
+        &request.to_text(),
+        None,
+        None,
+        None,
+    )?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// The view of rev `op` of a service upgrade on `node`, with its staged record `staged` (when still served), checked
+/// by `ServiceUpgradeView::check` before it is served.
+fn view(
+    op: &OperationRecord,
+    staged: Option<&StagedArtifactRecord>,
+    node: &NodeId,
+    request: &RequestId,
+) -> Result<ServiceUpgradeView, ErrorCode> {
+    let id = op.operation_id.to_text();
+    let digest = digest_of_target(&op.target).ok_or(err::ERR_INTERNAL)?;
+    let state = state_of(op.state);
+    let node_text = node.to_text();
+    let kind = |k: &str| ResourceKind::new(k).map_err(|_| err::ERR_INTERNAL);
+    let at = |ms: u64| Rfc3339Millis::from_unix_millis(ms).ok_or(err::ERR_INTERNAL);
+    let (name, release_id) = staged.map_or_else(
+        || (UNAVAILABLE.to_owned(), UNAVAILABLE.to_owned()),
+        |s| (s.name.clone(), s.release_id.clone()),
+    );
+    let (signature_status, provenance_status) = staged.map_or_else(
+        || (UNAVAILABLE.to_owned(), UNAVAILABLE.to_owned()),
+        |s| {
+            (
+                s.signature_status.as_str().to_owned(),
+                s.provenance_status.as_str().to_owned(),
+            )
+        },
+    );
+    let failure = match state {
+        ServiceUpgradeState::Failed => {
+            let code = op
+                .error_detail_code
+                .as_deref()
+                .and_then(registry::lookup_name)
+                .map_or(dep::DEP_HELPER_REFUSED, registry::CodeEntry::code);
+            Some(problem_of(code, request).ok_or(err::ERR_INTERNAL)?)
+        }
+        _ => None,
+    };
+    let v = ServiceUpgradeView {
+        meta: ResourceMeta {
+            id: id.clone(),
+            kind: kind(SERVICE_UPGRADE_KIND)?,
+            parents: vec![ParentRef {
+                kind: kind("node")?,
+                id: node_text.clone(),
+            }],
+            authority_scope: AuthorityScopeWire::Node,
+            authority_id: node_text,
+            revision: Revision::new(NonZeroU64::new(op.rev).ok_or(err::ERR_INTERNAL)?),
+            lifecycle_state: state.as_str().to_owned(),
+            created_at: at(op.accepted_unix_ms)?,
+            updated_at: at(op.finished_unix_ms.unwrap_or(op.accepted_unix_ms))?,
+            display_name: None,
+            links: vec![
+                Link::new("self", format!("{SERVICE_UPGRADES_PATH}/{id}"))
+                    .map_err(|_| err::ERR_INTERNAL)?,
+            ],
+            permitted_actions: Vec::new(),
+        },
+        upgrade_id: op.operation_id,
+        request: ServiceUpgradePlanRequest {
+            artifact_kind: ArtifactKind::NativeDependency,
+            staged_artifact_digest: digest,
+        },
+        state,
+        installed_path: (state == ServiceUpgradeState::Installed)
+            .then(|| installed_path(&name, &release_id)),
+        release: ServiceRelease {
+            name,
+            release_id,
+            artifact_digest: digest,
+        },
+        failure,
+        signature_status,
+        provenance_status,
+    };
+    if let Err(e) = v.check() {
+        tracing::error!(f.upgrade_id = %id, rule = ?e, "service upgrade: the view breaks a SEAM-17 rule; not served");
+        return Err(err::ERR_INTERNAL);
+    }
+    Ok(v)
+}
+
+/// The JSON body and entity tag of [`view`].
+fn rendered(
+    op: &OperationRecord,
+    staged: Option<&StagedArtifactRecord>,
+    node: &NodeId,
+    request: &RequestId,
+) -> Result<(Vec<u8>, String), ErrorCode> {
+    let v = view(op, staged, node, request)?;
+    let body = serde_json::to_vec(&v).map_err(|_| err::ERR_INTERNAL)?;
+    Ok((body, v.meta.revision.etag()))
+}
+
+/// A replay's renderer of a body over 1 KiB: the view of the rev the recorded entity tag names, as it was answered.
+fn replay_body(
+    frames: &[Frame],
+    staged: &HashMap<[u8; 32], StagedArtifactRecord>,
+    node: &NodeId,
+    request: &RequestId,
+    link: &str,
+    etag: Option<&str>,
+) -> Option<Vec<u8>> {
+    let id = OperationId::parse_text(
+        link.strip_prefix(SERVICE_UPGRADES_PATH)?
+            .strip_prefix('/')?,
+    )
+    .ok()?;
+    let rev: u64 = etag?.strip_prefix("\"r")?.strip_suffix('"')?.parse().ok()?;
+    let (_, op) = history(frames, &id)
+        .into_iter()
+        .find(|(_, r)| r.rev == rev)?;
+    let digest = digest_of_target(&op.target)?;
+    rendered(&op, staged.get(&digest.0), node, request)
+        .ok()
+        .map(|(b, _)| b)
+}
+
+/// What a plan or a start decided under the store's hold.
+enum Decided {
+    /// Answered: a refusal or a replay.
+    Answer(Answer),
+    /// Journalled: the answer, and for a start the worker's job.
+    Accepted(Answer, Option<Job>),
+}
+
+/// One helper request a started upgrade (or a restart) makes.
+#[derive(Debug, Clone, Copy)]
+struct Job {
+    upgrade_id: OperationId,
+    node: NodeId,
+    artifact: ArtifactDigest,
+    epoch: DevelopmentEpoch,
+    /// The seq of the operation's `running` record: the request's `journal_seq`.
+    seq: u64,
+}
+
+/// A replay's body renderer: (frames, link, entity tag) to the body, `None` when it cannot be rendered.
+type Render<'a> = &'a dyn Fn(&[Frame], &str, Option<&str>) -> Option<Vec<u8>>;
+
+/// The idempotency check of a mutation: `Ok(None)` runs it, `Ok(Some(answer))` answers a replay or a conflict.
+fn prior_answer(
+    p: &PackageHost,
+    t: &InstallTxn<'_>,
+    node: [u8; 16],
+    b: &idem::Binding,
+    render: Render<'_>,
+) -> Result<Option<Answer>, ErrorCode> {
+    // SEAM-17 INV-MGT-10: the same key and body replay the first answer, across restarts; another body is a conflict
+    // and nothing runs
+    match idem::prior(
+        &p.idem_decoded,
+        t.journal.frames(),
+        b,
+        &p.retention.at(Some(node)),
+    )? {
+        Prior::Fresh => Ok(None),
+        Prior::Replay(r) => Ok(Some(idem::replay(&r, t.journal.frames(), render))),
+        Prior::Conflict => Err(err::ERR_IDEMPOTENCY_KEY_REUSED),
+    }
+}
+
+/// Appends `op`, its idempotency record for `answer` and its audit record in one batch (SEAM-17 INV-MGT-07), then
+/// applies `op` to the store; the seq of `op`'s frame.
+#[allow(clippy::too_many_arguments)]
+fn commit(
+    p: &PackageHost,
+    t: &mut InstallTxn<'_>,
+    node: [u8; 16],
+    by: &UpgradeActor,
+    b: &idem::Binding,
+    op: &OperationRecord,
+    answer: (u16, &[u8], &str),
+    started: bool,
+) -> Result<u64, Refusal> {
+    let code = Refusal::problem;
+    let (status, body, tag) = answer;
+    let digest = digest_of_target(&op.target).ok_or_else(|| code(err::ERR_INTERNAL))?;
+    let ns =
+        crate::mgmt::claim_audit::unix_ns(t.now_unix_ms).ok_or_else(|| code(err::ERR_INTERNAL))?;
+    let step = ServiceStep {
+        upgrade_id: *op.operation_id.as_bytes(),
+        to_digest: digest.0,
+        started,
+    };
+    let audit = upgrade_audit::service_audit_record(node, ns, by, step, t.mode).map_err(|e| {
+        tracing::warn!(error = %e, "service upgrade: no audit record");
+        code(err::ERR_INTERNAL)
+    })?;
+    let audit_ref = idem::audit_ref(&audit).ok_or_else(|| code(err::ERR_INTERNAL))?;
+    let link = format!("{SERVICE_UPGRADES_PATH}/{}", op.operation_id.to_text());
+    let outcome = idem::Outcome {
+        status,
+        body,
+        link: &link,
+        etag: Some(tag),
+        resource_id: Some(*op.operation_id.as_bytes()),
+    };
+    // the boot clock at the terminal outcome: the record's stamp, and the clock the last check runs at
+    let at = p.retention.at(Some(node));
+    let record = idem::record(b, &outcome, audit_ref, t.now_unix_ms, at.boot).map_err(code)?;
+    // Per SEAM-20 §3.16, under the append's lock, the key is still unrecorded and the capacity holds
+    idem::admit(&p.idem_decoded, t.journal.frames(), b, &at, record.2.len())
+        .map_err(|e| code(e.code()))?;
+    let entry = ops::entry(op).map_err(|_| code(err::ERR_INTERNAL))?;
+    // SEAM-17 INV-MGT-07: the operation's rev, its idempotency record and its audit record are one fdatasync'd batch,
+    // before the 2xx; SEAM-19 INV-DEP-09: one change is one batch
+    if let Err(e) = t.journal.append_batch(&[entry, record, audit]) {
+        tracing::warn!(error = %e, f.upgrade_id = %op.operation_id.to_text(), "service upgrade: the batch was not journalled");
+        let c = e.code(PersistPhase::Append);
+        // SEAM-20 INV-ERR-13: the batch may be durable; its audit record holds this request's ID
+        if c == err::ERR_OUTCOME_UNKNOWN {
+            return Err(Refusal::outcome_unknown(request_reconcile(&by.request)));
+        }
+        return Err(code(c));
+    }
+    t.ops.apply(op.clone());
+    // the batch's only 0x0040 frame is now the newest
+    t.journal
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == mop::RECORD_TYPE)
+        .map(|f| f.seq)
+        .ok_or_else(|| code(err::ERR_INTERNAL))
+}
+
+/// Runs `f` under the store's hold; an error code is its problem.
+fn decide(p: &PackageHost, f: impl FnOnce(InstallTxn<'_>) -> Result<Decided, Refusal>) -> Decided {
+    match p.install_txn(|t| Ok(f(t))) {
+        Ok(Ok(d)) => d,
+        Ok(Err(r)) => Decided::Answer(Answer::Refused(r)),
+        Err(c) => Decided::Answer(Answer::Refused(Refusal::problem(c))),
+    }
+}
+
+fn plan(p: &PackageHost, by: &UpgradeActor, key: &str, body: &[u8]) -> Answer {
+    let req = match read_plan(body) {
+        Ok(r) => r,
+        Err(r) => return Answer::Refused(r),
+    };
+    let decided = decide(p, |mut t| {
+        let code = Refusal::problem;
+        // S6-R18b: an unreadable store is never appended to
+        if t.ops.unreadable() {
+            return Err(code(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        let (node, node_id) = node_of(&t).map_err(code)?;
+        let b = idem::Binding::new(
+            node,
+            by.principal,
+            key,
+            CREATE_OPERATION,
+            SERVICE_UPGRADES_PATH,
+            None,
+            idem::body_digest(body),
+        )
+        .map_err(code)?;
+        let staged = t.staged;
+        let render = |f: &[Frame], link: &str, etag: Option<&str>| {
+            replay_body(f, staged, &node_id, &by.request, link, etag)
+        };
+        if let Some(a) = prior_answer(p, &t, node, &b, &render).map_err(code)? {
+            return Ok(Decided::Answer(a));
+        }
+        // the staged artifact: served and of this route's kind (MGT_FIELD_INVALID), eligible now (DEP_DEV_ONLY_ARTIFACT)
+        let rec = match staged.get(&req.staged_artifact_digest.0) {
+            Some(r) if r.kind == req.artifact_kind => r,
+            _ => return Err(Refusal::field("staged_artifact_digest")),
+        };
+        // SEAM-19 INV-DEP-14: a development-verified artifact is never usable outside its development epoch
+        if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
+            return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
+        }
+        // nv-stx ruling (a): the ID comes only from the agent's entropy
+        let upgrade_id = OperationId::generate(&mut OsEntropy(SystemRandom::new()))
+            .map_err(|_| code(err::ERR_INTERNAL))?;
+        let op = OperationRecord {
+            operation_id: upgrade_id,
+            kind: OperationKind::ServiceUpgrade,
+            state: OperationState::Queued,
+            target: staged_target(&req.staged_artifact_digest),
+            initiated_by: by.principal,
+            origin: Origin::HttpNode,
+            idempotency_key: Some(key.to_owned()),
+            development_epoch: t.mode.epoch,
+            accepted_unix_ms: t.now_unix_ms,
+            finished_unix_ms: None,
+            error_detail_code: None,
+            rev: 1,
+        };
+        // the answer is rendered before the batch, so its idempotency record is in the same batch as the change
+        let (view_body, tag) = rendered(&op, Some(rec), &node_id, &by.request).map_err(code)?;
+        commit(p, &mut t, node, by, &b, &op, (201, &view_body, &tag), false)?;
+        Ok(Decided::Accepted(Answer::Tagged(201, view_body, tag), None))
+    });
+    match decided {
+        Decided::Answer(a) | Decided::Accepted(a, _) => a,
+    }
+}
+
+fn start(
+    p: &Arc<PackageHost>,
+    by: &UpgradeActor,
+    key: &str,
+    id: OperationId,
+    body: &[u8],
+) -> Answer {
+    // the start takes no member: an empty body or `{}`
+    let empty = body.is_empty()
+        || serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body)
+            .is_ok_and(|m| m.is_empty());
+    if !empty {
+        return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID));
+    }
+    let decided = decide(p, |mut t| {
+        let code = Refusal::problem;
+        if t.ops.unreadable() {
+            return Err(code(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        let (node, node_id) = node_of(&t).map_err(code)?;
+        let target = format!("{SERVICE_UPGRADES_PATH}/{}/start", id.to_text());
+        let b = idem::Binding::new(
+            node,
+            by.principal,
+            key,
+            START_OPERATION,
+            &target,
+            None,
+            idem::body_digest(body),
+        )
+        .map_err(code)?;
+        let staged = t.staged;
+        let render = |f: &[Frame], link: &str, etag: Option<&str>| {
+            replay_body(f, staged, &node_id, &by.request, link, etag)
+        };
+        if let Some(a) = prior_answer(p, &t, node, &b, &render).map_err(code)? {
+            return Ok(Decided::Answer(a));
+        }
+        // SEAM-17 INV-MGT-32: a corrupt operation is never appended to
+        if t.ops.corrupt_initiator(&id).is_some() {
+            return Err(code(err::ERR_INTERNAL));
+        }
+        let Some(prev) = t
+            .ops
+            .get(&id)
+            .filter(|r| r.kind == OperationKind::ServiceUpgrade)
+            .cloned()
+        else {
+            return Err(code(err::ERR_CONCEALED_NOT_FOUND));
+        };
+        if prev.state != OperationState::Queued {
+            return Err(code(err::ERR_FAILED_PREREQUISITE));
+        }
+        // SEAM-19 INV-DEP-14: the plan was made under its epoch; another epoch fences it
+        if t.mode.epoch != prev.development_epoch {
+            return Err(code(dep::DEP_MODE_EPOCH_STALE));
+        }
+        let digest = digest_of_target(&prev.target).ok_or_else(|| code(err::ERR_INTERNAL))?;
+        let Some(rec) = staged.get(&digest.0) else {
+            return Err(code(err::ERR_FAILED_PREREQUISITE));
+        };
+        if !eligible(rec.mode, rec.development_epoch, Some(t.mode)) {
+            return Err(code(dep::DEP_DEV_ONLY_ARTIFACT));
+        }
+        let op = ops::next(&prev, OperationState::Running, None, t.now_unix_ms);
+        let (view_body, tag) = rendered(&op, Some(rec), &node_id, &by.request).map_err(code)?;
+        let seq = commit(p, &mut t, node, by, &b, &op, (202, &view_body, &tag), true)?;
+        let job = Job {
+            upgrade_id: id,
+            node: node_id,
+            artifact: digest,
+            epoch: t.mode.epoch,
+            seq,
+        };
+        Ok(Decided::Accepted(
+            Answer::Tagged(202, view_body, tag),
+            Some(job),
+        ))
+    });
+    match decided {
+        Decided::Answer(a) => a,
+        Decided::Accepted(a, job) => {
+            if let Some(job) = job {
+                spawn(p, vec![job]);
+            }
+            a
+        }
+    }
+}
+
+fn get(p: &PackageHost, id: &OperationId, request: &RequestId) -> Answer {
+    let decided = decide(p, |t| {
+        let code = Refusal::problem;
+        if t.ops.unreadable() || t.ops.corrupt_initiator(id).is_some() {
+            return Err(code(err::ERR_INTERNAL));
+        }
+        let (_, node_id) = node_of(&t).map_err(code)?;
+        // the journal, not the kept store: a settled upgrade the store has trimmed is still served
+        let Some((_, op)) = history(t.journal.frames(), id)
+            .pop()
+            .filter(|(_, r)| r.kind == OperationKind::ServiceUpgrade)
+        else {
+            return Err(code(err::ERR_CONCEALED_NOT_FOUND));
+        };
+        let digest = digest_of_target(&op.target).ok_or_else(|| code(err::ERR_INTERNAL))?;
+        let (body, tag) =
+            rendered(&op, t.staged.get(&digest.0), &node_id, request).map_err(code)?;
+        Ok(Decided::Answer(Answer::Tagged(200, body, tag)))
+    });
+    match decided {
+        Decided::Answer(a) | Decided::Accepted(a, _) => a,
+    }
+}
+
+/// What one helper request came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Executed,
+    /// Refused or failed, with the registered SEAM-20 code name to journal.
+    Refused(String),
+    /// No result within the wait: the outcome is unknown.
+    Unknown,
+}
+
+fn name(code: ErrorCode) -> String {
+    code.name().unwrap_or("ERR_INTERNAL").to_owned()
+}
+
+/// Runs `jobs` one after another on their own thread; a thread that cannot start leaves them to the next start.
+fn spawn(p: &Arc<PackageHost>, jobs: Vec<Job>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let host = Arc::clone(p);
+    let spawned = std::thread::Builder::new()
+        .name("nv-stx-svc-upgrade".to_owned())
+        .spawn(move || {
+            for job in &jobs {
+                let step = ask(&host, job);
+                finish(&host, job, &step);
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!(
+            "service upgrade: no worker thread; the upgrade stays installing until the next start"
+        );
+    }
+}
+
+/// Queues `InstallRelease` of `job` and waits for its result (one request in the helper queue at a time). A failed
+/// submit is a refusal only when the request provably never reached the helper; otherwise the outcome is unknown.
+fn ask(p: &PackageHost, job: &Job) -> Step {
+    let (queue, results, wait) = p.helper();
+    let Ok(request_id) = OperationId::generate(&mut OsEntropy(SystemRandom::new())) else {
+        return Step::Refused(name(err::ERR_INTERNAL));
+    };
+    let req = HelperRequest {
+        request_id,
+        node_id: job.node,
+        journal_seq: job.seq,
+        expected_development_epoch: job.epoch,
+        action: HelperAction::InstallRelease {
+            artifact: job.artifact,
+        },
+    };
+    let id = job.upgrade_id.to_text();
+    match helper::submit(queue, results, &req, wait) {
+        Ok(Some((Outcome::Executed, _, _))) => Step::Executed,
+        Ok(Some((Outcome::Refused, code, _))) => {
+            // the record carries a registered code only: the helper's, else its generic refusal
+            let code = code
+                .filter(|c| registry::lookup_name(c).is_some())
+                .unwrap_or_else(|| name(dep::DEP_HELPER_REFUSED));
+            tracing::warn!(f.upgrade_id = %id, f.dep_code = %code, "service upgrade: the helper refused InstallRelease");
+            Step::Refused(code)
+        }
+        Ok(None) => {
+            tracing::warn!(f.upgrade_id = %id, f.request_id = %request_id, "service upgrade: no helper result in time; the outcome is unknown");
+            Step::Unknown
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::error!(f.upgrade_id = %id, f.request_id = %request_id, "service upgrade: the helper's result file is not a result; the outcome is unknown");
+            Step::Unknown
+        }
+        Err(e) => {
+            // SEAM-20 INV-ERR-13: a refusal only if the request is provably not with the helper (never queued, or
+            // withdrawn now); a request the helper may have taken leaves the outcome unknown
+            let not_with_helper = match std::fs::remove_file(queue.join(req.file_name())) {
+                Ok(()) => true,
+                Err(r) => {
+                    r.kind() == std::io::ErrorKind::NotFound
+                        && e.kind() == std::io::ErrorKind::NotFound
+                }
+            };
+            tracing::error!(f.upgrade_id = %id, error = %e, not_with_helper, "service upgrade: the helper request failed");
+            if not_with_helper {
+                Step::Refused(name(dep::DEP_HELPER_REFUSED))
+            } else {
+                Step::Unknown
+            }
+        }
+    }
+}
+
+/// Journals the outcome of `job` as the operation's next rev: `succeeded`, `failed` with the code, or (once)
+/// `awaiting_reconciliation`. No audit record (module doc).
+fn finish(p: &PackageHost, job: &Job, step: &Step) {
+    let done = p.install_txn(|t| {
+        let Some(prev) = t
+            .ops
+            .get(&job.upgrade_id)
+            .filter(|r| r.kind == OperationKind::ServiceUpgrade && !r.state.is_terminal())
+            .cloned()
+        else {
+            return Err(err::ERR_FAILED_PREREQUISITE);
+        };
+        let op = match step {
+            Step::Executed => ops::next(&prev, OperationState::Succeeded, None, t.now_unix_ms),
+            Step::Refused(code) => ops::next(
+                &prev,
+                OperationState::Failed,
+                Some(code.as_str()),
+                t.now_unix_ms,
+            ),
+            Step::Unknown if prev.state == OperationState::AwaitingReconciliation => {
+                return Ok(prev.state);
+            }
+            Step::Unknown => ops::next(
+                &prev,
+                OperationState::AwaitingReconciliation,
+                None,
+                t.now_unix_ms,
+            ),
+        };
+        let entry = ops::entry(&op).map_err(|_| err::ERR_INTERNAL)?;
+        t.journal
+            .append_batch(&[entry])
+            .map_err(|e| e.code(PersistPhase::Append))?;
+        let state = op.state;
+        t.ops.apply(op);
+        Ok(state)
+    });
+    match done {
+        Ok(state) => {
+            tracing::info!(f.upgrade_id = %job.upgrade_id.to_text(), f.artifact = %job.artifact, state = ?state, outcome = ?step, "service upgrade settled");
+        }
+        Err(code) => {
+            tracing::error!(f.upgrade_id = %job.upgrade_id.to_text(), f.code = code.name().unwrap_or("?"), outcome = ?step, "service upgrade: the outcome was not journalled; the next start asks again");
+        }
+    }
+}
+
+/// At agent start: every service upgrade left `running` or `awaiting_reconciliation` asks for its `InstallRelease`
+/// again (module doc, "Restart"), bound to its latest record's seq and its plan's epoch, on one worker thread.
+pub(crate) fn resume(p: &Arc<PackageHost>) {
+    let jobs = p.install_txn(|t| {
+        let (_, node) = node_of(&t)?;
+        let frames = t.journal.frames();
+        let mut jobs = Vec::new();
+        for r in t.ops.newest() {
+            if r.kind != OperationKind::ServiceUpgrade
+                || !matches!(
+                    r.state,
+                    OperationState::Running | OperationState::AwaitingReconciliation
+                )
+            {
+                continue;
+            }
+            let (Some(artifact), Some((seq, _))) = (
+                digest_of_target(&r.target),
+                history(frames, &r.operation_id).pop(),
+            ) else {
+                tracing::error!(f.upgrade_id = %r.operation_id.to_text(), "service upgrade: an unsettled upgrade names no artifact; not resumed");
+                continue;
+            };
+            jobs.push(Job {
+                upgrade_id: r.operation_id,
+                node,
+                artifact,
+                epoch: r.development_epoch,
+                seq,
+            });
+        }
+        Ok(jobs)
+    });
+    match jobs {
+        Ok(jobs) => {
+            if !jobs.is_empty() {
+                tracing::info!(
+                    count = jobs.len(),
+                    "service upgrade: unsettled upgrades ask the helper again"
+                );
+            }
+            spawn(p, jobs);
+        }
+        Err(code) => {
+            tracing::error!(
+                f.code = code.name().unwrap_or("?"),
+                "service upgrade: the store could not be read at start; nothing resumed"
+            );
+        }
+    }
+}

@@ -153,6 +153,7 @@ fn seed_bucket(m: &mut MemPolicyStore, s: &NamespaceScope, name: &str, id: u8, o
             bucket_policy_generation: 9,
             state: BucketState::Active as i32,
             context: bucket_ctx(id).to_cbe_vec(),
+            provider_attachment: Vec::new(),
         },
     );
     let k = PolicyStripeKey {
