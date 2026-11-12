@@ -372,7 +372,7 @@ pub(crate) struct DataPath {
     /// S6.27: the drive write variant every PUT's records take (variant (ii) `Batch` by default; the bed's
     /// `bed_stripe` chooses `Record` for its A/B).
     stripe: StripeMode,
-    /// S6.27 (`drive_writers`, off by default): whether a PUT takes a drive plan at all; off, its records are written
+    /// S6.27 (`drive_writers`, on by default): whether a PUT takes a drive plan at all; off, its records are written
     /// inline through `drives`' one pool, as before.
     drive_writers: bool,
 }
@@ -601,7 +601,7 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// S6.27: the drive write variant every PUT's records take: (ii) `Batch` in every build, unless the bed's
     /// `bed_stripe` chooses `Record` for its A/B.
     stripe: StripeMode,
-    /// S6.27: the per-drive writer path and striping (`drive_writers`); off by default until measured.
+    /// S6.27: the per-drive writer path and striping (`drive_writers`); on by default.
     drive_writers: bool,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
@@ -3134,7 +3134,7 @@ impl<S: ExecSource> SessionExec<S> {
         // S6.27 (the XO's default write path, any pool count): every PUT's records go through the drives' own writer
         // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
         // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
-        // `drive_writers` off (the default until measured): no plan, so the PUT writes inline through its home pool
+        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool
         let stripe = data
             .drive_writers
             .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));

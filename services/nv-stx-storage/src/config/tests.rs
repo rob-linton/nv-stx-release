@@ -1107,14 +1107,14 @@ fn s625_writer_lock_acquire_with_one_sync_on_starts() {
     assert!(!d.writer_lock_acquire && d.object_meta_one_sync);
 }
 
-/// S6.27 (XO, 12 November 2026): `drive_writers` is OFF when absent, so every PUT writes inline and more than one open
-/// pool hosts no engine, as before (`pools::tests::drive_writers_off_keeps_the_one_pool_rule`), until a measured win
-/// flips it. ALLOW: `drive_writers = true` loads; `false` loads as off.
+/// S6.27 (XO, 12 November 2026): `drive_writers` is ON when absent, after the i4i re-run's win at N=4 and no loss at
+/// N=1. `false` still loads as off: every PUT writes inline and more than one open pool hosts no engine
+/// (`pools::tests::drive_writers_off_keeps_the_one_pool_rule`). ALLOW: `true` and `false` both load as given.
 #[cfg(feature = "data-path")]
 #[test]
-fn s627_drive_writers_is_off_by_default() {
+fn s627_drive_writers_is_on_by_default() {
     let d = parse_t(&file(values("dw-default"), ROLE)).expect("the default config starts");
-    assert!(!d.drive_writers, "drive_writers must default off");
+    assert!(d.drive_writers, "drive_writers must default on");
     for on in [true, false] {
         let mut v = values("dw-set");
         v[DRIVE_WRITERS_KEY] = json!(on);

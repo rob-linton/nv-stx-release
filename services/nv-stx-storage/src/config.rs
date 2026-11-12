@@ -124,10 +124,10 @@ pub(crate) struct Values {
     object_meta_one_sync: bool,
     /// S6.27 ([`DRIVE_WRITERS_KEY`]; XO, 12 November 2026): PUT records written on the per-drive writer threads and
     /// striped over the node's pools. Only a `data-path` build accepts it (every other build: unknown key, exit 78).
-    /// OFF when absent: every PUT writes inline as before, and more than one pool is refused at load. It defaults on only
-    /// after a measured win at N=4 and no loss at N=1.
+    /// ON when absent (since the measured win at N=4 with no loss at N=1); `false` writes every PUT inline as before and
+    /// refuses more than one pool at load.
     #[cfg(feature = "data-path")]
-    #[serde(default)]
+    #[serde(default = "drive_writers_default")]
     drive_writers: bool,
     /// S6.28 L1 ([`OBJECT_META_GROUP_PUBLICATION_KEY`]; XO, 12 November 2026): answered one-sync PUTs waiting while a
     /// group commits publish several per metadata transaction. OFF when absent until the card and arm64 A/Bs prove it;
@@ -216,6 +216,13 @@ fn object_meta_one_sync_default() -> bool {
     true
 }
 
+/// S6.27 (XO, 12 November 2026): the per-drive writer path is on unless the values say `false`, after the i4i re-run
+/// showed a win at four drives and no loss at one.
+#[cfg(feature = "data-path")]
+fn drive_writers_default() -> bool {
+    true
+}
+
 /// S6.20 E3b-3: 65,536 events (256 × `MAX_OUTBOX_READ`; nv-stx5's default, to be confirmed by a c32 reading).
 #[cfg(feature = "bed-config-source")]
 fn one_sync_audit_reserve_default() -> u64 {
@@ -241,7 +248,7 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 #[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
-/// S6.27: the key of the per-drive writer path and striping (off by default until measured).
+/// S6.27: the key of the per-drive writer path and striping (on by default).
 #[cfg(feature = "data-path")]
 pub(crate) const DRIVE_WRITERS_KEY: &str = "drive_writers";
 
@@ -1095,7 +1102,7 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
-    /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); off by default.
+    /// S6.27: the per-drive writer path and striping ([`DRIVE_WRITERS_KEY`]); on by default.
     #[cfg(feature = "data-path")]
     pub(crate) drive_writers: bool,
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
