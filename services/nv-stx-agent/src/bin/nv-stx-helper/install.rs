@@ -938,7 +938,8 @@ fn native_dependencies(
             stat_beneath(&staged, &format!("{pin}{MANIFEST_SUFFIX}")),
             Err(Errno::NOENT)
         ) {
-            // SEAM-19 A4: a pinned dependency that is not on the card refuses the activation, fail closed
+            // joint ruling A4 (12 November 2026): a pinned dependency that is not on the card refuses the
+            // activation, fail closed
             return Err(Refusal::coded(
                 DEPENDENCY_MISSING,
                 format!("{what}: its staged manifest {pin} is missing"),
@@ -1144,7 +1145,8 @@ pub(crate) fn activate_generation(
     verify_release(&rel, &exp, o).map_err(|e| {
         Refusal::refused(format!("releases/{name} is not the verified release ({e})"))
     })?;
-    // SEAM-19 A4: every pinned native-dependency is verified installed before anything changes, or none is bound
+    // joint ruling A4 (12 November 2026): every pinned native-dependency is verified installed before anything
+    // changes, or none is bound
     let binds = native_dependencies(root, o, &m, &releases)?;
     let dir = installation_dir(&state, inst, o)?;
     let current = read_generation(&dir, o)?;
