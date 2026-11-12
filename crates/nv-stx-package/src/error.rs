@@ -22,7 +22,9 @@ pub enum DepCode {
     AbiIncompatible,
     /// Step 7: a dependency is not installed at its exact digest.
     DependencyMissing,
-    /// Step 8: privileges above the class ceiling (artifacts without an `extension` object).
+    /// Step 8: privileges above the class ceiling (artifacts without an `extension` object). Also step 7 (SEAM-19
+    /// §3.28.2, D35 item 2): a vendor-pinned native dependency or library on a `generic-host` artifact, reported
+    /// through [`Rejection::raised_at`].
     PrivilegeExceeded,
     /// Step 8: resources do not fit the staging budget or preset.
     PresetUnfit,
@@ -100,6 +102,9 @@ pub struct Rejection {
     pub code: DepCode,
     /// Operator-facing detail (never key material; paths and field names only).
     pub detail: String,
+    /// The §3.15 step that raised the code when it is not the code's own [`DepCode::step`]; `None` otherwise. Only
+    /// SEAM-19 §3.28.2 step 7 sets it: `DEP_PRIVILEGE_EXCEEDED` for a vendor-pinned name on a `generic-host` artifact.
+    pub raised_at: Option<u8>,
 }
 
 impl Rejection {
@@ -107,12 +112,13 @@ impl Rejection {
         Rejection {
             code,
             detail: detail.into(),
+            raised_at: None,
         }
     }
 
     /// The §3.15 step.
     pub fn step(&self) -> u8 {
-        self.code.step()
+        self.raised_at.unwrap_or_else(|| self.code.step())
     }
 }
 
