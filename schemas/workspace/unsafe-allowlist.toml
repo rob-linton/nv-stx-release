@@ -19,10 +19,15 @@ crate = [
   { name = "nv-stx-fabric",        policy = "restricted", modules = ["ffi"],            owner-seam = "SEAM-10", qualification = "CT-FFI-37" },
   { name = "nv-stx-transport",     policy = "restricted", modules = ["buffer::raw"],    owner-seam = "SEAM-09", qualification = "CT-TR-*" },
   # linked into nv-stx-storage (feature full) and nv-stx-lb (feature gate, SEAM-16 OD-EXT-04); `providers::cabi` is
-  # provisional (0.47) and compiled only under the non-default feature `cabi-prototype`, which no artifact enables:
+  # provisional (0.47) and compiled only under the non-default feature `cabi-prototype`, which only nv-stx-storage's
+  # `data-path` enables, for the family `nv-stx.ec.v1` only (S4.12, CT-EXT-95's allow-list):
   { name = "nv-stx-extension",     policy = "restricted", modules = ["sandbox::spawn", "providers::cabi"], owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
   # provisional (0.47): the provider C ABI export shim of the CT-EXT-46 prototype (SEAM-16 §3.19.4)
   { name = "nv-stx-provider-abi",  policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-93" },
+  # S4.12 (the XO's ruling of 12 November 2026 under SEAM-16 OD-EXT-03 interim (b)): CP-012's export of `nv-stx.ec.v1`,
+  # the `export_provider!` expansion only, compiled only under its feature `cabi-export` (an allowlisted export module
+  # per provider, one of OD-EXT-03's two named forms):
+  { name = "nv-stx-cp-012-ec",     policy = "restricted", modules = ["cabi_export"],    owner-seam = "SEAM-16", qualification = "CT-EXT-95" },
   # removed when SEAM-15 OD-KEY-07 (b) moves secret_memory into nv-stx-secret-mem:
   { name = "nv-stx-kms-core",      policy = "restricted", modules = ["secret_memory"],  owner-seam = "SEAM-22", qualification = "CT-KMS-*" },
   { name = "nv-stx-plugin-sdk-rt", policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
