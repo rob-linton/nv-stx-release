@@ -187,7 +187,9 @@ impl Workspace {
         v
     }
 
-    fn add_metadata(&mut self, manifest: &Path) -> Result<()> {
+    /// Adds the packages of the cargo workspace at `manifest` (the root and nested `plugins/` loads; tests add a
+    /// rendered template's workspace the same way).
+    pub(crate) fn add_metadata(&mut self, manifest: &Path) -> Result<()> {
         let out = run_capture(
             Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
                 .args(METADATA_ARGS)

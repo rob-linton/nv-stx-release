@@ -7578,6 +7578,139 @@ mod tests {
         }
     }
 
+    /// The SDK dependency line of every `Cargo.toml.tmpl` and the path form `nv-stx-plugin new --sdk-path` writes in
+    /// its place (`scaffold::render`); `{{name}}` and `{{sdk_version}}` are filled as it fills them.
+    fn render_template_cargo(tmpl: &str, name: &str, root: &Path) -> String {
+        let registry = "nv-stx-plugin-sdk = \"={{sdk_version}}\"";
+        assert_eq!(
+            tmpl.matches(registry).count(),
+            1,
+            "harness: the template's SDK line"
+        );
+        let path = format!(
+            "nv-stx-plugin-sdk = {{ path = \"{}/crates/nv-stx-plugin-sdk\", version = \"=0.1.0\" }}",
+            root.display()
+        );
+        let out = tmpl
+            .replace(registry, &path)
+            .replace("{{name}}", name)
+            .replace("{{sdk_version}}", "0.1.0");
+        assert!(!out.contains("{{"), "harness: a placeholder is left");
+        out
+    }
+
+    /// The purity gate's findings for one rendered template: `cargo_toml` and the template's `src/main.rs` are written
+    /// as the only member of a fresh cargo workspace under the repo's `target/` (inside the root, so its package is
+    /// first-party as `plugins/` members are), its lock is the root lock adjusted offline, and the workspace is loaded
+    /// with the gate's own `cargo metadata` next to the real tree, then judged by `check_plugin_purity`.
+    fn purity_of_rendered(
+        real: &Workspace,
+        tag: &str,
+        name: &str,
+        cargo_toml: &str,
+        main_rs: &str,
+    ) -> Findings {
+        let root = crate::root();
+        let dir = root
+            .join("target/ct-ws-12-templates")
+            .join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p/src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"p\"]\nresolver = \"3\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("p/Cargo.toml"), cargo_toml).unwrap();
+        std::fs::write(dir.join("p/src/main.rs"), main_rs).unwrap();
+        std::fs::copy(root.join("Cargo.lock"), dir.join("Cargo.lock")).unwrap();
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let adjusted = std::process::Command::new(&cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(dir.join("Cargo.toml"))
+            .output()
+            .expect("harness: cargo runs");
+        assert!(
+            adjusted.status.success(),
+            "harness: the rendered workspace resolves offline: {}",
+            String::from_utf8_lossy(&adjusted.stderr)
+        );
+        let mut w = real.clone();
+        w.add_metadata(&dir.join("Cargo.toml"))
+            .expect("harness: the gate loads the rendered workspace");
+        let p = w
+            .pkgs
+            .get(name)
+            .expect("harness: the rendered package is first-party")
+            .clone();
+        let f = check_plugin_purity(&w, &p);
+        let _ = std::fs::remove_dir_all(&dir);
+        f
+    }
+
+    /// CT-WS-12 on every template's render (XO, 12 Nov 2026: the scaffold-then-gate chain made direct, the
+    /// `Cargo.toml` included). Each `tools/nv-stx-plugin/templates/*/` is rendered as `new --sdk-path` renders it and
+    /// gated as a real workspace (`purity_of_rendered`). ALLOW: every template passes. DENY (falsification): the same
+    /// template with an nv-stx-kernel normal edge, or with an nv-stx-types build edge, is refused by kind.
+    #[test]
+    fn ct_ws_12_every_template_render_passes_the_purity_gate() {
+        let root = crate::root();
+        let real = Workspace::load(&root).expect("workspace loads (harness)");
+        let tdir = root.join("tools/nv-stx-plugin/templates");
+        let mut templates: Vec<String> = std::fs::read_dir(&tdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join("Cargo.toml.tmpl").is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        templates.sort();
+        assert_eq!(
+            templates,
+            ["async-worker", "rust-multi-hook"],
+            "harness: the templates"
+        );
+        for t in &templates {
+            let tmpl = std::fs::read_to_string(tdir.join(t).join("Cargo.toml.tmpl")).unwrap();
+            let main_rs = std::fs::read_to_string(tdir.join(t).join("src/main.rs")).unwrap();
+            let name = format!("ct-ws-12-{t}");
+            let cargo = render_template_cargo(&tmpl, &name, &root);
+            let f = purity_of_rendered(&real, t, &name, &cargo, &main_rs);
+            assert!(f.ok(), "ALLOW {t}: {f:?}");
+            let kernel = cargo.replacen(
+                "[dependencies]\n",
+                &format!(
+                    "[dependencies]\nnv-stx-kernel = {{ path = \"{}/crates/nv-stx-kernel\" }}\n",
+                    root.display()
+                ),
+                1,
+            );
+            assert_ne!(
+                kernel, cargo,
+                "harness: the template has a [dependencies] table"
+            );
+            let types = format!(
+                "{cargo}\n[build-dependencies]\nnv-stx-types = {{ path = \"{}/crates/nv-stx-types\" }}\n",
+                root.display()
+            );
+            for (bad, dep, kind) in [
+                (kernel, "nv-stx-kernel", DepKind::Normal),
+                (types, "nv-stx-types", DepKind::Build),
+            ] {
+                let f = purity_of_rendered(&real, &format!("{t}-{dep}"), &name, &bad, &main_rs);
+                assert!(
+                    f.has(&format!("plugin {name} depends on {dep} ({kind:?} edge)")),
+                    "DENY {t} {dep}: {f:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn ct_ws_23_mint_feature_grants() {
         let l = layers();
