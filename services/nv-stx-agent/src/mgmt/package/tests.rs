@@ -648,6 +648,9 @@ mod upgrades;
 /// WP-D0-07 S1.7 PR-2: `POST /v1/system/plugin-installations` against a fake helper.
 mod installs;
 
+/// WP-D1-18 slice 2: the recovery evidence's providers section over this store's installation records.
+mod recovery_evidence;
+
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
 /// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class

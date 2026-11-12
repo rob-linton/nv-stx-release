@@ -1344,7 +1344,7 @@
                   "value": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["providers"],
+                    "required": ["providers", "installations"],
                     "properties": {
                       "providers": {
                         "type": "array",
@@ -1354,8 +1354,25 @@
                           "required": ["name", "release", "state"],
                           "properties": {
                             "name": { "type": "string", "description": "the SEAM-19 §3.2 service name, nv-stx-provider@<instance>" },
-                            "release": { "type": ["string", "null"], "description": "null while the agent holds no installation record" },
+                            "release": { "type": ["string", "null"], "description": "the artifact digest of the instance's latest installation record; null while it has none" },
                             "state": { "type": "string", "enum": ["running", "unavailable", "not_installed"] }
+                          }
+                        }
+                      },
+                      "installations": {
+                        "type": "array",
+                        "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": ["installation_id", "instance", "artifact_digest", "generation", "state", "dep_code"],
+                          "properties": {
+                            "installation_id": { "type": "string" },
+                            "instance": { "type": "string", "description": "a SEAM-19 HOSTABLE_PROVIDERS instance" },
+                            "artifact_digest": { "type": "string" },
+                            "generation": { "type": "string", "description": "a decimal string" },
+                            "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+                            "dep_code": { "type": ["string", "null"], "description": "the registered code of a failed installation; null otherwise" }
                           }
                         }
                       }

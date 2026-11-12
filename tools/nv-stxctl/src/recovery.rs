@@ -618,6 +618,19 @@ fn evidence_lines(e: &RecoveryEvidence) -> Vec<String> {
                     p.release.as_deref().unwrap_or("none")
                 )
             }));
+            l.extend(p.installations.iter().map(|i| {
+                format!(
+                    "installation {} {} generation {} {} release {}{}",
+                    i.instance,
+                    i.installation_id,
+                    i.generation,
+                    i.state,
+                    i.artifact_digest,
+                    i.dep_code
+                        .as_deref()
+                        .map_or_else(String::new, |c| format!(" ({c})"))
+                )
+            }));
         }
         s => l.extend(unavailable_line("providers", s)),
     }
@@ -1608,7 +1621,7 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
-        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","collected_at":"2026-11-09T01:02:03.004Z","session":{"session_id":"ss_0123456789abcdefghjkmnpqrs","key_id":"sha256:abab","expires_at":"2026-11-09T01:10:00.000Z"},"journal":{"available":true,"value":{"writable":true,"audit_tier":"normal","last_seq":"42","live_records":"40","state_share":{"used_bytes":"1024","budget_bytes":"4194304"}}},"identity":{"available":true,"value":{"node_id":"nd_0123456789abcdefghjkmnpqrs","mode":"production","development_epoch":"1"}},"floors":{"available":false,"reason":"ID_FLOOR_ROLLBACK"},"providers":{"available":true,"value":{"providers":[{"name":"nv-stx-provider@cp-023","release":null,"state":"not_installed"}]}},"pending_operations":{"available":true,"value":{"operations":[{"kind":"upload_complete","id":"op_0123456789abcdefghjkmnpqrs","state":"running"}],"corrupt_operations":[{"id":"op_1123456789abcdefghjkmnpqrs","corrupt":true}],"corrupt_count":"1","core_upgrade":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}},"last_admission":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}"#;
+        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","collected_at":"2026-11-09T01:02:03.004Z","session":{"session_id":"ss_0123456789abcdefghjkmnpqrs","key_id":"sha256:abab","expires_at":"2026-11-09T01:10:00.000Z"},"journal":{"available":true,"value":{"writable":true,"audit_tier":"normal","last_seq":"42","live_records":"40","state_share":{"used_bytes":"1024","budget_bytes":"4194304"}}},"identity":{"available":true,"value":{"node_id":"nd_0123456789abcdefghjkmnpqrs","mode":"production","development_epoch":"1"}},"floors":{"available":false,"reason":"ID_FLOOR_ROLLBACK"},"providers":{"available":true,"value":{"providers":[{"name":"nv-stx-provider@cp-023","release":null,"state":"not_installed"}],"installations":[{"installation_id":"in_0123456789abcdefghjkmnpqrs","instance":"authn-reference","artifact_digest":"sha256:abab","generation":"1","state":"failed","dep_code":"DEP_HELPER_REFUSED"}]}},"pending_operations":{"available":true,"value":{"operations":[{"kind":"upload_complete","id":"op_0123456789abcdefghjkmnpqrs","state":"running"}],"corrupt_operations":[{"id":"op_1123456789abcdefghjkmnpqrs","corrupt":true}],"corrupt_count":"1","core_upgrade":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}},"last_admission":{"available":false,"reason":"ERR_FEATURE_PLANNED"}}"#;
         let token = "nvx1v_ZXZpZGVuY2VzZXNzaW9udG9rZW4";
         let mine: &OwnerCheck = &remote::process_owns;
         for output in [Output::Table, Output::Json] {
@@ -1651,6 +1664,7 @@ mod tests {
                         "identity node nd_0123456789abcdefghjkmnpqrs mode production development_epoch 1\n",
                         "floors unavailable ID_FLOOR_ROLLBACK\n",
                         "provider nv-stx-provider@cp-023 not_installed release none\n",
+                        "installation authn-reference in_0123456789abcdefghjkmnpqrs generation 1 failed release sha256:abab (DEP_HELPER_REFUSED)\n",
                         "operation upload_complete op_0123456789abcdefghjkmnpqrs running\n",
                         "operation op_1123456789abcdefghjkmnpqrs corrupt\n",
                         "corrupt_operations 1\n",

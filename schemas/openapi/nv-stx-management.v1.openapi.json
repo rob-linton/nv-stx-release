@@ -1412,6 +1412,36 @@
                   "value": {
                     "additionalProperties": false,
                     "properties": {
+                      "installations": {
+                        "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "artifact_digest": { "type": "string" },
+                            "dep_code": {
+                              "description": "the registered code of a failed installation; null otherwise",
+                              "type": ["string", "null"]
+                            },
+                            "generation": { "description": "a decimal string", "type": "string" },
+                            "installation_id": { "type": "string" },
+                            "instance": { "description": "a SEAM-19 HOSTABLE_PROVIDERS instance", "type": "string" },
+                            "state": {
+                              "enum": ["activating", "active", "failed", "removed", "revoked"],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "installation_id",
+                            "instance",
+                            "artifact_digest",
+                            "generation",
+                            "state",
+                            "dep_code"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
                       "providers": {
                         "items": {
                           "additionalProperties": false,
@@ -1421,7 +1451,7 @@
                               "type": "string"
                             },
                             "release": {
-                              "description": "null while the agent holds no installation record",
+                              "description": "the artifact digest of the instance's latest installation record; null while it has none",
                               "type": ["string", "null"]
                             },
                             "state": { "enum": ["running", "unavailable", "not_installed"], "type": "string" }
@@ -1432,7 +1462,7 @@
                         "type": "array"
                       }
                     },
-                    "required": ["providers"],
+                    "required": ["providers", "installations"],
                     "type": "object"
                   }
                 },

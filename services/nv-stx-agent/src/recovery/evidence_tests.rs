@@ -155,8 +155,8 @@ fn card_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
 }
 
 /// ALLOW (E2, E3, E4, E6): this node's recovery session on the recovery socket gets 200 with all seven sections. On an
-/// activated card, journal, identity (`production`, epoch 1), floors and providers are read; the packages store is not
-/// attached, so `pending_operations` is `available: false` `ERR_DEPENDENCY_UNAVAILABLE` (a source that cannot be read,
+/// activated card, journal, identity (`production`, epoch 1) and floors are read; the packages store is not attached,
+/// so `providers` and `pending_operations` are `available: false` `ERR_DEPENDENCY_UNAVAILABLE` (a source that cannot be read,
 /// and the answer is still 200); `last_admission` is `ERR_FEATURE_PLANNED`. The read writes no frame. `GET
 /// /v1/recovery` now lists `recovery.evidence.get` possible and the five other §3.19 rows planned.
 /// E7: the body holds none of the bed's secrets (the recovery public key, the session token, every token prefix, the
@@ -215,13 +215,11 @@ fn recovery_evidence_serves_every_section_without_secret_material() {
     assert_eq!(f["development_epoch"], "1");
     assert!(f["cluster_id"].is_null() && f["role_admission"] == serde_json::json!([]));
     assert_eq!(f["mk_fingerprint"], floors.mk_fingerprint.to_string());
-    // providers: the hosted CP-023 and CP-020 slots, not installed, no release
+    // providers: their installation records are read through the packages store, which this host does not attach, so
+    // the section is unavailable, never an empty list (the records' half: mgmt::package::tests::recovery_evidence)
     assert_eq!(
-        v["providers"]["value"]["providers"],
-        serde_json::json!([
-            {"name": "nv-stx-provider@cp-023", "release": null, "state": "not_installed"},
-            {"name": "nv-stx-provider@cp-020", "release": null, "state": "not_installed"}
-        ])
+        v["providers"],
+        serde_json::json!({"available": false, "reason": "ERR_DEPENDENCY_UNAVAILABLE"})
     );
     // a source that cannot be read: no packages store on this host
     assert_eq!(

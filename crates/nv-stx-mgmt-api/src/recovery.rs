@@ -1011,6 +1011,8 @@ pub struct RoleAdmissionFloor {
 #[serde(deny_unknown_fields)]
 pub struct ProvidersEvidence {
     pub providers: Vec<ProviderEvidence>,
+    /// The latest `0x8032` installation record of each hosted instance that has one, in instance order.
+    pub installations: Vec<InstallationEvidence>,
 }
 
 /// One provider process in [`ProvidersEvidence`], as the services list reports it.
@@ -1019,10 +1021,28 @@ pub struct ProvidersEvidence {
 pub struct ProviderEvidence {
     /// The SEAM-19 §3.2 service name (`nv-stx-provider@<instance>`).
     pub name: String,
-    /// The installed release; `null` while the agent holds no installation record for it.
+    /// The artifact digest of the instance's latest installation record; `null` while it has none.
     pub release: Option<String>,
     /// `running`, `unavailable` or `not_installed`.
     pub state: String,
+}
+
+/// One hosted instance's latest installation record (`0x8032`) in [`ProvidersEvidence`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationEvidence {
+    /// The `InstallationId` text.
+    pub installation_id: String,
+    /// The hosted provider instance (SEAM-19 `HOSTABLE_PROVIDERS`).
+    pub instance: String,
+    /// The release's `ArtifactDigest`.
+    pub artifact_digest: String,
+    /// The installation generation, a decimal string.
+    pub generation: String,
+    /// `activating`, `active`, `failed`, `removed` or `revoked`.
+    pub state: String,
+    /// The registered code of a `failed` installation; `null` otherwise.
+    pub dep_code: Option<String>,
 }
 
 /// The pending operations in [`RecoveryEvidence`].

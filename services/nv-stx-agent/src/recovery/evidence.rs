@@ -8,8 +8,10 @@
 //! - **identity:** the node ID and the development-mode state machine's mode and epoch ([`crate::devmode::DevMode::state`]).
 //! - **floors:** the current `0x8013 IdentityFloors` through the floor store's own `load`
 //!   ([`crate::devmode::DevMode::floors`]).
-//! - **providers:** the services list's provider entries ([`crate::mgmt::session::host_services`]); no release while
-//!   the agent holds no installation record.
+//! - **providers:** the services list's provider entries ([`crate::mgmt::session::host_services`]), each with the
+//!   artifact digest of its instance's latest installation record (none while it has none), and the latest `0x8032`
+//!   record of every hosted instance that has one (state, generation, artifact, failure code), read from the journal's
+//!   frames ([`crate::mgmt::installations::indexed_records`]).
 //! - **pending_operations:** the operations store's non-terminal records
 //!   ([`crate::mgmt::package::PackageHost::pending_operations`]); the core upgrade is not wired into the agent yet, so
 //!   its sub-section is `ERR_FEATURE_PLANNED`.
@@ -23,9 +25,9 @@ use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{err, id};
 use nv_stx_identity::floors::{FloorError, IdentityFloors};
 use nv_stx_mgmt_api::recovery::{
-    CorruptOperation, EvidenceSection, FloorsEvidence, IdentityEvidence, JournalEvidence,
-    PendingOperation, PendingOperationsEvidence, ProviderEvidence, ProvidersEvidence,
-    RecoveryEvidence, RoleAdmissionFloor, StateShareEvidence,
+    CorruptOperation, EvidenceSection, FloorsEvidence, IdentityEvidence, InstallationEvidence,
+    JournalEvidence, PendingOperation, PendingOperationsEvidence, ProviderEvidence,
+    ProvidersEvidence, RecoveryEvidence, RoleAdmissionFloor, StateShareEvidence,
 };
 
 use super::login::{Reply, now_ms, standing_session, tier_name};
@@ -109,17 +111,64 @@ fn floors(host: &ClaimHost) -> EvidenceSection<FloorsEvidence> {
     EvidenceSection::unavailable(code)
 }
 
-fn providers(host: &ClaimHost) -> EvidenceSection<ProvidersEvidence> {
+/// The latest `0x8032` record of each hosted instance, in instance order, from the journal's in-memory frames (no
+/// provider, broker or TiKV call). `Err` when the journal or the operations store cannot be read, or a record does not
+/// decode: the section is then unavailable, never an empty list.
+fn installations(host: &ClaimHost) -> Result<Vec<InstallationEvidence>, nv_stx_errors::ErrorCode> {
+    let packages = host
+        .packages
+        .as_ref()
+        .ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    packages.install_txn(|t| {
+        if t.ops.unreadable() {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        }
+        let mut latest = std::collections::BTreeMap::new();
+        for (_, r) in crate::mgmt::installations::indexed_records(t.journal.frames())? {
+            latest.insert(r.instance.as_str(), r);
+        }
+        Ok(latest
+            .into_values()
+            .map(|r| InstallationEvidence {
+                installation_id: r.installation_id.to_text(),
+                instance: r.instance.as_str().to_owned(),
+                artifact_digest: nv_stx_types::ArtifactDigest(r.artifact).to_string(),
+                generation: r.generation.to_string(),
+                state: r.state.name().to_owned(),
+                dep_code: r.dep_code,
+            })
+            .collect())
+    })
+}
+
+pub(crate) fn providers(host: &ClaimHost) -> EvidenceSection<ProvidersEvidence> {
+    let installations = match installations(host) {
+        Ok(i) => i,
+        Err(code) => {
+            tracing::warn!(code = ?code.name(), "recovery evidence: the installation records were not read");
+            return EvidenceSection::unavailable(code);
+        }
+    };
     let providers = crate::mgmt::session::host_services(host)
         .into_iter()
         .filter(|s| s.service.starts_with(PROVIDER_SERVICE_PREFIX))
-        .map(|s| ProviderEvidence {
-            name: s.service,
-            release: None,
-            state: s.state,
+        .map(|s| {
+            let instance = &s.service[PROVIDER_SERVICE_PREFIX.len()..];
+            let release = installations
+                .iter()
+                .find(|i| i.instance == instance)
+                .map(|i| i.artifact_digest.clone());
+            ProviderEvidence {
+                name: s.service,
+                release,
+                state: s.state,
+            }
         })
         .collect();
-    EvidenceSection::Available(ProvidersEvidence { providers })
+    EvidenceSection::Available(ProvidersEvidence {
+        providers,
+        installations,
+    })
 }
 
 /// The snake_case wire name of a serde enum value (`OperationKind`, `OperationState`).
