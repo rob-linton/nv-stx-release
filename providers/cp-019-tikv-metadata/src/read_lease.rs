@@ -95,9 +95,11 @@ pub(crate) const ROW_VALUE_MAX: usize = 512;
 const NS_HEADER: usize = 34;
 /// The families a GET reads and a writer revokes: BucketRecord, PolicyStripe (stripes and mirrors), PolicyDocument,
 /// S3Credential, ObjectHead, ObjectVersion, ObjectTags (S4.6: every held GET reads its version's tag row, absent or
-/// not, so without it no GET's reads were leasable), ManifestPage, RecordDirectory, S3CredentialById, ProcessingState.
-const LEASED: [u8; 11] = [
-    0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x45, 0x81,
+/// not, so without it no GET's reads were leasable), ManifestPage, RecordDirectory, StripeDescriptor (S4.12: a GET of
+/// an erasure-coded object reads its stripe's descriptor; a plain family, written by the PUT's publication and deleted
+/// with the object, each write revoking its row), S3CredentialById, ProcessingState.
+const LEASED: [u8; 12] = [
+    0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x15, 0x20, 0x22, 0x25, 0x45, 0x81,
 ];
 /// D37 K1: the leased families that live inside an object's group (ObjectGroup `0xE7`): ObjectVersion, ManifestPage,
 /// RecordDirectory, ProcessingState. Their lease row is the group prefix `G` ‖ `0x1A` ‖ the logical family and its

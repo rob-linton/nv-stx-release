@@ -765,9 +765,10 @@ pub(crate) async fn product_prestart(
                 .with_cluster(start.identity.cluster())
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
-                // S4.12 slice 1: `ec_layout` with the injected coder; set with none injected, the start is refused
+                // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
+                // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
-                    crate::ec::at_start(cfg.ec_layout, crate::ec::installed_coder())
+                    crate::ec::at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
                         .map_err(StartError::Config)?,
                 );
                 // P3b-2 S6: option (A) one-sync (`object_meta_one_sync`, q76 default ON, as on the bed), crash-safe only
@@ -1101,9 +1102,10 @@ async fn start_and_serve(
             .with_stripe(cfg.bed_stripe)
             // S6.27: the per-drive writer path and striping, off unless `drive_writers = true`
             .with_drive_writers(cfg.drive_writers)
-            // S4.12 slice 1: `ec_layout` with the injected coder; set with none injected, the start is refused
+            // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
+            // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
-                crate::ec::at_start(cfg.ec_layout, crate::ec::installed_coder())
+                crate::ec::at_start(cfg.ec_layout, cfg.ec_provider.as_ref())
                     .map_err(StartError::Config)?,
             )
             .with_cluster(ident.cluster())
