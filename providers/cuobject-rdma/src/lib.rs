@@ -16,6 +16,7 @@
 //! completion comes, until the QP is destroyed and the bounce region deregistered ([`verbs`]).
 #![deny(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -58,9 +59,16 @@ pub struct Config {
     pub retry_cnt: u8,
     /// The GRH hop limit (cuObject default 4).
     pub hop_limit: u8,
-    /// The registered bounce buffer's size; larger writes are split into writes of this size.
+    /// One bounce slot's size; larger writes are split into writes of this size.
     pub bounce_bytes: usize,
+    /// S5.13 slice 2: the bounce slots, one registration of `bounce_slots × bounce_bytes`: up to this many RDMA writes
+    /// are posted at once, across every connection's writes (held to 1..=[`MAX_BOUNCE_SLOTS`]; 1 is the old one
+    /// write at a time).
+    pub bounce_slots: usize,
 }
+
+/// The most bounce slots: half the DCI's send queue and CQ (64 each).
+pub const MAX_BOUNCE_SLOTS: usize = 32;
 
 impl Config {
     /// The defaults for `device`, `port` and `gid_index`.
@@ -75,6 +83,7 @@ impl Config {
             retry_cnt: 7,
             hop_limit: 4,
             bounce_bytes: 1 << 20,
+            bounce_slots: 4,
         }
     }
 }
@@ -105,11 +114,30 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
-/// One synchronous writer and reader over one device: [`verbs::DciEngine`] in the product, a fake in the tests.
-/// `write` returns only once the write's bytes have landed or can no longer land, and `read` only once the read's
-/// bytes are in the engine's own buffer and copied out, or can no longer arrive (the fence, OD-EXT-39 (a)).
+/// One device's writes, posted into bounce slots and reaped as they complete, and its synchronous reads:
+/// [`verbs::DciEngine`] in the product, a fake in the tests. The fence (OD-EXT-39 (a)) is split across the two halves
+/// of a write: a slot is reused only after its post was reaped, and [`Engine::reap_next`] returns `Err` only once no
+/// write still posted can land.
 pub(crate) trait Engine {
-    fn write(&mut self, region: &Descriptor, offset: u64, bytes: &[u8]) -> Result<(), DirectError>;
+    /// The bounce slots: how many writes may be posted at once.
+    fn slots(&self) -> usize;
+    /// One slot's size: a write is posted in chunks of at most this many bytes.
+    fn slot_bytes(&self) -> usize;
+    /// Copies `bytes` (at most [`Engine::slot_bytes`]) into slot `slot` and posts one RDMA write of them to `offset`
+    /// of `region`; returns the post's id. On `Err` nothing was posted.
+    fn post_write(
+        &mut self,
+        slot: usize,
+        region: &Descriptor,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<u64, DirectError>;
+    /// Waits for the next completion of a posted write: `Ok(id)` once that write's bytes have landed. `Err`: the
+    /// engine failed, and every write still posted completed in error, was flushed or can no longer move a byte (its
+    /// QP and registration are gone); none of their ids is returned later.
+    fn reap_next(&mut self) -> Result<u64, DirectError>;
+    /// Runs alone (no write posted): returns once the bytes are in the engine's own buffer and copied out, or can no
+    /// longer arrive.
     fn read(&mut self, region: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError>;
 }
 
@@ -145,7 +173,7 @@ struct Job {
     op: Op,
 }
 
-/// The provider: a worker thread owning the device resources, fed one write at a time.
+/// The provider: a worker thread owning the device resources; it keeps up to [`Config::bounce_slots`] writes posted.
 pub struct CuObjectRdma {
     jobs: Mutex<mpsc::Sender<Job>>,
 }
@@ -182,9 +210,7 @@ impl CuObjectRdma {
                         return;
                     }
                 };
-                for job in rx {
-                    run(&mut engine, job);
-                }
+                serve(&mut engine, &rx);
             })
             .map_err(|_| OpenError::Worker)?;
         ready_rx.recv().map_err(|_| OpenError::Worker)??;
@@ -194,28 +220,182 @@ impl CuObjectRdma {
     }
 }
 
-fn run<E: Engine>(engine: &mut E, job: Job) {
-    {
-        let mut g = job.slot.lock();
-        if matches!(g.0, State::Cancelled) {
-            return;
-        }
-        g.0 = State::Running;
+/// Marks a picked-up job running; `false` if its future was dropped while it was queued (it is never posted).
+fn begin(slot: &Slot) -> bool {
+    let mut g = slot.lock();
+    if matches!(g.0, State::Cancelled) {
+        return false;
     }
-    let r = match &job.op {
-        Op::Write(bytes) => engine
-            .write(&job.region, job.offset, bytes)
-            .map(|()| Vec::new()),
-        Op::Read(len) => engine.read(&job.region, job.offset, *len),
-    };
+    g.0 = State::Running;
+    true
+}
+
+/// Hands a job its result and wakes its future (and a drop waiting on it).
+fn finish(slot: &Slot, r: Result<Vec<u8>, DirectError>) {
     let waker = {
-        let mut g = job.slot.lock();
+        let mut g = slot.lock();
         g.0 = State::Done(r);
         g.1.take()
     };
-    job.slot.cv.notify_all();
+    slot.cv.notify_all();
     if let Some(w) = waker {
         w.wake();
+    }
+}
+
+/// A write job being posted: its bytes go out in slot-sized chunks; it is done once none is left to post (or it
+/// failed) and none is still posted.
+struct Active {
+    job: Job,
+    seq: u64,
+    /// Bytes posted so far.
+    next: usize,
+    /// Posted chunks not yet reaped.
+    outstanding: usize,
+    failed: Option<DirectError>,
+}
+
+impl Active {
+    fn bytes(&self) -> &[u8] {
+        match &self.job.op {
+            Op::Write(b) => b,
+            Op::Read(_) => &[],
+        }
+    }
+
+    fn to_post(&self) -> bool {
+        self.failed.is_none() && self.next < self.bytes().len()
+    }
+
+    fn done(&self) -> bool {
+        self.outstanding == 0 && !self.to_post()
+    }
+}
+
+/// One posted chunk: its post id, its bounce slot and its job.
+struct Posted {
+    id: u64,
+    slot: usize,
+    seq: u64,
+}
+
+/// The worker (S5.13 slice 2): keeps up to [`Engine::slots`] chunks posted, oldest job first, and reaps them as they
+/// complete. A write is done only when every chunk of it was reaped; an engine failure fails every write in flight,
+/// and only after the engine reported that none of their posts can still land (the fence). A read runs alone, once
+/// every write picked up before it is done. The worker blocks on the queue only when nothing is posted.
+fn serve<E: Engine>(engine: &mut E, rx: &mpsc::Receiver<Job>) {
+    let chunk = engine.slot_bytes().max(1);
+    let mut free: Vec<usize> = (0..engine.slots().max(1)).rev().collect();
+    let mut active: VecDeque<Active> = VecDeque::new();
+    let mut posted: Vec<Posted> = Vec::new();
+    let mut read: Option<Job> = None;
+    let mut seq: u64 = 0;
+    let mut open = true;
+    loop {
+        // post the oldest write's next chunk into each free slot; take a new job only when no picked-up write has a
+        // chunk left to post
+        while let Some(&slot) = free.last() {
+            if let Some(a) = active.iter_mut().find(|a| a.to_post()) {
+                let end = a.bytes().len().min(a.next.saturating_add(chunk));
+                let offset = a.job.offset.saturating_add(a.next as u64);
+                let r = engine.post_write(slot, &a.job.region, offset, &a.bytes()[a.next..end]);
+                match r {
+                    Ok(id) => {
+                        free.pop();
+                        posted.push(Posted {
+                            id,
+                            slot,
+                            seq: a.seq,
+                        });
+                        a.outstanding += 1;
+                        a.next = end;
+                    }
+                    Err(e) => a.failed = Some(e),
+                }
+                continue;
+            }
+            if read.is_some() || !open {
+                break;
+            }
+            let job = if active.is_empty() && posted.is_empty() {
+                match rx.recv() {
+                    Ok(j) => j,
+                    Err(_) => {
+                        open = false;
+                        break;
+                    }
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(j) => j,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        open = false;
+                        break;
+                    }
+                }
+            };
+            if !begin(&job.slot) {
+                continue;
+            }
+            match &job.op {
+                Op::Write(_) => {
+                    active.push_back(Active {
+                        job,
+                        seq,
+                        next: 0,
+                        outstanding: 0,
+                        failed: None,
+                    });
+                    seq = seq.wrapping_add(1);
+                }
+                Op::Read(_) => read = Some(job),
+            }
+        }
+        // hand every finished write its result
+        while let Some(i) = active.iter().position(Active::done) {
+            if let Some(a) = active.remove(i) {
+                finish(&a.job.slot, a.failed.map_or(Ok(Vec::new()), Err));
+            }
+        }
+        if posted.is_empty() {
+            if !active.is_empty() {
+                continue;
+            }
+            if let Some(job) = read.take() {
+                let r = match job.op {
+                    Op::Read(len) => engine.read(&job.region, job.offset, len),
+                    Op::Write(_) => Err(DirectError::Failed),
+                };
+                finish(&job.slot, r);
+                continue;
+            }
+            if !open {
+                return;
+            }
+            continue;
+        }
+        match engine.reap_next() {
+            Ok(id) => {
+                if let Some(i) = posted.iter().position(|p| p.id == id) {
+                    let p = posted.swap_remove(i);
+                    free.push(p.slot);
+                    if let Some(a) = active.iter_mut().find(|a| a.seq == p.seq) {
+                        a.outstanding -= 1;
+                    }
+                }
+            }
+            Err(e) => {
+                // nothing posted can land any more: every write in flight fails, its unposted chunks never go out
+                for p in posted.drain(..) {
+                    free.push(p.slot);
+                }
+                for a in &mut active {
+                    a.outstanding = 0;
+                    a.failed.get_or_insert(e);
+                }
+            }
+        }
     }
 }
 
@@ -319,68 +499,284 @@ mod tests {
     const GOOD: &str =
         "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
 
-    /// A fake device: each write signals `started`, waits for `release` (the DMA in flight), then lands its bytes in
-    /// `region` (the client's memory).
+    /// A fake device. A posted write signals `started` with its offset and waits in `pending`; each reap takes one
+    /// permit from `release` (the DMA in flight), sleeps 20 ms, then lands the oldest pending write's bytes in `region`
+    /// (the client's memory). With `fail` set, the next reap lands nothing, drops every pending write (a flush) and
+    /// returns `Err`. A read waits for a permit the same way.
     struct Fake {
         started: mpsc::Sender<u64>,
-        release: Arc<(Mutex<bool>, Condvar)>,
+        release: Gate,
         region: Arc<Mutex<Vec<u8>>>,
+        slots: usize,
+        slot_bytes: usize,
+        pending: VecDeque<(u64, usize, u64, Vec<u8>)>,
+        busy: Arc<Mutex<Vec<bool>>>,
+        fail: Arc<AtomicBool>,
+        next: u64,
+    }
+
+    impl Fake {
+        fn permit(&self) {
+            let (m, cv) = &*self.release;
+            let mut n = m.lock().unwrap();
+            while *n == 0 {
+                n = cv.wait(n).unwrap();
+            }
+            *n -= 1;
+            drop(n);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     impl Engine for Fake {
-        fn write(&mut self, _: &Descriptor, offset: u64, bytes: &[u8]) -> Result<(), DirectError> {
-            let _ = self.started.send(offset);
-            let (m, cv) = &*self.release;
-            let mut go = m.lock().unwrap();
-            while !*go {
-                go = cv.wait(go).unwrap();
-            }
-            drop(go);
-            std::thread::sleep(Duration::from_millis(50));
-            let mut r = self.region.lock().unwrap();
-            let o = usize::try_from(offset).unwrap();
-            r[o..o + bytes.len()].copy_from_slice(bytes);
-            Ok(())
+        fn slots(&self) -> usize {
+            self.slots
         }
 
-        /// The read's DMA into the engine's own buffer is in flight until `release`, then 50 ms more.
-        fn read(&mut self, _: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError> {
+        fn slot_bytes(&self) -> usize {
+            self.slot_bytes
+        }
+
+        fn post_write(
+            &mut self,
+            slot: usize,
+            _: &Descriptor,
+            offset: u64,
+            bytes: &[u8],
+        ) -> Result<u64, DirectError> {
+            assert!(bytes.len() <= self.slot_bytes, "a chunk fits its slot");
+            let mut busy = self.busy.lock().unwrap();
+            assert!(!busy[slot], "slot {slot} reused before its post was reaped");
+            busy[slot] = true;
+            drop(busy);
+            self.next += 1;
+            self.pending
+                .push_back((self.next, slot, offset, bytes.to_vec()));
             let _ = self.started.send(offset);
-            let (m, cv) = &*self.release;
-            let mut go = m.lock().unwrap();
-            while !*go {
-                go = cv.wait(go).unwrap();
+            Ok(self.next)
+        }
+
+        fn reap_next(&mut self) -> Result<u64, DirectError> {
+            self.permit();
+            if self.fail.swap(false, Ordering::SeqCst) {
+                let mut busy = self.busy.lock().unwrap();
+                for (_, slot, _, _) in self.pending.drain(..) {
+                    busy[slot] = false;
+                }
+                return Err(DirectError::Failed);
             }
-            drop(go);
-            std::thread::sleep(Duration::from_millis(50));
+            let (id, slot, offset, bytes) = self.pending.pop_front().unwrap();
+            let o = usize::try_from(offset).unwrap();
+            self.region.lock().unwrap()[o..o + bytes.len()].copy_from_slice(&bytes);
+            self.busy.lock().unwrap()[slot] = false;
+            Ok(id)
+        }
+
+        fn read(&mut self, _: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError> {
+            assert!(self.pending.is_empty(), "a read runs alone");
+            let _ = self.started.send(offset);
+            self.permit();
             let r = self.region.lock().unwrap();
             let o = usize::try_from(offset).unwrap();
             Ok(r[o..o + len as usize].to_vec())
         }
     }
 
-    type Gate = Arc<(Mutex<bool>, Condvar)>;
-    type Fixture = (CuObjectRdma, mpsc::Receiver<u64>, Gate, Arc<Mutex<Vec<u8>>>);
+    /// Reap permits: `u64::MAX` is an open gate.
+    type Gate = Arc<(Mutex<u64>, Condvar)>;
 
-    fn fake() -> Fixture {
+    struct Fixture {
+        p: CuObjectRdma,
+        started: mpsc::Receiver<u64>,
+        release: Gate,
+        region: Arc<Mutex<Vec<u8>>>,
+        fail: Arc<AtomicBool>,
+    }
+
+    fn fake_with(slots: usize, slot_bytes: usize) -> Fixture {
         let (tx, rx) = mpsc::channel();
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release: Gate = Arc::new((Mutex::new(0), Condvar::new()));
         let region = Arc::new(Mutex::new(vec![0u8; 64]));
-        let (r2, g2) = (Arc::clone(&release), Arc::clone(&region));
+        let fail = Arc::new(AtomicBool::new(false));
+        let (r2, g2, f2) = (Arc::clone(&release), Arc::clone(&region), Arc::clone(&fail));
         let p = CuObjectRdma::start(move || {
             Ok(Fake {
                 started: tx,
                 release: r2,
                 region: g2,
+                slots,
+                slot_bytes,
+                pending: VecDeque::new(),
+                busy: Arc::new(Mutex::new(vec![false; slots])),
+                fail: f2,
+                next: 0,
             })
         })
         .unwrap();
-        (p, rx, release, region)
+        Fixture {
+            p,
+            started: rx,
+            release,
+            region,
+            fail,
+        }
     }
 
-    fn open_gate(release: &(Mutex<bool>, Condvar)) {
-        *release.0.lock().unwrap() = true;
+    /// One slot of 64 bytes: the old one-write-at-a-time engine.
+    fn fake() -> (CuObjectRdma, mpsc::Receiver<u64>, Gate, Arc<Mutex<Vec<u8>>>) {
+        let f = fake_with(1, 64);
+        (f.p, f.started, f.release, f.region)
+    }
+
+    fn open_gate(release: &(Mutex<u64>, Condvar)) {
+        *release.0.lock().unwrap() = u64::MAX;
         release.1.notify_all();
+    }
+
+    fn permit(release: &(Mutex<u64>, Condvar), n: u64) {
+        *release.0.lock().unwrap() += n;
+        release.1.notify_all();
+    }
+
+    fn ready<T>(f: &mut Pin<Box<dyn Future<Output = T> + Send>>) -> T {
+        let mut cx = Context::from_waker(Waker::noop());
+        let t0 = std::time::Instant::now();
+        loop {
+            if let Poll::Ready(r) = f.as_mut().poll(&mut cx) {
+                return r;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "the future never resolved"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn pending<T>(f: &mut Pin<Box<dyn Future<Output = T> + Send>>) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        f.as_mut().poll(&mut cx).is_pending()
+    }
+
+    /// S5.13 slice 2: with K slots, K writes from different connections are posted before the first is reaped, and a
+    /// (K+1)th waits for a slot; every write still lands and resolves.
+    #[test]
+    fn up_to_k_writes_are_posted_at_once_and_the_next_waits_for_a_slot() {
+        let f = fake_with(3, 8);
+        let d = Descriptor::parse(GOOD.as_bytes()).unwrap();
+        let mut ws: Vec<_> = (0..5u8)
+            .map(|k| f.p.write(&d, u64::from(k) * 8, vec![k + 1; 4]))
+            .collect();
+        let mut seen: Vec<u64> = (0..3)
+            .map(|_| f.started.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 8, 16], "the first three are posted together");
+        assert!(
+            f.started.recv_timeout(Duration::from_millis(150)).is_err(),
+            "the fourth waits: every slot is posted and none was reaped"
+        );
+        assert!(ws.iter_mut().all(pending), "nothing resolved before a reap");
+        open_gate(&f.release);
+        for w in &mut ws {
+            assert_eq!(ready(w), Ok(()));
+        }
+        let r = f.region.lock().unwrap();
+        for k in 0..5u8 {
+            let o = usize::from(k) * 8;
+            assert_eq!(&r[o..o + 4], &[k + 1; 4], "write {k} landed");
+        }
+    }
+
+    /// A write larger than a slot goes out in slot-sized chunks, several posted at once, and resolves only once every
+    /// chunk was reaped.
+    #[test]
+    fn a_write_resolves_only_when_every_chunk_was_reaped() {
+        let f = fake_with(2, 4);
+        let d = Descriptor::parse(GOOD.as_bytes()).unwrap();
+        let mut w = f.p.write(&d, 0, (1..=10u8).collect());
+        let mut first: Vec<u64> = (0..2)
+            .map(|_| f.started.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        first.sort_unstable();
+        assert_eq!(first, [0, 4], "two chunks posted at once");
+        permit(&f.release, 1);
+        assert_eq!(
+            f.started.recv_timeout(Duration::from_secs(5)),
+            Ok(8),
+            "the third chunk takes the freed slot"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(pending(&mut w), "one chunk reaped of three: not done");
+        permit(&f.release, 1);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(pending(&mut w), "two chunks reaped of three: not done");
+        permit(&f.release, 1);
+        assert_eq!(ready(&mut w), Ok(()));
+        assert_eq!(
+            &f.region.lock().unwrap()[..10],
+            &(1..=10u8).collect::<Vec<_>>()[..]
+        );
+    }
+
+    /// An engine failure fails every write in flight, posted or waiting for a slot, and none of their bytes lands; the
+    /// next write after it works.
+    #[test]
+    fn an_engine_failure_fails_every_write_in_flight_and_the_next_works() {
+        let f = fake_with(2, 8);
+        let d = Descriptor::parse(GOOD.as_bytes()).unwrap();
+        let mut a = f.p.write(&d, 0, vec![1; 8]);
+        let mut b = f.p.write(&d, 8, vec![2; 16]); // two chunks: one posted, one waiting for a slot
+        for _ in 0..2 {
+            f.started.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        f.fail.store(true, Ordering::SeqCst);
+        permit(&f.release, 1);
+        assert_eq!(ready(&mut a), Err(DirectError::Failed));
+        assert_eq!(ready(&mut b), Err(DirectError::Failed));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            *f.region.lock().unwrap(),
+            vec![0u8; 64],
+            "no byte of a failed write landed"
+        );
+        assert!(
+            f.started.try_recv().is_err(),
+            "the failed write's last chunk was never posted"
+        );
+        open_gate(&f.release);
+        let mut c = f.p.write(&d, 32, vec![3; 4]);
+        assert_eq!(ready(&mut c), Ok(()));
+        assert_eq!(&f.region.lock().unwrap()[32..36], &[3; 4]);
+    }
+
+    /// OD-EXT-39 (a) with K slots: a future dropped while its write is posted beside another's blocks until its own
+    /// bytes have landed, and nothing of it lands after the drop returns.
+    #[test]
+    fn a_write_dropped_while_posted_beside_others_still_fences() {
+        let f = fake_with(2, 8);
+        let d = Descriptor::parse(GOOD.as_bytes()).unwrap();
+        let mut first = f.p.write(&d, 0, vec![5; 8]);
+        let second = f.p.write(&d, 8, vec![6; 8]);
+        for _ in 0..2 {
+            f.started.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let gate = Arc::clone(&f.release);
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            open_gate(&gate);
+        });
+        drop(second);
+        let at_drop = f.region.lock().unwrap().clone();
+        assert_eq!(
+            &at_drop[8..16],
+            &[6; 8],
+            "the dropped write had landed when the drop returned"
+        );
+        assert_eq!(ready(&mut first), Ok(()));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(&f.region.lock().unwrap()[8..16], &at_drop[8..16]);
+        opener.join().unwrap();
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_transport::cuobject::{Descriptor, DirectError};
 
-use crate::{Config, Engine, OpenError};
+use crate::{Config, Engine, MAX_BOUNCE_SLOTS, OpenError};
 
 // ---- opaque handles ----
 #[repr(C)]
@@ -624,7 +624,12 @@ pub(crate) struct DciEngine {
     mqpx: *mut Mlx5QpEx,
     mr: *mut IbvMr,
     lkey: u32,
+    /// The bounce slots, one registration: slot `k` is `buf[k * slot_bytes..][..slot_bytes]`.
     buf: Vec<u8>,
+    slot_bytes: usize,
+    slots: usize,
+    /// Writes posted through [`Engine::post_write`] and not yet reaped.
+    posted: usize,
     poll_cq: PollCq,
     ahs: Vec<(AhKey, *mut IbvAh)>,
     next_wr: u64,
@@ -634,6 +639,8 @@ pub(crate) struct DciEngine {
 
 impl DciEngine {
     pub(crate) fn open(cfg: &Config) -> Result<Self, OpenError> {
+        let slot_bytes = cfg.bounce_bytes.max(1);
+        let slots = cfg.bounce_slots.clamp(1, MAX_BOUNCE_SLOTS);
         let f = Fns::load()?;
         let ctx = open_named(&f, &cfg.device)?;
         let mut e = Self {
@@ -647,7 +654,10 @@ impl DciEngine {
             mqpx: core::ptr::null_mut(),
             mr: core::ptr::null_mut(),
             lkey: 0,
-            buf: vec![0u8; cfg.bounce_bytes],
+            buf: vec![0u8; slot_bytes.saturating_mul(slots)],
+            slot_bytes,
+            slots,
+            posted: 0,
             poll_cq: noop_poll,
             ahs: Vec::new(),
             next_wr: 1,
@@ -765,7 +775,8 @@ impl DciEngine {
             device = %self.cfg.device,
             port = self.cfg.port,
             gid_index = self.cfg.gid_index,
-            bounce_bytes = self.buf.len(),
+            bounce_bytes = self.slot_bytes,
+            bounce_slots = self.slots,
             dc_key = format_args!("0x{:x}", self.cfg.dc_key),
             path_mtu = self.cfg.path_mtu,
             timeout = self.cfg.timeout,
@@ -863,16 +874,23 @@ impl DciEngine {
         Ok(ah)
     }
 
-    /// Posts one signalled RDMA_WRITE of `len` bounce bytes to `remote` or, with `read`, one RDMA_READ of `len` bytes
-    /// at `remote` into the bounce buffer.
+    /// Posts one signalled RDMA_WRITE of the `len` bounce bytes at `local` to `remote` or, with `read`, one RDMA_READ
+    /// of `len` bytes at `remote` into the bounce bytes at `local`.
     fn post(
         &mut self,
         d: &Descriptor,
         ah: *mut IbvAh,
         remote: u64,
+        local: usize,
         len: u32,
         read: bool,
     ) -> Result<u64, DirectError> {
+        if local
+            .checked_add(len as usize)
+            .is_none_or(|end| end > self.buf.len())
+        {
+            return Err(DirectError::OutOfRegion);
+        }
         let id = self.next_wr;
         self.next_wr = self.next_wr.wrapping_add(1);
         let wr = DcWr {
@@ -883,14 +901,15 @@ impl DciEngine {
             dctn: d.dctn,
             dc_key: self.cfg.dc_key,
             lkey: self.lkey,
-            addr: self.buf.as_ptr() as u64,
+            addr: self.buf.as_ptr() as u64 + local as u64,
             len,
             read,
         };
         // SAFETY: ownership: `qpx` and `mqpx` are our live QP's views, and the worker thread is the QP's only user;
-        // bounds: the remote range was checked inside the client's region by the caller and `len` ≤ the bounce
-        // buffer; aliasing: the bounce buffer is untouched until the completion is reaped; lifetime: the QP, the AH and
-        // the registration all outlive the work request.
+        // bounds: the remote range was checked inside the client's region by the caller, and `local..local + len` lies
+        // inside the registered bounce buffer (checked above); aliasing: those bounce bytes (one slot, or slot 0 for a
+        // read run alone) are untouched until this post's completion is reaped; lifetime: the QP, the AH and the
+        // registration all outlive the work request.
         let rc = match unsafe { post_dc(self.qpx, self.mqpx, &wr) } {
             Ok(()) => 0,
             Err(rc) => rc,
@@ -977,6 +996,52 @@ impl DciEngine {
         }
     }
 
+    /// The fence after a failed write: moves the QP to the error state (`to_error`, or once the flush deadline passed)
+    /// and reaps every posted write's completion, whatever its status; if they do not all come, destroys the QP and the
+    /// bounce region ([`Self::quiesce`]). Then the DCI is reset and brought up again ([`Self::recover`]) unless it is
+    /// dead. Nothing posted can land after this returns.
+    fn drain(&mut self, to_error: bool) {
+        let mut moved = to_error && self.move_to_error();
+        if to_error && !moved {
+            self.quiesce();
+            self.posted = 0;
+            return;
+        }
+        let mut deadline = Instant::now() + FLUSH_DEADLINE;
+        while self.posted > 0 {
+            if self.poll_once().is_some() {
+                self.posted -= 1;
+                continue;
+            }
+            std::thread::sleep(Duration::from_micros(5));
+            if Instant::now() < deadline {
+                continue;
+            }
+            if !moved && self.move_to_error() {
+                moved = true;
+                deadline = Instant::now() + FLUSH_DEADLINE;
+                continue;
+            }
+            tracing::error!(
+                outstanding = self.posted,
+                "cuobject-rdma: no flush completion; the QP and the bounce region are destroyed"
+            );
+            self.quiesce();
+            self.posted = 0;
+            return;
+        }
+        self.recover();
+    }
+
+    /// Moves the QP to the error state, which flushes every posted work request; `false` if verbs refused.
+    fn move_to_error(&mut self) -> bool {
+        let mut a = IbvQpAttr {
+            qp_state: IBV_QPS_ERR,
+            ..IbvQpAttr::default()
+        };
+        modify(&self.f, self.qp, &mut a, IBV_QP_STATE).is_ok()
+    }
+
     /// After a failed write: RESET, then the bring-up again (cuObject's `qp_reset_on_failure`); if that fails, the
     /// engine is quiesced.
     fn recover(&mut self) {
@@ -1012,27 +1077,83 @@ impl DciEngine {
 }
 
 impl Engine for DciEngine {
-    fn write(&mut self, d: &Descriptor, offset: u64, bytes: &[u8]) -> Result<(), DirectError> {
+    fn slots(&self) -> usize {
+        self.slots
+    }
+
+    fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    fn post_write(
+        &mut self,
+        slot: usize,
+        d: &Descriptor,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<u64, DirectError> {
         if self.dead {
             return Err(DirectError::Unavailable);
         }
         let len = u64::try_from(bytes.len()).map_err(|_| DirectError::OutOfRegion)?;
-        if !d.holds(offset, len) {
+        if slot >= self.slots || bytes.len() > self.slot_bytes || !d.holds(offset, len) {
             return Err(DirectError::OutOfRegion);
         }
         let ah = self.ah_for(d)?;
-        let mut done: u64 = 0;
-        for chunk in bytes.chunks(self.buf.len().max(1)) {
-            let n = chunk.len();
-            self.buf[..n].copy_from_slice(chunk);
-            // `holds` bounded offset + len by the u32 region size, and parse refused an address that overflows
-            let remote = d.addr + offset + done;
-            let n32 = u32::try_from(n).map_err(|_| DirectError::OutOfRegion)?;
-            let id = self.post(d, ah, remote, n32, false)?;
-            self.reap(id)?;
-            done += u64::from(n32);
+        let local = slot * self.slot_bytes;
+        self.buf[local..local + bytes.len()].copy_from_slice(bytes);
+        // `holds` bounded offset + len by the u32 region size, and parse refused an address that overflows
+        let remote = d.addr + offset;
+        let n32 = u32::try_from(bytes.len()).map_err(|_| DirectError::OutOfRegion)?;
+        let id = self.post(d, ah, remote, local, n32, false)?;
+        self.posted += 1;
+        Ok(id)
+    }
+
+    /// The next posted write's completion. On an error completion, or none within the deadline, every other posted
+    /// write is drained first ([`Self::drain`]: its error or flush completion reaped, or the QP and the bounce region
+    /// destroyed), so `Err` returns only once no posted write can land; the DCI is then reset and brought up again.
+    fn reap_next(&mut self) -> Result<u64, DirectError> {
+        if self.posted == 0 {
+            return Err(DirectError::Failed);
         }
-        Ok(())
+        let started = Instant::now();
+        let mut spins: u32 = 0;
+        loop {
+            if let Some(wc) = self.poll_once() {
+                self.posted = self.posted.saturating_sub(1);
+                if wc.status == IBV_WC_SUCCESS {
+                    return Ok(wc.wr_id);
+                }
+                tracing::warn!(
+                    status = wc.status,
+                    vendor_err = wc.vendor_err,
+                    opcode = wc.opcode,
+                    byte_len = wc.byte_len,
+                    qp_num = wc.qp_num,
+                    outstanding = self.posted,
+                    elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    "cuobject-rdma: a write completed in error; draining every posted write"
+                );
+                self.drain(false);
+                return Err(DirectError::Failed);
+            }
+            spins = spins.wrapping_add(1);
+            if !spins.is_multiple_of(1024) {
+                core::hint::spin_loop();
+                continue;
+            }
+            std::thread::sleep(Duration::from_micros(5));
+            if started.elapsed() < COMPLETION_DEADLINE {
+                continue;
+            }
+            tracing::warn!(
+                outstanding = self.posted,
+                "cuobject-rdma: no completion within the deadline; moving the QP to the error state"
+            );
+            self.drain(true);
+            return Err(DirectError::Failed);
+        }
     }
 
     /// RDMA R3: `len` bytes at `offset` of the client's region, read into the bounce buffer one bounce-sized RDMA_READ
@@ -1045,13 +1166,14 @@ impl Engine for DciEngine {
             return Err(DirectError::OutOfRegion);
         }
         let ah = self.ah_for(d)?;
-        let bounce = u32::try_from(self.buf.len().max(1)).unwrap_or(u32::MAX);
+        debug_assert_eq!(self.posted, 0, "a read runs alone");
+        let bounce = u32::try_from(self.slot_bytes).unwrap_or(u32::MAX);
         let mut out = Vec::with_capacity(len as usize);
         let mut done: u32 = 0;
         while done < len {
             let n = (len - done).min(bounce);
             let remote = d.addr + offset + u64::from(done);
-            let id = self.post(d, ah, remote, n, true)?;
+            let id = self.post(d, ah, remote, 0, n, true)?;
             self.reap(id)?;
             out.extend_from_slice(&self.buf[..n as usize]);
             done += n;
