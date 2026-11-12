@@ -1402,7 +1402,7 @@ async fn start_and_serve(
             drop(read);
             Box::new(crate::pools::Unhosted)
         };
-        // S6.29: the data I/O keys are data-path keys; a build without a data path keeps CP-014's buffered default
+        // S6.29: the data I/O keys are data-path keys; a build without a data path keeps CP-014's default
         #[cfg(feature = "data-path")]
         let data_io = cfg.data_io;
         #[cfg(not(feature = "data-path"))]
