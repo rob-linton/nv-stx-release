@@ -2035,6 +2035,12 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     let r1 = rt();
     let (card, console_id) = r1.block_on(async {
         let b = bed_at(&d, None).await;
+        // every bed of this test runs at VIEW_HB_MS: the card answers no PING while the test reads the store, waits on
+        // the PATCH or reopens the console between its frames; only the crash replay is under test, never R-C7's
+        // silence. At `HB_MS` the console closed the silent card after 3 x 60 ms under fsync load (RST_STREAM CANCEL;
+        // "PONG", "REQUEST" or "the PATCH waits for the card's answer": 12, 23 and 5 of 64 runs, 12 November 2026).
+        // R-C7 keeps its own test at `HB_MS`
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let a = Card::new(&b.console, 0x75, 1);
         let node = a.node.to_text();
         seed(&b, &node);
@@ -2050,6 +2056,7 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     let node = card.node.to_text();
     rt().block_on(async {
         let b = bed_at(&d, Some(console_id)).await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         assert_eq!(
             snap(&b.console, &node),
             (1, names(&["observe", "dev"]), pend(&["observe"], 2)),
@@ -2092,6 +2099,7 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     let r1 = rt();
     let (card, console_id, s, first) = r1.block_on(async {
         let b = bed_at(&d, None).await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         let a = Card::new(&b.console, 0x76, 1);
         let node = a.node.to_text();
         seed(&b, &node);
@@ -2117,6 +2125,7 @@ fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_chan
     assert_eq!(first.operation_key, key());
     rt().block_on(async {
         let b = bed_at(&d, Some(console_id)).await;
+        b.console.channels.set_heartbeat_ms(VIEW_HB_MS);
         assert_eq!(
             snap(&b.console, &node),
             (1, names(&["observe", "dev"]), pend(&["observe"], 2)),
