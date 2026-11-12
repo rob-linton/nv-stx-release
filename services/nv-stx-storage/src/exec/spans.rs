@@ -44,6 +44,18 @@
 //! digest and the outcome's code name, never a value taken from the request. The zero-plugin host runs no hook and
 //! writes no `ext.hook` line.
 //!
+//! View split (a bed build only; lane nv-stx8 S5.13, the XO's ruling of 12 November 2026: `cp019.view` was 48 % of the
+//! lb root's growth from GET c1 to c8 with no thread saturated, so split it into waiting on TiKV and waiting for a
+//! wake-up): after a Dispatch's `cp019.view` line ([`ViewSplit`], both `SessionExec::view` and the GET's and PUT's
+//! `view_held`) come four lines that partition its `block_on`, from just before `block_on` to the read's last poll,
+//! so they sum to at most `cp019.view`: `cp019.view.sched` (to the read's first poll; `calls` 1),
+//! `cp019.view.tikv` (each suspension from its `Pending` to the first wake of the runtime's waker: the wait for the
+//! CP-019 client's TSO and batch-get replies, the only awaits that suspend a view; `calls` the suspensions),
+//! `cp019.view.wake` (each suspension from that wake to the next poll: the serving thread's unpark latency) and
+//! `cp019.view.poll` (the time inside the read's polls on the serving thread: decoding and the view's own work;
+//! `calls` the polls). The waker is wrapped in storage, so CP-019 is not instrumented, and a suspension the client
+//! makes for its own reasons (a lock, a retry backoff) counts as `tikv`. A product build compiles none of it.
+//!
 //! META spans (R4 instrumented cell, lane nv-stx4, XO ruling of 8 November 2026): each C2 META call storage serves for
 //! the lb on a session's concurrent path (`acceptor::MetaInflight`) writes one line in the child form above, `op` its
 //! method (`meta.lookup_credential`, `meta.read_policy_state`, `meta.resolve_read`, `meta.list_*`, the lb's own
@@ -160,7 +172,11 @@ fn ids(env: &proto::Envelope) -> (String, String, String) {
 /// The provider call classes one Dispatch may record (module doc); a further class is not recorded. A committed PUT
 /// records nine (view, guards, admit, body, the writes, the permit wait, the permit view, publish, and the release on the
 /// paths that release), so 12 leaves room, also for a gated PUT's two hook lines (`put.admit`, `object.pre-publish`).
+#[cfg(not(feature = "bed-config-source"))]
 pub(crate) const CHILD_OPS: usize = 12;
+/// A bed build: 12, plus the four [`ViewSplit`] lines of the Dispatch's view (a gated PUT then records 15).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const CHILD_OPS: usize = 16;
 
 /// One provider call class of a Dispatch, its calls folded (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +335,253 @@ pub(crate) fn merge(c: Child) {
             v.push(c);
         }
     });
+}
+
+/// The view split's classes (module doc, "View split").
+#[cfg(feature = "bed-config-source")]
+pub(crate) const VIEW_SCHED: &str = "cp019.view.sched";
+#[cfg(feature = "bed-config-source")]
+pub(crate) const VIEW_TIKV: &str = "cp019.view.tikv";
+#[cfg(feature = "bed-config-source")]
+pub(crate) const VIEW_WAKE: &str = "cp019.view.wake";
+#[cfg(feature = "bed-config-source")]
+pub(crate) const VIEW_POLL: &str = "cp019.view.poll";
+
+/// A product build: no split, the view read is `block_on` alone and nothing more is recorded.
+#[cfg(not(feature = "bed-config-source"))]
+#[derive(Debug)]
+pub(crate) struct ViewSplit;
+
+#[cfg(not(feature = "bed-config-source"))]
+impl ViewSplit {
+    #[inline]
+    pub(crate) fn start(_attached: bool) -> Self {
+        Self
+    }
+
+    #[inline]
+    pub(crate) fn block_on<F: std::future::Future>(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        read: F,
+    ) -> F::Output {
+        rt.block_on(read)
+    }
+
+    #[inline]
+    pub(crate) fn end(self, _ok: bool) {}
+}
+
+/// The view split (module doc): how one view read's `block_on` divided its time, recorded only when spans are attached.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug)]
+pub(crate) struct ViewSplit {
+    on: bool,
+    split: Option<split::Split>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl ViewSplit {
+    /// A split that measures only when `attached` (a bed with no span sink pays nothing for it).
+    pub(crate) fn start(attached: bool) -> Self {
+        Self {
+            on: attached,
+            split: None,
+        }
+    }
+
+    /// `rt.block_on(read)`, timed: the clock starts here, just before `block_on`.
+    pub(crate) fn block_on<F: std::future::Future>(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        read: F,
+    ) -> F::Output {
+        if !self.on {
+            return rt.block_on(read);
+        }
+        let s = self.split.insert(split::Split::new());
+        let mut read = std::pin::pin!(read);
+        rt.block_on(split::Timed {
+            inner: read.as_mut(),
+            split: s,
+        })
+    }
+
+    /// Records the split's lines in the open Dispatch (after the view's own `cp019.view` line); a failed view's lines
+    /// say `failed` 1.
+    pub(crate) fn end(self, ok: bool) {
+        if let Some(s) = self.split {
+            s.record(ok);
+        }
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+mod split {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::Instant;
+
+    use super::{Child, VIEW_POLL, VIEW_SCHED, VIEW_TIKV, VIEW_WAKE, merge, now_unix_ns};
+
+    fn ns_since(base: Instant) -> u64 {
+        u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// One class's intervals: the first one's offset from the split's start, their summed length and their count.
+    #[derive(Debug, Default)]
+    struct Acc {
+        first: Option<u64>,
+        ns: u64,
+        calls: u32,
+    }
+
+    impl Acc {
+        fn add(&mut self, from: u64, to: u64) {
+            self.first.get_or_insert(from);
+            self.ns = self.ns.saturating_add(to.saturating_sub(from));
+            self.calls = self.calls.saturating_add(1);
+        }
+    }
+
+    /// The first wake since the last poll began, in ns since `base` plus one (0: none yet).
+    #[derive(Debug)]
+    struct Clock {
+        base: Instant,
+        woken: AtomicU64,
+    }
+
+    /// The runtime's waker, wrapped to note the first wake on whichever thread calls it.
+    struct Noting {
+        clock: Arc<Clock>,
+        inner: Waker,
+    }
+
+    impl Wake for Noting {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let at = ns_since(self.clock.base).saturating_add(1);
+            let _ = self
+                .clock
+                .woken
+                .compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire);
+            self.inner.wake_by_ref();
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Split {
+        start_unix_ns: u64,
+        clock: Arc<Clock>,
+        /// The runtime's waker and its wrap, rebuilt only when the runtime hands a different one.
+        waker: Option<(Waker, Waker)>,
+        /// When the last poll returned `Pending`.
+        pending_at: Option<u64>,
+        sched: Acc,
+        tikv: Acc,
+        wake: Acc,
+        poll: Acc,
+    }
+
+    impl Split {
+        pub(super) fn new() -> Self {
+            Self {
+                start_unix_ns: now_unix_ns(),
+                clock: Arc::new(Clock {
+                    base: Instant::now(),
+                    woken: AtomicU64::new(0),
+                }),
+                waker: None,
+                pending_at: None,
+                sched: Acc::default(),
+                tikv: Acc::default(),
+                wake: Acc::default(),
+                poll: Acc::default(),
+            }
+        }
+
+        fn now(&self) -> u64 {
+            ns_since(self.clock.base)
+        }
+
+        /// A poll begins at `at`: the first ends `sched`; a later one ends one suspension, split at its first wake into
+        /// the wait for it (`tikv`) and the wake-up's latency (`wake`). A wake during the previous poll (before its
+        /// `Pending`) waited for nothing; a poll with no wake noted (spurious) counts as still waiting.
+        fn polled(&mut self, at: u64) {
+            let woke = self.clock.woken.swap(0, Ordering::AcqRel);
+            match self.pending_at.take() {
+                None if self.poll.calls == 0 => self.sched.add(0, at),
+                None => {}
+                Some(p) => {
+                    let w = woke.checked_sub(1).map_or(at, |w| w.clamp(p, at.max(p)));
+                    self.tikv.add(p, w);
+                    self.wake.add(w, at);
+                }
+            }
+        }
+
+        fn waker(&mut self, cx: &Waker) -> Waker {
+            match &self.waker {
+                Some((inner, wrapped)) if inner.will_wake(cx) => wrapped.clone(),
+                _ => {
+                    let wrapped = Waker::from(Arc::new(Noting {
+                        clock: Arc::clone(&self.clock),
+                        inner: cx.clone(),
+                    }));
+                    self.waker = Some((cx.clone(), wrapped.clone()));
+                    wrapped
+                }
+            }
+        }
+
+        pub(super) fn record(self, ok: bool) {
+            for (op, acc) in [
+                (VIEW_SCHED, self.sched),
+                (VIEW_TIKV, self.tikv),
+                (VIEW_WAKE, self.wake),
+                (VIEW_POLL, self.poll),
+            ] {
+                merge(Child {
+                    op,
+                    start_unix_ns: self.start_unix_ns.saturating_add(acc.first.unwrap_or(0)),
+                    duration_ns: acc.ns,
+                    calls: acc.calls,
+                    failed: u32::from(!ok && acc.calls > 0),
+                    ext: None,
+                });
+            }
+        }
+    }
+
+    /// The view read, polled through the noting waker.
+    pub(super) struct Timed<'a, F> {
+        pub(super) inner: Pin<&'a mut F>,
+        pub(super) split: &'a mut Split,
+    }
+
+    impl<F: Future> Future for Timed<'_, F> {
+        type Output = F::Output;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+            let this = self.get_mut();
+            let at = this.split.now();
+            this.split.polled(at);
+            let waker = this.split.waker(cx.waker());
+            let out = this.inner.as_mut().poll(&mut Context::from_waker(&waker));
+            let done = this.split.now();
+            this.split.poll.add(at, done);
+            if out.is_pending() {
+                this.split.pending_at = Some(done);
+            }
+            out
+        }
+    }
 }
 
 /// A fresh span ID for a Dispatch: 8 random non-zero bytes, `None` when the CSPRNG fails (no child is then written).
@@ -769,6 +1032,85 @@ mod tests {
         );
     }
 
+    /// A read that waits `ms` for a reply sent from another thread (a TiKV reply's shape: the runtime's waker called
+    /// off the serving thread), then yields once (a wake during its own poll).
+    async fn replied_after(ms: u64) -> Result<u8, ()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            let _ = tx.send(7u8);
+        });
+        let v = rx.await.map_err(|_| ())?;
+        tokio::task::yield_now().await;
+        Ok(v)
+    }
+
+    /// S5.13 view split: with spans attached, `cp019.view` is followed by its sched, tikv, wake and poll lines, which
+    /// partition the `block_on` (summing to at most `cp019.view`); the reply's wait is in `tikv`, and every suspension
+    /// is one more poll. Unattached, only `cp019.view` is recorded.
+    #[test]
+    fn a_view_s_block_on_splits_into_sched_tikv_wake_and_poll_under_cp019_view() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        open();
+        let t = Timer::start();
+        let mut split = ViewSplit::start(true);
+        let v = split.block_on(rt.handle(), replied_after(20));
+        t.end("cp019.view", v.is_ok());
+        split.end(v.is_ok());
+        let got = close();
+        assert_eq!(v, Ok(7));
+        let ops: Vec<_> = got.iter().map(|c| c.op).collect();
+        assert_eq!(
+            ops,
+            ["cp019.view", VIEW_SCHED, VIEW_TIKV, VIEW_WAKE, VIEW_POLL]
+        );
+        let (view, sched, tikv, wake, poll) = (&got[0], &got[1], &got[2], &got[3], &got[4]);
+        assert_eq!(sched.calls, 1);
+        assert!(tikv.calls >= 1 && tikv.calls == wake.calls, "{got:?}");
+        assert_eq!(poll.calls, tikv.calls + 1, "{got:?}");
+        assert!(tikv.duration_ns >= 10_000_000, "{got:?}");
+        let parts = sched.duration_ns + tikv.duration_ns + wake.duration_ns + poll.duration_ns;
+        assert!(
+            parts <= view.duration_ns,
+            "{parts} > {}: {got:?}",
+            view.duration_ns
+        );
+        assert!(got.iter().all(|c| c.failed == 0 && c.ext.is_none()));
+        assert!(
+            view.start_unix_ns <= sched.start_unix_ns && sched.start_unix_ns <= tikv.start_unix_ns,
+            "{got:?}"
+        );
+
+        // a failed view's split says so
+        open();
+        let mut split = ViewSplit::start(true);
+        let v: Result<u8, ()> = split.block_on(rt.handle(), async { Err(()) });
+        split.end(v.is_ok());
+        let got = close();
+        assert_eq!(
+            got.iter()
+                .map(|c| (c.op, c.calls, c.failed))
+                .collect::<Vec<_>>(),
+            [(VIEW_SCHED, 1, 1), (VIEW_POLL, 1, 1)],
+            "no suspension: no tikv or wake line"
+        );
+
+        // PRESERVE: spans not attached, the read is block_on alone and only cp019.view is recorded
+        open();
+        let t = Timer::start();
+        let mut split = ViewSplit::start(false);
+        let v = split.block_on(rt.handle(), replied_after(1));
+        t.end("cp019.view", v.is_ok());
+        split.end(v.is_ok());
+        assert_eq!(
+            close().iter().map(|c| c.op).collect::<Vec<_>>(),
+            ["cp019.view"]
+        );
+    }
+
     /// A Dispatch's provider calls fold into one child line per class, under the Dispatch's span, with its trace and
     /// request; calls outside an open Dispatch record nothing, and a class past [`CHILD_OPS`] is dropped.
     #[test]
@@ -844,5 +1186,33 @@ mod tests {
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!((got[0].op, got[0].calls), ("cp014.write", 4));
         assert!(span_id().is_some_and(|b| b != [0; 8]));
+    }
+}
+
+// a product build: the view split compiles to `block_on` alone
+#[cfg(all(test, not(feature = "bed-config-source")))]
+mod product_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// S5.13 DENY: without `bed-config-source`, a view read records no split line, even when told spans are attached
+    /// (a product build has no sink, and the split's code is not compiled).
+    #[test]
+    fn a_product_build_records_no_view_split() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        open();
+        let mut split = ViewSplit::start(true);
+        let v = split.block_on(rt.handle(), async {
+            tokio::task::yield_now().await;
+            Ok::<u8, ()>(7)
+        });
+        split.end(v.is_ok());
+        assert_eq!(v, Ok(7));
+        assert!(close().is_empty());
+        assert_eq!(std::mem::size_of::<ViewSplit>(), 0);
     }
 }

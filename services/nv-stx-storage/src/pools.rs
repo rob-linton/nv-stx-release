@@ -889,8 +889,9 @@ fn with_lanes(
     }
 }
 
-/// S6.29: storage's `data_read_mode`, `data_write_dontneed` and `data_direct_min_bytes`, one INFO line naming them
-/// (the A/B kits match it), and the lifecycle that gives them to every pool's store.
+/// S6.29: storage's `data_read_mode`, `data_write_dontneed` and `data_direct_min_bytes` (and S6.27 c)'s
+/// `data_write_direct`), one INFO line naming them (the A/B kits match it), and the lifecycle that gives them to every
+/// pool's store.
 #[cfg(feature = "provider-cp-014")]
 fn with_data_io(
     lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
@@ -900,6 +901,7 @@ fn with_data_io(
         read_mode = io.read_mode.as_str(),
         write_dontneed = io.write_dontneed,
         direct_min_bytes = io.direct_min_bytes,
+        write_direct = io.write_direct,
         "storage data I/O mode"
     );
     lc.with_data_io(io)

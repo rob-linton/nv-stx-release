@@ -1392,6 +1392,145 @@ pub struct WindowPosted {
     pub crc32c: u32,
 }
 
+/// S6.27 (the PUT copy-cut): [`WindowPosted`] with `window` as a [`prost::bytes::Bytes`]. Same message, same tags, same
+/// wire bytes; only the decoded form differs: decoded from a `Bytes` frame body, `window` is a slice of that body (prost
+/// takes a `Bytes` field from a `Bytes` input without copying), never a copy of it. Decode-side only: nothing sends it.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct WindowPostedShared {
+    /// The window sequence number.
+    #[prost(uint32, tag = "1")]
+    pub seq: u32,
+    /// Logical offset of the window's first byte.
+    #[prost(uint64, tag = "2")]
+    pub logical_offset: u64,
+    /// Bytes in the window.
+    #[prost(uint32, tag = "3")]
+    pub len: u32,
+    /// SEAM-09 `WindowRef`; empty on local IPC. A slice of the frame it was decoded from.
+    #[prost(bytes = "bytes", tag = "4")]
+    pub window: ::prost::bytes::Bytes,
+    /// CRC-32C of the window's bytes.
+    #[prost(uint32, tag = "5")]
+    pub crc32c: u32,
+}
+
+impl WindowPostedShared {
+    /// The window's fields without its bytes (`window` empty): what the stream machines read (`seq`, the offset, `len`
+    /// and the CRC), with no copy.
+    pub fn fields(&self) -> WindowPosted {
+        WindowPosted {
+            seq: self.seq,
+            logical_offset: self.logical_offset,
+            len: self.len,
+            window: Vec::new(),
+            crc32c: self.crc32c,
+        }
+    }
+}
+
+impl From<WindowPosted> for WindowPostedShared {
+    /// Takes the `Vec`'s buffer as it is (`Bytes::from(Vec<u8>)` copies nothing).
+    fn from(w: WindowPosted) -> Self {
+        Self {
+            seq: w.seq,
+            logical_offset: w.logical_offset,
+            len: w.len,
+            window: ::prost::bytes::Bytes::from(w.window),
+            crc32c: w.crc32c,
+        }
+    }
+}
+
+impl From<WindowPostedShared> for WindowPosted {
+    /// Back to the owned form: the window's bytes are copied unless the `Bytes` uniquely owns a `Vec` buffer.
+    fn from(w: WindowPostedShared) -> Self {
+        Self {
+            seq: w.seq,
+            logical_offset: w.logical_offset,
+            len: w.len,
+            window: Vec::from(w.window),
+            crc32c: w.crc32c,
+        }
+    }
+}
+
+/// S6.27: [`StreamEvent`] decoded with its `WindowPosted` member as [`WindowPostedShared`]. The same oneof, the same
+/// tags (a body is read exactly as `StreamEvent` reads it, the last oneof member winning); only member 3's decoded form
+/// differs. Decode-side only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct StreamEventShared {
+    /// The event; `None` when absent or unknown to this release.
+    #[prost(oneof = "stream_event_shared::Event", tags = "1, 2, 3, 4, 5, 7, 8")]
+    pub event: Option<stream_event_shared::Event>,
+}
+
+/// `StreamEventShared` variants: [`stream_event::Event`]'s, with member 3 shared.
+pub mod stream_event_shared {
+    /// A `StreamEventShared` variant.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum Event {
+        /// Worker: the execution started.
+        #[prost(message, tag = "1")]
+        Accepted(super::Accepted),
+        /// Receiver: windows granted.
+        #[prost(message, tag = "2")]
+        WindowGrant(super::WindowGrant),
+        /// Producer: a window holds bytes (a slice of the received frame).
+        #[prost(message, tag = "3")]
+        WindowPosted(super::WindowPostedShared),
+        /// Consumer: a window is free.
+        #[prost(message, tag = "4")]
+        WindowReleased(super::WindowReleased),
+        /// Producer: the payload ended.
+        #[prost(message, tag = "5")]
+        StreamEnd(super::StreamEnd),
+        /// LB: the final-validation permit.
+        #[prost(message, tag = "7")]
+        FinalValidationPermit(super::FinalValidationPermit),
+        /// LB: a continuation chunk of a Complete's part list (§3.3).
+        #[prost(message, tag = "8")]
+        CompleteParts(super::CompleteParts),
+    }
+}
+
+impl From<StreamEvent> for StreamEventShared {
+    /// Moves every member; a window's `Vec` becomes its `Bytes` without a copy.
+    fn from(ev: StreamEvent) -> Self {
+        use stream_event::Event as E;
+        use stream_event_shared::Event as S;
+        Self {
+            event: ev.event.map(|e| match e {
+                E::Accepted(x) => S::Accepted(x),
+                E::WindowGrant(x) => S::WindowGrant(x),
+                E::WindowPosted(x) => S::WindowPosted(x.into()),
+                E::WindowReleased(x) => S::WindowReleased(x),
+                E::StreamEnd(x) => S::StreamEnd(x),
+                E::FinalValidationPermit(x) => S::FinalValidationPermit(x),
+                E::CompleteParts(x) => S::CompleteParts(x),
+            }),
+        }
+    }
+}
+
+impl From<StreamEventShared> for StreamEvent {
+    /// Moves every member; only a window's bytes may be copied ([`WindowPosted`]'s `From<WindowPostedShared>`).
+    fn from(ev: StreamEventShared) -> Self {
+        use stream_event::Event as E;
+        use stream_event_shared::Event as S;
+        Self {
+            event: ev.event.map(|e| match e {
+                S::Accepted(x) => E::Accepted(x),
+                S::WindowGrant(x) => E::WindowGrant(x),
+                S::WindowPosted(x) => E::WindowPosted(x.into()),
+                S::WindowReleased(x) => E::WindowReleased(x),
+                S::StreamEnd(x) => E::StreamEnd(x),
+                S::FinalValidationPermit(x) => E::FinalValidationPermit(x),
+                S::CompleteParts(x) => E::CompleteParts(x),
+            }),
+        }
+    }
+}
+
 /// `WindowReleased`.
 #[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
 pub struct WindowReleased {

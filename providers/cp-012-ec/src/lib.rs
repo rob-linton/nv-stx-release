@@ -18,10 +18,16 @@
 //! [`select_engine`] refuses it and never answers with the software engine (SEAM-16 INV-EXT-39). The DOCA engine's
 //! dependency `nv-stx-nvidia` is optional behind feature `doca` (SEAM-16 OD-EXT-31 (a)); a generic-host build has no
 //! NVIDIA crate in its graph.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
-// SEAM-01 OD-WS-04: declared link-mode "cdylib" (default (b)); the export shim crate nv-stx-provider-abi is
-// created only when SEAM-16 OD-EXT-03 selects cdylib, so no service depends on this crate yet.
+// SEAM-01 OD-WS-04: declared link-mode "cdylib" (default (b)). S4.12 (the XO's ruling of 12 November 2026 under SEAM-16
+// OD-EXT-03 interim (b)): with feature `cabi-export` this crate exports the engine through the provider C ABI as the
+// family `nv-stx.ec.v1`, built as its own cdylib and loaded by nv-stx-storage through the C ABI loader; no core crate
+// depends on this crate (zero-plugin core, SEAM-01 INV-WS-60).
+// SEAM-01 INV-WS-05: the allowlisted export module, the crate's only `unsafe` (the `export_provider!` expansion)
+#[cfg(feature = "cabi-export")]
+#[allow(unsafe_code)]
+pub mod cabi_export;
 
 use std::fmt;
 
