@@ -148,6 +148,18 @@ fn a_valid_config_gives_the_listener_and_socket_inputs() {
     let c = parse_mapped(&file(v, ROLE)).expect("defaults");
     assert_eq!(c.lb_s3.port, Some(443));
     assert_eq!(c.runtime_dir, PathBuf::from("/run/nv-stx"));
+    // S6.27: `md5_workers` absent leaves the pool to size itself; 1 and 16 (the bounds) are carried
+    assert_eq!(c.md5_workers, None);
+    for n in [1_usize, 16] {
+        let mut v = values(&format!("md5-{n}"));
+        v["md5_workers"] = json!(n);
+        assert_eq!(
+            parse_mapped(&file(v, ROLE))
+                .expect("md5_workers")
+                .md5_workers,
+            Some(n)
+        );
+    }
 }
 
 #[test]
@@ -199,6 +211,8 @@ fn every_field_rule_refuses() {
         ("port 0", |v| v["net"]["listeners"]["lb_s3"]["port"] = json!(0), "net.listeners.lb_s3.port"),
         ("port 65536", |v| v["net"]["listeners"]["lb_s3"]["port"] = json!(65_536), "net.listeners.lb_s3.port"),
         ("relative runtime_dir", |v| v["runtime_dir"] = json!("run/nv-stx"), "runtime_dir"),
+        ("md5_workers 0", |v| v["md5_workers"] = json!(0), "md5_workers"),
+        ("md5_workers 17", |v| v["md5_workers"] = json!(17), "md5_workers"),
     ];
     for (what, m, key) in deny {
         let mut v = values(what.replace(' ', "-").as_str());
