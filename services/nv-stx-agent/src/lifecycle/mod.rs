@@ -55,6 +55,9 @@ impl StartupError {
             | Self::Config(_)
             | Self::Preset(_)
             | Self::Facts(_)
+            // SEAM-19 §3.12 interim: an unfit data-role budget exits 78 until a role supervisor exists; then it
+            // refuses those roles (management stays up), and only an unfit management/agent budget (R5, R6) keeps
+            // exit 78
             | Self::Unfit(_) => EX_CONFIG,
             Self::Platform(_) => EX_UNAVAILABLE,
         }

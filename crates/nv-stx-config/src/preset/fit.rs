@@ -15,8 +15,8 @@ use nv_stx_errors::ErrorCode;
 
 use super::model::{Budget, PlacementProfile, PresetStatus, ResourcePreset, UnitBudget, cpu_list};
 
-/// The nv-stx-lb plus nv-stx-storage registered-pool hard cap, 512 MiB in the starting profile (a copy of SEAM-09 §8's
-/// value; rule 2).
+/// The nv-stx-lb plus nv-stx-storage registered-pool hard cap (rule 2): 512 MiB, the starting profile's value (a copy
+/// of SEAM-09 §8 and SEAM-21 §8). A preset field is the intended home, pending the SEAM-09 owner.
 pub const REGISTERED_HARD_CAP_BYTES: u64 = 512 << 20;
 /// Rule 6: the agent's `MemoryMax` floor, the §3.8 table's 128 MiB idle cgroup target (proposed floor).
 pub const AGENT_MEMORY_FLOOR_BYTES: u64 = 128 << 20;
