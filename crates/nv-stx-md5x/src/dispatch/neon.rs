@@ -1,7 +1,8 @@
 //! The MD5 block function on AArch64 Advanced SIMD (NEON), written with `core::arch` intrinsics (S6.27 b2).
 //!
-//! One `uint32x4_t` chain holds four lanes; [`compress`] runs two chains interleaved (eight lanes), so that the two
-//! independent step-to-step dependency chains fill the core's vector pipes, and one chain for a four-lane remainder.
+//! One `uint32x4_t` chain holds four lanes; [`compress`] runs four chains interleaved (sixteen lanes), so that four
+//! independent step-to-step dependency chains fill the core's vector pipes (MD5 is latency-bound: on Graviton4 four
+//! chains hash 1.74x what two do), then two chains and one chain for narrower batches and remainders.
 //! Each lane's block is read with four 16-byte loads and transposed (`trn1`/`trn2`) so that vector `m[w]` holds word
 //! `w` of the four lanes; a rotate is `shl` then `sri`. The same function of the same bytes as [`crate::compress`] (the
 //! tests compare both with md-5).
@@ -205,13 +206,17 @@ fn group<const N: usize, const C: usize>(
     }
 }
 
-/// The MD5 block function on `N` lanes, `N` a multiple of 4: eight lanes at a time on two interleaved chains, then a
-/// four-lane remainder on one.
+/// The MD5 block function on `N` lanes, `N` a multiple of 4: sixteen lanes at a time on four interleaved chains, then
+/// eight on two, then a four-lane remainder on one.
 #[inline]
 #[target_feature(enable = "neon")]
 pub(super) fn compress<const N: usize>(state: &mut [[u32; N]; 4], blocks: [&[u8; 64]; N]) {
     debug_assert!(N.is_multiple_of(4));
     let mut base = 0;
+    while base + 16 <= N {
+        group::<N, 4>(state, &blocks, base);
+        base += 16;
+    }
     while base + 8 <= N {
         group::<N, 2>(state, &blocks, base);
         base += 8;

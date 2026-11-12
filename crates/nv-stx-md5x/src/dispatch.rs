@@ -7,14 +7,16 @@
 //! is the portable block function itself, compiled a second and third time for AVX2 and AVX-512: no intrinsic, no
 //! pointer, no assembly.
 //!
-//! On aarch64 (S6.27 b2) the `neon` submodule is a hand-written NEON block function, eight lanes on two interleaved
-//! chains. It needs no run-time check: Advanced SIMD is mandatory in the AArch64 Linux ABI and enabled by default on
+//! On aarch64 (S6.27 b2) the `neon` submodule is a hand-written NEON block function, sixteen lanes on four interleaved
+//! chains (eight on two, four on one for narrower batches). It needs no run-time check: Advanced SIMD is mandatory in the AArch64 Linux ABI and enabled by default on
 //! `aarch64-unknown-linux-gnu`, so [`Level::supported`] offers it whenever the build has `target_feature = "neon"`
 //! (a compile-time `cfg`); its `unsafe` is only the loads and stores through references.
 //!
-//! Widths: AVX-512 16 lanes, AVX2 8, NEON 8, every other target and CPU 4. Measured on the block function (12 November 2026, one core, 16 bodies in
+//! Widths: AVX-512 16 lanes, AVX2 8, NEON 16, every other target and CPU 4. Measured on the block function (12 November 2026, one core, 16 bodies in
 //! 64 KiB windows, lane nv-stx8's MD5 note): Xeon 8488C baseline 4 lanes 1,552 MiB/s, AVX2 8 lanes 3,410, AVX-512 16
 //! lanes 5,873; Graviton4 baseline 4 lanes 1,304 (8 lanes 1,167, 16 lanes 1,021, so wider portable lanes lose there).
+//! NEON through nv-stx-lb's `hash_runs` (Graviton4, 16 bodies of 32 MiB, MB/s aggregate on one core): 16 lanes on four
+//! chains 2,894, 8 lanes on two 1,663, the portable 4 lanes 1,377 (md5-simd's 8-lane NEON kernel: 2,230 MiB/s).
 
 use std::sync::OnceLock;
 
@@ -82,7 +84,7 @@ impl Level {
             #[cfg(target_arch = "x86_64")]
             Isa::Avx512 => MAX_LANES,
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            Isa::Neon => 8,
+            Isa::Neon => MAX_LANES,
         }
     }
 
