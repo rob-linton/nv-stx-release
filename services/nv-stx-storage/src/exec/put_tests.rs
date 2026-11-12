@@ -8595,7 +8595,6 @@ mod bed_rerun {
                 ) -> impl core::future::Future<
                     Output = Result<Self::Snapshot, nv_stx_metadata::authority::MdError>,
                 > + Send {
-                    use nv_stx_cp_019_tikv_metadata::lb_adapter::PolicyStateStore as _;
                     // an in-memory snapshot is ready at once: taken under the lock, never held across an await
                     let snap = {
                         let m = self.0.lock().unwrap();
