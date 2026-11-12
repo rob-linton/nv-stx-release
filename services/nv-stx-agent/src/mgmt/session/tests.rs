@@ -786,6 +786,7 @@ fn served_host_on(
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     // the packages store journals its upload sessions in the claim host's own journal (0x0031)
     let store = super::super::package::PackageHost::open(
@@ -1446,6 +1447,7 @@ fn footprint_needs_node_admin_and_serves_the_report() {
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
@@ -1529,6 +1531,7 @@ fn the_node_view_is_self_only_and_needs_node_admin() {
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
         Store::open_settled(&d.0.join("journal"), *node(31).as_bytes()).unwrap(),
@@ -3067,6 +3070,7 @@ fn host_with_packages(d: &Path, last: u8) -> Arc<ClaimHost> {
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
         Store::open_settled(&d.join("journal"), *node(last).as_bytes()).unwrap(),
@@ -3339,6 +3343,7 @@ fn config_host(d: &Path, last: u8, dev: Option<Arc<crate::devmode::DevMode>>) ->
         card: String::new(),
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     };
     let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(

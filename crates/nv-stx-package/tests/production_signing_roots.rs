@@ -76,6 +76,7 @@ fn platform() -> PlatformFacts {
             ("supervisor".to_owned(), s(&["1.0"])),
         ]),
         installed_dependencies: Vec::new(),
+        vendor_linked_dependencies: Vec::new(),
     }
 }
 

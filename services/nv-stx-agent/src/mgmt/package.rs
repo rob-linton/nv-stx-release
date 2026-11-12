@@ -1877,6 +1877,72 @@ impl PackageHost {
         out
     }
 
+    /// SEAM-19 §3.28.2 step 7's vendor-linked set for one verification: the digests among `candidates` (the installed
+    /// and supplied dependencies) that are vendor-linked, computed on demand from what is staged under each digest,
+    /// never recorded: its kept manifest (`staged/<digest>.manifest.json`, re-checked against the digest) and its
+    /// tree (`staged/<digest>/`), read by [`nv_stx_package::files_vendor_linked`] (the verifier's own step-7 ELF
+    /// reader), then each of its own dependencies the same way, transitively. Unknown counts as linked (fail closed): a
+    /// missing, unreadable or mismatched manifest or file, a dependency nothing stages here, a cycle, or a chain deeper
+    /// than [`VENDOR_LINK_DEPTH`]. Content-addressed, so a status never changes; runs without the lock, and a tree
+    /// removed meanwhile reads as unknown.
+    fn vendor_linked_set(&self, candidates: &[ArtifactDigest]) -> Vec<ArtifactDigest> {
+        let mut memo = HashMap::new();
+        candidates
+            .iter()
+            .copied()
+            .filter(|d| self.vendor_linked(d, &mut memo, 0))
+            .collect()
+    }
+
+    /// Whether the staged artifact `d` is vendor-linked ([`Self::vendor_linked_set`]), memoized in `memo`.
+    fn vendor_linked(
+        &self,
+        d: &ArtifactDigest,
+        memo: &mut HashMap<[u8; 32], bool>,
+        depth: usize,
+    ) -> bool {
+        if let Some(v) = memo.get(&d.0) {
+            return *v;
+        }
+        // linked until shown otherwise: a cycle meets this entry and stays linked
+        memo.insert(d.0, true);
+        let known = (depth < VENDOR_LINK_DEPTH)
+            .then(|| self.staged_vendor_link(d, memo, depth))
+            .flatten();
+        if known.is_none() {
+            tracing::warn!(
+                f.artifact_digest = %d,
+                "package staging: a dependency's vendor-linked status is unknown; it counts as linked (SEAM-19 §3.28.2 step 7)"
+            );
+        }
+        let linked = known.unwrap_or(true);
+        memo.insert(d.0, linked);
+        linked
+    }
+
+    /// `d`'s status from its kept manifest and tree; `None` when either cannot be read (unknown).
+    fn staged_vendor_link(
+        &self,
+        d: &ArtifactDigest,
+        memo: &mut HashMap<[u8; 32], bool>,
+        depth: usize,
+    ) -> Option<bool> {
+        let bytes = staged_manifest::read(&self.staged, d).ok()?;
+        let m: nv_stx_package::ArtifactManifest = serde_json::from_slice(&bytes).ok()?;
+        let tree = self.staged.join(d.to_string());
+        if !fs::symlink_metadata(&tree).is_ok_and(|t| t.is_dir()) {
+            return None;
+        }
+        let own = nv_stx_package::files_vendor_linked(&m, |p| open_staged_file(&tree, p));
+        Some(
+            own || m.dependencies.iter().any(|x| {
+                ArtifactDigest::from_str(&x.artifact_digest)
+                    .ok()
+                    .is_none_or(|x| self.vendor_linked(&x, memo, depth.saturating_add(1)))
+            }),
+        )
+    }
+
     /// Re-checks a staged outcome's dependencies under `inner`, just before its verified outcome is journalled: the
     /// verifier ran without the lock, so a supplying session may have been deleted, aborted or expired meanwhile. Each
     /// declared dependency must still be installed or in `supplied` (computed under this lock); otherwise the outcome
@@ -3415,6 +3481,13 @@ impl PackageHost {
                 platform.installed_dependencies.push(*d);
             }
         }
+        // SEAM-19 INV-DEP-58: step 7 refuses a generic-host core artifact pinning a vendor-linked dependency, whatever
+        // its kind or name, transitively (the XO's ruling, 12 November 2026); the verifier reads the set only then
+        if nv_stx_package::vendor_pins_apply(reservation.artifact_kind, platform.deployment_profile)
+        {
+            platform.vendor_linked_dependencies =
+                self.vendor_linked_set(&platform.installed_dependencies);
+        }
         let policy = VerificationPolicy {
             mode,
             trust: trust.as_ref(),
@@ -3919,6 +3992,24 @@ impl DirSink {
 
 fn exhausted(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::StorageFull, what.to_owned())
+}
+
+/// How many dependency hops [`PackageHost::vendor_linked_set`] follows; a deeper chain counts as linked (fail closed).
+const VENDOR_LINK_DEPTH: usize = 16;
+
+/// The staged file `path` of the tree `root`, for [`nv_stx_package::files_vendor_linked`]: a plain relative path,
+/// opened without following a symlink at its last component (the tree is the agent's own, 0750).
+fn open_staged_file(root: &Path, path: &str) -> io::Result<File> {
+    if !plain_relative(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain relative path",
+        ));
+    }
+    OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(root.join(path))
 }
 
 fn plain_relative(p: &str) -> bool {

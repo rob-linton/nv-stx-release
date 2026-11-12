@@ -184,6 +184,18 @@ impl ElfCapture {
         }
     }
 
+    /// Whether more bytes can change nothing [`Self::pinned_link`] reads: the prefix is full and the dynamic section
+    /// is absent, refused, or captured to its end. A reader of an unpacked tree ([`crate::verify::files_vendor_linked`])
+    /// stops there instead of reading the rest of a large file.
+    pub(crate) fn complete(&self) -> bool {
+        self.prefix.len() >= ELF_PREFIX
+            && match self.state {
+                DynState::Unknown => false,
+                DynState::Absent | DynState::Bad(_) => true,
+                DynState::Range { off, len } => self.pos >= off.saturating_add(len),
+            }
+    }
+
     /// The bytes of `PT_DYNAMIC`, from the prefix and the captured tail; `None` if they are not all present.
     fn dynamic_bytes(&self, off: u64, len: u64) -> Option<Vec<u8>> {
         let p = u64::try_from(self.prefix.len()).ok()?;

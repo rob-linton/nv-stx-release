@@ -50,7 +50,8 @@ pub use trust::{PolicyClass, PolicyInvalid, TrustPolicy};
 pub use verify::{
     AbiBasis, AdmissionMode, DiscardSink, PlatformFacts, Precheck, PrecheckPolicy,
     ProvenanceStatus, SignatureStatus, StagingSink, StepResult, TARGET_STEPS, VerificationPolicy,
-    Verified, verify_slice, verify_stream, verify_target_independent,
+    Verified, files_vendor_linked, vendor_pins_apply, verify_slice, verify_stream,
+    verify_target_independent,
 };
 pub use writer::{ArtifactWriter, FileSource, WriteError, WriterFile};
 

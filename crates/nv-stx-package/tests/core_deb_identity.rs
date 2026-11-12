@@ -127,6 +127,7 @@ fn verified(payload: &[u8], kind: &str, mode: AdmissionMode) -> Verified {
         trust_generation: 1,
         trust_timestamp_sequence: None,
         platform_match: vec![],
+        vendor_linked: false,
     }
 }
 
