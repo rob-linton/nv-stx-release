@@ -462,6 +462,17 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
                 ));
             }
         }
+        let mut words = BTreeSet::new();
+        for q in &row.openapi.query {
+            let paging =
+                row.page_bounds.is_some() && ["page_size", "cursor"].contains(&q.name.as_str());
+            if !kind_re.is_match(&q.name) || paging || !words.insert(q.name.as_str()) {
+                err(format!(
+                    "query {}: not a unique snake_case word, or generated from page_bounds",
+                    q.name
+                ));
+            }
+        }
     }
     for n in r.path_params.keys() {
         if !used_params.contains(n) {
@@ -1042,6 +1053,39 @@ mod tests {
             );
             assert!(query(&doc, "/v1/things/{item_id}").is_empty());
         }
+    }
+
+    /// S4.2 g: a row's `openapi.query` words are declared as query parameters with their `required` and schema;
+    /// DENY: a word twice, a word that is not snake_case, and `page_size`/`cursor` beside `page_bounds`.
+    #[test]
+    fn query_words_are_declared_and_checked() {
+        let with = |words: &str| {
+            row("things.get", "GET", "/v1/things/{item_id}").replace(
+                r#""problems":["#,
+                &format!(r#""query":[{words}],"problems":["#),
+            )
+        };
+        let tenant = r#"{"name":"tenant_id","required":true,"schema":{"type":"string"}}"#;
+        let out =
+            generate_from(&reg(&[row("me.get", "GET", "/v1/me"), with(tenant)]), FRAME).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        assert_eq!(
+            doc["paths"]["/v1/things/{item_id}"]["get"]["parameters"],
+            json!([{ "name": "tenant_id", "in": "query", "required": true, "schema": { "type": "string" } }])
+        );
+        assert!(doc["paths"]["/v1/me"]["get"].get("parameters").is_none());
+        let twice = format!("{tenant},{tenant}");
+        let camel = r#"{"name":"tenantId","required":true,"schema":{"type":"string"}}"#;
+        for bad in [twice.as_str(), camel] {
+            let e = errs(&[row("me.get", "GET", "/v1/me"), with(bad)]);
+            assert!(e.contains("query"), "{bad}: {e}");
+        }
+        let paged = with(r#"{"name":"cursor","required":false,"schema":{"type":"string"}}"#)
+            .replace(
+                r#""page_bounds":null"#,
+                r#""page_bounds":{"min":1,"max":10}"#,
+            );
+        assert!(errs(&[row("me.get", "GET", "/v1/me"), paged]).contains("query cursor"));
     }
 
     /// A row's own `query` words are emitted as optional or required query parameters with their schema, after the

@@ -68,6 +68,8 @@ pub(crate) struct Store {
     pub(crate) begins: usize,
     /// `commit` calls (each publication attempt that reached its commit).
     pub(crate) commits: usize,
+    /// S6.28 L1: the member count of each group commit (`commit_many` with more than one marker), in commit order.
+    pub(crate) group_commits: Vec<usize>,
     /// Commit numbers (1-based) answered `MD_CONFLICT` before any check, as a conflict on a non-head guard key.
     pub(crate) conflict_on: BTreeSet<usize>,
     /// Commit numbers answered `MD_AMBIGUOUS_COMMIT`, with nothing applied.
@@ -420,6 +422,16 @@ impl GuardedTxn for MemTxn {
                     None => Ok(()),
                 }
             }
+            // as CP-019 (SEAM-21 slice 2, G10): the reservation read locked; an absent one was released
+            Guard::QuotaReservation { key } => {
+                use nv_stx_metadata::records::quota::{
+                    QuotaReservation, RESERVATION_STATE_RESERVED,
+                };
+                match self.locked_read::<QuotaReservation>(&key)? {
+                    Some(r) if r.record.state == RESERVATION_STATE_RESERVED => Ok(()),
+                    _ => Err(refuse(nv_stx_errors::adm::ADM_RESERVATION_FENCED)),
+                }
+            }
             // S4.6 slice 3: declared now, evaluated at commit (see `held`)
             Guard::WriterLockHeld {
                 bucket,
@@ -470,10 +482,22 @@ impl GuardedTxn for MemTxn {
         Ok(out)
     }
     async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, NvStxError> {
+        self.commit_many(marker.into_iter().collect()).await
+    }
+    /// S6.28 L1, as CP-019's: every marker expected absent in the one commit, and a group whose members share a key
+    /// refused (`ERR_FEATURE_DISABLED`) before anything is applied.
+    async fn commit_many(self, markers: Vec<MarkerPut>) -> Result<CommitOutcome, NvStxError> {
         let mut s = self.store.lock().unwrap();
         s.commits += 1;
         let n = s.commits;
-        if marker.is_none() && !self.ops.is_empty() {
+        if markers.len() > 1 {
+            s.group_commits.push(markers.len());
+            let mut seen = std::collections::HashSet::new();
+            if !self.ops.iter().all(|op| seen.insert(op.key.clone())) {
+                return Err(refuse(err::ERR_FEATURE_DISABLED));
+            }
+        }
+        if markers.is_empty() && !self.ops.is_empty() {
             return Err(refuse(err::ERR_FEATURE_DISABLED));
         }
         if let Some(mut hook) = s.before_commit.take() {
@@ -493,7 +517,7 @@ impl GuardedTxn for MemTxn {
         }
         if s.ambiguous_on.contains(&n) {
             // as CP-019 reports it: outcome unknown, reconciled by the CommitId (SEAM-20 INV-ERR-13)
-            let commit = marker.as_ref().unwrap().key().commit();
+            let commit = markers.first().unwrap().key().commit();
             return Err(nv_stx_metadata::authority::ambiguous_commit(&commit));
         }
         // S4.6 slice 3, as CP-019's `writer_lock_held`: the 0x0602 row as it stands now, absent → LK_FENCED, present →
@@ -528,18 +552,18 @@ impl GuardedTxn for MemTxn {
                 decode_object_head(&op.body, next).map_err(NvStxError::from)?;
             }
         }
-        let mut marker_row = None;
-        if let Some(m) = &marker {
+        let mut marker_rows = Vec::with_capacity(markers.len());
+        for m in &markers {
             if s.fail_marker_on.contains(&n) {
                 return Err(refuse(md::MD_QUORUM_UNAVAILABLE));
             }
             let key = m.key().encode(&self.scope)?;
-            if s.rows.contains_key(&key) {
+            if s.rows.contains_key(&key) || marker_rows.iter().any(|(k, _)| *k == key) {
                 return Err(nv_stx_metadata::authority::conflict());
             }
             let mut body = Vec::new();
             m.body().encode_body(&mut body)?;
-            marker_row = Some((key, body));
+            marker_rows.push((key, body));
         }
         let mut wrote = Vec::new();
         for op in self.ops {
@@ -552,14 +576,17 @@ impl GuardedTxn for MemTxn {
             s.rows.insert(op.key, (op.body, rev));
         }
         s.applied.push(wrote);
-        if let (Some((k, b)), Some(m)) = (marker_row, marker) {
-            let commit = m.key().commit();
+        for ((k, b), m) in marker_rows.into_iter().zip(&markers) {
             s.rows.insert(k, (b, 1));
             s.markers.push(m.body().clone());
-            if s.applied_ambiguous_on.contains(&n) {
-                // a store timeout after the write and before the ack: applied, outcome reported unknown
-                return Err(nv_stx_metadata::authority::ambiguous_commit(&commit));
-            }
+        }
+        if let Some(m) = markers.first()
+            && s.applied_ambiguous_on.contains(&n)
+        {
+            // a store timeout after the write and before the ack: applied, outcome reported unknown
+            return Err(nv_stx_metadata::authority::ambiguous_commit(
+                &m.key().commit(),
+            ));
         }
         Ok(CommitOutcome::Committed { commit_ts: 42 })
     }
@@ -667,6 +694,28 @@ fn context_object(
     policy: u64,
     object: Option<nv_stx_types::context::ObjectTarget>,
 ) -> Arc<RequestContext> {
+    context_principal(b, trust_class, policy, object, 6)
+}
+
+/// S6.28 L1: [`context`] acting as principal `[principal; 16]` (another caller in the same namespace).
+pub(crate) fn context_as(principal: u8) -> Arc<RequestContext> {
+    context_principal(
+        bucket_ctx(),
+        TrustClass::TrustedInfrastructure,
+        4,
+        None,
+        principal,
+    )
+}
+
+/// [`context_object`] acting as principal `[principal; 16]`.
+fn context_principal(
+    b: BucketContext,
+    trust_class: TrustClass,
+    policy: u64,
+    object: Option<nv_stx_types::context::ObjectTarget>,
+    principal: u8,
+) -> Arc<RequestContext> {
     let auth = AuthenticatedNamespaceAuthority::for_test(
         ns(2),
         Some(EndpointBinding {
@@ -674,7 +723,7 @@ fn context_object(
             generation: EndpointGeneration::new(1).unwrap(),
         }),
         PrincipalContext {
-            principal: PrincipalId::from_bytes([6; 16]).unwrap(),
+            principal: PrincipalId::from_bytes([principal; 16]).unwrap(),
             kind: PrincipalKind::LocalUser,
             home: PrincipalHome::Tenant(TenantId::from_bytes([1; 16]).unwrap()),
             credential: CredentialRef {
@@ -869,6 +918,7 @@ impl Case {
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             committed_at_ns: 1_762_000_000_000_000_000,
             placement_generation: self.placement_generation,
+            quota: None,
             chunks: &[],
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
@@ -3389,3 +3439,7 @@ fn absent_bucket_record_keeps_the_new_generation_as_null_and_hands_nothing_off()
     let set = build(&c.req(&ctx), Some(&head)).unwrap();
     assert_eq!(set.head.null_version, vec![0x13; 16]);
 }
+
+// S6.28 L1: group publication (several PUTs in one transaction)
+#[path = "group_tests.rs"]
+mod group_tests;

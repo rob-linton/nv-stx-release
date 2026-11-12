@@ -35,6 +35,33 @@ pub(crate) static COMPLETE_TWO_SYNC: AtomicU64 = AtomicU64::new(0);
 /// Completes answered after their carrier's fdatasync, before their publication. Process-wide.
 pub(crate) static COMPLETE_EARLY: AtomicU64 = AtomicU64::new(0);
 
+/// SEAM-21 INV-ADM-02 (#1743 over q87 MP2b): whether a Complete into `key`'s bucket may take the one-sync path. A
+/// limited bucket's Complete is charged in its own transaction (`multipart::complete_upload`, R7), which the one-sync
+/// publication never runs, and is answered only after that charge. So only a bucket read as unlimited (fresh in
+/// `cache`, or by `probe` now) takes one-sync. A limited bucket or a failed probe takes two-sync (fail closed: nothing
+/// is written before this). A successful probe is cached, as a PUT's W1 caches it.
+pub(crate) fn one_sync_unlimited(
+    cache: &super::quota_cache::QuotaCeilingCache,
+    key: super::quota_cache::CeilingKey,
+    now: std::time::Instant,
+    probe: impl FnOnce() -> Result<Option<nv_stx_kernel::resources::admission::QuotaCommit>, NvStxError>,
+) -> bool {
+    if cache.fresh_unlimited(key, now) {
+        return true;
+    }
+    match probe() {
+        Ok(q) => {
+            let ceiling = q.map(|q| q.ceiling);
+            cache.store(key, ceiling, now);
+            ceiling.is_none()
+        }
+        Err(e) => {
+            tracing::info!(code = %e.code(), "q87 MP2b: a Complete's ceiling probe failed; it takes two-sync");
+            false
+        }
+    }
+}
+
 /// What [`complete_early`] reads and writes.
 pub(crate) trait CompletePorts {
     /// object-io `plan_complete` (read-only).
@@ -215,6 +242,10 @@ pub(crate) fn complete_early(
         outbox_event_id: ids.outbox_event_id,
         handoff_event_id: req.handoff_event_id,
         part: None,
+        // SEAM-21 INV-ADM-02: only an unlimited bucket's Complete takes this path ([`one_sync_unlimited`]): nothing to
+        // convert at E8 and no in-process hold
+        quota: None,
+        hold: None,
         complete: Some(JobComplete {
             upload_id: req.upload_id,
             root_page,

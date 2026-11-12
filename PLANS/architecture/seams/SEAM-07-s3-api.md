@@ -260,7 +260,7 @@ by SEAM-19; per-member values):
 | Budget | Default | Unit | Exceeded behaviour |
 |---|---|---|---|
 | Unauthenticated connections, aggregate | 8,192 | connections | Refuse accept (TCP RST); counted |
-| Unauthenticated connections per source | 256 | connections | Refuse accept |
+| Unauthenticated connections per source | 4,096 | connections | Refuse accept; the default, configurable 1-8,192 by `net.listeners.lb_s3.max_connections_per_source` |
 | TLS handshakes in progress, aggregate | 2 x CPU cores reserved for TLS | handshakes | Queue up to 1,024 then refuse |
 | New handshakes per source | 100/s, burst 200 | handshakes | Refuse |
 | TLS handshake deadline | 10 | s | Close |
@@ -1405,6 +1405,7 @@ served; it is validated and not stored (SEAM-03 OD-MD-33 (a)), and a header `x-a
 | Successful mutations are visible to subsequent GET/HEAD/LIST on any node | [ARCH] (MVP §6 L500) |
 | The public-version-to-internal-generation mapping, length, checksums, metadata, manifest root and retention state live in MD's version record keyed `(tenant-id, namespace-id, bucket-id, object-key, internal-generation-id)`; CP-021 never decodes a `PublicVersionId` and never emits an internal generation in any other form | [ARCH] record (MVP §6 L474); [PROPOSED] visibility rule |
 | A non-`null` public version ID, once issued for a key, is never reissued for different content in that bucket (`null` is the S3 alias that unversioned/suspended overwrites legitimately reuse); downstream consumers (backup, future vector export) rely on stable version IDs | [ARCH] stable version IDs (MVP §22 L1622); [PROPOSED] non-reissue rule |
+| (#1705, the warp-mixed fix; XO and SEAM-07 owner, 10 November 2026; as built) GET and HEAD accept exactly one query parameter `versionId` whose value is the literal `null` as received (case-sensitive, never decoded: `Null`, `NULL`, an empty value or `%6Eull` keep the not-served answer; `providers/cp-021-s3/src/op.rs`). Such a request is authorised as `s3:GetObjectVersion` (`services/nv-stx-lb/src/pipeline/authz.rs`). It resolves the current version only on a bucket that was never versioned; a versioned or suspended bucket answers the not-served refusal before the head is read (SEAM-03 §3.16 item (f)). A write to a never-versioned bucket answers no `x-amz-version-id` (`services/nv-stx-storage/src/exec/put.rs`, `committed_outcome`). Other `versionId` values stay unserved until the version-lifecycle provider exists | [PROPOSED] |
 
 ### 3.13 LIST semantics and continuation tokens
 

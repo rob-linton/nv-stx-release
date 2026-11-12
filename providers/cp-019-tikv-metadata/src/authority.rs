@@ -21,9 +21,11 @@
 //! - Guards: `HeadCondition` locks and compares the object head. `NamespaceEpoch` reads the NamespaceFence `0x0F`
 //!   record (SEAM-06 `namespace-fence.v1`) as a snapshot read, never a lock, and refuses an absent, stale or inactive
 //!   fence with `LK_NAMESPACE_EPOCH_STALE`. `NoWriterLock` locks the WriterLock `0x12` key in `apply`'s one batch and
-//!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). PolicyGuards, BindingGeneration,
-//!   ProviderProfile, QuotaReservation and RecordLive need record bodies SEAM-03 does not register yet. They are
-//!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
+//!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). `QuotaReservation` (SEAM-21 slice 2,
+//!   SEAM-05 G10) reads the bucket-scope QuotaReservation `0x60` record locked and refuses an absent one with
+//!   `ADM_RESERVATION_FENCED`. PolicyGuards, BindingGeneration, ProviderProfile and RecordLive need record bodies
+//!   SEAM-03 does not register yet. They are refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted
+//!   silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
 //! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
@@ -3224,6 +3226,25 @@ impl GuardedTxn for TikvTxn<'_> {
                     .push(WriterLockKey { bucket, key }.encode(&self.scope)?);
                 Ok(())
             }
+            Guard::QuotaReservation { key } => {
+                // SEAM-03 INV-MD-16: the reservation is read locked, so its key enters the write set; SEAM-05 G10
+                // (SEAM-21 slice 2): an absent one was released after its holder was fenced, so the publication that
+                // reserved it can no longer commit on it
+                let r = self
+                    .read::<nv_stx_metadata::records::quota::QuotaReservation>(&key, true)
+                    .await?;
+                match r {
+                    Some(r)
+                        if r.record.state
+                            == nv_stx_metadata::records::quota::RESERVATION_STATE_RESERVED =>
+                    {
+                        Ok(())
+                    }
+                    _ => {
+                        Err(NvStxError::builder(nv_stx_errors::adm::ADM_RESERVATION_FENCED).build())
+                    }
+                }
+            }
             Guard::WriterLockHeld {
                 bucket,
                 key,
@@ -3469,29 +3490,52 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(Some((key, body)))
     }
 
-    async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        // S6.25 (F) D3: the marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
-        if let Some(m) = &marker
-            && let Err(e) = self.gate.marker(m)
-        {
-            return Err(self.abort(e).await);
+    async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        self.commit_many(marker.into_iter().collect()).await
+    }
+
+    // S6.28 L1: every commit, with no marker, one (a publication) or several (a group of publications under this one
+    // scope, INV-MD-04)
+    async fn commit_many(mut self, markers: Vec<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        // S6.25 (F) D3: each marker (0x16) through the purpose's gate: an OutboxScan transaction writes nothing
+        for m in &markers {
+            if let Err(e) = self.gate.marker(m) {
+                return Err(self.abort(e).await);
+            }
         }
         // (P9 9b-1) a self-marked scope (the ClusterBootstrap latch) is its own reconcile identity: the row it writes
-        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row
-        let commit_id = marker
-            .as_ref()
+        // records this CommitId, so an undetermined commit is ambiguous under it and settled by reading that row. A
+        // group's undetermined commit is reported under its first member's CommitId; every member is settled by its own
+        let commit_id = markers
+            .first()
             .map(|m| m.key().commit())
             .or_else(|| self.scope.self_marked_commit().copied());
-        if marker.is_none() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
+        if markers.is_empty() && self.scope.self_marked_commit().is_none() && !self.buf.is_empty() {
             // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
             // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
             let e = unsupported();
             return Err(self.abort(e).await);
         }
-        if let Some(m) = &marker {
-            // SEAM-03 INV-MD-60: the marker is written in the publication's own transaction, expected absent, at the
+        for m in &markers {
+            // SEAM-03 INV-MD-60: each marker is written in its publication's own transaction, expected absent, at the
             // caller's placement (D37 K1: an object publication's marker is in its object's group)
             if let Err(e) = self.queue(m.key(), Some(m.body()), Expect::Absent) {
+                return Err(self.abort(e).await);
+            }
+        }
+        // S6.28 L1: a group's members never share a key. A locking read sees TiKV, not this buffer (`apply`), so a key
+        // two members queued would be checked against the stored value twice and the later write would win unseen:
+        // refused before anything is applied, and the caller publishes each member on its own
+        if markers.len() > 1 {
+            let mut seen = std::collections::HashSet::with_capacity(self.buf.muts.len());
+            let shared = !self.buf.muts.iter().all(|m| seen.insert(m.key.as_slice()));
+            drop(seen);
+            if shared {
+                tracing::warn!(
+                    members = markers.len(),
+                    "cp-019: a group publication's members share a key; refused, each publishes alone"
+                );
+                let e = unsupported();
                 return Err(self.abort(e).await);
             }
         }
@@ -3569,8 +3613,12 @@ impl GuardedTxn for TikvTxn<'_> {
                     (e, &self._active, commit_id.as_ref())
                 {
                     // SEAM-05 OD-IO-05: an undetermined commit (two-phase, async or 1PC) may still commit later, under
-                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it
+                    // what it read; a policy writer's drain (G2) waits for it until its reconcile settles it. S6.28 L1:
+                    // so does every other member of a group, each until its own reconcile
                     a.undetermined(*id.as_bytes());
+                    for m in markers.iter().skip(1) {
+                        a.undetermined(*m.key().commit().as_bytes());
+                    }
                 }
                 if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
                     // a definite non-commit (since D37 cut 3 also an unlocked insert refused by TiKV's constraint check

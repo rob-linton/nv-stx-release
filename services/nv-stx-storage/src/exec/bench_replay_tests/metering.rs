@@ -26,6 +26,10 @@ use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioni
 use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion};
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::versioning::{
+    DeleteDisposition, PublicVersion, PublishDisposition, Supersede, UNVERSIONED_PUBLISH,
+    VersionPolicy,
+};
 use nv_stx_types::id::{CommitId, InternalGenerationId};
 
 use super::*;
@@ -175,6 +179,43 @@ fn ct_bil_06_a_two_sync_put_is_metered_once_when_on_and_never_when_off() {
     }
 }
 
+/// The S3 versioning rows as a test-bound version-lifecycle provider (the reference provider is in no bed build): an
+/// Enabled bucket's publication is a version of its own, a Suspended one's the key's null version, and an Unversioned
+/// one's the unversioned row.
+#[derive(Debug)]
+struct S3Rows;
+
+static S3_ROWS: S3Rows = S3Rows;
+
+impl VersionPolicy for S3Rows {
+    fn on_publish(&self, state: Versioning) -> PublishDisposition {
+        match state {
+            Versioning::Enabled => PublishDisposition {
+                version: PublicVersion::Versioned,
+                supersede: Supersede::NullOnly,
+            },
+            Versioning::Suspended => PublishDisposition {
+                version: PublicVersion::Null,
+                supersede: Supersede::NullOnly,
+            },
+            Versioning::Unversioned | Versioning::Unspecified => UNVERSIONED_PUBLISH,
+        }
+    }
+    fn on_delete(&self, state: Versioning) -> DeleteDisposition {
+        match state {
+            Versioning::Enabled => DeleteDisposition::Marker(PublicVersion::Versioned),
+            Versioning::Suspended => DeleteDisposition::Marker(PublicVersion::Null),
+            Versioning::Unversioned | Versioning::Unspecified => DeleteDisposition::RemoveCurrent,
+        }
+    }
+    fn writes_attachment(&self) -> bool {
+        false
+    }
+    fn available(&self) -> bool {
+        true
+    }
+}
+
 /// Owner ruling STOP-5 (accepted by the SEAM-05 owner). DENY: with metering on, a Suspended bucket takes no one-sync
 /// place (its PUT is never answered before its publication, so no background job is ever made for it) and its
 /// publication is refused `ERR_FEATURE_DISABLED` with no version and no evidence. PRESERVE: metering off, the same PUT
@@ -201,6 +242,9 @@ fn deny_a_suspended_bucket_is_refused_with_metering_on_and_takes_no_one_sync_pla
     );
     assert!(BenchAck::default().admit(bucket, b"k").is_some());
 
+    // a versioned record publishes only under a bound provider (none: ERR_FEATURE_NOT_INSTALLED), and the bed's build
+    // installs none, so the test binds the S3 rows itself
+    let _bound = crate::exec::versioning::bind_for_test(&S3_ROWS);
     let mem = Mem::default();
     let j = job(b"k", 1, 100);
     seed_bucket(&mem, &j, Versioning::Suspended);

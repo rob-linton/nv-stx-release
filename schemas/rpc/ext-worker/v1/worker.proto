@@ -99,6 +99,7 @@ message CommittedInput {
   uint64 size = 3;
   string content_type = 4;
   map<string, string> user_metadata = 5;
+  bytes source_handle = 6;  // S3.2 describe: this object's Source handle (HandleRef), or empty (see DescribeArgs)
 }
 
 // What an `object.pre-publish` gate sees of the exact candidate (WP-D2-02 slice 1, SEAM-16 §3.9 0x0006, W5 before
@@ -112,6 +113,7 @@ message CandidateInput {
   uint64 size = 3;
   string content_type = 4;
   map<string, string> user_metadata = 5;
+  bytes source_handle = 6;  // S3.2 describe: this candidate's Source handle (HandleRef), or empty (see DescribeArgs)
 }
 
 // What a `put.inspect` gate sees of the PUT besides its window bytes (WP-D2-03 task 3, SEAM-16 §3.9 0x0002, M1 bounded
@@ -208,16 +210,72 @@ message SessionError {
 message HostCall {
   bytes invocation_id = 1;  // equals the in-flight Invoke's InvocationContext.invocation_id
   uint32 method = 2;        // u16 range, SEAM-16 §3.12.4
-  bytes args = 3;           // the method's argument message, encoded (LogRecord for 0x000B, StateGetArgs for 0x0006,
-                            // StateCasArgs for 0x0007, EmitMetricArgs for 0x000A)
+  bytes args = 3;           // the method's argument message, encoded (ReadRangeArgs for 0x0001, DescribeArgs for
+                            // 0x0002, LogRecord for 0x000B, StateGetArgs for 0x0006, StateCasArgs for 0x0007,
+                            // EmitMetricArgs for 0x000A)
   map<string, Extension> extensions = 100;
 }
 
-// 0x19 HOST_RESULT, broker -> worker, terminal on the call's stream.
+// 0x19 HOST_RESULT, broker -> worker, terminal on the call's stream, except an OK read_range's, which DATA frames
+// follow on the same stream up to END_STREAM (S3.2).
 message HostResult {
   string status = 1;  // "" = OK; otherwise an EXT_* code name (as SessionError.status)
-  bytes value = 2;    // the method's result message, encoded; empty for log and emit_metric (StateGetValue for 0x0006,
-                      // StateCasValue for 0x0007); empty with every error status
+  bytes value = 2;    // the method's result message, encoded; empty for log and emit_metric (ReadRangeValue for
+                      // 0x0001, then DATA on the call's stream; PermittedMetadata for 0x0002, StateGetValue for
+                      // 0x0006, StateCasValue for 0x0007); empty with every error status
+  map<string, Extension> extensions = 100;
+}
+
+// Object metadata through a handle (S3.2, WP-D2-02; SEAM-16 §3.12.4 0x0002 describe, capability metadata.read, §3.14.3
+// handles). When the invocation's allowlist holds 0x0002, the broker issues one Source handle for the object an
+// object.pre-publish or object.committed hook is invoked on, in that input's source_handle; otherwise the field is
+// empty. A HandleRef is 17 opaque bytes: kind (1 = source) | slot (u32 BE) | generation (u32 BE) | session tag
+// (u64 BE). It means something only in the session that issued it and only during that invocation; it dies when the
+// invocation ends or its deadline passes. describe answers the projection of the object the handle was issued for, and
+// nothing else: the worker names objects only by handle. A handle of another session (another bucket's or namespace's
+// binding), of an earlier invocation, or forged, malformed or absent is EXT_HANDLE_INVALID with an empty value. Args
+// over 64 bytes, args that do not read or carry an unknown critical extension, or past 64 describe calls per
+// invocation: EXT_WORKER_RESOURCE_EXCEEDED.
+
+// Object bytes through a handle (S3.2, WP-D2-02; SEAM-16 §3.12.4 0x0001 read_range, capability source.read). The
+// handle is the invocation's Source handle (a HandleRef, as for describe); only a hook whose byte access is source read
+// (object.committed) keeps source.read after the hook mask, so a metadata hook's call is EXT_CAPABILITY_DENIED. The OK
+// answer is a HOST_RESULT whose value is a ReadRangeValue, then DATA frames on the call's stream, each at most
+// max_control_body, END_STREAM on the last, whose lengths sum to ReadRangeValue.len (one empty DATA when it is 0). Reads
+// are sequential: offset must equal the bytes this invocation already read of the object (random offsets need
+// source.range, not offered: EXT_CAPABILITY_DENIED). len over 1 MiB (max_data_frame), args over 64 bytes or that do not
+// read, or past 4096 read calls per invocation: EXT_WORKER_RESOURCE_EXCEEDED. Any handle but the invocation's own:
+// EXT_HANDLE_INVALID. Every refusal has an empty value and no DATA.
+
+// 0x0001 read_range's args.
+message ReadRangeArgs {
+  bytes source_handle = 1;  // a HandleRef the broker issued in this invocation
+  uint64 offset = 2;        // the bytes already read in this invocation
+  uint32 len = 3;           // at most 1 MiB
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0001 read_range's value: the bytes the DATA frames carry (at most the args' len; fewer only at the end of the
+// object) and whether they end the object.
+message ReadRangeValue {
+  uint32 len = 1;
+  bool eof = 2;
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0002 describe's args.
+message DescribeArgs {
+  bytes source_handle = 1;  // a HandleRef the broker issued in this invocation
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0002 describe's value (HostResult.value when status is ""): at most 8 KiB encoded.
+message PermittedMetadata {
+  string bucket = 1;
+  string key = 2;
+  uint64 size = 3;
+  string content_type = 4;
+  map<string, string> user_metadata = 5;
   map<string, Extension> extensions = 100;
 }
 

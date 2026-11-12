@@ -56,6 +56,7 @@ fn create_env(n: u8, claim: &ContextClaim, token: &str, grant: u64, op: u32) -> 
             document: vec![],
             release_digest: vec![],
             grant_id: vec![],
+            expected_generation: 0,
             object_lock_enabled: false,
         })),
     });
@@ -396,6 +397,7 @@ fn lock_configuration_targets_name_their_bucket_and_operation() {
         ),
     ] {
         let mut t = px::BucketTarget {
+            expected_generation: 0,
             op: wire,
             name: vec![],
             bucket: raw(BUCKET).to_vec(),

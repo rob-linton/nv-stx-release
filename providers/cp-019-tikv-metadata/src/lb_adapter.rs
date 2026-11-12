@@ -63,6 +63,10 @@ use nv_stx_types::{NamespaceScope, PolicyGuardKey, ServiceInstanceRef, ServiceRo
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_indexes.rs"]
+mod indexes;
+#[path = "lb_adapter_limits.rs"]
+mod limits;
 #[path = "lb_adapter_list.rs"]
 mod listing;
 #[path = "lb_adapter_mpl.rs"]
@@ -1136,9 +1140,10 @@ where
     /// # Errors
     /// - [`ServeMetaError::MethodUnsupported`]: not a C2 method ID (ID 5, reserved, included).
     /// - [`ServeMetaError::Failed`] with `ERR_FEATURE_DISABLED`: a C2 method outside the single-node skeleton subset
-    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `LookupLimits`, `AppendMeterCheckpoint`,
-    ///   `ReadTimeState`); refused before any read.
-    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served).
+    ///   (OD-MD-29 (a): `PageWindow`, `SubscribeInvalidations`, `AppendMeterCheckpoint`, `ReadTimeState`); refused
+    ///   before any read.
+    /// - [`ServeMetaError::Failed`] with the operation's own documented codes otherwise (0.22: `ResolveRead` is served;
+    ///   SEAM-21 slice 1: `LookupLimits` is served for a bucket scope).
     pub async fn serve_meta(
         &self,
         peer: &ServiceInstanceRef,
@@ -1180,10 +1185,14 @@ where
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),
+            method::LOOKUP_LIMITS => self
+                .lookup_limits(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
             // SEAM-03 INV-MD-34 OD-MD-29: the closed C2 set outside the skeleton subset is refused, never answered
             method::PAGE_WINDOW
             | method::SUBSCRIBE_INVALIDATIONS
-            | method::LOOKUP_LIMITS
             | method::APPEND_METER_CHECKPOINT
             | method::READ_TIME_STATE => {
                 Err(ServeMetaError::Failed(error(err::ERR_FEATURE_DISABLED)))
@@ -1898,6 +1907,32 @@ async fn read_bucket<P: PolicySnapshot>(
         },
         versioning,
     )))
+}
+
+/// The bucket of ID `id` (an ADMIN `B/` route's), read as [`read_bucket`] reads a name: its record `0x03` under the
+/// namespace's key gives the name, and the catalog read by that name must name this very ID. No record, no catalog
+/// entry (a bucket no longer `Active`) or a name that now names another bucket is `None`, the same concealed answer as
+/// an absent name (SEAM-14 INV-AUZ-18).
+async fn read_bucket_by_id<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    id: BucketId,
+) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+    // SEAM-03 INV-MD-05: an ID of another namespace is simply not under this namespace's key; the same answer as none
+    let Some(record) =
+        read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let name_key = BucketNameKey {
+        name: record.name.clone(),
+    }
+    .encode_in(scope)?;
+    let found = read_bucket(snap, scope, &record.name, name_key).await?;
+    Ok(found
+        .filter(|(b, _, _)| b.context.bucket == id)
+        .map(|(b, p, _versioning)| (b, p)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

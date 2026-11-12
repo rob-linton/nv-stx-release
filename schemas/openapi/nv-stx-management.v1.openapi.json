@@ -373,6 +373,41 @@
         "required": ["status"],
         "type": "object"
       },
+      "IndexList": {
+        "description": "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes (ADMIN B/metadata-indexes, S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
+        "properties": {
+          "indexes": {
+            "items": {
+              "properties": {
+                "definition_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                "field": { "maxLength": 64, "minLength": 1, "type": "string" },
+                "required": { "type": "boolean" },
+                "state": { "enum": ["building", "ready", "failed", "dropping"], "type": "string" },
+                "watermark": {
+                  "description": "Where the index is complete up to: every committed change up to the outbox position frontier (the last commit order per partition), as of the metadata timestamp snapshot_ts. Never null when state is ready",
+                  "properties": {
+                    "frontier": {
+                      "items": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                      "maxItems": 256,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+                  },
+                  "required": ["snapshot_ts", "frontier"],
+                  "type": ["object", "null"]
+                }
+              },
+              "required": ["field", "state", "definition_generation", "required", "watermark"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
+        "required": ["indexes"],
+        "type": "object"
+      },
       "InstallationAccepted": {
         "additionalProperties": false,
         "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
@@ -428,9 +463,10 @@
       },
       "InstallationRemoved": {
         "additionalProperties": false,
-        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. An installation that was not running, removed in one host-journal batch with its audit record; no operation (nothing in the runtime changed). prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them",
+        "description": "The 200 of DELETE /v1/system/plugin-installations/{installation_id} (S2.2 task 5d-a, code first): nv-stx-mgmt-api `installation::InstallationRemoved`. The installation removed in one host-journal batch with its audit record. prior_state is the effective state read in the removing transaction; teardown the mode asked for (default drain); state_reason release_kept_reclaim_pending: the release directory and active link are kept until a later slice reclaims them. operation (S2.2 task 5d-b-3, plan A4): present only when teardown is drain and a provider session was up from the installation's release; journalled running in the removal's batch, it ends succeeded once the provider closed its session after SHUTDOWN within the drain grace and was stopped, or failed with EXT_PROVIDER_STOP_FORCED when it was stopped without that (the removal is committed either way)",
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "operation": { "$ref": "#/components/schemas/Operation" },
           "prior_state": {
             "enum": ["activating", "active", "failed", "removed", "revoked"],
             "type": "string"
@@ -1053,14 +1089,61 @@
         "type": "object"
       },
       "ObservabilityConfigView": {
-        "description": "This node's stored export-sink configuration (nv-stx-mgmt-api observability::ObservabilityConfigView; S4.22 S1): the generation as a decimal string (\"0\" while none is stored, then from \"1\") and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2). audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7), and null for any other",
+        "description": "This node's stored export-sink configuration (nv-stx-mgmt-api observability::ObservabilityConfigView; S4.22 S1): the generation as a decimal string (\"0\" while none is stored, then from \"1\") and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2). audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7), and null for any other. provider (S4.22 S2a) is the export provider process this node hosts, instance cp-006, in the state its services-list entry nv-stx-provider@cp-006 reports (GET /v1/system/nodes/{node_id}/services): not_installed while node.toml's interim [providers] does not name it, unavailable while the agent holds no nvpv/1 session with it, running while it does",
         "properties": {
           "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "provider": {
+            "properties": {
+              "instance": { "enum": ["cp-006"], "type": "string" },
+              "state": { "enum": ["not_installed", "unavailable", "running"], "type": "string" }
+            },
+            "required": ["instance", "state"],
+            "type": "object"
+          },
           "sinks": {
             "items": {
               "properties": {
                 "audit_ack": { "enum": ["durable", "none"], "type": "string" },
                 "audit_copy": { "enum": ["unavailable", null] },
+                "export": {
+                  "description": "S4.22 S2b-2, GET only: what the export provider last reported for this sink at the stored generation (absent while it reported nothing for it). Display data: it never changes the configuration, its revision or PUT's answer",
+                  "properties": {
+                    "backlog_bytes": {
+                      "description": "S4.22 S3: this sink's batches waiting in the provider's spool (64 MiB per node, metrics only)",
+                      "pattern": "^(0|[1-9][0-9]{0,19})$",
+                      "type": "string"
+                    },
+                    "dropped": {
+                      "additionalProperties": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                      "description": "S4.22 S3: batches the full spool dropped, oldest first, per plane (only metrics is spooled)",
+                      "propertyNames": { "enum": ["logs", "metrics", "traces"] },
+                      "type": "object"
+                    },
+                    "exported_batches": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                    "failed_batches": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                    "last_success": { "format": "date-time", "type": ["string", "null"] },
+                    "next_retry": {
+                      "description": "S4.22 S3: while backing off, when the next attempt is due; null otherwise",
+                      "format": "date-time",
+                      "type": ["string", "null"]
+                    },
+                    "state": {
+                      "description": "S4.22 S3: backing_off while the last attempt failed retryably (SEAM-18 §3.29: 1 s to 5 min, jittered)",
+                      "enum": ["ok", "backing_off"],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "exported_batches",
+                    "failed_batches",
+                    "last_success",
+                    "state",
+                    "backlog_bytes",
+                    "dropped",
+                    "next_retry"
+                  ],
+                  "type": "object"
+                },
                 "kind": {
                   "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"],
                   "type": "string"
@@ -1078,7 +1161,7 @@
             "type": "array"
           }
         },
-        "required": ["generation", "sinks"],
+        "required": ["generation", "sinks", "provider"],
         "type": "object"
       },
       "Operation": {
@@ -1199,6 +1282,324 @@
         "additionalProperties": false,
         "properties": { "key_id": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" } },
         "required": ["key_id"],
+        "type": "object"
+      },
+      "RecoveryEvidence": {
+        "additionalProperties": false,
+        "description": "Each section is {available: true, value} when its source was read, else {available: false, reason}; never empty or missing, and the route answers 200 when some sources fail. No section carries key bytes, a token, a nonce, a seal or a file path.",
+        "properties": {
+          "collected_at": { "format": "date-time", "type": "string" },
+          "floors": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "available": { "enum": [true], "type": "boolean" },
+                  "value": {
+                    "additionalProperties": false,
+                    "description": "The 0x8013 IdentityFloors values (SEAM-13 §3.3); mk_fingerprint is the SEAM-13 §3.5 digest, never the key",
+                    "properties": {
+                      "cluster_id": { "type": ["string", "null"] },
+                      "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+                      "key_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+                      "mk_fingerprint": { "type": "string" },
+                      "mode": {
+                        "enum": [
+                          "production",
+                          "entering_development",
+                          "development",
+                          "disabling",
+                          "production_ineligible"
+                        ],
+                        "type": "string"
+                      },
+                      "node_id": { "type": "string" },
+                      "revocation_feed_generation": { "pattern": "^[1-9][0-9]*$", "type": ["string", "null"] },
+                      "role_admission": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "generation": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+                            "role_code": { "maximum": 65535, "minimum": 1, "type": "integer" }
+                          },
+                          "required": ["role_code", "generation"],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "trust_bundle_generation": { "pattern": "^[1-9][0-9]*$", "type": ["string", "null"] }
+                    },
+                    "required": [
+                      "node_id",
+                      "cluster_id",
+                      "key_epoch",
+                      "mk_fingerprint",
+                      "development_epoch",
+                      "mode",
+                      "trust_bundle_generation",
+                      "revocation_feed_generation",
+                      "role_admission"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": ["available", "value"],
+                "type": "object"
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "identity": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "available": { "enum": [true], "type": "boolean" },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+                      "mode": {
+                        "enum": [
+                          "production",
+                          "entering_development",
+                          "development",
+                          "disabling",
+                          "production_ineligible"
+                        ],
+                        "type": "string"
+                      },
+                      "node_id": { "type": "string" }
+                    },
+                    "required": ["node_id", "mode", "development_epoch"],
+                    "type": "object"
+                  }
+                },
+                "required": ["available", "value"],
+                "type": "object"
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "journal": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "available": { "enum": [true], "type": "boolean" },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "audit_tier": {
+                        "enum": ["normal", "warn", "mutation_floor", "recovery_floor", "unknown"],
+                        "type": "string"
+                      },
+                      "last_seq": { "pattern": "^(0|[1-9][0-9]*)$", "type": "string" },
+                      "live_records": { "pattern": "^(0|[1-9][0-9]*)$", "type": "string" },
+                      "state_share": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "budget_bytes": { "pattern": "^(0|[1-9][0-9]*)$", "type": "string" },
+                          "used_bytes": { "pattern": "^(0|[1-9][0-9]*)$", "type": "string" }
+                        },
+                        "required": ["used_bytes", "budget_bytes"],
+                        "type": ["object", "null"]
+                      },
+                      "writable": { "type": "boolean" }
+                    },
+                    "required": ["writable", "audit_tier", "last_seq", "live_records", "state_share"],
+                    "type": "object"
+                  }
+                },
+                "required": ["available", "value"],
+                "type": "object"
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "last_admission": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "available": { "enum": [true], "type": "boolean" },
+                  "value": {
+                    "additionalProperties": false,
+                    "description": "no admission record exists in this build; the members arrive with the agent's admission source",
+                    "properties": {},
+                    "type": "object"
+                  }
+                },
+                "required": ["available", "value"],
+                "type": "object"
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "node_id": { "type": "string" },
+          "pending_operations": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "available": { "enum": [true], "type": "boolean" },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "core_upgrade": {
+                        "oneOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "available": { "enum": [true], "type": "boolean" },
+                              "value": { "$ref": "#/components/schemas/RecoveryPendingOperation" }
+                            },
+                            "required": ["available", "value"],
+                            "type": "object"
+                          },
+                          { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+                        ]
+                      },
+                      "corrupt_count": { "pattern": "^(0|[1-9][0-9]*)$", "type": "string" },
+                      "corrupt_operations": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": { "corrupt": { "enum": [true], "type": "boolean" }, "id": { "type": "string" } },
+                          "required": ["id", "corrupt"],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "operations": {
+                        "items": { "$ref": "#/components/schemas/RecoveryPendingOperation" },
+                        "type": "array"
+                      }
+                    },
+                    "required": ["operations", "corrupt_operations", "corrupt_count", "core_upgrade"],
+                    "type": "object"
+                  }
+                },
+                "required": ["available", "value"],
+                "type": "object"
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "providers": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "available": { "enum": [true], "type": "boolean" },
+                  "value": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "installations": {
+                        "description": "the latest 0x8032 installation record of each hosted instance that has one, in instance order",
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "artifact_digest": { "type": "string" },
+                            "dep_code": {
+                              "description": "the registered code of a failed installation; null otherwise",
+                              "type": ["string", "null"]
+                            },
+                            "generation": { "description": "a decimal string", "type": "string" },
+                            "installation_id": { "type": "string" },
+                            "instance": { "description": "a SEAM-19 HOSTABLE_PROVIDERS instance", "type": "string" },
+                            "state": {
+                              "enum": ["activating", "active", "failed", "removed", "revoked"],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "installation_id",
+                            "instance",
+                            "artifact_digest",
+                            "generation",
+                            "state",
+                            "dep_code"
+                          ],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      },
+                      "providers": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "name": {
+                              "description": "the SEAM-19 §3.2 service name, nv-stx-provider@<instance>",
+                              "type": "string"
+                            },
+                            "release": {
+                              "description": "the artifact digest of the instance's latest installation record; null while it has none",
+                              "type": ["string", "null"]
+                            },
+                            "state": { "enum": ["running", "unavailable", "not_installed"], "type": "string" }
+                          },
+                          "required": ["name", "release", "state"],
+                          "type": "object"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": ["providers", "installations"],
+                    "type": "object"
+                  }
+                },
+                "required": ["available", "value"],
+                "type": "object"
+              },
+              { "$ref": "#/components/schemas/RecoveryEvidenceUnavailable" }
+            ]
+          },
+          "session": {
+            "additionalProperties": false,
+            "properties": {
+              "expires_at": { "format": "date-time", "type": "string" },
+              "key_id": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+              "session_id": { "type": "string" }
+            },
+            "required": ["session_id", "key_id", "expires_at"],
+            "type": "object"
+          }
+        },
+        "required": [
+          "node_id",
+          "collected_at",
+          "session",
+          "journal",
+          "identity",
+          "floors",
+          "providers",
+          "pending_operations",
+          "last_admission"
+        ],
+        "type": "object"
+      },
+      "RecoveryEvidenceUnavailable": {
+        "additionalProperties": false,
+        "description": "An evidence section whose source was not read",
+        "properties": {
+          "available": { "enum": [false], "type": "boolean" },
+          "reason": {
+            "description": "an active registered SEAM-20 code name, e.g. ERR_DEPENDENCY_UNAVAILABLE (the source cannot be read) or ERR_FEATURE_PLANNED (the agent has no source yet)",
+            "pattern": "^[A-Z][A-Z0-9_]*$",
+            "type": "string"
+          }
+        },
+        "required": ["available", "reason"],
+        "type": "object"
+      },
+      "RecoveryPendingOperation": {
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "kind": { "description": "the snake_case operation kind", "type": "string" },
+          "state": { "description": "the snake_case operation state", "type": "string" }
+        },
+        "required": ["kind", "id", "state"],
         "type": "object"
       },
       "RecoveryPolicyRequest": {
@@ -2327,6 +2728,58 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes": {
+      "get": {
+        "operationId": "namespaces.buckets.metadata_indexes.list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": true,
+            "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/IndexList" } }
+            },
+            "description": "The bucket's indexes"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable is 503",
+        "x-nv-stx-action": "mgmt:namespaces.buckets.metadata_indexes.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B09",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "bucket_id",
+          "required": true,
+          "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/openapi.json": {
       "get": {
         "operationId": "discovery.openapi.get",
@@ -3243,7 +3696,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
+        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. provider is the export provider process, instance cp-006, in the state its /services entry nv-stx-provider@cp-006 reports (not_installed, unavailable or running; S4.22 S2a). With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
         "x-nv-stx-action": "mgmt:system.observability.config.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
@@ -3442,7 +3895,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Remove an installation that is not running (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). Removable: a failed installation, or one whose desired state is disabled with no provider session from its release; anything else (active and enabled, activating or pending, waiting for its dependencies, revoked, a live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record and ext.installation.removed (action 76), before the answer. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "summary": "Remove an installation, draining a running provider first (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). A key this principal used on another operation of the installation (its revoke included) is ERR_IDEMPOTENCY_KEY_REUSED with nothing journalled. Removable: an active installation (desired enabled or disabled), or a failed or revoked one with no provider session from its release; anything else (activating or pending, a failed or revoked installation's live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record, for teardown=drain with a provider session up from the release its plugin_installation operation (running), and ext.installation.removed (action 76), before the answer. S2.2 task 5d-b-3 (plan A4): a running provider is then drained (SHUTDOWN, up to the drain grace) and stopped; the operation ends succeeded, or failed EXT_PROVIDER_STOP_FORCED when the provider was stopped without closing its session in time; teardown=cancel stops it at once with no operation. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
         "x-nv-stx-action": "mgmt:system.plugin_installations.delete",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,

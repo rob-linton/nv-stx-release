@@ -57,6 +57,9 @@
 //! - S26 (D37 cut 5b, the first lock at the start timestamp): a publication whose first lock meets a head written after
 //!   its start timestamp locks the newer head (revision 1, after the lock batch's retry), never the stale view, and
 //!   commits at revision 2. S17-S19 count one timestamp fewer per publication.
+//! - S35 (the 7 November 2026 distinct-key PUT 503): 32 publications of distinct keys in one bucket, in the kernel's
+//!   order, all emitting into one outbox partition (one shared head, locked last), each run once with no whole-
+//!   transaction retry: all 32 commit and resolve, at 32 consecutive orders (a lost head lock is taken again in place).
 //! - S33 (S4.2 (h) review M1 option (b); bed + test-doubles builds): storage's start-time rewrite of switched-off index
 //!   definitions moves 300 `Ready` rows back to `Building` across three transactions (ALLOW), rewrites nothing on a
 //!   second call, refuses a foreign-stamped row with nothing rewritten (DENY), and never answers `Ok` for a partial
@@ -1746,6 +1749,107 @@ async fn committed_marker(
     }
 }
 
+/// S35 (the 7 November 2026 PUT 503, "commit conflicted after bounded retries" on distinct keys): 32 publications of
+/// distinct keys in one bucket race in the kernel's order (`Guard::NoWriterLock`, one `lock_ahead` of head and
+/// version, then the T1 audit event through `emit_all`), every one into the same outbox partition, so all 32 lock one
+/// shared partition head last (the worst case of SHA-256(bucket ‖ key) mod P). Each runs ONCE, with no whole-
+/// transaction retry, as a PUT's first attempt. ALLOW: all 32 commit and resolve, and the partition holds 32 events
+/// at consecutive orders: a waiter that loses the head to a committed writer takes its lock again in place
+/// (PessimisticRetry, `LOCK_RETRIES`) instead of failing the transaction as `MD_CONFLICT`. DENY: none is lost, and no
+/// two share an order.
+async fn s35_distinct_keys_share_one_outbox_head(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{OutboxEventDraft, OutboxPartitionHeadKey};
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_metadata::records::outbox::OutboxPartitionHead;
+    const N: u8 = 32;
+    const P: u16 = 211;
+    let one = |i: u8| async move {
+        let k = format!("s35-obj-{i}");
+        let (g, commit) = (generation(0x40 + i)?, run_bytes(0x40 + i)?);
+        let mut t = auth
+            .begin(s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("{k} begin: {:?}", e.code()))?;
+        let staged = async {
+            t.guard(Guard::NoWriterLock {
+                bucket,
+                key: key(&k).map_err(|_| md_malformed())?,
+            })
+            .await?;
+            let hk = ObjectHeadKey {
+                bucket,
+                key: key(&k).map_err(|_| md_malformed())?,
+            };
+            let vk = ObjectVersionKey {
+                bucket,
+                key: key(&k).map_err(|_| md_malformed())?,
+                generation: g,
+            };
+            t.lock_ahead(&[&hk, &vk]).await?;
+            t.put_if_revision(&vk, &version(&g, 1, &commit), None)?;
+            t.put_if_revision(&hk, &head(&g, 1, 1, &commit), None)?;
+            let ev = OutboxEventDraft {
+                event_id: nv_stx_types::id::OutboxEventId::from_bytes(commit)
+                    .map_err(|_| md_malformed())?,
+                class: EventClass::AuditRequired,
+                partition: P,
+                time_ns: 1,
+                commit_id: None,
+                policy_generation: 4,
+                trace_id: None,
+                data: vec![i; 8],
+            };
+            t.emit_all(vec![ev]).await
+        }
+        .await;
+        if let Err(e) = staged {
+            let _ = t.rollback().await;
+            return Err(format!("{k} stage: {:?}", e.code()));
+        }
+        t.commit(Some(marker_s(&commit, bucket, &k, &g)?))
+            .await
+            .map(|_| g)
+            .map_err(|e| format!("{k} commit: {:?}", e.code()))
+    };
+    let got = join_all((0..N).map(one).collect()).await;
+    let failed: Vec<&String> = got.iter().filter_map(|r| r.as_ref().err()).collect();
+    if !failed.is_empty() {
+        return Err(format!(
+            "{} of {N} distinct-key publications lost: {failed:?}",
+            failed.len()
+        ));
+    }
+    for (i, g) in got.iter().flatten().enumerate() {
+        let k = format!("s35-obj-{i}");
+        match resolve(auth, s, bucket, &k).await? {
+            Ok(r) if &r == g.as_bytes() => {}
+            other => return Err(format!("{k} resolved as {other:?}")),
+        }
+    }
+    // the shared head took one consecutive order per publication: 32 events, orders 1..=32, no gap and no repeat
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("head begin: {:?}", e.code()))?;
+    let h: Result<Option<Versioned<OutboxPartitionHead>>, MdError> =
+        t.get(&OutboxPartitionHeadKey { partition: P }).await;
+    let _ = t.rollback().await;
+    let next = h
+        .map_err(|e| format!("head read: {:?}", e.code()))?
+        .map(|h| h.record.next_order);
+    if next != Some(u64::from(N) + 1) {
+        return Err(format!(
+            "partition {P} head next_order {next:?}, not {}",
+            u64::from(N) + 1
+        ));
+    }
+    Ok(())
+}
+
 /// S26 (D37 cut 5b, the first lock at the start timestamp, vendored patch 0005): a publication whose first lock request
 /// meets a write committed to its head after its start timestamp never locks the stale view. TiKV refuses that lock
 /// (a PessimisticRetry write conflict) and CP-019's lock batch takes it again under a fresh timestamp, so the head read
@@ -2861,6 +2965,10 @@ pub(crate) async fn run(
         s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
     ));
     out.push((
+        "s35_distinct_keys_share_one_outbox_head",
+        s35_distinct_keys_share_one_outbox_head(auth, &a, bucket).await,
+    ));
+    out.push((
         "s29_grouped_publication",
         s29_grouped_publication(auth, raw, &a, bucket).await,
     ));
@@ -2920,6 +3028,8 @@ pub(crate) async fn run(
         "s23_fenced_read_with_locks",
         s23_fenced_read_with_locks(auth, raw).await,
     ));
+    // S40 (TrustedTime T2b-3): before S24 moves the GC safe point, since it reads one snapshot at an earlier timestamp
+    out.push(("s40_time_state", s40_time_state(raw).await));
     // S27 after S18's split (head and version families in two regions, so a publication is not one-phase); its crash
     // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
     #[cfg(feature = "test-doubles")]
@@ -2958,6 +3068,141 @@ pub(crate) async fn run(
         s30_metadata_layout_refusals(auth, raw).await,
     ));
     out
+}
+
+/// S40 (TrustedTime T2b-3; owed by #1897's review M1 and nv-stx's SEAM-03 ruling (b)): CP-019's time state on real
+/// TiKV, through an authority whose time writer is node `0x40…`.
+/// - One snapshot: `read_time_state` answers TimePolicy and TimeFrontier from one timestamp. A raw snapshot at the
+///   answer's `read_ts` holds exactly the bytes it answered, and a later CAS is not in it.
+/// - A lost race: two CASes from the same expected bytes run at once. Exactly one is `Applied`; the other loses, as
+///   `Conflict` or as the optimistic commit's `MD_CONFLICT`. The store holds the winner at revision 2.
+/// - A stale expected value (the bytes before the race) is a `Conflict` naming the winner, and nothing is written.
+///
+/// The TimePolicy is seeded raw (CP-019 has no writer for it); both keys are deleted at the end.
+async fn s40_time_state(raw: &TransactionClient) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::time_state::FrontierCas;
+    use nv_stx_metadata::records::time_state::{
+        TimeFrontier, TimePolicy, TimePolicySource, TimeSourceKind, decode_time_record,
+        encode_time_record, time_frontier_key, time_policy_key,
+    };
+    use tikv_client::TimestampExt;
+    let fail = |e: nv_stx_metadata::MdCodecError| e.to_string();
+    let code = |e: MdError| e.code().to_string();
+    let node = nv_stx_types::id::NodeId::from_bytes([0x40; 16]).map_err(|e| e.to_string())?;
+    let auth = TikvAuthority::new(raw.clone()).with_time_writer(&node);
+    let (pk, fk) = (
+        time_policy_key().map_err(fail)?,
+        time_frontier_key().map_err(fail)?,
+    );
+    let src = |id: &str| TimePolicySource {
+        id: id.to_owned(),
+        kind: TimeSourceKind::Nts as i32,
+        endpoint_ref: format!("{id}.example:4460"),
+        trust_anchor_ref: "file:/etc/ssl/certs/ca-certificates.crt".to_owned(),
+    };
+    let policy = TimePolicy::with_defaults(vec![src("a"), src("b")]);
+    let f1 = TimeFrontier {
+        hwm_lower_ms: 1_794_268_800_000,
+        certified_by: node.as_bytes().to_vec(),
+        generation: 1,
+        test_clock: false,
+    };
+    let opts = || TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn);
+    let mut t = raw
+        .begin_with_options(opts())
+        .await
+        .map_err(|e| e.to_string())?;
+    t.put(
+        pk.clone(),
+        encode_time_record(&pk, &policy, 1).map_err(fail)?,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    t.commit().await.map_err(|e| e.to_string())?;
+    match auth.cas_time_frontier(None, &f1).await.map_err(code)? {
+        FrontierCas::Applied => {}
+        o => return Err(format!("first frontier write: {o:?}")),
+    }
+    let r1 = auth.read_time_state().await.map_err(code)?;
+    if r1.policy.as_ref() != Some(&(policy.clone(), 1))
+        || r1.frontier.as_ref() != Some(&(f1.clone(), 1))
+    {
+        return Err(format!("first read: {r1:?}"));
+    }
+    let raw1 = r1
+        .frontier_raw
+        .clone()
+        .ok_or("first read: no frontier bytes")?;
+
+    // the race: both from raw1, generation 2, different values
+    let next = |ms: i64| TimeFrontier {
+        hwm_lower_ms: f1.hwm_lower_ms + ms,
+        generation: 2,
+        ..f1.clone()
+    };
+    let (fa, fb) = (next(32_000), next(33_000));
+    let (a, b) = tokio::join!(
+        auth.cas_time_frontier(Some(&raw1), &fa),
+        auth.cas_time_frontier(Some(&raw1), &fb)
+    );
+    let won = |r: &Result<FrontierCas, MdError>| matches!(r, Ok(FrontierCas::Applied));
+    let lost = |r: &Result<FrontierCas, MdError>| match r {
+        Ok(FrontierCas::Conflict { .. }) => true,
+        Err(e) => e.code() == md::MD_CONFLICT,
+        _ => false,
+    };
+    let winner = if won(&a) && lost(&b) {
+        &fa
+    } else if won(&b) && lost(&a) {
+        &fb
+    } else {
+        return Err(format!(
+            "race: exactly one must win, the other lose: {a:?} / {b:?}"
+        ));
+    };
+    let r2 = auth.read_time_state().await.map_err(code)?;
+    if r2.frontier.as_ref() != Some(&(winner.clone(), 2)) {
+        return Err(format!("after the race: {:?}", r2.frontier));
+    }
+
+    // a stale expected: the pre-race bytes
+    let f3 = TimeFrontier {
+        hwm_lower_ms: winner.hwm_lower_ms + 1,
+        generation: 3,
+        ..f1.clone()
+    };
+    match auth
+        .cas_time_frontier(Some(&raw1), &f3)
+        .await
+        .map_err(code)?
+    {
+        FrontierCas::Conflict { current: Some(c) } if &c == winner => {}
+        o => return Err(format!("stale expected: {o:?}")),
+    }
+
+    // one snapshot: at r1's timestamp both keys hold exactly what r1 answered
+    let mut snap = raw.snapshot(
+        tikv_client::Timestamp::from_version(r1.read_ts),
+        TransactionOptions::new_optimistic().read_only(),
+    );
+    let at_f = snap.get(fk.clone()).await.map_err(|e| e.to_string())?;
+    let at_p = snap.get(pk.clone()).await.map_err(|e| e.to_string())?;
+    if at_f.as_deref() != Some(raw1.as_slice()) {
+        return Err("the snapshot at read_ts does not hold the frontier bytes answered".to_owned());
+    }
+    let p = at_p.ok_or("the snapshot at read_ts has no policy")?;
+    if decode_time_record::<TimePolicy>(&pk, &p).map_err(fail)? != (policy, 1) {
+        return Err("the snapshot at read_ts holds another policy".to_owned());
+    }
+
+    let mut t = raw
+        .begin_with_options(opts())
+        .await
+        .map_err(|e| e.to_string())?;
+    t.delete(pk).await.map_err(|e| e.to_string())?;
+    t.delete(fk).await.map_err(|e| e.to_string())?;
+    t.commit().await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The namespace-domain class of a key: `ns.fam=0xNN` (the family byte after the 34-byte header) for scope(1, 2)'s
@@ -6643,6 +6888,7 @@ async fn s34_ask(
     match broker::decode_answer(&answer).map_err(|e| format!("answer: {e:?}"))? {
         BrokerAnswer::Page(p) => Ok(Ok(p)),
         BrokerAnswer::Refused(c) => Ok(Err(c)),
+        BrokerAnswer::Indexes(_) => Err("answer: an index list answering a search".to_owned()),
     }
 }
 

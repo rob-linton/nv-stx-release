@@ -28,6 +28,7 @@ use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, io, md};
 use nv_stx_format::object_meta::ObjectMetaV1;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_metadata::authority::OutboxEventDraft;
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
@@ -205,6 +206,15 @@ pub(crate) trait ReplayPort {
     fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// SEAM-21 slice 2 R6: the quota decision `job`'s replayed publication carries (`AdmittedLocal` on a limited
+    /// bucket, `None` otherwise). A port without a metadata store limits nothing.
+    ///
+    /// # Errors
+    /// A failed read of the bucket's limit (the start fails closed and the next one retries).
+    fn quota(&self, _job: &Job) -> Result<Option<QuotaCommit>, NvStxError> {
+        Ok(None)
+    }
+
     /// S6.25 (XO, 9 Nov 2026): the replay minted `ctx` for a carrier of `bucket`/`key` in this namespace. Its
     /// `object.committed` event (or another of the namespace's) may never have been delivered before the crash, and
     /// the feeds learn a namespace only from a commit handed to them. The port hands it to its feeds
@@ -523,6 +533,22 @@ pub(crate) struct Replayed {
     pub(crate) quarantined: u64,
     /// E3: published v1 metas (written before E3, no audit IDs), whose T1 event got a fresh ID.
     pub(crate) v1_audit_ids_reminted: u64,
+}
+
+/// S6.27: the segments a start replay holds for carriers it did not publish: each carrier's own segment and the segment
+/// of every record its `records` list names. With more than one pool a carrier's data records sit in segments on other
+/// pools, and the reclaimer's hold is keyed by segment ID alone, so naming them all keeps an answered PUT's bytes from
+/// the orphan sweep until a later start publishes it (review H1 of lane nv-stx on cd3564762).
+pub(crate) fn carrier_segments(
+    metas: &[(ObjectMetaV1, DurabilityReceipt)],
+) -> std::collections::HashSet<[u8; 16]> {
+    metas
+        .iter()
+        .flat_map(|(m, r)| {
+            core::iter::once(r.locator.segment_id)
+                .chain(m.records.iter().map(|x| x.locator.segment_id))
+        })
+        .collect()
 }
 
 /// S6.20 E5 (XO, review M2 raised to HIGH): whether the segments a start's replay read may join the replay floor.
@@ -1126,6 +1152,10 @@ fn replay_one(
                 // S6.23 A2: a carrier's stamp may predate A2 (lifted), so its head is pre-TSO (fail-closed)
                 tso_ordered: false,
                 placement_generation: m.placement_generation,
+                // SEAM-21 INV-ADM-09: (R6) set below, before a publication, from the bucket's limit
+                // (`ReplayPort::quota`)
+                quota: None,
+                hold: None,
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
@@ -1153,6 +1183,12 @@ fn replay_one(
                 }
                 // a failure here leaves the marker absent: the start fails closed and the next one retries
                 MarkerState::Absent => {
+                    // SEAM-21 INV-ADM-09: (R6) the answered PUT was admitted in process; its replay commits it as
+                    // AdmittedLocal on a limited bucket (never refused), so its bytes count once
+                    let job = Job {
+                        quota: port.quota(&job).map_err(|e| step_failed("quota", e))?,
+                        ..job
+                    };
                     port.publish(&job).map_err(|e| {
                         let e = step_failed("publish", e);
                         // the generation already names a committed version of this key: proven for this record
@@ -1284,6 +1320,15 @@ impl ReplayPort for MdReplay {
 
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
         super::bench_ack::publish_settled(&self.publisher, &self.rt, job)
+    }
+
+    fn quota(&self, job: &Job) -> Result<Option<QuotaCommit>, NvStxError> {
+        self.rt
+            .block_on(nv_stx_object_io::pipeline::quota::admitted_local(
+                self.meta.authority(),
+                &job.ctx,
+                job.put.bucket,
+            ))
     }
 
     fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {

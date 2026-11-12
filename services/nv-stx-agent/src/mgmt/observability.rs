@@ -17,12 +17,15 @@
 //!
 //! S4.22 S1 adds the stored configuration (`super::observability_store`): `GET /v1/system/observability/config`
 //! ([`get_route`]) and `PUT` ([`update_route`]), whose body is checked by the same [`check`].
+//!
+//! S4.22 S2a: both answers carry `provider`, the CP-006 process's state from its own supervisor ([`provider_view`]),
+//! the same word its `/services` entry reports.
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{err, tel};
 use nv_stx_mgmt_api::observability::{
-    AuditCopy, CREDENTIAL_REF, MAX_BODY_BYTES, MAX_CONFIG_BYTES, SINKS_SCHEMA, SinkValidationView,
-    SinksValidationView,
+    AuditCopy, CREDENTIAL_REF, MAX_BODY_BYTES, MAX_CONFIG_BYTES, PROVIDER_INSTANCE, ProviderView,
+    SINKS_SCHEMA, SinkValidationView, SinksValidationView,
 };
 use nv_stx_telemetry::audit::proto::ScopeKind;
 use nv_stx_telemetry::export::sink::{
@@ -190,6 +193,16 @@ pub(crate) fn refused(route: &'static str, r: DocRefusal) -> Answer {
     })
 }
 
+/// The export provider's member of the view (S4.22 S2a): instance `cp-006` in the state of its own supervisor, the
+/// status the services list reads for `nv-stx-provider@cp-006` (`not_installed` when node.toml does not host it).
+pub(crate) fn provider_view(host: &ClaimHost) -> ProviderView {
+    // SEAM-17 INV-MGT-06: the provider's state is reported, never assumed: one source with its /services entry
+    ProviderView {
+        instance: PROVIDER_INSTANCE.to_owned(),
+        state: host.cp006.get().as_str().to_owned(),
+    }
+}
+
 /// `GET /v1/system/observability/config` (`system.observability.config.get`, S4.22 S1): node.admin, no query, then
 /// the stored configuration's view under its entity tag (generation `"0"` and no sinks when none is stored).
 pub(crate) fn get_route(target: &str, session: &VerifiedSession, host: &ClaimHost) -> Answer {
@@ -204,7 +217,9 @@ pub(crate) fn get_route(target: &str, session: &VerifiedSession, host: &ClaimHos
     let Some(store) = host.observability.as_deref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let (view, tag) = store.view();
+    // S4.22 S2b-2: the export provider's last report is display data; it never changes the entity tag
+    let report = host.cp006_export.get();
+    let (view, tag) = store.view(provider_view(host), report.as_ref());
     match serde_json::to_vec(&view) {
         Ok(b) => Answer::Tagged(200, b, tag),
         Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
@@ -249,6 +264,7 @@ pub(crate) async fn update_route<S: AsyncRead + Unpin>(
             if_match.as_deref(),
             &body,
             request,
+            provider_view(host),
         ),
         // SEAM-17 INV-MGT-34: no store, nothing can be made durable
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),

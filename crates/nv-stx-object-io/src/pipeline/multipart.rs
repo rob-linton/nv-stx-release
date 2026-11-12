@@ -72,7 +72,7 @@ use nv_stx_format::manifest::{
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MarkerPut, MetadataAuthority,
     MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions, Versioned,
+    OutboxEventDraft, PolicyStripeKey, ScopePurpose, StripeScope, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::multipart::{
     MAX_UPLOAD_COMPLETIONS, MultipartPart, MultipartUpload, UploadCompletion, UploadHold,
@@ -86,7 +86,7 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::records::record_directory::ManifestPageBody;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
-    BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+    AuditEventId, BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 
@@ -715,6 +715,87 @@ pub struct ListedPart<'a> {
     pub checksum: &'a [u8],
 }
 
+/// (S6.25; SEAM-05 E11, SEAM-18 T1) The kernel-minted IDs of a Complete's T1 `io.object.published` record: the audit
+/// event's (SEAM-02 0x00A3) and its `audit.required` outbox event's (SEAM-02 0x0022). Object-io mints nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompleteAudit {
+    pub audit_event_id: AuditEventId,
+    pub outbox_event_id: OutboxEventId,
+}
+
+/// (S6.25) What a Complete that published a version commits to its outbox ([`complete_events`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CompleteEvents<'a> {
+    pub ctx: &'a RequestContext,
+    pub bucket: BucketId,
+    pub key: &'a ObjectKey,
+    pub generation: InternalGenerationId,
+    pub commit_id: CommitId,
+    /// The publication's stamp (`committed_at_ns`, or an ordered Complete's `T_c`).
+    pub at_ns: i64,
+    pub version_seq: u64,
+    pub length: u64,
+    /// The version the Complete took out of the head (an unversioned overwrite), handed to CP-017.
+    pub superseded: Option<InternalGenerationId>,
+    pub handoff_event_id: OutboxEventId,
+    pub committed_event_id: Option<OutboxEventId>,
+    pub audit: CompleteAudit,
+}
+
+/// (S6.25) The outbox events of a Complete that published a version, in commit order: the superseded version's
+/// `gc.handoff`, the version's `object.committed` (with a consumer), and last its T1 `io.object.published` record
+/// (`audit.required`), all in the object's partition. The record is what lets the namespace's T1 reserve drain: the
+/// audit sealer seals, and so acks through the last order its read covered, only a partition read that holds an
+/// `audit.required` event, so a Complete with no record left its events counted (nv-stx2's finding (2) on #1946). One record per committed version, never per part; a Superseded
+/// or Repeated ordered Complete, an aborted or a refused one publishes no version and writes none (SEAM-18 owner's
+/// conditions, 11 November 2026).
+///
+/// # Errors
+/// `ERR_INTERNAL` when an event does not encode (a wiring fault), so no version is published without its record.
+pub fn complete_events(e: &CompleteEvents<'_>) -> Result<Vec<OutboxEventDraft>, NvStxError> {
+    let mut events = Vec::with_capacity(3);
+    if let Some(generation) = e.superseded {
+        let h = Handoff::Superseded {
+            bucket: e.bucket,
+            key: e.key.clone(),
+            generation,
+        };
+        events.push(
+            gc_handoff::draft(e.ctx, e.handoff_event_id, e.commit_id, e.at_ns, &h)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        );
+    }
+    // WP-D1-07 task 5 (SEAM-05 §3.28): the assembled version's object.committed event, only when a consumer exists
+    if let Some(event_id) = e.committed_event_id {
+        let c = super::committed_event::Committed {
+            bucket: e.bucket,
+            key: e.key.clone(),
+            generation: e.generation,
+            commit_id: e.commit_id,
+            version_seq: e.version_seq,
+            length: e.length,
+        };
+        events.push(
+            // a Complete is never the derived path (the origin marker is WP-D2-05's, set from a job)
+            super::committed_event::draft(e.ctx, event_id, e.at_ns, &c, false)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        );
+    }
+    // SEAM-18 INV-TEL-02: the version's T1 record commits with it (SEAM-05 E11); a refused event fails the Complete
+    let published = super::published_audit::Published {
+        ctx: e.ctx,
+        bucket: e.bucket,
+        key: e.key,
+        generation: e.generation,
+        commit_id: e.commit_id,
+        audit_event_id: e.audit.audit_event_id,
+        outbox_event_id: e.audit.outbox_event_id,
+        at_ns: e.at_ns,
+    };
+    events.push(super::published_audit::draft_of(&published, e.version_seq)?);
+    Ok(events)
+}
+
 /// One CompleteMultipartUpload.
 #[derive(Clone, Copy, Debug)]
 pub struct CompleteRequest<'a> {
@@ -744,6 +825,8 @@ pub struct CompleteRequest<'a> {
     /// (WP-D1-07 task 5) The ID of the `object.committed` outbox event the Complete commits with
     /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no consumer).
     pub committed_event_id: Option<OutboxEventId>,
+    /// (S6.25) The IDs of the T1 `io.object.published` record a published Complete commits with ([`complete_events`]).
+    pub audit: CompleteAudit,
     /// (WP-D2-02) The metadata the assembled version stores: `None` stores none (the upload keeps no requested headers
     /// yet); `Some` is a pre-publish gate's accepted, rechecked result.
     pub metadata: Option<&'a PutMetadata>,
@@ -1302,6 +1385,15 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        // SEAM-21 INV-ADM-02: (owner ruling R7, F8) on a limited bucket the assembled length, net of the version it
+        // replaces (the bucket is unversioned, checked above), is charged here, W1 and E8 in this one transaction; a
+        // Complete that does not fit is ADM_QUOTA_EXCEEDED and nothing commits, so multipart never bypasses the limit
+        super::quota::charge_in(
+            txn,
+            req.bucket,
+            super::quota::net_delta(a.total, true, current.as_ref()),
+        )
+        .await?;
         let no_metadata = PutMetadata::default();
         let facts = VersionFacts {
             ctx,
@@ -1396,43 +1488,23 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 .and_then(|h| generation_of(&h.record.null_version)),
             Supersede::Nothing => None,
         };
-        let mut events = Vec::new();
-        if let Some(generation) = superseded {
-            let h = Handoff::Superseded {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation,
-            };
-            events.push(
-                gc_handoff::draft(
-                    ctx,
-                    req.handoff_event_id,
-                    req.commit_id,
-                    req.committed_at_ns,
-                    &h,
-                )
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        // WP-D1-07 task 5 (SEAM-05 §3.28): the assembled version's object.committed event commits with it, as a PUT
-        // publication's does, in the same emit (the object's partition: one head read), only when a consumer exists
-        if let Some(event_id) = req.committed_event_id {
-            let c = super::committed_event::Committed {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation: req.generation,
-                commit_id: req.commit_id,
-                version_seq: set.version.version_seq,
-                length: a.total,
-            };
-            events.push(
-                super::committed_event::draft(ctx, event_id, req.committed_at_ns, &c, false)
-                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        if !events.is_empty() {
-            txn.emit_all(events).await?;
-        }
+        // S6.25: its gc.handoff, its object.committed and its T1 record, in one emit (the object's partition:
+        // one head read, locked last, SEAM-03 §3.12, OD-MD-06)
+        let events = complete_events(&CompleteEvents {
+            ctx,
+            bucket: req.bucket,
+            key: req.key,
+            generation: req.generation,
+            commit_id: req.commit_id,
+            at_ns: req.committed_at_ns,
+            version_seq: set.version.version_seq,
+            length: a.total,
+            superseded,
+            handoff_event_id: req.handoff_event_id,
+            committed_event_id: req.committed_event_id,
+            audit: req.audit,
+        })?;
+        txn.emit_all(events).await?;
         // S4.6 slice 2b: an Enabled or Suspended bucket's answer names the version (an unversioned one's none)
         let public =
             (b.record.versioning != Versioning::Unversioned as i32).then_some(disposition.version);
@@ -1645,6 +1717,9 @@ pub struct OrderedComplete<'a> {
     pub etag: &'a [u8],
     pub handoff_event_id: OutboxEventId,
     pub committed_event_id: Option<OutboxEventId>,
+    /// (S6.25) The IDs of the T1 `io.object.published` record a published Complete commits with ([`complete_events`]):
+    /// a one-sync Complete's are the ones its carrier's audit ref names.
+    pub audit: CompleteAudit,
 }
 
 /// q87 MP2: what an ordered Complete's publication did (each commits its marker).
@@ -1872,36 +1947,23 @@ pub async fn complete_upload_ordered<Md: MetadataAuthority>(
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
             .filter(|g| *g != req.generation);
         txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
-        let mut events = Vec::new();
-        if let Some(generation) = superseded {
-            let h = Handoff::Superseded {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation,
-            };
-            events.push(
-                gc_handoff::draft(ctx, req.handoff_event_id, req.commit_id, req.order_ns, &h)
-                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        if let Some(event_id) = req.committed_event_id {
-            let c = super::committed_event::Committed {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                generation: req.generation,
-                commit_id: req.commit_id,
-                version_seq: set.version.version_seq,
-                length: req.logical_length,
-            };
-            events.push(
-                // a Complete is never the derived path (the origin marker is WP-D2-05's, set from a job)
-                super::committed_event::draft(ctx, event_id, req.order_ns, &c, false)
-                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            );
-        }
-        if !events.is_empty() {
-            txn.emit_all(events).await?;
-        }
+        // S6.25: as `complete_upload`'s, the T1 record last; only a Published Complete writes one (Superseded and
+        // Repeated returned above with no version)
+        let events = complete_events(&CompleteEvents {
+            ctx,
+            bucket: req.bucket,
+            key: req.key,
+            generation: req.generation,
+            commit_id: req.commit_id,
+            at_ns: req.order_ns,
+            version_seq: set.version.version_seq,
+            length: req.logical_length,
+            superseded,
+            handoff_event_id: req.handoff_event_id,
+            committed_event_id: req.committed_event_id,
+            audit: req.audit,
+        })?;
+        txn.emit_all(events).await?;
         out = (CompleteFate::Published, overrode);
         Ok(())
     })

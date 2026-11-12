@@ -14,7 +14,8 @@ fn digits(b: &[u8]) -> Option<i64> {
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant's `days_from_civil`), for years 1970..=9999.
-fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
+/// (S4.6 Object Lock slice 2: `retention::parse_retain_until` reads a RetainUntilDate with it too.)
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> Option<i64> {
     let (y, m) = if m <= 2 {
         (y.checked_sub(1)?, m.checked_add(9)?)
     } else {

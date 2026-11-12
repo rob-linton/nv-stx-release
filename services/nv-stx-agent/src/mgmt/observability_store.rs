@@ -22,9 +22,12 @@ use std::time::Instant;
 use nv_stx_config::observability_record::{self as rec, ObservabilityRecord, RecordError};
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_journal::frame::Frame;
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_mgmt_api::observability::{
-    AuditCopy, ObservabilityConfigView, SinkConfigView, UPDATE_OPERATION,
+    AuditCopy, EXPORT_STATE_BACKING_OFF, EXPORT_STATE_OK, ObservabilityConfigView, ProviderView,
+    SinkConfigView, SinkExportView, UPDATE_OPERATION,
 };
+use nv_stx_telemetry::export::channel::{self as export_channel, SinkStatus};
 use nv_stx_telemetry::export::sink::{Plane, SinkSet};
 use nv_stx_types::id::{PrincipalId, RequestId};
 
@@ -110,31 +113,119 @@ fn fold_frames<'a>(
     Ok(last)
 }
 
-/// The view of `stored` (generation `"0"` and no sinks when `None`). Never an endpoint (class S3, SEAM-18 §3.2).
-pub(crate) fn view_of(stored: Option<&Stored>) -> ObservabilityConfigView {
-    let Some(s) = stored else {
-        return ObservabilityConfigView {
-            generation: "0".to_owned(),
-            sinks: Vec::new(),
-        };
-    };
+/// The view of `stored` (generation `"0"` and no sinks when `None`), with `provider` (S4.22 S2a: the CP-006 process's
+/// state, read by the route from its supervisor). Never an endpoint (class S3, SEAM-18 §3.2), and never an export
+/// report: this is the view a `PUT` answers and replays.
+pub(crate) fn view_of(stored: Option<&Stored>, provider: ProviderView) -> ObservabilityConfigView {
+    view_with_export(stored, provider, None)
+}
+
+/// [`view_of`], with each sink's `export` member from `report` (S4.22 S2b-2) when the report is for the stored
+/// generation. `GET` only.
+fn view_with_export(
+    stored: Option<&Stored>,
+    provider: ProviderView,
+    report: Option<&ExportReport>,
+) -> ObservabilityConfigView {
+    let (generation, mut sinks) = stored_view(stored);
+    // SEAM-18 INV-TEL-36: a report for another generation describes another configuration, so it is not shown
+    if let (Some(s), Some(r)) = (stored, report)
+        && r.generation == s.generation
+    {
+        for v in &mut sinks {
+            v.export = r.sinks.iter().find(|x| x.name == v.name).map(export_view);
+        }
+    }
     ObservabilityConfigView {
-        generation: s.generation.to_string(),
-        sinks: s
-            .set
-            .views()
-            .map(|v| SinkConfigView {
-                name: v.name().to_owned(),
-                kind: v.kind().as_str().to_owned(),
-                planes: v.planes().iter().map(|p| p.as_str().to_owned()).collect(),
-                audit_ack: v.audit_ack().as_str().to_owned(),
-                // SEAM-18 INV-TEL-06: acceptance is not qualification evidence (ruling S8)
-                audit_copy: v
-                    .planes()
-                    .contains(Plane::Audit)
-                    .then_some(AuditCopy::Unavailable),
-            })
-            .collect(),
+        generation,
+        sinks,
+        provider,
+    }
+}
+
+/// One sink's `export` member from the provider's status (S4.22 S2b-2, S3): counts as decimal strings, times as
+/// RFC 3339 (`null` when 0), and a `state` other than `backing_off` shown as `ok` (an empty state is an older provider's).
+fn export_view(x: &SinkStatus) -> SinkExportView {
+    let at = |ms: u64| {
+        (ms > 0)
+            .then(|| Rfc3339Millis::from_unix_millis(ms))
+            .flatten()
+    };
+    let backing_off = x.state == export_channel::STATE_BACKING_OFF;
+    SinkExportView {
+        exported_batches: x.exported_batches.to_string(),
+        failed_batches: x.failed_batches.to_string(),
+        last_success: at(x.last_success_unix_ms),
+        state: if backing_off {
+            EXPORT_STATE_BACKING_OFF
+        } else {
+            EXPORT_STATE_OK
+        }
+        .to_owned(),
+        backlog_bytes: x.backlog_bytes.to_string(),
+        // the provider's spool holds only the metrics plane (S4.22 S3)
+        dropped: std::collections::BTreeMap::from([(
+            Plane::Metrics.as_str().to_owned(),
+            x.dropped_batches.to_string(),
+        )]),
+        next_retry: if backing_off {
+            at(x.next_retry_unix_ms)
+        } else {
+            None
+        },
+    }
+}
+
+/// The stored part of the view: the generation text and the sinks (`"0"` and none when `None`).
+fn stored_view(stored: Option<&Stored>) -> (String, Vec<SinkConfigView>) {
+    let Some(s) = stored else {
+        return ("0".to_owned(), Vec::new());
+    };
+    let sinks = s
+        .set
+        .views()
+        .map(|v| SinkConfigView {
+            name: v.name().to_owned(),
+            kind: v.kind().as_str().to_owned(),
+            planes: v.planes().iter().map(|p| p.as_str().to_owned()).collect(),
+            audit_ack: v.audit_ack().as_str().to_owned(),
+            // SEAM-18 INV-TEL-06: acceptance is not qualification evidence (ruling S8)
+            audit_copy: v
+                .planes()
+                .contains(Plane::Audit)
+                .then_some(AuditCopy::Unavailable),
+            export: None,
+        })
+        .collect();
+    (s.generation.to_string(), sinks)
+}
+
+/// The export provider's last report (S4.22 S2b-2): the generation it applied and its sinks' status, as its
+/// `metrics_snapshot` request carried them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExportReport {
+    pub(crate) generation: u64,
+    pub(crate) sinks: Vec<SinkStatus>,
+}
+
+/// Where the CP-006 supervisor leaves the provider's last [`ExportReport`] and `GET` reads it. Display data only:
+/// it never changes the configuration, its revision or a `PUT` answer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExportStatus(Arc<Mutex<Option<ExportReport>>>);
+
+impl ExportStatus {
+    pub(crate) fn set(&self, report: ExportReport) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+    }
+
+    pub(crate) fn get(&self) -> Option<ExportReport> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -206,17 +297,36 @@ impl ObservabilityHost {
         }
     }
 
-    /// The stored configuration's view and entity tag.
-    pub(crate) fn view(&self) -> (ObservabilityConfigView, String) {
+    /// The stored configuration's view, with `provider` and, for the stored generation, the export provider's
+    /// `report` (S4.22 S2b-2), and its entity tag (the stored generation only: neither the provider's state nor its
+    /// report is part of the revision).
+    pub(crate) fn view(
+        &self,
+        provider: ProviderView,
+        report: Option<&ExportReport>,
+    ) -> (ObservabilityConfigView, String) {
         let st = self.state();
         let g = st.current.as_ref().map_or(0, |c| c.generation);
-        (view_of(st.current.as_ref()), format!("\"{g}\""))
+        (
+            view_with_export(st.current.as_ref(), provider, report),
+            format!("\"{g}\""),
+        )
+    }
+
+    /// The stored configuration as the export provider's `CONFIG_APPLY` carries it (S4.22 S2b-2): its generation and
+    /// its export sinks ([`export_channel::encode_config`]; audit sinks never cross). `None` while nothing is stored.
+    pub(crate) fn export_config(&self) -> Option<(u64, Vec<u8>)> {
+        let st = self.state();
+        st.current
+            .as_ref()
+            .map(|c| (c.generation, export_channel::encode_config(&c.set)))
     }
 
     /// `PUT /v1/system/observability/config` after the route's head checks: `principal`'s replace of the configuration
     /// with `body` under `key` and `if_match` (the header's one value, if sent), in this order: a replay of the key; the
     /// revision (428 missing once a configuration exists, 412 stale); the document; then one batch of the next
-    /// generation's `0x80B0` record and its audit record. Every refusal journals nothing.
+    /// generation's `0x80B0` record and its audit record. Every refusal journals nothing. The answer's view carries
+    /// `provider` as the route read it; a replay answers the first answer's bytes, `provider` included.
     pub(crate) fn update(
         &self,
         principal: PrincipalId,
@@ -224,6 +334,7 @@ impl ObservabilityHost {
         if_match: Option<&str>,
         body: &[u8],
         request: &RequestId,
+        provider: ProviderView,
     ) -> Answer {
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
         let digest = sha256(body);
@@ -315,7 +426,7 @@ impl ObservabilityHost {
             set,
         });
         let tag = format!("\"{to}\"");
-        let Ok(b) = serde_json::to_vec(&view_of(st.current.as_ref())) else {
+        let Ok(b) = serde_json::to_vec(&view_of(st.current.as_ref(), provider)) else {
             // in force and journalled; only the view failed to render
             return refuse(err::ERR_INTERNAL);
         };
@@ -493,7 +604,7 @@ impl FoldOwner for ObservabilityConfigFold {
     fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
         let fold = |frames: &[&Frame]| {
             fold_frames(frames.iter().copied())
-                .map(|s| s.map(|s| (s.generation, view_of(Some(&s)))))
+                .map(|s| s.map(|s| (s.generation, stored_view(Some(&s)))))
                 .map_err(FoldError::Refused)
         };
         if fold(full)? != fold(folded)? {
@@ -611,7 +722,7 @@ mod tests {
         let (a, b) = (frame(3, 1, EMPTY), frame(7, 2, OTEL));
         let s = fold_frames([&a, &b].into_iter()).unwrap().unwrap();
         assert_eq!(s.generation, 2);
-        assert_eq!(view_of(Some(&s)).sinks[0].name, "otel");
+        assert_eq!(stored_view(Some(&s)).1[0].name, "otel");
         let again = frame(9, 2, EMPTY);
         assert!(fold_frames([&a, &b, &again].into_iter()).is_err());
         let lower = frame(9, 1, EMPTY);

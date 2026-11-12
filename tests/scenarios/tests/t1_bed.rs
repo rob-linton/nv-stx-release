@@ -352,6 +352,103 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The generic profile (T1-100, XO ruling of 12 November 2026): a session with `nvstx_profile` generic runs the
+/// shipped build, so A3.1 and A3.1-storage need records carrying `generic` and no bed-* feature (the records list the
+/// resolved features: the shipped ones carry provider features beside it), and the three arm rows are deferred to the
+/// storage host's first step (a generic storage cannot start on the driver's loopback). PRESERVE: the shipped records
+/// pass both rows, and the arm rows are green with the deferral marker. DENY: a record without the feature, or with a
+/// bed-* feature beside it, is red; and the bed profile still wants bed-file-identity.
+#[test]
+fn a_generic_session_precheck_takes_the_shipped_records_and_defers_the_arm_rows() {
+    let d = scratch("pre-generic");
+    let bins: Vec<_> = ["nv-stx-lb", "nv-stx-storage"]
+        .iter()
+        .map(|p| {
+            let b = d.join(p);
+            std::fs::write(&b, format!("the shipped {p}")).unwrap();
+            b
+        })
+        .collect();
+    let sha = |b: &Path| {
+        py(&format!(
+            "import hashlib; print(json.dumps(hashlib.sha256(open({:?}, 'rb').read()).hexdigest()))",
+            b.display()
+        ))
+    };
+    let run = |profile: &str, features: Value| -> Value {
+        let mut recs = vec![];
+        for (b, pkg) in bins.iter().zip(["nv-stx-lb", "nv-stx-storage"]) {
+            let r = d.join(format!("{pkg}.record.json"));
+            std::fs::write(
+                &r,
+                json!({"profile": "release", "artifact_kind": "bin", "package": pkg,
+                       "features": features, "binary": {"sha256": sha(b)}})
+                .to_string(),
+            )
+            .unwrap();
+            recs.push(r);
+        }
+        let c = d.join("cfg-generic.json");
+        std::fs::write(
+            &c,
+            json!({"hosts": {"storage": {"alias": "s"}, "client": {"alias": "c"}}, "outbox": d,
+                   "nvstx_profile": profile,
+                   "nvstx_build_record": recs[0], "nvstx_binary": bins[0],
+                   "nvstx_storage_build_record": recs[1], "nvstx_storage_binary": bins[1]})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, out, _) = cli(&["precheck", "--mode", "bed", "--config", c.to_str().unwrap()]);
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        let mut m = serde_json::Map::new();
+        for row in doc["checks"].as_array().unwrap() {
+            m.insert(row["id"].as_str().unwrap().into(), row.clone());
+        }
+        Value::Object(m)
+    };
+    let ok = |v: &Value, id: &str| v[id]["ok"] == true;
+    // PRESERVE: the shipped generic build (a2ce28cac's storage record lists these resolved features)
+    let g = run(
+        "generic",
+        json!([
+            "data-path",
+            "first-tenant",
+            "generic",
+            "provider-cp-013",
+            "provider-cp-019"
+        ]),
+    );
+    assert!(
+        ok(&g, "nvstx-profile") && ok(&g, "A3.1") && ok(&g, "A3.1-storage"),
+        "{g}"
+    );
+    for id in ["nvstx-local-start", "nvstx-local-object", "warp-nvstx"] {
+        assert!(ok(&g, id), "{id}: {g}");
+        assert!(
+            g[id]["what"]
+                .as_str()
+                .unwrap()
+                .starts_with("DEFERRED to the storage host"),
+            "{id} is deferred, never run or claimed here: {g}"
+        );
+    }
+    // DENY: the feature missing, or a bed build passed off as the shipped one
+    for feats in [
+        json!([]),
+        json!(["bed-file-identity"]),
+        json!(["generic", "bed-file-identity"]),
+    ] {
+        let v = run("generic", feats.clone());
+        assert!(!ok(&v, "A3.1") && !ok(&v, "A3.1-storage"), "{feats}: {v}");
+    }
+    // DENY: the bed profile still needs bed-file-identity, and still runs its arm rows here (red without a launcher)
+    let b = run("bed", json!(["generic"]));
+    assert!(!ok(&b, "A3.1") && !ok(&b, "nvstx-local-start"), "{b}");
+    // DENY: an unknown profile name is a red row
+    assert!(!ok(&run("shipped", json!(["generic"])), "nvstx-profile"));
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// §6 holds if it holds on either host (PREREGISTRATION §6): steal is the max over the hosts, other CPU and NIC
 /// errors are summed, and kit_cpu is both kits' sum. Hand-computed: 100 ticks/s, a 1 s bracket.
 #[test]
@@ -1739,22 +1836,33 @@ import os
 import t1_bed, t1_bed_run
 D = {d:?}
 OUT = {{}}
+WARPS = []
 class T:
     def run(self, h, argv, timeout=0, env=None):
         a = [str(x) for x in argv]
+        if '--obj.size' in a:
+            WARPS.append(a)
         if a[:1] == ['cat'] and '/warp-minio-' in a[1]:
             return 0, OUT['put' if a[1].endswith('-put.stdout') else 'get'], ''
         return 0, '', ''
     def put(self, *a): pass
     def get(self, *a): pass
-clean = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+# warp_glue's count line for a --debug run (T1-37 plan §2.3): every response 200
+HTTP_OK = 'warp_glue: http {{"codes": {{}}, "status": {{"200": 240}}, "traces": 240}}\n'
+HTTP_503 = 'warp_glue: http {{"codes": {{"IO_PUBLISH_CONFLICT": 3}}, "status": {{"200": 240, "503": 3}}, "traces": 243}}\n'
+bare = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+clean = lambda op: HTTP_OK + bare.format(op=op)
 cases = {{
-    'clean': (clean.format(op='PUT'), clean.format(op='GET')),
+    'clean': (clean('PUT'), clean('GET')),
+    # warp retried 3 SlowDowns silently: its report is clean, the count is not (DENY)
+    'retried 503': (HTTP_503 + bare.format(op='PUT'), clean('GET')),
+    # a scored run carries no count (no --debug): scored, its 5xx not measured (PRESERVE)
+    'no count': (bare.format(op='PUT'), clean('GET')),
     'report errors': ('Report: PUT. Concurrency: 32. Ran: 16s\n * Average: 29.32 MiB/s, 0.77 obj/s, 4 errors\n',
-                      clean.format(op='GET')),
-    'error lines': (clean.format(op='PUT'),
+                      clean('GET')),
+    'error lines': (clean('PUT'),
                     'warp: <ERROR> GET d36/d36-get/x: 503 Service Unavailable\n'
-                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean.format(op='GET')),
+                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean('GET')),
 }}
 out = {{}}
 for case, (put, get) in cases.items():
@@ -1770,7 +1878,10 @@ for case, (put, get) in cases.items():
     rows = r.oracle()
     out[case] = {{'rows': sorted([w['mix'], round(w['warp_gb_per_s'], 3)] for w in rows),
                  'errors': s.session.get('warp_errors'),
-                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio']}}
+                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio'],
+                 'http': [h['counts'] for h in s.session.get('warp_http', [])]}}
+out['debug_in_scored_argv'] = [w for w in WARPS if '--debug' in w]
+out['scored_runs'] = len(WARPS)
 print(json.dumps(out))
 "##
     ));
@@ -1815,6 +1926,27 @@ print(json.dumps(out))
             .contains("<ERROR>"),
         "{r}"
     );
+    // pilot review HIGH (12 Nov 2026): --debug halves warp's 64 MiB PUT figure, so no scored run carries it
+    assert!(r["scored_runs"].as_u64().unwrap() > 0, "{r}");
+    assert_eq!(r["debug_in_scored_argv"], json!([]), "{r}");
+    // a scored run has no count: both mixes score, the count recorded as None (not measured, never 0)
+    let nc = &r["no count"];
+    assert_eq!(nc["rows"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(nc["errors"], Value::Null, "{r}");
+    assert_eq!(nc["http"][0], Value::Null, "{r}");
+    // T1-37 plan §2.3: where a count is present, the 503s warp retried silently make the mix NoData (WARP_5XX_MAX 0);
+    // the other mix still scores (PRESERVE)
+    let c = &r["retried 503"];
+    assert_eq!(c["rows"], json!([["get", 0.977]]), "only GET scored: {r}");
+    assert_eq!(c["errors"][0]["mix"], "put", "{r}");
+    assert!(
+        c["errors"][0]["first"]
+            .as_str()
+            .unwrap()
+            .contains("3 5xx responses"),
+        "{r}"
+    );
+    assert_eq!(c["step"][0][0], 3, "{r}");
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -2179,7 +2311,9 @@ class T:
         if any(x.endswith('warp_glue.py') for x in a): self.warp.append(a)
         if WARPOUT and a[:1] == ['cat'] and '/warp-nvstx-' in a[1]:  # warp 1.3.1's report for this op (the M6 positive)
             op = 'PUT' if a[1].endswith('-put.stdout') else 'GET'
-            return 0, f'Report: {{op}}. Concurrency: 32\n * Average: 931.58 MiB/s, 14.56 obj/s\n', ''
+            # with warp_glue's count line for the --debug run (T1-37 plan §2.3): every response 200
+            return 0, ('warp_glue: http {{"codes": {{}}, "status": {{"200": 240}}, "traces": 240}}\n'
+                       f'Report: {{op}}. Concurrency: 32\n * Average: 931.58 MiB/s, 14.56 obj/s\n'), ''
         return 0, '', ''
     warp = []
     puts = None

@@ -415,6 +415,18 @@ impl GuardedTxn for MemTxn<'_> {
         self.reads.push((key.clone(), expected));
         self.write(key, v)
     }
+    /// As CP-019 (S6.23 D2-1): another commit's `Abandoned` marker, through the purpose's gate, expected absent, in
+    /// this transaction's write set (the blind DELETE's withdrawal, E3b-3 residual test).
+    fn withdraw(&mut self, m: MarkerPut) -> Result<(), MdError> {
+        nv_stx_metadata::authority::check_withdrawal(&m)?;
+        self.gate.marker(&m)?;
+        let key = m.key().encode(&self.scope)?;
+        let mut body = Vec::new();
+        m.body().encode_body(&mut body)?;
+        self.reads.push((key.clone(), None));
+        self.writes.push((key, Some(body)));
+        Ok(())
+    }
     /// The typed outbox's `emit_all`: each event at the partition's next order (the head row is not modelled), kept in
     /// the typed map the sealer reads and also stored as its `OutboxEvent` row, as CP-019 stores it (a publication test
     /// reads the committed `audit.required` rows with [`Mem::rows_of`]).

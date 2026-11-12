@@ -29,11 +29,14 @@ pub mod checksum;
 pub mod complete;
 pub mod delete;
 pub mod http;
+// S4.7 (WP-D3-07 task 2): the namespace identity-mapping extension operations
+pub mod identity;
 pub mod ingest;
 pub mod list;
 pub mod list_v1;
 pub mod mpl_list;
 pub mod op;
+pub mod retention;
 pub mod sigv4;
 pub mod tagging;
 pub mod versions;

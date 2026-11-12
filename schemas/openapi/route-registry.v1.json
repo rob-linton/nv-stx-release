@@ -14,7 +14,9 @@
     "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
     "artifact_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
     "upgrade_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-    "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
+    "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
+    "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
     {
@@ -688,7 +690,7 @@
       "audit_code": null,
       "response_schema": "ObservabilityConfigView",
       "openapi": {
-        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
+        "summary": "This node's stored export-sink configuration (S4.22 S1; SEAM-17 §3.12 Observability row, S/observability/config; SEAM-18 §3.29): the generation as a decimal string and each sink's name, kind, planes and audit_ack in document order, never its endpoint (class S3, SEAM-18 §3.2); audit_copy is unavailable for an audit sink and null otherwise. provider is the export provider process, instance cp-006, in the state its /services entry nv-stx-provider@cp-006 reports (not_installed, unavailable or running; S4.22 S2a). With no configuration stored it is generation \"0\" and no sinks, never a 404. ETag is the quoted generation, \"0\" included. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); a node whose configuration store did not open is 503 ERR_DEPENDENCY_UNAVAILABLE",
         "success": {
           "status": 200,
           "description": "The stored configuration, or generation \"0\" with no sinks",
@@ -1012,7 +1014,7 @@
       "method": "GET",
       "path_template": "/v1/recovery/evidence",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.evidence.get" },
       "roles": [],
       "body": { "kind": "none" },
@@ -1024,10 +1026,11 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "response_schema": "RecoveryEvidence",
       "openapi": {
-        "summary": "Recovery evidence (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 200, "description": "The evidence" },
-        "problems": [401, 501]
+        "summary": "Journal state, identity, floors, provider and install states, pending operations and the last admission, each read or refused on its own, for a recovery session on agent.recovery.local (SEAM-17 §3.19)",
+        "success": { "status": 200, "description": "The recovery evidence" },
+        "problems": [400, 401, 403, 421, 503]
       }
     },
     {
@@ -1681,7 +1684,7 @@
       "audit_code": 76,
       "response_schema": "InstallationRemoved",
       "openapi": {
-        "summary": "Remove an installation that is not running (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). Removable: a failed installation, or one whose desired state is disabled with no provider session from its release; anything else (active and enabled, activating or pending, waiting for its dependencies, revoked, a live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record and ext.installation.removed (action 76), before the answer. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
+        "summary": "Remove an installation, draining a running provider first (SEAM-17 §3.14.3; SEAM-16 §3.7.2 Failed/Staged -> Removed; S2.2 task 5d-a, code first). Query: teardown=drain|cancel, at most once, default drain, recorded as given (no other query word; a bad one is 422 MGT_FIELD_INVALID on teardown); over the console channel no query is delegable, so the channel's removal is always drain. No body and no If-Match; Idempotency-Key required, replayed from the journal (the same key on the same installation and mode answers the first removal; another is ERR_IDEMPOTENCY_KEY_REUSED). node.admin locally, or the console delegate of the binding that created the installation (another binding's, an unknown, a malformed or an already removed ID is the same concealed 404). A key this principal used on another operation of the installation (its revoke included) is ERR_IDEMPOTENCY_KEY_REUSED with nothing journalled. Removable: an active installation (desired enabled or disabled), or a failed or revoked one with no provider session from its release; anything else (activating or pending, a failed or revoked installation's live provider) is 409 EXT_INSTALLATION_ACTIVE with nothing journalled. One host-journal batch, the 0x8032 version-3 removed record, for teardown=drain with a provider session up from the release its plugin_installation operation (running), and ext.installation.removed (action 76), before the answer. S2.2 task 5d-b-3 (plan A4): a running provider is then drained (SHUTDOWN, up to the drain grace) and stopped; the operation ends succeeded, or failed EXT_PROVIDER_STOP_FORCED when the provider was stopped without closing its session in time; teardown=cancel stops it at once with no operation. The release directory and active link are kept (state_reason release_kept_reclaim_pending, reclaim in a later slice); the artifact stays staged and DELETE /v1/system/plugin-packages/staged/{artifact_digest} can then remove it",
         "success": { "status": 200, "description": "Removed (or the replay of the same key): the installation, its prior state, the teardown mode, the kept release files and the plugin-change warning" },
         "query": [{"name": "teardown", "required": false, "schema": {"type": "string", "enum": ["drain", "cancel"], "default": "drain"}}],
         "problems": [400, 401, 403, 404, 409, 422, 500, 503]
@@ -1796,6 +1799,34 @@
         "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
         "success": { "status": 200, "description": "One page of hits and the next cursor" },
         "problems": [400, 401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "namespaces.buckets.metadata_indexes.list",
+      "method": "GET",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:namespaces.buckets.metadata_indexes.list" },
+      "roles": [],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B09",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "IndexList",
+      "openapi": {
+        "summary": "ADMIN B/metadata-indexes (ADMIN §9.2 L279): the status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace (of tenant tenant_id, required until a namespace record names its tenant, SEAM-03 OD-MD-36) and allowed s3:ListBucket on the bucket, read by ID under that namespace; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed ID or query 400; no broker reachable is 503",
+        "success": { "status": 200, "description": "The bucket's indexes" },
+        "problems": [400, 401, 403, 404, 500, 503],
+        "query": [
+          { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } }
+        ]
       }
     }
   ]

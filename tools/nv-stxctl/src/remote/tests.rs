@@ -736,7 +736,9 @@ fn operation_of(request: &str) -> &'static str {
     let line = request.lines().next().unwrap();
     let mut it = line.split(' ');
     let (method, target) = (it.next().unwrap(), it.next().unwrap());
-    nv_stx_mgmt_api::route::resolve(method, target)
+    // the router matches the path without its query, as the agent does
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    nv_stx_mgmt_api::route::resolve(method, path)
         .unwrap_or_else(|| panic!("{line}: no registry row"))
         .0
         .operation
@@ -919,6 +921,7 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
+        ("index list", get(index_list_command())),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -1435,6 +1438,122 @@ fn serve_trust(
         }
     });
     (port, rx)
+}
+
+/// One run of the account verb `command` against [`serve_trust`] answering `answer`: exit, stderr and the requests.
+fn run_account(
+    command: Command,
+    answer: Option<(u16, String)>,
+    tag: &str,
+) -> (u8, String, Vec<Vec<u8>>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let (port, rx) = serve_trust(cfg, vec![answer]);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = match command {
+        Command::AccountCreate {
+            login, roles, key, ..
+        } => Command::AccountCreate {
+            login,
+            roles,
+            password_file: token_file(&d, "pw", "correct horse battery staple\n", 0o600),
+            key,
+        },
+        c => c,
+    };
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let mut requests = Vec::new();
+    while let Ok(q) = rx.recv_timeout(Duration::from_millis(500)) {
+        requests.push(q);
+    }
+    let _ = std::fs::remove_dir_all(d);
+    (code, String::from_utf8(err).unwrap(), requests)
+}
+
+fn account_create(key: Option<&str>) -> Command {
+    Command::AccountCreate {
+        login: "ro".to_owned(),
+        roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
+        password_file: PathBuf::new(),
+        key: key.map(str::to_owned),
+    }
+}
+
+/// ALLOW (WP-D1-14 task 3): `accounts disable` without `--idempotency-key` sends a generated key that passes the
+/// validator, and a 2xx exits 0 with no key line on stderr.
+#[test]
+fn accounts_disable_sends_a_generated_key_and_a_2xx_prints_no_key_line() {
+    let cmd = Command::AccountDisable {
+        principal: "pr_00000000000000000000000017".to_owned(),
+        key: None,
+    };
+    let (code, err, reqs) = run_account(cmd, Some((200, "{}".to_owned())), "acctgen");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(reqs.len(), 1);
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert!(generated_shape(&k), "{k}");
+    assert!(key_lines(&err).is_empty(), "{err}");
+}
+
+/// The caller's `--idempotency-key` is sent unchanged (never replaced by a generated one).
+#[test]
+fn accounts_create_sends_the_callers_key() {
+    let key = "ik_accounts000000000000001";
+    let (code, err, reqs) = run_account(
+        account_create(Some(key)),
+        Some((201, "{}".to_owned())),
+        "acctown",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(idempotency_key_of(&reqs[0]).as_deref(), Some(key));
+}
+
+/// DENY (SEAM-20 §3.26): a refused `accounts create` with a generated key exits non-zero and ends with the key it
+/// sent and the command that replays it; the line never echoes the password or the password file's path.
+#[test]
+fn a_refused_accounts_create_names_its_generated_key_and_replay() {
+    let problem = r#"{"type":"about:blank","title":"x","status":500,"code":"MGT_INTERNAL"}"#;
+    let (code, err, reqs) = run_account(
+        account_create(None),
+        Some((500, problem.to_owned())),
+        "acctfail",
+    );
+    assert_ne!(code, 0, "{err}");
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert!(generated_shape(&k), "{k}");
+    assert_eq!(
+        key_lines(&err),
+        [format!(
+            "idempotency key: {k} (replay: nv-stxctl ... accounts create --login ro --roles node.read-only,node.operator \
+             --password-file <same file> --idempotency-key {k})"
+        )
+        .as_str()]
+    );
+    assert!(
+        !err.contains("correct horse") && !err.contains("/pw"),
+        "{err}"
+    );
+}
+
+/// DENY (SEAM-20 INV-ERR-14): a lost answer to `accounts disable` is never success and names the key that replays it.
+#[test]
+fn a_lost_accounts_disable_answer_names_the_key_that_replays_it() {
+    let pr = "pr_00000000000000000000000017";
+    let cmd = Command::AccountDisable {
+        principal: pr.to_owned(),
+        key: None,
+    };
+    let (code, err, reqs) = run_account(cmd, None, "acctlost");
+    assert_ne!(code, 0, "{err}");
+    let k = idempotency_key_of(&reqs[0]).expect("an Idempotency-Key");
+    assert_eq!(
+        key_lines(&err),
+        [format!("idempotency key: {k} (replay: nv-stxctl ... accounts disable {pr} --idempotency-key {k})").as_str()]
+    );
 }
 
 /// One `trust update --if-match 7` run with `key` against [`serve_trust`]: exit, stdout, stderr and the request's
@@ -3866,20 +3985,46 @@ fn the_accounts_verbs() {
             login: "ro".to_owned(),
             roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
             password_file: PathBuf::from("/p"),
-            key: key.to_owned(),
+            key: Some(key.to_owned()),
         })
     );
     assert_eq!(
         parse(&["accounts", "disable", PR, "--idempotency-key", key]),
         Ok(Command::AccountDisable {
             principal: PR.to_owned(),
-            key: key.to_owned()
+            key: Some(key.to_owned())
+        })
+    );
+    // WP-D1-14 task 3: without --idempotency-key the key is generated when the request is built
+    assert_eq!(
+        parse(&["accounts", "disable", PR]),
+        Ok(Command::AccountDisable {
+            principal: PR.to_owned(),
+            key: None
+        })
+    );
+    assert_eq!(
+        parse(&[
+            "accounts",
+            "create",
+            "--login",
+            "ro",
+            "--roles",
+            "node.read-only",
+            "--password-file",
+            "/p"
+        ]),
+        Ok(Command::AccountCreate {
+            login: "ro".to_owned(),
+            roles: vec!["node.read-only".to_owned()],
+            password_file: PathBuf::from("/p"),
+            key: None,
         })
     );
     for u in [
         "accounts list",
-        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>",
-        "accounts disable <principal_id> --idempotency-key <key>",
+        "accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]",
+        "accounts disable <principal_id> [--idempotency-key <key>]",
     ] {
         assert!(USAGE.contains(u), "{u}");
     }
@@ -3918,7 +4063,7 @@ fn the_accounts_verbs() {
             "--idempotency-key",
             "short",
         ],
-        &["accounts", "disable", PR],
+        &["accounts", "disable", PR, "--idempotency-key", "short"],
         &["accounts", "disable", "pr_x", "--idempotency-key", key],
         &["accounts", "disable", "/../x", "--idempotency-key", key],
         &["accounts", "list", "--login", "ro"],
@@ -4100,6 +4245,198 @@ fn the_me_show_verb() {
     let extra = me(r#"["node.admin"]"#, false).replacen('{', r#"{"x":1,"#, 1);
     for bad in [extra.as_str(), r#"{"node_id":"nd_x"}"#, "not json"] {
         assert_eq!(me_table(bad.as_bytes()), None, "{bad}");
+    }
+}
+
+fn tenant_text() -> String {
+    TenantId::from_bytes([0x11; 16]).unwrap().to_text()
+}
+
+fn namespace_text() -> String {
+    NamespaceId::from_bytes([0x22; 16]).unwrap().to_text()
+}
+
+fn bucket_id_text() -> String {
+    BucketId::from_bytes([0x42; 16]).unwrap().to_text()
+}
+
+fn index_list_command() -> Command {
+    Command::IndexList {
+        tenant: tenant_text(),
+        namespace: namespace_text(),
+        bucket_id: bucket_id_text(),
+    }
+}
+
+/// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, and the answer renders as
+/// FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows (`-` for no watermark). DENY: a missing option, a value
+/// that is no ID of its kind (it would reach the target), a bucket name for `--bucket-id`, `--bucket` (search's) and
+/// `--prefix` on this verb, and `--bucket-id` on `search` are usage errors; the concealed 404 exits non-zero with the
+/// problem.
+#[test]
+fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
+    let base = [
+        "index",
+        "list",
+        "--tenant",
+        tn,
+        "--namespace",
+        ns,
+        "--bucket-id",
+        bk,
+    ];
+    assert_eq!(parse(&base), Ok(index_list_command()));
+    assert!(USAGE.contains(
+        "index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>"
+    ));
+    let other_tenant = format!("{tn}&namespace_id={ns}");
+    let other_bucket = format!("{bk}/../{bk}");
+    let index_list = |t: &'static str, v: &str| -> Vec<String> {
+        let mut words: Vec<String> = base.iter().map(|w| (*w).to_owned()).collect();
+        let at = words.iter().position(|w| w == t).unwrap() + 1;
+        v.clone_into(&mut words[at]);
+        words
+    };
+    let swapped = [
+        index_list("--tenant", "tn_x"),
+        index_list("--tenant", &other_tenant),
+        index_list("--namespace", bk),
+        index_list("--bucket-id", "photos"),
+        index_list("--bucket-id", ns),
+        index_list("--bucket-id", &other_bucket),
+    ];
+    for bad in &swapped {
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+    for bad in [
+        &base[..6],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+        ],
+        &[&base[..], &["--bucket", "photos"]].concat(),
+        &[&base[..], &["--prefix", "a/"]].concat(),
+        &[&base[..], &["--page-size", "5"]].concat(),
+        &[
+            "search",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+            "--bucket-id",
+            bk,
+        ],
+        &["trust", "show", "--bucket-id", bk],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let body = r#"{"indexes":[{"field":"content_type","state":"ready","definition_generation":"2","required":false,"watermark":{"snapshot_ts":"77","frontier":["5","0"]}},{"field":"size","state":"building","definition_generation":"1","required":false,"watermark":null}]}"#;
+    let table = "FIELD         STATE     GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n\
+                 content_type  ready     2           false     77            5,0\n\
+                 size          building  1           false     -             -\n";
+    assert_eq!(index_table(body.as_bytes()).unwrap(), table);
+    assert!(index_table(b"{}").is_none());
+    // the round trip: one GET of the documented target, the table on stdout
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, body.to_owned())],
+        "index-list",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!(
+            "GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1"
+        )]
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), table);
+    // DENY: the broker's concealed refusal is a 404 problem, never an empty table
+    let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
+    let (code, out, _) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(404, problem.to_owned())],
+        "index-list-404",
+    );
+    assert_ne!(code, 0);
+    assert!(!String::from_utf8(out).unwrap().contains("FIELD"));
+}
+
+/// `index list`'s other answers. ALLOW: an empty list (no definition: the index is disabled for the namespace) is the
+/// header alone and exit 0; `failed` and `dropping` render by name; `--output json` parses on this verb and prints the
+/// body unchanged, with no table. DENY: the concealed 404 prints its problem document as is, never a table, and exits
+/// 5 (`not_found`), whatever `--output` says.
+#[test]
+fn the_index_list_verb_renders_an_empty_list_every_state_json_and_its_problem() {
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let mut argv = vec!["--endpoint", "https://h:1", "--ca-file", "/c"];
+    argv.extend(["--output", "json", "index", "list", "--tenant", &tn]);
+    argv.extend(["--namespace", &ns, "--bucket-id", &bk]);
+    let r = parse_argv(&argv).unwrap();
+    assert_eq!((r.command, r.output), (index_list_command(), Output::Json));
+    let header = "FIELD  STATE  GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n";
+    let empty = r#"{"indexes":[]}"#;
+    assert_eq!(index_table(empty.as_bytes()).unwrap(), header);
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, empty.to_owned())],
+        "index-list-empty",
+    );
+    let target =
+        format!("GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1");
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(String::from_utf8(out).unwrap(), header);
+    let states = r#"{"indexes":[{"field":"content_type","state":"failed","definition_generation":"3","required":true,"watermark":null},{"field":"size","state":"dropping","definition_generation":"18446744073709551615","required":false,"watermark":{"snapshot_ts":"9","frontier":["1"]}}]}"#;
+    assert_eq!(
+        index_table(states.as_bytes()).unwrap(),
+        "FIELD         STATE     GENERATION            REQUIRED  WATERMARK-TS  FRONTIER\n\
+         content_type  failed    3                     true      -             -\n\
+         size          dropping  18446744073709551615  false     9             1\n"
+    );
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Json,
+        vec![(200, states.to_owned())],
+        "index-list-json",
+    );
+    assert_eq!((code, lines), (0, vec![target.clone()]));
+    assert_eq!(out, states.as_bytes(), "json is the body unchanged");
+    // DENY: the problem document, as search's, whatever --output says (a concealed not_found carries no detail_code:
+    // schemas/errors/fixtures/err/problem/invalid-concealed-detail-code.json)
+    let problem = r#"{"type":"urn:nv-stx:problem:not_found","title":"Not found","status":404,"code":"not_found","detail":"The resource does not exist.","request_id":"rq_01jbx7q8m2a0n5v3k9t4c6h1pz","retry":{"class":"no"},"effect":"none"}"#;
+    for (output, tag) in [
+        (Output::Table, "index-list-404-t"),
+        (Output::Json, "index-list-404-j"),
+    ] {
+        let (code, out, lines, err) = run_seq_err(
+            index_list_command(),
+            output,
+            vec![(404, problem.to_owned())],
+            tag,
+        );
+        assert_eq!(lines, vec![target.clone()]);
+        // not_found with effect none exits 5 (the CLI exit table, nv_stx_errors::map::cli)
+        assert_eq!(code, 5, "{tag}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(problem), "{out}");
+        assert!(!out.contains("FIELD"), "{out}");
+        assert!(err.contains("HTTP 404"), "{err}");
     }
 }
 

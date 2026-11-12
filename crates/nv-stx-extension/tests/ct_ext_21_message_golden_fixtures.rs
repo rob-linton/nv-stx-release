@@ -407,6 +407,67 @@ fn ct_ext_21_message_golden_fixtures() {
                 assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
                 (s, c)
             }
+            // S3.2: the read_range call (the annotated HandleRef, offset and length); the worker's mirror encodes the same
+            // values to the same bytes
+            "HostCall" if f.name == "host-call-read-range.hex" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x0001)
+                );
+                let a = proto::ReadRangeArgs::decode(m.args.as_slice()).unwrap();
+                assert_eq!(
+                    a.source_handle,
+                    [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7]
+                );
+                assert_eq!((a.offset, a.len), (4096, 65536));
+                assert!(a.extensions.is_empty());
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::ReadRangeArgs {
+                        source_handle: a.source_handle,
+                        offset: a.offset,
+                        len: a.len,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // S3.2: the describe call (the annotated HandleRef); the worker's mirror encodes the same values to the same
+            // bytes
+            "HostCall" if f.name == "host-call-describe.hex" => {
+                let (m, s, c) = round_trip::<proto::HostCall>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(
+                    (m.invocation_id.as_slice(), m.method),
+                    (&[0xDE, 0xAD, 0xBE, 0xEF][..], 0x0002)
+                );
+                let a = proto::DescribeArgs::decode(m.args.as_slice()).unwrap();
+                assert_eq!(
+                    a.source_handle,
+                    [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7]
+                );
+                assert!(a.extensions.is_empty());
+                let w = wp::HostCall {
+                    invocation_id: m.invocation_id.clone(),
+                    method: m.method,
+                    args: wp::DescribeArgs {
+                        source_handle: a.source_handle,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             // WP-D2-02 slice 7: the metric call (the annotated values, the sint64 sign included); the worker's mirror
             // encodes the same values to the same bytes
             "HostCall" if f.name == "host-call-emit-metric.hex" => {
@@ -490,6 +551,68 @@ fn ct_ext_21_message_golden_fixtures() {
                 assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
                 (s, c)
             }
+            // S3.2: an OK read_range answer carrying a ReadRangeValue (its bytes follow as DATA)
+            "HostResult" if f.name == "host-result-read-range.hex" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.status, "", "{}: OK", f.name);
+                let v = proto::ReadRangeValue::decode(m.value.as_slice()).unwrap();
+                assert_eq!((v.len, v.eof), (4096, true));
+                assert!(v.extensions.is_empty());
+                let w = wp::HostResult {
+                    status: String::new(),
+                    value: wp::ReadRangeValue {
+                        len: v.len,
+                        eof: v.eof,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
+            // S3.2: an OK answer carrying a PermittedMetadata
+            "HostResult" if f.name == "host-result-describe.hex" => {
+                let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
+                    has_unknown_critical(&m.extensions)
+                });
+                assert_eq!(m.status, "", "{}: OK", f.name);
+                let v = proto::PermittedMetadata::decode(m.value.as_slice()).unwrap();
+                assert_eq!(
+                    (
+                        v.bucket.as_str(),
+                        v.key.as_str(),
+                        v.size,
+                        v.content_type.as_str()
+                    ),
+                    ("b1", "k/1", 42, "text/csv")
+                );
+                assert_eq!(
+                    v.user_metadata
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect::<Vec<_>>(),
+                    [("dataset-id", "ds-42")]
+                );
+                assert!(v.extensions.is_empty());
+                let w = wp::HostResult {
+                    status: String::new(),
+                    value: wp::PermittedMetadata {
+                        bucket: v.bucket,
+                        key: v.key,
+                        size: v.size,
+                        content_type: v.content_type,
+                        user_metadata: v.user_metadata,
+                        extensions: Default::default(),
+                    }
+                    .encode_to_vec(),
+                    extensions: Default::default(),
+                };
+                assert_eq!(w.encode_to_vec(), f.bytes, "{}: worker mirror", f.name);
+                (s, c)
+            }
             "HostResult" => {
                 let (m, s, c) = round_trip::<proto::HostResult>(&f.bytes, |m| {
                     has_unknown_critical(&m.extensions)
@@ -524,6 +647,8 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
     let mut refused = 0;
     let mut state_args = 0;
     let mut metric_args = 0;
+    let mut describe_args = 0;
+    let mut read_range_args = 0;
     for f in &fixtures {
         match f.message.as_str() {
             "Hello" => {
@@ -713,6 +838,27 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                         assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
                         metric_args += 1;
                     }
+                    // S3.2: the read_range call's handle, offset and length read in place as prost decodes them
+                    0x0001 => {
+                        let p = proto::ReadRangeArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_read_range_args(v.args).unwrap();
+                        assert_eq!(
+                            (r.source_handle, r.offset, r.len),
+                            (p.source_handle.as_slice(), p.offset, p.len),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        read_range_args += 1;
+                    }
+                    // S3.2: the describe call's handle read in place as prost decodes it
+                    0x0002 => {
+                        let p = proto::DescribeArgs::decode(m.args.as_slice()).unwrap();
+                        let r = recv::read_describe_args(v.args).unwrap();
+                        assert_eq!(r.source_handle, p.source_handle.as_slice(), "{}", f.name);
+                        assert_eq!(r.unknown_critical, has_unknown_critical(&p.extensions));
+                        describe_args += 1;
+                    }
                     _ => {}
                 }
                 read += 1;
@@ -722,6 +868,8 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
     }
     assert_eq!(state_args, 2, "both state-call fixtures were read");
     assert_eq!(metric_args, 1, "the metric-call fixture was read");
+    assert_eq!(describe_args, 1, "the describe-call fixture was read");
+    assert_eq!(read_range_args, 1, "the read_range-call fixture was read");
     // non-vacuous: the at-cap and over-cap fixtures exist, and every worker-sent fixture was compared
     assert!(read >= 5, "only {read} worker fixtures read");
     assert_eq!(refused, 1, "the over-cap fixture");

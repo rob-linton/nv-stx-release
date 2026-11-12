@@ -345,9 +345,19 @@ impl OwnerOnlyEvaluator {
     /// The closed list of actions the namespace owner (tenant root) may take on the `Namespace` target (OD-AUZ-30):
     /// `s3:CreateBucket` and (S1.14 task 3, pilot allocation in the `nvstx:` plane; the SEAM-14 §3.9 row is owed in
     /// lane nv-stx's docs PR) `nvstx:CreateTenantPrincipal`, which creates a principal of the namespace with its first
-    /// S3 credential. Anything else is denied on the namespace target.
-    pub const OWNER_NAMESPACE_ACTIONS: &'static [&'static str] =
-        &["s3:CreateBucket", "nvstx:CreateTenantPrincipal"];
+    /// S3 credential. (S4.7, WP-D3-07 task 2, XO ruling (d), pilot allocation; the SEAM-14 §3.9 rows are owed in the
+    /// docs PR) The four namespace identity-mapping actions (the §3.14 SID realm): `nvstx:PutIdentityMapping`,
+    /// `nvstx:GetIdentityMapping`, `nvstx:DeleteIdentityMapping` and `nvstx:ListIdentityMappings`. Anything else is
+    /// denied on the namespace target.
+    pub const OWNER_NAMESPACE_ACTIONS: &'static [&'static str] = &[
+        "s3:CreateBucket",
+        "nvstx:CreateTenantPrincipal",
+        // interim: owner; namespace.security-admin replaces it when namespace role bindings land
+        "nvstx:PutIdentityMapping",
+        "nvstx:GetIdentityMapping",
+        "nvstx:DeleteIdentityMapping",
+        "nvstx:ListIdentityMappings",
+    ];
 
     /// The closed list of bucket-scoped data actions an owner may take on their own bucket (target `Bucket`): the
     /// bucket rows of the SEAM-14 §3.10 S3 action map, plus `s3:ListBuckets` evaluated per candidate bucket.
@@ -368,6 +378,10 @@ impl OwnerOnlyEvaluator {
         // owner grants or revokes one extension release's right to write derived output into the bucket
         "nvstx:CreateDestinationGrant",
         "nvstx:RevokeDestinationGrant",
+        // (SEAM-21 slice 1, pilot actions; SEAM-14 §3.10 rows owed in lane nv-stx's docs PR) the bucket owner reads or
+        // changes the bucket's SEAM-21 limits
+        "nvstx:GetBucketLimits",
+        "nvstx:PutBucketLimits",
         // S4.6 Object Lock slice 2 step 2c (AWS: the bucket owner's): the bucket's Object Lock configuration, written
         // and read on the bucket target; the version-lifecycle provider decides the change and storage answers 501
         // with none installed. Moved here from `OBJECT_LOCK_ACTIONS` (judgement call: no SEAM-14 owner ruling names
@@ -404,15 +418,20 @@ impl OwnerOnlyEvaluator {
         "s3:PutObjectLegalHold",
         "s3:GetObjectLegalHold",
         "nvstx:WriterLockReconcile",
+        // S4.6 Object Lock slice 2 (the SEAM-14 owner's OK of 10 November 2026, Q1): the owner sets, extends and reads
+        // a version's retention; the provider decides the state (none installed: 501), and storage's SEAM-06 §3.14.2
+        // rule decides the change. The GOVERNANCE bypass, `s3:BypassGovernanceRetention`, stays off both owner lists
+        "s3:PutObjectRetention",
+        "s3:GetObjectRetention",
     ];
 
-    /// The Object Lock actions not yet served (S4.6 Object Lock slice 1 moved the legal-hold pair to
-    /// [`Self::OWNER_OBJECT_ACTIONS`], slice 2 the bucket configuration pair to [`Self::OWNER_BUCKET_ACTIONS`]). They
-    /// are on neither owner list. Object Lock is the versioning/lock provider's (operator answer 13:3x, 3 November
-    /// 2026), so with no such provider the request pipeline answers 501 `ERR_FEATURE_NOT_INSTALLED` before
-    /// authorization, and this evaluator denies them if asked (§3.11.1 rule 2).
-    pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] =
-        &["s3:PutObjectRetention", "s3:GetObjectRetention"];
+    /// The Object Lock actions not yet served: none since S4.6 Object Lock slice 2 (slice 1 moved the legal-hold pair,
+    /// slice 2 the retention pair, to [`Self::OWNER_OBJECT_ACTIONS`], and the bucket configuration pair to
+    /// [`Self::OWNER_BUCKET_ACTIONS`]). An action listed here is on neither owner list: Object Lock is the
+    /// versioning/lock provider's (operator answer 13:3x, 3 November 2026), so with no such provider the request
+    /// pipeline answers 501 `ERR_FEATURE_NOT_INSTALLED` before authorization, and this evaluator denies it if asked
+    /// (§3.11.1 rule 2).
+    pub const OBJECT_LOCK_ACTIONS: &'static [&'static str] = &[];
 
     /// The guard pairs this evaluator consumes for `req`, taken from `snap.guards` (SEAM-14 §3.12):
     /// - the namespace policy stripe the snapshot holds;
@@ -736,16 +755,62 @@ mod ct_auz_64 {
         assert_eq!(effect(&r, &s), DecisionEffect::Allow);
     }
 
+    /// S4.7 (XO ruling (d), interim: owner): the four identity-mapping actions on the `Namespace` target. ALLOW: the
+    /// namespace owner, for each. DENY on the same fixture: an ordinary member (`NotOwner`), a bucket's owner who is not
+    /// the namespace owner (`NotOwner`), no owner read (`OwnerUnknown`), and each action on a bucket target, even for
+    /// that bucket's owner (`ActionNotPermitted`).
+    #[test]
+    fn identity_mapping_actions_are_the_namespace_owners_alone() {
+        let mut s = snap(Some(OWNER));
+        s.bucket = None;
+        let mut unread = s.clone();
+        unread.namespace_owner = None;
+        for a in [
+            "nvstx:PutIdentityMapping",
+            "nvstx:GetIdentityMapping",
+            "nvstx:DeleteIdentityMapping",
+            "nvstx:ListIdentityMappings",
+        ] {
+            let owner = req(NS_OWNER, a, AuthzTarget::Namespace);
+            assert_eq!(effect(&owner, &s), DecisionEffect::Allow, "{a}");
+            assert_eq!(
+                effect(&req(OTHER, a, AuthzTarget::Namespace), &s),
+                DecisionEffect::Deny(DenyReason::NotOwner),
+                "{a}"
+            );
+            assert_eq!(
+                effect(&req(OWNER, a, AuthzTarget::Namespace), &s),
+                DecisionEffect::Deny(DenyReason::NotOwner),
+                "{a}"
+            );
+            assert_eq!(
+                effect(&owner, &unread),
+                DecisionEffect::Deny(DenyReason::OwnerUnknown),
+                "{a}"
+            );
+            assert_eq!(
+                effect(
+                    &req(OWNER, a, AuthzTarget::Bucket(bucket(BKT))),
+                    &snap(Some(OWNER))
+                ),
+                DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+                "{a}"
+            );
+        }
+    }
+
     /// WP-D2-05 task 2 PR-2 (SEAM-14 §3.16, pilot actions): a destination grant is the bucket owner's to create or
     /// revoke. DENY: a member who does not own the bucket (`NotOwner`), the namespace owner who does not own it, an unread
     /// owner (`OwnerUnknown`), and either action on the namespace or an object target (`ActionNotPermitted`). ALLOW, on
-    /// the same fixture: the bucket's owner, for both.
+    /// the same fixture: the bucket's owner, for both. SEAM-21 slice 1: the bucket-limits read and write likewise.
     #[test]
     fn destination_grant_writes_are_the_bucket_owners_only() {
         let bkt = || AuthzTarget::Bucket(bucket(BKT));
         for a in [
             "nvstx:CreateDestinationGrant",
             "nvstx:RevokeDestinationGrant",
+            "nvstx:GetBucketLimits",
+            "nvstx:PutBucketLimits",
         ] {
             let s = snap(Some(OWNER));
             for who in [OTHER, NS_OWNER] {
@@ -998,6 +1063,48 @@ mod ct_auz_64 {
                 matches!(effect(&r, &snap(Some(NS_OWNER))), DecisionEffect::Deny(_)),
                 "the namespace owner breaks no lock"
             );
+        }
+    }
+
+    /// S4.6 Object Lock slice 2 (the SEAM-14 owner's Q1 OK, 10 November 2026). ALLOW: the bucket owner, for
+    /// `s3:PutObjectRetention` and `s3:GetObjectRetention` on its object. DENY: a member who does not own the bucket and
+    /// the namespace owner (`NotOwner`), a request scoped to another namespace (the snapshot does not pair), and
+    /// `s3:BypassGovernanceRetention` for the owner itself (on neither owner list; only a provider grants it).
+    #[test]
+    fn retention_is_the_bucket_owners_and_the_bypass_never_is() {
+        let s = snap(Some(OWNER));
+        for a in ["s3:PutObjectRetention", "s3:GetObjectRetention"] {
+            assert_eq!(
+                effect(&req(OWNER, a, obj()), &s),
+                DecisionEffect::Allow,
+                "{a}"
+            );
+            for who in [OTHER, NS_OWNER] {
+                assert_eq!(
+                    effect(&req(who, a, obj()), &s),
+                    DecisionEffect::Deny(DenyReason::NotOwner),
+                    "{a} by a non-owner"
+                );
+            }
+            let mut foreign = req(OWNER, a, obj());
+            foreign.scope = scope(NS + 1);
+            assert!(
+                OwnerOnlyEvaluator
+                    .evaluate(&foreign, &s)
+                    .map_or(true, |d| d.effect != DecisionEffect::Allow),
+                "{a} from another namespace"
+            );
+            assert!(!OwnerOnlyEvaluator::OBJECT_LOCK_ACTIONS.contains(&a), "{a}");
+        }
+        assert_eq!(
+            effect(&req(OWNER, "s3:BypassGovernanceRetention", obj()), &s),
+            DecisionEffect::Deny(DenyReason::ActionNotPermitted)
+        );
+        for list in [
+            OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS,
+            OwnerOnlyEvaluator::OWNER_OBJECT_ACTIONS,
+        ] {
+            assert!(!list.contains(&"s3:BypassGovernanceRetention"));
         }
     }
 

@@ -16,17 +16,20 @@ use std::path::{Path, PathBuf};
 
 /// The write paths no product file may name (the bare identifiers, so every call form matches), split with `concat!`
 /// so this file never matches itself.
-const NEEDLES: [&str; 5] = [
+const NEEDLES: [&str; 6] = [
     concat!("write", "_records"),
     concat!("write", "_blocking"),
     concat!("start", "_write_path"),
     concat!("Put", "Session"),
     concat!("spawn", "_batch_stage"),
+    // S6.27: a per-drive write job (object-io `drive_io`), the batch a drive's worker writes
+    concat!("Write", "Job"),
 ];
 
 /// D9 pilot (MASTER_PLAN "INTEGRATE FIRST", with the stub digest and segment generation accepted): the PUT path is
-/// product code, and these files alone may name a write path.
-const PUT_PATH: [&str; 2] = ["exec/put.rs", "exec/route_put.rs"];
+/// product code, and these files alone may name a write path. S6.27 R4: `drives.rs` is the PUT path's per-drive
+/// submission (its workers run the PUT's `write_records` batches).
+const PUT_PATH: [&str; 3] = ["exec/put.rs", "exec/route_put.rs", "drives.rs"];
 
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|e| panic!("harness: {}: {e}", p.display()))

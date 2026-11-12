@@ -164,6 +164,10 @@ enum Kind {
     /// `Accepted`, no stream event, then `Completed` with `WriterLockDone`. Never re-sent once dispatched: a re-sent
     /// acquire that had committed meets its own lock (`LK_LOCK_HELD`), and the token it minted would be lost.
     WriterLock,
+    /// (S4.7, pilot) A unary Put/Get/Delete/ListIdentityMappings (`TargetIdentity::IdentityMapping`): no `Accepted`, no
+    /// stream event, then `Completed` with `IdentityMappingDone`. Never re-sent once dispatched: a re-sent put or
+    /// delete that had committed would answer as though it had not (a delete's second attempt finds no mapping).
+    IdentityMapping,
     /// Pilot multipart: a unary Create or Abort of `upload_id`; its `Completed` is `Meta` naming it.
     Upload { upload_id: Vec<u8> },
     /// Pilot multipart: a unary CompleteMultipartUpload publishing `generation`; its `Completed` is `Committed`.
@@ -301,6 +305,11 @@ impl Operation {
         Self::new(scope, Kind::WriterLock)
     }
 
+    /// (S4.7) A unary Put/Get/Delete/ListIdentityMappings.
+    pub fn identity_mapping(scope: proto::EnvelopeScope) -> Self {
+        Self::new(scope, Kind::IdentityMapping)
+    }
+
     fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
         Self {
             kind,
@@ -370,6 +379,7 @@ impl Operation {
             Kind::Bucket => TargetKind::Bucket,
             Kind::Principal => TargetKind::Principal,
             Kind::WriterLock => TargetKind::WriterLock,
+            Kind::IdentityMapping => TargetKind::IdentityMapping,
             Kind::Upload { .. } => TargetKind::Upload,
             Kind::Complete { .. } => TargetKind::Complete,
         }
@@ -384,6 +394,7 @@ impl Operation {
                 | Kind::Bucket
                 | Kind::Principal
                 | Kind::WriterLock
+                | Kind::IdentityMapping
                 | Kind::Upload { .. }
                 | Kind::Complete { .. }
         )
@@ -555,6 +566,7 @@ impl Operation {
             | Kind::Bucket
             | Kind::Principal
             | Kind::WriterLock
+            | Kind::IdentityMapping
             | Kind::Upload { .. }
             | Kind::Complete { .. } => Err(OrderError::Invalid(ExecError::BodyMismatch)),
         }
@@ -789,6 +801,7 @@ impl Operation {
             | Kind::Bucket
             | Kind::Principal
             | Kind::WriterLock
+            | Kind::IdentityMapping
             | Kind::Upload { .. }
             | Kind::Complete { .. } => State::Dispatched,
         };
@@ -869,6 +882,12 @@ impl Operation {
                 (h.internal_generation == *generation)
                     .then_some(())
                     .ok_or("a LegalHoldDone names the generation dispatched")
+            }
+            // S4.6 Object Lock slice 2: a GetObjectRetention's answer names the version it was dispatched for
+            (Kind::Metadata { generation }, Some(px::outcome::Kind::Retention(r))) => {
+                (r.internal_generation == *generation)
+                    .then_some(())
+                    .ok_or("a RetentionDone names the generation dispatched")
             }
             (Kind::Complete { generation }, Some(px::outcome::Kind::Committed(o))) => {
                 if o.internal_generation != *generation {
@@ -952,6 +971,11 @@ impl Operation {
             (Kind::WriterLock, State::Dispatched) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
             }
+            // S4.7: a dispatched identity-mapping operation may have committed, so it is never re-sent; the outcome is
+            // unknown
+            (Kind::IdentityMapping, State::Dispatched) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
+            }
             // Before execution: reselect, using the alternate (rows 1, 4). A DELETE's Dispatch may have committed: the
             // alternate re-sends the same generation-bound target, which storage commits only while that generation is
             // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
@@ -968,7 +992,11 @@ impl Operation {
             }),
             // A multipart unary operation likewise
             (
-                Kind::Upload { .. } | Kind::Complete { .. } | Kind::Principal | Kind::WriterLock,
+                Kind::Upload { .. }
+                | Kind::Complete { .. }
+                | Kind::Principal
+                | Kind::WriterLock
+                | Kind::IdentityMapping,
                 s,
             ) => Err(OrderError::NotNow {
                 input: "session_lost (unary)",

@@ -370,13 +370,34 @@ BUCKET_OP_CREATE, BUCKET_OP_DELETE = struct.pack(">H", 2), struct.pack(">H", 3) 
 
 
 def bucket_target(op, name=b"", bucket=b"", document=b"", lock=False):
-    # BucketTarget: op 1 (1 CREATE, 2 DELETE, 9 GET_LOCK_CONFIG), name 2, bucket 3, document 4, object_lock_enabled 7
-    return target(9, u(1, op) + b(2, name) + b(3, bucket) + b(4, document) + u(7, lock))
+    # BucketTarget: op 1 (1 CREATE, 2 DELETE, 11 GET_LOCK_CONFIG), name 2, bucket 3, document 4, object_lock_enabled 8
+    # (field 7 is SEAM-21's expected_generation)
+    return target(9, u(1, op) + b(2, name) + b(3, bucket) + b(4, document) + u(8, lock))
 
 
 def principal_done(principal=bytes([0x61] * 16), akid=AKID, secret=bytes([0x5E] * 30), commit=bytes([0x7C] * 16)):
     # PrincipalDone: principal_id 1, access_key_id 2, secret 3 (synthetic bytes, never a real secret), commit_id 4
     return b(1, principal) + b(2, akid) + b(3, secret) + b(4, commit)
+
+
+IDM_OP = {op: struct.pack(">H", code) for op, code in ((1, 65), (2, 66), (3, 67), (4, 68))}  # S4.7: Put/Get/Delete/List
+SID_544 = bytes([1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x20, 0x02, 0, 0])  # S-1-5-32-544, MS-DTYP binary (MS-DTYP 2.4.2.2)
+
+
+def identity_target(op=1, kind=1, subject=bytes([0x0F] * 16), sid=SID_544, max_keys=0):
+    # IdentityMappingTarget { op 1, subject_kind 2, subject 3, sid 4, max_keys 5 }
+    return target(12, u(1, op) + u(2, kind) + b(3, subject) + b(4, sid) + u(5, max_keys))
+
+
+def identity_entry(sid=SID_544, generation=1, kind=1):
+    # IdentityMappingEntry { subject_kind 1, subject 2, sid 3, valid_from_ms 4, valid_until_ms 5, admin 6, generation 7 }
+    return (u(1, kind) + b(2, bytes([0x0F] * 16)) + b(3, sid) + u(4, 1762905600123) + u(5, 0)
+            + b(6, bytes([0x0A] * 16)) + u(7, generation))
+
+
+def identity_done(entries=(), truncated=False, commit=bytes([0x7C] * 16)):
+    # IdentityMappingDone { repeated mappings 1, truncated 2, commit_id 3 }
+    return b"".join(ld(1, e) for e in entries) + u(2, truncated) + b(3, commit)
 
 
 def cancel(reason, transport_reason=None, fence=0, detail=""):
@@ -538,8 +559,38 @@ def cases():
         ("completed-principal-zero-principal", "completed-principal",
          completed(6, principal_done(principal=bytes(16))), "BadId"),
         ("completed-principal-as-put", "completed-put", completed(6, principal_done()), "BodyMismatch"),
+        # S4.7 (pilot): Put/Get/Delete/ListIdentityMappings, TargetIdentity field 12, the Dispatch op the 2-byte
+        # S3OperationId 65-68, answered by Outcome field 10 IdentityMappingDone
+        ("dispatch-identity-put", "envelope",
+         envelope(18, dispatch(tgt=identity_target(), op=IDM_OP[1], ctx=P_CTX, cap=P_CAP)), "ok"),
+        ("dispatch-identity-get", "envelope",
+         envelope(18, dispatch(tgt=identity_target(2, sid=b""), op=IDM_OP[2], ctx=P_CTX, cap=P_CAP)), "ok"),
+        ("dispatch-identity-list", "envelope",
+         envelope(18, dispatch(tgt=identity_target(4, kind=0, subject=b"", sid=b"", max_keys=256), op=IDM_OP[4],
+                               ctx=P_CTX, cap=P_CAP)), "ok"),
+        ("dispatch-identity-put-as-get-op", "envelope",
+         envelope(18, dispatch(tgt=identity_target(), op=IDM_OP[2], ctx=P_CTX, cap=P_CAP)), "Inconsistent"),
+        ("dispatch-identity-put-sid-short", "envelope",
+         envelope(18, dispatch(tgt=identity_target(sid=SID_544[:12]), op=IDM_OP[1], ctx=P_CTX, cap=P_CAP)),
+         "Inconsistent"),
+        ("dispatch-identity-get-with-sid", "envelope",
+         envelope(18, dispatch(tgt=identity_target(2), op=IDM_OP[2], ctx=P_CTX, cap=P_CAP)), "Unexpected"),
+        ("dispatch-identity-list-257", "envelope",
+         envelope(18, dispatch(tgt=identity_target(4, kind=0, subject=b"", sid=b"", max_keys=257), op=IDM_OP[4],
+                               ctx=P_CTX, cap=P_CAP)), "BadCode"),
+        ("dispatch-identity-op-0", "envelope",
+         envelope(18, dispatch(tgt=identity_target(0), op=IDM_OP[1], ctx=P_CTX, cap=P_CAP)), "BadCode"),
+        ("completed-identity-put", "completed-identity", completed(10, identity_done([identity_entry()])), "ok"),
+        ("completed-identity-list", "completed-identity",
+         completed(10, identity_done([identity_entry(), identity_entry(kind=2)], truncated=True, commit=b"")), "ok"),
+        ("completed-identity-generation-0", "completed-identity",
+         completed(10, identity_done([identity_entry(generation=0)])), "Zero"),
+        ("completed-identity-sid-revision-2", "completed-identity",
+         completed(10, identity_done([identity_entry(sid=bytes([2]) + SID_544[1:])])), "Inconsistent"),
+        ("completed-identity-as-principal", "completed-principal",
+         completed(10, identity_done([identity_entry()])), "BodyMismatch"),
         # S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026): BucketTarget
-        # (TargetIdentity field 9) field 7 `object_lock_enabled`, a CREATE-only flag (feature bit 23); `document` on a
+        # (TargetIdentity field 9) field 8 `object_lock_enabled`, a CREATE-only flag (feature bit 23); `document` on a
         # CREATE stays refused (the withdrawn [1] overload); the Dispatch's op is the 2-byte S3OperationId
         ("dispatch-bucket-create", "envelope",
          envelope(18, dispatch(tgt=bucket_target(1, name=b"photos"), op=BUCKET_OP_CREATE)), "ok"),
@@ -551,7 +602,7 @@ def cases():
         ("dispatch-bucket-delete-lock-enabled", "envelope",
          envelope(18, dispatch(tgt=bucket_target(2, bucket=BUCKET, lock=True), op=BUCKET_OP_DELETE)), "Unexpected"),
         ("dispatch-bucket-get-lock-config-lock-enabled", "envelope",
-         envelope(18, dispatch(tgt=bucket_target(9, bucket=BUCKET, lock=True), op=struct.pack(">H", 41))),
+         envelope(18, dispatch(tgt=bucket_target(11, bucket=BUCKET, lock=True), op=struct.pack(">H", 41))),
          "Unexpected"),
     ]
     c += meta_cases()

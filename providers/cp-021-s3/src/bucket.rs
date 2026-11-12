@@ -129,6 +129,65 @@ pub fn revoke_destination_grant_args(
     nv_stx_types::id::DestinationGrantId::parse_text(text).map_err(|_| bad())
 }
 
+/// (SEAM-21 slice 1, pilot) GetBucketLimits' checks, before any lookup: DeleteBucket's (a valid bucket name, no body,
+/// no refused header, no conditional); `op::classify` admitted the query `x-nv-stx-limits` alone.
+///
+/// # Errors
+/// As [`delete_bucket_args`].
+pub fn get_bucket_limits_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    delete_bucket_args(req)
+}
+
+/// The largest PutBucketLimits body (nv-stx-admission `bucket::LIMITS_BODY_MAX`, 4 KiB).
+pub const LIMITS_BODY_MAX: u64 = nv_stx_admission::bucket::LIMITS_BODY_MAX as u64;
+
+/// What [`put_bucket_limits_args`] accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimitsArgs {
+    /// The declared body length, 1..=[`LIMITS_BODY_MAX`].
+    pub body_len: u64,
+    /// The body digest the request names, if any, compared with the whole body before the change is parsed.
+    pub digest: Option<BodyDigest>,
+    /// The limits document generation the `If-Match` names (`"lim-<generation>"`; 0 for a bucket with no document).
+    pub expected_generation: u64,
+}
+
+/// (SEAM-21 slice 1, pilot) PutBucketLimits' head checks, before any lookup: PutBucketPolicy's (a valid bucket name, no
+/// refused header, a plain body of 1..=[`LIMITS_BODY_MAX`] bytes, at most one digest), and exactly one `If-Match`
+/// naming a limits ETag. The write is conditional by construction: a blind overwrite of the bucket's limits is never
+/// served (SEAM-21 §3.20 "If-Match on the document").
+///
+/// # Errors
+/// As [`put_bucket_policy_args`], with `ADM_LIMIT_ENCODING_INVALID` for a body over the bound; `ERR_PRECONDITION_REQUIRED`
+/// for no `If-Match`; `ERR_REVISION_CONFLICT` (412) for two of them or one that is not a `"lim-<generation>"` ETag (it
+/// can never match the document's).
+pub fn put_bucket_limits_args(req: &ParsedRequest<'_>) -> Result<LimitsArgs, S3Error> {
+    let (body_len, digest) = body_head(
+        req,
+        LIMITS_BODY_MAX,
+        nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID,
+        true,
+    )?;
+    let mut values = req
+        .headers()
+        .iter()
+        .filter(|&&(n, _)| n.eq_ignore_ascii_case(b"if-match"))
+        .map(|&(_, v)| v);
+    let first = values
+        .next()
+        .ok_or_else(|| fail(err::ERR_PRECONDITION_REQUIRED))?;
+    if values.next().is_some() {
+        return Err(fail(err::ERR_REVISION_CONFLICT));
+    }
+    let expected_generation = nv_stx_admission::bucket::parse_if_match(first)
+        .ok_or_else(|| fail(err::ERR_REVISION_CONFLICT))?;
+    Ok(LimitsArgs {
+        body_len,
+        digest,
+        expected_generation,
+    })
+}
+
 /// DeleteBucket's checks (§3.8 row 3): a valid bucket name, no body, no refused header.
 ///
 /// # Errors
@@ -491,13 +550,24 @@ fn config_body_head(
     max: u64,
     over: nv_stx_errors::ErrorCode,
 ) -> Result<(u64, Option<BodyDigest>), S3Error> {
+    body_head(req, max, over, false)
+}
+
+/// [`config_body_head`], with `If-Match` left to the caller when `if_match` is set (PutBucketLimits); every other
+/// conditional is refused as before.
+fn body_head(
+    req: &ParsedRequest<'_>,
+    max: u64,
+    over: nv_stx_errors::ErrorCode,
+    if_match: bool,
+) -> Result<(u64, Option<BodyDigest>), S3Error> {
     if !req.bucket().is_some_and(bucket_name) {
         return Err(fail(nv_stx_errors::dm::DM_INVALID_NAME));
     }
     // SEAM-07 INV-S3-22: a header this version cannot honour is refused, never ignored
     if req.headers().iter().any(|&(n, _)| {
         refused_on_any_op(n)
-            || conditional(n)
+            || (conditional(n) && !(if_match && n.eq_ignore_ascii_case(b"if-match")))
             || n.eq_ignore_ascii_case(b"content-encoding")
             || n.eq_ignore_ascii_case(b"x-amz-decoded-content-length")
             || n.eq_ignore_ascii_case(b"x-amz-confirm-remove-self-bucket-access")

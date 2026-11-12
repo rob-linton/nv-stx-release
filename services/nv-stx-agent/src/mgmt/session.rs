@@ -548,12 +548,26 @@ async fn route<S: AsyncRead + Unpin>(
         // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again; a
         // session whose account is no longer active (disabled, S0.7 WP-M0-07 task 7) is its own 403: as a 401 it had
         // no rendering, and the connection closed with no answer
-        Err(code)
-            if code == auz::AUZ_DEPENDENCY_UNAVAILABLE || code == auz::AUZ_PRINCIPAL_INACTIVE =>
-        {
-            return Answer::Refused(Refusal::problem(code));
+        Err(code) => {
+            // SEAM-14 INV-AUZ-13: a Recovery row exists only for the recovery session, so any credential that fails here
+            // on one is the wrong credential, 401 with its problem body, never an empty answer (an nvx1a_ whose
+            // principal holds no account would otherwise render AUZ_PRINCIPAL_INACTIVE). A failed store read stays the
+            // dependency's 503. Route-local until the general refusal rule after #1499 lands; remove it then.
+            let path = head
+                .target
+                .split_once('?')
+                .map_or(head.target.as_str(), |(p, _)| p);
+            if code != auz::AUZ_DEPENDENCY_UNAVAILABLE
+                && route::resolve(&head.method, path)
+                    .is_some_and(|(row, _)| matches!(row.class, RouteClass::Recovery { .. }))
+            {
+                return Answer::Unauthenticated(auz::AUZ_TOKEN_INVALID);
+            }
+            if code == auz::AUZ_DEPENDENCY_UNAVAILABLE || code == auz::AUZ_PRINCIPAL_INACTIVE {
+                return Answer::Refused(Refusal::problem(code));
+            }
+            return Answer::Unauthenticated(code);
         }
-        Err(code) => return Answer::Unauthenticated(code),
     };
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
@@ -716,6 +730,24 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.system_health.get" => system_health(host),
         // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
         "search.query" => super::search::search(&rq.body, &session, host).await,
+        // S4.2 g: ADMIN B/metadata-indexes through the CP-019 broker, admitted as the search is (SEAM-03 INV-MD-28)
+        "namespaces.buckets.metadata_indexes.list" => {
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find_map(|(k, v)| (*k == name).then_some(*v))
+                    .unwrap_or_default()
+            };
+            let query = rq.target.split_once('?').map(|(_, q)| q);
+            super::indexes::list(
+                param("namespace_id"),
+                param("bucket_id"),
+                query,
+                &session,
+                host,
+            )
+            .await
+        }
         // served above, before the body is read (WP-D3-22 task 3)
         "system.observability.config.validate" => concealed(),
         // S4.22 S1: the stored export-sink configuration, for node.admin only
@@ -1033,14 +1065,15 @@ fn node_services(
 }
 
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider
-/// entry's state taken from its own supervisor (CP-023's session, CP-020's management session; `not_installed` when
-/// node.toml does not host it).
-fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
+/// entry's state taken from its own supervisor (CP-023's and CP-006's sessions, CP-020's management session;
+/// `not_installed` when node.toml does not host it).
+pub(crate) fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
     let mut services = node::empty_host_services();
     // SEAM-17 INV-MGT-06: one provider down fails only its entry; each entry reads only its own supervisor
     for (service, status) in [
         (node::CP023_PROVIDER_SERVICE, &host.provider),
         (node::CP020_PROVIDER_SERVICE, &host.cp020),
+        (node::CP006_PROVIDER_SERVICE, &host.cp006),
     ] {
         let state = status.get().as_str();
         for s in services.iter_mut().filter(|s| s.service == service) {
@@ -1188,7 +1221,11 @@ fn system_metrics(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) ->
     let Some(source) = host.metrics.as_ref() else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let families = source.families();
+    let mut families = source.families();
+    // S4.22 S3: CP-006's export self-metrics, from the report its supervisor left (SEAM-18 ruling Q2)
+    families.extend(super::metrics_read::export_families(
+        host.cp006_export.get().as_ref(),
+    ));
     match super::metrics_read::system_exposition(&families) {
         Ok((text, dropped)) => {
             if dropped > 0 {

@@ -77,7 +77,10 @@ impl BucketCurrencyCheck for BucketCurrency<'_> {
         }
         let digest = match &body.binding.target {
             // S1.14 task 3: a principal create names no bucket either, so it binds the carried set as a create does
-            BucketAdminTarget::Create { .. } | BucketAdminTarget::CreatePrincipal => self
+            // S4.7: an identity-mapping operation names no bucket either
+            BucketAdminTarget::Create { .. }
+            | BucketAdminTarget::CreatePrincipal
+            | BucketAdminTarget::IdentityAdmin => self
                 .carried_guards
                 .ok_or(AuthError::DependencyUnavailable)?,
             BucketAdminTarget::Delete { bucket } => self
@@ -109,6 +112,9 @@ pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refus
         | px::BUCKET_OP_PUT_VERSIONING
         | px::BUCKET_OP_CREATE_GRANT
         | px::BUCKET_OP_REVOKE_GRANT
+        // Slice 1 of SEAM-21: and the bucket-limits read and write
+        | px::BUCKET_OP_GET_LIMITS
+        | px::BUCKET_OP_PUT_LIMITS
         // S4.6 Object Lock slice 2: the lock configuration's write and read name an existing bucket too
         | px::BUCKET_OP_PUT_LOCK_CONFIG
         | px::BUCKET_OP_GET_LOCK_CONFIG => {
@@ -133,17 +139,34 @@ pub(crate) fn operation_of(
         px::BUCKET_OP_PUT_VERSIONING => Ok(authority::op::PUT_BUCKET_VERSIONING),
         px::BUCKET_OP_CREATE_GRANT => Ok(authority::op::CREATE_DESTINATION_GRANT),
         px::BUCKET_OP_REVOKE_GRANT => Ok(authority::op::REVOKE_DESTINATION_GRANT),
+        px::BUCKET_OP_GET_LIMITS => Ok(authority::op::GET_BUCKET_LIMITS),
+        px::BUCKET_OP_PUT_LIMITS => Ok(authority::op::PUT_BUCKET_LIMITS),
         px::BUCKET_OP_PUT_LOCK_CONFIG => Ok(authority::op::PUT_OBJECT_LOCK_CONFIGURATION),
         px::BUCKET_OP_GET_LOCK_CONFIG => Ok(authority::op::GET_OBJECT_LOCK_CONFIGURATION),
         _ => Err(structure()),
     }
 }
 
-/// The kind 13 target a `Dispatch` names: a bucket op (EXEC tag 9) or, S1.14 task 3, a CreateTenantPrincipal (tag 10).
+/// The kind 13 target a `Dispatch` names: a bucket op (EXEC tag 9) or, S1.14 task 3, a CreateTenantPrincipal (tag 10),
+/// or, S4.7, an identity-mapping operation (tag 12).
 #[derive(Clone, Copy)]
 pub(crate) enum AdminTarget<'a> {
     Bucket(&'a px::BucketTarget),
     Principal(&'a px::PrincipalTarget),
+    Identity(&'a px::IdentityMappingTarget),
+}
+
+/// (S4.7) The SEAM-07 §3.9 operation an identity-mapping target's op names (`validate_target` refused every other op).
+pub(crate) fn identity_operation_of(
+    t: &px::IdentityMappingTarget,
+) -> Result<nv_stx_types::context::OperationCode, Refused> {
+    match t.op {
+        px::IDENTITY_MAPPING_OP_PUT => Ok(authority::op::PUT_IDENTITY_MAPPING),
+        px::IDENTITY_MAPPING_OP_GET => Ok(authority::op::GET_IDENTITY_MAPPING),
+        px::IDENTITY_MAPPING_OP_DELETE => Ok(authority::op::DELETE_IDENTITY_MAPPING),
+        px::IDENTITY_MAPPING_OP_LIST => Ok(authority::op::LIST_IDENTITY_MAPPINGS),
+        _ => Err(structure()),
+    }
 }
 
 impl AdminTarget<'_> {
@@ -154,6 +177,7 @@ impl AdminTarget<'_> {
                 Ok(BucketAdminTarget::CreatePrincipal)
             }
             Self::Principal(_) => Err(structure()),
+            Self::Identity(t) => identity_operation_of(t).map(|_| BucketAdminTarget::IdentityAdmin),
         }
     }
 
@@ -164,6 +188,7 @@ impl AdminTarget<'_> {
                 Ok(authority::op::CREATE_PRINCIPAL)
             }
             Self::Principal(_) => Err(structure()),
+            Self::Identity(t) => identity_operation_of(t),
         }
     }
 }
@@ -207,6 +232,28 @@ pub(crate) fn admit_principal(
         env,
         d,
         AdminTarget::Principal(t),
+        received_at,
+    )
+}
+
+/// (S4.7) Admits an `IdentityMapping` `Dispatch` by the same rows as [`admit_principal`]: the kind 13 token's target is
+/// `IdentityAdmin`, its operation the target's (65-68), and the context names no bucket and no object.
+pub(crate) fn admit_identity_mapping(
+    s: &mut ExecSession,
+    authority: AuthoritySource<'_>,
+    carried_guards: Option<[u8; 16]>,
+    env: &proto::Envelope,
+    d: &px::Dispatch,
+    t: &px::IdentityMappingTarget,
+    received_at: Instant,
+) -> Result<BucketAdmitted, Refused> {
+    admit_admin(
+        s,
+        authority,
+        carried_guards,
+        env,
+        d,
+        AdminTarget::Identity(t),
         received_at,
     )
 }
@@ -307,9 +354,9 @@ fn admit_admin(
     .map_err(revalidate_refusal)?;
     // d2: SEAM-08 INV-RPC-01, the context is the envelope's; a create names no bucket and no object
     let bucket_ok = match target {
-        BucketAdminTarget::Create { .. } | BucketAdminTarget::CreatePrincipal => {
-            ctx.bucket().is_none()
-        }
+        BucketAdminTarget::Create { .. }
+        | BucketAdminTarget::CreatePrincipal
+        | BucketAdminTarget::IdentityAdmin => ctx.bucket().is_none(),
         BucketAdminTarget::Delete { bucket } => ctx.bucket().map(|b| b.bucket) == Some(bucket),
     };
     if *ctx.scope() != scope

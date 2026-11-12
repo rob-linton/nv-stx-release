@@ -1684,6 +1684,31 @@ impl ExecClient {
         }
     }
 
+    /// (S4.7) One identity-mapping operation (`target.op`): a unary `Dispatch` with the `IdentityMapping` target whose
+    /// only answer is `Completed` with `IdentityMappingDone`. Never replayed (a session lost after `Dispatched` is
+    /// outcome-unknown), as a principal create.
+    pub(crate) async fn identity_mapping(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::IdentityMappingTarget,
+    ) -> Result<px::IdentityMappingDone, ExecFail> {
+        let op = Operation::identity_mapping(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::IdentityMapping(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::IdentityMapping(done) => Ok(done),
+            _ => Err(internal("an identity-mapping Completed outside its shape")),
+        }
+    }
+
     /// One CreateBucket (bucket ops PR2b): reserve a Write grant, then a unary `Dispatch` with the `Bucket` target
     /// whose only answer is `Completed` with `BucketDone`. Never replayed: a lost session or a deadline is a retryable
     /// refusal, and a client retry of a create that had committed answers 409 BucketAlreadyOwnedByYou.
@@ -1803,6 +1828,30 @@ impl ExecClient {
         {
             px::outcome::Kind::LegalHold(done) => Ok(done.status == px::LEGAL_HOLD_ON),
             _ => Err(internal("a legal-hold read Completed outside its shape")),
+        }
+    }
+
+    /// (S4.6 Object Lock slice 2) One unary GetObjectRetention `Metadata` dispatch. Its only answer is `Completed` with
+    /// `RetentionDone` (validated: a mode exactly with a non-zero date). Never replayed.
+    pub(crate) async fn retention_read(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::MetadataTarget,
+    ) -> Result<px::RetentionDone, ExecFail> {
+        let op = Operation::metadata(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Metadata(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::Retention(done) => Ok(done),
+            _ => Err(internal("a retention read Completed outside its shape")),
         }
     }
 

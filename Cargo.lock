@@ -2002,6 +2002,7 @@ dependencies = [
  "nv-stx-admission",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -2018,6 +2019,7 @@ dependencies = [
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
+ "nv-stx-cp-006-telemetry-export",
  "nv-stx-cp-020-rack-telemetry",
  "nv-stx-cp-023-admin",
  "nv-stx-errors",
@@ -2191,8 +2193,16 @@ dependencies = [
 name = "nv-stx-cp-006-telemetry-export"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-extension-api",
+ "nv-stx-net",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-telemetry",
+ "nv-stx-types",
+ "prost 0.14.4",
+ "rcgen",
+ "rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -2276,6 +2286,7 @@ name = "nv-stx-cp-019-tikv-metadata"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-errors",
  "nv-stx-format",
@@ -2328,6 +2339,7 @@ dependencies = [
  "aws-lc-rs",
  "crc-fast",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",
@@ -2649,6 +2661,7 @@ dependencies = [
  "nv-stx-kernel-clock",
  "nv-stx-kms-client",
  "nv-stx-locks",
+ "nv-stx-md5x",
  "nv-stx-metadata",
  "nv-stx-mgmt-api",
  "nv-stx-net",
@@ -2683,6 +2696,13 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-types",
  "zeroize",
+]
+
+[[package]]
+name = "nv-stx-md5x"
+version = "0.1.0"
+dependencies = [
+ "md-5",
 ]
 
 [[package]]
@@ -2765,6 +2785,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "md-5",
+ "nv-stx-admission",
  "nv-stx-alloc-count",
  "nv-stx-billing",
  "nv-stx-encoded-store",

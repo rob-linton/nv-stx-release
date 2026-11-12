@@ -166,6 +166,8 @@ pub(crate) fn takes_body(op: S3OperationId) -> bool {
             | S3OperationId::PutBucketVersioning
             | S3OperationId::PutObjectTagging
             | S3OperationId::PutObjectLegalHold
+            | S3OperationId::PutObjectRetention
+            | S3OperationId::PutBucketLimits
             | S3OperationId::PutObjectLockConfiguration
     )
 }
@@ -425,32 +427,73 @@ pub(super) fn issue_object_io(
     let ops = capability::issue_row(kind, ctx.operation())
         .map(|row| row.ops)
         .ok_or_else(|| code(err::ERR_INTERNAL))?;
-    // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
-    capability::issue(
-        &IssueRequest {
-            ctx,
-            accepted: &decided.accepted,
-            authority,
-            write_generation: write,
-            read_generation: read,
-            range,
-            kind,
-            ops,
-            holder: holder(peer),
-            issuer: peer.own,
-            provider_profile: decided.view.storage_provider_profile_generation,
-            plugin_binding: None,
-            // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
-            issued_at_ms: 0,
-            // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
-            // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
-            ttl_ms: Some(DATA_TOKEN_TTL_MS),
-            io,
-        },
+    issue_object_ops(
+        ctx,
+        decided,
+        authority,
+        peer,
         capability_id,
-        &peer.cap_key,
+        (write, read),
+        range,
+        kind,
+        ops,
+        io,
     )
-    .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
+}
+
+/// [`issue_object_io`] with the ops named (S4.6 Object Lock slice 2: a PutObjectRetention whose GOVERNANCE bypass the
+/// SEAM-14 decision allowed asks for `RETENTION | RETENTION_BYPASS`, the one widening K2 takes); the kernel issuer
+/// refuses any other ops than its row's.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one issuance's inputs, each from its own source"
+)]
+pub(super) fn issue_object_ops(
+    ctx: &nv_stx_types::context::RequestContext,
+    decided: &Decided,
+    authority: &AuthenticatedNamespaceAuthority,
+    peer: &ExecPeer,
+    capability_id: nv_stx_types::id::ScopedCapabilityId,
+    (write, read): (
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<nv_stx_types::id::InternalGenerationId>,
+    ),
+    range: ByteRange,
+    kind: CapKind,
+    ops: nv_stx_auth::capability::CapOps,
+    io: Option<&[u8]>,
+) -> Result<capability::IssuedCapability, S3Error> {
+    // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
+    let req = IssueRequest {
+        ctx,
+        accepted: &decided.accepted,
+        authority,
+        write_generation: write,
+        read_generation: read,
+        range,
+        kind,
+        ops,
+        holder: holder(peer),
+        issuer: peer.own,
+        provider_profile: decided.view.storage_provider_profile_generation,
+        plugin_binding: None,
+        // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
+        issued_at_ms: 0,
+        // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
+        // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
+        ttl_ms: Some(DATA_TOKEN_TTL_MS),
+        io,
+    };
+    // S4.6 Object Lock slice 2: the bypass bit only with the accepted second decision, which the kernel checks again
+    let issued = if ops.contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS) {
+        let Some(bypass) = decided.bypass_governance.as_ref() else {
+            return Err(code(auz::AUZ_CAPABILITY_INVALID));
+        };
+        capability::issue_governance_bypass(&req, bypass, capability_id, &peer.cap_key)
+    } else {
+        capability::issue(&req, capability_id, &peer.cap_key)
+    };
+    issued.map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
 }
 
 /// The capability holder: the session's storage worker, as verified at HELLO_ACK (SEAM-14 §3.15, K3).
@@ -1051,10 +1094,23 @@ impl<C: MonotonicClock> Pipeline<C> {
                 _ => None,
             },
         };
-        // WP RDMA R1: a cuObject GET (a signed `x-amz-rdma-token`, admitted by CP-021) keeps the resolved path below,
-        // which checks the client's region against the resolved length before any transfer and writes the body there;
-        // the unresolved read would serve it inline over the connection, a transport the client did not ask for
-        let cuobject = get && nv_stx_cp_021_s3::adapter::cuobject_token(r.p).is_some();
+        // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): a cuObject GET (a signed `x-amz-rdma-token`, admitted by
+        // CP-021 only signed and only with a provider, `with_cuobject_get`) has its descriptor parsed before any read; a
+        // malformed one, or one with no provider, never reaches a transfer. Its bytes go into the client's region, never
+        // inline over the connection (a transport the client did not ask for). S5.13 (XO GO, 12 November 2026): it takes
+        // the unresolved read below too, so it pays no C2 `ResolveRead` (r4b block A: 5.87 ms of an 11 ms 1 MiB GET at
+        // c1); the region is checked against the length the worker confirms, before any byte
+        let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p).filter(|_| get) {
+            None => None,
+            Some(t) => {
+                let Some(w) = self.direct.clone() else {
+                    return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
+                };
+                let d = nv_stx_transport::cuobject::Descriptor::parse(t)
+                    .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
+                Some((w, d))
+            }
+        };
         // S4.6 slice 2 (XO): in an Enabled or Suspended bucket the current version may be a delete marker, whose GET is
         // 404 with `x-amz-delete-marker: true`; storage answers a marker exactly as an absent key (SEAM-20 INV-ERR-06),
         // so the lb resolves first there (one C2 read, versioned buckets only) and `resolve_current` refuses a marker. A
@@ -1071,7 +1127,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-07 INV-S3-32: a GET of `versionId=null` (or of a named version) takes the resolved path below, never this
         // unresolved one (`unresolved_if_match` is `None` unless the selector is `Current`): CP-019 names the generation,
         // which the capability binds before any read
-        if let (true, false, Some(if_match)) = (get, cuobject, unresolved_if_match) {
+        if let (true, Some(if_match)) = (get, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
@@ -1110,6 +1166,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             let adapter = &self.adapter;
             let request_id = &r.header.request_id;
             let close = r.close;
+            // S5.13: a cuObject GET's region, checked in `render`; `short` records that it was too small
+            let region = direct.as_ref().map(|(_, d)| d.clone());
+            let mut short = false;
             // the head the worker confirms is the one rendered: its generation, length, ETag, type, time, version
             // and the bytes it serves (SEAM-08 HeadConfirm 3-8), so headers and body come from one snapshot
             let mut render = |hc: &px::HeadConfirm| -> Option<Vec<u8>> {
@@ -1117,6 +1176,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .served
                     .map_or((0, hc.length), |s| (s.start, s.end_exclusive));
                 let len = end.checked_sub(first)?;
+                // S5.13 (SEAM-07 §3.20 "Ranges"): the bytes served must fit the client's region, else 416 before any
+                // byte is written there (the stream is refused at `Accepted`)
+                if region.as_ref().is_some_and(|d| !d.holds(0, len)) {
+                    short = true;
+                    return None;
+                }
                 // a commit time ResolveRead would refuse to answer (ERR_INTERNAL) is never rendered either
                 if hc.last_modified_ms == 0 {
                     return None;
@@ -1154,24 +1219,52 @@ impl<C: MonotonicClock> Pipeline<C> {
                 if !(200..300).contains(&head.status) {
                     return None;
                 }
-                let framed = super::render::frame(&head, true, close);
+                // a cuObject GET's head reaches the client only after its last RDMA write (`direct_reply`)
+                let framed = if region.is_some() {
+                    Vec::new()
+                } else {
+                    super::render::frame(&head, true, close)
+                };
                 rendered = Some((head, len));
                 Some(framed)
             };
             let emit_at = Instant::now();
-            let mut out = GetOut::pending(body);
-            let result = exec
-                .get_unresolved(&eh, parts, target, &mut render, &mut out)
-                .await;
-            let started = out.started();
-            return match (result, rendered) {
-                (Ok(()), Some((head, len))) => {
-                    self.stage.meters.emit.record(len, emit_at.elapsed());
-                    Ok(Relayed::Streamed {
-                        head,
-                        aborted: None,
-                    })
+            let (result, started, written) = match direct {
+                None => {
+                    let mut out = GetOut::pending(&mut *body);
+                    let result = exec
+                        .get_unresolved(&eh, parts, target, &mut render, &mut out)
+                        .await;
+                    (result, out.started(), None)
                 }
+                // nothing of a cuObject GET is on the connection before its reply, so any failure still renders
+                Some((writer, region)) => {
+                    let mut sink = super::direct::DirectSink::new(writer, region);
+                    let mut out = GetOut::pending(&mut sink);
+                    let result = exec
+                        .get_unresolved(&eh, parts, target, &mut render, &mut out)
+                        .await;
+                    drop(out);
+                    (result, false, Some(sink.written()))
+                }
+            };
+            if short {
+                return Err(code(dm::DM_RANGE_INVALID));
+            }
+            return match (result, rendered) {
+                (Ok(()), Some((head, len))) => match written {
+                    None => {
+                        self.stage.meters.emit.record(len, emit_at.elapsed());
+                        Ok(Relayed::Streamed {
+                            head,
+                            aborted: None,
+                        })
+                    }
+                    Some(written) if written == len => {
+                        direct_reply(head, written, r.close, body).await
+                    }
+                    Some(_) => Err(code(err::ERR_INTERNAL)),
+                },
                 (Ok(()), None) => Err(code(err::ERR_INTERNAL)),
                 // nothing on the connection yet: the worker's refusal renders as a resolved GET's would (a miss and a
                 // current delete marker are the one concealed NoSuchKey, IO_NOT_FOUND; 412; 416; 403 unreleased)
@@ -1202,21 +1295,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
         }
         if get {
-            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
-            // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): CP-021 admitted the token only signed and only with a
-            // provider (`with_cuobject_get`); the descriptor is parsed before any read, and a malformed one, or one
-            // with no provider, never reaches a transfer
-            let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p) {
-                None => None,
-                Some(t) => {
-                    let Some(w) = self.direct.clone() else {
-                        return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
-                    };
-                    let d = nv_stx_transport::cuobject::Descriptor::parse(t)
-                        .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
-                    Some((w, d))
-                }
-            };
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists. A cuObject GET comes here
+            // only with a named version, an If-Match the wire cannot carry, or a holder's plan (E4b); its descriptor
+            // was parsed above
             // E4b: the plan the session was routed by, when there is one (never a second snapshot)
             let plan = match r.resolved {
                 Some(Ok(plan)) => plan.clone(),
@@ -1757,7 +1838,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
         std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
         nv_stx_transport::cuobject::Descriptor,
     ),
-    mut rendered: S3Response,
+    rendered: S3Response,
     close: bool,
     body: &mut W,
 ) -> Result<Relayed, S3Error> {
@@ -1778,6 +1859,17 @@ async fn direct_get<W: AsyncWrite + Unpin>(
     if sink.written() != read.len {
         return Err(code(err::ERR_INTERNAL));
     }
+    direct_reply(rendered, sink.written(), close, body).await
+}
+
+/// A cuObject GET's reply once its `written` bytes are in the client's region (WP RDMA R1): the rendered head with
+/// `Content-Length: 0` and `x-amz-rdma-reply`, and no body on the connection.
+async fn direct_reply<W: AsyncWrite + Unpin>(
+    mut rendered: S3Response,
+    written: u64,
+    close: bool,
+    body: &mut W,
+) -> Result<Relayed, S3Error> {
     for (name, value) in &mut rendered.headers {
         if name.eq_ignore_ascii_case("Content-Length") {
             *value = "0".to_owned();
@@ -1785,7 +1877,7 @@ async fn direct_get<W: AsyncWrite + Unpin>(
     }
     rendered
         .headers
-        .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
+        .push(("x-amz-rdma-reply", super::direct::reply(written)));
     let framed = super::render::frame(&rendered, true, close);
     // R4: the reply after the last RDMA write is the child span `lb.reply_head` (bed_spans)
     let timer = crate::spans::Timer::start();

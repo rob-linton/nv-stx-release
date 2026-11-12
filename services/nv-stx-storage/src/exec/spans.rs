@@ -27,7 +27,9 @@
 //! (admission, SEAM-14 §3.15 steps 1-7; not a provider call, timed for the PUT split of D37 item C), `cp019.resolve` (the
 //! GET's version resolve and plan), `cp019.permit_view` (a PUT's fresh view at the permit re-run, before publication),
 //! `cp019.publish` (the PUT's publication commit), `cp014.read` (pool reads),
-//! `cp014.write` (pool writes), `cp014.release` (the PUT's stream release) and `cp019.commit_part` (a part's commit).
+//! `cp014.write` (pool writes), `cp014.release` (the PUT's stream release), `cp019.commit_part` (a part's commit),
+//! and for a DELETE `cp019.version_root` (the version's root, read before the DELETE) and `cp019.delete` (the DELETE's
+//! transaction; its begin, lock, read and commit split is CP-019's `cp019.phase` debug line).
 //! Two PUT phases that are not provider calls are timed too (D36, the XO's order of 7 November 2026: split the tail
 //! of a PUT before cutting it): `exec.body` (`Accepted` sent to every window durable and the first other event in
 //! hand, so its end is the wall end of the writes `cp014.write` sums) and `exec.permit_wait` (from there to the lb's
@@ -87,6 +89,7 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Bucket(_)) => "bucket",
         Some(Kind::Principal(_)) => "principal",
         Some(Kind::WriterLock(_)) => "writer_lock",
+        Some(Kind::IdentityMapping(_)) => "identity_mapping",
         None => "unknown",
     }
 }

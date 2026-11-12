@@ -34,6 +34,8 @@ pub(crate) fn completed(
                 bucket: bucket.as_bytes().to_vec(),
                 commit_id: commit_id.as_bytes().to_vec(),
                 grant_id: created.map(|g| g.as_bytes().to_vec()).unwrap_or_default(),
+                document: Vec::new(),
+                limits_generation: 0,
                 object_lock: Vec::new(),
             })),
         }),
@@ -57,6 +59,7 @@ mod tests {
             document: Vec::new(),
             release_digest: digest,
             grant_id: grant,
+            expected_generation: 0,
             object_lock_enabled: false,
         }
     }

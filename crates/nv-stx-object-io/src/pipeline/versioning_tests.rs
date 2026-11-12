@@ -169,26 +169,44 @@ impl VersionPolicy for Locking {
         encode_config(next)
     }
     fn legal_hold(&self, lock: Option<&[u8]>) -> Result<LegalHold, NvStxError> {
-        match lock {
-            None => Ok(LegalHold::Off),
-            Some([0x01]) => Ok(LegalHold::On),
-            Some(_) => Err(refuse(err::ERR_INTERNAL)),
-        }
+        Ok(if lock_state(lock)?.0 {
+            LegalHold::On
+        } else {
+            LegalHold::Off
+        })
     }
     fn set_legal_hold(
         &self,
         lock: Option<&[u8]>,
         hold: LegalHold,
     ) -> Result<Option<Vec<u8>>, NvStxError> {
-        self.legal_hold(lock)?;
-        Ok((hold == LegalHold::On).then(|| vec![0x01]))
+        let (_, r) = lock_state(lock)?;
+        Ok(encode_lock(hold == LegalHold::On, r))
+    }
+    fn admit_retention(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        self.admit_legal_hold(bucket_lock)
+    }
+    fn retention(&self, lock: Option<&[u8]>) -> Result<Option<Retention>, NvStxError> {
+        Ok(lock_state(lock)?.1)
+    }
+    fn set_retention(
+        &self,
+        lock: Option<&[u8]>,
+        retention: Option<Retention>,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        let (h, _) = lock_state(lock)?;
+        Ok(encode_lock(h, retention))
     }
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
-        match self.legal_hold(lock)? {
-            LegalHold::Off => Ok(()),
-            LegalHold::On => {
-                Err(NvStxError::builder(nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE).build())
-            }
+        use nv_stx_errors::lk;
+        match lock_state(lock)? {
+            (true, _) => Err(NvStxError::builder(lk::LK_LEGAL_HOLD_ACTIVE).build()),
+            (false, Some(r)) => Err(NvStxError::builder(match r.mode {
+                RetentionMode::Compliance => lk::LK_COMPLIANCE_IMMUTABLE,
+                RetentionMode::Governance => lk::LK_RETENTION_ACTIVE,
+            })
+            .build()),
+            (false, None) => Ok(()),
         }
     }
     /// S4.6 Object Lock slice 2 step 2d, as the ruling's table: no rule none; a rule without time
@@ -198,7 +216,7 @@ impl VersionPolicy for Locking {
         &self,
         bucket_lock: Option<&[u8]>,
         now: Option<QualifiedTime>,
-    ) -> Result<Option<Retention>, NvStxError> {
+    ) -> Result<Option<RuleRetention>, NvStxError> {
         let Some(b) = bucket_lock else {
             return Ok(None);
         };
@@ -207,10 +225,60 @@ impl VersionPolicy for Locking {
             (Some(_), None) => {
                 Err(NvStxError::builder(nv_stx_errors::lk::LK_TIME_UNQUALIFIED).build())
             }
-            (Some(r), Some(t)) => Ok(Some(Retention {
+            (Some(r), Some(t)) => Ok(Some(RuleRetention {
                 mode: r.mode,
                 retain_until_ms: t.upper_ms.saturating_add(86_400_000),
             })),
+        }
+    }
+}
+
+/// [`Locking`]'s lock state: `[0x01]` a hold alone; `[hold, mode, retain_until_ms i64 BE]` (10 bytes) with a
+/// retention (mode 1 GOVERNANCE, 2 COMPLIANCE).
+pub(crate) fn lock_state(lock: Option<&[u8]>) -> Result<(bool, Option<Retention>), NvStxError> {
+    let Some(b) = lock else {
+        return Ok((false, None));
+    };
+    if b == [0x01] {
+        return Ok((true, None));
+    }
+    let [h, m, rest @ ..] = b else {
+        return Err(refuse(err::ERR_INTERNAL));
+    };
+    let mode = match m {
+        1 => RetentionMode::Governance,
+        2 => RetentionMode::Compliance,
+        _ => return Err(refuse(err::ERR_INTERNAL)),
+    };
+    let until: [u8; 8] = rest.try_into().map_err(|_| refuse(err::ERR_INTERNAL))?;
+    if *h > 1 {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let ms = i64::from_be_bytes(until);
+    Ok((
+        *h == 1,
+        Some(Retention {
+            mode,
+            retain_until: nv_stx_locks::time::UnixMillis::from_millis(ms),
+        }),
+    ))
+}
+
+/// The bytes [`lock_state`] reads (`None`: no lock state left).
+pub(crate) fn encode_lock(hold: bool, r: Option<Retention>) -> Option<Vec<u8>> {
+    match (hold, r) {
+        (false, None) => None,
+        (true, None) => Some(vec![0x01]),
+        (h, Some(r)) => {
+            let mut v = vec![
+                u8::from(h),
+                match r.mode {
+                    RetentionMode::Governance => 1,
+                    RetentionMode::Compliance => 2,
+                },
+            ];
+            v.extend_from_slice(&r.retain_until.as_millis().to_be_bytes());
+            Some(v)
         }
     }
 }

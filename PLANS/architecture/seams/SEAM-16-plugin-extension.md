@@ -331,7 +331,7 @@ Generation semantics owned here (types in SEAM-02 §3.8):
 | `ProviderProfileGeneration` | Change of required provider digests, compatibility/security floor, resource limits or protection/transport profile for a namespace/service role [ARCH] (MVP §6 L486) | Provider-dependent operations, receipts naming the provider |
 | `InstallationGeneration` [PROPOSED name; `ConfigGeneration` type] | Installation pin, configuration, desired state, ceilings, revocation | Bindings under the installation |
 | `LeaseGeneration` (EXT part) | Job lease grant or takeover | Stale worker output and checkpoints [ARCH] (MKT §16 L716) |
-| `RevocationFloor` [PROPOSED] `u64` per `(package, scope)` | Every revoke | Restore and re-enable cannot revive older releases [ARCH] (MVP §14 L999; CONF §14 L567) |
+| `RevocationFloor` [PROPOSED] `u64`, node scope: per package on the node (#1909 4259febd2) | Every revoke (SEAM-17 §3.12's `POST /v1/system/plugin-installations/{installation_id}/revoke`, `system.plugin_installations.revoke`, of an `active` installation): the revoked release's manifest `security_version` + 1, raised to the highest floor already held in its scope and never lowered (a kept manifest with no readable `u32` `security_version` refuses the revoke `DEP_MANIFEST_UNKNOWN_REQUIRED`, nothing written), kept in the revoked `0x8032` `InstallationRecord` as key 7 (SEAM-19 §3.20's `0x8032` row) and copied into that installation's removal record, so the floor survives removal. The scope is a fail-closed union: a floor-carrying record (state `revoked`, or a removal whose prior state is `revoked`) counts when its instance is the new installation's, or when its artifact is still staged under the new release's package name (`services/nv-stx-agent/src/mgmt/installations.rs` `floor_carrying`, `scope_floor` L790-815, the revoke L1941) [PROPOSED] | An installation create of a release in the scope with `security_version` below the floor, or with none readable, is refused (`DEP_ROLLBACK_REFUSED`); equal to the floor is admitted; the revoked digest itself stays refused on every instance (`DEP_ARTIFACT_REVOKED`) (installations.rs L551-564, L529). A revoked current installation never starts at boot and is stopped (`nv_stx_config::provider_run` `runs`/`stops`, L45, L67). Restore and re-enable cannot revive older releases [ARCH] (MVP §14 L999; CONF §14 L567) |
 
 ### 3.4 Package manifest
 
@@ -714,6 +714,15 @@ stateDiagram-v2
 
 [ARCH] Cache eviction cannot free an active executable mapping or an in-flight transfer (DIST §4 L119).
 
+[PROPOSED] As built (S2.2 task 5c, #1908 103face8e): `Staged -> [*]` is SEAM-17's `DELETE
+/v1/system/plugin-packages/staged/{artifact_digest}`. It removes a staged artifact only when nothing references it:
+an installation whose latest `0x8032` record is in any state but `removed` pins the digest (`failed` and `revoked`
+count), an upload of it is `open` or `completing`, a provider session is up from its release (a hosted provider's
+supervisor admitted it, even after its installation is gone), or, for a `core` artifact, it is the running core or
+named by an unsettled core upgrade. Any of these is `409` `EXT_PACKAGE_REFERENCED`, nothing journalled and the tree
+kept. Otherwise one batch journals the `0x8030` payload-version-2 `removed` record and `ext.package.staged_removed`,
+and the tree is removed after it (`services/nv-stx-agent/src/mgmt/package/staged_remove.rs` L18-30, L252).
+
 #### 3.7.2 Installation (system, tenant, node-local)
 
 Installation status distinguishes staged, waiting-for-dependencies, active, failed and removed [ARCH]
@@ -761,6 +770,42 @@ stateDiagram-v2
 | Disable, revoke, remove and drain/cancel are core-authorized and independent of validators, choice callbacks, worker health, stored-settings validity or a present release | [ARCH] (PCFG §3 L79; MKT §9 L324; CPD §4 L169) |
 | Core artifacts never use the plugin-installation routes; core upgrade is its own privileged operation | [ARCH] (ADMIN §1.1 L30; MVP §3 L242) |
 | Package removal/reinstallation retains enrollment and security floors, runtime fencing and the warning-only policy | [ARCH] (MVP §20 L1420) |
+
+[PROPOSED] **As built for system provider installations on the node** (S2.2: tasks 5b, 5c and 5d-a in #1908
+103face8e, 5d-b-1/5d-b in #1931 27f38ecd3, the revoke in #1909 4259febd2, M3 in #1940 9341ef8a0, 5d-b-3 in #1969
+e9839f185; `services/nv-stx-agent/src/mgmt/installations.rs` module doc L1-108). The record's `state` is the
+effective state and the desired state is kept beside it (SEAM-19 §3.20 `0x8032`):
+
+- **Desired vs effective.** `PATCH …/{installation_id}` records the desired state only (`enabled` or `disabled`),
+  in one batch with its audit record. The provider unit follows the journal: an instance runs iff its deciding
+  record (its current installation's latest) is `active` with desired `enabled`, and is stopped when that record is
+  `active` with desired `disabled`, `failed`, `removed` or `revoked` (`crates/nv-stx-config/src/provider_run.rs`
+  L7-20, `runs` L45, `stops` L67). So a disable stops the provider and an enable starts it at the provider set's next
+  reconcile. An enable of a `revoked` installation is `DEP_ARTIFACT_REVOKED`; of a `failed` one `ERR_UNSUPPORTED`
+  (the retry edge is not built) (installations.rs L905-930).
+- **Revoke** (`POST …/{installation_id}/revoke`, body `reason` required, `mode` `drain` (default) or `cancel`): only
+  an `active` installation (desired enabled or disabled) with nothing pending; anything else is `409`
+  `EXT_INSTALLATION_ACTIVE`, nothing journalled. One batch: the `0x8032` version-4 `revoked` record (key 7 the §3.3
+  `RevocationFloor`, key 25 the reason), the operation (`succeeded`) and `ext.installation.revoked`. The mode is held
+  in process only, never on the record, and appears only in the audit details: `drain` sends `nvpv/1` `SHUTDOWN` and
+  waits up to 10 s (`REVOKE_DRAIN_GRACE`, `mgmt/providers.rs` L633) for the session to close, then the helper's
+  Stop; `cancel`, or no mode in process (after a restart), stops at once (providers.rs L11-13).
+- **Removal** (`DELETE …/{installation_id}[?teardown=drain|cancel]`, default `drain`): removable are `failed` or
+  `revoked` with no provider session up from its release, and `active`, desired enabled or disabled, with nothing
+  pending; anything else (`activating`, an install pending, a failed or revoked installation's live provider) is
+  `409` `EXT_INSTALLATION_ACTIVE`, nothing journalled (installations.rs L1570-1600). One batch: the `0x8032`
+  version-3 `removed` record, for a `drain` of a running provider its `plugin_installation` operation (`running`),
+  and `ext.installation.removed`, the request-time event; the `200` follows its `fdatasync`. Then `drain` sends
+  `SHUTDOWN` and waits up to the same 10 s before the Stop, and the operation's terminal rev is `succeeded`, or
+  `failed` with `EXT_PROVIDER_STOP_FORCED` when the provider was stopped without closing its session in time (the
+  grace passed, the send failed, or a re-install cut the drain short); `cancel` stops at once with no operation. The
+  removal record and its audit are never rewritten: the forced stop is recorded in the operation only
+  (`finish_removal`, L1330-1341; XO ruling R1 on #1969, 12 November 2026). The release directory and active link
+  are kept (`state_reason` `release_kept_reclaim_pending`).
+- **A re-install preempts a pending drain.** Before a create journals anything, a revoke or removal drain pending on
+  the instance skips the rest of its grace and its Stop is queued at once, bound to that record's seq; the create
+  waits at most 5 s (`PREEMPT_WAIT`, providers.rs L636) for the Stop to execute, and if it was refused or did not
+  finish it is refused `EXT_REVOKE_STOP_PENDING`, nothing journalled (installations.rs L369-383, INV-EXT-13).
 
 #### 3.7.3 Bucket binding
 
@@ -1301,6 +1346,7 @@ message HookResult {
     PrePublish prepublish = 3;        // bounded checks + proposed custom metadata (namespaced)
     ProposedResult proposed = 4;      // job/derived output: staged result references
     Ack ack = 5;                      // observers and notifications
+    nvstx.mgmt.v1.ConfigCallbackResponse config_callback = 6;  // config.validate / config.options (§3.22.5; #1933)
     WorkerError error = 15;           // typed author error; never success
   }
 }
@@ -2189,6 +2235,15 @@ Dispatch header, carried by `DISPATCH` and `REQUEST` [PROPOSED; field set aligne
 | `body_total` | u64 | Total body length in bytes; equals the length of `body` unless `BODY_FOLLOWS` is set; above the family's `body_bound` (§3.19.2) the receiver answers kind `limit_exceeded` (`ERR_LIMIT_EXCEEDED`) and `CANCEL`s the stream without granting credit. `DISPATCH_RESULT` and `RESPONSE` carry the same field |
 | `body` | bytes ≤ `max_body` | Encoded per the family's `body_encoding` in `ext-contract-families.v1.json` (`protobuf` \| `cbor-deterministic`): SEAM-24 `nv-stx.recovery.v1` uses protobuf, SEAM-26 `nv-stx.platform.*.v1` deterministic CBOR; empty when `BODY_FOLLOWS` is set. Control messages and this header are protobuf (as `nvwk/1`, §3.12.1); bulk object bytes move in SEAM-09 typed buffers, never in bodies or `DATA` frames. **One named exception** (1.0, WP-D2-03 task 3; XO ruling (A) of 9 November 2026, owner nv-stx6's conditions): the development gate family `nv-stx.dev-gate.v1` minor 3, method `0x0002` (`put.inspect`, M1 bounded inspection), carries exactly one window in its `DISPATCH` body (`dev-gate.proto` `InspectRequest`): a whole PUT's first window at offset 0, or a 0-byte PUT's one empty window at its `StreamEnd`. Its length is ≤ min(granted window, `max_body`, 65 536) and is checked on both sides, with the window's `len` and SHA-256 travelling with it; anything over the bound is refused, never truncated, and the receiver refuses a digest that is not the window's. Every other method of the family refuses a body carrying a field it does not define, and a dispatcher without `put.inspect` fails closed, so window bytes ride no other method or family. Local development only (storage's bed feature `dev-gate`), never isolation or performance evidence; the worker leg stays §3.12 `nvwk/1` `INVOKE` + `StreamWindow` + `DATA` (≤ 64 KiB, `END_STREAM` last). No other family or method may carry object bytes |
 
+[PROPOSED] `nv-stx.dev-gate.v1` minor 5 (WP-D2-05, #1763 2833d3c07; development only, storage's bed feature
+`dev-gate`): the acknowledging `object.committed` reply may carry one derived output, which storage publishes
+through its `PublicationSink`. The request's tag 6 `output_allowed` is decoded only at minor ≥ 5; below it tag 6 is an
+unknown field and refused, as older minors refuse later fields. The minor that bounds the channel is the provider's
+offered one, because `HELLO_ACK` names no host minor, so a provider offering minor 4 or lower is never asked for an
+output, and an output it sends anyway, an output the request did not allow, or one out of bounds is
+`EXT_PROVIDER_UNAVAILABLE`, with nothing published (`nv-stx-extension-api` `provider_channel/dev_gate.rs` L24-32,
+L417-422, `decode_committed_reply`; `providers/dev-gate/src/lib.rs` L202).
+
 | Rule | Tag |
 |---|---|
 | Stream methods send `DISPATCH_ITEM` frames of ≤ 256 items under the credit window, end with `DISPATCH_RESULT`, and stop on `CANCEL` or `DRAIN` | [PROPOSED] (SEAM-26 §3.15) |
@@ -2616,6 +2671,21 @@ machine:
   integration, isolation or card evidence (INV-EXT-68).
 - Both are compiled only under the `nv-stx-extension` feature `local-launch`, which only nv-stx-plugin enables;
   check-layers refuses it on every other package, so no service can build a local-development plan (INV-EXT-01).
+  [PROPOSED] (#1889, S2.7, lane nv-stx6; on main at 98bbc8c0b) As built, check-layers also lets two services forward
+  it from a bed feature only, each through its own feature `dev-worker`: nv-stx-storage from `bed-config-source`
+  and nv-stx-lb from `bed-file-identity` (`tools/xtask/src/layers.rs` `LOCAL_LAUNCH_BED_HOLDERS`). Neither forwards it
+  from `default` or `generic`.
+
+[PROPOSED] (#1889, S2.7 slices A+B, lane nv-stx6; OD-EXT-04 (a)) **`put.admit` at nv-stx-lb as built**
+(`services/nv-stx-lb/src/pipeline/put_admit.rs`, called from `pipeline/relay.rs`). The lb runs a PutObject's
+`put.admit` on its `Content-Type` and `x-amz-meta-*` only, never the body (INV-EXT-32), before the PUT's Dispatch,
+its `100 Continue` and its first body byte, so a refused PUT costs no storage work [ARCH] (MVP §9 L592). With no gate
+(the zero-plugin host) no hook runs (INV-EXT-38). A veto, or an outcome the lb cannot apply (`Restrict`,
+`RequireProfile`), is `EXT_HOOK_DENIED` (403); a missing or failed gate provider keeps its own registered `EXT_*`
+code; a gate task that did not complete is `ERR_INTERNAL`; none is ever a pass (INV-EXT-18, INV-EXT-39). Storage
+still enforces its own gate (INV-EXT-22). On main the lb's gate exists only on a bed built with `dev-worker` and a
+`[dev_worker]` table, where the lb's worker supervisor starts the plugin worker itself under the local-development
+launch above (never isolation evidence); the product worker route is SEAM-19's `nvstx-lbworker@` units.
 
 ### 3.22 Configuration descriptors (PCFG): carriage, admission and callbacks
 
@@ -2692,6 +2762,31 @@ the card, spawn failure, crash, budget kill or deadline); the route surfaces it 
 with `detail_code = MGT_VALIDATION_UNAVAILABLE` (SEAM-17 §3.8), never as an accepted value. The preview worker runs
 in the storage extension host, or in the CP-023 process when the card has no data service, never in the agent; with
 neither present the route reports pending validation (SEAM-19 OD-DEP-17; ADMIN §1.1 L40).
+
+[PROPOSED] **As built** (WP-D2-02 task 3, #1933 73fb8b65f): the worker and broker halves only.
+- **Codes and wire.** Callback codes `config.validate` `0x0100` and `config.options` `0x0101`
+  (`nv-stx-extension-api` `hooks::callbacks`, `hooks.rs` L328-334), outside the hook catalogue. The broker sends
+  SEAM-17 §3.16.7's `ConfigCallbackRequest` in `INVOKE` as `HookInput.config_callback` (field 6,
+  `schemas/rpc/ext-worker/v1/worker.proto` L160) with `InvocationContext.hook` = the callback code, and the worker
+  answers `HookResult.config_callback` (field 6, `hook.proto` L24), never a decision, grant or receipt. No new frame
+  type.
+- **SDK.** `#[callback("config.options")] fn f(q: &OptionsQuery) -> Result<OptionsPage, Reason>` (`Choice`
+  value/label, optional unavailable reason) and `#[callback("config.validate")] fn f(q: &ValidateQuery) ->
+  Result<ValidateVerdict, Reason>` (`Valid`, or `Invalid` with findings), collected by `plugin!` like hooks; any other
+  name is a compile error. The callback gets the query alone, no host handle (INV-EXT-47)
+  (`nv-stx-plugin-sdk-macros` `lib.rs` L139-146).
+- **Interim bounds** [DESIGN], checked by the SDK before sending and again by the broker
+  (`nv-stx-plugin-sdk` `options.rs` L37-48, `validate.rs` L35-41; `nv-stx-extension` `rpc/callback.rs`): a page holds at
+  most `page_size` ≤ 200 choices; value and label 1-256 bytes, unavailable reason ≤ 256 bytes, all without control
+  characters; cursor ≤ 512 bytes of printable ASCII; the page's strings plus 16 bytes per choice ≤ 60 KiB. An
+  invalid verdict names 1-64 findings: field ID 1-128 bytes, code 1-64 bytes of `[A-Za-z0-9_.-]`, message 1-256
+  bytes, `(field_id, code)` distinct. The broker's wall time per callback is at most 2 s (`CALLBACK_WALL_TIME`,
+  `rpc/callback.rs` L45).
+- **Fail closed.** The broker accepts only a page within the bounds, or `VERDICT_VALID` with no finding, or
+  `VERDICT_INVALID` with in-bounds findings; anything else (no or unknown verdict, valid with findings, an author
+  error, another result kind, a timeout, a crash) is `EXT_HOOK_ERROR` (`ExtError::HookError`), never an empty list
+  or "valid". `EXT_CONFIG_CALLBACK_UNAVAILABLE` is not registered, and no management route calls a callback on main
+  yet; `nv-stx-plugin dev --callback config.options|config.validate` drives one locally (development only).
 
 #### 3.22.6 Descriptor admission lint (SEAM-17 lint run as V9)
 
@@ -3394,6 +3489,10 @@ retry win and this table follows it (SEAM-20 §3.4 registry rules).
 | `EXT_BACKPRESSURE` | Binding backlog over bound under `throttle-source` | `backoff` | `overloaded` | `503 SlowDown` (SEAM-21) |
 | `EXT_RPC_VERSION_UNSUPPORTED` | No common worker RPC version | `no` | `runtime_abi_incompatible` | - |
 | `EXT_MODE_EPOCH_STALE` / `EXT_DEV_MODE_REQUIRED` | Development artifact or session from an old `development_epoch` / outside development mode | `no` | `fenced` / `state_conflict` | - |
+| `EXT_PACKAGE_REFERENCED` | A staged-artifact DELETE while an installation, an open upload, a provider session or (core) the running core or an unsettled upgrade references the digest (§3.7.1); `ext.v1.toml` ordinal 12 (`0x1000000c`), effect `none`, HTTP 409 (#1908 103face8e) [PROPOSED] | `no` | `state_conflict` | - |
+| `EXT_INSTALLATION_ACTIVE` | An installation DELETE or revoke of an installation not in a removable or revocable state (§3.7.2 "As built": `activating`, an install pending, a failed or revoked installation's live provider; for the revoke anything but `active`); ordinal 13 (`0x1000000d`), effect `none`, HTTP 409 (#1908; narrowed by #1969, which made an `active` installation removable) [PROPOSED] | `after_change` | `state_conflict` | - |
+| `EXT_REVOKE_STOP_PENDING` | An installation create for an instance whose pending revoke or removal drain could not first get its provider stopped within 5 s (§3.7.2 "As built"); nothing journalled; ordinal 16 (`0x10000010`), effect `none`, HTTP 409 (#1940 9341ef8a0) [PROPOSED] | `backoff` | `state_conflict` | - |
+| `EXT_PROVIDER_STOP_FORCED` | The terminal result of a removal `drain` operation whose provider did not close its session within the grace and was stopped (§3.7.2 "As built"); carried in the operation's terminal rev, never in the removal record; ordinal 17 (`0x10000011`), effect `committed` (#1969 e9839f185) [PROPOSED] | `no` | `deadline_exceeded` | - |
 
 Generic artifact verification failures (layout, manifest schema, digests, target, ABI, dependencies, signature,
 provenance, revocation, anti-rollback, development-only, source-only content) are reported with SEAM-19's `DEP_*`
@@ -3651,7 +3750,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | OD-EXT-01 | SEAM-05 places `HookGate`/`PublicationApi` in `nv-stx-object-io` with `nv-stx-extension` depending on it; SEAM-01 forbids same-layer L4 edges | (a) `HookDispatcher` and `PublicationSink` in `nv-stx-extension-api`, wired by nv-stx-storage; (b) keep SEAM-05 placement and move extension to L5 | Interim (M0 freeze, 6 November 2026): (a); update SEAM-05 §3.3 in the same change | M0 freeze with SEAM-01/SEAM-05 |
 | OD-EXT-02 | Home of `EvidenceState`, `ReleaseState`, `PublicationProfile`, `ReceiptRef` needed by MD (L2), IO (L4) and EXT | (a) `nv-stx-types::processing` (DM hosts, EXT semantics); (b) `nv-stx-extension-api` with an MD→extension-api edge | Interim (M0 freeze, 6 November 2026): (a), adopting SEAM-05's six `ReleaseState` values plus the separate per-gate `EvidenceState` of MKT §7 L259 | M0 with SEAM-02/03/05 |
 | OD-EXT-03 | Provider artifact form (resolves OD-WS-04) given "unselected packages physically absent" (MVP §18 L1342) | (a) all static, profile-specific release builds; (b) `cdylib` behind the provider C ABI for CP-009..CP-012; (c) process providers with batched shared-memory IPC | Interim (M0 freeze, 6 November 2026): Foundation static; CP-009..CP-012 (b) with a generated native shim crate `nv-stx-provider-abi` added to SEAM-01; CP-023/005/006/020 process; fall back to (a) if (b) costs > 2 % at 1 MiB records on BF3 (D35: this BF3 measurement is NOT_AVAILABLE and is re-scoped to generic hosts, §3.32). **Direction (0.20; XO ruling D36, 4 November 2026; still open):** (b) only as a **lending** cdylib (§3.19.4 0.20); a copying loader is not acceptable on the data path. Builder evidence, not card evidence (CT-EXT-46 harness):<br>- the copying prototype's ABI call costs 30–180 ns per batch, and its staging copies add 5–90 % over static at ≤ 1 MiB records (`evidence/runs/seam16-ct-ext-46-builder-20261104/`);<br>- the lending dispatch costs about 110–135 ns per batch at one buffer, 135–160 ns at 16 and 770–930 ns at 256 (null provider), flat in the bytes;<br>- lent against static at 1 MiB records has every p50 between −0.95 % and +0.86 % (AES-GCM and LZ4, batches 1, 16 and 256, three runs); 3 of the 18 CIs exclude zero, all positive and at most +0.8 %, and 3 reach above 2 % (`evidence/runs/seam16-ct-ext-96-lent-builder-20261104/`);<br>- the copying loader's residual at ≥ 1 MiB per batch is a hypothesis.<br>Closes on a lending-loader run on the EC2 target hardware of the generic profile (the T1 bed class; D35 replaced the BF3 measurement, XO correction of 4 November 2026); until then the shared-builder figures stay builder evidence and the residual a hypothesis | M0 measurement |
-| OD-EXT-04 | How nv-stx-lb runs metadata gates (SEAM-01 linkage omits the extension runtime from lb) | (a) link `nv-stx-extension` feature `gate` into lb; (b) lb calls the storage-side broker over local IPC; (c) all gates only at storage | Interim (M0 freeze, 6 November 2026): (a): ingress-only LB cards have no storage service, and `put.admit` must run before expensive content [ARCH] (MVP §9 L592); storage still verifies (OD-EXT-11). Consequence to settle in the same change: SEAM-19 currently delegates a worker cgroup subtree and UID range only to `nv-stx-storage` (SEAM-19 process catalogue), so (a) also needs a bounded worker subtree for `nv-stx-lb`; if SEAM-19 refuses, fall back to (b) on combined cards and (c) on ingress-only cards, accepting that `put.admit` then runs after the body starts streaming to storage | M0 with SEAM-01/SEAM-08/SEAM-19 |
+| OD-EXT-04 | How nv-stx-lb runs metadata gates (SEAM-01 linkage omits the extension runtime from lb) | (a) link `nv-stx-extension` feature `gate` into lb; (b) lb calls the storage-side broker over local IPC; (c) all gates only at storage | **Closed (1.0): (a)** (SEAM-19 owner's ruling and XO pilot ruling, 10 November 2026; built by #1889, S2.7 slices A+B). nv-stx-lb links `nv-stx-extension` feature `gate` and runs metadata gates on confined workers on its own card: `nvstx-lbworker@<uid>` units in `nvstx-data-workers-lb.slice` (`MemoryMax=256M`, each worker 64 MiB), uid range [1 065 536, 1 069 631], with nv-stx-lb's own polkit clause (SEAM-19 §3.4, §3.5). `put.admit` runs at the lb before the body (§3.21 "`put.admit` at nv-stx-lb as built"), and storage still re-verifies (INV-EXT-22, OD-EXT-11). Ingress-only LB cards have no storage service, and `put.admit` must run before expensive content [ARCH] (MVP §9 L592). The (b)/(c) fallback is retired | M0 with SEAM-01/SEAM-08/SEAM-19 |
 | OD-EXT-05 | Worker spawn and confinement mechanism | (a) in-service `clone3` + seccomp + Landlock under a systemd-delegated cgroup subtree; (b) systemd transient units requested from the agent; (c) external helper (bubblewrap-like) | Interim (M0 freeze, 6 November 2026): (a), qualified on kernel 6.8 (the D26 pin), for plugin and preview workers alike (paired with SEAM-19 OD-DEP-06 (a)); the agent requests no worker (OD-EXT-19 = SEAM-19 OD-DEP-17). Proposed replacement, still open pending card evidence: the systemd worker-template route of §12.2 (W.3 showed that a `CAP_SETUID`/`CAP_SETGID`-only spawner cannot switch to the slot uid) | M0 with SEAM-19 |
 | OD-EXT-06 | Worker RPC encoding | (a) protobuf in `NVWK` frames; (b) postcard/bincode; (c) FlatBuffers | Interim (M0 freeze, 6 November 2026): (a), same toolchain as OD-RPC-01; raw `DATA` frames avoid payload re-encoding | M0 |
 | OD-EXT-07 | Provider C ABI conventions | adopt SEAM-10 `nvstx_hdr_t`/`required_flags`/status; define separately | Closed in draft (0.16): adopt. `schemas/ffi/ext-provider-abi.v1.h` includes SEAM-10's shared header `nvstx_common.h` (in `native/include/`; by name since 0.22, §3.19.4), so one status set (including `NVSTX_E_PANIC`, -63), one struct header and one error-detail record serve both boundaries. Paired with SEAM-10 OD-FFI-11 (closed in draft, 0.7) | M0 with SEAM-10 |
@@ -3683,7 +3782,7 @@ carry the corresponding verification [ARCH] (CHECK §Follow-up L29).
 | OD-EXT-33 | How does V8 match an entrypoint's `DT_NEEDED` name to a declared `native_dependencies[]` entry (0.11, §3.6.1)? | (a) `native_dependency` gains a required `soname`, matched exactly; (b) match `lib<name>.so[.N]` from `name`; (c) match against the dependency file's own `DT_SONAME` | Interim (M0 freeze, 6 November 2026): (a): exact and decidable from the manifest alone; (b) guesses a naming convention a library need not follow; (c) needs the dependency bytes, which a package does not carry. Adding a required field inside v1 is safe before the freeze because no package declares a native dependency yet (pack writes `[]`). Slot agreed with nv-stx, 2 Nov 2026 | M0 |
 | OD-EXT-34 | Where does the verifier get V11's "current ceilings" at staging (0.11)? `VerificationPolicy` carries none, `CapabilityCeilings`/`InstallAuthority` exist only in the §3.6 sketch, and no capability registry is machine-readable | (a) SEAM-19 `VerificationPolicy` gains the ceilings (install authority, admissible capabilities per class, worker-resource maxima) supplied by nv-stx-agent from node and system policy, against a machine-readable SEAM-16 capability registry; absent ceilings refuse; (b) the verifier checks only the platform registry and the §3.30 sandbox maxima, and tenant ceilings only at installation; (c) V11 moves wholly to installation | Interim (M0 freeze, 6 November 2026): (a): the row says ceilings are checked at verification and again at installation, and only (a) gives the verifier something to check; a missing input refuses instead of passing. Needs SEAM-19 (policy type) and SEAM-21 (resource ceilings). Until decided, V11 is not implemented and step 8 refuses every plugin and provider | M0 |
 | OD-EXT-35 | Can the zero-plugin path skip the plan lookup (0.14)? SEAM-02 `BucketContext` carries no `BindingSetGeneration`, while SEAM-05 `WriteContext` pins one at W1 (SEAM-05 §3.6) and guard G5 re-checks it at W6, so "this bucket has no binding" is learnt only from the resolver's cache | (a) `BucketContext` carries `binding_set_generation` with 0 reserved for "never bound"; (a′) `BucketContext` carries `binding_set: BindingSetPin { generation: BindingSetGeneration, empty: bool }` (DM-CBE): the generation starts at 1 at bucket creation and every bind or unbind advances it, `empty` is derived from the same pinned set at mint, the request path takes `PlanRef::Empty` without a lookup when `empty`, and G5 re-checks the generation at W6 as today, so a bind landing between mint and commit is refused; (b) a separate `has_bindings` flag beside the generation; (c) keep the lookup (INV-EXT-77 already keeps it flat) | Interim (M0 freeze, 6 November 2026): **(a′)**, ruled by lane nv-stx as SEAM-02/SEAM-05 owner (3 November 2026): (a)'s single source of truth without a sentinel, because SEAM-02 INV-DM-22 makes every generation a `NonZeroU64` starting at 1. SEAM-02 (the field, DM-CBE, a CT with both halves) and SEAM-05 (the W1 pin names `binding_set`) are nv-stx's to write, after its D36 S2b-2 skeleton PRs; this OD closes against that text. 0.14 does not wait for it | M0 |
-| OD-EXT-36 | How does a provider process adopt the listening socket that its systemd socket unit passes (0.17)? `nv-stx-provider-sdk::nvpv::serve` takes a connected stream. Taking fd 3 from `LISTEN_FDS` as an owned listener needs `unsafe` (`OwnedFd::from_raw_fd`), and the SDK is `forbid(unsafe_code)` | (a) a vetted third-party crate (for example `listenfd`) in `nv-stx-provider-sdk`, classified in `dependency-policy.toml`, with the SDK checking `LISTEN_PID` equals its own pid, that there is exactly one descriptor, and that it is a listening `AF_UNIX` `SOCK_STREAM` socket; (b) a first-party allowlisted unsafe module `nv-stx-provider-sdk::activation` (a SEAM-01 INV-WS-02 allowlist change); (c) the provider binds its own socket (no socket unit; against OD-EXT-27 (a) and the SEAM-12 0x0062 peer check) | **Closed (1.0): (a)**, XO ruling (i) of 8 November 2026: `nv-stx-provider-sdk::activation::listener` over `listenfd` 1.0.2, confined to the SDK, whose `cfg(windows)` `winapi` crates are lockfile-only (`[library]`, `[build-scripts]`; SEAM-01 owner lane nv-stx approved the rows on #1364). The checks of §3.19.5 "Socket activation" (`LISTEN_PID`, exactly one fd named by `LISTEN_FDNAMES`, a listening `AF_UNIX` `SOCK_STREAM` socket, close-on-exec) run in safe code; CT-EXT-99. A two-socket unit is refused until a later SDK function | DEV-0 |
+| OD-EXT-36 | How does a provider process adopt the listening socket that its systemd socket unit passes (0.17)? `nv-stx-provider-sdk::nvpv::serve` takes a connected stream. Taking fd 3 from `LISTEN_FDS` as an owned listener needs `unsafe` (`OwnedFd::from_raw_fd`), and the SDK is `forbid(unsafe_code)` | (a) a vetted third-party crate (for example `listenfd`) in `nv-stx-provider-sdk`, classified in `dependency-policy.toml`, with the SDK checking `LISTEN_PID` equals its own pid, that there is exactly one descriptor, and that it is a listening `AF_UNIX` `SOCK_STREAM` socket; (b) a first-party allowlisted unsafe module `nv-stx-provider-sdk::activation` (a SEAM-01 INV-WS-02 allowlist change); (c) the provider binds its own socket (no socket unit; against OD-EXT-27 (a) and the SEAM-12 0x0062 peer check) | **Closed (1.0): (a)**, XO ruling (i) of 8 November 2026: `nv-stx-provider-sdk::activation::listener` over `listenfd` 1.0.2, confined to the SDK, whose `cfg(windows)` `winapi` crates are lockfile-only (`[library]`, `[build-scripts]`; SEAM-01 owner lane nv-stx approved the rows on #1364). The checks of §3.19.5 "Socket activation" (`LISTEN_PID`, exactly one fd named by `LISTEN_FDNAMES`, a listening `AF_UNIX` `SOCK_STREAM` socket, close-on-exec) run in safe code; CT-EXT-99. A two-socket unit (the `nvpv` socket and the `nv-stx.mgmt-handler.v1` `mgmt` socket, named by `LISTEN_FDNAMES`) is adopted through `nv-stx-provider-sdk::activation::listeners`, all of the named listeners or none, returned in the order named (#1591, §3.19.5; `crates/nv-stx-provider-sdk/src/activation.rs`); any other socket set is refused | DEV-0 |
 | OD-EXT-37 | Do attestation providers get CP numbers (0.18, §3.19.6)? | (a) none: packages `nv-stx-attest-<vendor>` under `providers/attest-<vendor>`, like `providers/fabric-transport`; (b) allocate CP-024 (TPM) and CP-025 (BF3) | Interim (M0 freeze, 6 November 2026): (a): attestation providers are per vendor and grow with hardware support, while CP numbers name product workstreams (CPD) | M0 freeze |
 | OD-EXT-38 | Where do operations on a TPM-resident node key run (0.18)? SEAM-13 OD-ID-27's default (a) keeps generic production `MK` non-exportable inside the TPM, through a pure-Rust TPM command layer. Under INV-EXT-82 that layer cannot live in nv-stx-agent | (a) in the TPM attestation provider process, as `nv-stx.attest.v1` methods 2 (`MkPublic`) and 3 (`MkSign`, over a digest the agent supplies); (b) a separate custody family `nv-stx.node-key.v1` in its own provider process; (c) the agent links the TPM command layer (refused by INV-EXT-82) | **Closed (0.18): (a)**, XO ruling of 2026-11-03 14:2x (item 3) under the operator's 12:1x directive "Make sure any TPM integration is via a plugin". TPM-resident node-key operations live in the TPM provider, never in core. All TPM command code stays in one provider with one device grant. The agent's `MK` signatures (CSR, `forwarder_sig`) depend on that provider, and a missing provider fails closed (INV-EXT-83). SEAM-13 OD-ID-27 reads (a) through this ruling | M0 (with SEAM-13 OD-ID-27) |
 | OD-EXT-39 | What does dropping an in-flight `DirectClientWriter::write` future mean while the RDMA_WRITE is still posted (lane nv-stx4, RDMA R1/R2, 7 November 2026)? | (a) drop is a fence: the provider keeps the source buffer and the QP or DCI alive until the completion is polled (or the QP is moved to error and flushed); the core treats a dropped write as `Failed`, never reports success, and never falls back to TCP after a partial RDMA (SEAM-07 §3.20); (b) drop is forbidden: the core always awaits the future to completion and puts no timeout over a posted write | Recommended default (a): GetOut's `BODY_IDLE` timeout can drop the future. Exit: R2's `providers/cuobject-rdma` implements (a), with a test that drops a posted write and checks the buffer outlives the completion | R2 |
@@ -3707,7 +3806,7 @@ These are the rows listed under "ODs closed" in the WP-M0-18 entry of the M0 pla
 |---|---|---|---|---|
 | P-01 | OD-EXT-01 | (a). It removes the same-layer L4 edge without moving the extension host: option (b) would put the host in L5 beside the providers. The neighbours already use (a) | SEAM-01 L104-L105 and L427 place `HookDispatcher` and `PublicationSink` in `nv-stx-extension-api`; SEAM-05 header L12 and L150 consume them from there. No trait is on `main` yet | **Open until Gate B2**: closes after WP-M0-20 task 1 records the zero-plugin proof on the card |
 | P-02 | OD-EXT-02 | (a), with SEAM-05's six `ReleaseState` values and the per-gate `EvidenceState`. MD (L2) and IO (L4) can reach `nv-stx-types` without a new edge | SEAM-02 has no `processing` module, `EvidenceState` or `ReleaseState` text yet. On `main`, `crates/nv-stx-types/src/` holds only `artifact.rs`, `error.rs` and `lib.rs` | **Open until Gate B2**. The SEAM-02 owner adds the module row in the same change |
-| P-03 | OD-EXT-04 | (a). `put.admit` must run on the LB before expensive content [ARCH] (MVP §9 L592), and storage still re-verifies (INV-EXT-22) | SEAM-01 L48, L505 and L529 already link `nv-stx-extension` feature `gate` into `nv-stx-lb`. SEAM-19 L399 carries the unit text "If SEAM-16 OD-EXT-04 (a) stands", but its §3.2 process catalogue still gives a worker subtree only to storage | Ready once the SEAM-19 owner makes the lb worker subtree firm. Otherwise the fallback in the row applies |
+| P-03 | OD-EXT-04 | (a). `put.admit` must run on the LB before expensive content [ARCH] (MVP §9 L592), and storage still re-verifies (INV-EXT-22) | SEAM-01 L48, L505 and L529 already link `nv-stx-extension` feature `gate` into `nv-stx-lb`. SEAM-19 L399 carries the unit text "If SEAM-16 OD-EXT-04 (a) stands", but its §3.2 process catalogue still gives a worker subtree only to storage | Done: SEAM-19 made the lb worker subtree firm (#1889; see OD-EXT-04) |
 | P-04 | OD-EXT-09 | Keep the MKT names, and add the closed enum `reject_kind` (`content-policy`, `malware`, `schema`, `format-unsupported`, `other`), extended only by a new descriptor version. Renaming would break the MKT wire names, while the enum gives non-scanner rejects a typed reason | Today `reject_kind` appears only in this row (§3 has none) | Ready to decide. The closure **adds normative text** (a §3.16 field and the receipt schema), so it bumps the version |
 | P-05 | OD-EXT-12 | (a). Receipts stay broker-minted and persisted. An LB admission receipt is trusted only within an authenticated session, so no portable MAC key has to be distributed | §3.3 L239 (`ReceiptId`, kind `rp`, minted by the broker); §3.16 L1311; §3.11 L922-L931 (`AdmissionReceipt` is accepted only when the bound request matches and the issuing LB is the authenticated peer); INV-EXT-22 (L2495); SEAM-08 L533 (`hooks: Option<HookCorrelation>`). SEAM-13 has no receipt text: it supplies the peer identity | Ready on this text and SEAM-08's. The SEAM-13 owner confirms that the mTLS peer identity is enough |
 | P-06 | OD-EXT-17 | `head.completed` and `list.completed`. These are the names the §3.9 catalogue and the merged code already use, one hook code per operation | §3.9 L727 (rows `0x001A`, `0x001B`); `main` `crates/nv-stx-extension-api/src/hooks.rs:168-169` (merged in #41) | Ready |

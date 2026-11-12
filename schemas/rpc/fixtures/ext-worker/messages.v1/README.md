@@ -36,6 +36,18 @@ bytes for `emit_gauge("queue_depth", -5)` (`nv-stx-plugin-sdk-rt` host tests), a
 name, value and kind as prost does, allocating nothing (`ct_ext_84_extensions_cap`). Its OK answer is
 `host-result-ok.hex` (an empty value).
 
+`host-call-describe.hex` (0x0002 `describe`, args a `DescribeArgs` whose `source_handle` is the 17-byte `HandleRef`
+kind 1, slot 0, generation 1, session tag 7) and `host-result-describe.hex` (its OK answer, value a `PermittedMetadata`:
+bucket `b1`, key `k/1`, size 42, content type `text/csv`, `dataset-id` = `ds-42`) are the object-metadata call of S3.2
+(WP-D2-02). The worker's mirror encodes the same values to the same bytes, and the broker's reader reads the same handle
+from the `args` as prost does.
+
+`host-call-read-range.hex` (0x0001 `read_range`, args a `ReadRangeArgs`: the same `HandleRef`, offset 4096 and len
+65536) and `host-result-read-range.hex` (its OK answer on an 8,192-byte object, value a `ReadRangeValue`: len 4096, eof)
+are the object-bytes call of S3.2 (WP-D2-02); the bytes follow the answer as `DATA` frames on the call's stream, the
+last with `END_STREAM`. The worker's mirror encodes the same values to the same bytes, and the broker's reader reads the
+same handle, offset and length from the `args` as prost does.
+
 `ct_ext_21_message_golden_fixtures` (`crates/nv-stx-extension/tests/`) decodes every fixture and checks the
 annotated field values. For the bodies a worker sends, it also holds the broker's allocation-free reader
 (`nv-stx-extension::rpc::recv`, SEAM-16 0.13) to the same bytes: the reader agrees with prost on every field and on the

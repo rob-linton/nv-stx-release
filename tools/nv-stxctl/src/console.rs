@@ -67,6 +67,10 @@
 //!   §3.18, §3.19, §3.23): a deployment job that stages one cached package on one card over its channel, upgrades its
 //!   core, or installs, updates, enables or disables a plugin installation through the card's own routes, and its
 //!   per-card rollout states ([`jobs`]).
+//! - `console profile deploy --device <nd_…> --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`
+//!   and `console profile show <dj_…>` (WP-D1-02 task 8): a profile deployment, a pinned set of provider digests the
+//!   console installs on one card in dependency order, one install job at a time, nothing auto-installed
+//!   ([`profiles`]).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -240,6 +244,8 @@ pub(crate) enum ConsoleCommand {
     Grants(grant_writes::GrantsCommand),
     /// `console deploy …` and `console jobs …` (WP-D1-02; [`jobs`]).
     Jobs(jobs::JobsCommand),
+    /// `console profile deploy|show …` (WP-D1-02 task 8; [`profiles`]).
+    Profile(profiles::ProfileCommand),
     /// `console sources …` (WP-D3-29 task 2; [`sources`]).
     Sources(sources::SourcesCommand),
     /// `console packages import …` (WP-D3-29 task 2 slice 2; [`import`]).
@@ -262,6 +268,7 @@ impl ConsoleCommand {
                 | Self::DevicesRemove(_)
                 | Self::PackagesUpload { .. }
                 | Self::Jobs(jobs::JobsCommand::Deploy { .. })
+                | Self::Profile(profiles::ProfileCommand::Deploy { .. })
                 | Self::PackagesCacheEvict(_)
         )
     }
@@ -421,6 +428,10 @@ pub(crate) fn parse_argv_with(
         (None, None, None, None);
     // slice 3a: the import's poll bound
     let mut timeout_flag = None;
+    // WP-D1-14 task 3: `console deploy --wait[=<seconds>]`, one token (the node verbs' flag, [`remote::is_wait_flag`])
+    let mut wait_flag = None;
+    // WP-D1-02 task 8: `console profile deploy`'s card and its repeated `--install`, in argv order
+    let (mut device_flag, mut install_flags) = (None, Vec::new());
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -436,9 +447,20 @@ pub(crate) fn parse_argv_with(
             set_flags.push((a, Some(*v)));
             continue;
         }
+        if crate::remote::is_wait_flag(a) {
+            if wait_flag.replace(a).is_some() {
+                return Err("--wait given twice".to_owned());
+            }
+            continue;
+        }
         if a == "--fingerprint" {
             let v = it.next().filter(|v| !v.is_empty());
             fingerprints.push(*v.ok_or("--fingerprint needs a value")?);
+            continue;
+        }
+        if a == "--install" {
+            let v = it.next().filter(|v| !v.is_empty());
+            install_flags.push(*v.ok_or("--install needs a value")?);
             continue;
         }
         let slot = match a {
@@ -469,6 +491,7 @@ pub(crate) fn parse_argv_with(
             "--file" => &mut file_flag,
             "--role" => &mut role_flag,
             "--targets" => &mut targets,
+            "--device" => &mut device_flag,
             "--action" => &mut action,
             "--idempotency-key" => &mut idempotency_key,
             "--instance" => &mut instance,
@@ -689,9 +712,16 @@ pub(crate) fn parse_argv_with(
                 installation: installation.take(),
                 desired: desired.take(),
                 if_match: if_match.take(),
+                wait: wait_flag.take(),
             },
         )?),
         ["console", "jobs", rest @ ..] => ConsoleCommand::Jobs(jobs::parse(rest)?),
+        ["console", "profile", rest @ ..] => ConsoleCommand::Profile(profiles::parse(
+            rest,
+            device_flag.take(),
+            &std::mem::take(&mut install_flags),
+            idempotency_key.take(),
+        )?),
         _ => {
             return Err(
                 "console authority serves `console devices list [--label <key>:<value>]... [--group gp_…]...`, \
@@ -707,7 +737,9 @@ pub(crate) fn parse_argv_with(
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
                  stage|core_upgrade|install|update|set_state] [--instance <name>] [--expected-generation <n>] \
                  [--installation <in_…> --desired enabled|disabled --if-match <rev>] [--idempotency-key <key>]`, \
-                 `console jobs list|show <dj_…>|devices <dj_…>`, \
+                 `console jobs list|show <dj_…>|devices <dj_…>`, `console profile deploy --device <nd_…> \
+                 --install <sha256:…>=<instance> [--install …] [--idempotency-key <key>]`, `console profile show \
+                 <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation>`, `console dev sessions \
                  create|list|show|stop`, `console dev os-actions report|list`, `console dev artifacts \
                  record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
@@ -719,10 +751,19 @@ pub(crate) fn parse_argv_with(
         }
     };
     // `console deploy` took its own: what is left was given to another verb
+    if wait_flag.is_some() {
+        return Err("--wait belongs to `console deploy` among the console verbs".to_owned());
+    }
     if targets.is_some() || action.is_some() || idempotency_key.is_some() {
         return Err(
-            "--targets, --action and --idempotency-key belong to `console deploy` only".to_owned(),
+            "--targets and --action belong to `console deploy` only, --idempotency-key to it and `console profile \
+             deploy`"
+                .to_owned(),
         );
+    }
+    // `console profile` took its own: what is left was given to another verb
+    if device_flag.is_some() || !install_flags.is_empty() {
+        return Err("--device and --install belong to `console profile deploy` only".to_owned());
     }
     if instance.is_some()
         || expected_generation.is_some()
@@ -1216,6 +1257,9 @@ pub(crate) fn run(
             return grant_writes::run(c, g, &host, token.as_deref(), out, err);
         }
         ConsoleCommand::Jobs(j) => return jobs::run(c, j, &host, token.as_deref(), out, err),
+        ConsoleCommand::Profile(p) => {
+            return profiles::run(c, p, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Sources(s) => return sources::run(c, s, &host, token.as_deref(), out, err),
         ConsoleCommand::PackagesImport(i) => {
             return import::run(c, i, &host, token.as_deref(), out, err);
@@ -1326,6 +1370,7 @@ mod groups;
 mod import;
 pub(crate) mod jobs;
 mod operations;
+mod profiles;
 mod sources;
 mod trust;
 

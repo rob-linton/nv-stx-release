@@ -25,9 +25,9 @@ use nv_stx_kernel::authority::{
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_rpc::exec::{
     BUCKET_OPERATION_CREATE, BUCKET_OPERATION_CREATE_GRANT, BUCKET_OPERATION_DELETE,
-    BUCKET_OPERATION_DELETE_POLICY, BUCKET_OPERATION_GET_LOCK_CONFIG,
-    BUCKET_OPERATION_PUT_LOCK_CONFIG, BUCKET_OPERATION_PUT_POLICY, BUCKET_OPERATION_PUT_VERSIONING,
-    BUCKET_OPERATION_REVOKE_GRANT,
+    BUCKET_OPERATION_DELETE_POLICY, BUCKET_OPERATION_GET_LIMITS, BUCKET_OPERATION_GET_LOCK_CONFIG,
+    BUCKET_OPERATION_PUT_LIMITS, BUCKET_OPERATION_PUT_LOCK_CONFIG, BUCKET_OPERATION_PUT_POLICY,
+    BUCKET_OPERATION_PUT_VERSIONING, BUCKET_OPERATION_REVOKE_GRANT,
 };
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -237,6 +237,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             release_digest: Vec::new(),
             grant_id: Vec::new(),
             object_lock_enabled,
+            expected_generation: 0,
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         Ok(self.adapter.render_success(
@@ -274,27 +275,30 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<S3Response, S3Error> {
         // a create's grant argument and a revoke's (WP-D2-05 task 2 PR-2); empty for every other write
         let (mut release_digest, mut grant_id) = (Vec::new(), Vec::new());
+        // the limits generation a PutBucketLimits' If-Match named (SEAM-21 slice 1); 0 for every other write
+        let mut expected_generation = 0;
+        // `Err`: rendered from what storage answered (a minted grant, a limits view or a limits generation)
         let (operation, wire_op, target_op, document, outcome) = match write {
             BucketWrite::Delete => (
                 cap_op::DELETE_BUCKET,
                 BUCKET_OPERATION_DELETE,
                 px::BUCKET_OP_DELETE,
                 Vec::new(),
-                Rendered::Fixed(SuccessOutcome::DeleteBucket),
+                Ok(SuccessOutcome::DeleteBucket),
             ),
             BucketWrite::PutPolicy(doc) => (
                 cap_op::PUT_BUCKET_POLICY,
                 BUCKET_OPERATION_PUT_POLICY,
                 px::BUCKET_OP_PUT_POLICY,
                 doc,
-                Rendered::Fixed(SuccessOutcome::PutBucketPolicy),
+                Ok(SuccessOutcome::PutBucketPolicy),
             ),
             BucketWrite::DeletePolicy => (
                 cap_op::DELETE_BUCKET_POLICY,
                 BUCKET_OPERATION_DELETE_POLICY,
                 px::BUCKET_OP_DELETE_POLICY,
                 Vec::new(),
-                Rendered::Fixed(SuccessOutcome::DeleteBucketPolicy),
+                Ok(SuccessOutcome::DeleteBucketPolicy),
             ),
             // S4.6 slice 1: the one-byte state; storage's version-lifecycle provider decides it
             BucketWrite::PutVersioning(status) => (
@@ -302,7 +306,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 BUCKET_OPERATION_PUT_VERSIONING,
                 px::BUCKET_OP_PUT_VERSIONING,
                 vec![status.wire()],
-                Rendered::Fixed(SuccessOutcome::PutBucketVersioning),
+                Ok(SuccessOutcome::PutBucketVersioning),
             ),
             // S4.6 Object Lock slice 2: the configuration CP-021 parsed, in its wire form; storage's provider decides
             BucketWrite::PutLockConfig(config) => (
@@ -310,7 +314,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 BUCKET_OPERATION_PUT_LOCK_CONFIG,
                 px::BUCKET_OP_PUT_LOCK_CONFIG,
                 lock_config_to_wire(&config),
-                Rendered::Fixed(SuccessOutcome::PutObjectLockConfiguration),
+                Ok(SuccessOutcome::PutObjectLockConfiguration),
             ),
             // S4.6 Object Lock slice 2: the read; storage answers the configuration in `BucketDone.object_lock`
             BucketWrite::GetLockConfig => (
@@ -318,7 +322,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 BUCKET_OPERATION_GET_LOCK_CONFIG,
                 px::BUCKET_OP_GET_LOCK_CONFIG,
                 Vec::new(),
-                Rendered::LockConfig,
+                Err(FromDone::LockConfig),
             ),
             // WP-D2-05 task 2 PR-2: the release digest CP-021 read; storage mints the grant ID
             BucketWrite::CreateGrant(digest) => {
@@ -328,7 +332,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     BUCKET_OPERATION_CREATE_GRANT,
                     px::BUCKET_OP_CREATE_GRANT,
                     Vec::new(),
-                    Rendered::Grant,
+                    Err(FromDone::Grant),
                 )
             }
             // WP-D2-05 task 2 PR-2: the grant CP-021 parsed; storage revokes it only if it is this bucket's
@@ -339,7 +343,30 @@ impl<C: MonotonicClock> Pipeline<C> {
                     BUCKET_OPERATION_REVOKE_GRANT,
                     px::BUCKET_OP_REVOKE_GRANT,
                     Vec::new(),
-                    Rendered::Fixed(SuccessOutcome::RevokeDestinationGrant),
+                    Ok(SuccessOutcome::RevokeDestinationGrant),
+                )
+            }
+            // Slice 1 of SEAM-21: storage reads the bucket's limits document and renders the view
+            BucketWrite::GetLimits => (
+                cap_op::GET_BUCKET_LIMITS,
+                BUCKET_OPERATION_GET_LIMITS,
+                px::BUCKET_OP_GET_LIMITS,
+                Vec::new(),
+                Err(FromDone::LimitsView),
+            ),
+            // Slice 1 of SEAM-21: the change as the client sent it (storage parses it again, as the authority, and checks
+            // it against its dimension registry) and the generation its If-Match named
+            BucketWrite::PutLimits {
+                document: change,
+                expected_generation: generation,
+            } => {
+                expected_generation = generation;
+                (
+                    cap_op::PUT_BUCKET_LIMITS,
+                    BUCKET_OPERATION_PUT_LIMITS,
+                    px::BUCKET_OP_PUT_LIMITS,
+                    change,
+                    Err(FromDone::LimitsWritten),
                 )
             }
         };
@@ -409,16 +436,20 @@ impl<C: MonotonicClock> Pipeline<C> {
             release_digest,
             grant_id,
             object_lock_enabled: false,
+            expected_generation,
         };
         let done = exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         // WP-D2-05 task 2 PR-2: storage's minted grant is present exactly for a create (SEAM-08 BucketDone.grant_id);
+        // slice 1 of SEAM-21: a view exactly for a GetBucketLimits, a limits generation only for the two limits ops;
         // S4.6 Object Lock slice 2: the configuration exactly for its read (BucketDone.object_lock)
-        let rid = &d.header.request_id;
+        let no_limits = done.document.is_empty() && done.limits_generation == 0;
+        let no_lock = done.object_lock.is_empty();
         let rendered = match outcome {
-            Rendered::Fixed(outcome) if done.grant_id.is_empty() && done.object_lock.is_empty() => {
-                Some(self.adapter.render_success(outcome, rid))
+            Ok(outcome) if done.grant_id.is_empty() && no_limits && no_lock => {
+                Some(self.adapter.render_success(outcome, &d.header.request_id))
             }
-            Rendered::Grant if done.object_lock.is_empty() => {
+            Ok(_) => None,
+            Err(FromDone::Grant) if no_limits && no_lock => {
                 <[u8; 16]>::try_from(done.grant_id.as_slice())
                     .ok()
                     .and_then(|b| nv_stx_types::id::DestinationGrantId::from_bytes(b).ok())
@@ -426,12 +457,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                         let text = g.to_text();
                         self.adapter.render_success(
                             SuccessOutcome::CreateDestinationGrant { grant_id: &text },
-                            rid,
+                            &d.header.request_id,
                         )
                     })
             }
             // the lb never reads field 64: it renders the configuration storage's provider read from it
-            Rendered::LockConfig if done.grant_id.is_empty() => {
+            Err(FromDone::LockConfig) if done.grant_id.is_empty() && no_limits => {
                 lock_config_from_wire(&done.object_lock).map(|c| {
                     self.adapter.render_success(
                         SuccessOutcome::GetObjectLockConfiguration {
@@ -439,29 +470,42 @@ impl<C: MonotonicClock> Pipeline<C> {
                                 &c,
                             ),
                         },
-                        rid,
+                        &d.header.request_id,
                     )
                 })
             }
-            Rendered::Fixed(_) | Rendered::Grant | Rendered::LockConfig => None,
+            Err(FromDone::LimitsView)
+                if done.grant_id.is_empty() && no_lock && !done.document.is_empty() =>
+            {
+                Some(self.adapter.render_success(
+                    SuccessOutcome::GetBucketLimits {
+                        document: done.document,
+                        generation: done.limits_generation,
+                    },
+                    &d.header.request_id,
+                ))
+            }
+            // a committed change always has a generation past the one it replaced
+            Err(FromDone::LimitsWritten)
+                if done.grant_id.is_empty()
+                    && no_lock
+                    && done.document.is_empty()
+                    && done.limits_generation > expected_generation =>
+            {
+                Some(self.adapter.render_success(
+                    SuccessOutcome::PutBucketLimits {
+                        generation: done.limits_generation,
+                    },
+                    &d.header.request_id,
+                ))
+            }
+            Err(_) => None,
         };
         rendered.ok_or_else(|| {
-            tracing::error!(
-                "a bucket Completed whose grant ID or configuration does not match the write sent"
-            );
+            tracing::error!("a bucket Completed that does not match the write sent");
             S3Error::code(err::ERR_INTERNAL)
         })
     }
-}
-
-/// How [`Pipeline::bucket_write`] answers a committed write.
-enum Rendered {
-    /// A fixed outcome; `BucketDone` carries no grant and no configuration.
-    Fixed(SuccessOutcome<'static>),
-    /// CreateDestinationGrant, rendered from the grant storage minted.
-    Grant,
-    /// GetObjectLockConfiguration (S4.6 Object Lock slice 2), rendered from the configuration storage answered.
-    LockConfig,
 }
 
 /// S4.6 Object Lock slice 2: CP-021's configuration in its SEAM-08 wire form (`PUT_LOCK_CONFIG`'s document,
@@ -601,6 +645,52 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         nv_stx_cp_021_s3::bucket::parse_object_lock_configuration(&document)
     }
+
+    /// SEAM-21 slice 1: PutBucketLimits' change, read through CP-021's validator under the re-fetched grant `key`
+    /// (`put_bucket_limits_args` bounded it at 4 KiB and read the one `If-Match`), its named digest checked over the
+    /// whole body first (SEAM-07 INV-S3-20), then parsed as the SEAM-21 §3.5 JSON change, so a malformed one is 400
+    /// before any dispatch. The parse is early only: storage parses the bytes again and alone decides, against its
+    /// dimension registry, what it applies.
+    ///
+    /// # Errors
+    /// The body's [`S3Error`]; `400 BadDigest` for a body that does not match its named digest;
+    /// `ADM_LIMIT_ENCODING_INVALID` (400) for anything but the JSON change.
+    pub(super) async fn limits_body<R: AsyncBufRead + Unpin>(
+        &self,
+        p: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        header: &MetaHeader,
+        key: &dyn nv_stx_s3::sigv4::SigningKeyProvider,
+        body: &mut R,
+    ) -> Result<BucketWrite, S3Error> {
+        let args = nv_stx_cp_021_s3::bucket::put_bucket_limits_args(p)?;
+        let validator = self.adapter.body_validator(p, ev, key)?;
+        let document = read_body(p, header, validator, body).await?;
+        if let Some(digest) = &args.digest {
+            nv_stx_cp_021_s3::delete::check_digest(digest, &document)?;
+        }
+        nv_stx_admission::bucket::LimitsPatch::from_json(&document).map_err(|e| {
+            // the fault's kind only; never the request bytes
+            tracing::debug!(fault = ?e, "a PutBucketLimits change outside the SEAM-21 JSON form");
+            S3Error::code(nv_stx_errors::adm::ADM_LIMIT_ENCODING_INVALID)
+        })?;
+        Ok(BucketWrite::PutLimits {
+            document,
+            expected_generation: args.expected_generation,
+        })
+    }
+}
+
+/// How [`Pipeline::bucket_write`] renders a write whose answer comes from storage.
+enum FromDone {
+    /// CreateDestinationGrant: the grant storage minted.
+    Grant,
+    /// GetBucketLimits: the view storage rendered and its generation.
+    LimitsView,
+    /// PutBucketLimits: the generation storage committed.
+    LimitsWritten,
+    /// GetObjectLockConfiguration (S4.6 Object Lock slice 2): the configuration storage answered.
+    LockConfig,
 }
 
 /// Which write [`Pipeline::bucket_write`] sends.
@@ -621,6 +711,15 @@ pub(super) enum BucketWrite {
     CreateGrant([u8; 32]),
     /// RevokeDestinationGrant (WP-D2-05 task 2 PR-2) of the grant CP-021's head check parsed.
     RevokeGrant(nv_stx_types::id::DestinationGrantId),
+    /// GetBucketLimits (SEAM-21 slice 1): storage reads the document and renders the view.
+    GetLimits,
+    /// PutBucketLimits (SEAM-21 slice 1) of the change [`Pipeline::limits_body`] read.
+    PutLimits {
+        /// The JSON change, as the client sent it.
+        document: Vec<u8>,
+        /// The generation the `If-Match` named (0: the bucket has no limits document).
+        expected_generation: u64,
+    },
 }
 
 /// What one DeleteBucket carries past its bucket decision and `from_s3`.

@@ -270,6 +270,9 @@ pub enum ScopePurpose {
     /// ClusterBootstrap `0x2B` latch ([`crate::scope_gate`]). It has no tenant or namespace, and its product
     /// constructor arrives with 9b-2's kernel bootstrap context (nv-stx5's SEAM-03 ruling, Q1).
     ClusterBootstrap = 14,
+    /// (S4.7, WP-D3-07 task 2) CP-019's namespace SID-realm administration: the IdentityMapping `0x07` reads and
+    /// writes and the `NsPolicy` guard bump ([`MetadataScope::for_identity_admin`]).
+    IdentityAdmin = 15,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -304,6 +307,31 @@ pub const OP_CREATE_DESTINATION_GRANT: OperationCode = OperationCode(56);
 /// (WP-D2-05 task 2 PR-2, pilot allocation) SEAM-07 §3.9 `RevokeDestinationGrant` (57; `DELETE
 /// /{bucket}?x-nv-stx-destination-grant`): likewise, for its revoke.
 pub const OP_REVOKE_DESTINATION_GRANT: OperationCode = OperationCode(57);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; `GET /{bucket}?x-nv-stx-limits`): the
+/// operation a `BucketAdmin` scope carries for a read of the bucket's BucketConfigDocument `0x0A`/`0x0100`. Equal to the
+/// kernel's `op::GET_BUCKET_LIMITS`; the SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64; `PUT /{bucket}?x-nv-stx-limits`): likewise,
+/// for its write.
+pub const OP_PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
+/// (S4.7, WP-D3-07 task 2, pilot allocation; 58-62 are the writer-lock operations, 63-64 the bucket limits) SEAM-07
+/// §3.9 `PutIdentityMapping` (65; `PUT /?x-nv-stx-identity-mapping`): an nv-stx extension of the S3 surface, served by
+/// nv-stx-lb to the namespace owner only, the operation an `IdentityAdmin` scope carries for a mapping create or change.
+/// Equal to the kernel's `op::PUT_IDENTITY_MAPPING`; the SEAM-07 §3.9 row is owed in the daily docs PR.
+pub const OP_PUT_IDENTITY_MAPPING: OperationCode = OperationCode(65);
+/// (S4.7) `GetIdentityMapping` (66; `GET /?x-nv-stx-identity-mapping`): likewise, one subject's mapping.
+pub const OP_GET_IDENTITY_MAPPING: OperationCode = OperationCode(66);
+/// (S4.7) `DeleteIdentityMapping` (67; `DELETE /?x-nv-stx-identity-mapping`): likewise, for its delete.
+pub const OP_DELETE_IDENTITY_MAPPING: OperationCode = OperationCode(67);
+/// (S4.7) `ListIdentityMappings` (68; `GET /?x-nv-stx-identity-mappings`): likewise, the namespace's subject rows.
+pub const OP_LIST_IDENTITY_MAPPINGS: OperationCode = OperationCode(68);
+/// The four identity-mapping operations an `IdentityAdmin` scope may carry.
+pub const IDENTITY_ADMIN_OPS: [OperationCode; 4] = [
+    OP_PUT_IDENTITY_MAPPING,
+    OP_GET_IDENTITY_MAPPING,
+    OP_DELETE_IDENTITY_MAPPING,
+    OP_LIST_IDENTITY_MAPPINGS,
+];
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -408,8 +436,8 @@ impl MetadataScope {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
         // context (create, delete, the two policy writes, the versioning write, the two destination-grant writes and,
-        // S4.6 Object Lock slice 2, the Object Lock configuration's write and read); any other operation's context
-        // never opens one
+        // slice 1 of SEAM-21, the bucket-limits read and write, and S4.6 Object Lock slice 2, the Object Lock
+        // configuration's write and read); any other operation's context never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
@@ -418,6 +446,8 @@ impl MetadataScope {
             OP_PUT_BUCKET_VERSIONING,
             OP_CREATE_DESTINATION_GRANT,
             OP_REVOKE_DESTINATION_GRANT,
+            OP_GET_BUCKET_LIMITS,
+            OP_PUT_BUCKET_LIMITS,
             OP_PUT_OBJECT_LOCK_CONFIGURATION,
             OP_GET_OBJECT_LOCK_CONFIGURATION,
         ]
@@ -451,6 +481,27 @@ impl MetadataScope {
         ))
     }
 
+    /// (S4.7, WP-D3-07 task 2) The `IdentityAdmin` scope of an identity-mapping operation: every field from the
+    /// kernel-minted `ctx`, as [`MetadataScope::for_principal_admin`] takes them. The kernel mints such a context only
+    /// after the namespace decision allowed the caller to administer the namespace (lb, owner-only; interim: owner;
+    /// `namespace.security-admin` replaces it when namespace role bindings land).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is one of [`IDENTITY_ADMIN_OPS`].
+    pub fn for_identity_admin(ctx: &RequestContext) -> Result<Self, MdError> {
+        let op = ctx.operation();
+        // SEAM-03 INV-MD-02: an IdentityAdmin scope exists only for the four identity-mapping operations of a
+        // kernel-minted context; any other operation's context never opens one
+        if !IDENTITY_ADMIN_OPS.contains(&op) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::build(
+            Self::parts_of(ctx),
+            ScopePurpose::IdentityAdmin,
+            Some(op),
+        ))
+    }
+
     /// (WP-D0-13 task 6, basic CP-017) The `GcPlanning` scope of the reclamation that follows a committed overwrite or
     /// DELETE: every field from that request's kernel-minted `ctx`, exactly as [`MetadataScope::from_verified`] takes
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
@@ -460,6 +511,24 @@ impl MetadataScope {
         let mut parts = Self::parts_of(ctx);
         parts.deadline = deadline;
         Self::build(parts, ScopePurpose::GcPlanning, Some(ctx.operation()))
+    }
+
+    /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,
+    /// operation, generations and epoch: everything but the deadline and the budget), so the publications of both
+    /// may share one transaction under this scope (INV-MD-04: one scope per transaction).
+    #[must_use]
+    pub fn same_authority(&self, other: &Self) -> bool {
+        self.domain == other.domain
+            && self.tenant == other.tenant
+            && self.namespace == other.namespace
+            && self.principal == other.principal
+            && self.delivery_consumer == other.delivery_consumer
+            && self.authority == other.authority
+            && self.purpose == other.purpose
+            && self.policy_generation == other.policy_generation
+            && self.namespace_epoch == other.namespace_epoch
+            && self.operation == other.operation
+            && self.self_marked == other.self_marked
     }
 
     /// (S6.25 (F), SEAM-14 ruling item 3) The `OutboxScan` scope of a kernel-minted [`OutboxScanGrant`]: the grant's
@@ -537,6 +606,7 @@ impl MetadataScope {
         let purpose = match p.bucket_admin {
             None => ScopePurpose::ObjectIo,
             Some(OP_CREATE_PRINCIPAL) => ScopePurpose::PrincipalAdmin,
+            Some(op) if IDENTITY_ADMIN_OPS.contains(&op) => ScopePurpose::IdentityAdmin,
             Some(_) => ScopePurpose::BucketAdmin,
         };
         Self::build(
@@ -1956,6 +2026,331 @@ impl crate::records::destination_grant::DestinationGrant {
     }
 }
 
+/// The BucketConfigDocument family tag (§3.4.4 `0x0A`; SEAM-21 §3.8.3, OD-ADM-10).
+pub const FAMILY_BUCKET_CONFIG_DOCUMENT: u8 = 0x0A;
+
+/// BucketConfigDocument `0x0A` key of a bucket's limits (§3.4.4: `(bucket_id, config_kind)`, `config_kind` `0x0100`
+/// reserved for SEAM-21 bucket limits). The only BucketConfigDocument key v1 builds (SEAM-21 slice 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BucketLimitsKey {
+    pub bucket: BucketId,
+}
+
+impl ReadSetKey for BucketLimitsKey {
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?
+            .u16(crate::records::bucket_limits::CONFIG_KIND_BUCKET_LIMITS);
+        Ok(())
+    }
+}
+
+read_set_key!(BucketLimitsKey);
+
+impl Record for crate::records::bucket_limits::BucketLimitsDocument {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BUCKET_CONFIG_DOCUMENT;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION;
+    type Key = BucketLimitsKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::bucket_limits::BUCKET_LIMITS_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<BucketLimitsKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket it is stored under, so another bucket's document is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::bucket_limits::BucketLimitsDocument {
+    fn own_key(&self) -> Result<BucketLimitsKey, MdError> {
+        let id: [u8; 16] = self
+            .bucket
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not 16 bytes"))?;
+        Ok(BucketLimitsKey {
+            bucket: BucketId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("limits bucket is not a BucketId"))?,
+        })
+    }
+}
+
+/// The QuotaReservation family tag (§3.4.4 `0x60`; SEAM-21 §3.7.3).
+pub const FAMILY_QUOTA_RESERVATION: u8 = 0x60;
+/// The UsageCounterShard family tag (§3.4.4 `0x61`; SEAM-21 §3.7.2).
+pub const FAMILY_USAGE_COUNTER_SHARD: u8 = 0x61;
+
+/// QuotaReservation `0x60` key of a bucket-scope reservation (§3.4.4: `(scope_kind, scope_id, reservation_id)` with
+/// `scope_kind` `0x04` Bucket): the only scope SEAM-21 slice 2 writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaReservationKey {
+    pub bucket: BucketId,
+    pub reservation: ReservationId,
+}
+
+impl ReadSetKey for QuotaReservationKey {
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(QUOTA_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .id(self.reservation.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// UsageCounterShard `0x61` key of a bucket-scope shard (§3.4.4: `(scope_kind, scope_id, dimension, shard)` with
+/// `scope_kind` `0x04` Bucket).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsageCounterShardKey {
+    pub bucket: BucketId,
+    pub dimension: u16,
+    pub shard: u16,
+}
+
+impl ReadSetKey for UsageCounterShardKey {
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(QUOTA_SCOPE_BUCKET)
+            .id(self.bucket.as_bytes())?
+            .u16(self.dimension)
+            .u16(self.shard);
+        Ok(())
+    }
+}
+
+/// SEAM-21 §3.3 `scope_kind` Bucket, the key byte of [`QuotaReservationKey`] and [`UsageCounterShardKey`].
+const QUOTA_SCOPE_BUCKET: u8 = 0x04;
+
+read_set_key!(QuotaReservationKey, UsageCounterShardKey);
+
+/// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
+fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
+    if kind != u32::from(QUOTA_SCOPE_BUCKET) {
+        return Err(MdCodecError::ValueMalformed(
+            "quota record of a scope this release does not key",
+        )
+        .into());
+    }
+    let id: [u8; 16] = scope_id
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed("quota scope_id is not 16 bytes"))?;
+    Ok(BucketId::from_bytes(id)
+        .map_err(|_| MdCodecError::ValueMalformed("quota scope_id is not a BucketId"))?)
+}
+
+impl Record for crate::records::quota::QuotaReservation {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::quota::QUOTA_RESERVATION_SCHEMA_VERSION;
+    type Key = QuotaReservationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::quota::QUOTA_RESERVATION_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<QuotaReservationKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names its reservation and (first entry) its scope, so a record is only ever
+        // stored under its own key
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::quota::QuotaReservation {
+    fn own_key(&self) -> Result<QuotaReservationKey, MdError> {
+        let first = self
+            .entries
+            .first()
+            .ok_or(MdCodecError::ValueMalformed("reservation has no entry"))?;
+        let id: [u8; 16] = self
+            .reservation_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("reservation_id is not 16 bytes"))?;
+        Ok(QuotaReservationKey {
+            bucket: quota_bucket(first.scope_kind, &first.scope_id)?,
+            reservation: ReservationId::from_bytes(id).map_err(|_| {
+                MdCodecError::ValueMalformed("reservation_id is not a ReservationId")
+            })?,
+        })
+    }
+}
+
+impl Record for crate::records::quota::UsageCounterShard {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_USAGE_COUNTER_SHARD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION;
+    type Key = UsageCounterShardKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::quota::USAGE_COUNTER_SHARD_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<UsageCounterShardKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names its scope, dimension and shard
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::quota::UsageCounterShard {
+    fn own_key(&self) -> Result<UsageCounterShardKey, MdError> {
+        Ok(UsageCounterShardKey {
+            bucket: quota_bucket(self.scope_kind, &self.scope_id)?,
+            dimension: u16::try_from(self.dimension)
+                .map_err(|_| MdCodecError::ValueMalformed("shard dimension above 0xFFFF"))?,
+            shard: u16::try_from(self.shard)
+                .map_err(|_| MdCodecError::ValueMalformed("shard index above 0xFFFF"))?,
+        })
+    }
+}
+
+/// The IdentityMapping family tag (§3.4.4; SEAM-14 §3.14; S4.7, WP-D3-07 task 2).
+pub const FAMILY_IDENTITY_MAPPING: u8 = 0x07;
+/// The leading key byte of a SID lookup row (§3.4.4), which no subject kind takes.
+pub const SID_LOOKUP_KEY_BYTE: u8 = 0xFF;
+
+/// IdentityMapping `0x07` subject-row key (§3.4.4): `(subject_kind, subject_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityMappingKey {
+    pub kind: crate::records::identity_mapping::SubjectKind,
+    pub subject: [u8; 16],
+}
+
+impl ReadSetKey for IdentityMappingKey {
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(self.kind.code()).id(&self.subject)?;
+        Ok(())
+    }
+}
+
+read_set_key!(IdentityMappingKey);
+
+impl ScanKey for IdentityMappingKey {
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // a SID row (0xFF) is never parsed as a subject row
+        let kind = crate::records::identity_mapping::SubjectKind::from_code(u32::from(r.byte()?))
+            .ok_or(MdCodecError::KeyMalformed(
+            "not a subject row of IdentityMapping",
+        ))?;
+        Ok(Self {
+            kind,
+            subject: r.id()?,
+        })
+    }
+}
+
+/// IdentityMapping `0x07` SID lookup row key (§3.4.4): `(0xFF, sid:esc)`, the SID in its MS-DTYP binary form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidLookupKey {
+    pub sid: Vec<u8>,
+}
+
+impl ReadSetKey for SidLookupKey {
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // per SEAM-14 §3.14 (Sid), a key is never built for a SID that cannot exist (≤ 68 bytes, revision 1)
+        if !crate::records::identity_mapping::is_binary_sid(&self.sid) {
+            return Err(MdCodecError::KeyMalformed("not a binary SID").into());
+        }
+        k.u8(SID_LOOKUP_KEY_BYTE).esc(&self.sid);
+        Ok(())
+    }
+}
+
+read_set_key!(SidLookupKey);
+
+impl Record for crate::records::identity_mapping::IdentityMapping {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION;
+    type Key = IdentityMappingKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<IdentityMappingKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the subject it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::identity_mapping::IdentityMapping {
+    fn own_key(&self) -> Result<IdentityMappingKey, MdError> {
+        let kind = self.kind().ok_or(MdCodecError::ValueMalformed(
+            "mapping subject_kind is unknown",
+        ))?;
+        let subject: [u8; 16] = self
+            .subject_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("mapping subject_id is not 16 bytes"))?;
+        Ok(IdentityMappingKey { kind, subject })
+    }
+}
+
+impl Record for crate::records::identity_mapping::SidLookup {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_IDENTITY_MAPPING;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION;
+    type Key = SidLookupKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::identity_mapping::IDENTITY_MAPPING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// The NodeWindow family tag (q90 Q1; the §3.4.4 row follows in the daily docs PR).
 pub const FAMILY_NODE_WINDOW: u8 = 0x1B;
 
@@ -3074,6 +3469,9 @@ impl Record for crate::records::plugin_binding::BindingSetHead {
 pub struct ScopedRange<R: Record> {
     /// `Some(None)`: the zero-when-absent lead ([`LeadKeyed::lead_id`]).
     lead: Option<Option<[u8; 16]>>,
+    /// (S4.7) A one-byte lead after the family header: IdentityMapping `0x07`'s `subject_kind`, so a listing reads
+    /// one kind's subject rows and never the `0xFF` SID rows of the same family.
+    lead_byte: Option<u8>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
 }
@@ -3084,8 +3482,18 @@ impl<R: Record> ScopedRange<R> {
     pub fn family() -> Self {
         Self {
             lead: None,
+            lead_byte: None,
             after: None,
             _record: core::marker::PhantomData,
+        }
+    }
+
+    /// (S4.7) The rows of `R`'s family in the scope whose key tuple starts with the byte `b`.
+    #[must_use]
+    pub fn lead_byte(b: u8) -> Self {
+        Self {
+            lead_byte: Some(b),
+            ..Self::family()
         }
     }
 
@@ -3123,6 +3531,9 @@ impl<R: Record> ScopedRange<R> {
         if let Some(lead) = &self.lead {
             // a named lead is never all-zero; the zero lead only as its family's zero-when-absent value (§3.4.2)
             p.id_or_zero(lead.as_ref())?;
+        }
+        if let Some(b) = self.lead_byte {
+            p.u8(b);
         }
         let prefix = p.as_bytes().to_vec();
         let end = crate::key::strinc(&prefix)?;
@@ -3421,8 +3832,12 @@ pub enum Guard {
         role: u16,
         expected: u64,
     },
+    /// SEAM-05 G10 (SEAM-21 slice 2): the QuotaReservation `0x60` record at `key` is present in state `Reserved`, read
+    /// locked, so its key enters the write set; an absent one was released (its holder fenced) and refuses with
+    /// `ADM_RESERVATION_FENCED`. The guard carries the reservation's scope key (the key's tuple starts with the scope, so
+    /// a bare `ReservationId` cannot name it).
     QuotaReservation {
-        reservation: ReservationId,
+        key: QuotaReservationKey,
     },
     RecordLive {
         record: RecordId,
@@ -4062,6 +4477,30 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send
     where
         Self: Sized;
+    /// S6.28 L1 (group publication): commits a transaction that carries several publications under its one scope
+    /// (INV-MD-04), writing each one's marker in this same transaction, expected absent (INV-MD-60 holds per member:
+    /// every member's marker is in the write set of its rows). An undetermined outcome is settled per member, by its own
+    /// marker's CommitId. With at most one marker this is [`GuardedTxn::commit`]. An implementor that cannot group
+    /// refuses more than one with `ERR_FEATURE_DISABLED` after rolling back (the default), so its callers publish each
+    /// member on its own.
+    ///
+    /// # Errors
+    /// As [`GuardedTxn::commit`]; `ERR_FEATURE_DISABLED` (the default) for more than one marker.
+    fn commit_many(
+        self,
+        markers: Vec<MarkerPut>,
+    ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            if markers.len() <= 1 {
+                return self.commit(markers.into_iter().next()).await;
+            }
+            let _ = self.rollback().await;
+            Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build())
+        }
+    }
     fn rollback(self) -> impl Future<Output = Result<(), MdError>> + Send
     where
         Self: Sized;

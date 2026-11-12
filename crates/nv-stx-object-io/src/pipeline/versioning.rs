@@ -12,6 +12,7 @@
 //! edge to `nv-stx-extension-api`; nv-stx-storage adapts its installed provider.
 
 use nv_stx_errors::{NvStxError, err};
+pub use nv_stx_locks::retention::{Mode as RetentionMode, Retention};
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::{Cbe, ProviderAttachment, ProviderRef};
 
@@ -70,15 +71,6 @@ pub enum LegalHold {
     On,
 }
 
-/// An Object Lock retention mode (S4.6 Object Lock slice 2; object-io's mirror of the SEAM-16 type).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RetentionMode {
-    /// `GOVERNANCE`.
-    Governance,
-    /// `COMPLIANCE`.
-    Compliance,
-}
-
 /// A default retention period (the provider checks the bounds).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetentionPeriod {
@@ -115,9 +107,10 @@ pub struct QualifiedTime {
     pub upper_ms: u64,
 }
 
-/// The retention a new version would take from its bucket's default rule.
+/// The retention a new version would take from its bucket's default rule (unlike a version's stored [`Retention`],
+/// computed from a time sample's upper bound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Retention {
+pub struct RuleRetention {
     /// The rule's mode.
     pub mode: RetentionMode,
     /// The instant it runs to, Unix ms.
@@ -186,6 +179,38 @@ pub trait VersionPolicy: Send + Sync + core::fmt::Debug {
         let _ = (lock, hold);
         Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
     }
+    /// Admits setting a retention in a bucket whose Object Lock configuration is `bucket_lock` (as for
+    /// [`Self::admit_legal_hold`]; `None`: not lock-enabled). Never asked to remove one.
+    ///
+    /// # Errors
+    /// The provider's refusal (`LK_OBJECT_LOCK_NOT_ENABLED`); `ERR_FEATURE_NOT_INSTALLED` for one that keeps no lock
+    /// state.
+    fn admit_retention(&self, bucket_lock: Option<&[u8]>) -> Result<(), NvStxError> {
+        let _ = bucket_lock;
+        Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
+    }
+    /// The retention `lock` records (`None`: none).
+    ///
+    /// # Errors
+    /// Bytes the provider cannot read.
+    fn retention(&self, lock: Option<&[u8]>) -> Result<Option<Retention>, NvStxError> {
+        match lock {
+            None => Ok(None),
+            Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+        }
+    }
+    /// The lock state after setting the retention (`None` removes it), the legal hold kept (`None`: none left).
+    ///
+    /// # Errors
+    /// Bytes the provider cannot read.
+    fn set_retention(
+        &self,
+        lock: Option<&[u8]>,
+        retention: Option<Retention>,
+    ) -> Result<Option<Vec<u8>>, NvStxError> {
+        let _ = (lock, retention);
+        Err(refuse(err::ERR_FEATURE_NOT_INSTALLED))
+    }
     /// SEAM-05 `destructive_gate` for one version's removal: `Ok` only if nothing protects it.
     ///
     /// # Errors
@@ -244,7 +269,7 @@ pub trait VersionPolicy: Send + Sync + core::fmt::Debug {
         &self,
         bucket_lock: Option<&[u8]>,
         now: Option<QualifiedTime>,
-    ) -> Result<Option<Retention>, NvStxError> {
+    ) -> Result<Option<RuleRetention>, NvStxError> {
         let _ = now;
         match bucket_lock {
             None => Ok(None),
@@ -525,6 +550,43 @@ pub fn admit_versioning_change(lock_enabled: bool, to: Versioning) -> Result<(),
     Ok(())
 }
 
+/// The retention of the version whose field 64 is `field64` (`None`: none).
+///
+/// # Errors
+/// As [`legal_hold_of`].
+pub fn retention_of(
+    policy: Option<&dyn VersionPolicy>,
+    field64: &[u8],
+) -> Result<Option<Retention>, NvStxError> {
+    let (p, owner) = lock_keeper(policy)?;
+    p.retention(lock_bytes(&owner, field64)?.as_deref())
+}
+
+/// Field 64 after setting the retention of a version whose field 64 is `field64`, in a bucket whose field 64 is
+/// `bucket_field64` (both as read in the writing transaction), to `retention` (`None` removes it), the legal hold
+/// kept. The caller has already decided the change by SEAM-06 §3.14.2. Setting one is admitted only in a lock-enabled
+/// bucket, as placing a legal hold is (S3: retention needs Object Lock enabled on the bucket; XO ruling, 12 November
+/// 2026); removing one is always admitted.
+///
+/// # Errors
+/// As [`with_legal_hold`]; setting a retention also needs the bucket's admission (`LK_OBJECT_LOCK_NOT_ENABLED`).
+pub fn with_retention(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+    field64: &[u8],
+    retention: Option<Retention>,
+) -> Result<Vec<u8>, NvStxError> {
+    let (p, owner) = lock_keeper(policy)?;
+    let bucket_lock = lock_bytes(&owner, bucket_field64)?;
+    if retention.is_some() {
+        // as a legal hold (S3): a retention is an Object Lock setting, set only in a lock-enabled bucket
+        p.admit_retention(bucket_lock.as_deref())?;
+    }
+    match p.set_retention(lock_bytes(&owner, field64)?.as_deref(), retention)? {
+        None => Ok(Vec::new()),
+        Some(bytes) => wrap(&owner, bytes),
+    }
+}
 #[cfg(test)]
 #[path = "versioning_tests.rs"]
 pub(crate) mod tests;

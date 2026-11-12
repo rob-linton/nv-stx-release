@@ -16,6 +16,15 @@
 //! [`ObservabilityConfigView`]; with no configuration yet it is generation `"0"` and no sinks, never a 404. Sinks are
 //! keyed by name: no `ExportSinkId` exists before S2b.
 //!
+//! S4.22 S2a adds the additive member `provider` ([`ProviderView`]): the export provider process this node hosts,
+//! instance [`PROVIDER_INSTANCE`], in the state its services-list entry `nv-stx-provider@cp-006` reports
+//! (`crate::node::CP006_PROVIDER_SERVICE`): `not_installed`, `unavailable` or `running`.
+//!
+//! S4.22 S2b-2 adds the optional sink member `export` ([`SinkExportView`]) to `GET`'s answer: the provider's last
+//! report for that sink at the stored generation (`exported_batches`, `failed_batches`, `last_success`). `PUT`'s
+//! answer never carries it, so an export outcome never changes a mutation's answer (SEAM-18 INV-TEL-36). S4.22 S3 adds
+//! the outage and backlog members `state`, `backlog_bytes`, `dropped` (per plane) and `next_retry`.
+//!
 //! S4.22 S6 lists the built-in alerts: `GET /v1/system/observability/alerts` (`system.observability.alerts.list`)
 //! answers [`AlertsView`]. `AuditReserveLow` is evaluated from the host journal's audit-share tier; `AuditExportLag`
 //! and `TelemetryCoverageIncomplete` are `not_evaluated`, never `ok`. No rule configuration and no delivery (ruling Q7).
@@ -88,6 +97,49 @@ pub struct SinkConfigView {
     pub audit_ack: String,
     /// [`AuditCopy::Unavailable`] for a sink carrying audit; `null` for any other.
     pub audit_copy: Option<AuditCopy>,
+    /// What the export provider last reported for this sink at the stored generation (S4.22 S2b-2): absent while it
+    /// reported nothing for it (no `otlp` metrics sink, no provider session, or the generation not applied yet). A
+    /// report is display data only: it never changes the configuration or its revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<SinkExportView>,
+}
+
+/// One export sink's status, as the export provider reported it (S4.22 S2b-2; SEAM-18 §3.29).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SinkExportView {
+    /// Batches the collector accepted since the generation was applied, as a decimal string.
+    pub exported_batches: String,
+    /// Batches given up (rejected or refused by the egress grant), as a decimal string.
+    pub failed_batches: String,
+    /// When the last batch was accepted (the provider's clock; display only); `null` while none was.
+    pub last_success: Option<crate::meta::Rfc3339Millis>,
+    /// S4.22 S3: [`EXPORT_STATE_OK`], or [`EXPORT_STATE_BACKING_OFF`] while the last attempt failed retryably.
+    pub state: String,
+    /// S4.22 S3: the bytes of this sink's batches waiting in the provider's spool, as a decimal string.
+    pub backlog_bytes: String,
+    /// S4.22 S3: batches the full spool dropped (oldest first), per plane, as decimal strings. The spool holds only the
+    /// metrics plane, so the one key is `metrics`.
+    pub dropped: std::collections::BTreeMap<String, String>,
+    /// S4.22 S3: while backing off, when the next attempt is due (the provider's clock; display only); `null`
+    /// otherwise.
+    pub next_retry: Option<crate::meta::Rfc3339Millis>,
+}
+
+/// [`SinkExportView::state`]: the sink is delivering, or nothing failed yet.
+pub const EXPORT_STATE_OK: &str = "ok";
+/// [`SinkExportView::state`]: the last attempt failed retryably; the batch stays queued until `next_retry`.
+pub const EXPORT_STATE_BACKING_OFF: &str = "backing_off";
+
+/// The export provider process's instance name (S4.22 S2a; SEAM-19 `nv-stx-provider@<instance>`).
+pub const PROVIDER_INSTANCE: &str = "cp-006";
+
+/// The export provider process, as the services list reports it (S4.22 S2a).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderView {
+    /// Always [`PROVIDER_INSTANCE`].
+    pub instance: String,
+    /// The state of its `nv-stx-provider@cp-006` services-list entry: `not_installed`, `unavailable` or `running`.
+    pub state: String,
 }
 
 /// `GET` and `PUT /v1/system/observability/config`'s answer: the node's stored export-sink configuration.
@@ -98,6 +150,8 @@ pub struct ObservabilityConfigView {
     pub generation: String,
     /// The sinks, in document order; empty while none is stored.
     pub sinks: Vec<SinkConfigView>,
+    /// The export provider process and its state (S4.22 S2a), whether or not a configuration is stored.
+    pub provider: ProviderView,
 }
 
 /// `GET /v1/system/observability/alerts` (S4.22 S6; SEAM-17 §3.12 Observability row, the system `/alerts`; SEAM-18
@@ -301,13 +355,19 @@ mod tests {
         assert_eq!(UPDATE_OPERATION, "system.observability.config.update");
         assert_eq!(MAX_CONFIG_BYTES, 61_440);
         assert_eq!(CREDENTIAL_REF, "credential_ref");
+        assert_eq!(PROVIDER_INSTANCE, "cp-006");
+        let provider = |state: &str| ProviderView {
+            instance: PROVIDER_INSTANCE.to_owned(),
+            state: state.to_owned(),
+        };
         let none = ObservabilityConfigView {
             generation: "0".to_owned(),
             sinks: Vec::new(),
+            provider: provider("not_installed"),
         };
         assert_eq!(
             serde_json::to_string(&none).unwrap(),
-            r#"{"generation":"0","sinks":[]}"#
+            r#"{"generation":"0","sinks":[],"provider":{"instance":"cp-006","state":"not_installed"}}"#
         );
         let v = ObservabilityConfigView {
             generation: "2".to_owned(),
@@ -318,6 +378,7 @@ mod tests {
                     planes: vec!["audit".to_owned()],
                     audit_ack: "durable".to_owned(),
                     audit_copy: Some(AuditCopy::Unavailable),
+                    export: None,
                 },
                 SinkConfigView {
                     name: "otel".to_owned(),
@@ -325,13 +386,45 @@ mod tests {
                     planes: vec!["metrics".to_owned()],
                     audit_ack: "none".to_owned(),
                     audit_copy: None,
+                    export: None,
                 },
             ],
+            provider: provider("running"),
         };
         let text = serde_json::to_string(&v).unwrap();
         assert_eq!(
             text,
-            r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}]}"#
+            r#"{"generation":"2","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_ack":"durable","audit_copy":"unavailable"},{"name":"otel","kind":"otlp","planes":["metrics"],"audit_ack":"none","audit_copy":null}],"provider":{"instance":"cp-006","state":"running"}}"#
+        );
+        // S4.22 S2b-2: an export sink with a report carries `export`; counts are decimal strings, a time RFC 3339
+        let mut reported = v.clone();
+        reported.sinks.get_mut(1).unwrap().export = Some(SinkExportView {
+            exported_batches: "3".to_owned(),
+            failed_batches: "0".to_owned(),
+            last_success: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_800_000),
+            state: EXPORT_STATE_BACKING_OFF.to_owned(),
+            backlog_bytes: "4096".to_owned(),
+            dropped: std::collections::BTreeMap::from([("metrics".to_owned(), "2".to_owned())]),
+            next_retry: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_860_000),
+        });
+        let with = serde_json::to_string(&reported).unwrap();
+        // S4.22 S3: the outage and backlog members, written out
+        assert!(
+            with.contains(r#""audit_copy":null,"export":{"exported_batches":"3","failed_batches":"0","last_success":"2025-11-08T12:26:40.000Z","state":"backing_off","backlog_bytes":"4096","dropped":{"metrics":"2"},"next_retry":"2025-11-08T12:27:40.000Z"}}"#),
+            "{with}"
+        );
+        assert_eq!(
+            (EXPORT_STATE_OK, EXPORT_STATE_BACKING_OFF),
+            ("ok", "backing_off")
+        );
+        assert_eq!(
+            serde_json::from_str::<ObservabilityConfigView>(&with).unwrap(),
+            reported
+        );
+        // the instance is the services list's: `nv-stx-provider@<instance>`
+        assert_eq!(
+            format!("nv-stx-provider@{PROVIDER_INSTANCE}"),
+            crate::node::CP006_PROVIDER_SERVICE
         );
         assert!(!text.contains("endpoint"));
         assert_eq!(

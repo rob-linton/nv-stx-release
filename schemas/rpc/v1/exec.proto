@@ -118,8 +118,42 @@ message TargetIdentity {
     PrincipalTarget principal = 10;           // S1.14 task 3 (pilot): CreateTenantPrincipal, unary
     MetadataTarget metadata = 7;              // S4.6 tagging slice 2: Put/DeleteObjectTagging, unary (§3.10 Metadata)
     WriterLockTarget writer_lock = 11;        // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release, unary
+    IdentityMappingTarget identity_mapping = 12; // S4.7 (pilot): Put/Get/Delete/ListIdentityMappings, unary
   }
   reserved 6;                                 // copy (§3.10, §3.15)
+}
+
+// S4.7 (WP-D3-07 task 2, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One namespace identity-mapping
+// operation on the SEAM-14 §3.14 SID realm, carrying a SEAM-14 kind 13 BucketAdmin token whose binding target is
+// IdentityAdmin (tag 4). The Dispatch's op is the 2-byte big-endian S3OperationId of its operation (65-68). Unary;
+// answered IdentityMappingDone. No feature bit: a storage release without this member refuses the unknown target
+// (INV-RPC-05), so every version mix fails closed. Subjects and SIDs are tenant data, never logged.
+message IdentityMappingTarget {
+  uint32 op = 1;                              // IdentityMappingOp: 1 PUT, 2 GET, 3 DELETE, 4 LIST; 0 and others refused
+  uint32 subject_kind = 2;                    // PUT, GET, DELETE: 1 PRINCIPAL, 2 GROUP; LIST: the cursor's, 0 for none
+  bytes subject = 3;                          // PUT, GET, DELETE: the 16-byte PrincipalId or GroupId; LIST: the
+                                              // cursor's (list strictly after it), empty for none
+  bytes sid = 4;                              // PUT: the SID, MS-DTYP binary form, 12..=68 bytes; empty otherwise
+  uint32 max_keys = 5;                        // LIST: 1..=256; 0 otherwise
+}
+
+// S4.7: what a committed (PUT, DELETE) or read (GET, LIST) IdentityMappingTarget answers.
+message IdentityMappingDone {
+  repeated IdentityMappingEntry mappings = 1; // PUT, GET: exactly the one stored mapping; DELETE: none; LIST: at most
+                                              // max_keys, in subject order (principals, then groups, by ID bytes)
+  bool truncated = 2;                         // LIST: more may follow the last entry; false otherwise
+  bytes commit_id = 3;                        // PUT, DELETE: the 16-byte storage-minted CommitId; GET, LIST: empty
+}
+
+// S4.7: one stored subject row (SEAM-03 IdentityMapping 0x07).
+message IdentityMappingEntry {
+  uint32 subject_kind = 1;                    // 1 PRINCIPAL, 2 GROUP
+  bytes subject = 2;                          // 16-byte PrincipalId or GroupId
+  bytes sid = 3;                              // MS-DTYP binary form, 12..=68 bytes
+  uint64 valid_from_ms = 4;                   // Unix ms
+  uint64 valid_until_ms = 5;                  // Unix ms; 0 = no end
+  bytes admin = 6;                            // 16-byte PrincipalId of the administrator who wrote it
+  uint64 generation = 7;                      // >= 1
 }
 
 // S4.6 writer locks (pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One SEAM-06 §3.13 lock operation
@@ -144,7 +178,8 @@ message WriterLockTarget {
 // DeleteTarget; answered Committed{internal_generation: the tagged version, commit_id, empty etag, empty version id}.
 message MetadataTarget {
   uint32 op = 1;                              // MetadataOp: 1 PUT_TAGGING, 2 DELETE_TAGGING, 3 PUT_LEGAL_HOLD, 4
-                                              // GET_LEGAL_HOLD (S4.6 Object Lock slice 1); 0 and others refused
+                                              // GET_LEGAL_HOLD (S4.6 Object Lock slice 1), 5 PUT_RETENTION, 6
+                                              // GET_RETENTION (slice 2); 0 and others refused
   bytes bucket = 2;                           // 16-byte BucketId
   bytes key = 3;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
   bytes generation = 4;                       // 16-byte InternalGenerationId the token binds (resolved current)
@@ -155,12 +190,28 @@ message MetadataTarget {
                                               // SEAM-14 owner's OK, 10 November 2026); GET_LEGAL_HOLD an ObjectRead
                                               // token, answered LegalHoldDone. No feature bit: an older storage refuses
                                               // ops 3-4 (BadCode), so every version mix fails closed
+  uint32 retention_mode = 7;                  // S4.6 Object Lock slice 2: PUT_RETENTION (op 5): 0 none (clears), 1
+                                              // GOVERNANCE, 2 COMPLIANCE; every other op: 0. Op 5 carries a kind 14
+                                              // token of RETENTION (and may name a version); op 6 GET_RETENTION an
+                                              // ObjectRead token, answered RetentionDone. Older storage refuses 5-6
+  int64 retain_until_ms = 8;                  // PUT_RETENTION: the RetainUntilDate in Unix ms, non-zero exactly when
+                                              // retention_mode is; every other op: 0
+  bool bypass_governance = 9;                 // PUT_RETENTION only: the request carried x-amz-bypass-governance-
+                                              // retention: true and the lb authorized s3:BypassGovernanceRetention; the
+                                              // token must then carry RETENTION_BYPASS (storage never takes it alone)
 }
 
 // S4.6 Object Lock slice 1: the legal hold of the version a GET_LEGAL_HOLD read.
 message LegalHoldDone {
   bytes internal_generation = 1;              // 16-byte InternalGenerationId of the version read (the one dispatched)
   uint32 status = 2;                          // 1 OFF, 2 ON
+}
+
+// S4.6 Object Lock slice 2: the retention of the version a GET_RETENTION read.
+message RetentionDone {
+  bytes internal_generation = 1;              // 16-byte InternalGenerationId of the version read (the one dispatched)
+  uint32 mode = 2;                            // 0 none, 1 GOVERNANCE, 2 COMPLIANCE
+  int64 retain_until_ms = 3;                  // non-zero exactly when mode is
 }
 
 // S1.14 task 3 (pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR). Carries a SEAM-14 kind 13
@@ -175,12 +226,13 @@ message PrincipalTarget {
 // same target; storage mints the BucketId of a created bucket (SEAM-02 §3.2 BucketKind is storage-issued).
 message BucketTarget {
   uint32 op = 1;                              // BucketOp: 1 CREATE, 2 DELETE, 3 PUT_POLICY, 4 DELETE_POLICY,
-                                              // 5 PUT_VERSIONING, 6 CREATE_GRANT, 7 REVOKE_GRANT,
-                                              // 8 PUT_LOCK_CONFIG, 9 GET_LOCK_CONFIG; others refused
+                                              // 5 PUT_VERSIONING, 6 CREATE_GRANT, 7 REVOKE_GRANT, 8 GET_LIMITS,
+                                              // 9 PUT_LIMITS, 10 PUT_LOCK_CONFIG, 11 GET_LOCK_CONFIG; others refused
   bytes name = 2;                             // CREATE: the bucket name, 3..=63 bytes exactly as signed; empty otherwise
   bytes bucket = 3;                           // every op but CREATE: 16-byte BucketId; empty for CREATE
   bytes document = 4;                         // PUT_POLICY: the SEAM-14 §3.13 document, 1..=20,480 bytes;
                                               // PUT_VERSIONING: 1 byte, 2 Enabled or 3 Suspended;
+                                              // PUT_LIMITS: the SEAM-21 JSON change, 1..=4,096 bytes;
                                               // S4.6 Object Lock slice 2 (the Dispatch's op is S3OperationId 40 or
                                               // 41): PUT_LOCK_CONFIG: 6 bytes, mode u8 (0 no rule, 1 GOVERNANCE,
                                               // 2 COMPLIANCE), unit u8 (0 no rule, 1 Days, 2 Years), amount u32 BE
@@ -189,11 +241,15 @@ message BucketTarget {
   // writes of SEAM-14 §3.16. The Dispatch's op is S3OperationId 56 (CREATE_GRANT) or 57 (REVOKE_GRANT).
   bytes release_digest = 5;                   // CREATE_GRANT: the extension release's 32-byte digest; empty otherwise
   bytes grant_id = 6;                         // REVOKE_GRANT: the 16-byte DestinationGrantId; empty otherwise
+  // SEAM-21 slice 1 (pilot; SEAM-08 §3.10 rows owed in lane nv-stx's docs PR): the bucket-limits read and write. The
+  // Dispatch's op is S3OperationId 63 (GET_LIMITS) or 64 (PUT_LIMITS).
+  uint64 expected_generation = 7;             // PUT_LIMITS: the If-Match generation ("lim-<n>"; 0: no document yet);
+                                              // 0 for every other op
   // S4.6 Object Lock slice 2 (SEAM-08 co-owner ruling, lane nv-stx-8c, 10 November 2026; append-only): CREATE only,
   // S3 x-amz-bucket-object-lock-enabled: true. Storage creates the bucket versioning Enabled with the provider's
   // configuration in the create transaction. Set on any other op it is refused (PROTOCOL_VIOLATION). Sent only on a
   // session that negotiated feature bit 23 exec.object-lock-config.
-  bool object_lock_enabled = 7;
+  bool object_lock_enabled = 8;
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot
@@ -393,6 +449,8 @@ message Outcome {
     PrincipalDone principal = 6;              // S1.14 task 3 (pilot): a CreateTenantPrincipal that committed
     WriterLockDone writer_lock = 7;           // S4.6 writer locks (pilot): a lock operation that committed
     LegalHoldDone legal_hold = 8;             // S4.6 Object Lock slice 1: a GetObjectLegalHold's answer
+    RetentionDone retention = 9;              // S4.6 Object Lock slice 2: a GetObjectRetention's answer
+    IdentityMappingDone identity_mapping = 10; // S4.7 (pilot): an identity-mapping operation's answer
   }
 }
 
@@ -423,7 +481,11 @@ message BucketDone {
   bytes commit_id = 2;                        // 16-byte CommitId, storage-minted for this transaction
   bytes grant_id = 3;                         // WP-D2-05 task 2 PR-2: CREATE_GRANT's storage-minted 16-byte
                                               // DestinationGrantId; empty for every other op
-  bytes object_lock = 4;                      // S4.6 Object Lock slice 2: GET_LOCK_CONFIG's answer, the 6-byte form
+  bytes document = 4;                         // SEAM-21 slice 1: GET_LIMITS's JSON view, 1..=16,384 bytes, with no
+                                              // commit_id (a read commits nothing); empty for every other op
+  uint64 limits_generation = 5;               // GET_LIMITS: the document's generation (0: none); PUT_LIMITS: the new
+                                              // generation; 0 for every other op
+  bytes object_lock = 6;                      // S4.6 Object Lock slice 2: GET_LOCK_CONFIG's answer, the 6-byte form
                                               // of BucketTarget.document; empty for every other op
 }
 
