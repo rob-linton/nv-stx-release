@@ -793,6 +793,7 @@ async fn the_product_opening_opens_nothing_without_a_catalog() {
         CatalogPoolRows::NONE,
         Some(OWN),
         None,
+        Default::default(),
         Box::new(Unhosted),
     );
     let r = run_until(&mut o, 1, POOL_RETRY_INTERVAL * 2).await;

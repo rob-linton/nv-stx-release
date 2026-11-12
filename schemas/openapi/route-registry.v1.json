@@ -1061,22 +1061,34 @@
       "method": "POST",
       "path_template": "/v1/recovery/providers",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.providers.create" },
       "roles": [],
-      "body": { "kind": "none" },
-      "idempotency": "not_applicable",
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
       "revision": "none",
-      "async_kind": null,
+      "async_kind": "plugin_installation",
       "feature": "API-B24",
       "channel_delegable": false,
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 84,
+      "request_schema": "InstallationCreate",
+      "response_schema": "InstallationAccepted",
       "openapi": {
-        "summary": "Reinstall an admitted provider (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 202, "description": "Accepted" },
-        "problems": [401, 501]
+        "summary": "Reinstall an operator-supplied, staged and verified provider release at node authority, for a recovery session on agent.recovery.local (SEAM-17 §3.19 Reinstall provider): the same installation create as POST /v1/system/plugin-installations (v1 InstallationCreate body, the staged release's artifact_digest, target_instance and expected_generation), for the recovery principal with origin recovery. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record with action 84 and the recovery-role origin flag) before the 202 and before any helper request; a journal that cannot persist it refuses the request and queues nothing. Works without quorum, CP-019, CP-023 or TiKV: no provider callback, no tenant state written",
+        "success": {
+          "status": 202,
+          "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+          "headers": [
+            {
+              "name": "Location",
+              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 421, 422, 500, 501, 503]
       }
     },
     {
@@ -1130,7 +1142,7 @@
       "method": "POST",
       "path_template": "/v1/recovery/resume",
       "authorities": ["node"],
-      "class": { "kind": "recovery", "stage": "D1" },
+      "class": { "kind": "recovery" },
       "action": { "fixed": "mgmt:recovery.resume" },
       "roles": [],
       "body": { "kind": "none" },
@@ -1142,10 +1154,12 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
+      "audit_code": 83,
+      "response_schema": "RecoveryResumed",
       "openapi": {
-        "summary": "Re-evaluate readiness and resume (SEAM-17 §3.19); reserved: 501 ERR_FEATURE_PLANNED after authentication",
-        "success": { "status": 200, "description": "Re-evaluated" },
-        "problems": [401, 501]
+        "summary": "Re-evaluate readiness and resume, for a recovery session on agent.recovery.local (SEAM-17 §3.19): the mgt.recovery.resumed record is written first, then the provider ticker is asked to recompute the run set from the journal; a journal that cannot persist the record refuses the request and nothing is asked",
+        "success": { "status": 200, "description": "Readiness re-evaluated" },
+        "problems": [400, 401, 403, 421, 500, 503]
       }
     },
     {

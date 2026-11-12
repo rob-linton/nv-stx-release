@@ -176,20 +176,24 @@ impl Inputs {
             .collect()
     }
 
-    /// A product build's inputs (S1.23): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the
-    /// start resolved, both checked at load.
+    /// A product build's inputs (S1.23), one per storage target (S5.6: [`LbConfig::storage_rpc_sockets`], in configured
+    /// order): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the start resolved, both checked
+    /// at load, the same for every target.
     #[cfg(not(feature = "bed-file-identity"))]
-    pub(crate) fn product(
+    pub(crate) fn product_targets(
         cfg: &LbConfig,
-        anchors: Vec<TrustAnchor<'static>>,
+        anchors: &[TrustAnchor<'static>],
         storage_uid: u32,
-    ) -> Inputs {
-        Inputs {
-            path: cfg.storage_rpc_socket(),
-            anchors,
-            topology: cfg.topology.clone(),
-            peer: PeerRule::Account { uid: storage_uid },
-        }
+    ) -> Vec<Inputs> {
+        cfg.storage_rpc_sockets()
+            .into_iter()
+            .map(|path| Inputs {
+                path,
+                anchors: anchors.to_vec(),
+                topology: cfg.topology.clone(),
+                peer: PeerRule::Account { uid: storage_uid },
+            })
+            .collect()
     }
 
     /// One target's inputs ([`Inputs::load_targets`]) from its parts.

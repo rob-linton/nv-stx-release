@@ -679,6 +679,44 @@ fn in_place_runtime() -> bool {
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 
+/// (R-E read-into-slot; #1393 review M1) How long a window waits for the slot the lb granted it while a lease of an
+/// earlier GET on the same session still holds that slot.
+const STALE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Leases slot `index`, which the lb granted for `win`, to `win`'s request. A GET that ended early (an aborted stream)
+/// can leave a read in flight holding one of its slots after storage's terminal frame returned the slots to the lb, so
+/// the lb's grant for the next GET can name a slot whose old lease has not dropped yet. The ledger refuses that grant
+/// as out of turn (`TR_STALE_GENERATION`): the window then waits, for at most [`STALE_SLOT_WAIT`], for the old lease
+/// to drop, instead of failing the new GET with a 500. The old owner keeps the slot until then; the ledger never takes
+/// it from its owner (SEAM-09 INV-TR-31). Any other refusal, or a wait past the bound, is a protocol fault.
+fn grant_granted_slot(slots: &HostPool, index: u32, win: &Window) -> Result<HostLease, GetError> {
+    let started = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_micros(200);
+    loop {
+        match slots.grant_slot(index, &win.ctx, win.exec) {
+            Ok(lease) => return Ok(lease),
+            Err(e)
+                if e.code() == "TR_STALE_GENERATION"
+                    && started.elapsed() < STALE_SLOT_WAIT
+                    && win.live.load(Ordering::Acquire) =>
+            {
+                // `fetch` runs under `block_in_place` on the read path, where a short block is allowed
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    slot = index,
+                    code = e.code(),
+                    waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "get: the slot the lb granted cannot be leased"
+                );
+                return Err(GetError::Internal);
+            }
+        }
+    }
+}
+
 /// A lease granted from the window's own request context, filled by `read_record` under the window's own store scope.
 /// [`fetch_verified`] decides which thread runs it.
 async fn fetch<S: EncodedStore>(
@@ -696,9 +734,7 @@ async fn fetch<S: EncodedStore>(
     let mut lease = match &win.slot {
         // R-E read-into-slot: the lb granted this slot for this window; the ledger checks the slot may be leased to this
         // request (SEAM-09 INV-TR-05) and a refusal is a protocol fault, never backpressure
-        Some((slots, index)) => slots
-            .grant_slot(*index, &win.ctx, win.exec)
-            .map_err(|_| GetError::Internal)?,
+        Some((slots, index)) => grant_granted_slot(slots, *index, &win)?,
         None => pool
             .grant(&win.ctx, win.exec)
             .map_err(|_| GetError::Backpressure)?,

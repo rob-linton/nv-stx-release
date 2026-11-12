@@ -868,9 +868,9 @@ fn readiness(host: &ClaimHost) -> Answer {
     serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
 }
 
-/// The readiness body, the one builder `GET /v1/readiness` and the support bundle's `readiness.json` use; `None` when
-/// the wall clock has no RFC 3339 form.
-fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
+/// The readiness body, the one builder `GET /v1/readiness`, the support bundle's `readiness.json` and
+/// `POST /v1/recovery/resume` use; `None` when the wall clock has no RFC 3339 form.
+pub(crate) fn readiness_body(host: &ClaimHost) -> Option<discovery::Readiness> {
     let development = development_summary(host);
     let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
     if host.devmode.is_some() {
