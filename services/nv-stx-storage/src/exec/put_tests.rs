@@ -6444,6 +6444,8 @@ mod bed_rerun {
                     placement_generation: 1,
                     checksum_alg: 0,
                     handoff_event_id: tid(0x74),
+                    versioning: None,
+                    retention_time: None,
                 };
                 mrt.block_on(create_upload(&md.mem, &upload(0x72)))
                     .expect("harness: the upload is Initiated");
