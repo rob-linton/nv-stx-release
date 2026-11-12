@@ -1800,7 +1800,7 @@ fn a_held_null_version_is_never_displaced() {
 // ---- S4.6 Object Lock slice 2: a hold only in a lock-enabled bucket (SEAM-16 nv-stx6 conditions 2 and 4) ----
 
 /// The pair nv-stx6 condition 4 asks for. DENY: versioning Enabled but the bucket not lock-enabled (no field 64):
-/// placing a hold is `LK_OBJECT_LOCK_NOT_ENABLED` and nothing is written (the version row keeps its revision and has no
+/// placing a hold is `LK_OBJECT_LOCK_NOT_ENABLED`, with or without trusted time (the admission comes before the time judgement), and nothing is written (the version row keeps its revision and has no
 /// field 64). ALLOW: the same bucket once lock-enabled: the hold is placed.
 #[test]
 fn a_hold_needs_a_lock_enabled_bucket_not_only_an_enabled_one() {
@@ -2097,7 +2097,7 @@ fn ret_of(md: &Mem) -> Option<Retention> {
 
 /// S4.6 slice 2 (XO ruling, 12 November 2026; S3: a retention needs Object Lock enabled on the bucket), the pair
 /// agreed with nv-stx7. DENY: versioning Enabled but the bucket not lock-enabled (no field 64): setting a retention is
-/// `LK_OBJECT_LOCK_NOT_ENABLED` and nothing is written (the version row keeps its
+/// `LK_OBJECT_LOCK_NOT_ENABLED`, with or without trusted time (the admission comes before the time judgement), and nothing is written (the version row keeps its
 /// revision and has no field 64). ALLOW: the same bucket once lock-enabled: the retention is set and read back.
 #[test]
 fn a_retention_needs_a_lock_enabled_bucket_not_only_an_enabled_one() {
@@ -2106,8 +2106,11 @@ fn a_retention_needs_a_lock_enabled_bucket_not_only_an_enabled_one() {
     versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
     let before = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
     let g = ret(RetentionMode::Governance, NOW_UPPER + 60_000);
-    let e = set_ret(&md, Some(g), PUT_ONLY, true).unwrap_err();
-    assert_eq!(e.code(), lk::LK_OBJECT_LOCK_NOT_ENABLED);
+    // with or without trusted time: the bucket's refusal is permanent, never the retryable LK_TIME_UNQUALIFIED
+    for time in [true, false] {
+        let e = set_ret(&md, Some(g), PUT_ONLY, time).unwrap_err();
+        assert_eq!(e.code(), lk::LK_OBJECT_LOCK_NOT_ENABLED, "time {time}");
+    }
     let after = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).unwrap();
     assert_eq!(after.revision, before.revision, "nothing written");
     assert!(after.record.provider_attachment.is_empty());

@@ -27,7 +27,7 @@ use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, Public
 
 use super::legal_hold::{LegalHoldOutcome, LegalHoldRequest, bound_version, scope_of};
 use super::publication::PUBLISH_CONFLICT_RETRIES;
-use super::versioning::{Retention, retention_of, with_retention};
+use super::versioning::{Retention, admit_retention, retention_of, with_retention};
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.retention";
 
@@ -97,6 +97,10 @@ pub async fn put_retention<Md: MetadataAuthority>(
         let attempt = async {
             let (bucket_field64, version) = bound_version(&mut txn, req, true).await?;
             let field64 = &version.record.provider_attachment;
+            // the bucket's admission first: a bucket without Object Lock is a permanent refusal, never a time one
+            if retention.is_some() {
+                admit_retention(req.versioning, &bucket_field64)?;
+            }
             let current = retention_of(req.versioning, field64)?;
             // SEAM-06 INV-LK-23: core decides (with INV-LK-24), against the retention read for update, before the provider encodes
             let next = evaluate_retention_change(current.as_ref(), retention.as_ref(), authz, now)

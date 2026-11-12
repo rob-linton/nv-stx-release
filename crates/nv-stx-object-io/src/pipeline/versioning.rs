@@ -562,6 +562,21 @@ pub fn retention_of(
     p.retention(lock_bytes(&owner, field64)?.as_deref())
 }
 
+/// Whether a retention may be set in a bucket whose field 64 is `bucket_field64`: only a lock-enabled bucket admits one
+/// (as a legal hold). The retention write asks this before it judges the change against time, so a bucket without
+/// Object Lock is refused for good (`LK_OBJECT_LOCK_NOT_ENABLED`, S3 `InvalidRequest`), never with the retryable
+/// `LK_TIME_UNQUALIFIED` (nv-stx7, 12 November 2026).
+///
+/// # Errors
+/// As [`with_retention`]'s admission.
+pub fn admit_retention(
+    policy: Option<&dyn VersionPolicy>,
+    bucket_field64: &[u8],
+) -> Result<(), NvStxError> {
+    let (p, owner) = lock_keeper(policy)?;
+    p.admit_retention(lock_bytes(&owner, bucket_field64)?.as_deref())
+}
+
 /// Field 64 after setting the retention of a version whose field 64 is `field64`, in a bucket whose field 64 is
 /// `bucket_field64` (both as read in the writing transaction), to `retention` (`None` removes it), the legal hold
 /// kept. The caller has already decided the change by SEAM-06 §3.14.2. Setting one is admitted only in a lock-enabled
