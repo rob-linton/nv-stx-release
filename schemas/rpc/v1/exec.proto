@@ -118,8 +118,42 @@ message TargetIdentity {
     PrincipalTarget principal = 10;           // S1.14 task 3 (pilot): CreateTenantPrincipal, unary
     MetadataTarget metadata = 7;              // S4.6 tagging slice 2: Put/DeleteObjectTagging, unary (§3.10 Metadata)
     WriterLockTarget writer_lock = 11;        // S4.6 writer locks (pilot): WriterLock Acquire/Heartbeat/Release, unary
+    IdentityMappingTarget identity_mapping = 12; // S4.7 (pilot): Put/Get/Delete/ListIdentityMappings, unary
   }
   reserved 6;                                 // copy (§3.10, §3.15)
+}
+
+// S4.7 (WP-D3-07 task 2, pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One namespace identity-mapping
+// operation on the SEAM-14 §3.14 SID realm, carrying a SEAM-14 kind 13 BucketAdmin token whose binding target is
+// IdentityAdmin (tag 4). The Dispatch's op is the 2-byte big-endian S3OperationId of its operation (65-68). Unary;
+// answered IdentityMappingDone. No feature bit: a storage release without this member refuses the unknown target
+// (INV-RPC-05), so every version mix fails closed. Subjects and SIDs are tenant data, never logged.
+message IdentityMappingTarget {
+  uint32 op = 1;                              // IdentityMappingOp: 1 PUT, 2 GET, 3 DELETE, 4 LIST; 0 and others refused
+  uint32 subject_kind = 2;                    // PUT, GET, DELETE: 1 PRINCIPAL, 2 GROUP; LIST: the cursor's, 0 for none
+  bytes subject = 3;                          // PUT, GET, DELETE: the 16-byte PrincipalId or GroupId; LIST: the
+                                              // cursor's (list strictly after it), empty for none
+  bytes sid = 4;                              // PUT: the SID, MS-DTYP binary form, 12..=68 bytes; empty otherwise
+  uint32 max_keys = 5;                        // LIST: 1..=256; 0 otherwise
+}
+
+// S4.7: what a committed (PUT, DELETE) or read (GET, LIST) IdentityMappingTarget answers.
+message IdentityMappingDone {
+  repeated IdentityMappingEntry mappings = 1; // PUT, GET: exactly the one stored mapping; DELETE: none; LIST: at most
+                                              // max_keys, in subject order (principals, then groups, by ID bytes)
+  bool truncated = 2;                         // LIST: more may follow the last entry; false otherwise
+  bytes commit_id = 3;                        // PUT, DELETE: the 16-byte storage-minted CommitId; GET, LIST: empty
+}
+
+// S4.7: one stored subject row (SEAM-03 IdentityMapping 0x07).
+message IdentityMappingEntry {
+  uint32 subject_kind = 1;                    // 1 PRINCIPAL, 2 GROUP
+  bytes subject = 2;                          // 16-byte PrincipalId or GroupId
+  bytes sid = 3;                              // MS-DTYP binary form, 12..=68 bytes
+  uint64 valid_from_ms = 4;                   // Unix ms
+  uint64 valid_until_ms = 5;                  // Unix ms; 0 = no end
+  bytes admin = 6;                            // 16-byte PrincipalId of the administrator who wrote it
+  uint64 generation = 7;                      // >= 1
 }
 
 // S4.6 writer locks (pilot allocation; the SEAM-08 §3.10 row is owed in the docs PR). One SEAM-06 §3.13 lock operation
@@ -407,6 +441,7 @@ message Outcome {
     WriterLockDone writer_lock = 7;           // S4.6 writer locks (pilot): a lock operation that committed
     LegalHoldDone legal_hold = 8;             // S4.6 Object Lock slice 1: a GetObjectLegalHold's answer
     RetentionDone retention = 9;              // S4.6 Object Lock slice 2: a GetObjectRetention's answer
+    IdentityMappingDone identity_mapping = 10; // S4.7 (pilot): an identity-mapping operation's answer
   }
 }
 

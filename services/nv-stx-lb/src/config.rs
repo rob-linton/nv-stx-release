@@ -269,7 +269,15 @@ struct Listeners {
 struct LbS3 {
     #[serde(default)]
     port: Option<u32>,
+    /// Unauthenticated connections per source (IPv4 address, IPv6 /64) on `lb.s3`: 1..=[`MAX_CONNECTIONS_PER_SOURCE`].
+    /// Absent: `serve::gate::DEFAULT_PER_SOURCE` (4,096).
+    #[serde(default)]
+    max_connections_per_source: Option<u32>,
 }
+
+/// The highest `net.listeners.lb_s3.max_connections_per_source`: the listener's aggregate connection cap (SEAM-07
+/// §3.3: 8,192), so one source can never be allowed more than every source together.
+pub(crate) const MAX_CONNECTIONS_PER_SOURCE: u32 = 8_192;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -525,6 +533,8 @@ pub(crate) struct LbConfig {
     pub(crate) frontend: PlaneBinding,
     /// The `lb.s3` override: its port (SEAM-12 §3.2 `ListenerOverride`).
     pub(crate) lb_s3: ListenerOverride,
+    /// `net.listeners.lb_s3.max_connections_per_source`; `None`: the default.
+    pub(crate) lb_s3_per_source: Option<usize>,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// Quiet placement (SEAM-19 §3.10); `None` = off.
@@ -794,6 +804,16 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             .filter(|p| *p != 0)
             .ok_or(field("net.listeners.lb_s3.port", "must be 1-65535"))?,
     };
+    let lb_s3_per_source = match v.net.listeners.lb_s3.max_connections_per_source {
+        None => None,
+        Some(n) if (1..=MAX_CONNECTIONS_PER_SOURCE).contains(&n) => usize::try_from(n).ok(),
+        Some(_) => {
+            return Err(field(
+                "net.listeners.lb_s3.max_connections_per_source",
+                "must be 1-8192",
+            ));
+        }
+    };
     let runtime_dir = absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -970,6 +990,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             address: None,
             disabled: false,
         },
+        lb_s3_per_source,
         runtime_dir,
         storage_rpc_rel,
         storage_payload_rel,

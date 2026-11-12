@@ -247,6 +247,39 @@ pub fn read_host_call(body: &[u8]) -> R<HostCallView<'_>> {
     Ok(v)
 }
 
+/// The args of host method 0x0001 `read_range` (`ReadRangeArgs`), read in place from a `HOST_CALL`'s `args` (S3.2,
+/// WP-D2-02).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadRangeArgsView<'a> {
+    /// Field 1, the `HandleRef`, borrowed.
+    pub source_handle: &'a [u8],
+    /// Field 2.
+    pub offset: u64,
+    /// Field 3.
+    pub len: u32,
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads a `ReadRangeArgs` body.
+pub fn read_read_range_args(body: &[u8]) -> R<ReadRangeArgsView<'_>> {
+    let mut v = ReadRangeArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.source_handle = c.bytes(wt)?,
+            2 => v.offset = c.uint64(wt)?,
+            3 => v.len = c.uint32(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
 /// The args of host method 0x0002 `describe` (`DescribeArgs`), read in place from a `HOST_CALL`'s `args` (S3.2,
 /// WP-D2-02).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
