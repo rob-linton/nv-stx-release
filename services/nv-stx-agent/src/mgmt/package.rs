@@ -98,7 +98,7 @@ use crate::lifecycle::facts::platform_release_abis;
 use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
-use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
+use super::local::{ClaimHost, Headers, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
 use super::operations::{self as ops, OperationStore};
 use super::session::{Answer, Head, read_body};
 use super::trust_record::{JournalTrust, fold_trust};
@@ -2112,6 +2112,12 @@ impl PackageHost {
         if let Some(set) = self.providers.get() {
             set.request_reconcile();
         }
+    }
+
+    /// Whether a provider set is attached, so [`Self::request_provider_reconcile`] asks one (set once at start, never
+    /// unset; `POST /v1/recovery/resume` reports it before it asks).
+    pub(crate) fn has_provider_set(&self) -> bool {
+        self.providers.get().is_some()
     }
 
     /// Hands the provider set a committed revoke's `mode` for `instance`'s `revoked` record at `seq` (S2.2 M3,
@@ -4140,7 +4146,12 @@ pub(crate) async fn serve<S: AsyncRead + Unpin>(
 /// The request's one `Idempotency-Key` (SEAM-20 §3.17): required, 16-128 bytes of `[A-Za-z0-9._~-]`. Read from the head,
 /// so a route checks it before a byte of the body (the upload routes and `POST /v1/system/console-bindings`).
 pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
-    match head.headers.all("idempotency-key").as_slice() {
+    idempotency_key_of(&head.headers)
+}
+
+/// [`idempotency_key`] of a parsed head's `headers` (the recovery socket's `POST /v1/recovery/providers`).
+pub(crate) fn idempotency_key_of(headers: &Headers) -> Result<String, Refusal> {
+    match headers.all("idempotency-key").as_slice() {
         [] => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
         [k] if valid_idempotency_key(k) => Ok((*k).to_owned()),
         _ => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID)),

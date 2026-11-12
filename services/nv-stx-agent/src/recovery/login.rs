@@ -173,6 +173,9 @@ impl LoginState {
 pub(crate) enum Reply {
     /// A JSON body with its status.
     Json(u16, Vec<u8>),
+    /// A JSON body with its status and extra header lines, each ending `\r\n` (`POST /v1/recovery/providers`'s
+    /// `Location` or `Idempotent-Replayed`).
+    Headed(u16, Vec<u8>, String),
     /// A problem (or a close).
     Refused(Refusal),
     /// 429 `AUZ_RATE_LIMITED` with `Retry-After`; `audited` when it is a throttled login (folded after the answer).

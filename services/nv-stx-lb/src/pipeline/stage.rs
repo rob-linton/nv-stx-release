@@ -227,7 +227,14 @@ mod tests {
         let dir = temp("rotate");
         let spool =
             StageSpool::start_capped(&dir, Arc::default(), Duration::from_millis(1), 600).unwrap();
-        std::thread::sleep(Duration::from_millis(40));
+        // One tick is two lines (381 bytes), so `.1` needs a second tick. A fixed 40 ms sleep failed when the writer
+        // thread was not scheduled before the drop, leaving one tick (run 267; 1 in 200 under 4x-cores busy threads):
+        // wait for the rotation, bounded, instead
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dir.join(format!("{STAGE_FILE}.1")).exists() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(spool);
         assert!(dir.join(format!("{STAGE_FILE}.1")).exists());
         assert!(fs::metadata(dir.join(STAGE_FILE)).unwrap().len() <= 600);

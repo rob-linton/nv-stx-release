@@ -453,8 +453,9 @@ pub(crate) enum Streamed {
     /// Head and whole body written and flushed.
     Complete,
     /// The head went out but the body stopped short: the connection is aborted, never reused (the client sees fewer
-    /// bytes than `Content-Length`, never a complete response).
-    Aborted,
+    /// bytes than `Content-Length`, never a complete response). `client_gone`: the client ended its connection (a client
+    /// abort, logged at INFO), not the lb or storage.
+    Aborted { client_gone: bool },
 }
 
 /// A request's root as its connection minted and decided it: the `RequestId` (the trace ID) and the root's trace flags
@@ -1718,7 +1719,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                         op: Some(p.op()),
                         streamed: None,
                     },
-                    Ok(relay::Relayed::Streamed { head, aborted }) => Answer {
+                    Ok(relay::Relayed::Streamed {
+                        head,
+                        aborted,
+                        client_gone,
+                    }) => Answer {
                         response: head,
                         head_only: target.head_only,
                         keep_alive: keep_alive && aborted.is_none(),
@@ -1730,7 +1735,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         code: AnswerCode(aborted),
                         op: Some(p.op()),
                         streamed: Some(if aborted.is_some() {
-                            Streamed::Aborted
+                            Streamed::Aborted { client_gone }
                         } else {
                             Streamed::Complete
                         }),

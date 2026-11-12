@@ -31,6 +31,8 @@ nv-stx-types         = { workspace = true }
 # safe syscall wrappers for the read-only discovery probe (fstat, fstatvfs, openat2 beneath the mount root; §3.2, §3.4);
 # already classified [library] in dependency-policy.toml
 rustix               = { workspace = true }
+# S6.29: the one WARN when a pool's filesystem refuses direct I/O (SEAM-18 owns the fields); already [library]
+tracing              = { workspace = true }
 
 # WP-M0-12 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-014 library or the nv-stx-storage artifact.

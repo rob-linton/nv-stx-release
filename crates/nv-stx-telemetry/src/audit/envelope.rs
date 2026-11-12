@@ -324,6 +324,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_RECOVERY_POLICY_SET, &MGT_MEMBER),
         (kinds::MGT_ACCOUNT_CREATED, &MGT_MEMBER),
         (kinds::MGT_ACCOUNT_DISABLED, &MGT_MEMBER),
+        (kinds::MGT_RECOVERY_RESUMED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -424,6 +425,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtRecoveryPolicySet(_) => kinds::MGT_RECOVERY_POLICY_SET,
         Details::MgtAccountCreated(_) => kinds::MGT_ACCOUNT_CREATED,
         Details::MgtAccountDisabled(_) => kinds::MGT_ACCOUNT_DISABLED,
+        Details::MgtRecoveryResumed(_) => kinds::MGT_RECOVERY_RESUMED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1012,6 +1014,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                     && m.key_ids.len().is_multiple_of(32)
                     && m.key_ids.len() <= 256,
                 "details.key_ids",
+            )
+        }
+        Details::MgtRecoveryResumed(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-07: the key's digest in its key_id text form only, never key bytes
+            ensure(
+                m.key_id.strip_prefix("sha256:").is_some_and(|h| {
+                    h.len() == 64
+                        && h.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }),
+                "details.key_id",
             )
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
