@@ -33,6 +33,9 @@ use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     create_bucket, create_destination_grant, delete_bucket_fenced, put_bucket_policy,
     put_bucket_versioning, revoke_destination_grant,
 };
+use nv_stx_cp_019_tikv_metadata::bucket_limits::{
+    PutBucketLimitsRequest, ReadBucketLimitsRequest, put_bucket_limits, read_bucket_limits,
+};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
@@ -46,8 +49,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current, withdraw_given_up_only,
-    written_marker,
+    DeleteOutcome, DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current,
+    withdraw_given_up_only, written_marker,
 };
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -501,6 +504,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     /// The engine limits every PUT runs under; B4's inline threshold comes from `namespace_profiles.inline_max_bytes`.
     limits: nv_stx_object_io::pipeline::engine::EngineLimits,
+    /// SEAM-21 slice 2 W1: the buckets this process last read as unlimited; every PUT consults it before W1, and a
+    /// PutBucketLimits served here removes its bucket's entry.
+    quota_ceilings: super::quota_cache::QuotaCeilingCache,
     /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight; `None` when the bed
     /// turned it off (`NVSTX_BED_WARM_WORKER=0`).
     warm: Option<super::warm::WarmWorker>,
@@ -729,6 +735,7 @@ impl<S: ExecSource> ExecHost<S> {
             spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
+            quota_ceilings: super::quota_cache::QuotaCeilingCache::default(),
             warm: knobs.warm,
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
@@ -1580,6 +1587,43 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
 }
 
 /// WP-D0-11 (e) slice 2c-2: the sealer's thread, one pass every [`SEAL_TICK`] for the life of the process (bed only).
+/// A DELETE's two metadata steps, each its own span class under the Dispatch (nv-stx2's card profile of 10 November
+/// 2026 found 71 ms of an 82.5 ms DELETE outside every span): `cp019.version_root`, the version's root read before the
+/// DELETE (WP-D0-13 task 6: so that a DELETE whose answer is lost and is reconciled as committed still hands it to
+/// CP-017; a generation's version row never changes), then `cp019.delete`, the DELETE's transaction, whose begin, lock,
+/// read and commit split is CP-019's `cp019.phase` debug line. `fp` is the W6 bed failpoint armed for the key.
+pub(super) async fn delete_steps<M: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &M,
+    req: &DeleteRequest<'_>,
+    fp: Option<W6>,
+) -> (
+    Option<nv_stx_metadata::records::publication::ManifestRootRef>,
+    Result<DeleteOutcome, NvStxError>,
+) {
+    let root_before = match MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo) {
+        Ok(scope) => {
+            let t = super::spans::Timer::start();
+            let r = version_root(meta, &scope, req.bucket, req.key, req.generation).await;
+            t.end("cp019.version_root", r.is_ok());
+            r.unwrap_or_else(|e| {
+                tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
+                None
+            })
+        }
+        Err(_) => None,
+    };
+    let t = super::spans::Timer::start();
+    let deleted = match fp {
+        Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, req.commit_id)),
+        Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
+            .await
+            .and_then(|_| Err(failpoint::ambiguous(p, req.commit_id))),
+        None => delete_current(meta, req).await,
+    };
+    t.end("cp019.delete", deleted.is_ok());
+    (root_before, deleted)
+}
+
 /// S6 B1 (q40 B): the read-lease keeper's thread (populates, renewals, releases), one pass every
 /// `read_lease::KEEPER_TICK` for the life of the process, when the bed holds read leases. A failed pass only caches
 /// less; no request waits on it.
@@ -2835,6 +2879,7 @@ impl<S: ExecSource> SessionExec<S> {
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
+            quota_ceilings: &self.host.quota_ceilings,
             // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
             bench: self
                 .host
@@ -2955,6 +3000,19 @@ impl<S: ExecSource> SessionExec<S> {
                     nv_stx_kernel::authority::op::REVOKE_DESTINATION_GRANT => {
                         self.revoke_destination_grant(&md_scope, *bucket, t)
                     }
+                    // Slice 1 of SEAM-21: the limits read and write act on the verified token's bucket, under the
+                    // production registry (nothing enforced: every write is 501 ADM_DIMENSION_UNSUPPORTED)
+                    nv_stx_kernel::authority::op::GET_BUCKET_LIMITS => self.get_bucket_limits(
+                        &md_scope,
+                        *bucket,
+                        &super::bucket_limits::PRODUCTION,
+                    ),
+                    nv_stx_kernel::authority::op::PUT_BUCKET_LIMITS => self.put_bucket_limits(
+                        &md_scope,
+                        *bucket,
+                        t,
+                        &super::bucket_limits::PRODUCTION,
+                    ),
                     _ => self.delete_bucket(&md_scope, &scope, *bucket),
                 };
             }
@@ -2997,6 +3055,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3502,6 +3562,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3559,6 +3621,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -3628,6 +3692,88 @@ impl<S: ExecSource> SessionExec<S> {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: destination grant create refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// SEAM-21 slice 1: the unary GetBucketLimits of the admitted bucket: CP-019 reads the bucket's limits document in
+    /// one transaction that writes nothing, and storage renders the view against `registry` (the `enforced` flags it
+    /// shows are the ones this binary applies). Nothing is minted: a read has no commit.
+    fn get_bucket_limits(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        registry: &nv_stx_admission::DimensionRegistry,
+    ) -> proto::ResponseEnvelope {
+        let req = ReadBucketLimitsRequest {
+            scope: md_scope,
+            bucket,
+        };
+        let read = self
+            .host
+            .rt
+            .block_on(read_bucket_limits(self.host.meta.authority(), &req));
+        match read.and_then(|l| {
+            super::bucket_limits::view_completed(bucket, registry, l.generation, &l.configured)
+        }) {
+            Ok(c) => ok_with(proto::response_envelope::Body::Completed(c)),
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket limits read refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// SEAM-21 slice 1: the unary PutBucketLimits of the admitted bucket. Storage parses the change itself (the
+    /// authority; the lb's parse is advisory), mints the `CommitId`, and CP-019's one guarded transaction checks the
+    /// change against `registry` before any read, then compares the `If-Match` generation and writes the next one.
+    fn put_bucket_limits(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        t: &px::BucketTarget,
+        registry: &nv_stx_admission::DimensionRegistry,
+    ) -> proto::ResponseEnvelope {
+        let patch = match super::bucket_limits::patch_of(t) {
+            Ok(p) => p,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = PutBucketLimitsRequest {
+            scope: md_scope,
+            bucket,
+            expected_generation: t.expected_generation,
+            patch: &patch,
+            registry,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(put_bucket_limits(self.host.meta.authority(), &req))
+        {
+            Ok(w) => {
+                // SEAM-21 INV-ADM-01: (R2) this process's next PUT into the bucket probes its ceiling again; other storage
+                // processes catch up within `QUOTA_CEILING_TTL`
+                if let (Some(tenant), Some(namespace)) =
+                    (md_scope.tenant_id(), md_scope.namespace_id())
+                {
+                    self.host
+                        .quota_ceilings
+                        .invalidate((NamespaceScope { tenant, namespace }, bucket));
+                }
+                tracing::info!(generation = w.generation, "exec: bucket limits written");
+                ok_with(proto::response_envelope::Body::Completed(
+                    super::bucket_limits::written_completed(bucket, commit_id, w.generation),
+                ))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket limits write refused");
                 failure(status, &e)
             }
         }
@@ -3732,6 +3878,8 @@ impl<S: ExecSource> SessionExec<S> {
                             bucket: bucket.as_bytes().to_vec(),
                             commit_id: commit_id.as_bytes().to_vec(),
                             grant_id: Vec::new(),
+                            document: Vec::new(),
+                            limits_generation: 0,
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -4223,12 +4371,28 @@ impl<S: ExecSource> SessionExec<S> {
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         let mut entropy = OsEntropy::new();
         // WP-D0-13 task 6: also the ID of the `gc.handoff` event a Complete over an existing object commits with
-        let (Ok(commit_id), Ok(manifest_id), Ok(handoff_event_id)) = (
+        // S6.25 (SEAM-05 E11, SEAM-18 T1): and the IDs of the version's `io.object.published` record, minted once: a
+        // one-sync Complete's carrier names them and its background publication writes them; a two-sync one (or the
+        // fallback, which follows a one-sync attempt that wrote nothing) commits them with the version
+        let (
+            Ok(commit_id),
+            Ok(manifest_id),
+            Ok(handoff_event_id),
+            Ok(audit_event_id),
+            Ok(audit_outbox_id),
+        ) = (
             ids::mint::<Storage, CommitKind>(&mut entropy),
             ids::mint::<Storage, ManifestKind>(&mut entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut entropy),
-        ) else {
+            ids::mint::<Storage, nv_stx_types::id::AuditEventKind>(&mut entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+        )
+        else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let audit = nv_stx_object_io::pipeline::multipart::CompleteAudit {
+            audit_event_id,
+            outbox_event_id: audit_outbox_id,
         };
         let parts: Vec<ListedPart<'_>> = list
             .iter()
@@ -4262,6 +4426,7 @@ impl<S: ExecSource> SessionExec<S> {
                 handoff_event_id,
                 // the background publication mints its own (`route_put::MdPublisher::complete_upload_ordered`)
                 committed_event_id: None,
+                audit,
                 // ungated (checked above): no pre-publish result, candidate or recheck
                 metadata: None,
                 gated: None,
@@ -4312,6 +4477,7 @@ impl<S: ExecSource> SessionExec<S> {
             placement_generation: a.placement,
             handoff_event_id,
             committed_event_id,
+            audit,
             metadata: None,
             gated: None,
             gate: None,
@@ -4433,24 +4599,8 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
     let (ctx, bucket, key, generation, commit_id) =
         (req.ctx, req.bucket, req.key, req.generation, req.commit_id);
     let done = rt.block_on(async {
-        // WP-D0-13 task 6: the version's root, read before the DELETE, so that a DELETE whose answer is lost and is
-        // reconciled as committed still hands it to CP-017 (a generation's version row never changes)
-        let root_before = match MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo) {
-            Ok(scope) => version_root(meta, &scope, bucket, key, generation)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
-                    None
-                }),
-            Err(_) => None,
-        };
-        let deleted = match fp {
-            Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
-            Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, req)
-                .await
-                .and_then(|_| Err(failpoint::ambiguous(p, commit_id))),
-            None => delete_current(meta, req).await,
-        };
+        // the version's root read, then the DELETE's transaction, each its own span class (`delete_steps`)
+        let (root_before, deleted) = delete_steps(meta, req, fp).await;
         match deleted {
             // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
             Err(e) if e.effect() == Effect::Unknown => {
@@ -4510,14 +4660,15 @@ pub(crate) fn delete_commit<Md: nv_stx_metadata::authority::MetadataAuthority>(
         // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
         // namespace is noted so CP-017's consumer reads it
         reclaim.note(ctx, cap);
-        // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox event (its gc.handoff, in the object's
-        // partition) counts in the namespace's T1 reserve now, not at the next reload (one at most: a DELETE
-        // without a root wrote none and is overcounted, the safe direction)
-        sealer.committed(
-            ctx,
-            bucket,
-            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key),
-        );
+        // S6.20 E3b-3 (nv-stx5, no undercount): the DELETE's outbox events, all in the object's partition, count in
+        // the namespace's T1 reserve now, not at the next reload. The upper bound is counted: its gc.handoff, the
+        // built-in index's object.version-deleted (S4.2 (h)) and one io.object.withdrawn per given-up PUT it withdraws
+        // (S6.23 D2-2). A DELETE without a root, or a withdrawal already settled, wrote fewer: an overcount, the safe
+        // direction (nv-stx6's finding of 11 November 2026: counting one undercounted an indexed DELETE)
+        let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
+        for _ in 0..1 + usize::from(req.removed_event_id.is_some()) + req.withdraw.len() {
+            sealer.committed(ctx, bucket, partition);
+        }
     }
     done
 }
@@ -4533,10 +4684,12 @@ pub(crate) fn complete_committed(
 ) {
     // S6.20 E3b-3 (nv-stx5, no undercount): the Complete's outbox events count in the namespace's T1
     // reserve now, in the object's partition: at most a superseded version's gc.handoff plus, with a
-    // consumer, its object.committed, so the upper bound is counted (an overcount is the safe direction)
+    // consumer, its object.committed, plus (S6.25) its T1 io.object.published record, so the upper bound is counted (an
+    // overcount is the safe direction)
     let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
     // a Complete can commit a gc.handoff and an object.committed; counting both overcounts at worst, which only makes the sealer wake sooner (SEAM-03 owner, 9 Nov)
-    for _ in 0..1 + usize::from(minted) {
+    // S6.25: and, always, its T1 io.object.published record (with it the sealer seals the partition, acking these too)
+    for _ in 0..2 + usize::from(minted) {
         sealer.committed(ctx, bucket, partition);
     }
 }
@@ -4567,7 +4720,7 @@ impl<S: ExecSource> SessionExec<S> {
     ) -> Option<proto::ResponseEnvelope> {
         use super::bench_ack::READ_BARRIER;
         use super::complete_sync::{EarlyComplete, EarlyIds, LivePorts, complete_early};
-        use nv_stx_types::id::{AuditEventKind, RecordKind, StagingLeaseKind};
+        use nv_stx_types::id::{RecordKind, StagingLeaseKind};
         let ack = self.host.bench.as_ref()?;
         let data = self.host.data.get()?;
         let bucket = tmpl.bucket;
@@ -4583,16 +4736,46 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
+        // SEAM-21 INV-ADM-02: a limited bucket's Complete is charged in its own transaction, so it takes two-sync
+        // (`complete_sync::one_sync_unlimited`); decided before anything is written
+        let scope = *a.ctx.scope();
+        let unlimited = super::complete_sync::one_sync_unlimited(
+            &self.host.quota_ceilings,
+            (scope, bucket),
+            Instant::now(),
+            || {
+                self.host
+                    .rt
+                    .block_on(nv_stx_object_io::pipeline::quota::admitted_local(
+                        self.host.meta.authority(),
+                        &a.ctx,
+                        bucket,
+                    ))
+            },
+        );
+        if !unlimited {
+            return two_sync();
+        }
+        // S6.20 E3b-3 B8 (nv-stx6's finding): the namespace's T1 audit reserve before the place, as a one-sync PUT's,
+        // after #1743's limits decision (a limited bucket's Complete is two-sync already): at the floor refused with
+        // nothing taken or written, Unknown two-sync, below the floor unchanged
+        match super::audit_reserve::complete_gate(ack, &a.ctx, bucket) {
+            super::audit_reserve::CompleteGate::Refused(e) => return Some(complete_answer(Err(e))),
+            super::audit_reserve::CompleteGate::TwoSync => return two_sync(),
+            super::audit_reserve::CompleteGate::OneSync => {}
+        }
         // SEAM-02 INV-DM-24: kernel-issued and random
         let mut entropy = OsEntropy::new();
-        let (Ok(lease), Ok(record_id), Ok(audit_event_id), Ok(outbox_event_id)) = (
+        let (Ok(lease), Ok(record_id)) = (
             ids::mint::<Storage, StagingLeaseKind>(&mut entropy),
             ids::mint::<Storage, RecordKind>(&mut entropy),
-            ids::mint::<Storage, AuditEventKind>(&mut entropy),
-            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
         ) else {
             return Some(code(RpcStatus::Internal, err::ERR_INTERNAL));
         };
+        // S6.25: the carrier's audit ref names the IDs the background publication's io.object.published record commits
+        // with (`complete_sync`: the job carries them to `bench_ack::complete_job`)
+        let (audit_event_id, outbox_event_id) =
+            (tmpl.audit.audit_event_id, tmpl.audit.outbox_event_id);
         let cap = *a.capability.header().capability_id.as_bytes();
         let bench = super::bench_ack::BenchPut {
             ack: Arc::clone(ack),

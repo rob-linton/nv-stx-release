@@ -88,15 +88,21 @@ pub enum Op {
     /// (S4.6 writer locks slice 3, pilot) `POST /{bucket}/{key}?x-nv-stx-lock-break` with a signed
     /// `x-nv-stx-lock-expected-counter` and `x-nv-stx-lock-reason` (`S3OperationId::WriterLockBreak`, 62).
     WriterLockBreak,
+    /// (SEAM-21 slice 1, pilot) `GET /{b}?x-nv-stx-limits`: the bucket's owner reads its SEAM-21 limits
+    /// (`S3OperationId::GetBucketLimits`, 63); its SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
+    GetBucketLimits,
+    /// (SEAM-21 slice 1, pilot) `PUT /{b}?x-nv-stx-limits`: its conditional change (`S3OperationId::PutBucketLimits`,
+    /// 64).
+    PutBucketLimits,
     /// (S4.7, pilot) `PUT /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>`: the namespace owner maps one
-    /// subject to a SID (`S3OperationId::PutIdentityMapping`, 63). An nv-stx extension of the S3 surface; its SEAM-07
+    /// subject to a SID (`S3OperationId::PutIdentityMapping`, 65). An nv-stx extension of the S3 surface; its SEAM-07
     /// §3.8 row is owed in the docs PR. The two values are checked by `identity::identity_mapping_args` (400, never 501).
     PutIdentityMapping,
-    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mapping=<subject>` (64).
+    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mapping=<subject>` (66).
     GetIdentityMapping,
-    /// (S4.7, pilot) `DELETE /?x-nv-stx-identity-mapping=<subject>` (65).
+    /// (S4.7, pilot) `DELETE /?x-nv-stx-identity-mapping=<subject>` (67).
     DeleteIdentityMapping,
-    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` (66).
+    /// (S4.7, pilot) `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` (68).
     ListIdentityMappings,
 }
 
@@ -299,6 +305,9 @@ pub fn classify<'a>(
             b"GET" if only_flag(&ps, b"versioning") => Op::GetBucketVersioning,
             // S4.6 slice 1: the write reaches storage, whose version-lifecycle provider decides (none installed: 501)
             b"PUT" if only_flag(&ps, b"versioning") => Op::PutBucketVersioning,
+            // Slice 1 of SEAM-21: exactly `x-nv-stx-limits` with no value or an empty one (names are case-sensitive)
+            b"GET" if only_flag(&ps, b"x-nv-stx-limits") => Op::GetBucketLimits,
+            b"PUT" if only_flag(&ps, b"x-nv-stx-limits") => Op::PutBucketLimits,
             b"GET"
                 if ps
                     .iter()
@@ -876,10 +885,10 @@ mod tests {
             );
         }
         for (op, code) in [
-            (Op::PutIdentityMapping, 63),
-            (Op::GetIdentityMapping, 64),
-            (Op::DeleteIdentityMapping, 65),
-            (Op::ListIdentityMappings, 66),
+            (Op::PutIdentityMapping, 65),
+            (Op::GetIdentityMapping, 66),
+            (Op::DeleteIdentityMapping, 67),
+            (Op::ListIdentityMappings, 68),
         ] {
             assert_eq!(crate::adapter::operation_id(op).code(), code);
         }
@@ -975,6 +984,43 @@ mod tests {
                 "x-nv-stx-destination-grant=a&x-nv-stx-destination-grant=b",
             ),
             ("POST", "/b", "X-NV-STX-DESTINATION-GRANTS=00"), // names are case-sensitive
+        ] {
+            assert_eq!(op(m, p, Some(q), false), None, "{m} {p} {q}");
+        }
+    }
+
+    /// SEAM-21 slice 1: a bucket GET or PUT with exactly `x-nv-stx-limits` (no value or an empty one) is
+    /// GetBucketLimits / PutBucketLimits. DENY: another method, the service or an object path, a value, an extra
+    /// parameter, another spelling.
+    #[test]
+    fn bucket_limits_classify_only_as_their_bucket_flag() {
+        for (m, q, want) in [
+            ("GET", "x-nv-stx-limits", Op::GetBucketLimits),
+            ("GET", "x-nv-stx-limits=", Op::GetBucketLimits),
+            ("PUT", "x-nv-stx-limits", Op::PutBucketLimits),
+            ("PUT", "x-nv-stx-limits=", Op::PutBucketLimits),
+        ] {
+            assert_eq!(
+                classify(m.as_bytes(), b"/b", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: want,
+                    bucket: Some(&b"b"[..]),
+                    key: None
+                },
+                "{m} {q}"
+            );
+        }
+        for (m, p, q) in [
+            ("POST", "/b", "x-nv-stx-limits"), // another method
+            ("DELETE", "/b", "x-nv-stx-limits"),
+            ("HEAD", "/b", "x-nv-stx-limits"),
+            ("GET", "/", "x-nv-stx-limits"),    // the service path
+            ("GET", "/b/k", "x-nv-stx-limits"), // an object path
+            ("PUT", "/b/k", "x-nv-stx-limits"),
+            ("GET", "/b", "x-nv-stx-limits=1"),      // a value
+            ("PUT", "/b", "x-nv-stx-limits&policy"), // an extra parameter
+            ("GET", "/b", "x-nv-stx-limit"),         // another spelling
+            ("GET", "/b", "X-NV-STX-LIMITS"),        // names are case-sensitive
         ] {
             assert_eq!(op(m, p, Some(q), false), None, "{m} {p} {q}");
         }

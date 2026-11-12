@@ -394,6 +394,48 @@ fn d2_deny_a_refused_delete_withdraws_nothing() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
 }
 
+/// S6.23 GATE (single node: no resurrection of a deleted key), end to end through the default build's code. An answered
+/// one-sync PUT whose publication was given up (`GEN_B`, commit 0xE1), then a committed DELETE of its key, then that
+/// PUT's late publication, as a later start's replay would attempt it. DENY: the late publication is refused (its
+/// marker key is taken by the withdrawal) and the key stays deleted: no head and no `GEN_B` version. PRESERVE (the
+/// oracle): the same sequence with a DELETE that withdraws nothing lets the late publication land, so the key comes
+/// back; the withdrawal is what stops it.
+#[test]
+fn s623_gate_a_deleted_key_never_comes_back_from_a_given_up_put() {
+    let ctx = context();
+    let late = Case::new(GEN_B, 0xE1, &[5]);
+    // the key's current version (an unversioned DELETE keeps the head, with no current version)
+    let current = |md: &Mem| {
+        read::<ObjectHead>(md, &ctx, &head_key())
+            .map(|h| h.record.current)
+            .unwrap_or_default()
+    };
+
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete_withdrawing(&md, &ctx, GEN_A, &[given_up(0xE1, GEN_B)]).unwrap();
+    assert!(current(&md).is_empty(), "deleted");
+    assert!(
+        block_on(publish(&md, &late.req(&ctx))).is_err(),
+        "the given-up PUT never publishes after the DELETE"
+    );
+    assert!(current(&md).is_empty(), "the key stays deleted");
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).is_none());
+
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert!(current(&md).is_empty(), "deleted");
+    block_on(publish(&md, &late.req(&ctx))).unwrap();
+    assert_eq!(
+        current(&md),
+        generation(GEN_B).as_bytes().to_vec(),
+        "without the withdrawal the key comes back"
+    );
+}
+
 /// The marker row of given-up commit `w` (its withdrawal), as an earlier DELETE left it: (key, body).
 fn settled_row(ctx: &RequestContext, w: (CommitId, InternalGenerationId)) -> (Vec<u8>, Vec<u8>) {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
@@ -1408,6 +1450,56 @@ fn a_named_delete_removes_only_the_version_the_selector_names() {
     }
     assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
     assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+}
+
+/// A limited bucket's usage shard holding `committed` bytes, nothing reserved.
+fn seed_shard(md: &Mem, ctx: &RequestContext, committed: u64) {
+    use nv_stx_metadata::records::quota::{SCOPE_KIND_BUCKET, UsageCounterShard};
+    let k = crate::pipeline::quota::shard_key(bucket_ctx().bucket);
+    let rec = UsageCounterShard {
+        scope_kind: SCOPE_KIND_BUCKET,
+        scope_id: bucket_ctx().bucket.as_bytes().to_vec(),
+        dimension: u32::from(k.dimension),
+        shard: u32::from(k.shard),
+        allowance: 0,
+        committed: i64::try_from(committed).unwrap(),
+        reserved: 0,
+        fence: 0,
+        constraint_generation: 0,
+        updated_tso_ms: 0,
+    };
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = k.encode(&scope).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+/// SEAM-21 INV-ADM-03 (#1743's quota over #1620's named DELETE): a versioned bucket counts every version, so a DELETE
+/// naming one frees that version's bytes in its own transaction, as a key DELETE frees the current one's. DENY: one the
+/// selector does not name (`IO_NOT_FOUND`) frees nothing. ALLOW: naming B frees B's bytes and leaves A's counted.
+#[test]
+fn a_named_delete_frees_the_removed_versions_bytes_and_a_refused_one_nothing() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    let len = |g| {
+        read::<ObjectVersion>(&md, &ctx, &version_key(g))
+            .unwrap()
+            .record
+            .logical_length
+    };
+    let (a, b) = (len(GEN_A), len(GEN_B));
+    assert!(b > 0, "harness: B holds bytes");
+    seed_shard(&md, &ctx, a + b);
+    let counted = |md: &Mem| crate::pipeline::quota::tests::shard(md, &ctx, bucket_ctx().bucket);
+    let e = delete_named(&md, id_of(GEN_C), GEN_C, Some(&p)).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    assert_eq!(counted(&md), Some((i64::try_from(a + b).unwrap(), 0)));
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert_eq!(counted(&md), Some((i64::try_from(a).unwrap(), 0)));
 }
 
 /// The 3c lock condition, security-relevant. DENY: a version carrying a provider attachment (R5, where Object Lock and

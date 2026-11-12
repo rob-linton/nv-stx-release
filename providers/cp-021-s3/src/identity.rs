@@ -4,10 +4,10 @@
 //!
 //! | Operation | Request |
 //! |---|---|
-//! | PutIdentityMapping (63) | `PUT /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>` |
-//! | GetIdentityMapping (64) | `GET /?x-nv-stx-identity-mapping=<subject>` |
-//! | DeleteIdentityMapping (65) | `DELETE /?x-nv-stx-identity-mapping=<subject>` |
-//! | ListIdentityMappings (66) | `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` |
+//! | PutIdentityMapping (65) | `PUT /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>` |
+//! | GetIdentityMapping (66) | `GET /?x-nv-stx-identity-mapping=<subject>` |
+//! | DeleteIdentityMapping (67) | `DELETE /?x-nv-stx-identity-mapping=<subject>` |
+//! | ListIdentityMappings (68) | `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` |
 //!
 //! `<subject>` is `principal:<PrincipalId text>` or `group:<GroupId text>` ([`IdentitySubject`]). The SID is checked
 //! here against its canonical text grammar only (`S-1-`, the authority in decimal below 2^32 or as `0x` and twelve

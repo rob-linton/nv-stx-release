@@ -78,13 +78,17 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     // lock-record requests too, `requests.other`; the SEAM-25 §3.7 rows are owed in the docs PR
     (61, OTHER),
     (62, OTHER),
-    // SEAM-25 INV-BIL-24: the S4.7 identity-mapping operations (pilot) PutIdentityMapping 63, GetIdentityMapping 64,
-    // DeleteIdentityMapping 65 and ListIdentityMappings 66 are namespace admin requests, `requests.other` like
-    // CreateTenantPrincipal; the SEAM-25 §3.7 rows are owed in the docs PR
+    // SEAM-25 INV-BIL-24: GetBucketLimits and PutBucketLimits (SEAM-21 slice 1, pilot) are admin requests,
+    // `requests.other` like GetBucketPolicy and PutBucketPolicy; their SEAM-25 §3.7 rows are owed in nv-stx's docs PR
     (63, OTHER),
     (64, OTHER),
+    // SEAM-25 INV-BIL-24: the S4.7 identity-mapping operations (pilot) PutIdentityMapping 65, GetIdentityMapping 66,
+    // DeleteIdentityMapping 67 and ListIdentityMappings 68 are namespace admin requests, `requests.other` like
+    // CreateTenantPrincipal; the SEAM-25 §3.7 rows are owed in the docs PR
     (65, OTHER),
     (66, OTHER),
+    (67, OTHER),
+    (68, OTHER),
 ];
 
 /// The class meter of the operation with SEAM-07 code `code`; `None` for a code with no class, which is a CT-BIL-05

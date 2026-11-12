@@ -148,7 +148,7 @@ BUCKET_NAME = b"new-bucket"
 
 
 OP_CREATE_PRINCIPAL = 55                                         # S1.14 task 3 (pilot): CreateTenantPrincipal
-OP_PUT_IDENTITY_MAPPING, OP_LIST_IDENTITY_MAPPINGS = 63, 66      # S4.7 (pilot): two of the identity-mapping operations
+OP_PUT_IDENTITY_MAPPING, OP_LIST_IDENTITY_MAPPINGS = 65, 68      # S4.7 (pilot): two of the identity-mapping operations
 
 
 def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY, bucket=None,

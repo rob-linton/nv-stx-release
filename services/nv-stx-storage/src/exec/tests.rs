@@ -4157,6 +4157,10 @@ mod put_admit_gate {
             placement_generation: 1,
             handoff_event_id: tid(0x74),
             committed_event_id: None,
+            audit: nv_stx_object_io::pipeline::multipart::CompleteAudit {
+                audit_event_id: tid(0xA7),
+                outbox_event_id: tid(0xA8),
+            },
             metadata: None,
             gated: None,
             gate: None,
@@ -4232,7 +4236,7 @@ mod put_admit_gate {
         );
     }
 
-    fn put_ctx() -> Arc<RequestContext> {
+    pub(super) fn put_ctx() -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),
             target_scope: ns(A),
@@ -5041,6 +5045,60 @@ mod put_admit_gate {
         );
         assert_eq!(r, Ok(()));
         assert_eq!(read.get(), 1);
+    }
+}
+
+/// nv-stx2's card profile of 10 November 2026 (71 ms of an 82.5 ms DELETE outside every span): a DELETE's root read and
+/// its transaction are each one span class under the Dispatch, also when a W6 failpoint leaves the commit unknown (the
+/// transaction class then counts as failed); outside an open Dispatch the DELETE records nothing.
+#[cfg(feature = "bed-config-source")]
+mod delete_spans {
+    use super::*;
+    use crate::exec::failpoint::W6;
+    use crate::exec::spans;
+    use nv_stx_errors::Effect;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+
+    #[test]
+    fn a_delete_s_root_read_and_transaction_are_each_one_span_class() {
+        let mem = crate::exec::audit_sealer::run_tests::Mem::default();
+        let ctx = super::put_admit_gate::put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let req = DeleteRequest {
+            ctx: &ctx,
+            bucket: tid(BUCKET),
+            key: &key,
+            generation: tid(0x61),
+            commit_id: tid(0x62),
+            handoff_event_id: tid(0x63),
+            now_ns: 0,
+            removed_event_id: None,
+            withdraw: &[],
+            withdraw_ids: &[],
+            versioning: None,
+            marker_generation: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for fp in [None, Some(W6::BeforeCommit)] {
+            spans::open();
+            let (_, deleted) = rt.block_on(crate::exec::serve::delete_steps(&mem, &req, fp));
+            let got = spans::close();
+            let classes: Vec<_> = got.iter().map(|c| (c.op, c.calls)).collect();
+            assert_eq!(
+                classes,
+                [("cp019.version_root", 1), ("cp019.delete", 1)],
+                "{fp:?}"
+            );
+            assert_eq!(got[1].failed, u32::from(deleted.is_err()), "{fp:?}");
+            if fp.is_some() {
+                assert_eq!(deleted.unwrap_err().effect(), Effect::Unknown);
+            }
+        }
+        let _ = rt.block_on(crate::exec::serve::delete_steps(&mem, &req, None));
+        assert!(spans::close().is_empty(), "no Dispatch open: nothing");
     }
 }
 

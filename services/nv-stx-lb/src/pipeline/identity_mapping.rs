@@ -3,10 +3,10 @@
 //!
 //! | Operation | Request | Answer |
 //! |---|---|---|
-//! | PutIdentityMapping (63) | `PUT /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>` | 200 XML |
-//! | GetIdentityMapping (64) | `GET /?x-nv-stx-identity-mapping=<subject>` | 200 XML, or the concealed 404 |
-//! | DeleteIdentityMapping (65) | `DELETE /?x-nv-stx-identity-mapping=<subject>` | 204 |
-//! | ListIdentityMappings (66) | `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` | 200 XML |
+//! | PutIdentityMapping (65) | `PUT /?x-nv-stx-identity-mapping=<subject>&x-nv-stx-sid=<S-1-...>` | 200 XML |
+//! | GetIdentityMapping (66) | `GET /?x-nv-stx-identity-mapping=<subject>` | 200 XML, or the concealed 404 |
+//! | DeleteIdentityMapping (67) | `DELETE /?x-nv-stx-identity-mapping=<subject>` | 204 |
+//! | ListIdentityMappings (68) | `GET /?x-nv-stx-identity-mappings[&max-keys=N][&start-after=<subject>]` | 200 XML |
 //!
 //! A subject is `principal:<pr_ text>` or `group:<gr_ text>`.
 //!
@@ -14,7 +14,7 @@
 //!    operation's `nvstx:*IdentityMapping(s)` action on the `Namespace` target, accepted by the kernel
 //!    ([`super::authz::NamespaceDecided::accept_identity_mapping`]): only the namespace owner is allowed (interim: owner;
 //!    `namespace.security-admin` replaces it when namespace role bindings land). A restricted credential is denied.
-//! 2. The kernel mints the context (operation 63-66, access `Admin`, no bucket, no object) and issues one kind 13
+//! 2. The kernel mints the context (operation 65-68, access `Admin`, no bucket, no object) and issues one kind 13
 //!    `BucketAdmin` token, target `IdentityAdmin`, for the session's storage worker.
 //! 3. One unary EXEC `Dispatch` with the `IdentityMapping` target; storage re-verifies and calls CP-019's
 //!    `identity_admin` (it mints a write's commit and takes a put's validity from its own clock).
@@ -334,7 +334,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // operation); its binding is scope, target, operation, worker and policy, so no other operation's token passes
         let (capability_id, token) = issue_bucket(&ctx, accepted, &authority, b"", peer)?;
         let parts = DispatchParts {
-            // an IdentityMapping target's op is its S3OperationId (63-66), big-endian
+            // an IdentityMapping target's op is its S3OperationId (65-68), big-endian
             op: wire_op.to_be_bytes().to_vec(),
             context: ctx.to_claim().to_cbe_vec(),
             capability: Zeroizing::new(token),

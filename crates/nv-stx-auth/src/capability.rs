@@ -1126,7 +1126,7 @@ pub enum BucketAdminTarget {
     /// generation or byte range, exactly CreateBucket's shape (SEAM-14 OD-AUZ-30).
     CreatePrincipal,
     /// (S4.7, WP-D3-07 task 2, pilot allocation: wire tag 4, no payload; the SEAM-14 §3.15 row is owed in the docs PR)
-    /// One of the four namespace identity-mapping operations (63-66, the binding's operation says which) on the
+    /// One of the four namespace identity-mapping operations (65-68, the binding's operation says which) on the
     /// binding's namespace SID realm (§3.14). Like `CreatePrincipal` it names nothing but the namespace: the subject,
     /// the SID and a listing's cursor are the request's, which storage takes from the `Dispatch` target after this
     /// token verified, and CP-019 resolves them only inside the binding's namespace (an `IdentityAdmin` scope).

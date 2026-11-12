@@ -1068,7 +1068,7 @@ decision (OD-WS-04); the defaults below are this seam's proposal.
 | `nv-stx-verifier` | `services/nv-stx-verifier` | runtime, identity (feature `verifier`, SEAM-13 §3.2, and the `nvid/1` verifier RPC codec, §3.4), mgmt-api, net, telemetry, config, types (feature `mint-ids` for 0x0019 and 0x00E0-0x00E7 only, §3.5), errors; the verifier journal consensus library (SEAM-13 OD-ID-03, §3.14); no `nv-stx-rpc` (SEAM-08 `nvrpc/1` only); (0.50) the attestation providers `nv-stx-attest-tpm` and `nv-stx-attest-bf3`, each only as an optional edge under the feature `provider-attest-tpm` (in `generic`) or `provider-attest-bf3` (in `default`), with the provider's `verify` feature (R2, INV-WS-60; SEAM-16 §3.19.6; `layers.toml` `[artifacts]`); `--no-default-features` is the zero-provider verifier | `static`: `nv-stx-attest-bf3` (default, the `bluefield` build); `nv-stx-attest-tpm` only under `generic` (the `generic-host` build); none with `--no-default-features` (0.50) | Verifier release |
 | Provider processes | `providers/cp-023-admin` (`process`, [ARCH] typed dispatch across the host process boundary, CPD §1 L45), `cp-005`, `cp-006`, `cp-020`, `authn-reference` and future NVIDIA adapter providers (`process`, [PROPOSED], aligned with SEAM-16 §3.19.3) | the provider crate, runtime, provider-sdk | - | Provider packages |
 | Plugin workers | `plugins/*` | `nv-stx-plugin-sdk` (+ `-rt`, `-macros`) | - | Plugin packages [ARCH] (MKT §5 L169) |
-| `nv-stx-plugin`, `nv-stx-pdk-mcp` | `tools/*` | mgmt-api (`client`, `dev`), package, errors, build and extension (`nv-stx-plugin` only), config | - | Workstation PDK [ARCH] (PDE §4 L72); `errors` for the SEAM-20 §3.26 exit codes and the registered kinds of DEP codes [PROPOSED]; `build` (0.15) so that `pack` runs the §3.16 pipeline itself, never a second one [PROPOSED]; `extension` (1.0, feature `local-launch` only) for `dev --invoke` only: the SEAM-16 §3.21 local-development launch (`sandbox::local_dev`) and its `nvwk/1` session, a tool-to-library edge that adds nothing to a core-only artifact or a service; check-layers refuses `nv-stx-extension/local-launch` on every other package's normal or build edge, in any feature forward and in any other `nv-stx-extension` feature [PROPOSED] |
+| `nv-stx-plugin`, `nv-stx-pdk-mcp` | `tools/*` | mgmt-api (`client`, `dev`), package, errors, build and extension (`nv-stx-plugin` only), config | - | Workstation PDK [ARCH] (PDE §4 L72); `errors` for the SEAM-20 §3.26 exit codes and the registered kinds of DEP codes [PROPOSED]; `build` (0.15) so that `pack` runs the §3.16 pipeline itself, never a second one [PROPOSED]; `extension` (1.0, feature `local-launch` only) for `dev --invoke` only: the SEAM-16 §3.21 local-development launch (`sandbox::local_dev`) and its `nvwk/1` session, a tool-to-library edge that adds nothing to a core-only artifact or a service; check-layers refuses `nv-stx-extension/local-launch` on every other package's normal or build edge, in any feature forward and in any other `nv-stx-extension` feature [PROPOSED]. (#1889) The one exception list is `LOCAL_LAUNCH_BED_HOLDERS` (`tools/xtask/src/layers.rs`): nv-stx-storage and nv-stx-lb may forward it only from a feature (`dev-worker`) whose closure reaches their bed feature (`bed-config-source`, `bed-file-identity`), never from `default` or `generic` (SEAM-16 §3.21) [PROPOSED] |
 
 Release builds of each artifact are separate Cargo invocations (`cargo build --locked --release -p <pkg>
 --target aarch64-unknown-linux-gnu`, with `--bin nv-stx-helper` for the helper), never `--workspace`, because
@@ -1782,6 +1782,17 @@ One pipeline [PROPOSED; 0.15, SEAM-01 owner ruling of 2 November 2026 on WP-D1-0
   deliberately does not run is a later, explicit record value and field (slice 2b, with SEAM-19's step-4 mirror).
 - `nv-stx-package` keeps its own typed mirror of the record for step 4 on purpose: the verifier shares no code with
   the producer (an independent oracle). CT-WS-53 round-trips the golden record through both types.
+
+[PROPOSED] (WP-D2-01 slice 3, lane nv-stx6, on main through #1792 at 7f2b2fa09; owner OK, 10 November 2026) **The
+build root of a nested plugin member.** For a member of a nested workspace (`plugins/`) with no lockfile of its own,
+`nv-stx-plugin pack` passes the enclosing workspace root, as `cargo locate-project --workspace` reports it, as
+`BuildSpec.root`, so the build uses the workspace's `Cargo.lock`, `rust-toolchain.toml` and `target/`; a project with
+its own `Cargo.lock` is its own root. The plugin's own gates (git, identity, entry, sdk-only) read the member. A
+member whose workspace root lies outside the member's git work tree is refused with exit 2 (SEAM-20 §3.26 invalid),
+so the build record's `source.revision` and `dirty` cover the workspace's manifest, lock and pin too
+(`tools/nv-stx-plugin/src/build.rs` `lock_root`, `run_build`). `cargo locate-project` runs outside the tree (working
+directory `/`, the PDK's own toolchain pin, offline, rustup auto-install off), so no `.cargo/config.toml` or
+`rust-toolchain.toml` of the tree is ever read for it (XO ruling, 11 November 2026).
 
 ### 3.17 Generated code
 

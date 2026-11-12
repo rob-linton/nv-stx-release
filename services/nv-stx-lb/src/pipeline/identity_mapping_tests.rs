@@ -288,7 +288,7 @@ fn served(a: &Answer, status: u16, op: S3OperationId, what: &str) {
 /// a page of one (truncated) and the rest, and deletes one; each is answered with CP-021's document (200, `no-store`;
 /// the delete 204) holding the SID's canonical text rendered back from the stored binary form, and reached storage as
 /// `ReserveCredits` then one `Dispatch` that passes the receiver's `validate_dispatch` as an `IdentityMapping` target
-/// with op 63-66 big-endian, the subject's kind and ID, and (a put) the SID's MS-DTYP bytes equal to the hand-written
+/// with op 65-68 big-endian, the subject's kind and ID, and (a put) the SID's MS-DTYP bytes equal to the hand-written
 /// oracle. Storage's refusals render through SEAM-20: a SID mapped to another subject is 409, a get of the deleted
 /// mapping the concealed 404 `NoSuchKey`.
 /// DENY: another member of the namespace (not its owner) is 403 `AccessDenied` at `Stage::Authz` for a put, a get, a
@@ -425,36 +425,36 @@ fn identity_mappings_are_set_shown_listed_and_deleted_by_the_namespace_owner_onl
     for (i, op, target_op, subject, sid) in [
         (
             1,
-            63u16,
+            65u16,
             px::IDENTITY_MAPPING_OP_PUT,
             Some(&principal_kind),
             &SID_1013[..],
         ),
         (
             2,
-            63,
+            65,
             px::IDENTITY_MAPPING_OP_PUT,
             Some(&group_kind),
             &SID_544[..],
         ),
         (
             4,
-            64,
+            66,
             px::IDENTITY_MAPPING_OP_GET,
             Some(&principal_kind),
             &[][..],
         ),
-        (6, 66, px::IDENTITY_MAPPING_OP_LIST, None, &[][..]),
+        (6, 68, px::IDENTITY_MAPPING_OP_LIST, None, &[][..]),
         (
             8,
-            65,
+            67,
             px::IDENTITY_MAPPING_OP_DELETE,
             Some(&principal_kind),
             &[][..],
         ),
         (
             9,
-            64,
+            66,
             px::IDENTITY_MAPPING_OP_GET,
             Some(&principal_kind),
             &[][..],
@@ -492,7 +492,7 @@ fn identity_mappings_are_set_shown_listed_and_deleted_by_the_namespace_owner_onl
             None => assert!(t.subject_kind == 0 && t.subject.is_empty()),
         }
         assert_eq!(t.sid.as_slice(), sid, "request {i}: the SID's binary form");
-        assert_eq!(t.max_keys, if op == 66 { 1 } else { 0 });
+        assert_eq!(t.max_keys, if op == 68 { 1 } else { 0 });
     }
     // the SID-in-use put reached storage (storage refuses it); nothing else did
     assert_eq!(of(&rids[3]).len(), 2);

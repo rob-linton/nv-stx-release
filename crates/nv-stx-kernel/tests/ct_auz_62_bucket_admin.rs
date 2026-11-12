@@ -249,14 +249,14 @@ fn ct_auz_62_bucket_admin_deny_another_namespace_name_or_operation_at_step_5() {
     );
 }
 
-/// S4.7: the PutIdentityMapping token (target `IdentityAdmin`, wire tag 4, operation 63; the reference's
+/// S4.7: the PutIdentityMapping token (target `IdentityAdmin`, wire tag 4, operation 65; the reference's
 /// `token-kcap-identity-put`). PRESERVE: it verifies for exactly its request. DENY at step 5: another namespace, another
 /// identity-mapping operation, CreateTenantPrincipal's target or operation; and the principal create's token never
 /// verifies as an identity-mapping one.
 #[test]
 fn ct_auz_62_identity_mapping_token_verifies_only_for_its_namespace_and_operation() {
-    const PUT_IDENTITY_MAPPING: u16 = 63;
-    const GET_IDENTITY_MAPPING: u16 = 64;
+    const PUT_IDENTITY_MAPPING: u16 = 65;
+    const GET_IDENTITY_MAPPING: u16 = 66;
     const CREATE_PRINCIPAL: u16 = 55;
     let t = vector("token-kcap-identity-put");
     let i = BucketAdminTarget::IdentityAdmin;

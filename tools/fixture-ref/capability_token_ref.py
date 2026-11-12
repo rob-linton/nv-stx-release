@@ -200,12 +200,12 @@ def render():
         # issued from a namespace context over CreateBucket's one-key guard set
         "token-kcap-principal-create=" + bucket_token(bucket_admin_binding(55, principal=True),
                                                       guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex(),
-        # S4.7 (WP-D3-07 task 2): the four identity-mapping operations (63 put, 64 get, 65 delete, 66 list) in
+        # S4.7 (WP-D3-07 task 2): the four identity-mapping operations (65 put, 66 get, 67 delete, 68 list) in
         # namespace 2, target IdentityAdmin (tag 4, no payload), issued from a namespace context over the same guard set
     ] + [
         f"token-kcap-identity-{name}=" + bucket_token(bucket_admin_binding(op, identity=True),
                                                       guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex()
-        for name, op in (("put", 63), ("get", 64), ("delete", 65), ("list", 66))
+        for name, op in (("put", 65), ("get", 66), ("delete", 67), ("list", 68))
     ]
     return "\n".join(lines) + "\n"
 

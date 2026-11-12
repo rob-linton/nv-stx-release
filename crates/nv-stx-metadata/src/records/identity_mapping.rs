@@ -79,7 +79,11 @@ impl SidState {
 #[must_use]
 pub fn is_binary_sid(sid: &[u8]) -> bool {
     match sid {
-        [1, n, ..] if (1..=MAX_SUB_AUTHORITIES).contains(n) => sid.len() == 8 + 4 * usize::from(*n),
+        // n ≤ 15, so 8 + 4n never overflows; checked anyway rather than trusted
+        [1, n, ..] if (1..=MAX_SUB_AUTHORITIES).contains(n) => usize::from(*n)
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(8))
+            .is_some_and(|len| sid.len() == len),
         _ => false,
     }
 }

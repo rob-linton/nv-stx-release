@@ -571,13 +571,13 @@ pub enum TargetKind {
 
 /// (S4.7, WP-D3-07 task 2, pilot allocation) SEAM-07 §3.9 `S3OperationId` of PutIdentityMapping: an `IdentityMapping`
 /// Dispatch's `op` for `PUT` (2 bytes, big-endian).
-pub const IDENTITY_MAPPING_OPERATION_PUT: u16 = 63;
+pub const IDENTITY_MAPPING_OPERATION_PUT: u16 = 65;
 /// SEAM-07 §3.9 `S3OperationId` of GetIdentityMapping.
-pub const IDENTITY_MAPPING_OPERATION_GET: u16 = 64;
+pub const IDENTITY_MAPPING_OPERATION_GET: u16 = 66;
 /// SEAM-07 §3.9 `S3OperationId` of DeleteIdentityMapping.
-pub const IDENTITY_MAPPING_OPERATION_DELETE: u16 = 65;
+pub const IDENTITY_MAPPING_OPERATION_DELETE: u16 = 67;
 /// SEAM-07 §3.9 `S3OperationId` of ListIdentityMappings.
-pub const IDENTITY_MAPPING_OPERATION_LIST: u16 = 66;
+pub const IDENTITY_MAPPING_OPERATION_LIST: u16 = 68;
 /// The shortest MS-DTYP binary SID with a sub-authority: 8 + 4 bytes.
 pub const MIN_SID: usize = 12;
 /// The longest MS-DTYP binary SID: 8 + 4 × 15 bytes.
@@ -586,7 +586,10 @@ pub const MAX_SID: usize = 68;
 /// (S4.7) Whether `sid` is an MS-DTYP binary SID (revision 1) with 1..=15 sub-authorities and exactly their bytes.
 fn binary_sid(sid: &[u8]) -> bool {
     match sid {
-        [1, n, ..] if (1..=15).contains(n) => sid.len() == 8 + 4 * usize::from(*n),
+        [1, n, ..] if (1..=15).contains(n) => usize::from(*n)
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(8))
+            .is_some_and(|len| sid.len() == len),
         _ => false,
     }
 }
@@ -652,6 +655,17 @@ pub const BUCKET_OPERATION_CREATE_GRANT: u16 = 56;
 pub const BUCKET_OPERATION_REVOKE_GRANT: u16 = 57;
 /// `CREATE_GRANT`'s `release_digest`: an extension release digest is 32 bytes (SEAM-19 `ArtifactDigest`).
 pub const RELEASE_DIGEST_LEN: usize = 32;
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `S3OperationId` of GetBucketLimits: a `Bucket` Dispatch's `op`
+/// for `GET_LIMITS`.
+pub const BUCKET_OPERATION_GET_LIMITS: u16 = 63;
+/// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `S3OperationId` of PutBucketLimits: a `Bucket` Dispatch's `op`
+/// for `PUT_LIMITS`.
+pub const BUCKET_OPERATION_PUT_LIMITS: u16 = 64;
+/// `PUT_LIMITS`'s `document`: the SEAM-21 JSON change, 1..=4,096 bytes (nv-stx-admission `LIMITS_BODY_MAX`).
+pub const MAX_LIMITS_CHANGE: usize = 4 * 1024;
+/// `GET_LIMITS`'s answered view (`BucketDone.document`): at most 16 KiB (the view of every bucket-scope dimension of
+/// the SEAM-21 §3.4 registry is about 3 KiB).
+pub const MAX_LIMITS_VIEW: usize = 16 * 1024;
 /// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
 pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
@@ -1109,6 +1123,8 @@ pub fn validate_dispatch(
             px::BUCKET_OP_PUT_VERSIONING => BUCKET_OPERATION_PUT_VERSIONING,
             px::BUCKET_OP_CREATE_GRANT => BUCKET_OPERATION_CREATE_GRANT,
             px::BUCKET_OP_REVOKE_GRANT => BUCKET_OPERATION_REVOKE_GRANT,
+            px::BUCKET_OP_GET_LIMITS => BUCKET_OPERATION_GET_LIMITS,
+            px::BUCKET_OP_PUT_LIMITS => BUCKET_OPERATION_PUT_LIMITS,
             _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1514,6 +1530,19 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         id(&b.grant_id, "target.grant_id")?;
                     }
                 }
+                // Slice 1 of SEAM-21: a limits read names its bucket alone; a limits write its bucket and the JSON change
+                // (its expected generation may be 0, the "lim-0" of a bucket with no document)
+                px::BUCKET_OP_GET_LIMITS | px::BUCKET_OP_PUT_LIMITS => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    if b.op == px::BUCKET_OP_PUT_LIMITS {
+                        bounded(&b.document, 1, MAX_LIMITS_CHANGE, "target.document")?;
+                    }
+                }
                 code => {
                     return Err(ExecError::BadCode {
                         field: "target.op",
@@ -1523,6 +1552,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             if b.op != px::BUCKET_OP_PUT_POLICY
                 && b.op != px::BUCKET_OP_PUT_VERSIONING
+                && b.op != px::BUCKET_OP_PUT_LIMITS
                 && !b.document.is_empty()
             {
                 return Err(ExecError::Unexpected {
@@ -1538,6 +1568,12 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             if b.op != px::BUCKET_OP_REVOKE_GRANT && !b.grant_id.is_empty() {
                 return Err(ExecError::Unexpected {
                     field: "target.grant_id",
+                });
+            }
+            // Slice 1 of SEAM-21: the expected generation only on the limits write
+            if b.op != px::BUCKET_OP_PUT_LIMITS && b.expected_generation != 0 {
+                return Err(ExecError::Unexpected {
+                    field: "target.expected_generation",
                 });
             }
             Ok(TargetKind::Bucket)
@@ -2262,9 +2298,21 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         // bucket ops: the bucket and storage's own commit (unary, no Accepted)
         (Some(px::outcome::Kind::Bucket(b)), TargetKind::Bucket) => {
             id(&b.bucket, "bucket")?;
-            id(&b.commit_id, "commit_id")?;
+            if b.document.is_empty() {
+                id(&b.commit_id, "commit_id")?;
+            } else {
+                // Slice 1 of SEAM-21: a GetBucketLimits view; a read commits nothing, so it names no commit and no grant
+                bounded(&b.document, 1, MAX_LIMITS_VIEW, "document")?;
+                if !b.commit_id.is_empty() {
+                    return Err(ExecError::Unexpected { field: "commit_id" });
+                }
+                if !b.grant_id.is_empty() {
+                    return Err(ExecError::Unexpected { field: "grant_id" });
+                }
+            }
             // WP-D2-05 task 2 PR-2: a CreateDestinationGrant's minted grant, a 16-byte ID when present; the lb, which
-            // knows the op it sent, requires it exactly for that op
+            // knows the op it sent, requires it exactly for that op (and, SEAM-21 slice 1, the limits generation for
+            // the limits ops)
             if !b.grant_id.is_empty() {
                 id(&b.grant_id, "grant_id")?;
             }

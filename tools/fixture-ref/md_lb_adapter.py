@@ -366,11 +366,61 @@ def list_buckets_answer(entries=None):
     return f_repeated(1, entries)
 
 
+def quota_scope(kind=4, sid=BUCKET):
+    """QuotaScope (SEAM-21 slice 1): kind 1 (SEAM-21 §3.3 scope_kind 3, 4 or 6), id 2 (empty for the namespace)."""
+    return f_varint(1, kind) + f_bytes(2, sid)
+
+
+def lookup_limits(ctx=b"default", scopes=None):
+    """LookupLimitsRequest (C2 method 6): ctx 1, repeated QuotaScope 2 (exactly one). None scopes: one bucket scope."""
+    ctx = lb_ctx() if ctx == b"default" else ctx
+    scopes = [quota_scope()] if scopes is None else scopes
+    return (b"" if ctx is None else f_present(1, ctx)) + f_repeated(2, scopes)
+
+
+def limit_value(mode, n=None):
+    """SEAM-21 §3.5 LimitValue record form: tag 1 Disabled, 2 UnlimitedWithinParent, 3 Max + u64 BE."""
+    return bytes([{"disabled": 1, "unlimited": 2, "max": 3}[mode]]) + (u64(n) if mode == "max" else b"")
+
+
+def burst(mode, n=None):
+    """SEAM-21 slice 1 BurstPolicy record form (INVENTED): tag 1 None, 2 UpToCeiling, 3 Max + u64 BE."""
+    return bytes([{"none": 1, "up_to_ceiling": 2, "max": 3}[mode]]) + (u64(n) if mode == "max" else b"")
+
+
+def terms(ceiling, guaranteed=0, b=None):
+    """SEAM-21 slice 1 LimitTerms record form (INVENTED): ceiling || guaranteed u64 BE || burst."""
+    return ceiling + u64(guaranteed) + (burst("none") if b is None else b)
+
+
+def limit_term(scope=b"default", dim=0x10, t=None):
+    """LimitTerm: scope 1 (a message, written when present), dimension 2, terms 3."""
+    scope = quota_scope() if scope == b"default" else scope
+    t = terms(limit_value("unlimited")) if t is None else t
+    return (b"" if scope is None else f_present(1, scope)) + f_varint(2, dim) + f_bytes(3, t)
+
+
+# A bucket at generation 2: request_rate Max(100) burst UpToCeiling, the other three at their default.
+RATE_TERMS = [
+    limit_term(dim=0x10, t=terms(limit_value("max", 100), 0, burst("up_to_ceiling"))),
+    limit_term(dim=0x11),
+    limit_term(dim=0x12),
+    limit_term(dim=0x13),
+]
+DEFAULT_TERMS = [limit_term(dim=d) for d in (0x10, 0x11, 0x12, 0x13)]
+
+
+def limits_answer(entries=None, gen=2):
+    """LimitsAnswer: repeated LimitTerm 1, limits_generation 2 (0: no document, omitted)."""
+    return f_repeated(1, RATE_TERMS if entries is None else entries) + f_varint(2, gen)
+
+
 # --- cases ----------------------------------------------------------------------------------------------------------
 
 LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy-state", "policy-state-answer",
                           "resolve-read", "lb-read-plan")
 LB, LBA = "list-buckets", "list-buckets-answer"
+LL, LA = "lookup-limits", "limits-answer"
 
 
 def cases():
@@ -404,6 +454,11 @@ def cases():
         ("list-buckets", LB, "-", "the verified context", list_buckets()),
         ("list-buckets-answer", LBA, "-", "two buckets in name order, names with '-' and '.'", list_buckets_answer()),
         ("list-buckets-answer-empty", LBA, "-", "an empty namespace: zero bytes", list_buckets_answer([])),
+        # LookupLimits (C2 method 6; SEAM-21 slice 1)
+        ("lookup-limits", LL, "-", "the verified context and one bucket scope", lookup_limits()),
+        ("lookup-limits-namespace", LL, "-", "the namespace scope, no id", lookup_limits(scopes=[quota_scope(3, b"")])),
+        ("limits-answer", LA, "-", "a bucket's four rate terms at generation 2, request_rate Max(100) up to ceiling", limits_answer()),
+        ("limits-answer-no-document", LA, "-", "the four defaults, no document: generation 0 omitted", limits_answer(DEFAULT_TERMS, gen=0)),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -538,6 +593,21 @@ def cases():
         ("lba-zero-owner", LBA, "-", "owner_principal all zero", list_buckets_answer([listed_bucket(owner=bytes(16))])),
         ("lba-owner-absent", LBA, "-", "owner_principal absent", list_buckets_answer([listed_bucket(owner=b"")])),
         ("lba-zero-policy-generation", LBA, "-", "policy_generation 0 (omitted): the owner's fence is required", list_buckets_answer([listed_bucket(pgen=0)])),
+        # LookupLimits (C2 method 6; SEAM-21 slice 1), one broken rule each
+        ("ll-no-ctx", LL, "-", "ctx absent", lookup_limits(ctx=None)),
+        ("ll-no-scope", LL, "-", "no scope", lookup_limits(scopes=[])),
+        ("ll-two-scopes", LL, "-", "two scopes", lookup_limits(scopes=[quota_scope(), quota_scope(4, ident(0x46))])),
+        ("ll-scope-kind-5", LL, "-", "scope kind 5 (Principal, outside the namespace)", lookup_limits(scopes=[quota_scope(5, PRINCIPAL)])),
+        ("ll-scope-kind-0", LL, "-", "scope kind 0 (omitted)", lookup_limits(scopes=[quota_scope(0, BUCKET)])),
+        ("ll-namespace-with-id", LL, "-", "a namespace scope with an id", lookup_limits(scopes=[quota_scope(3, NS)])),
+        ("ll-zero-bucket", LL, "-", "a bucket scope with an all-zero id", lookup_limits(scopes=[quota_scope(4, bytes(16))])),
+        ("la-dimension-0x14", LA, "-", "dimension 0x0014, outside 0x0010-0x0013", limits_answer([limit_term(dim=0x14)])),
+        ("la-dimension-0x10010", LA, "-", "dimension 0x10010 (above u16, low bits a rate code)", limits_answer([limit_term(dim=0x10010)])),
+        ("la-term-empty", LA, "-", "a term of zero bytes (omitted)", limits_answer([limit_term(t=b"")])),
+        ("la-term-27", LA, "-", "a term of 27 bytes", limits_answer([limit_term(t=bytes([2]) * 27)])),
+        ("la-five-terms", LA, "-", "five terms", limits_answer(RATE_TERMS + [limit_term(scope=quota_scope(3, b""))])),
+        ("la-twice", LA, "-", "request_rate twice for the bucket", limits_answer([limit_term(), limit_term()])),
+        ("la-scope-absent", LA, "-", "a term without its scope", limits_answer([limit_term(scope=None)])),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

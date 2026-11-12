@@ -371,7 +371,7 @@ def principal_done(principal=bytes([0x61] * 16), akid=AKID, secret=bytes([0x5E] 
     return b(1, principal) + b(2, akid) + b(3, secret) + b(4, commit)
 
 
-IDM_OP = {op: struct.pack(">H", code) for op, code in ((1, 63), (2, 64), (3, 65), (4, 66))}  # S4.7: Put/Get/Delete/List
+IDM_OP = {op: struct.pack(">H", code) for op, code in ((1, 65), (2, 66), (3, 67), (4, 68))}  # S4.7: Put/Get/Delete/List
 SID_544 = bytes([1, 2, 0, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0x20, 0x02, 0, 0])  # S-1-5-32-544, MS-DTYP binary (MS-DTYP 2.4.2.2)
 
 

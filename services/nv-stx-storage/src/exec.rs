@@ -154,6 +154,9 @@ pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod destination_grant;
+// Slice 1 of SEAM-21: the bucket-limits read and write's change and answers (owner-only bucket-admin ops 63/64)
+#[cfg(any(test, feature = "data-path"))]
+pub(crate) mod bucket_limits;
 // S4.7 (WP-D3-07 task 2): the namespace identity-mapping operations after admission (SEAM-08 tag 12, CP-019's
 // identity_admin)
 #[cfg(feature = "data-path")]
@@ -164,8 +167,10 @@ pub(crate) mod spans;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
+// SEAM-21 INV-ADM-01: (slice 2 W1) the process's cache of buckets last read as unlimited (the PUT arm skips W1 while it is fresh)
 #[cfg(feature = "data-path")]
 pub(crate) mod put_admit;
+pub(crate) mod quota_cache;
 // WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal. Compiled with the exec server
 // (`data-path`, P3b-2 S4); its gates are set only by the `dev-gate` bed's `[dev_gate]`, so a product build runs none
 #[cfg(feature = "data-path")]

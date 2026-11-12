@@ -61,8 +61,12 @@
 # 61-62 WriterLockReconcile/WriterLockBreak (S4.6 writer locks slice 3, pilot): lock-record requests; SEAM-25 §3.7 rows owed (docs PR)
 61 = "requests.other"
 62 = "requests.other"
-# 63-66 Put/Get/Delete/ListIdentityMappings (S4.7, pilot): namespace admin requests like 55; SEAM-25 §3.7 rows owed (docs PR)
+# 63 GetBucketLimits, 64 PutBucketLimits (SEAM-21 slice 1, pilot): admin requests like 9 and 8; SEAM-25 §3.7 rows
+# owed (nv-stx docs PR)
 63 = "requests.other"
 64 = "requests.other"
+# 65-68 Put/Get/Delete/ListIdentityMappings (S4.7, pilot): namespace admin requests like 55; SEAM-25 §3.7 rows owed (docs PR)
 65 = "requests.other"
 66 = "requests.other"
+67 = "requests.other"
+68 = "requests.other"

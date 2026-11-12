@@ -124,16 +124,21 @@ pub mod op {
     /// (S4.6 slice 3) `WriterLockBreak` (62): a kind 15 token with no token fingerprint, binding the break's expected
     /// fencing counter.
     pub const WRITER_LOCK_BREAK: OperationCode = OperationCode(62);
-    /// (S4.7, WP-D3-07 task 2, pilot allocation; SEAM-07 row owed in the docs PR) `PutIdentityMapping` (63): a kind 13
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `GetBucketLimits` (63; SEAM-07 row owed in nv-stx's docs PR):
+    /// a kind 13 `BucketAdmin` token naming its bucket. Equal to nv-stx-metadata's `OP_GET_BUCKET_LIMITS`.
+    pub const GET_BUCKET_LIMITS: OperationCode = OperationCode(63);
+    /// (SEAM-21 slice 1, pilot allocation) SEAM-07 §3.9 `PutBucketLimits` (64): likewise.
+    pub const PUT_BUCKET_LIMITS: OperationCode = OperationCode(64);
+    /// (S4.7, WP-D3-07 task 2, pilot allocation; SEAM-07 row owed in the docs PR) `PutIdentityMapping` (65): a kind 13
     /// `BucketAdmin` token whose target is `IdentityAdmin`. Each identity-mapping code equals nv-stx-metadata's
     /// `OP_*_IDENTITY_MAPPING(S)`, the operation an `IdentityAdmin` scope carries.
-    pub const PUT_IDENTITY_MAPPING: OperationCode = OperationCode(63);
-    /// (S4.7) `GetIdentityMapping` (64): likewise.
-    pub const GET_IDENTITY_MAPPING: OperationCode = OperationCode(64);
-    /// (S4.7) `DeleteIdentityMapping` (65): likewise.
-    pub const DELETE_IDENTITY_MAPPING: OperationCode = OperationCode(65);
-    /// (S4.7) `ListIdentityMappings` (66): likewise.
-    pub const LIST_IDENTITY_MAPPINGS: OperationCode = OperationCode(66);
+    pub const PUT_IDENTITY_MAPPING: OperationCode = OperationCode(65);
+    /// (S4.7) `GetIdentityMapping` (66): likewise.
+    pub const GET_IDENTITY_MAPPING: OperationCode = OperationCode(66);
+    /// (S4.7) `DeleteIdentityMapping` (67): likewise.
+    pub const DELETE_IDENTITY_MAPPING: OperationCode = OperationCode(67);
+    /// (S4.7) `ListIdentityMappings` (68): likewise.
+    pub const LIST_IDENTITY_MAPPINGS: OperationCode = OperationCode(68);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -1920,7 +1925,7 @@ mod tests {
         }
     }
 
-    /// S4.7: the kernel's four identity-mapping codes are nv-stx-metadata's, 63-66 (literals as the independent
+    /// S4.7: the kernel's four identity-mapping codes are nv-stx-metadata's, 65-68 (literals as the independent
     /// oracle). PRESERVE: a kernel-minted context of each opens an `IdentityAdmin` scope carrying it. DENY: the
     /// principal create's and CreateBucket's contexts never open one, and an identity-mapping context never opens a
     /// `PrincipalAdmin` scope.
@@ -1931,10 +1936,10 @@ mod tests {
             OP_LIST_IDENTITY_MAPPINGS, OP_PUT_IDENTITY_MAPPING, ScopePurpose,
         };
         let pairs = [
-            (op::PUT_IDENTITY_MAPPING, OP_PUT_IDENTITY_MAPPING, 63),
-            (op::GET_IDENTITY_MAPPING, OP_GET_IDENTITY_MAPPING, 64),
-            (op::DELETE_IDENTITY_MAPPING, OP_DELETE_IDENTITY_MAPPING, 65),
-            (op::LIST_IDENTITY_MAPPINGS, OP_LIST_IDENTITY_MAPPINGS, 66),
+            (op::PUT_IDENTITY_MAPPING, OP_PUT_IDENTITY_MAPPING, 65),
+            (op::GET_IDENTITY_MAPPING, OP_GET_IDENTITY_MAPPING, 66),
+            (op::DELETE_IDENTITY_MAPPING, OP_DELETE_IDENTITY_MAPPING, 67),
+            (op::LIST_IDENTITY_MAPPINGS, OP_LIST_IDENTITY_MAPPINGS, 68),
         ];
         let a = authority(2, 7);
         let with_op = |op: OperationCode| {

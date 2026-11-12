@@ -111,7 +111,10 @@ pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refus
         | px::BUCKET_OP_DELETE_POLICY
         | px::BUCKET_OP_PUT_VERSIONING
         | px::BUCKET_OP_CREATE_GRANT
-        | px::BUCKET_OP_REVOKE_GRANT => {
+        | px::BUCKET_OP_REVOKE_GRANT
+        // Slice 1 of SEAM-21: and the bucket-limits read and write
+        | px::BUCKET_OP_GET_LIMITS
+        | px::BUCKET_OP_PUT_LIMITS => {
             let bucket = id16(&t.bucket)
                 .and_then(|b| BucketId::from_bytes(b).ok())
                 .ok_or_else(structure)?;
@@ -133,6 +136,8 @@ pub(crate) fn operation_of(
         px::BUCKET_OP_PUT_VERSIONING => Ok(authority::op::PUT_BUCKET_VERSIONING),
         px::BUCKET_OP_CREATE_GRANT => Ok(authority::op::CREATE_DESTINATION_GRANT),
         px::BUCKET_OP_REVOKE_GRANT => Ok(authority::op::REVOKE_DESTINATION_GRANT),
+        px::BUCKET_OP_GET_LIMITS => Ok(authority::op::GET_BUCKET_LIMITS),
+        px::BUCKET_OP_PUT_LIMITS => Ok(authority::op::PUT_BUCKET_LIMITS),
         _ => Err(structure()),
     }
 }
@@ -227,7 +232,7 @@ pub(crate) fn admit_principal(
 }
 
 /// (S4.7) Admits an `IdentityMapping` `Dispatch` by the same rows as [`admit_principal`]: the kind 13 token's target is
-/// `IdentityAdmin`, its operation the target's (63-66), and the context names no bucket and no object.
+/// `IdentityAdmin`, its operation the target's (65-68), and the context names no bucket and no object.
 pub(crate) fn admit_identity_mapping(
     s: &mut ExecSession,
     authority: AuthoritySource<'_>,

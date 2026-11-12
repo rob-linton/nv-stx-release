@@ -74,17 +74,19 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 /// system installation record). `cp-023` is hosted by the agent itself; for `cp-020` (WP-D3-21 slice 3) "hosted"
 /// means the agent supervises its management session on `provider-mgmt/cp-020/mgmt.sock`, while nv-stx-lb remains
 /// its data host (§3.2). `authn-reference` (WP-D3-07 slice 4b) is the reference `AuthenticationProvider` the agent's
-/// login broker dials on `providers/authn-reference/nvpv.sock`. `schemas/config/node-bootstrap.v1.schema.json` lists the
-/// same names in the same order.
-pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023", "cp-020", "authn-reference"];
+/// login broker dials on `providers/authn-reference/nvpv.sock`. `cp-006` (S4.22 S2a) is hosted by the agent itself on
+/// `providers/cp-006/nvpv.sock`, as `cp-023` is (SEAM-18 owner ruling Q11).
+/// `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
+pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023", "cp-020", "cp-006", "authn-reference"];
 
 /// Each [`HOSTABLE_PROVIDERS`] instance's entrypoint below `releases/<d>/bin/`, as `(instance, entrypoint)`, in the
 /// same order (interim, S1.7; replaced by the system installation record). The one table the admitted-release reader
 /// (`nv-stx-helper`'s `release.rs`, the agent's `mgmt::providers`) and the helper's `ActivateGeneration` both read,
 /// so the writer links exactly the entrypoint the reader admits.
-pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 3] = [
+pub const INTERIM_PROVIDER_ENTRYPOINTS: [(&str, &str); 4] = [
     ("cp-023", "nv-stx-cp-023-admin"),
     ("cp-020", "nv-stx-cp-020-rack-telemetry"),
+    ("cp-006", "nv-stx-cp-006-telemetry-export"),
     ("authn-reference", "nv-stx-authn-reference"),
 ];
 

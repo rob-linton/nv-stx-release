@@ -2,7 +2,7 @@
 //! `SidInUse`, a retired SID is never re-pointed, a delete of nothing is `NotFound`, a malformed body never decodes.
 //! ALLOW: create, change (the old SID retired), delete (retired), re-activation for the same subject, an idempotent
 //! re-put.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::super::publication::{decode_body, encode_body};
 use super::*;

@@ -9,15 +9,21 @@ publish.workspace = true
 [features]
 # the SEAM-21 §3.5 JSON form of `LimitValue`, shared with SEAM-17 (nv-stx-mgmt-api, nv-stxctl)
 serde = ["dep:serde"]
+# (SEAM-21 slice 1, bucket limits) the bucket-limits JSON request parser and view renderer (`bucket::LimitsPatch::
+# from_json`, `bucket::bucket_view`), for nv-stx-lb's early check and nv-stx-storage's GET answer
+json = ["serde", "dep:serde_json"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-# enables the `serde` feature for this crate's own tests, so `cargo test --workspace` and clippy `--all-targets`
-# build and run the JSON paths (CT-ADM-01)
-nv-stx-admission = { path = ".", features = ["serde"] }
+# the registry sync test reads schemas/records/adm/dimensions.v1.toml
+toml = { workspace = true }
+# enables the `serde` and `json` features for this crate's own tests, so `cargo test --workspace` and clippy
+# `--all-targets` build and run the JSON paths (CT-ADM-01)
+nv-stx-admission = { path = ".", features = ["serde", "json"] }
 
 [lints]
 workspace = true
