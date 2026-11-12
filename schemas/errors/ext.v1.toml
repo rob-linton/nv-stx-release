@@ -273,3 +273,22 @@ message        = "A revoked installation of this provider instance is still stop
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED]; SEAM-16 §3.3 RevocationFloor and §3.7.2 (Active -> Revoked fences the provider, INV-EXT-13); SEAM-17 §3.14.3; SEAM-20 §3.6"
+
+# S2.2 task 5d-b-3 (plan A4): the terminal result of the operation a DELETE of an active installation with a running
+# provider starts (`teardown=drain`): the provider did not close its session within the drain grace after SHUTDOWN (or
+# the drain was cut short by a re-install of the instance), so the helper's UnitControl Stop stopped it anyway. Only
+# ever an operation's `error_detail_code`, never a refusal: the removal record and its `ext.installation.removed`
+# audit were journalled before the drain began (effect committed) and the provider is stopped. Nothing to retry (retry
+# no). Its SEAM-16 §6.1 and SEAM-20 §3.6 rows follow in the daily docs PR.
+[[code]]
+name           = "EXT_PROVIDER_STOP_FORCED"
+ordinal        = 17
+kind           = "deadline_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "committed"
+message_id     = "ext.provider_stop_forced"
+message        = "The provider did not finish draining within the grace and was stopped; the removal is committed."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-16 §3.7.2 (Active -> Removed by DELETE, drain then stop) and INV-EXT-12; SEAM-17 §3.14.3; SEAM-20 §3.6"
