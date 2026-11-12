@@ -25,8 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_auth::assertion::AssertionRefusal;
 use nv_stx_identity::signing::SignerRefusal;
+use nv_stx_kms_proto::admin::{GetKeyAnswer, KeySummary, KeyVersionInfo, ListKeysAnswer};
 use nv_stx_kms_proto::frame::FrameError;
-use nv_stx_kms_proto::keyref::KeyVersion;
+use nv_stx_kms_proto::keyref::{KeyRef, KeyVersion};
 use nv_stx_locks::UnixMillis;
 use nv_stx_types::id::{KeyId, KmsBackupId, PrincipalId};
 use nv_stx_types::scope::NamespaceScope;
@@ -39,9 +40,13 @@ use crate::destroy::{
     DestroyFacts, DestroyPhase, DestroyReason, DestroyRefusal, KeyRetentionClearanceView, evaluate,
     evaluate_except_approvals,
 };
-use crate::policy::KeyVersionState;
-use crate::state::records::{DestroyIntent, DestroyStage, KeyMaterialRef};
-use crate::state::store::{AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed};
+use crate::policy::{KeyVersionState, RevocationSeq};
+use crate::state::records::{
+    DestroyIntent, DestroyStage, KeyMaterialRef, KeyVersionRecord, RevocationReason,
+};
+use crate::state::store::{
+    AdmittedNonce, DestroyRead, DestroyStep, NonceWriteFailed, VersionCreate,
+};
 use crate::state::{EntryContext, Store, StoreError, destroy_commitment};
 
 /// The §3.19 op code of `RequestKeyDestruction` / `CancelKeyDestruction`.
@@ -170,7 +175,7 @@ impl AdminContext {
 #[derive(Debug)]
 pub struct VerifiedAdminRequest {
     ctx: AdminContext,
-    op: DestroyOp,
+    op: AdminAction,
     expires_ms: u64,
     nonce: AdmittedNonce,
 }
@@ -179,13 +184,13 @@ impl VerifiedAdminRequest {
     /// Seals a context to its op, expiry and admitted nonce (crate-private: `verify_admin_request` and tests only).
     pub(crate) fn seal(
         ctx: AdminContext,
-        op: DestroyOp,
+        op: impl Into<AdminAction>,
         expires_ms: u64,
         nonce: AdmittedNonce,
     ) -> Self {
         Self {
             ctx,
-            op,
+            op: op.into(),
             expires_ms,
             nonce,
         }
@@ -197,7 +202,7 @@ impl VerifiedAdminRequest {
     }
 
     /// The op its assertion bound.
-    pub fn op(&self) -> &DestroyOp {
+    pub fn op(&self) -> &AdminAction {
         &self.op
     }
 
@@ -260,6 +265,224 @@ impl DestroyOp {
         }
     }
 }
+
+/// The §3.19 op code of `RevokeKey`.
+pub const OP_REVOKE_KEY: u16 = 0x0222;
+
+/// One op `0x0222` request (SEAM-22 §3.7 "Revoke": `Active`/`DecryptOnly` → `Revoked`, no approval, never delayed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeOp {
+    /// The version to revoke, resolved only under the caller's namespace.
+    pub key: KeyVersionTarget,
+    /// The §3.11 reason recorded in the `RevocationRecord`.
+    pub reason: RevocationReason,
+}
+
+/// The §3.19 op code of `GenerateKey` / `RotateKey` (the rotate step only).
+pub const OP_ROTATE_KEY: u16 = 0x0220;
+
+/// One op `0x0220` rotate request (SEAM-22 §3.7 "Generate / Rotate": the lineage's next version becomes `Active`, the
+/// previous `Active` one `DecryptOnly`; no approval).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotateOp {
+    /// The lineage, resolved only under the caller's namespace.
+    pub key_id: KeyId,
+}
+
+/// The §3.19 op code of `ListKeys` / `GetKey`.
+pub const OP_GET_KEY: u16 = 0x0228;
+
+/// The most versions one `GetKey` answer lists (`nv_stx_kms_proto::admin::GET_KEY_MAX_VERSIONS`).
+pub const GET_KEY_MAX_VERSIONS: usize = nv_stx_kms_proto::admin::GET_KEY_MAX_VERSIONS;
+
+/// One op `0x0228` `GetKey` request (SEAM-22 §3.19: read-only, no state change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GetKeyOp {
+    /// The lineage, resolved only under the caller's namespace.
+    pub key_id: KeyId,
+    /// List the versions above this one (0: from the first).
+    pub after_version: u64,
+}
+
+/// What op `0x0228` `GetKey` answers: version numbers and states only, nothing of the material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyView {
+    /// The lineage.
+    pub key_id: KeyId,
+    /// Its one `Active` version, if any.
+    pub current_active: Option<KeyVersion>,
+    /// The next version it will create.
+    pub next_version: KeyVersion,
+    /// Its versions above the asked one, ascending, at most [`GET_KEY_MAX_VERSIONS`].
+    pub versions: Vec<(KeyVersion, KeyVersionState)>,
+    /// Versions above the last one listed exist.
+    pub more: bool,
+}
+
+impl KeyView {
+    /// The wire answer (`KmsAdminResult.body` of op `0x0228`), with each state's §3.7 code.
+    pub fn answer(&self) -> GetKeyAnswer {
+        let state = |s: KeyVersionState| -> u32 {
+            match s {
+                KeyVersionState::Active => 1,
+                KeyVersionState::DecryptOnly => 2,
+                KeyVersionState::Retired => 3,
+                KeyVersionState::Revoked => 4,
+                KeyVersionState::DestroyPending => 5,
+                KeyVersionState::Destroyed => 6,
+            }
+        };
+        GetKeyAnswer {
+            key_id: self.key_id.as_bytes().to_vec(),
+            current_active: self.current_active.map_or(0, KeyVersion::get),
+            next_version: self.next_version.get(),
+            versions: self
+                .versions
+                .iter()
+                .map(|(v, s)| KeyVersionInfo {
+                    version: v.get(),
+                    state: state(*s),
+                })
+                .collect(),
+            more: self.more,
+        }
+    }
+}
+
+/// The most lineages one `ListKeys` answer lists (`nv_stx_kms_proto::admin::LIST_KEYS_MAX`).
+pub const LIST_KEYS_MAX: usize = nv_stx_kms_proto::admin::LIST_KEYS_MAX;
+
+/// One op `0x0228` `ListKeys` request (SEAM-22 §3.19: read-only, no state change).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListKeysOp {
+    /// List the caller's namespace's lineages after this one in `KeyId` byte order (`None`: from the first).
+    pub after: Option<KeyId>,
+}
+
+/// One lineage of a [`KeyList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySummaryView {
+    /// The lineage.
+    pub key_id: KeyId,
+    /// Its one `Active` version, if any.
+    pub current_active: Option<KeyVersion>,
+    /// The next version it will create.
+    pub next_version: KeyVersion,
+}
+
+/// What op `0x0228` `ListKeys` answers: lineage IDs and version counters only, nothing of the material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyList {
+    /// The caller's namespace's lineages after the cursor, in `KeyId` byte order, at most [`LIST_KEYS_MAX`].
+    pub keys: Vec<KeySummaryView>,
+    /// Lineages after the last one listed exist.
+    pub more: bool,
+}
+
+impl KeyList {
+    /// The wire answer (`KmsAdminResult.body` of op `0x0228` `ListKeys`).
+    pub fn answer(&self) -> ListKeysAnswer {
+        ListKeysAnswer {
+            keys: self
+                .keys
+                .iter()
+                .map(|k| KeySummary {
+                    key_id: k.key_id.as_bytes().to_vec(),
+                    current_active: k.current_active.map_or(0, KeyVersion::get),
+                    next_version: k.next_version.get(),
+                })
+                .collect(),
+            more: self.more,
+        }
+    }
+}
+
+/// The op a verified request's assertion bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminAction {
+    /// Op `0x0225`.
+    Destroy(DestroyOp),
+    /// Op `0x0222`.
+    Revoke(RevokeOp),
+    /// Op `0x0220`.
+    Rotate(RotateOp),
+    /// Op `0x0228` `GetKey`.
+    GetKey(GetKeyOp),
+    /// Op `0x0228` `ListKeys`.
+    ListKeys(ListKeysOp),
+}
+
+impl From<GetKeyOp> for AdminAction {
+    fn from(op: GetKeyOp) -> Self {
+        AdminAction::GetKey(op)
+    }
+}
+
+impl From<ListKeysOp> for AdminAction {
+    fn from(op: ListKeysOp) -> Self {
+        AdminAction::ListKeys(op)
+    }
+}
+
+impl From<DestroyOp> for AdminAction {
+    fn from(op: DestroyOp) -> Self {
+        AdminAction::Destroy(op)
+    }
+}
+
+impl From<RevokeOp> for AdminAction {
+    fn from(op: RevokeOp) -> Self {
+        AdminAction::Revoke(op)
+    }
+}
+
+impl From<RotateOp> for AdminAction {
+    fn from(op: RotateOp) -> Self {
+        AdminAction::Rotate(op)
+    }
+}
+
+impl AdminAction {
+    /// The §3.19 op code.
+    pub const fn code(&self) -> u16 {
+        match self {
+            AdminAction::Destroy(_) => OP_KEY_DESTRUCTION,
+            AdminAction::Revoke(_) => OP_REVOKE_KEY,
+            AdminAction::Rotate(_) => OP_ROTATE_KEY,
+            AdminAction::GetKey(_) | AdminAction::ListKeys(_) => OP_GET_KEY,
+        }
+    }
+}
+
+/// What one handled `KmsAdmin` request did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminOutcome {
+    /// Op `0x0225`'s step.
+    Destroy(DestroyOutcome),
+    /// Op `0x0222`: the version is `Revoked` and the `RevocationRecord` committed at this sequence.
+    Revoked {
+        /// The authority's `RevocationSeq` after this revocation.
+        revocation_seq: RevocationSeq,
+    },
+    /// Op `0x0220`: `active` is the lineage's new `Active` version; `previous` is now `DecryptOnly`.
+    Rotated {
+        /// The new version.
+        active: KeyRef,
+        /// The version that was `Active` before.
+        previous: KeyVersion,
+    },
+    /// Op `0x0228` `GetKey`: the lineage as read; no key state changed.
+    Key(KeyView),
+    /// Op `0x0228` `ListKeys`: one page of the namespace's lineages; no key state changed.
+    Keys(KeyList),
+}
+
+/// The member's custody rule for a rotation's next version: given the current `Active` version's record and the
+/// successor's `KeyRef` (which fresh material binds into its wrap context), the [`VersionCreate`] of the successor,
+/// or `None` when this member cannot make one for that material (the rotation is then refused `ERR_UNSUPPORTED` and
+/// nothing is written). It never reuses the current version's key: a successor is fresh material, or, for a member
+/// that releases no material, the same decision-only reference.
+pub type RotationMaterial<'a> = &'a dyn Fn(&KeyVersionRecord, &KeyRef) -> Option<VersionCreate>;
 
 /// How honestly erased a destroyed version is (SEAM-22 §3.20 `erasure_state`).
 ///
@@ -370,6 +593,9 @@ pub enum AdminRefusal {
     /// Slice 3b: the admitted assertion's nonce could not be persisted (`AUZ_DEPENDENCY_UNAVAILABLE`); the op was not
     /// applied (fail closed: an unrecorded nonce could be replayed after a restart).
     NonceUnavailable,
+    /// This member cannot perform the op for that key (`ERR_UNSUPPORTED`): a rotation whose current material the
+    /// member's [`RotationMaterial`] makes no successor for.
+    Unsupported(&'static str),
 }
 
 impl From<StoreError> for AdminRefusal {
@@ -400,6 +626,7 @@ impl AdminRefusal {
             AdminRefusal::Signer(s) => s.code(),
             AdminRefusal::Assertion(a) => a.code(),
             AdminRefusal::NonceUnavailable => Some("AUZ_DEPENDENCY_UNAVAILABLE"),
+            AdminRefusal::Unsupported(_) => Some("ERR_UNSUPPORTED"),
         }
     }
 
@@ -417,7 +644,309 @@ impl AdminRefusal {
                 "the authorization assertion was refused"
             }
             AdminRefusal::NonceUnavailable => "replay state unavailable",
+            AdminRefusal::Unsupported(d) => d,
         }
+    }
+}
+
+/// Handles one verified request by the op its assertion bound: op `0x0225` by [`handle_destroy`], op `0x0222` by
+/// [`handle_revoke`], op `0x0220` by [`handle_rotate`] with the member's `rotation` rule, op `0x0228` by
+/// [`handle_get_key`].
+///
+/// # Errors
+/// The handler's [`AdminRefusal`].
+pub fn handle_admin(
+    store: &mut Store,
+    verified: VerifiedAdminRequest,
+    rotation: RotationMaterial<'_>,
+) -> Result<AdminOutcome, AdminRefusal> {
+    match verified.op {
+        AdminAction::Destroy(_) => handle_destroy(store, verified).map(AdminOutcome::Destroy),
+        AdminAction::Revoke(_) => handle_revoke(store, verified)
+            .map(|revocation_seq| AdminOutcome::Revoked { revocation_seq }),
+        AdminAction::Rotate(_) => handle_rotate(store, verified, rotation)
+            .map(|(active, previous)| AdminOutcome::Rotated { active, previous }),
+        AdminAction::GetKey(_) => handle_get_key(store, verified).map(AdminOutcome::Key),
+        AdminAction::ListKeys(_) => handle_list_keys(store, verified).map(AdminOutcome::Keys),
+    }
+}
+
+/// Handles one verified op `0x0228` `ListKeys` (SEAM-22 §3.19: namespace scope, key-admin, read-only), consuming it:
+/// at most [`LIST_KEYS_MAX`] of the caller's namespace's lineages after the cursor, as IDs and version counters. No
+/// key state changes; the admitted nonce is written in the transaction that reads (SEAM-14 OD-AUZ-27).
+///
+/// Order: expiry on trusted time, the role, then the lineages, read only under the caller's namespace (SEAM-14
+/// INV-AUZ-15: another namespace's or tenant's lineages are never listed, and a cursor naming one lists only the
+/// caller's lineages after its bytes).
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`. For each refusal only the admitted
+/// nonce is written, or nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_list_keys(
+    store: &Store,
+    verified: VerifiedAdminRequest,
+) -> Result<KeyList, AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::ListKeys(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: §3.19 names key-admin for op 0x0228; checked before any read
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // SEAM-14 INV-AUZ-15: the store ranges only over `ctx.scope`'s lineage prefix
+    let read = match store.list_keys_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        op.after.as_ref(),
+        LIST_KEYS_MAX,
+        &nonce,
+    ) {
+        Ok(read) => read,
+        Err(AdminRefusal::NonceUnavailable) => return Err(AdminRefusal::NonceUnavailable),
+        Err(r) => return Err(refuse(r)),
+    };
+    Ok(KeyList {
+        keys: read
+            .lineages
+            .iter()
+            .map(|l| KeySummaryView {
+                key_id: l.key_id,
+                current_active: l.current_active,
+                next_version: l.next_version,
+            })
+            .collect(),
+        more: read.more,
+    })
+}
+
+/// Handles one verified op `0x0228` `GetKey` (SEAM-22 §3.19: namespace scope, key-admin, read-only), consuming it:
+/// the lineage and at most [`GET_KEY_MAX_VERSIONS`] of its versions above `after_version`, as version numbers and
+/// states. No key state changes; the admitted nonce is written in the transaction that reads (SEAM-14 OD-AUZ-27).
+///
+/// Order: expiry on trusted time, the role, then the lineage, read only under the caller's namespace.
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`; [`AdminRefusal::NotFound`] for an
+/// unknown lineage and another namespace's or tenant's alike. For each refusal only the admitted nonce is written, or
+/// nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_get_key(
+    store: &Store,
+    verified: VerifiedAdminRequest,
+) -> Result<KeyView, AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::GetKey(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: §3.19 names key-admin for op 0x0228; checked before any read, so it tells nothing about the
+    // key
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // SEAM-14 INV-AUZ-15: the lineage resolves only under the caller's namespace (the store reads only `ctx.scope`'s
+    // keys), so another namespace's or tenant's lineage is the same `AUZ_NOT_FOUND` as an unknown one
+    let read = match store.read_key_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        &op.key_id,
+        op.after_version,
+        GET_KEY_MAX_VERSIONS,
+        &nonce,
+    ) {
+        Ok(read) => read,
+        Err(AdminRefusal::NonceUnavailable) => return Err(AdminRefusal::NonceUnavailable),
+        Err(AdminRefusal::Store(StoreError::NotFound(_))) => {
+            return Err(refuse(AdminRefusal::NotFound));
+        }
+        Err(r) => return Err(refuse(r)),
+    };
+    Ok(KeyView {
+        key_id: read.lineage.key_id,
+        current_active: read.lineage.current_active,
+        next_version: read.lineage.next_version,
+        versions: read
+            .versions
+            .iter()
+            .map(|r| (r.key.version(), r.state))
+            .collect(),
+        more: read.more,
+    })
+}
+
+/// Handles one verified op `0x0220` rotate (SEAM-22 §3.7 "Generate / Rotate") in one store transaction, consuming it:
+/// the lineage's next version is `Active` and the previous `Active` version `DecryptOnly` (INV-KMS-20: it stays
+/// readable), with the admitted nonce. No approval (§3.7 transition table).
+///
+/// Order: expiry on trusted time, the role, then the lineage, read only under the caller's namespace, and its current
+/// `Active` version, whose record `rotation` turns into the successor's [`VersionCreate`].
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`; [`AdminRefusal::NotFound`] for an
+/// unknown lineage and another namespace's or tenant's alike; [`AdminRefusal::StateConflict`] when the lineage has no
+/// `Active` version; [`AdminRefusal::Unsupported`] when `rotation` makes no successor. For each refusal the versions
+/// are unchanged and only the admitted nonce is written, or nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_rotate(
+    store: &Store,
+    verified: VerifiedAdminRequest,
+    rotation: RotationMaterial<'_>,
+) -> Result<(KeyRef, KeyVersion), AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::Rotate(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: key administration needs `namespace.key-admin` (§3.7 "Generate / Rotate"); checked before
+    // any read, so it tells nothing about the key.
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // a successor this member cannot make: refused, nothing of the rotation written (the marker is never stored)
+    const NO_SUCCESSOR: &str = "no rotation successor for this material";
+    // SEAM-14 INV-AUZ-15: the lineage resolves only under the caller's namespace, so another namespace's or tenant's
+    // lineage is the same `AUZ_NOT_FOUND` as an unknown one.
+    match store.rotate_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        &op.key_id,
+        &nonce,
+        |cur, next| rotation(cur, next).ok_or(StoreError::Unsupported(NO_SUCCESSOR)),
+    ) {
+        Ok((key, previous)) => Ok((key, previous)),
+        Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
+        Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(StoreError::Conflict(_))) => Err(refuse(
+            AdminRefusal::StateConflict("the lineage has no Active version"),
+        )),
+        Err(AdminRefusal::Store(StoreError::Unsupported(NO_SUCCESSOR))) => Err(refuse(
+            AdminRefusal::Unsupported("this member makes no successor for the current material"),
+        )),
+        Err(r) => Err(refuse(r)),
+    }
+}
+
+/// Handles one verified op `0x0222` (`RevokeKey`, SEAM-22 §3.7 "Revoke") in one store transaction, consuming it: the
+/// version goes `Active`/`DecryptOnly` → `Revoked` and its `RevocationRecord` commits at `RevocationSeq + 1` with the
+/// admitted nonce, so every lease decided after this entry is refused (SEAM-22 INV-KMS-06). No approval: revocation
+/// is never delayed (§3.7 transition table).
+///
+/// Order: expiry on trusted time (as [`handle_destroy`]), the role, then the version, read only under the caller's
+/// namespace.
+///
+/// # Errors
+/// `AUZ_TOKEN_EXPIRED`; [`AdminRefusal::Denied`] without `namespace.key-admin`; [`AdminRefusal::NotFound`] for an
+/// unknown version and another namespace's or tenant's alike; [`AdminRefusal::StateConflict`] for a version that is not
+/// `Active` or `DecryptOnly`, or awaits destruction approvals. For each refusal the version records are unchanged and
+/// only the admitted nonce is written (module docs), or nothing with [`AdminRefusal::NonceUnavailable`].
+pub fn handle_revoke(
+    store: &Store,
+    verified: VerifiedAdminRequest,
+) -> Result<RevocationSeq, AdminRefusal> {
+    let VerifiedAdminRequest {
+        ctx,
+        op,
+        expires_ms,
+        nonce,
+    } = verified;
+    // SEAM-14 OD-AUZ-27: a refused op's nonce is persisted in one separate write, the same for every refusal
+    let refuse = |r: AdminRefusal| -> AdminRefusal {
+        match store.record_admin_nonce(&ctx.entry, &nonce) {
+            Ok(()) => r,
+            Err(_) => AdminRefusal::NonceUnavailable,
+        }
+    };
+    // SEAM-14 OD-AUZ-05: good only until the assertion expires, on trusted time, before any store access
+    let upper = u64::try_from(ctx.entry.now.upper().as_millis()).ok();
+    if upper.is_none_or(|u| u >= expires_ms) {
+        return Err(refuse(AdminRefusal::Assertion(AssertionRefusal::Expired)));
+    }
+    let AdminAction::Revoke(op) = op else {
+        return Err(refuse(AdminRefusal::Request(FrameError::Method(
+            u32::from(op.code()),
+        ))));
+    };
+    // SEAM-22 INV-KMS-22: key administration needs `namespace.key-admin`. §3.7 "Revoke" also names `system.kms-admin`;
+    // this slice carries the key-admin route only (the assertion binds one required role), and the kms-admin path is
+    // owed. Checked before any read, so it tells nothing about the key.
+    if !ctx.roles.contains(&AdminRole::NamespaceKeyAdmin) {
+        return Err(refuse(AdminRefusal::Denied));
+    }
+    // SEAM-14 INV-AUZ-15: the version resolves only under the caller's namespace (the store reads only `ctx.scope`'s
+    // keys), so another namespace's or tenant's version is the same `AUZ_NOT_FOUND` as an unknown one.
+    // SEAM-22 INV-KMS-06: the revocation and its RevocationSeq + 1 commit in this entry; every later grant sees them.
+    match store.revoke_admitted::<AdminRefusal>(
+        &ctx.entry,
+        &ctx.scope,
+        &op.key.key_id,
+        op.key.version,
+        op.reason,
+        &nonce,
+    ) {
+        Ok(seq) => Ok(seq),
+        // the op's own transaction failed on its nonce: nothing committed, and nothing more is written
+        Err(AdminRefusal::NonceUnavailable) => Err(AdminRefusal::NonceUnavailable),
+        Err(AdminRefusal::Store(StoreError::NotFound(_))) => Err(refuse(AdminRefusal::NotFound)),
+        Err(AdminRefusal::Store(
+            StoreError::IllegalTransition { .. } | StoreError::Conflict(_),
+        )) => Err(refuse(AdminRefusal::StateConflict(
+            "the version is not Active or DecryptOnly, or awaits destruction",
+        ))),
+        Err(r) => Err(refuse(r)),
     }
 }
 
@@ -458,6 +987,13 @@ pub fn handle_destroy(
             AdminRefusal::Assertion(AssertionRefusal::Expired),
         ));
     }
+    // the assertion bound another op: this handler applies none of it ([`handle_admin`] routes by op)
+    let AdminAction::Destroy(op) = op else {
+        return Err(refuse(
+            store,
+            AdminRefusal::Request(FrameError::Method(u32::from(op.code()))),
+        ));
+    };
     let key = op.key();
     let authority = store.authority();
     let stepped = store.destroy_step(

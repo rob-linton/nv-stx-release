@@ -163,17 +163,17 @@ impl core::fmt::Debug for Inputs {
 }
 
 impl Inputs {
-    /// Reads the trust bundle (a regular file, no symlink, at most 64 KiB, PEM certificates, each a trust anchor).
+    /// Reads the trust bundle (a regular file, no symlink, at most 64 KiB, PEM certificates, each a trust anchor), once
+    /// for each storage target (E4b: [`LbConfig::storage_rpc_sockets`], in configured order).
     ///
     /// # Errors
     /// A field refusal of `identity.files.trust_bundle`.
     #[cfg(feature = "bed-file-identity")]
-    pub(crate) fn load(cfg: &LbConfig) -> Result<Inputs, LbConfigError> {
-        Inputs::read(
-            cfg.storage_rpc_socket(),
-            &cfg.identity.trust_bundle,
-            cfg.topology.clone(),
-        )
+    pub(crate) fn load_targets(cfg: &LbConfig) -> Result<Vec<Inputs>, LbConfigError> {
+        cfg.storage_rpc_sockets()
+            .into_iter()
+            .map(|path| Inputs::read(path, &cfg.identity.trust_bundle, cfg.topology.clone()))
+            .collect()
     }
 
     /// A product build's inputs (S1.23): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the
@@ -192,7 +192,7 @@ impl Inputs {
         }
     }
 
-    /// [`Inputs::load`] from its parts.
+    /// One target's inputs ([`Inputs::load_targets`]) from its parts.
     #[cfg(feature = "bed-file-identity")]
     fn read(
         path: PathBuf,
@@ -1098,6 +1098,10 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256)
         .with(Feature::META_POLICY_STATE)
+        // S4.6 slice 3b: a versions-mode ListObjects is sent only on a session that negotiated bit 21
+        .with(Feature::META_LIST_VERSIONS)
+        // S4.6 slice 3c: a DELETE naming a version is sent only on a session that negotiated bit 22
+        .with(Feature::EXEC_DELETE_VERSION)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
         .with(Feature::EXEC_COMPLETE_CONTINUATION)
         // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too

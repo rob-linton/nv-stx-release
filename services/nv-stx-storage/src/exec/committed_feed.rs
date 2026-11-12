@@ -39,17 +39,29 @@
 //! start replay its namespaces are handed here; on the next pass each is granted by the kernel from a fresh live view,
 //! probed read-only for owed partitions (`OutboxScan`), and only those are queued under the grant. Every page under a
 //! grant (the resume read, each delivery page with its jobs and cursor advance) first revalidates the grant against a
-//! fresh live view and runs under that page's own `FeedDelivery` scope; a refusal drops the namespace until its next
-//! commit or start. A PUT that notes the namespace replaces the grant with its context. Under a grant: no dead-letter
-//! replay (it moves the cursor backwards, which `FeedDelivery` refuses: it waits for a commit's context), the cursor
-//! commit's marker names the page's first event's bucket, and a page with no `object.committed` event is left
-//! unadvanced (nothing to deliver; a later commit's context consumes it). A grant lives [`GRANT_TTL`]: a namespace
-//! still undelivered after that waits for its next commit or start.
+//! fresh live view and runs under that page's own `FeedDelivery` scope. A PUT that notes the namespace replaces the
+//! grant with its context. Under a grant: no dead-letter replay (it moves the cursor backwards, which `FeedDelivery`
+//! refuses: it waits for a commit's context), and the cursor commit's marker names the page's first event's bucket.
+//! A full page with no `object.committed` event looks ahead, in the same read, at most [`LOOKAHEAD_PAGES`] further
+//! pages for the first one and names its bucket, so the page's other events are consumed as under a context; with
+//! none up to the end of the outbox the page is left unadvanced (nothing to deliver), and with none within the bound
+//! the partition is looked at again next pass. A grant lives [`GRANT_TTL`].
+//!
+//! S3.4 (WP-D2-04 task 1, at least once, SEAM-03 INV-MD-30): a namespace whose grant was not minted (its live view not
+//! read, the mint refused), whose probe failed, or whose grant was refused at a page (expired, epoch or policy
+//! generation moved, admission stale, namespace not Active) leaves the table and goes back to the idle list; it is
+//! re-adopted from a NEW grant, minted from a fresh live view, once its backoff passed ([`IDLE_BACKOFF_MS`] doubling to
+//! [`IDLE_BACKOFF_CAP_MS`], so a namespace refused for good costs one live-view read a minute). The backoff starts
+//! again after a successful mint and probe. A namespace a commit notes meanwhile runs under that context instead.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
+use nv_stx_extension_api::publication::{
+    DerivedOutput, DerivedOutputProposal, JobFence, PublicationSink, PublishFailure,
+};
 use nv_stx_kernel::authority::OutboxScanGrant;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
@@ -71,7 +83,7 @@ use super::binding_gate::{Plan, committed_plan_in};
 use super::entropy::OsEntropy;
 use super::gate_buckets::GateBuckets;
 use super::jobs::{Finish, JobInput, Jobs};
-use super::outbox_scan::{self, GrantLive, ProbeStop};
+use super::outbox_scan::{self, GrantLive, Minted, ProbeStop};
 use super::spans::{self, ExecSpans};
 use nv_stx_metadata::records::job::JobState;
 
@@ -96,8 +108,85 @@ const REVIVE_CAP: usize = 64;
 const HOOK: &str = "object.committed";
 /// (S6.25 (F)) How long an idle namespace's grant lives (its deadline; every page revalidates it).
 pub(crate) const GRANT_TTL: Duration = Duration::from_secs(3_600);
+/// (S3.4) The first wait before an idle namespace with no grant (not minted, probe failed, refused) is tried again.
+const IDLE_BACKOFF_MS: u64 = 1_000;
+/// (S3.4) The longest such wait, the backoff doubling up to it: one live-view read per namespace a minute at worst.
+const IDLE_BACKOFF_CAP_MS: u64 = 60_000;
+/// (S3.4) The most further pages a grant page with no `object.committed` event reads for one, in its own read.
+const LOOKAHEAD_PAGES: usize = 64;
+/// (S3.4) The most idle namespaces one pass mints and probes: the earliest due first, so every namespace on the list is
+/// reached in turn however many there are (round-robin past the cap of one pass; INV-MD-30).
+const ADOPT_PER_PASS: usize = 64;
 
 type NsKey = ([u8; 16], [u8; 16]);
+
+/// (S3.4) An idle namespace waiting for its grant: tried once the feed's clock reaches `due` (Unix ms); `backoff` is the
+/// wait that set `due` (0: not failed yet); `seq` orders entries due at the same time (first queued, first tried).
+/// (P3b-2 S2) `due` is `None` when it was queued with no clock reading: the first pass that has one stamps it one
+/// `backoff` after that reading (never a made-up time, never dropped).
+#[derive(Clone, Copy)]
+struct Idle {
+    scope: NamespaceScope,
+    due: Option<u64>,
+    backoff: u64,
+    seq: u64,
+}
+
+/// (S3.4) The idle list: one entry per namespace (a namespace of this storage instance's pool), so it is bounded by the
+/// pool's namespaces and never refuses one (a refused namespace's owed event would wait for a commit).
+#[derive(Default)]
+struct IdleList {
+    entries: HashMap<NsKey, Idle>,
+    next_seq: u64,
+}
+
+/// (S3.4) The wait after one more failure of a namespace whose last wait was `prev`.
+fn next_backoff(prev: u64) -> u64 {
+    if prev == 0 {
+        IDLE_BACKOFF_MS
+    } else {
+        prev.saturating_mul(2).min(IDLE_BACKOFF_CAP_MS)
+    }
+}
+
+impl IdleList {
+    /// Adds `scope`, due at `due` after a wait of `backoff` (`None`: stamped at the next pass with a clock reading),
+    /// unless its namespace is already on the list.
+    fn push(&mut self, scope: NamespaceScope, due: Option<u64>, backoff: u64) {
+        let seq = self.next_seq;
+        if let std::collections::hash_map::Entry::Vacant(v) = self.entries.entry(ns_key(&scope)) {
+            v.insert(Idle {
+                scope,
+                due,
+                backoff,
+                seq,
+            });
+            self.next_seq = seq.wrapping_add(1);
+        }
+    }
+
+    /// Takes the at most [`ADOPT_PER_PASS`] entries due at `now` (a clock reading), the earliest due (then the first
+    /// queued) first. An entry queued with no reading is first stamped due one `backoff` after `now`.
+    fn take_due(&mut self, now: u64) -> Vec<Idle> {
+        for i in self.entries.values_mut() {
+            if i.due.is_none() {
+                i.due = Some(now.saturating_add(i.backoff));
+            }
+        }
+        let mut due: Vec<Idle> = self
+            .entries
+            .values()
+            .filter(|i| i.due.is_some_and(|d| d <= now))
+            .copied()
+            .collect();
+        due.sort_unstable_by_key(|i| (i.due, i.seq));
+        due.truncate(ADOPT_PER_PASS);
+        for i in &due {
+            self.entries.remove(&ns_key(&i.scope));
+        }
+        due
+    }
+}
 
 /// One `object.committed` event as the observer receives it (SEAM-16 `CommittedInput`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +201,8 @@ pub(crate) struct CommittedEvent {
     pub(crate) user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
     /// (Slice 5) The version's InternalGenerationId: the source of the job's idempotency key.
     pub(crate) generation: [u8; 16],
+    /// (WP-D2-05 slice 1) The version's bucket, as its event names it: the one bucket a derived output may go to.
+    pub(crate) bucket_id: BucketId,
 }
 
 /// What one delivery came to.
@@ -131,6 +222,16 @@ pub(crate) trait Deliver: Send + Sync {
     /// Delivers `ev`; the outcome names what came of it, for the `ext.hook` span: [`ACK`], [`OBSERVER_ERROR`] (the
     /// observer answered its own error; consumed), or the registered code of the failure that kept the event from it.
     fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str);
+
+    /// (WP-D2-05 slice 1) As [`Self::deliver`], with the one inline output the observer answered, if any (SEAM-16
+    /// §3.15). The feed calls only this; a port that cannot carry an output answers none.
+    fn deliver_output(
+        &self,
+        ev: &CommittedEvent,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        let (d, o) = self.deliver(ev);
+        (d, o, None)
+    }
 
     /// The release digest of the package the port delivers to (the one its `HELLO` must pin), named on each delivery's
     /// `ext.hook` span; `None` records no span.
@@ -241,10 +342,18 @@ pub(crate) struct CommittedFeed {
     jobs: Option<Jobs>,
     /// The job of each event enqueued here and not yet succeeded, by namespace, partition and commit order.
     pending: Mutex<HashMap<(NsKey, u16, u64), nv_stx_types::id::JobId>>,
+    /// (WP-D2-05 slice 1) Where an observer's derived output is published; `None` refuses every output
+    /// (`EXT_CAPABILITY_DENIED`, the job dead-lettered, never `Done`).
+    sink: Option<Arc<dyn PublicationSink>>,
+    /// (P3b-2 S2) The cursor's `updated_ns` clock: a tick with no reading skips, delivering and writing nothing.
+    stamp: crate::stamp::TickStamp,
     /// (S6.25 (F)) The live view grants are minted and revalidated against; `None`: no namespace is granted.
     grant_live: Option<Box<dyn GrantLive>>,
-    /// (S6.25 (F)) Namespaces handed over after the start replay, granted and probed on the next pass.
-    idle: Mutex<Vec<NamespaceScope>>,
+    /// (S6.25 (F)) Namespaces handed over after the start replay, granted and probed on the next pass; (S3.4) and
+    /// those whose grant was not minted or was refused, each tried again once its backoff passed.
+    idle: Mutex<IdleList>,
+    /// (S3.4) The lifetime of the grants this feed mints, in ms: [`GRANT_TTL`] (a test shortens it).
+    grant_ttl_ms: AtomicU64,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -254,17 +363,42 @@ impl core::fmt::Debug for CommittedFeed {
 }
 
 impl CommittedFeed {
-    pub(crate) fn new(deliver: Box<dyn Deliver>, spans: Arc<ExecSpans>) -> Self {
+    pub(crate) fn new(
+        deliver: Box<dyn Deliver>,
+        spans: Arc<ExecSpans>,
+        stamp: crate::stamp::StampClock,
+    ) -> Self {
         Self {
             deliver,
             spaces: Mutex::new(HashMap::new()),
             spans,
             only: None,
-            jobs: Jobs::new(super::jobs::bed_now_ms),
+            jobs: Jobs::new(stamp),
             pending: Mutex::new(HashMap::new()),
+            sink: None,
+            stamp: crate::stamp::TickStamp::new(stamp, "object.committed feed"),
             grant_live: None,
-            idle: Mutex::new(Vec::new()),
+            idle: Mutex::new(IdleList::default()),
+            grant_ttl_ms: AtomicU64::new(GRANT_TTL.as_secs().saturating_mul(1_000)),
         }
+    }
+
+    /// (S3.4) The feed's clock (Unix ms): its job coordinator's, its tick stamp's without one; `None`: no reading
+    /// (P3b-2 S2: the caller skips, nothing is dropped).
+    fn clock(&self) -> Option<u64> {
+        match self.jobs.as_ref() {
+            Some(jobs) => jobs.clock(),
+            None => self.stamp.unix_ms(),
+        }
+    }
+
+    /// (S3.4) This feed's grants live `ttl` from their mint (a test's expiring grant).
+    #[cfg(test)]
+    pub(crate) fn set_grant_ttl(&self, ttl: Duration) {
+        self.grant_ttl_ms.store(
+            u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     /// (S6.25 (F)) This feed with `port` as the live view its idle namespaces' grants are minted and revalidated
@@ -280,65 +414,109 @@ impl CommittedFeed {
         if self.grant_live.is_none() {
             return;
         }
-        if let Ok(mut idle) = self.idle.lock() {
-            idle.extend_from_slice(scopes);
+        let Ok(mut idle) = self.idle.lock() else {
+            return;
+        };
+        for &scope in scopes {
+            // due at the first pass with a clock reading
+            idle.push(scope, None, 0);
         }
     }
 
-    /// (S6.25 (F)) The idle namespaces handed over since the last pass: each one no commit noted meanwhile is granted
-    /// from a fresh live view, probed read-only, and its owed partitions queued under the grant. A probe that could not
-    /// read is tried again next pass; a refused grant is dropped.
+    /// (S3.4) `scope` had no grant this time (not minted, probe failed, refused at a page): back on the idle list, due
+    /// after one more backoff step from `prev`.
+    fn idle_again(&self, scope: NamespaceScope, prev: u64) {
+        let backoff = next_backoff(prev);
+        // P3b-2 S2: with no clock reading the namespace stays listed (never dropped), and the first pass that has one
+        // stamps it due one backoff after that reading (`IdleList::take_due`), so the backoff is kept
+        let due = self.clock().map(|now| now.saturating_add(backoff));
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.push(scope, due, backoff);
+        }
+    }
+
+    /// (S6.25 (F)) The idle namespaces that are due: each one no commit noted meanwhile is granted from a fresh live
+    /// view, probed read-only, and its owed partitions queued under the grant. (S3.4) One whose mint failed or was
+    /// refused, or whose probe failed or was refused, goes back on the idle list with its next backoff.
     async fn adopt_idle<M: MetadataAuthority>(&self, md: &M) {
         let Some(port) = self.grant_live.as_deref() else {
             return;
         };
-        let scopes: Vec<NamespaceScope> = match (self.idle.lock(), self.spaces.lock()) {
-            (Ok(mut idle), Ok(spaces)) => std::mem::take(&mut *idle)
-                .into_iter()
-                .filter(|s| !spaces.contains_key(&ns_key(s)))
-                .collect(),
+        // P3b-2 S2: no reading, no adoption this pass (the idle list is kept for the next)
+        let Some(now) = self.clock() else {
+            return;
+        };
+        let due: Vec<Idle> = match (self.idle.lock(), self.spaces.lock()) {
+            (Ok(mut idle), Ok(spaces)) => {
+                // a namespace a commit noted meanwhile runs under its context
+                idle.entries.retain(|ns, _| !spaces.contains_key(ns));
+                idle.take_due(now)
+            }
             _ => return,
         };
-        if scopes.is_empty() {
+        if due.is_empty() {
             return;
         }
-        let deadline = Deadline::after(Instant::now(), GRANT_TTL);
-        for grant in outbox_scan::mint_grants(port, &scopes, deadline).await {
+        let scopes: Vec<NamespaceScope> = due.iter().map(|i| i.scope).collect();
+        let ttl = Duration::from_millis(self.grant_ttl_ms.load(Ordering::Relaxed));
+        let deadline = Deadline::after(Instant::now(), ttl);
+        let minted = outbox_scan::mint_grants(port, &scopes, deadline).await;
+        for (entry, minted) in due.iter().zip(minted) {
+            let grant = match minted {
+                Minted::Grant(g) => g,
+                // logged by the mint (namespace, code)
+                Minted::Retry(scope) => {
+                    self.idle_again(scope, entry.backoff);
+                    continue;
+                }
+            };
             match outbox_scan::owed_partitions(md, port, &grant, CONSUMER).await {
                 Ok(owed) if owed.is_empty() => {}
-                Ok(owed) => self.granted(grant, owed),
+                Ok(owed) => {
+                    if entry.backoff > 0 {
+                        tracing::info!(
+                            namespace = %grant.namespace(),
+                            namespace_epoch = grant.namespace_epoch().get(),
+                            actor = ?grant.minted_by(),
+                            "object.committed feed: a dropped idle namespace is re-adopted under a new grant"
+                        );
+                    }
+                    let scope = grant.scope();
+                    if !self.granted(grant, owed) {
+                        self.idle_again(scope, entry.backoff);
+                    }
+                }
                 // logged by the probe (namespace, epoch, actor)
-                Err(ProbeStop::Dropped(_)) => {}
+                Err(ProbeStop::Dropped(_)) => self.idle_again(grant.scope(), entry.backoff),
                 Err(ProbeStop::Failed(e)) => {
                     tracing::warn!(
                         namespace = %grant.namespace(),
                         actor = ?grant.minted_by(),
                         code = %e.code(),
-                        "object.committed feed: an idle namespace's probe failed; retried next tick"
+                        "object.committed feed: an idle namespace's probe failed; retried after a backoff"
                     );
-                    if let Ok(mut idle) = self.idle.lock() {
-                        idle.push(grant.scope());
-                    }
+                    self.idle_again(grant.scope(), entry.backoff);
                 }
             }
         }
     }
 
     /// (S6.25 (F)) Queues `owed` of `grant`'s namespace under the grant, unless a commit noted the namespace meanwhile
-    /// (its context wins).
-    fn granted(&self, grant: OutboxScanGrant, owed: Vec<u16>) {
+    /// (its context wins). (S3.4) `false` when the namespace table is full: the caller puts it back on the idle list.
+    fn granted(&self, grant: OutboxScanGrant, owed: Vec<u16>) -> bool {
         let Ok(mut spaces) = self.spaces.lock() else {
-            return;
+            return false;
         };
         let ns = ns_key(&grant.scope());
         if spaces.contains_key(&ns) {
-            return;
+            return true;
         }
         if spaces.len() >= NAMESPACES_CAP {
             tracing::warn!(
-                "object.committed feed: namespace table full; this idle namespace is not delivered"
+                namespace = %grant.namespace(),
+                "object.committed feed: namespace table full; this idle namespace is retried after a backoff"
             );
-            return;
+            return false;
         }
         tracing::info!(
             namespace = %grant.namespace(),
@@ -358,18 +536,25 @@ impl CommittedFeed {
                 lag_logged: None,
             },
         );
+        true
     }
 
-    /// (S6.25 (F)) `ns`'s grant was refused: the namespace leaves the table (unless a commit replaced the grant), until
-    /// its next commit or start.
+    /// (S6.25 (F)) `ns`'s grant was refused: the namespace leaves the table (unless a commit replaced the grant), and
+    /// (S3.4) goes back on the idle list, re-adopted under a new grant after its first backoff (its mint and probe
+    /// succeeded, so the backoff starts again).
     fn drop_grant(&self, ns: NsKey) {
-        if let Ok(mut spaces) = self.spaces.lock()
-            && spaces
-                .get(&ns)
-                .is_some_and(|s| matches!(s.auth, FeedAuthority::Grant(_)))
-        {
+        let scope = {
+            let Ok(mut spaces) = self.spaces.lock() else {
+                return;
+            };
+            let Some(FeedAuthority::Grant(g)) = spaces.get(&ns).map(|s| &s.auth) else {
+                return;
+            };
+            let scope = g.scope();
             spaces.remove(&ns);
-        }
+            scope
+        };
+        self.idle_again(scope, 0);
     }
 
     /// The scope of one page of a namespace under `auth`: a live context's maintenance scope, or under a grant the
@@ -397,6 +582,12 @@ impl CommittedFeed {
                 }
             }
         }
+    }
+
+    /// (WP-D2-05 slice 1) This feed publishing its observer's derived outputs through `sink`.
+    pub(crate) fn with_sink(mut self, sink: Arc<dyn PublicationSink>) -> Self {
+        self.sink = Some(sink);
+        self
     }
 
     /// WP-D1-07 task 3, interim: only the buckets `only` lists are delivered; another bucket's event is consumed with no
@@ -431,12 +622,12 @@ impl CommittedFeed {
     /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
     /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
     /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
-    fn deliver_one(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
+    fn deliver_one(&self, ev: &CommittedEvent) -> (Delivery, &'static str, Option<DerivedOutput>) {
         let Some(package) = self.deliver.package() else {
-            return self.deliver.deliver(ev);
+            return self.deliver.deliver_output(ev);
         };
         let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
-        let (delivery, outcome) = self.deliver.deliver(ev);
+        let (delivery, outcome, output) = self.deliver.deliver_output(ev);
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if let Some(span) = spans::span_id() {
             self.spans.record(&spans::hook_line(
@@ -453,7 +644,75 @@ impl CommittedFeed {
                 },
             ));
         }
-        (delivery, outcome)
+        (delivery, outcome, output)
+    }
+
+    /// (WP-D2-05 slice 1) Publishes the observer's `output` for `ev` under the job's `lease` (SEAM-16 §3.15,
+    /// INV-EXT-26/33): through the sink, in the source version's bucket, under the job's fence. `None` when the lease
+    /// was lost (the job's fence moved: nothing was published and the event is delivered again); otherwise how the
+    /// delivery ends. With no sink every output is refused for good.
+    async fn publish_output(
+        &self,
+        ctx: Option<&RequestContext>,
+        ns: NsKey,
+        lease: &super::jobs::Lease,
+        ev: &CommittedEvent,
+        output: DerivedOutput,
+    ) -> Option<(Delivery, &'static str)> {
+        // merge of WP-D2-05 with S6.25 (F): a namespace delivered under an outbox grant has no source context, and the
+        // sink publishes only under one. Nothing is published and the event is delivered again (the job is not ended,
+        // no attempt is spent) until a commit hands the namespace a context.
+        let Some(ctx) = ctx else {
+            tracing::warn!(
+                "object.committed feed: a derived output under an outbox grant (no source context); not published, delivered again"
+            );
+            return None;
+        };
+        let Some(sink) = self.sink.as_ref() else {
+            tracing::warn!(
+                "object.committed feed: an output with no publication sink; refused (dead-lettered)"
+            );
+            return Some((Delivery::Refused, "EXT_CAPABILITY_DENIED"));
+        };
+        let Some(idempotency) =
+            super::jobs::idempotency_key(&ns.1, None, Some(&ev.generation), 0, HOOK)
+        else {
+            return Some((Delivery::Retry, "ERR_INTERNAL"));
+        };
+        let proposal = DerivedOutputProposal {
+            bucket: ev.bucket_id,
+            source_key: ev.key.clone(),
+            output,
+            idempotency,
+            job: JobFence {
+                job: *lease.job.as_bytes(),
+                fence: lease.fence,
+            },
+        };
+        match sink.publish_derived(ctx, &proposal).await {
+            Ok(v) => {
+                tracing::info!(
+                    replayed = v.replayed,
+                    length = v.length,
+                    "object.committed feed: derived output published"
+                );
+                Some((Delivery::Delivered, ACK))
+            }
+            Err(PublishFailure::Fenced) => {
+                tracing::warn!(
+                    "object.committed feed: the job's fence moved; nothing published, delivered again"
+                );
+                None
+            }
+            Err(PublishFailure::Refused(code)) => {
+                tracing::warn!(code = %code, "object.committed feed: derived output refused; dead-lettered (the PUT stands)");
+                Some((Delivery::Refused, code_name(code)))
+            }
+            Err(PublishFailure::Retry(code)) => {
+                tracing::warn!(code = %code, "object.committed feed: derived output not published; retried");
+                Some((Delivery::Retry, code_name(code)))
+            }
+        }
     }
 
     /// WP-D2-04 task 2: `ev`, at `order` of `partition`, delivered as one HookDelivery job (module doc, step 2). The
@@ -468,6 +727,7 @@ impl CommittedFeed {
     async fn deliver_job<M: MetadataAuthority>(
         &self,
         md: &M,
+        ctx: Option<&RequestContext>,
         scope: &MetadataScope,
         bucket: BucketId,
         ns: NsKey,
@@ -552,7 +812,18 @@ impl CommittedFeed {
         if jobs.heartbeat(md, scope, bucket, &lease).await.is_err() {
             return Settled::Retry;
         }
-        let (delivery, outcome) = self.deliver_one(ev);
+        let (delivery, outcome, output) = self.deliver_one(ev);
+        // WP-D2-05 slice 1: an output is published under this lease before the job ends; an answer that was not a
+        // delivery never publishes
+        let (delivery, outcome) = match (delivery, output) {
+            (Delivery::Delivered, Some(o)) => {
+                match self.publish_output(ctx, ns, &lease, ev, o).await {
+                    Some(d) => d,
+                    None => return Settled::Retry,
+                }
+            }
+            (d, _) => (d, outcome),
+        };
         // the checkpoint records what the observer answered; a lease lost meanwhile refuses it, and the event is then
         // delivered again (at least once, SEAM-16 INV-EXT-34)
         if jobs
@@ -640,9 +911,15 @@ impl CommittedFeed {
     /// Drains every queued partition once (page after page while a partition has more), and re-queues one that
     /// stopped at an undelivered event or failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
+        // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
+        if !self.stamp.ready() {
+            return FeedRun::default();
+        }
+        let Some(now) = self.jobs.as_ref().map_or(Some(0), Jobs::clock) else {
+            return FeedRun::default();
+        };
         // S6.25 (F): the idle namespaces handed over after the start replay are granted and probed first
         self.adopt_idle(md).await;
-        let now = self.jobs.as_ref().map_or(0, Jobs::clock);
         // no dead-letter replay under a grant (module doc)
         let revive_due = |s: &Space| {
             self.jobs.is_some()
@@ -720,9 +997,22 @@ impl CommittedFeed {
                             break;
                         }
                     };
-                    match self.drain_page(md, &scope, bucket, ns, p, &mut run).await {
+                    // a derived output needs the source context a commit handed over; a grant has none
+                    let source = match &auth {
+                        FeedAuthority::Live { ctx, .. } => Some(&**ctx),
+                        FeedAuthority::Grant(_) => None,
+                    };
+                    match self
+                        .drain_page(md, source, &scope, bucket, ns, p, &mut run)
+                        .await
+                    {
                         Ok(Drained::More) => {}
                         Ok(Drained::Done) => break,
+                        // S3.4: no bucket within the lookahead's bound; looked at again next pass, never this one
+                        Ok(Drained::Later) => {
+                            self.requeue(ns, p);
+                            break;
+                        }
                         Ok(Drained::Stopped) => {
                             run.retried = run.retried.saturating_add(1);
                             self.requeue(ns, p);
@@ -826,7 +1116,10 @@ impl CommittedFeed {
         let Some(jobs) = self.jobs.as_ref() else {
             return;
         };
-        let now = jobs.clock();
+        // P3b-2 S2: no reading, no look (the next tick's look retries)
+        let Some(now) = jobs.clock() else {
+            return;
+        };
         let retry_at = now.saturating_add(super::jobs::REVIVE_BASE_MS);
         let scope =
             MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
@@ -902,7 +1195,13 @@ impl CommittedFeed {
         let Some(jobs) = self.jobs.as_ref() else {
             return;
         };
-        let at = jobs.clock().saturating_add(super::jobs::REVIVE_BASE_MS);
+        // P3b-2 S2: no reading, no revive scheduled (the next recorded job schedules it)
+        let Some(at) = jobs
+            .clock()
+            .map(|c| c.saturating_add(super::jobs::REVIVE_BASE_MS))
+        else {
+            return;
+        };
         if let Ok(mut spaces) = self.spaces.lock()
             && let Some(s) = spaces.get_mut(&ns)
         {
@@ -991,10 +1290,17 @@ impl CommittedFeed {
     }
 
     /// Steps 1-3 of the module doc for one page of `partition`. `bucket` names the cursor and job commits' markers;
-    /// `None` (under a grant): the page's first `object.committed` event's bucket.
+    /// `None` (under a grant): the page's first `object.committed` event's bucket, or (S3.4) for a full page with none
+    /// the first one's behind it ([`bucket_ahead`]). `ctx` is the source context a commit handed over; `None` under a
+    /// grant, where a derived output cannot be published (see `publish_output`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one call site; the page's source context, scope, bucket and position"
+    )]
     async fn drain_page<M: MetadataAuthority>(
         &self,
         md: &M,
+        ctx: Option<&RequestContext>,
         scope: &MetadataScope,
         bucket: Option<BucketId>,
         ns: NsKey,
@@ -1010,6 +1316,15 @@ impl CommittedFeed {
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         let page = read_page(&mut t, &ck, partition, self.deliver.package()).await;
+        // S3.4: under a grant a full page with no object.committed event looks ahead in the same read for one; the
+        // bucket is this namespace's own, read from its outbox under the page's FeedDelivery scope
+        let ahead = match &page {
+            Ok(p) if bucket.is_none() && p.first_bucket.is_none() && p.full => {
+                // from the last order the page's read covered (its other classes included)
+                Some(bucket_ahead(&mut t, partition, p.through).await)
+            }
+            _ => None,
+        };
         let _ = t.rollback().await;
         let Page {
             acked,
@@ -1019,12 +1334,22 @@ impl CommittedFeed {
             full,
             first_bucket,
         } = page?;
+        let ahead = ahead.transpose()?;
         if through == acked {
             return Ok(Drained::Done);
         }
-        // S6.25 (F): under a grant a page with no object.committed event names no bucket: left unadvanced (module doc)
-        let Some(bucket) = bucket.or(first_bucket) else {
-            return Ok(Drained::Done);
+        let found = match ahead {
+            Some(Ahead::Bucket(b)) => Some(b),
+            _ => None,
+        };
+        // S6.25 (F): under a grant a page with no object.committed event up to the end of the outbox names no bucket:
+        // left unadvanced (nothing to deliver; module doc); (S3.4) past the lookahead's bound, looked at next pass
+        let Some(bucket) = bucket.or(first_bucket).or(found) else {
+            return Ok(if matches!(ahead, Some(Ahead::Bound)) {
+                Drained::Later
+            } else {
+                Drained::Done
+            });
         };
         // step 2: deliver in commit order, stopping at the first event not delivered; the orders are gap-free
         // (INV-MD-31), so stopping at `order` consumes everything before it, other classes included
@@ -1033,7 +1358,7 @@ impl CommittedFeed {
         for (i, (order, ev)) in events.iter().enumerate() {
             let Some((plan, ev)) = ev else { continue };
             match self
-                .deliver_job(md, scope, bucket, ns, partition, *order, (*plan, ev))
+                .deliver_job(md, ctx, scope, bucket, ns, partition, *order, (*plan, ev))
                 .await
             {
                 Settled::Delivered => run.delivered = run.delivered.saturating_add(1),
@@ -1104,12 +1429,11 @@ impl CommittedFeed {
             if acked != from {
                 return Err(internal("the cursor moved while its events were delivered"));
             }
-            let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(1_000_000);
+            let now_ns = self.stamp.unix_ns()?;
             t.put_if_revision(
                 ck,
                 &OutboxConsumer {
+                    bytes_acked: None,
                     consumer_id: CONSUMER.into(),
                     mandatory: false,
                     class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
@@ -1158,6 +1482,51 @@ enum Drained {
     Done,
     /// An event was not delivered; the partition is queued again.
     Stopped,
+    /// (S3.4) Under a grant, a full page with no `object.committed` event within [`LOOKAHEAD_PAGES`] further pages: the
+    /// partition is queued again for the next pass (never re-read in this one).
+    Later,
+}
+
+/// (S3.4) What [`bucket_ahead`] found behind a full page with no `object.committed` event.
+enum Ahead {
+    /// The first decodable `object.committed` event's bucket.
+    Bucket(BucketId),
+    /// None: the outbox ends first.
+    End,
+    /// None within [`LOOKAHEAD_PAGES`] pages, and more events beyond.
+    Bound,
+}
+
+/// (S3.4) The bucket of the first decodable `object.committed` event of `partition` after `after`, read in `t` (the
+/// page's own read) at most [`LOOKAHEAD_PAGES`] pages ahead.
+async fn bucket_ahead<T: GuardedTxn + Send>(
+    t: &mut T,
+    partition: u16,
+    mut after: u64,
+) -> Result<Ahead, NvStxError> {
+    for _ in 0..LOOKAHEAD_PAGES {
+        // SEAM-03 INV-MD-31: the same class-filtered read as the page's own; the other classes are passed unseen
+        let rows = t
+            .outbox_class_after(
+                partition,
+                after,
+                MAX_OUTBOX_READ,
+                EventClass::ObjectCommitted,
+            )
+            .await?;
+        if let Some(c) = rows
+            .events
+            .iter()
+            .find_map(|(_, ev)| Committed::decode(&ev.data))
+        {
+            return Ok(Ahead::Bucket(c.bucket));
+        }
+        if !rows.more {
+            return Ok(Ahead::End);
+        }
+        after = rows.through;
+    }
+    Ok(Ahead::Bound)
 }
 
 /// One page read in step 1: the cursor, each `object.committed` event's commit order with its bucket's binding plan
@@ -1186,15 +1555,17 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed
-    let rows = t
-        .outbox_class_after(
-            partition,
-            acked,
-            MAX_OUTBOX_READ,
-            EventClass::ObjectCommitted,
-        )
-        .await?;
+    // SEAM-03 INV-MD-31: the broker answers only object.committed and how far it read; the other classes are passed.
+    // A trimmed prefix resets to the first retained event (§3.12 retention).
+    let rows = super::reclaim::outbox_class_after_or_reset(
+        t,
+        &ck.consumer_id,
+        partition,
+        acked,
+        MAX_OUTBOX_READ,
+        EventClass::ObjectCommitted,
+    )
+    .await?;
     let (through, full) = (rows.through, rows.more);
     let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
     let mut plans: HashMap<[u8; 16], Plan> = HashMap::new();
@@ -1203,6 +1574,13 @@ async fn read_page<T: GuardedTxn + Send>(
     let mut first_bucket = None;
     for (k, ev) in rows.events {
         times.push(ev.time_ns);
+        // WP-D2-05 slice 1 (SEAM-16 INV-EXT-35): an extension's own output never re-triggers the hook. Only a derived
+        // publication writes the v2 origin byte (nothing a client sends reaches it), so a client's object under the
+        // generated prefix is still delivered
+        if Committed::is_derived(&ev.data) {
+            events.push((k.commit_order, None));
+            continue;
+        }
         let Some(c) = Committed::decode(&ev.data) else {
             tracing::warn!(
                 partition,
@@ -1262,6 +1640,7 @@ async fn read_page<T: GuardedTxn + Send>(
                     content_type,
                     user_metadata,
                     generation: *c.generation.as_bytes(),
+                    bucket_id: c.bucket,
                 },
             )),
         ));
@@ -1274,6 +1653,11 @@ async fn read_page<T: GuardedTxn + Send>(
         full,
         first_bucket,
     })
+}
+
+/// The registered name of `code`, for a job's outcome; `ERR_INTERNAL` for a code the registry lacks.
+fn code_name(code: nv_stx_errors::ErrorCode) -> &'static str {
+    nv_stx_errors::registry::lookup(code).map_or("ERR_INTERNAL", |c| c.name())
 }
 
 /// The table key of a namespace.
@@ -1341,7 +1725,19 @@ impl Deliver for GateDeliver {
         Some(self.package)
     }
 
+    /// Never drops an output: an observer that answered one through this method is refused (the feed calls
+    /// [`Deliver::deliver_output`]).
     fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
+        match self.deliver_output(ev) {
+            (Delivery::Delivered, _, Some(_)) => (Delivery::Refused, "EXT_CAPABILITY_DENIED"),
+            (d, o, _) => (d, o),
+        }
+    }
+
+    fn deliver_output(
+        &self,
+        ev: &CommittedEvent,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
         use nv_stx_extension_api::errors::ExtError;
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata
@@ -1359,13 +1755,16 @@ impl Deliver for GateDeliver {
             .gate
             .committed(ev.operation_id, self.hook, view, Self::DEADLINE)
         {
-            Ok(()) => {
-                tracing::debug!("object.committed feed: acknowledged");
-                (Delivery::Delivered, ACK)
+            Ok(output) => {
+                tracing::debug!(
+                    output = output.is_some(),
+                    "object.committed feed: acknowledged"
+                );
+                (Delivery::Delivered, ACK, output)
             }
             Err(ExtError::HookError) => {
                 tracing::warn!("object.committed feed: the observer answered an error (consumed)");
-                (Delivery::Delivered, OBSERVER_ERROR)
+                (Delivery::Delivered, OBSERVER_ERROR, None)
             }
             Err(
                 e @ (ExtError::HookDenied
@@ -1379,11 +1778,11 @@ impl Deliver for GateDeliver {
                 } else {
                     failure_name(e)
                 };
-                (Delivery::Refused, name)
+                (Delivery::Refused, name, None)
             }
             Err(e) => {
                 tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");
-                (Delivery::Retry, failure_name(e))
+                (Delivery::Retry, failure_name(e), None)
             }
         }
     }

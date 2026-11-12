@@ -1004,6 +1004,68 @@ fn a_segment_whose_every_record_is_dead_is_reclaimed_and_its_bytes_return() {
     assert_eq!(read_all(&st, &sc, &r3[0]), b);
 }
 
+/// The reclaim scan's "not clean" is per pass, never a permanent mark (XO question of 11 Nov 2026, from run 15c's
+/// "a scanned segment is not clean; it is never reclaimed" warnings on main). A segment scanned while a group-commit
+/// write is still landing (record 2's bytes not yet on disk, record 3's already written past them) is reported not
+/// clean on that pass and lists only the records before the gap; once the write lands, the next scan reports it clean
+/// with every record, and the dead set naming them all unlinks it (no persistent state: `scan_blocking` re-reads
+/// every segment on every call, and the reclaimer rescans on every tick).
+#[test]
+fn a_segment_scanned_mid_write_is_clean_on_a_later_scan_and_is_then_reclaimed() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let rc = scope(&OWNER, StoreOps::RECLAIM);
+    let rd = scope(&OWNER, StoreOps::READ);
+    let tlvs = [profile_context()];
+    let (a, b, c) = (pattern(51, 5_000), pattern(52, 9_000), pattern(53, 7_000));
+    let w = [
+        record(1, OWNER.security_domain_id, &a, &tlvs),
+        record(2, OWNER.security_domain_id, &b, &tlvs),
+        record(3, OWNER.security_domain_id, &c, &tlvs),
+    ];
+    let receipts = block_on(st.write_records(&sc, batch(&w))).unwrap();
+    assert_eq!(segments(&pool), 1);
+    let seg = SegmentRef::of(&receipts[0]);
+    let (r2, r3) = (&receipts[1], &receipts[2]);
+    assert_eq!(r2.locator.segment_id, r3.locator.segment_id);
+    assert!(r2.locator.offset < r3.locator.offset);
+
+    // record 2 still in flight: its span is zeros on disk while record 3 lies beyond it
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r2.locator.segment_id));
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let span = usize::try_from(r3.locator.offset - r2.locator.offset).unwrap();
+    let mut landed = vec![0u8; span];
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.read_exact(&mut landed).unwrap();
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.write_all(&vec![0u8; span]).unwrap();
+    let mid = block_on(st.scan_segments(&rd)).unwrap();
+    assert_eq!(mid.len(), 1);
+    assert!(
+        !mid[0].clean,
+        "a write still landing leaves this pass not clean"
+    );
+    let ids: Vec<RecordId> = mid[0].records.iter().map(|r| r.record_id).collect();
+    assert_eq!(ids, vec![rid(1)]);
+
+    // the write lands: the next pass is clean with every record, and the segment is reclaimed
+    f.seek(SeekFrom::Start(r2.locator.offset)).unwrap();
+    f.write_all(&landed).unwrap();
+    drop(f);
+    let later = block_on(st.scan_segments(&rd)).unwrap();
+    assert_eq!(later.len(), 1);
+    assert!(later[0].clean, "the same segment is clean on the next scan");
+    let ids: Vec<RecordId> = later[0].records.iter().map(|r| r.record_id).collect();
+    assert_eq!(ids, vec![rid(1), rid(2), rid(3)]);
+    block_on(st.reclaim_dead_segment(&rc, seg, &[rid(1), rid(2), rid(3)])).unwrap();
+    assert_eq!(segments(&pool), 0);
+}
+
 /// WP-D0-13 task 6, the lane race: a record appended to the segment after the caller's scan (the lane was still
 /// writing it) is seen by the store's re-read, after it ended the lane, so the segment is kept and that record still
 /// reads back; the ended lane takes no further record, and the next write goes to a fresh segment and succeeds.
@@ -1416,6 +1478,8 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             carrier_is_object: false,
             // a v1 value (no audit fields): still listed after E3
             audit: None,
+            part: None,
+            complete: None,
         };
         let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
         let commit = block_on(st.write_records(
@@ -1481,5 +1545,624 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
         flip_payload(&pool, r, in_payload);
         let after = store(&pool).scan_object_meta_blocking(&sc).unwrap();
         assert_eq!(after, vec![(meta, rebuilt(&commit[0]))]);
+    }
+}
+
+/// Segment recycling (XO format approval, 10 Nov 2026; plan segment-recycling with nv-stx7 C1-C4 and nv-stx R1-R2): a
+/// dead segment's file goes to its allocation's free list and the next segment of the same allocation and security
+/// domain takes it, with the RECYCLED bit and every record bound to the new segment ID. The filesystem and the format
+/// crate's decoders are the oracles; nothing here reads through the code under test to judge it.
+mod recycling {
+    use super::*;
+    use nv_stx_cp_014_xfs_store::recycle::free_dir;
+    use nv_stx_format::crc32c::crc32c;
+    use nv_stx_format::record::{
+        RecordHeaderV1, TLV_CRITICAL, TLV_SEGMENT_BINDING, block_crcs, encode_record_prefix,
+        encode_trailer, n_blocks, span_len,
+    };
+    use nv_stx_format::segment::{SEG_REQ_RECYCLED, SegmentHeaderV1, decode_segment_header};
+
+    const D2: [u8; 16] = [0xD2; 16];
+
+    fn recycling(pool: &Pool) -> XfsStore {
+        store(pool).with_segment_recycling(true)
+    }
+
+    /// The segment header on disk, decoded by the format crate.
+    fn header_of(pool: &Pool, seg: &[u8; 16]) -> SegmentHeaderV1 {
+        let b = std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, seg))).unwrap();
+        decode_segment_header(&b[..4096], DecodeOptions::default()).unwrap()
+    }
+
+    fn seg_len(pool: &Pool, seg: &[u8; 16]) -> u64 {
+        std::fs::metadata(pool.file(&segment_path(&OWNER.allocation_id, seg)))
+            .unwrap()
+            .len()
+    }
+
+    /// The `.seg` files of `domain`'s free list, from the filesystem.
+    fn free_files(pool: &Pool, domain: &[u8; 16]) -> Vec<std::path::PathBuf> {
+        let Ok(d) = std::fs::read_dir(pool.file(&free_dir(&OWNER.allocation_id, domain))) else {
+            return Vec::new();
+        };
+        d.map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+            .collect()
+    }
+
+    fn write(
+        st: &XfsStore,
+        id: u64,
+        domain: [u8; 16],
+        payload: &[u8],
+        tlvs: &[Tlv],
+    ) -> nv_stx_encoded_store::receipt::DurabilityReceipt {
+        let sc = scope(&OWNER, rw());
+        block_on(st.write_records(&sc, batch(&[record(id, domain, payload, tlvs)])))
+            .unwrap()
+            .remove(0)
+    }
+
+    /// Reclaims `seg` with `dead` as its dead set, under a RECLAIM scope.
+    fn reclaim(st: &XfsStore, seg: SegmentRef, dead: &[u64]) -> Result<(), NvStxError> {
+        let rc = scope(&OWNER, StoreOps::RECLAIM);
+        let dead: Vec<RecordId> = dead.iter().map(|i| rid(*i)).collect();
+        block_on(st.reclaim_dead_segment(&rc, seg, &dead))
+    }
+
+    fn read_err(
+        st: &XfsStore,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+        locator: nv_stx_format::locator::RecordLocatorV1,
+    ) -> ErrorCode {
+        let mut buf = vec![0u8; r.stored_length as usize];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator,
+            range: None,
+        };
+        let e = block_on(st.read_record(&scope(&OWNER, rw()), req, &mut buf)).unwrap_err();
+        assert!(buf.iter().all(|b| *b == 0), "no payload byte released");
+        code(&e)
+    }
+
+    /// Option (A): a one-sync carrier's OBJECT_META naming `key`.
+    #[cfg(feature = "object-meta")]
+    fn carrier(key: &[u8]) -> Tlv {
+        let meta = nv_stx_format::object_meta::ObjectMetaV1 {
+            bucket: [0x11; 16],
+            generation: [0x12; 16],
+            commit_id: [0x13; 16],
+            manifest_id: [0x14; 16],
+            policy_generation: 3,
+            placement_generation: 1,
+            committed_at_ns: 1_794_000_000_000_000_000,
+            logical_length: 1,
+            sha256: [0x15; 32],
+            etag: b"\"etag\"".to_vec(),
+            key: key.to_vec(),
+            content_type: b"text/plain".to_vec(),
+            principal: vec![0x16; 59],
+            user_metadata: Vec::new(),
+            tags: Vec::new(),
+            records: Vec::new(),
+            carrier_is_object: true,
+            audit: None,
+            part: None,
+            complete: None,
+        };
+        object_meta_tlv(meta.encode().unwrap())
+    }
+
+    /// The record TLVs: PROFILE_CONTEXT, plus (one-sync builds) an OBJECT_META carrier naming `key`.
+    fn tlvs(key: &[u8]) -> Vec<Tlv> {
+        #[allow(unused_mut)]
+        let mut v = vec![profile_context()];
+        #[cfg(feature = "object-meta")]
+        v.push(carrier(key));
+        #[cfg(not(feature = "object-meta"))]
+        let _ = key;
+        v
+    }
+
+    /// The keys the start's crash replay would publish (one-sync builds), from the blocks alone.
+    #[cfg(feature = "object-meta")]
+    fn replayed(pool: &Pool) -> Vec<Vec<u8>> {
+        let scan = store(pool)
+            .scan_object_meta_bounded(&scope(&OWNER, StoreOps::READ))
+            .unwrap();
+        assert!(scan.damaged.is_empty() && scan.quarantined.is_empty());
+        assert!(scan.tail_unverified.is_empty());
+        scan.metas.into_iter().map(|(m, _)| m.key).collect()
+    }
+
+    /// ALLOW + INV-PF-18 DENY. Three 64 KiB records, all dead, reclaimed: the file moves to the free list (not
+    /// unlinked). One short record later takes it as a new segment with the RECYCLED bit, a fresh ID and generation,
+    /// the old length kept (no zero pass over it).
+    /// - ALLOW: the new record reads back byte for byte; its prefix on disk carries SEGMENT_BINDING = the new ID.
+    /// - DENY: every old receipt's read is refused with no payload byte (its segment ID names no file); an old
+    ///   locator re-aimed at the recycled file (new ID and generation, the old offset and prefix CRC, where the old
+    ///   prefix still lies) is refused too.
+    /// - The scan lists only the new record, clean; crash replay (one-sync builds) publishes only the new carrier,
+    ///   none of the old life's.
+    #[test]
+    fn a_recycled_segment_reads_back_only_its_new_life() {
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let sc = scope(&OWNER, rw());
+        let d = OWNER.security_domain_id;
+        let olds: Vec<Vec<u8>> = (0..3).map(|i| pattern(60 + i, 65_536)).collect();
+        let old: Vec<_> = olds
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                write(
+                    &st,
+                    i as u64 + 1,
+                    d,
+                    p,
+                    &tlvs(format!("old-{i}").as_bytes()),
+                )
+            })
+            .collect();
+        let a = SegmentRef::of(&old[0]);
+        assert!(old.iter().all(|r| SegmentRef::of(r) == a));
+        let old_len = seg_len(&pool, &a.segment_id);
+        reclaim(&st, a, &[1, 2, 3]).unwrap();
+        assert_eq!(segments(&pool), 0, "the dead segment left s/");
+        assert_eq!(free_files(&pool, &d).len(), 1, "and is on the free list");
+
+        let new_payload = pattern(70, 9_000);
+        let n = write(&st, 4, d, &new_payload, &tlvs(b"new"));
+        let b = SegmentRef::of(&n);
+        assert_ne!(b.segment_id, a.segment_id);
+        assert!(b.segment_generation > a.segment_generation);
+        assert!(free_files(&pool, &d).is_empty(), "the free file was taken");
+        let hb = header_of(&pool, &b.segment_id);
+        assert_eq!(hb.required_features, SEG_REQ_RECYCLED);
+        assert!(
+            seg_len(&pool, &b.segment_id) >= old_len,
+            "the old extents are kept"
+        );
+        // ALLOW
+        assert_eq!(read_all(&st, &sc, &n), new_payload);
+        let prefix = {
+            let f = std::fs::read(pool.file(&segment_path(&OWNER.allocation_id, &b.segment_id)))
+                .unwrap();
+            decode_record_prefix(
+                &f[n.locator.offset as usize..],
+                &RawCodes,
+                DecodeOptions::default(),
+            )
+            .unwrap()
+        };
+        let binding: Vec<&Tlv> = prefix
+            .header
+            .tlvs
+            .iter()
+            .filter(|t| t.typ == TLV_SEGMENT_BINDING)
+            .collect();
+        assert_eq!(binding.len(), 1);
+        assert_eq!(binding[0].value, b.segment_id.to_vec());
+        assert_eq!(binding[0].flags, TLV_CRITICAL);
+        // DENY: the old receipts
+        for r in &old {
+            assert_eq!(read_err(&st, r, r.locator), pf::PF_OWNERSHIP_MISMATCH);
+        }
+        // DENY: an old locator re-aimed at the recycled file, over the old record's intact prefix
+        let r = &old[1];
+        assert!(r.locator.offset > n.locator.offset + u64::from(n.locator.span_len));
+        let aimed = nv_stx_format::locator::RecordLocatorV1 {
+            segment_id: b.segment_id,
+            segment_generation: b.segment_generation,
+            ..r.locator
+        };
+        assert_eq!(read_err(&st, r, aimed), pf::PF_OWNERSHIP_MISMATCH);
+        // the scan lists only the new life, clean
+        let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].segment, b);
+        assert!(scanned[0].clean);
+        let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+        assert_eq!(ids, vec![rid(4)]);
+        #[cfg(feature = "object-meta")]
+        assert_eq!(replayed(&pool), vec![b"new".to_vec()]);
+    }
+
+    /// nv-stx7 C2, byte-exact. The old life's payload holds a well-formed record (magic, the predicted next segment
+    /// generation, this allocation's tenant, namespace, domain and allocation IDs, a valid prefix CRC, payload and
+    /// trailer; on one-sync builds an OBJECT_META carrier) placed exactly where the new life's chain ends. Case (a):
+    /// no SEGMENT_BINDING. Case (b): a binding of another segment ID. Without the binding rule the forgery would be
+    /// owned (checked against a plain header of the same generation). After the recycle the scan, the reads and crash
+    /// replay list nothing from it, and nothing of it is published.
+    #[test]
+    fn a_forged_record_in_an_old_payload_never_parses_as_the_new_life() {
+        for wrong_binding in [false, true] {
+            let pool = pool_with(AllocationState::Active);
+            let st = recycling(&pool);
+            let d = OWNER.security_domain_id;
+            // the prefix the store writes for the old record (its length fixes where the payload starts)
+            let old_payload_len = 65_536usize;
+            let like = |generation: u64, len: usize, tlvs: Vec<Tlv>| RecordHeaderV1 {
+                segment_generation: generation,
+                stored_length: len as u64,
+                check_block_size: CHECK_BLOCK,
+                record_sequence: 1,
+                tlvs,
+                ..record_header(&OWNER, test_id(0xF0, 1), len as u64)
+            };
+            let old_prefix_len = encode_record_prefix(
+                &like(1, old_payload_len, tlvs(b"old")),
+                &block_crcs(&vec![0; old_payload_len], CHECK_BLOCK).unwrap(),
+                &RawCodes,
+            )
+            .unwrap()
+            .0
+            .len();
+            // the forgery: the next generation (2), every ID right, CRCs right
+            let fp = pattern(9, 1_000);
+            let mut ftlvs = tlvs(b"forged");
+            if wrong_binding {
+                ftlvs.push(Tlv {
+                    typ: TLV_SEGMENT_BINDING,
+                    flags: TLV_CRITICAL,
+                    value: test_id(0x5B, 99).to_vec(),
+                });
+            }
+            let fh = like(2, fp.len(), ftlvs);
+            let crcs = block_crcs(&fp, CHECK_BLOCK).unwrap();
+            let (fprefix, fcrc) = encode_record_prefix(&fh, &crcs, &RawCodes).unwrap();
+            let fspan = span_len(fprefix.len() as u64, fp.len() as u64, ALIGN).unwrap() as usize;
+            let trailer = encode_trailer(
+                &fh,
+                fcrc,
+                crc32c(&fp),
+                n_blocks(fp.len() as u64, CHECK_BLOCK).unwrap(),
+            );
+            let mut forged = fprefix.clone();
+            forged.extend_from_slice(&fp);
+            forged.resize(fspan - trailer.len(), 0);
+            forged.extend_from_slice(&trailer);
+            // non-vacuous: the forgery decodes, and a plain segment of generation 2 would own case (a)
+            let fd = decode_record_prefix(&forged, &RawCodes, DecodeOptions::default()).unwrap();
+            // the new life: one record of span 4096 at 4096, so its chain ends at 8192
+            let at = 8192 - 4096 - old_prefix_len;
+            let mut old_payload = pattern(8, old_payload_len);
+            old_payload[at..at + forged.len()].copy_from_slice(&forged);
+            let o = write(&st, 1, d, &old_payload, &tlvs(b"old"));
+            assert_eq!(
+                prefix_len_on_disk(&pool, &o) as usize,
+                old_prefix_len,
+                "harness"
+            );
+            reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+            let n = write(&st, 2, d, &pattern(10, 100), &tlvs(b"new"));
+            assert_eq!(
+                (n.locator.offset, n.locator.span_len),
+                (4096, 4096),
+                "harness: the new chain ends at 8192"
+            );
+            let hb = header_of(&pool, &n.locator.segment_id);
+            assert!(hb.is_recycled());
+            assert_eq!(
+                fd.header.segment_generation, hb.segment_generation,
+                "the predicted generation"
+            );
+            let plain = SegmentHeaderV1 {
+                required_features: 0,
+                ..hb.clone()
+            };
+            assert_eq!(plain.owns_record(&fd.header), !wrong_binding);
+            assert!(!hb.owns_record(&fd.header));
+            // the forgery's bytes are on disk at 8192, whole
+            let f = std::fs::read(
+                pool.file(&segment_path(&OWNER.allocation_id, &n.locator.segment_id)),
+            )
+            .unwrap();
+            assert_eq!(&f[8192..8192 + forged.len()], &forged[..]);
+            // DENY: the scan lists only the new record; a read aimed at the forgery is refused
+            let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+            let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+            assert_eq!(ids, vec![rid(2)], "wrong binding: {wrong_binding}");
+            assert!(scanned[0].clean);
+            let aimed = nv_stx_format::locator::RecordLocatorV1 {
+                offset: 8192,
+                span_len: fspan as u32,
+                prefix_crc: fcrc,
+                ..n.locator
+            };
+            let mut as_forged = n.clone();
+            as_forged.record_id = RecordId::from_bytes(test_id(0xF0, 1)).unwrap();
+            as_forged.stored_length = fp.len() as u64;
+            assert_eq!(read_err(&st, &as_forged, aimed), pf::PF_OWNERSHIP_MISMATCH);
+            #[cfg(feature = "object-meta")]
+            assert_eq!(
+                replayed(&pool),
+                vec![b"new".to_vec()],
+                "nothing forged is published"
+            );
+        }
+    }
+
+    /// nv-stx7 C1 and C3: the take checks the free file's own header, never its path. A free file in the right
+    /// directory whose header names another allocation, another security domain, or another allocation generation
+    /// (a bump) is unlinked, never reused: the next segment is a fresh one (no RECYCLED bit). PRESERVE: an untouched
+    /// free file is taken.
+    #[test]
+    fn a_free_file_whose_header_names_another_scope_is_unlinked_not_reused() {
+        type Edit = fn(&mut SegmentHeaderV1);
+        let cases: [(&str, Edit); 4] = [
+            ("another allocation", |h| h.allocation_id = [0xE1; 16]),
+            ("another domain", |h| h.security_domain_id = D2),
+            ("another allocation generation", |h| {
+                h.allocation_generation = 2
+            }),
+            ("unchanged (PRESERVE)", |_| {}),
+        ];
+        for (why, edit) in cases {
+            let pool = pool_with(AllocationState::Active);
+            let st = recycling(&pool);
+            let d = OWNER.security_domain_id;
+            let o = write(&st, 1, d, &pattern(1, 20_000), &tlvs(b"o"));
+            reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+            let free = free_files(&pool, &d);
+            assert_eq!(free.len(), 1);
+            let mut img = std::fs::read(&free[0]).unwrap();
+            let mut h = decode_segment_header(&img[..4096], DecodeOptions::default()).unwrap();
+            edit(&mut h);
+            img[..4096]
+                .copy_from_slice(&nv_stx_format::segment::encode_segment_header(&h).unwrap());
+            std::fs::write(&free[0], &img).unwrap();
+            let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"n"));
+            let recycled = header_of(&pool, &n.locator.segment_id).is_recycled();
+            assert_eq!(recycled, why.starts_with("unchanged"), "{why}");
+            assert!(free_files(&pool, &d).is_empty(), "{why}: unlinked or taken");
+            assert_eq!(read_all(&st, &scope(&OWNER, rw()), &n), pattern(2, 9_000));
+        }
+    }
+
+    /// Scope DENY (INV-PF-07): a free file of security domain d1 is never chosen for a segment of domain d2, which
+    /// gets a fresh file; the d1 file waits, and the next d1 segment takes it.
+    #[test]
+    fn a_free_file_of_one_security_domain_is_never_taken_for_another() {
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let d1 = OWNER.security_domain_id;
+        let o = write(&st, 1, d1, &pattern(1, 20_000), &tlvs(b"o"));
+        reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+        assert_eq!(free_files(&pool, &d1).len(), 1);
+        let x = write(&st, 2, D2, &pattern(2, 9_000), &tlvs(b"x"));
+        assert!(!header_of(&pool, &x.locator.segment_id).is_recycled());
+        assert_eq!(
+            free_files(&pool, &d1).len(),
+            1,
+            "d1's file not taken for d2"
+        );
+        let y = write(&st, 3, d1, &pattern(3, 9_000), &tlvs(b"y"));
+        assert!(header_of(&pool, &y.locator.segment_id).is_recycled());
+        assert!(free_files(&pool, &d1).is_empty());
+    }
+
+    /// Crash (plan item 5, nv-stx R1). In a recycled file: an acknowledged record, then a record torn at the crash
+    /// (its prefix CRC broken), then the old life's bytes. After a restart (a fresh store over the pool) the log ends
+    /// at the torn record: the acknowledged one is listed and reads back, the scan is clean, and crash replay neither
+    /// fails the start nor reports damage.
+    #[test]
+    fn a_torn_new_record_ends_the_recycled_log_and_keeps_every_acknowledged_one() {
+        let pool = pool_with(AllocationState::Active);
+        let d = OWNER.security_domain_id;
+        let ack = pattern(81, 9_000);
+        let n1 = {
+            let st = recycling(&pool);
+            let olds: Vec<_> = (0..3)
+                .map(|i| write(&st, i + 1, d, &pattern(70 + i, 65_536), &tlvs(b"old")))
+                .collect();
+            reclaim(&st, SegmentRef::of(&olds[0]), &[1, 2, 3]).unwrap();
+            let n1 = write(&st, 4, d, &ack, &tlvs(b"n1"));
+            let n2 = write(&st, 5, d, &pattern(82, 9_000), &tlvs(b"n2"));
+            assert!(header_of(&pool, &n1.locator.segment_id).is_recycled());
+            // the crash tears n2: a byte of its CRC-covered fixed header
+            let path = pool.file(&segment_path(&OWNER.allocation_id, &n2.locator.segment_id));
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let mut b = [0u8; 1];
+            f.seek(SeekFrom::Start(n2.locator.offset + 100)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            b[0] ^= 0x5A;
+            f.seek(SeekFrom::Start(n2.locator.offset + 100)).unwrap();
+            f.write_all(&b).unwrap();
+            n1
+        };
+        let st = recycling(&pool);
+        let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert!(scanned[0].clean);
+        let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+        assert_eq!(ids, vec![rid(4)]);
+        assert_eq!(read_all(&st, &scope(&OWNER, rw()), &n1), ack);
+        #[cfg(feature = "object-meta")]
+        assert_eq!(replayed(&pool), vec![b"n1".to_vec()]);
+    }
+
+    /// nv-stx R2 DENY: a segment holding a record the caller did not find dead (a pin keeps it live) is neither
+    /// unlinked nor freed, and that record still reads back; PRESERVE: once every record is dead it is freed.
+    #[test]
+    fn a_segment_holding_a_live_record_is_neither_unlinked_nor_freed() {
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let d = OWNER.security_domain_id;
+        let live = pattern(91, 9_000);
+        let r1 = write(&st, 1, d, &pattern(90, 9_000), &tlvs(b"a"));
+        let r2 = write(&st, 2, d, &live, &tlvs(b"b"));
+        let seg = SegmentRef::of(&r1);
+        let e = reclaim(&st, seg, &[1]).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&pool), 1);
+        assert!(free_files(&pool, &d).is_empty());
+        assert_eq!(read_all(&st, &scope(&OWNER, rw()), &r2), live);
+        // nv-stx (b): on one-sync builds the live record is an acknowledged one-sync carrier not yet published (the
+        // kernel's LiveLeases hold it, so it is never in the dead set: object-io
+        // `an_orphan_on_a_live_uploads_lease_is_never_reclaimed`); its segment stays in s/ and crash replay still
+        // lists it
+        #[cfg(feature = "object-meta")]
+        assert!(replayed(&pool).contains(&b"b".to_vec()));
+        reclaim(&st, seg, &[1, 2]).unwrap();
+        assert_eq!(free_files(&pool, &d).len(), 1);
+    }
+
+    /// nv-stx (a): a replay floor still listing the recycled file's OLD segment ID skips nothing of the new life. The
+    /// new life has a fresh ID, so crash replay scans it and lists its one-sync carrier; the old ID names no file.
+    #[cfg(feature = "object-meta")]
+    #[test]
+    fn a_floor_listing_the_old_segment_id_still_replays_the_new_life() {
+        use nv_stx_cp_014_xfs_store::replay_floor::write_floor;
+        use nv_stx_format::replay_floor::ReplayFloorV1;
+        let pool = pool_with(AllocationState::Active);
+        std::fs::create_dir_all(pool.file("t")).unwrap();
+        let st = recycling(&pool);
+        let d = OWNER.security_domain_id;
+        let o = write(&st, 1, d, &pattern(1, 20_000), &tlvs(b"old"));
+        let a = SegmentRef::of(&o);
+        reclaim(&st, a, &[1]).unwrap();
+        write_floor(
+            pool.fd(),
+            &ReplayFloorV1 {
+                allocation_id: OWNER.allocation_id,
+                allocation_generation: OWNER.allocation_generation,
+                floor_seq: 1,
+                max_committed_at_ns: 0,
+                segments: vec![a.segment_id],
+            },
+        )
+        .unwrap();
+        let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"new"));
+        assert!(header_of(&pool, &n.locator.segment_id).is_recycled());
+        let scan = store(&pool)
+            .scan_object_meta_bounded(&scope(&OWNER, StoreOps::READ))
+            .unwrap();
+        assert!(
+            scan.floor.loaded().is_some_and(|f| f.lists(&a.segment_id)),
+            "the floor names the old ID"
+        );
+        assert_eq!(scan.skipped, 0);
+        assert!(scan.scanned.contains(&n.locator.segment_id));
+        let keys: Vec<Vec<u8>> = scan.metas.into_iter().map(|(m, _)| m.key).collect();
+        assert_eq!(keys, vec![b"new".to_vec()]);
+    }
+
+    /// XO ruling on #1900 (the review's M1): in a recycled segment, a CRC-valid record BOUND to this segment that this
+    /// build cannot decode (a later writer's critical TLV, as after a rollback) is this life's record, never the end
+    /// of the log. The reclaim scan is not clean, so reclaim frees nothing past it (the segment stays in s/, off the
+    /// free list); crash replay stops with a report at its offset instead of ending silently. The acknowledged record
+    /// before it still reads back.
+    #[test]
+    fn a_bound_record_this_build_cannot_decode_keeps_the_recycled_log_open() {
+        use nv_stx_format::record::TLV_DEDUP_FINGERPRINT;
+        let pool = pool_with(AllocationState::Active);
+        let st = recycling(&pool);
+        let d = OWNER.security_domain_id;
+        let o = write(&st, 1, d, &pattern(1, 65_536), &tlvs(b"old"));
+        reclaim(&st, SegmentRef::of(&o), &[1]).unwrap();
+        let ack = pattern(2, 9_000);
+        let n1 = write(&st, 2, d, &ack, &tlvs(b"n1"));
+        let b = SegmentRef::of(&n1);
+        assert!(header_of(&pool, &b.segment_id).is_recycled());
+        // the later writer's record: bound to B, B's generation, one TLV this build does not know (critical)
+        let fp = pattern(3, 1_000);
+        let marker = vec![0xA5; 8];
+        let mut t = vec![profile_context()];
+        t.push(Tlv {
+            typ: TLV_SEGMENT_BINDING,
+            flags: TLV_CRITICAL,
+            value: b.segment_id.to_vec(),
+        });
+        t.push(Tlv {
+            typ: TLV_DEDUP_FINGERPRINT,
+            flags: 0,
+            value: marker.clone(),
+        });
+        let h = RecordHeaderV1 {
+            segment_generation: b.segment_generation,
+            stored_length: fp.len() as u64,
+            check_block_size: CHECK_BLOCK,
+            record_sequence: 2,
+            tlvs: t,
+            ..record_header(&OWNER, test_id(0xA7, 9), fp.len() as u64)
+        };
+        let (mut prefix, _) =
+            encode_record_prefix(&h, &block_crcs(&fp, CHECK_BLOCK).unwrap(), &RawCodes).unwrap();
+        // rename the known non-critical TLV into an unknown critical one (type 0x00F0), then re-close the prefix CRC
+        let at = prefix
+            .windows(16)
+            .position(|w| w[..2] == TLV_DEDUP_FINGERPRINT.to_le_bytes() && w[8..] == marker[..])
+            .unwrap();
+        prefix[at..at + 2].copy_from_slice(&0x00F0u16.to_le_bytes());
+        prefix[at + 2..at + 4].copy_from_slice(&TLV_CRITICAL.to_le_bytes());
+        prefix[184..188].fill(0);
+        let crc = crc32c(&prefix);
+        prefix[184..188].copy_from_slice(&crc.to_le_bytes());
+        let e = decode_record_prefix(&prefix, &RawCodes, DecodeOptions::default()).unwrap_err();
+        assert_eq!(
+            e.code(),
+            "PF_FORMAT_UNSUPPORTED",
+            "harness: CRC-valid, undecodable here"
+        );
+        let span = span_len(prefix.len() as u64, fp.len() as u64, ALIGN).unwrap() as usize;
+        let trailer = encode_trailer(
+            &h,
+            crc,
+            crc32c(&fp),
+            n_blocks(fp.len() as u64, CHECK_BLOCK).unwrap(),
+        );
+        let mut rec = prefix;
+        rec.extend_from_slice(&fp);
+        rec.resize(span - trailer.len(), 0);
+        rec.extend_from_slice(&trailer);
+        let x = n1.locator.offset + u64::from(n1.locator.span_len);
+        {
+            let path = pool.file(&segment_path(&OWNER.allocation_id, &b.segment_id));
+            let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.seek(SeekFrom::Start(x)).unwrap();
+            f.write_all(&rec).unwrap();
+        }
+        // DENY: not clean, and reclaim of the acknowledged set frees nothing
+        let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert!(
+            !scanned[0].clean,
+            "a bound undecodable record keeps the log open"
+        );
+        let e = reclaim(&st, b, &[2]).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&pool), 1);
+        assert!(free_files(&pool, &d).is_empty());
+        assert_eq!(read_all(&st, &scope(&OWNER, rw()), &n1), ack);
+        // crash replay stops with a report at that record, never silently past it
+        #[cfg(feature = "object-meta")]
+        {
+            let e = store(&pool)
+                .scan_object_meta_bounded(&scope(&OWNER, StoreOps::READ))
+                .unwrap_err();
+            let stop = e.stop.unwrap();
+            assert_eq!((stop.segment_id, stop.offset), (b.segment_id, x));
+        }
+    }
+
+    /// The default store (recycling off) still unlinks a dead segment: the free list is the lifecycle's choice.
+    #[test]
+    fn without_recycling_a_dead_segment_is_unlinked() {
+        let pool = pool_with(AllocationState::Active);
+        let st = store(&pool);
+        let d = OWNER.security_domain_id;
+        let r = write(&st, 1, d, &pattern(1, 9_000), &tlvs(b"a"));
+        reclaim(&st, SegmentRef::of(&r), &[1]).unwrap();
+        assert_eq!(segments(&pool), 0);
+        assert!(free_files(&pool, &d).is_empty());
+        let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"b"));
+        assert!(!header_of(&pool, &n.locator.segment_id).is_recycled());
     }
 }

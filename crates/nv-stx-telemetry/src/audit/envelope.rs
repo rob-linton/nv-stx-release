@@ -302,9 +302,19 @@ const DETAILS: Shape = Shape {
     subs: &[
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::IO_REPLAY_RECORD_QUARANTINED, &LEAF),
+        (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
+        (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
+        (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
+        (kinds::EXT_INSTALLATION_DISABLED, &LEAF),
+        (kinds::EXT_INSTALLATION_ENABLED, &LEAF),
+        (kinds::EXT_PACKAGE_STAGED_REMOVED, &LEAF),
+        (kinds::EXT_INSTALLATION_REMOVED, &LEAF),
+        (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
+        (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
+        (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -392,9 +402,19 @@ fn member_number(d: &Details) -> u32 {
     match d {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::IoReplayRecordQuarantined(_) => kinds::IO_REPLAY_RECORD_QUARANTINED,
+        Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
+        Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
+        Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
+        Details::ExtInstallationDisabled(_) => kinds::EXT_INSTALLATION_DISABLED,
+        Details::ExtInstallationEnabled(_) => kinds::EXT_INSTALLATION_ENABLED,
+        Details::ExtPackageStagedRemoved(_) => kinds::EXT_PACKAGE_STAGED_REMOVED,
+        Details::ExtInstallationRemoved(_) => kinds::EXT_INSTALLATION_REMOVED,
+        Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
+        Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
+        Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -757,7 +777,16 @@ fn error_code_ok(s: &str) -> bool {
 /// The fields every `ext.installation.*` member shares: the hosted instance (1-64 bytes, `[a-z][a-z0-9-]*`), the
 /// 32-byte `ArtifactDigest` and a generation of at least 1. `code` is checked per kind by the caller.
 fn installation_change_ok(c: &proto::ExtInstallationChange) -> Result<(), AuditCodecError> {
-    let i = c.instance.as_bytes();
+    installation_ok(&c.instance, &c.artifact, c.generation)
+}
+
+/// The installation fields of every `ext.installation.*` member: the hosted instance, the artifact and the generation.
+fn installation_ok(
+    instance: &str,
+    artifact: &[u8],
+    generation: u64,
+) -> Result<(), AuditCodecError> {
+    let i = instance.as_bytes();
     ensure(
         i.len() <= 64
             && i.first().is_some_and(u8::is_ascii_lowercase)
@@ -765,8 +794,113 @@ fn installation_change_ok(c: &proto::ExtInstallationChange) -> Result<(), AuditC
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-'),
         "details.instance",
     )?;
-    ensure(c.artifact.len() == 32, "details.artifact")?;
-    ensure(c.generation >= 1, "details.generation")
+    ensure(artifact.len() == 32, "details.artifact")?;
+    ensure(generation >= 1, "details.generation")
+}
+
+/// `ExtInstallationDesired` (S2.2 task 5b): the installation fields, an old revision of at least 1 and a new one
+/// exactly one above it, and the desired state the kind names (`want`).
+fn installation_desired_ok(
+    d: &proto::ExtInstallationDesired,
+    want: proto::ExtDesiredState,
+) -> Result<(), AuditCodecError> {
+    installation_ok(&d.instance, &d.artifact, d.generation)?;
+    ensure(d.old_revision >= 1, "details.old_revision")?;
+    ensure(
+        d.old_revision.checked_add(1) == Some(d.new_revision),
+        "details.new_revision",
+    )?;
+    ensure(
+        proto::ExtDesiredState::try_from(d.desired_state) == Ok(want),
+        "details.desired_state",
+    )
+}
+
+/// `ExtPackageStagedRemoved` (S2.2 task 5c): a 32-byte digest, an origin that is not unspecified, a 16-byte initiator
+/// ID that is not all-zero, the manifest name (`^[a-z0-9-]{1,64}$`) and version (5..=128 characters), and a publisher
+/// key ID that is empty or `^[a-z0-9][a-z0-9._-]{0,63}$`. Any `size_bytes` is valid.
+fn staged_removed_ok(r: &proto::ExtPackageStagedRemoved) -> Result<(), AuditCodecError> {
+    let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
+    ensure(
+        matches!(
+            proto::ExtRemovalOrigin::try_from(r.origin),
+            Ok(proto::ExtRemovalOrigin::Local | proto::ExtRemovalOrigin::ConsoleChannel)
+        ),
+        "details.origin",
+    )?;
+    ensure(
+        r.initiator_id.len() == 16 && r.initiator_id.iter().any(|b| *b != 0),
+        "details.initiator_id",
+    )?;
+    let name = r.package_name.as_bytes();
+    ensure(
+        (1..=64).contains(&name.len()) && name.iter().all(|b| alnum(b) || *b == b'-'),
+        "details.package_name",
+    )?;
+    ensure(
+        (5..=128).contains(&r.package_version.chars().count()),
+        "details.package_version",
+    )?;
+    let key = r.publisher_key_id.as_bytes();
+    ensure(
+        key.is_empty()
+            || (key.len() <= 64
+                && key.first().is_some_and(alnum)
+                && key
+                    .iter()
+                    .all(|b| alnum(b) || matches!(b, b'.' | b'_' | b'-'))),
+        "details.publisher_key_id",
+    )
+}
+
+/// `ExtInstallationRemoved` (S2.2 task 5d-a, nv-stx6's details): a 16-byte installation ID that is not all-zero, a
+/// 32-byte digest, a prior state of the `0x8032` state table (not unspecified) and a teardown mode (drain or cancel).
+/// Nothing else is in the member.
+fn installation_removed_ok(r: &proto::ExtInstallationRemoved) -> Result<(), AuditCodecError> {
+    ensure(id16(&r.installation_id), "details.installation_id")?;
+    ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
+    ensure(
+        matches!(
+            proto::InstallStateCode::try_from(r.prior_state),
+            Ok(proto::InstallStateCode::Activating
+                | proto::InstallStateCode::Active
+                | proto::InstallStateCode::Failed
+                | proto::InstallStateCode::Removed
+                | proto::InstallStateCode::Revoked)
+        ),
+        "details.prior_state",
+    )?;
+    ensure(
+        matches!(
+            proto::ExtTeardownMode::try_from(r.teardown),
+            Ok(proto::ExtTeardownMode::Drain | proto::ExtTeardownMode::Cancel)
+        ),
+        "details.teardown",
+    )
+}
+
+/// `ExtInstallationRevoked` (the revoke writer): a 16-byte installation ID that is not all-zero, a 32-byte digest, a
+/// prior state of `Active` (the only revocable state), a revocation floor of at least 1 and a mode of `Drain` or
+/// `Cancel`. Nothing else.
+fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), AuditCodecError> {
+    ensure(id16(&r.installation_id), "details.installation_id")?;
+    ensure(r.artifact_digest.len() == 32, "details.artifact_digest")?;
+    ensure(
+        matches!(
+            proto::InstallStateCode::try_from(r.prior_state),
+            Ok(proto::InstallStateCode::Active)
+        ),
+        "details.prior_state",
+    )?;
+    ensure(r.revocation_floor >= 1, "details.revocation_floor")?;
+    ensure(
+        matches!(
+            proto::ExtTeardownMode::try_from(r.mode),
+            Ok(proto::ExtTeardownMode::Drain | proto::ExtTeardownMode::Cancel)
+        ),
+        "details.mode",
+    )
 }
 
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
@@ -784,8 +918,34 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
+/// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
+fn upgrade_ok(
+    common: Option<&proto::MgtCommon>,
+    upgrade_id: &[u8],
+    from: &[u8],
+    to: &[u8],
+) -> Result<(), AuditCodecError> {
+    common_ok(common)?;
+    ensure(id16(upgrade_id), "details.upgrade_id")?;
+    ensure(from.len() == 32, "details.from_digest")?;
+    ensure(to.len() == 32, "details.to_digest")
+}
+
 fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     match d {
+        Details::DepUpgradePlanned(m) => upgrade_ok(
+            m.common.as_ref(),
+            &m.upgrade_id,
+            &m.from_digest,
+            &m.to_digest,
+        ),
+        Details::DepUpgradeStarted(m) => upgrade_ok(
+            m.common.as_ref(),
+            &m.upgrade_id,
+            &m.from_digest,
+            &m.to_digest,
+        ),
         Details::MgtClaimRenewed(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;
@@ -964,6 +1124,17 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::LkWriterLockBroken(b) => {
+            ensure(
+                (1..=1024).contains(&b.reason.len())
+                    && b.reason.bytes().all(|c| (0x20..=0x7E).contains(&c)),
+                "details.reason",
+            )?;
+            ensure(
+                b.expected_fencing_counter >= 1,
+                "details.expected_fencing_counter",
+            )
+        }
         Details::ConSourceChanged(c) => {
             ensure(id16(&c.source_id), "details.source_id")?;
             ensure((1..=3).contains(&c.change), "details.change")
@@ -1008,7 +1179,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConJobCreated(c) => {
             ensure(id16(&c.job_id), "details.job_id")?;
-            ensure((1..=2).contains(&c.job_kind), "details.job_kind")?;
+            ensure((1..=5).contains(&c.job_kind), "details.job_kind")?;
             ensure(c.device_count >= 1, "details.device_count")
         }
         Details::ConDevSessionCreated(c) => {
@@ -1023,7 +1194,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         }
         Details::ConDevSessionOperation(c) => {
             ensure(id16(&c.session_id), "details.session_id")?;
-            ensure((1..=7).contains(&c.op), "details.op")?;
+            ensure((1..=9).contains(&c.op), "details.op")?;
             ensure(c.seq.is_none_or(|s| s >= 1), "details.seq")?;
             ensure(opt_len(&c.digest, 32), "details.digest")
         }
@@ -1111,6 +1282,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             ensure(p.version_seq >= 1, "details.version_seq")
         }
+        Details::IoObjectWithdrawn(w) => {
+            ensure(id16(&w.commit_id), "details.commit_id")?;
+            ensure(id16(&w.internal_generation), "details.internal_generation")?;
+            // SEAM-18 INV-TEL-54: `withdrawn_by` is absent iff a blind withdraw-only DELETE (S6.23 D2-3) withdrew it (the
+            // request ID ties the record to that DELETE); present, it is the DELETE's own commit, never the withdrawn
+            // PUT's (the SEAM-18 owner's rule, 10 November 2026)
+            ensure(
+                w.withdrawn_by.is_empty()
+                    || (id16(&w.withdrawn_by) && w.withdrawn_by != w.commit_id),
+                "details.withdrawn_by",
+            )
+        }
         Details::IoReplayRecordQuarantined(q) => {
             ensure(id16(&q.segment_id), "details.segment_id")?;
             ensure(q.reason_code != 0, "details.reason_code")?;
@@ -1124,10 +1307,23 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.commit_id",
             )
         }
+        Details::IoPublicationSuperseded(s) => {
+            ensure(id16(&s.commit_id), "details.commit_id")?;
+            ensure(error_code_ok(&s.refusal_code), "details.refusal_code")
+        }
         Details::ExtInstallationActivating(c) | Details::ExtInstallationActivated(c) => {
             installation_change_ok(c)?;
             ensure(c.code.is_empty(), "details.code")
         }
+        Details::ExtInstallationDisabled(d) => {
+            installation_desired_ok(d, proto::ExtDesiredState::Disabled)
+        }
+        Details::ExtInstallationEnabled(d) => {
+            installation_desired_ok(d, proto::ExtDesiredState::Enabled)
+        }
+        Details::ExtPackageStagedRemoved(r) => staged_removed_ok(r),
+        Details::ExtInstallationRemoved(r) => installation_removed_ok(r),
+        Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")
@@ -1285,8 +1481,77 @@ fn position_ok(p: Option<&proto::audit_ref::Position>) -> Result<(), AuditCodecE
     }
 }
 
+/// `io.publication.superseded` (nv-stx3's rulings D2/D4 of 10 November 2026; SEAM-05 details): a system-only
+/// integrity alarm on S1. Node-scope stream and target, no partition and no resource, outcome denied with the details'
+/// `refusal_code`, storage's own system actor, and nothing of the PUT but its `CommitId` and, when the settler holds
+/// it, its `RequestId` (the general rule: absent or 16 bytes).
+// SEAM-18 INV-TEL-55: no foreign identifier anywhere in the envelope; never a namespace or tenant stream
+fn superseded_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    let node_scope = |s: Option<&TelemetryScope>| {
+        s.is_some_and(|s| {
+            matches!(
+                proto::ScopeKind::try_from(s.kind),
+                Ok(proto::ScopeKind::Node)
+            )
+        })
+    };
+    let stream = ev.stream.as_ref();
+    ensure(
+        node_scope(stream.and_then(|s| s.scope.as_ref())),
+        "stream.scope",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.stream_kind == proto::StreamKind::S1 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        stream.is_some_and(|s| s.partition.is_empty()),
+        "stream.partition",
+    )?;
+    let target = ev.target.as_ref();
+    ensure(
+        node_scope(target.and_then(|t| t.scope.as_ref())),
+        "target.scope",
+    )?;
+    ensure(
+        target.is_some_and(|t| t.resource_kind.is_empty() && t.resource_id.is_empty()),
+        "target.resource",
+    )?;
+    let denied = match ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+        Some(Outcome::Denied(d)) => d,
+        _ => return Err(AuditCodecError::Invalid("outcome")),
+    };
+    ensure(
+        ev.trace_id.is_empty() && ev.operation_id.is_empty() && ev.idempotency_digest.is_empty(),
+        "correlation",
+    )?;
+    ensure(
+        ev.reason.is_empty()
+            && ev.diff.is_none()
+            && ev.revisions.is_none()
+            && ev.effective_permissions.is_none()
+            && ev.extension.is_none(),
+        "io.publication.superseded fields",
+    )?;
+    let superseded = match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::IoPublicationSuperseded(s)) => s,
+        _ => return Err(AuditCodecError::Missing("details")),
+    };
+    ensure(denied.reason == superseded.refusal_code, "outcome.reason")?;
+    ensure(
+        matches!(
+            ev.actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(ActorForm::System(s)) if s.service == "nv-stx-storage"
+        ),
+        "actor",
+    )
+}
+
 /// Rules of one kind on the whole envelope (§3.5 "`rpc.request.rejected` envelope").
 fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
+    if ev.kind_code == kinds::IO_PUBLICATION_SUPERSEDED {
+        return superseded_rules(ev);
+    }
     if ev.kind_code != kinds::RPC_REQUEST_REJECTED {
         return Ok(());
     }

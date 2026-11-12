@@ -315,6 +315,7 @@ fn b1_deny_a_write_waits_out_a_foreign_holder() {
             written: vec![head()],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,
@@ -364,6 +365,7 @@ fn b1_deny_a_forward_pd_clock_jump_cannot_shorten_the_wait() {
             written: vec![head()],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,
@@ -435,6 +437,7 @@ fn cross_node_write_is_never_served_stale(written: Vec<u8>) {
             written: vec![written],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,
@@ -712,6 +715,7 @@ fn pg_deny_a_commit_dropped_before_it_settled_still_marks_its_keys() {
             written: vec![bucket_record(), head()],
             wait: false,
             waited: Vec::new(),
+            unknown: false,
         }),
     );
     drop(pending);
@@ -744,6 +748,114 @@ fn pg_allow_marks_are_kept_only_while_a_populate_is_in_flight() {
     );
     drop(two);
     assert!(a.cache.lock().expect("lock").marks.is_empty());
+}
+
+/// The two ways a local write's outcome becomes unknown, through the commit path's own calls: its commit future dropped
+/// before it settled (`PendingRevoke`'s drop), and a commit that returned TiKV's `UndeterminedError`, settled by
+/// `PendingRevoke::settle_after` with that result (which classifies it, as `TikvTxn::commit` hands it over).
+fn unknown_outcome_write(a: &ReadLeases, dropped: bool, written: Vec<Vec<u8>>) {
+    let pending = PendingRevoke::new(
+        Some(a),
+        Some(Revoke {
+            written,
+            ..Revoke::default()
+        }),
+    );
+    if dropped {
+        drop(pending);
+    } else {
+        settled_with(pending, &Err(undetermined()));
+    }
+}
+
+/// The error of a commit TiKV left undetermined (the client's commit point classification).
+fn undetermined() -> tikv_client::Error {
+    tikv_client::Error::UndeterminedError(Box::new(tikv_client::Error::ColumnFamilyError(
+        "prewrite outcome unknown".into(),
+    )))
+}
+
+/// `pending` settled after its commit returned `outcome`, as `TikvTxn::commit` settles it.
+fn settled_with(pending: PendingRevoke<'_>, outcome: &Result<(), tikv_client::Error>) {
+    rt().block_on(pending.settle_after(outcome, None, WAIT));
+}
+
+#[test]
+fn mlu_deny_a_populate_begun_after_an_unknown_outcome_write_in_the_old_window_caches_nothing() {
+    // DENY (MED-1 of #1716): the write may still land after this process gave it up, so a populate that BEGINS after
+    // the give-up, inside what was the LEASE_TTL window, and reads the old value, never serves it: its entry over the
+    // written key is refused, for the head, a policy stripe and the bucket record alike
+    for dropped in [true, false] {
+        for written in [head(), stripe0(), bucket_record()] {
+            let a = ReadLeases::with_node(A, TTL);
+            unknown_outcome_write(&a, dropped, vec![written]);
+            let later = a.populate_start();
+            assert!(!insert_over_head_stripe_bucket(&a, &later, b"s"));
+            assert_eq!(a.len(), 0);
+            assert_eq!(
+                stat(&a, Stat::RefusedUnknown),
+                1,
+                "refused for the unknown outcome"
+            );
+        }
+    }
+    // the contrast: a commit whose outcome is known (committed, or a definite failure) settled the same way leaves a
+    // later populate cacheable (its own read sees the write, or there is none)
+    for known in [
+        Ok(()),
+        Err(tikv_client::Error::ColumnFamilyError("definite".into())),
+    ] {
+        let a = ReadLeases::with_node(A, TTL);
+        let pending = PendingRevoke::new(
+            Some(&a),
+            Some(Revoke {
+                written: vec![head()],
+                ..Revoke::default()
+            }),
+        );
+        settled_with(pending, &known);
+        let later = a.populate_start();
+        assert!(insert_over_head_stripe_bucket(&a, &later, b"s"));
+        assert_eq!(stat(&a, Stat::RefusedUnknown), 0);
+    }
+}
+
+#[test]
+fn mlu_allow_an_unknown_outcome_write_holds_only_its_own_keys_and_only_for_the_hold() {
+    // PRESERVE: an unknown-outcome write to another object's keys leaves the populate cached; once the hold has
+    // passed, a populate over the written key caches again, and the sticky marks are gone
+    let hold = Duration::from_millis(40);
+    let a = ReadLeases::with_node(A, TTL).with_unknown_hold(hold);
+    unknown_outcome_write(&a, true, vec![key(0x10, b"bucket/other-object")]);
+    let later = a.populate_start();
+    assert!(insert_over_head_stripe_bucket(&a, &later, b"s"));
+    drop(later);
+    unknown_outcome_write(&a, false, vec![head()]);
+    std::thread::sleep(hold + Duration::from_millis(10));
+    let after = a.populate_start();
+    assert!(insert_over_head_stripe_bucket(&a, &after, b"t"));
+    drop(after);
+    assert!(a.cache.lock().expect("lock").sticky.is_empty());
+    assert_eq!(stat(&a, Stat::RefusedUnknown), 0);
+}
+
+#[test]
+fn mlu_deny_sticky_marks_past_the_bound_refuse_every_populate_within_the_hold() {
+    // DENY (never dropped silently): past MARKS_MAX sticky marks, every populate that begins within the hold is
+    // refused, over the written keys and untouched keys alike
+    let a = ReadLeases::with_node(A, TTL);
+    let filler: Vec<Vec<u8>> = (0..=u32::try_from(MARKS_MAX).expect("fits"))
+        .map(|i| key(0x10, &i.to_be_bytes()))
+        .collect();
+    a.evict_attempted(&filler, true);
+    {
+        let c = a.cache.lock().expect("lock");
+        assert!(c.sticky.len() <= MARKS_MAX);
+        assert!(c.sticky_all.is_some());
+    }
+    let later = a.populate_start();
+    assert!(!insert_over_head_stripe_bucket(&a, &later, b"s"));
+    assert_eq!(stat(&a, Stat::RefusedUnknown), 1);
 }
 
 #[test]
@@ -1101,6 +1213,7 @@ fn r2b_deny_a_policy_change_overwrite_or_delete_is_seen_on_the_very_next_get() {
                 written: vec![written.clone()],
                 wait: true,
                 waited: Vec::new(),
+                unknown: false,
             },
             None,
             WAIT,
@@ -1315,6 +1428,7 @@ fn s46_deny_a_tag_write_is_never_answered_from_a_lease() {
             written: vec![t.clone()],
             wait: true,
             waited: Vec::new(),
+            unknown: false,
         },
         None,
         WAIT,
@@ -1324,4 +1438,196 @@ fn s46_deny_a_tag_write_is_never_answered_from_a_lease() {
     let e2 = cached_over(&a2, b"s", 9, &reads(None));
     a2.renewed(std::slice::from_ref(&e2), &[(row, 9)], Instant::now());
     assert!(a2.lookup(&e2).is_none(), "a revoked tag-row token evicts");
+}
+
+/// (b) the PUT's Dispatch view from a read lease (x86 profile, 10 Nov 2026); its exec reads are bed-only (§3.16 (g)).
+#[cfg(feature = "bed-config-source")]
+mod put_view {
+    use super::*;
+    use crate::lb_adapter::exec_reads;
+
+    /// A credential record key (family `0x08`) and its by-ID index row (`0x45`): the records a carried Credential guard
+    /// reads, in the PUT view's own rounds.
+    fn credential() -> Vec<u8> {
+        key(0x08, b"AKID")
+    }
+
+    fn credential_by_id() -> Vec<u8> {
+        key(0x45, &[0x5C; 16])
+    }
+
+    /// A carried guard set (stripe 0 at `stripe0_gen` and one bucket's policy), as the lb's decision binds it.
+    fn carried(stripe0_gen: u64) -> nv_stx_types::PolicyGuardSet {
+        nv_stx_types::PolicyGuardSet::new(vec![
+            (
+                nv_stx_types::PolicyGuardKey::NsPolicy { stripe: 0 },
+                core::num::NonZeroU64::new(stripe0_gen).expect("non-zero"),
+            ),
+            (
+                nv_stx_types::PolicyGuardKey::BucketPolicy {
+                    bucket: nv_stx_types::id::BucketId::from_bytes([0x3B; 16]).expect("bucket"),
+                },
+                core::num::NonZeroU64::new(3).expect("non-zero"),
+            ),
+        ])
+        .expect("a guard set")
+    }
+
+    /// The PUT view's reads: the BucketRecord, NsPolicy stripe 0 and the credential pair.
+    fn view_reads() -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        vec![
+            (bucket_record(), Some(b"bucket-v1".to_vec())),
+            (stripe0(), Some(b"gen-7".to_vec())),
+            (credential_by_id(), Some(b"cred-index".to_vec())),
+            (credential(), Some(b"cred-v1".to_vec())),
+        ]
+    }
+
+    /// The PUT-view entry key of the test bucket under `guards`.
+    fn view_entry(guards: &nv_stx_types::PolicyGuardSet) -> Vec<u8> {
+        entry_key(&bucket_record(), &exec_reads::put_view_shape(guards))
+    }
+
+    /// A live PUT-view entry of `l` for `guards`, as the keeper's populate would insert it under this node's token `tok`.
+    fn cached_view(l: &ReadLeases, guards: &nv_stx_types::PolicyGuardSet, tok: u64) -> Vec<u8> {
+        let e = view_entry(guards);
+        let reads = view_reads();
+        let rows: Vec<(Vec<u8>, u64)> = reads
+            .iter()
+            .map(|(k, _)| (lease_key(k).expect("every PUT-view read is leasable"), tok))
+            .collect();
+        let keys: Vec<Vec<u8>> = rows.iter().map(|(r, _)| r.clone()).collect();
+        let current = l.tokens(&keys);
+        let fresh: Vec<(Vec<u8>, u64)> = rows
+            .iter()
+            .filter(|(r, t)| current.get(r) != Some(t))
+            .cloned()
+            .collect();
+        let epoch = l.cache.lock().expect("lock").epoch;
+        assert!(l.insert(
+            e.clone(),
+            LeasedValues::new(42, reads.into_iter().collect()),
+            rows,
+            &fresh,
+            Instant::now(),
+            epoch
+        ));
+        e
+    }
+
+    /// ALLOW: a second PUT's Dispatch view of the same bucket under the same carried set is answered from the entry with no
+    /// store at all (every view key, the guard records included), counted as a hit; the first PUT's read log is leasable
+    /// and queued once its view was read. Another carried set, or a GET of the bucket's object, never takes the entry.
+    #[test]
+    fn pvl_allow_a_put_view_is_answered_from_its_entry_with_no_store_read() {
+        let a = Arc::new(ReadLeases::with_node(A, TTL));
+        a.want(view_entry(&carried(7)), view_reads(), served());
+        assert_eq!(
+            a.take_pending().len(),
+            1,
+            "the first view's reads are leasable and queued for a populate"
+        );
+        let e = cached_view(&a, &carried(7), 4);
+        let hits = stat(&a, Stat::Hit);
+        let values = a.lookup(&e).expect("a live entry");
+        assert_eq!(stat(&a, Stat::Hit), hits + 1);
+        let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
+            values,
+            Arc::clone(&a),
+            e.clone(),
+        ));
+        rt().block_on(async {
+            let keys: Vec<Vec<u8>> = view_reads().into_iter().map(|(k, _)| k).collect();
+            let got = snap
+                .get_many(keys, 64)
+                .await
+                .expect("every view key is held");
+            assert_eq!(
+                got,
+                view_reads().into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+            );
+        });
+        // DENY: the entry answers only its own bucket and carried set
+        assert!(
+            a.lookup(&view_entry(&carried(8))).is_none(),
+            "another guard set never takes it"
+        );
+        assert_eq!(
+            exec_reads::put_view_shape(&carried(7)).first(),
+            Some(&0xFF),
+            "a PUT-view shape never begins like a GET's (a u32 length)"
+        );
+        assert!(a.lookup(&entry_key(&head(), b"s")).is_none());
+    }
+
+    /// DENY: a write to any record of the entry (a credential revoke or disable, a bucket or policy change) is never
+    /// answered from it once the write returned. By this process: evicted at once. By another node: the writer revokes
+    /// this node's token in its commit and waits it out, so the next PUT's view re-reads TiKV and step 6 refuses the moved
+    /// guard.
+    #[test]
+    fn pvl_deny_a_guard_record_write_is_never_answered_from_the_put_view_entry() {
+        for written in [credential(), credential_by_id(), bucket_record(), stripe0()] {
+            let a = ReadLeases::with_node(A, TTL);
+            let e = cached_view(&a, &carried(7), 5);
+            a.evict_written(std::slice::from_ref(&written));
+            assert!(
+                a.lookup(&e).is_none(),
+                "a local write of a view record evicts the entry at once"
+            );
+        }
+        let row = lease_key(&credential()).expect("leased");
+        let rr = revoke_row(
+            &row,
+            Some(&encode_row(&row, &[live(A, 5)]).expect("row")),
+            Some(B),
+        );
+        assert!(rr.wait, "the writer saw this node's holder: it waits");
+        assert!(
+            !holds(&row, rr.value.as_deref(), A, 5),
+            "no renewal accepts the revoked token"
+        );
+    }
+
+    /// The race (XO condition): a guard-record write commits while a PUT holds the entry. A view taken while the writer is
+    /// still in its wait may answer the pre-revocation decision (the write has not returned, so no client has seen it
+    /// made); once the writer's wait returned, no view is ever answered from the entry, so a PUT whose view comes after
+    /// the revoking write returned is decided on a fresh read and refused on the moved guard. The writer's wait outlasts
+    /// the lease of any entry populated before its commit, and a renewal after the commit finds the token revoked.
+    #[test]
+    fn pvl_race_a_guard_write_during_a_held_view_never_serves_it_after_the_writer_returns() {
+        let a = ReadLeases::with_node(A, TTL);
+        let e = cached_view(&a, &carried(7), 7);
+        let row = lease_key(&credential()).expect("leased");
+        let rr = revoke_row(
+            &row,
+            Some(&encode_row(&row, &[live(A, 7)]).expect("row")),
+            Some(B),
+        );
+        assert!(rr.wait, "the revoke is in the writer's commit; it waits");
+        assert!(
+            a.lookup(&e).is_some(),
+            "during the wait, before the write returned"
+        );
+        let b = ReadLeases::with_node(A, TTL);
+        let e2 = cached_view(&b, &carried(7), 8);
+        b.renewed(std::slice::from_ref(&e2), &[(row, 8)], Instant::now());
+        assert!(
+            b.lookup(&e2).is_none(),
+            "a renewal after the revoke never extends the entry"
+        );
+        rt().block_on(settle(
+            Revoke {
+                written: vec![credential()],
+                wait: true,
+                waited: Vec::new(),
+                unknown: false,
+            },
+            None,
+            WAIT,
+        ));
+        assert!(
+            a.lookup(&e).is_none(),
+            "after the revoking write returned, the PUT view is never answered from the entry"
+        );
+    }
 }

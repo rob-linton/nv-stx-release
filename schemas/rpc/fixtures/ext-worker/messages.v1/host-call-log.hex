@@ -1,0 +1,12 @@
+# HOST_CALL body (WP-D2-02 slice 3): method 0x000B log for invocation DE AD BE EF, args a LogRecord at level 3 (info),
+# message "row 7 accepted", one field rows=7
+# message: HostCall
+# expect: ok
+0A 04 DE AD BE EF        # field 1 invocation_id (4 bytes)
+10 0B                    # field 2 method 0x000B log
+1A 1D                    # field 3 args (LogRecord), length 29
+08 03                    #   field 1 level 3 (info)
+12 0E 72 6F 77 20 37 20 61 63 63 65 70 74 65 64  # field 2 message "row 7 accepted"
+1A 09                    #   field 3 fields map entry, length 9
+0A 04 72 6F 77 73        #     key "rows"
+12 01 37                 #     value "7"

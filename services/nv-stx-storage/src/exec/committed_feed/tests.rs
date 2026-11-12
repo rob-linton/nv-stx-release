@@ -30,6 +30,8 @@ struct Script {
     package: Option<[u8; 32]>,
     /// Run once, inside the next delivery (while the delivery's job is `running`).
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// (WP-D2-05 slice 1) The output each next delivery answers with (none once empty).
+    outputs: Mutex<VecDeque<DerivedOutput>>,
 }
 
 struct Port(Arc<Script>);
@@ -52,6 +54,14 @@ impl Deliver for Port {
     fn package(&self) -> Option<[u8; 32]> {
         self.0.package
     }
+
+    fn deliver_output(
+        &self,
+        ev: &CommittedEvent,
+    ) -> (Delivery, &'static str, Option<DerivedOutput>) {
+        let (d, o) = self.deliver(ev);
+        (d, o, self.0.outputs.lock().unwrap().pop_front())
+    }
 }
 
 const RETRY: (Delivery, &str) = (Delivery::Retry, "EXT_PROVIDER_UNAVAILABLE");
@@ -60,7 +70,11 @@ const TAKEN: (Delivery, &str) = (Delivery::Delivered, ACK);
 fn feed() -> (CommittedFeed, Arc<Script>) {
     let s = Arc::new(Script::default());
     (
-        CommittedFeed::new(Box::new(Port(s.clone())), Arc::default()),
+        CommittedFeed::new(
+            Box::new(Port(s.clone())),
+            Arc::default(),
+            crate::stamp::tests::ANY,
+        ),
         s,
     )
 }
@@ -74,6 +88,7 @@ fn emitted(mem: &Mem, p: u16, order: u64, class: EventClass, data: Vec<u8>) {
         event: id,
     };
     let e = OutboxEvent {
+        bytes_through: None,
         id: id.as_bytes().to_vec(),
         r#type: event_type(class),
         time_ns: 1,
@@ -163,6 +178,7 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
             content_type: Vec::new(),
             user_metadata: Vec::new(),
             generation: [0x31; 16],
+            bucket_id: bucket(),
         }
     );
     // the next pass (no new PUT), once k2's `ext.job` backoff (at most 1.2 s) is due: k2 again, now taken; k1 is
@@ -317,6 +333,7 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_a_refused_one_queu
 /// naming hook `object.committed`, the package's release digest, a null binding generation, mode `async`, the outcome
 /// and the commit as its correlation; a retried event writes a line per attempt, and nothing from the event's key,
 /// bucket or metadata reaches a line. A port that names no package (no provider) writes none.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_writes_none() {
     let mount = std::env::temp_dir().join(format!("nvstx-feed-spans-{}", std::process::id()));
@@ -341,8 +358,12 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     fn now() -> u64 {
         NOW.load(std::sync::atomic::Ordering::SeqCst)
     }
-    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink.clone())
-        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    let f = CommittedFeed::new(
+        Box::new(Port(s.clone())),
+        sink.clone(),
+        crate::stamp::tests::ANY,
+    )
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).retried, 1);
     // the retry, once its `ext.job` backoff (at most 1.2 s) is due
@@ -385,7 +406,11 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     );
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink.clone());
+    let bare = CommittedFeed::new(
+        Box::new(Port(Arc::new(Script::default()))),
+        sink.clone(),
+        crate::stamp::tests::ANY,
+    );
     bare.committed(&c, bucket(), P);
     assert_eq!(block_on(bare.run_once(&mem)).delivered, 1);
     // synced first, so "no new line" is not read before a line could land
@@ -401,6 +426,7 @@ fn hex_str(b: &[u8]) -> String {
 /// WP-D1-07 task 3, interim (CT-EXT-43 functional half, the delivery side): with a bucket list, an unlisted bucket's
 /// event is consumed with no provider call and no span (the empty plan, INV-EXT-38); a listed bucket's is delivered and
 /// recorded as before.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn only_a_listed_bucket_s_events_reach_the_provider() {
     let mount = std::env::temp_dir().join(format!("nvstx-feed-only-{}", std::process::id()));
@@ -429,8 +455,12 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
         });
         let only = GateBuckets::parse(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())
             .unwrap();
-        let f = CommittedFeed::new(Box::new(Port(port.clone())), sink.clone())
-            .with_buckets(Some(Arc::new(only)));
+        let f = CommittedFeed::new(
+            Box::new(Port(port.clone())),
+            sink.clone(),
+            crate::stamp::tests::ANY,
+        )
+        .with_buckets(Some(Arc::new(only)));
         (f, port)
     };
     // unlisted: k1 is consumed, the provider is never called, nothing is written
@@ -514,6 +544,7 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
                 deadline_ms: 0,
             }],
             order: 1,
+            settings: None,
         };
         let mut body = Vec::new();
         b.encode_body(&mut body).unwrap();
@@ -539,9 +570,13 @@ fn the_bucket_s_binding_records_decide_its_events_before_the_list() {
     });
     // the list names another bucket only: without records, this bucket's events would be consumed undelivered
     let only = GateBuckets::parse(&["other-bucket".to_string()]).unwrap();
-    let f = CommittedFeed::new(Box::new(Port(port.clone())), Arc::default())
-        .with_buckets(Some(Arc::new(only)))
-        .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
+    let f = CommittedFeed::new(
+        Box::new(Port(port.clone())),
+        Arc::default(),
+        crate::stamp::tests::ANY,
+    )
+    .with_buckets(Some(Arc::new(only)))
+    .with_jobs(crate::exec::jobs::Jobs::with_holder([0xA1; 16], now));
     // ALLOW: the records win over the list: an active observer on this release receives k1
     observe(DEV, enabled, EffectiveState::Active);
     commit(1, b"k1");
@@ -1130,6 +1165,7 @@ mod jobs {
         t.put(
             &ck,
             &OutboxConsumer {
+                bytes_acked: None,
                 consumer_id: CONSUMER.into(),
                 mandatory: false,
                 class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
@@ -1504,5 +1540,177 @@ mod jobs {
             (0, 0),
             "a failed pass is never caught up"
         );
+    }
+}
+
+/// WP-D2-05 slice 1: the feed's half of a derived output (SEAM-16 §3.15), over a stub sink; the publication itself is
+/// object-io's `publication_tests` and the bed's.
+mod derived_output {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use nv_stx_metadata::authority::JobKey;
+    use nv_stx_metadata::records::job::Job;
+
+    use super::*;
+
+    static NOW: AtomicU64 = AtomicU64::new(90_000_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+
+    /// The sink's double: answers from a script (then a fresh version), and keeps every proposal.
+    #[derive(Default)]
+    struct Sink {
+        answers: Mutex<VecDeque<Result<PublishedVersion, PublishFailure>>>,
+        seen: Mutex<Vec<(NamespaceScope, DerivedOutputProposal)>>,
+    }
+
+    impl PublicationSink for Sink {
+        fn publish_derived<'a>(
+            &'a self,
+            ctx: &'a RequestContext,
+            p: &'a DerivedOutputProposal,
+        ) -> nv_stx_extension_api::publication::PublishFuture<'a> {
+            self.seen.lock().unwrap().push((*ctx.scope(), p.clone()));
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(PublishedVersion {
+                    generation: [0x44; 16],
+                    length: p.output.body.len() as u64,
+                    etag: "\"e\"".into(),
+                    replayed: false,
+                }));
+            Box::pin(async move { answer })
+        }
+    }
+
+    use nv_stx_extension_api::publication::PublishedVersion;
+    use nv_stx_types::scope::NamespaceScope;
+
+    fn output() -> DerivedOutput {
+        DerivedOutput {
+            key: b".nvstx-derived/k1.txt".to_vec(),
+            content_type: b"text/plain".to_vec(),
+            body: b"hello".to_vec(),
+        }
+    }
+
+    fn job_of(mem: &Mem, c: &RequestContext, p: &DerivedOutputProposal) -> Job {
+        let j = nv_stx_types::id::JobId::from_bytes(p.job.job).unwrap();
+        mem.get::<Job>(&scope(c), &JobKey { job: j })
+            .expect("the job row")
+    }
+
+    fn one_event(mem: &Mem) {
+        emitted(
+            mem,
+            P,
+            1,
+            EventClass::ObjectCommitted,
+            committed(b"k1", 0x21, 5).encode().unwrap(),
+        );
+    }
+
+    /// ALLOW: an observer's output is proposed once, for the source version's bucket and key, under the job's own
+    /// lease (its job ID and fence) and the source's namespace; once it is published the job succeeds and the cursor
+    /// moves on.
+    #[test]
+    fn an_output_is_published_under_the_jobs_lease_and_its_job_succeeds() {
+        let (mem, c) = (Mem::default(), ctx());
+        one_event(&mem);
+        let sink = Arc::new(Sink::default());
+        let (f, s) = feed();
+        let f = f
+            .with_jobs(Jobs::with_holder([0xA1; 16], now))
+            .with_sink(sink.clone());
+        s.outputs.lock().unwrap().push_back(output());
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!((run.delivered, run.retried, run.recorded), (1, 0, 0));
+        let seen = sink.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        let (ns, p) = &seen[0];
+        assert_eq!(*ns, *c.scope());
+        assert_eq!(
+            (p.bucket, p.source_key.as_slice(), &p.output),
+            (bucket(), &b"k1"[..], &output())
+        );
+        let j = job_of(&mem, &c, p);
+        assert_eq!(j.fence, p.job.fence);
+        assert_eq!(j.job_state(), Some(JobState::Succeeded));
+        assert_eq!(acked(&mem, &c), 1);
+    }
+
+    /// DENY: an output the sink refuses (here the grant: `EXT_CAPABILITY_DENIED`) dead-letters its job with that code,
+    /// never `Done`; with no sink at all every output is refused the same way.
+    #[test]
+    fn deny_a_refused_output_dead_letters_its_job() {
+        for with_sink in [true, false] {
+            let (mem, c) = (Mem::default(), ctx());
+            one_event(&mem);
+            let sink = Arc::new(Sink::default());
+            sink.answers
+                .lock()
+                .unwrap()
+                .push_back(Err(PublishFailure::Refused(
+                    nv_stx_errors::ext::EXT_CAPABILITY_DENIED,
+                )));
+            let (f, s) = feed();
+            let mut f = f.with_jobs(Jobs::with_holder([0xA1; 16], now));
+            if with_sink {
+                f = f.with_sink(sink.clone());
+            }
+            s.outputs.lock().unwrap().push_back(output());
+            f.committed(&c, bucket(), P);
+            let run = block_on(f.run_once(&mem));
+            assert_eq!(
+                (run.delivered, run.recorded),
+                (0, 1),
+                "with a sink: {with_sink}"
+            );
+            let ids = f.jobs.as_ref().unwrap().enqueued.lock().unwrap().clone();
+            assert_eq!(ids.len(), 1);
+            let j = mem
+                .get::<Job>(&scope(&c), &JobKey { job: ids[0] })
+                .expect("the job row");
+            assert_eq!(j.job_state(), Some(JobState::DeadLetter));
+            assert_eq!(j.outcome, "EXT_CAPABILITY_DENIED");
+        }
+    }
+
+    /// SEAM-16 INV-EXT-35, the origin marker. DENY: an event a derived publication wrote (payload v2) is never
+    /// dispatched, so an output cannot re-trigger the hook. ALLOW: a client's own object under the generated prefix is
+    /// an ordinary v1 event and is delivered (the marker is the payload's, never the key's).
+    #[test]
+    fn a_derived_event_is_never_dispatched_and_a_clients_object_under_the_prefix_is() {
+        let (mem, c) = (Mem::default(), ctx());
+        emitted(
+            &mem,
+            P,
+            1,
+            EventClass::ObjectCommitted,
+            committed(b".nvstx-derived/x.txt", 0x21, 5)
+                .encode_derived()
+                .unwrap(),
+        );
+        emitted(
+            &mem,
+            P,
+            2,
+            EventClass::ObjectCommitted,
+            committed(b".nvstx-derived/y.txt", 0x22, 5)
+                .encode()
+                .unwrap(),
+        );
+        let (f, s) = feed();
+        let f = f.with_jobs(Jobs::with_holder([0xA1; 16], now));
+        f.committed(&c, bucket(), P);
+        let run = block_on(f.run_once(&mem));
+        assert_eq!(run.delivered, 1);
+        assert_eq!(keys(&s), vec![b".nvstx-derived/y.txt".to_vec()]);
+        assert_eq!(acked(&mem, &c), 2);
     }
 }

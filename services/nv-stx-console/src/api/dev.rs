@@ -43,7 +43,9 @@
 //!   on fsp01), durable before the 201 and with no outcome. Nothing runs here: the runner (`nv-stx-scenarios`) is a
 //!   later slice, and no route sets an outcome. Cancel turns `requested` or `running` into `cancelled` (a repeat
 //!   answers the same record); a finished run is `ERR_OPERATION_NOT_CANCELLABLE`. Needs the session's `runs`
-//!   operation.
+//!   operation. A submit and a state-changing cancel each write their `con.dev_session.operation` record (audit codes
+//!   71 and 72, op 8 and 9) in the run's batch, as a build's create and cancel do; a refusal or a repeat cancel writes
+//!   nothing.
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds`, recording an artifact needs
 //! `artifacts` and submitting a run needs `runs` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write
@@ -66,14 +68,24 @@
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
 //!   further. A lost channel alone invalidates nothing. No queued `dev.*` work or debug grant exists yet to discard.
 //!
+//! - `POST /dev/v1/sessions/{ds}/stop` ([`stop`], WP-D1-04 task 2): the creator ends the session and its open builds
+//!   in one batch.
+//! - Planned rows ([`planned`]; nv-stx3's rulings of 10 November 2026, INV-MGT-34, and (a) on #1798): every operation
+//!   `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` ([`planned_rows`] reads the list from
+//!   the document; the `debug-sessions` family is retired, not planned) answers `ERR_FEATURE_PLANNED` (501
+//!   `unsupported_feature`), after the router's session, action and owner checks: no session is the 401, a role
+//!   without console.admin the 403, another creator's or an unknown session the concealed 404, and an unknown path
+//!   stays the concealed 404.
+//!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): no `stop`/`reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! 404. Interim (PR body): no `reset`/`reseed` yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
-//! 9 November 2026).
+//! 9 November 2026), and run submits and cancels (the same kind, audit codes 71 and 72; nv-stx3's ruling, 10 November
+//! 2026).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err};
@@ -174,10 +186,13 @@ struct SessionView {
     expires_at: Option<Rfc3339Millis>,
 }
 
+/// One card's pinned epoch. `development_epoch` is a generation, so it travels as its canonical decimal string (SEAM-17
+/// §3.4, nv-stx3's ruling of 10 November 2026), the form `nv_stx_mgmt_api::config::EpochText` renders; the stored
+/// record keeps the number.
 #[derive(Debug, Serialize)]
 struct EpochPin {
     node_id: String,
-    development_epoch: u64,
+    development_epoch: String,
 }
 
 fn view(x: &DevSession) -> SessionView {
@@ -189,7 +204,7 @@ fn view(x: &DevSession) -> SessionView {
             .iter()
             .map(|(n, e)| EpochPin {
                 node_id: n.clone(),
-                development_epoch: *e,
+                development_epoch: e.to_string(),
             })
             .collect(),
         workspace: x.workspace.clone(),
@@ -255,10 +270,61 @@ const OP_BUILD_CANCEL: (u32, u32) = (audit::ACTION_DEV_BUILDS_CANCEL, 4);
 const OP_ARTIFACT: (u32, u32) = (audit::ACTION_DEV_ARTIFACTS_CREATE, 5);
 const OP_BUNDLE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CREATE, 6);
 const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE, 7);
+const OP_RUN: (u32, u32) = (audit::ACTION_DEV_RUNS_CREATE, 8);
+const OP_RUN_CANCEL: (u32, u32) = (audit::ACTION_DEV_RUNS_CANCEL, 9);
 
 /// `/dev/v1` exists only on a `pdk` console.
 fn pdk(console: &Console) -> bool {
     console.store.identity().role == ROLE_PDK
+}
+
+/// The `/dev/v1` schema document (SEAM-17 §3.18.5, §3.26). Its `x-nv-stx-stage` markers are the planned rows, so the
+/// code's list and the document cannot drift (nv-stx3's ruling (a) on #1798, 10 November 2026).
+const DEV_V1_DOC: &str = include_str!("../../../../schemas/openapi/nv-stx-dev.v1.openapi.json");
+
+/// The planned `D/…` rows, read once from [`DEV_V1_DOC`].
+static PLANNED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| planned_rows(DEV_V1_DOC));
+
+/// Every operation of `doc` that carries `x-nv-stx-stage` (planned, not served), as (METHOD, pattern) with each
+/// `{name}` segment a `*` (one non-empty segment, [`super::actions::matches`]). An unreadable document lists none, so
+/// each of its paths stays the unknown path's concealed 404 (the document is compiled in, and the console's tests read
+/// the same file). The whole `debug-sessions` family is retired (q78; nv-stx3's ruling with docs PR #1637) and is not
+/// in the document, so its paths are unknown, never planned.
+pub(crate) fn planned_rows(doc: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(doc) else {
+        return Vec::new();
+    };
+    let Some(paths) = v.get("paths").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (path, item) in paths {
+        let Some(item) = item.as_object() else {
+            continue;
+        };
+        for (method, op) in item {
+            if method != "parameters" && op.get("x-nv-stx-stage").is_some() {
+                let pattern = path
+                    .split('/')
+                    .map(|s| if s.starts_with('{') { "*" } else { s })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((method.to_ascii_uppercase(), pattern));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `method` `target` is a planned row ([`PLANNED`]). The router answers one `ERR_FEATURE_PLANNED` (INV-MGT-34:
+/// a planned feature is `unsupported_feature`, never a concealed 404 or a silent no-op), only after the session (401),
+/// the action gate (403: a planned row has no gate row, so it needs console.admin) and the session's owner check (the
+/// concealed 404) have passed, so a caller without them never learns the planned surface exists.
+pub(crate) fn planned(method: &str, target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    PLANNED
+        .iter()
+        .any(|(m, p)| m == method && super::actions::matches(p, path))
 }
 
 /// `POST /dev/v1/sessions`.
@@ -495,10 +561,38 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                                 })
                             }),
                     );
-                    let cancelled_runs = recs.len() - cancelled;
+                    let run_seqs: Vec<u32> = recs[cancelled..]
+                        .iter()
+                        .filter_map(|r| match r {
+                            Rec::Run(r) => Some(r.seq),
+                            _ => None,
+                        })
+                        .collect();
+                    let cancelled_runs = run_seqs.len();
                     let answer = (view(&stopped), cancelled, cancelled_runs);
                     recs.insert(0, Rec::Session(stopped));
-                    recs.push(op_record(e, &c, now, who, &ds, OP_STOP, None, None)?);
+                    // SEAM-18 INV-TEL-43: each run the stop cancels gets its own run_cancel record (op 9) after the
+                    // stop's, in this batch, so an audit search by run finds the cancellation (owner ruling, 10 Nov 2026)
+                    let id = DevSessionId::parse_text(&ds).map_err(|_| err::ERR_INTERNAL)?;
+                    let mut drafts = vec![audit::dev_operation(
+                        who,
+                        *id.as_bytes(),
+                        OP_STOP.0,
+                        OP_STOP.1,
+                        None,
+                        None,
+                    )];
+                    drafts.extend(run_seqs.iter().map(|&seq| {
+                        audit::dev_operation(
+                            who,
+                            *id.as_bytes(),
+                            OP_RUN_CANCEL.0,
+                            OP_RUN_CANCEL.1,
+                            Some(seq),
+                            None,
+                        )
+                    }));
+                    recs.extend(audit::records(e, c.store.console_id_bytes(), now, &drafts)?);
                     Ok((recs, answer))
                 }
             }
@@ -1431,7 +1525,8 @@ pub(crate) async fn submit_run(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let who = audit::admin(session);
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1463,7 +1558,9 @@ pub(crate) async fn submit_run(
                 finished_unix_ms: None,
             };
             let answer = run_view(&rec);
-            Ok((vec![Rec::Run(rec)], answer))
+            // SEAM-18 INV-TEL-02: the submit's C1 record rides the run's batch, so no run is durable unaudited
+            let record = op_record(e, &c, now, who, &ds, OP_RUN, Some(rec.seq), None)?;
+            Ok((vec![Rec::Run(rec), record], answer))
         })
     })
     .await;
@@ -1530,7 +1627,8 @@ pub(crate) async fn cancel_run(
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let who = audit::admin(session);
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.session(&ds).filter(|x| live(x, now)).is_none() {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1548,7 +1646,10 @@ pub(crate) async fn cancel_run(
                         ..r.clone()
                     };
                     let answer = run_view(&rec);
-                    Ok((vec![Rec::Run(rec)], answer))
+                    // SEAM-18 INV-TEL-02: the cancel's C1 record rides the run's batch
+                    let record =
+                        op_record(e, &c, now, who, &ds, OP_RUN_CANCEL, Some(rec.seq), None)?;
+                    Ok((vec![Rec::Run(rec), record], answer))
                 }
             }
         })

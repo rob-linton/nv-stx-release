@@ -25,6 +25,11 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+/// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
+mod g1;
+/// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
+mod g2;
+
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
 
@@ -830,6 +835,8 @@ fn served_host_on(
             .with_packages(Some(Arc::new(store)))
             .with_observability(Some(Arc::new(observability)))
             .with_console(Some(Arc::new(console)))
+            // an accepted GET /v1/events stream ends within a quarter second, so a test reading to the end returns
+            .with_event_timing(FAST_EVENTS)
             // the metrics route answers its documented 200 from a wired source, not the 503 of a host without one
             .with_metrics(Some(Arc::new(
                 super::super::metrics_read::HostMetrics::new(SmapsText(SMAPS_BOTH)),
@@ -837,6 +844,13 @@ fn served_host_on(
     );
     (poll_rt, h, journal)
 }
+
+/// Event-stream clocks short enough for a test to read a stream to its end.
+const FAST_EVENTS: super::super::events::StreamTiming = super::super::events::StreamTiming {
+    poll: std::time::Duration::from_millis(20),
+    heartbeat: std::time::Duration::from_millis(100),
+    max: std::time::Duration::from_millis(250),
+};
 
 /// CT-MGT-35 (SEAM-17 §3.26 rule 3): every row of the compiled route registry (`nv_stx_mgmt_api::ROUTES`, the
 /// source the OpenAPI document is generated from) that has a handler today reaches it, never the concealed 404 an
@@ -935,6 +949,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
+    // 48 = S1.6 task 5's six (42 + 6): POST /v1/system/config/export, group 2's inventory and support bundle, group 1's
+    // reservations, logs and events
     // 41 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy (39 + 2) beside local.node.claim
     // 36 = S1.7 PR-2's POST /v1/system/plugin-installations (35 + 1; without a key it answers its documented 400)
     // beside WP-D3-22 task 3's POST /v1/system/observability/config/validate (34 + 1) beside S4.22 step 2's GET
@@ -943,9 +959,16 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
     // 39 = S0.7 WP-M0-07 task 7's three account routes (36 + 3) beside them
     // 42 = WP-D1-18 slice 1a's LocalOnly POST and GET /local/v1/recovery/policy and WP-D1-01 S2.1's LocalOnly
-    // DELETE /v1/system/console-bindings/{binding_id} (39 + 3); 44 = S4.22 S1's GET and PUT
-    // /v1/system/observability/config (42 + 2)
-    assert_eq!(ops.len(), 44, "the routes this host serves: {ops:?}");
+    // DELETE /v1/system/console-bindings/{binding_id} (39 + 3)
+    // 44 = S2.2 task 5b's PATCH and GET /v1/system/plugin-installations/{installation_id} (42 + 2)
+    // 45 = S2.2 task 5c's DELETE /v1/system/plugin-packages/staged/{artifact_digest} (44 + 1)
+    // 46 = S2.2 task 5d-a's DELETE /v1/system/plugin-installations/{installation_id} (45 + 1)
+    // 47 = the revoke writer's POST /v1/system/plugin-installations/{installation_id}/revoke (46 + 1)
+    // 53 = S1.6 task 5's six routes (47 + 6)
+    // 55 = WP-D3-07 slice 4b's POST /v1/auth/challenges and its complete (53 + 2)
+    // 57 = S4.22 S1's GET and PUT /v1/system/observability/config (55 + 2)
+    // 58 = S4.22 S6's GET /v1/system/observability/alerts (57 + 1)
+    assert_eq!(ops.len(), 58, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
@@ -1105,6 +1128,37 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 );
                 answer
             }
+        } else if path.contains("{installation_id}") {
+            // S2.2 task 5b: an installation in the journal, so the view answers 200 (an unknown ID is the concealed 404)
+            // and the update reaches its own checks (here: no Idempotency-Key, 400)
+            use nv_stx_config::installation_record as irec;
+            let id: nv_stx_types::id::InstallationId =
+                "in_01h00000000000000000000035".parse().unwrap();
+            if method == "GET" {
+                let r = irec::InstallationRecord {
+                    installation_id: id,
+                    instance: "cp-023".parse().unwrap(),
+                    artifact: [9; 32],
+                    generation: 1,
+                    state: irec::InstallationState::Active,
+                    dep_code: None,
+                    floor: None,
+                    desired: irec::DesiredState::Enabled,
+                    removal: None,
+                    reason: None,
+                };
+                journal
+                    .lock()
+                    .unwrap()
+                    .append_batch(&[(
+                        irec::RECORD_TYPE,
+                        r.payload_version(),
+                        irec::encode(&r).unwrap(),
+                    )])
+                    .unwrap();
+            }
+            let target = path.replace("{installation_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.contains("{operation_id}") {
             // a completed one-byte upload mints an operation this caller initiated (an unknown ID is the concealed 404)
             let op = complete_one_byte(&h, &bearer, &reserve, 900);
@@ -1231,6 +1285,8 @@ fn every_served_row_enforces_the_roles_it_declares() {
             r.class != RouteClass::LocalOnly
                 && !matches!(r.class, RouteClass::Recovery { .. })
                 && (r.method.as_str(), r.path_template) != ("POST", SESSIONS_PATH)
+                // WP-D3-07 slice 4b: the challenge login's two entry points take no session either
+                && !(r.method.as_str() == "POST" && crate::mgmt::authn::is_route(r.path_template))
         })
         .collect();
     // logout revokes the bearer, so it runs last
@@ -2819,6 +2875,10 @@ fn status_started_says_what_agent_mgmt_serves() {
         "{STATUS_STARTED}"
     );
     assert!(
+        STATUS_STARTED.contains("provider-mechanism login at POST /v1/auth/challenges"),
+        "{STATUS_STARTED}"
+    );
+    assert!(
         STATUS_STARTED
             .contains("any other well-formed request without a valid session bearer is 401"),
         "{STATUS_STARTED}"
@@ -2840,6 +2900,10 @@ fn status_started_says_what_agent_mgmt_serves() {
                 continue;
             }
             let m = method.to_uppercase();
+            // WP-D3-07 slice 4b: the challenge login's two entry points take no bearer (their own tests)
+            if m == "POST" && crate::mgmt::authn::is_route(path) {
+                continue;
+            }
             if format!("{m} {path}") != login_route {
                 // a templated segment gets a placeholder: authentication comes before any path parameter
                 let p: String = path
@@ -3227,7 +3291,11 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
     }
     // 7: S1.7 PR-2's installation create needs the packages store too
-    assert_eq!(table.len(), 7);
+    // 8 and 9: S2.2 task 5b's installation update (PATCH) and view (GET) need it as well
+    // 10: S2.2 task 5c's staged-artifact removal
+    // 11: S2.2 task 5d-a's installation removal
+    // 12: the revoke writer's installation revoke
+    assert_eq!(table.len(), 12);
     for r in table {
         let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
         assert_eq!(status, 503, "{}: {body}", r.operation.0);
@@ -3435,6 +3503,114 @@ fn the_system_config_reports_the_development_policy() {
     assert_eq!(v["development"], json(&ready)["development"]);
     assert_eq!(v["generation"], "0");
     assert!(v["desired"].is_null());
+}
+
+/// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1), sent as `nv-stxctl config export` sends it
+/// (`config::export_request`). DENY: no session is 401; the claim's restricted session and a full session of a
+/// `node.read-only` account get the refusal `GET /v1/system/config` gives them (403 `AUZ_DENIED`) with no document;
+/// a body with a member is 422 `MGT_FIELD_INVALID`; a GET of the export path is the router's concealed 404. ALLOW:
+/// node.admin gets 200 and the body decodes strictly as `NodeConfigExport` with this node's ID, generation `"0"` and
+/// document `null`, the same for `{}`, and the export changes nothing (a second export is byte-equal).
+#[test]
+fn the_config_export_needs_node_admin_and_serves_the_redacted_document() {
+    use nv_stx_mgmt_api::config::{
+        CONFIG_EXPORT_PATH, CONFIG_PATH, NodeConfigExport, export_request,
+    };
+    let d = tmp("cfg-export");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(26).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let export = |h: &Arc<ClaimHost>, t: Option<&str>| {
+        ask(h, export_request("node", t, "t/1").unwrap().as_bytes())
+    };
+    // a refusal with no document, the same one GET /v1/system/config gives
+    let refused = |h: &Arc<ClaimHost>, who: &str, t: &str| {
+        let (status, _, body) = export(h, Some(t));
+        assert_eq!(status, 403, "{who}: {body}");
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{who}: {body}"
+        );
+        assert!(!body.contains("document"), "{who}: no document: {body}");
+        let (gs, _, gbody) = ask(
+            h,
+            &with_auth("GET", CONFIG_PATH, Some(&format!("Bearer {t}"))),
+        );
+        assert_eq!((status, detail(&body)), (gs, detail(&gbody)), "{who}");
+    };
+
+    // DENY: no session
+    let (status, _, body) = export(&h, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the claim's restricted session
+    let restricted = claim(&h, "admin");
+    refused(&h, "the restricted session", &restricted);
+    // DENY: a full session of a node.read-only account
+    seed_account(&j, "reader", &["node.read-only"], 0x61);
+    // the restart folds the new account
+    drop(h);
+    let h = Arc::new(
+        ClaimHost::open(Arc::clone(&j), node(26), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let reader = login(&h, "reader");
+    refused(&h, "node.read-only", &reader);
+
+    let admin = login(&h, "admin");
+    let export_with = |body: &str| {
+        let req = format!(
+            "POST {CONFIG_EXPORT_PATH} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {admin}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        ask(&h, req.as_bytes())
+    };
+    // DENY: the export takes no member
+    let (status, _, body) = export_with(r#"{"include_secrets":true}"#);
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    // DENY: a GET of the export path has no registry row: the router's concealed not_found
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", CONFIG_EXPORT_PATH, Some(&format!("Bearer {admin}"))),
+    );
+    assert_eq!(status, 404, "{body}");
+    assert!(json(&body).get("detail_code").is_none(), "concealed");
+
+    // ALLOW: node.admin, an empty body
+    let (status, _, body) = export(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let typed: NodeConfigExport = serde_json::from_str(&body).expect("the strict decode");
+    assert_eq!(typed.generation.get(), 0);
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": node(26).to_text(),
+            "authority_scope": "node",
+            "generation": "0",
+            "document": null,
+        })
+    );
+    assert!(
+        body.contains(r#""document":null"#),
+        "document is sent: {body}"
+    );
+    // ALLOW: `{}` is no member too; no side effect, so the answer is the same
+    let (status, _, again) = export_with("{}");
+    assert_eq!((status, &again), (200, &body));
 }
 
 /// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
@@ -4329,7 +4505,7 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
                 last_modified_ms: 1_762_000_000_123,
             }],
             next: Some(vec![0xab, 0x01]),
-            watermark: None,
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4375,6 +4551,7 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
                 snapshot_ts: 42,
                 frontier: vec![3, 0],
             }),
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -4402,6 +4579,146 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
     let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
     assert_eq!(status, 400);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// S4.2 (h): `size {min, max}` reaches the broker as its `size_range` and the page's index watermark is rendered; a
+/// bound that is not canonical decimal, neither bound, min above max and an unknown member are 400 before the broker.
+/// A page without the watermark a size search needs is a broker fault (503).
+#[test]
+fn search_forwards_the_size_range_and_renders_the_index_watermark() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, SizeRange, Watermark};
+    let d = tmp("search-size");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            watermark: Some(Watermark {
+                snapshot_ts: 7,
+                frontier: vec![1],
+            }),
+            ..SearchPage::default()
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let sized = |size: &str| {
+        search_body().replace(
+            r#""page_size":2"#,
+            &format!(r#""page_size":2,"size":{size}"#),
+        )
+    };
+    let (status, _, out) = ask(
+        &h,
+        &search_request(
+            Some(&token),
+            &sized(r#"{"min":"1048576","max":"18446744073709551615"}"#),
+        ),
+    );
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out,
+        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"7","frontier":["1"]}}"#
+    );
+    let (status, _, out) = ask(&h, &search_request(Some(&token), &sized(r#"{"max":"0"}"#)));
+    assert_eq!(status, 200, "{out}");
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: Some(1_048_576),
+                max: Some(u64::MAX)
+            })
+        );
+        assert!(s.content_type.is_none());
+        let BrokerOp::Search(s) = &seen[1].op;
+        assert_eq!(
+            s.size_range,
+            Some(SizeRange {
+                min: None,
+                max: Some(0)
+            })
+        );
+    }
+    // DENY: malformed bounds, neither bound, min above max: 400, never a broker call
+    for bad in [
+        r#"{}"#,
+        r#"{"min":"01"}"#,
+        r#"{"min":"-1"}"#,
+        r#"{"max":"18446744073709551616"}"#,
+        r#"{"min":5}"#,
+        r#"{"min":"9","max":"8"}"#,
+        r#"{"min":"1","lo":"1"}"#,
+    ] {
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &sized(bad)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // a page without a watermark answers a size search wrongly: 503, never forwarded
+    let d2 = tmp("search-size-nowm");
+    let (h2, _) = search_host(&d2.0, BrokerAnswer::Page(SearchPage::default()));
+    claim(&h2, "admin");
+    let token2 = login(&h2, "admin");
+    let (status, _, body) = ask(
+        &h2,
+        &search_request(Some(&token2), &sized(r#"{"min":"1"}"#)),
+    );
+    assert_eq!(status, 503, "{body}");
+}
+
+#[test]
+fn search_forwards_want_count_and_facets_and_renders_them() {
+    use nv_stx_metadata::broker::{
+        BrokerAnswer, BrokerOp, CountResult, FacetResult, FacetValue, SearchPage,
+    };
+    let counted = BrokerAnswer::Page(SearchPage {
+        count: Some(CountResult {
+            value: 3,
+            exact: true,
+        }),
+        facets: vec![FacetResult {
+            field: "content_type".into(),
+            values: vec![FacetValue {
+                value: b"image/jpeg".to_vec(),
+                count: 3,
+            }],
+            exact: true,
+        }],
+        ..SearchPage::default()
+    });
+    let d = tmp("search-count");
+    let (h, seen) = search_host(&d.0, counted.clone());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let asking = search_body().replace(
+        r#""page_size":2"#,
+        r#""page_size":2,"want_count":true,"facets":["content_type"]"#,
+    );
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &asking));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":true},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":3}],"exact":true}]}"#
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert!(s.want_count);
+        assert_eq!(s.facets, ["content_type"]);
+    }
+    // DENY: the same answer to a request that asked for neither is a broker fault (503), never forwarded
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+    // DENY: five facets, a facet named twice: 400 before the broker
+    for bad in [
+        r#""facets":["a","b","c","d","e"]"#,
+        r#""facets":["content_type","content_type"]"#,
+    ] {
+        let b = search_body().replace(r#""page_size":2"#, &format!(r#""page_size":2,{bad}"#));
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &b));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[test]
@@ -6388,6 +6705,140 @@ fn system_observability_config_needs_node_admin() {
     assert_eq!((status, body.as_str()), (200, want));
     assert!(head.contains("etag: \"1\"\r\n"), "{head}");
     assert_eq!(config_records(&disk_frames(&d.0)).len(), 1);
+}
+
+/// `GET /v1/system/observability/alerts` as `nv-stxctl system observability alerts` sends it, on `authority`.
+fn alerts_get_on(
+    h: &Arc<ClaimHost>,
+    authority: Authority,
+    t: Option<&str>,
+) -> (u16, String, String) {
+    let rq = nv_stx_mgmt_api::health::get_request(
+        nv_stx_mgmt_api::observability::ALERTS_PATH,
+        "node:7443",
+        t,
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    ask_on(h, authority, rq.as_bytes())
+}
+
+/// S4.22 S6, `GET /v1/system/observability/alerts` (security-relevant: node authority, node.admin only):
+/// - DENY: no session is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`; the claim's restricted session and an
+///   authenticated node account without node.admin are 403 `AUZ_DENIED`; the node.admin token on the `Cluster` listener
+///   is 503 `AUZ_DEPENDENCY_UNAVAILABLE`. No denied body names an alert. A query is 422 `MGT_FIELD_INVALID`.
+/// - ALLOW: node.admin gets 200 with exactly the three built-in alerts in order: `AuditReserveLow` `ok` over a fresh
+///   journal (tier normal) with a `since`, and `AuditExportLag` and `TelemetryCoverageIncomplete` `not_evaluated` with a
+///   null `since`, never `ok`. A second read keeps the same `since`.
+#[test]
+fn system_observability_alerts_needs_node_admin_and_lists_the_three_builtins() {
+    let d = tmp("obs-alerts-auz");
+    let (h, _, restricted, j) = obs_host(&d.0, 74);
+    let no_alert_echo = |body: &str| {
+        assert!(
+            !body.contains("AuditReserveLow") && !body.contains("not_evaluated"),
+            "no alert in a refusal: {body}"
+        );
+    };
+    // DENY: no session
+    let (status, head, body) = alerts_get_on(&h, Authority::Node, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_alert_echo(&body);
+    // DENY: the claim's restricted session
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: an authenticated node account with no role
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    seed_account(&dj, "viewer", &[], 0x75);
+    drop(h);
+    let h = obs_host_on(&j, 74);
+    let viewer = login(&h, "viewer");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer}"))),
+    );
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&viewer));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+    // DENY: the Cluster listener; the node.admin token is no cluster credential
+    let admin2 = login(&h, "admin");
+    let (status, _, body) = alerts_get_on(&h, Authority::Cluster, Some(&admin2));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_alert_echo(&body);
+    // DENY: a query
+    let rq = nv_stx_mgmt_api::health::get_request(
+        &format!(
+            "{}?state=firing",
+            nv_stx_mgmt_api::observability::ALERTS_PATH
+        ),
+        "node:7443",
+        Some(&admin2),
+        "nv-stxctl/test",
+    )
+    .unwrap();
+    let (status, _, body) = ask_on(&h, Authority::Node, rq.as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID".to_owned()),
+        "{body}"
+    );
+    no_alert_echo(&body);
+
+    // ALLOW: node.admin reads the three built-ins
+    let (status, _, body) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200, "{body}");
+    let v: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&body).unwrap();
+    let got: Vec<(&str, &str)> = v
+        .alerts
+        .iter()
+        .map(|a| {
+            (
+                a.name.as_str(),
+                match a.state {
+                    nv_stx_mgmt_api::observability::AlertState::Firing => "firing",
+                    nv_stx_mgmt_api::observability::AlertState::Ok => "ok",
+                    nv_stx_mgmt_api::observability::AlertState::NotEvaluated => "not_evaluated",
+                },
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("AuditReserveLow", "ok"),
+            ("AuditExportLag", "not_evaluated"),
+            ("TelemetryCoverageIncomplete", "not_evaluated"),
+        ]
+    );
+    assert!(v.alerts[0].since.is_some(), "{body}");
+    assert!(v.alerts[0].detail.contains("tier normal"), "{body}");
+    assert!(v.alerts[1..].iter().all(|a| a.since.is_none()), "{body}");
+    // the wire words, as a client reads them
+    assert!(
+        body.contains(r#""state":"not_evaluated","since":null"#),
+        "{body}"
+    );
+    let (status, _, again) = alerts_get_on(&h, Authority::Node, Some(&admin2));
+    assert_eq!(status, 200);
+    let again: nv_stx_mgmt_api::observability::AlertsView = serde_json::from_str(&again).unwrap();
+    assert_eq!(again.alerts[0].since, v.alerts[0].since);
 }
 
 /// S4.22 S1 ALLOW, read back by the independent reader: node.admin's first apply (no If-Match) is 200 ETag "1", and the

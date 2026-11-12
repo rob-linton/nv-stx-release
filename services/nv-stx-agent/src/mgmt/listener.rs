@@ -42,7 +42,8 @@ use super::session;
 pub(crate) const MAX_CONNECTIONS: usize = 32;
 /// The TLS handshake deadline.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The request deadline, after the handshake: the whole request and its answer.
+/// The request deadline, after the handshake: the whole request and its answer; also the bound on each write of an
+/// event stream (`GET /v1/events`).
 pub(crate) const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// The request-head byte cap.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -176,12 +177,9 @@ async fn handle(
     else {
         return;
     };
-    // the request deadline covers the whole request and the handler, as the head deadline did before
-    let _ = tokio::time::timeout(
-        HEAD_TIMEOUT,
-        session::respond(&mut tls, session::source_key(peer), &host, authority),
-    )
-    .await;
+    // the request deadline (HEAD_TIMEOUT) covers the whole request and the handler inside `respond`, as it did here
+    // before; an accepted event stream then runs to its own bounds (SEAM-17 owner ruling G1-R9)
+    session::respond(&mut tls, session::source_key(peer), &host, authority).await;
 }
 
 /// The method and target of an HTTP/1.x request line; `None` for anything else.

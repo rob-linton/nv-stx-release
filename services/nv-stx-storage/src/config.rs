@@ -66,7 +66,6 @@ pub(crate) const MAX_POOLS: usize = 16;
 /// Bounds of the `metadata.pd_endpoints` list.
 pub(crate) const MAX_PD_ENDPOINTS: usize = 3;
 /// The HELLO topology label bound (SEAM-08 §3.6, `nv_stx_rpc::hello::MAX_LABEL`).
-#[cfg(feature = "bed-file-identity")]
 pub(crate) const MAX_TOPOLOGY_LABEL: usize = nv_stx_rpc::hello::MAX_LABEL;
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +88,11 @@ pub(crate) struct Values {
     /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
     #[cfg(feature = "bed-file-identity")]
     topology: TopologyValues,
+    /// S1.23 P3b: a product build's `[topology]` (the same SEAM-19 bootstrap keys); a start with `[identity.store]`
+    /// requires it, as the product acceptor's HELLO_ACK carries it.
+    #[cfg(not(feature = "bed-file-identity"))]
+    #[serde(default)]
+    topology: Option<TopologyValues>,
     /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). Bed build only.
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
@@ -109,20 +113,109 @@ pub(crate) struct Values {
     #[cfg(feature = "bench-ack-before-publish")]
     #[serde(default)]
     bench_ack_before_publish: bool,
-    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
-    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
-    /// 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node window
-    /// (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); the start is never refused for it.
-    #[cfg(feature = "bed-config-source")]
+    /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a `data-path` build (`default`,
+    /// `generic` and the bed since S1.23 P3b-2 S6) accepts it (every other build: unknown key, exit 78); ON when absent
+    /// (operator ruling q76, 9 November 2026: default ON). On a multi-node bed one-sync runs under the q90 cross-node
+    /// window (`exec::bench_ack::cluster_window`; before q90 Q3 it fell back to two-sync); a product start, which keeps
+    /// no window, still sends every PUT to two-sync with more than one holder in its signed catalog
+    /// (`exec::bench_ack::OneSyncFallback::of_holders`). The start is never refused for it.
+    #[cfg(feature = "data-path")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
+    /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
+    /// only (every other build: unknown key, exit 78).
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default = "one_sync_audit_reserve_default")]
+    one_sync_audit_reserve_events: u64,
+    /// S6.25 item 1(b) ([`METERING_ENABLED_KEY`]; SEAM-25 §3.22.4, owner ruling STOP-4): only a data-path build
+    /// (`bed-config-source`) accepts `[billing]` (every other build: unknown key, exit 78); absent or `false` is off.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    billing: BillingValues,
+    /// S4.2 (bed only, with CP-018 linked): which namespace authorization selection the broker's linked CP-018 answers
+    /// to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search in a namespace that selects one is
+    /// 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[serde(default)]
+    authz: Option<AuthzValues>,
 }
 
-/// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
+/// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
+/// source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide its broker search.
+/// The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a stand-in for SEAM-16 package
+/// admission, which replaces both.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthzValues {
+    cp018_provider: String,
+}
+
+/// The key path of the CP-018 release the broker admits.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+pub(crate) const CP018_PROVIDER_KEY: &str = "authz.cp018_provider";
+
+/// The `ProviderRef` spelled by `s`: 128 lowercase hex digits that decode as exactly one DM-CBE `ProviderRef` (whose
+/// decoder refuses an all-zero ID). Anything else is `None`.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
+    use nv_stx_types::canon::{Cbe as _, Reader};
+    let b = s.as_bytes();
+    if b.len() != 128 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, _) = b.as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|[h, l]| Some((nibble(*h)? << 4) | nibble(*l)?))
+        .collect::<Option<Vec<u8>>>()?;
+    let mut r = Reader::new(&bytes);
+    let p = nv_stx_types::profile::ProviderRef::decode(&mut r).ok()?;
+    r.finish().ok()?;
+    Some(p)
+}
+
+/// `[billing]` (bed only, `bed-config-source` builds): SEAM-25's node switches.
 #[cfg(feature = "bed-config-source")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BillingValues {
+    /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
+    /// development-only lifecycle evidence (no consumer, no trimmer; one WARN at start).
+    #[serde(default)]
+    metering_enabled: bool,
+}
+
+/// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
+
+/// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
+#[cfg(feature = "data-path")]
 fn object_meta_one_sync_default() -> bool {
     true
 }
+
+/// S6.20 E3b-3: 65,536 events (256 × `MAX_OUTBOX_READ`; nv-stx5's default, to be confirmed by a c32 reading).
+#[cfg(feature = "bed-config-source")]
+fn one_sync_audit_reserve_default() -> u64 {
+    crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS
+}
+
+/// The key of the namespace T1 audit reserve's budget, in events (S6.20 E3b-3). 1 to [`MAX_AUDIT_RESERVE_EVENTS`]; 0
+/// is refused (a reserve with no budget is always at recovery-floor).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const ONE_SYNC_AUDIT_RESERVE_KEY: &str = "one_sync_audit_reserve_events";
+
+/// The largest budget the key accepts: 2^24 events (16 × the default).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MAX_AUDIT_RESERVE_EVENTS: u64 = 1 << 24;
 
 /// The key of the bench ceiling switch (XO GO 8 November 2026).
 #[cfg(feature = "bench-ack-before-publish")]
@@ -131,7 +224,7 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// The key of option (A)'s 1-sync form (XO, 9 November 2026): an eligible PUT's data record carries its OBJECT_META
 /// and is answered after that record's one fdatasync; its publication runs in the background, and every start replays
 /// the unpublished ones before serving.
-#[cfg(feature = "bed-config-source")]
+#[cfg(feature = "data-path")]
 pub(crate) const OBJECT_META_ONE_SYNC_KEY: &str = "object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
@@ -147,10 +240,112 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
+    /// WP-D2-02 slice 2: also run `object.pre-publish` through the gate at W5, as a required gate (policy `deny`).
+    /// Absent or `false`: no pre-publish gate runs, as before.
+    #[serde(default)]
+    pre_publish: bool,
     /// WP-D1-07 task 3, interim: the buckets bound to the gate (S3 bucket names). Absent: every bucket. Listed: only
     /// these run `put.admit` and get `object.committed`; every other bucket takes the empty plan (INV-EXT-38).
     #[serde(default)]
     buckets: Option<Vec<String>>,
+    /// WP-D2-03 task 8: also run `get.admit` through the gate on every GET's resolved version, before any byte.
+    /// Absent or `false`: no get.admit gate runs, as before.
+    #[serde(default)]
+    get_admit: bool,
+    /// WP-D2-03 task 3: also run `put.inspect` through the gate on every whole PUT's first window, before it is staged.
+    /// Absent or `false`: no put.inspect gate runs, as before.
+    #[serde(default)]
+    put_inspect: bool,
+    /// WP-D2-03 task 3: also run `multipart.part-ready` through the gate on every UploadPart, before its commit.
+    /// Absent or `false`: no part-ready gate runs, as before.
+    #[serde(default)]
+    part_ready: bool,
+    /// WP-D2-03 task 5 (SEAM-16 §3.10.4): the gates the bed declares optional, by hook name, each at most once; an
+    /// optional gate's failure (timeout, author error, crash, missing provider socket) is skipped under
+    /// `skip-on-timeout` and grants nothing, and its answers (deny, indeterminate) still refuse. Absent or empty: every
+    /// gate is required (`deny`), as before.
+    #[serde(default)]
+    optional: Vec<String>,
+    /// WP-D2-03 task 6: the binding generation the bed's gates run under, at least 1; every gated Dispatch's pinned
+    /// `binding` must equal it (a stale pin is refused). Absent: 1, as the bed's lb pins.
+    #[serde(default)]
+    binding_generation: Option<u64>,
+    /// WP-D2-03 task 1: keep the pre-publish gate's allowing receipts this many milliseconds (at least 1) and reuse one
+    /// for a later candidate that satisfies the whole SEAM-16 §3.16.1 predicate. Absent: no reuse; every answer still
+    /// mints and logs a receipt.
+    #[serde(default)]
+    receipt_reuse_ms: Option<u64>,
+    /// (WP-D2-05 slice D) The DestinationGrant `0x44` the extension's derived outputs are published under: its ID, 32
+    /// lower-case hex digits. A pointer only, never authority: the grant record is read and checked in each
+    /// publication. Absent: every output is refused (`EXT_CAPABILITY_DENIED`) and its job dead-lettered, never `Done`.
+    #[serde(default)]
+    output_grant: Option<String>,
+}
+
+/// The key path of the derived-output grant's ID.
+#[cfg(feature = "dev-gate")]
+pub(crate) const OUTPUT_GRANT_KEY: &str = "dev_gate.output_grant";
+
+/// A 16-byte opaque ID from 32 lower-case hex digits; `None` for anything else, or all zeros.
+#[cfg(feature = "dev-gate")]
+fn id16(hex: &str) -> Option<[u8; 16]> {
+    let hex = hex.as_bytes();
+    if hex.len() != 32 || !hex.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(core::str::from_utf8(hex.get(2 * i..2 * i + 2)?).ok()?, 16).ok()?;
+    }
+    (out != [0u8; 16]).then_some(out)
+}
+
+/// The validated `[dev_gate] output_grant`.
+#[cfg(feature = "dev-gate")]
+fn output_grant(
+    v: Option<&DevGateValues>,
+) -> Result<Option<nv_stx_types::id::DestinationGrantId>, StorageConfigError> {
+    let Some(hex) = v.and_then(|v| v.output_grant.as_deref()) else {
+        return Ok(None);
+    };
+    id16(hex)
+        .and_then(|b| nv_stx_types::id::DestinationGrantId::from_bytes(b).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            field(
+                OUTPUT_GRANT_KEY,
+                "must be a DestinationGrant ID: 32 lower-case hex digits, not all zero",
+            )
+        })
+}
+
+/// The gates `[dev_gate] optional` may name: the bed's gates of class `gate` (SEAM-16 §3.9.1).
+#[cfg(feature = "dev-gate")]
+pub(crate) const OPTIONAL_GATES: [&str; 5] = [
+    "put.admit",
+    "get.admit",
+    "object.pre-publish",
+    "put.inspect",
+    "multipart.part-ready",
+];
+
+/// The validated `[dev_gate] optional` list: each name one of [`OPTIONAL_GATES`], none twice.
+#[cfg(feature = "dev-gate")]
+fn optional_gates(v: Option<&DevGateValues>) -> Result<Vec<&'static str>, StorageConfigError> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for name in v.map_or(&[][..], |v| v.optional.as_slice()) {
+        let Some(known) = OPTIONAL_GATES.iter().find(|g| **g == name.as_str()) else {
+            return Err(field(
+                DEV_GATE_KEY,
+                "optional names only put.admit, get.admit, object.pre-publish, put.inspect or multipart.part-ready",
+            ));
+        };
+        if out.contains(known) {
+            return Err(field(DEV_GATE_KEY, "optional names each gate at most once"));
+        }
+        out.push(known);
+    }
+    Ok(out)
 }
 
 /// The key path of the development gate's table.
@@ -321,6 +516,11 @@ struct NamespaceProfiles {
     /// changes.
     #[serde(default)]
     content_type_index: bool,
+    /// S4.2 (h) (`namespace_profiles.size_index`): the same consumer also writes the built-in size index (the
+    /// version's logical length) for every namespace (every PUT and Complete then also writes its `object.committed`
+    /// event). Absent or false: off.
+    #[serde(default)]
+    size_index: bool,
     /// S4.6 (XO ruling, 9 November 2026; [`WRITER_LOCK_ACQUIRE_KEY`]): storage serves a writer-lock acquire. Absent or
     /// false (the default until slice 3 brings the holder's PUT under its lock and the break path): every acquire is
     /// refused `ERR_UNSUPPORTED`; heartbeat and release are served either way, so a lock taken while it was on can
@@ -329,8 +529,8 @@ struct NamespaceProfiles {
     writer_lock_acquire: bool,
 }
 
-/// The key path of the S4.6 writer-lock acquire switch.
-#[cfg(feature = "bed-config-source")]
+/// The key path of the S4.6 writer-lock acquire switch (named by the exec server's log lines in every `data-path` build).
+#[cfg(feature = "data-path")]
 pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock_acquire";
 
 /// The key path of the B4 inline threshold.
@@ -338,7 +538,6 @@ pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
-#[cfg_attr(not(feature = "bed-file-identity"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TopologyValues {
@@ -400,17 +599,21 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_plain_pools: bool,
-    /// D36 lane fan-out (PILOT, XO 7 Nov 2026): CP-014 lanes per key for small-record batches
-    /// ([`SMALL_RECORD_LANES_KEY`]); absent is CP-014's `DEFAULT_SMALL_RECORD_LANES` (4). Bed build only, like
-    /// `bed_plain_pools`.
-    #[cfg(feature = "bed-config-source")]
+    /// D36 lane fan-out: CP-014 lanes per key for small-record batches ([`SMALL_RECORD_LANES_KEY`]), every build;
+    /// absent, each pool takes CP-014's default for its media class (`default_small_record_lanes`: NVMe/SSD
+    /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
     #[serde(default)]
-    bed_small_record_lanes: Option<u8>,
+    small_record_lanes: Option<u8>,
 }
 
 /// The key path of the D36 lane fan-out count, 1..=`MAX_SMALL_RECORD_LANES`.
-#[cfg(feature = "bed-config-source")]
-pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.bed_small_record_lanes";
+pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.small_record_lanes";
+
+/// The bound of [`SMALL_RECORD_LANES_KEY`]: CP-014's; a build without CP-014 checks the same bound (the key is inert).
+#[cfg(feature = "provider-cp-014")]
+const MAX_SMALL_RECORD_LANES: u8 = nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES;
+#[cfg(not(feature = "provider-cp-014"))]
+const MAX_SMALL_RECORD_LANES: u8 = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -812,15 +1015,18 @@ pub(crate) struct StorageConfig {
     /// The bed's topology labels (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: TopologyValues,
+    /// S1.23 P3b: a product build's topology labels (each 1-63 bytes); a start with `identity_store` requires them.
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) topology: Option<TopologyValues>,
     /// Q8: the bed metadata source file ([`BED_SOURCE_KEY`]), absolute and normalized; `None` builds no META host.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_source: Option<PathBuf>,
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
-    /// D36: `[metadata] bed_small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); CP-014's default (4) when absent.
-    #[cfg(feature = "bed-config-source")]
-    pub(crate) small_record_lanes: u8,
+    /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
+    /// default.
+    pub(crate) small_record_lanes: Option<u8>,
     /// PILOT: the namespaces whose whole-object GET also checks the `payload_sha256` ([`GET_WHOLE_DIGEST_ON_KEY`]);
     /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
@@ -832,6 +1038,10 @@ pub(crate) struct StorageConfig {
     /// every path as it was.
     #[cfg(feature = "bed-config-source")]
     pub(crate) content_type_index: bool,
+    /// S4.2 (h): the built-in size index is written too (`namespace_profiles.size_index`); false (the default) keeps
+    /// every path as it was.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) size_index: bool,
     /// S4.6: a writer-lock acquire is served ([`WRITER_LOCK_ACQUIRE_KEY`]); false (the default) refuses every acquire.
     #[cfg(feature = "bed-config-source")]
     pub(crate) writer_lock_acquire: bool,
@@ -848,11 +1058,48 @@ pub(crate) struct StorageConfig {
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
-    #[cfg(feature = "bed-config-source")]
+    #[cfg(feature = "data-path")]
     pub(crate) object_meta_one_sync: bool,
+    /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
+    /// metering evidence.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) metering_enabled: bool,
+    /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
+    /// provider.
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
+    /// (WP-D2-05 slice D) The DestinationGrant derived outputs are published under ([`OUTPUT_GRANT_KEY`]); `None`
+    /// names none and every output is refused.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_output_grant: Option<nv_stx_types::id::DestinationGrantId>,
+    /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_pre_publish: bool,
+    /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_get_admit: bool,
+    /// WP-D2-03 task 3: `[dev_gate] put_inspect = true`, the gate also answers `put.inspect` on a PUT's first window.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_put_inspect: bool,
+    /// WP-D2-03 task 3: `[dev_gate] part_ready = true`, the gate also answers `multipart.part-ready` on every part.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_part_ready: bool,
+    /// WP-D2-03 task 5: `[dev_gate] optional`, the gates whose failures are skipped (`skip-on-timeout`).
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_optional: Vec<&'static str>,
+    /// WP-D2-03 task 6: `[dev_gate] binding_generation` (default 1), the generation a gated Dispatch must pin.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_binding_generation: u64,
+    /// WP-D2-03 task 1: `[dev_gate] receipt_reuse_ms`, how long an allowing pre-publish receipt may be reused; `None`
+    /// is no reuse.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_receipt_reuse_ms: Option<u64>,
     /// S1.23 P6: the signed metadata catalog and its generation floor ([`CATALOG_KEY`]); `None` holds no stand-in. The
     /// product start loads it (P7b).
     pub(crate) catalog: Option<CatalogConfig>,
+    /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) one_sync_audit_reserve_events: u64,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -1108,6 +1355,21 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<StorageConfig, S
     parse_inner(bytes, uids)
 }
 
+/// A HELLO topology label is 1-63 bytes (SEAM-08 §3.6 rule 6); a label the peer would refuse is a configuration error
+/// now.
+fn topology_labels(t: TopologyValues) -> Result<TopologyValues, StorageConfigError> {
+    for (s, key) in [
+        (&t.site, "topology.site"),
+        (&t.rack, "topology.rack"),
+        (&t.server, "topology.server"),
+    ] {
+        if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
+            return Err(field(key, "must be 1-63 bytes"));
+        }
+    }
+    Ok(t)
+}
+
 fn parse_inner(
     bytes: &[u8],
     #[cfg(feature = "bed-file-identity")] uids: UidView,
@@ -1213,21 +1475,11 @@ fn parse_inner(
         f
     };
     #[cfg(feature = "bed-file-identity")]
-    let topology = {
-        let t = v.topology;
-        for (s, key) in [
-            (&t.site, "topology.site"),
-            (&t.rack, "topology.rack"),
-            (&t.server, "topology.server"),
-        ] {
-            // A HELLO topology label is 1-63 bytes (SEAM-08 §3.6 rule 6); a label the peer would refuse is a
-            // configuration error now
-            if s.is_empty() || s.len() > MAX_TOPOLOGY_LABEL {
-                return Err(field(key, "must be 1-63 bytes"));
-            }
-        }
-        t
-    };
+    let topology = topology_labels(v.topology)?;
+    // S1.23 P3b: the product acceptor's HELLO_ACK carries the labels; a product start with `[identity.store]` and no
+    // `[topology]` refuses (78) right after its identity check (`serve`), before any socket file is written
+    #[cfg(not(feature = "bed-file-identity"))]
+    let topology = v.topology.map(topology_labels).transpose()?;
     // Q8: the bed source path, under the pool rule (absolute, no `.` or `..`); CP-019 reads and checks the file at start
     #[cfg(feature = "bed-config-source")]
     let bed_source = v
@@ -1281,11 +1533,24 @@ fn parse_inner(
         n => n,
     };
     // D36 lane fan-out: refused outside 1..=8 at start, never clamped silently
-    #[cfg(feature = "bed-config-source")]
-    let small_record_lanes = match v.metadata.bed_small_record_lanes {
-        None => nv_stx_cp_014_xfs_store::store::DEFAULT_SMALL_RECORD_LANES,
-        Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
+    let small_record_lanes = match v.metadata.small_record_lanes {
+        None => None,
+        Some(n) if (1..=MAX_SMALL_RECORD_LANES).contains(&n) => Some(n),
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
+    };
+    // S6.20 E3b-3: refused outside 1..=2^24 at start, never clamped silently
+    #[cfg(feature = "bed-config-source")]
+    if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
+        return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
+    }
+    // S4.2: refused at start when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    let cp018_provider = match &v.authz {
+        None => None,
+        Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
+            CP018_PROVIDER_KEY,
+            "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
+        ))?),
     };
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
@@ -1302,13 +1567,11 @@ fn parse_inner(
         identity_store,
         #[cfg(feature = "bed-file-identity")]
         identity_feed,
-        #[cfg(feature = "bed-file-identity")]
         topology,
         #[cfg(feature = "bed-config-source")]
         bed_source,
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
-        #[cfg(feature = "bed-config-source")]
         small_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
@@ -1316,6 +1579,8 @@ fn parse_inner(
         inline_max,
         #[cfg(feature = "bed-config-source")]
         content_type_index: v.namespace_profiles.content_type_index,
+        #[cfg(feature = "bed-config-source")]
+        size_index: v.namespace_profiles.size_index,
         #[cfg(feature = "bed-config-source")]
         writer_lock_acquire: v.namespace_profiles.writer_lock_acquire,
         #[cfg(feature = "dev-gate")]
@@ -1326,9 +1591,38 @@ fn parse_inner(
         dev_worker: dev_worker(v.dev_worker.as_ref(), v.dev_gate.is_some())?,
         #[cfg(feature = "bench-ack-before-publish")]
         bench_ack_before_publish: v.bench_ack_before_publish,
-        #[cfg(feature = "bed-config-source")]
+        #[cfg(feature = "data-path")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "bed-config-source")]
+        metering_enabled: v.billing.metering_enabled,
+        #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+        cp018_provider,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_part_ready: v.dev_gate.as_ref().is_some_and(|g| g.part_ready),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_optional: optional_gates(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_binding_generation: match v.dev_gate.as_ref().and_then(|g| g.binding_generation) {
+            None => 1,
+            Some(0) => return Err(field(DEV_GATE_KEY, "binding_generation must be at least 1")),
+            Some(g) => g,
+        },
+        #[cfg(feature = "dev-gate")]
+        dev_gate_receipt_reuse_ms: match v.dev_gate.as_ref().and_then(|g| g.receipt_reuse_ms) {
+            Some(0) => return Err(field(DEV_GATE_KEY, "receipt_reuse_ms must be at least 1")),
+            ms => ms,
+        },
         catalog,
+        #[cfg(feature = "bed-config-source")]
+        one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
         generation: eff.generation,
     })
 }

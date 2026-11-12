@@ -1,0 +1,17 @@
+# INVOKE_RESULT body: a config.options callback answers one page of two choices in order, zstd "Zstandard"
+# (available) and lz4 "LZ4" (unavailable, "not qualified"), with the next cursor "p2" and option-set revision 3
+# (WP-D2-02 task 3; HookResult field 6 config_callback, SEAM-17 §3.16.7 ConfigCallbackResponse; fields 1-2 reserved)
+# message: InvokeResult
+# expect: ok
+0A 38                    # field 1 outcome (HookResult), length 56
+32 36                    #   field 6 config_callback (ConfigCallbackResponse), length 54
+1A 13                    #     field 3 options (OptionItem), length 19
+0A 04 7A 73 74 64        #       field 1 value "zstd"
+12 09 5A 73 74 61 6E 64 61 72 64  # field 2 label "Zstandard" (9 bytes)
+18 01                    #       field 3 available true
+1A 19                    #     field 3 options (OptionItem), length 25
+0A 03 6C 7A 34           #       field 1 value "lz4"
+12 03 4C 5A 34           #       field 2 label "LZ4"
+22 0D 6E 6F 74 20 71 75 61 6C 69 66 69 65 64  # field 4 reason "not qualified" (13 bytes; available false is omitted)
+22 02 70 32              #     field 4 next_cursor "p2"
+28 03                    #     field 5 options_revision 3

@@ -1,0 +1,19 @@
+# HELLO_ACK body with the binding's settings (WP-D2-02 slice 4): as hello-ack.hex, plus field 6 config with the JCS
+# settings {"required":"dataset-id"} (25 bytes) and their SHA-256, computed outside the codec:
+# printf '{"required":"dataset-id"}' | sha256sum = 581cbb749034f3d0fed7046c6416a063256c198eebc0325e9a9edcc4b73d363b
+# message: HelloAck
+# expect: ok
+08 01                    # field 1 rpc_version 1
+10 01                    # field 2 features 1
+1A 0C                    # field 3 limits, length 12
+08 80 80 04              #   field 1 max_control_body 65536
+10 80 80 40              #   field 2 max_data_frame 1048576
+18 01                    #   field 3 max_inflight_invocations 1
+20 10                    #   field 4 max_inflight_host_calls 16
+32 3D                    # field 6 config, length 61
+0A 19                    #   field 1 settings_json, length 25
+7B 22 72 65 71 75 69 72 65 64 22 3A 22 64 61 74 61 73 65 74 2D 69 64 22 7D
+                         #     {"required":"dataset-id"}
+12 20                    #   field 2 config_digest, length 32
+58 1C BB 74 90 34 F3 D0 FE D7 04 6C 64 16 A0 63
+25 6C 19 8E EB C0 32 5E 9A 9E DC C4 B7 3D 36 3B
