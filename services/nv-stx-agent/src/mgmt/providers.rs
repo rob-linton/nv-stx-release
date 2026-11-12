@@ -1818,9 +1818,9 @@ fn serve_export(ctx: &ExportContext, control: &Control) -> String {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     };
-    let family = lock().as_ref().map(|s| {
-        s.family_index(export_channel::FAMILY_ID, export_channel::FAMILY_MAJOR)
-    });
+    let family = lock()
+        .as_ref()
+        .map(|s| s.family_index(export_channel::FAMILY_ID, export_channel::FAMILY_MAJOR));
     let Some(Some(family)) = family else {
         return "the session did not negotiate nv-stx.telemetry-export.v1".to_owned();
     };
