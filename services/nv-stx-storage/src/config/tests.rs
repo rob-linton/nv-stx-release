@@ -1123,12 +1123,13 @@ fn s627_drive_writers_is_on_by_default() {
     }
 }
 
-/// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered`, no write advice, 1 MiB (CP-014's
-/// default, today's I/O). ALLOW: every read-mode word, both booleans and both threshold bounds load as given. DENY: any
-/// other word, a threshold outside 4096..=64 MiB and a wrongly typed value refuse the start (exit 78), never clamped.
+/// S6.29 (XO-approved design): the three data I/O keys. Absent: `direct`, write advice on, 1 MiB (CP-014's default
+/// since the p1ab A/B, 12 November 2026). ALLOW: every read-mode word, both booleans (an explicit `false` turns the
+/// default off) and both threshold bounds load as given. DENY: any other word, a threshold outside 4096..=64 MiB and a
+/// wrongly typed value refuse the start (exit 78), never clamped.
 #[cfg(feature = "data-path")]
 #[test]
-fn s629_the_data_io_keys_default_to_todays_io_and_refuse_anything_else() {
+fn s629_the_data_io_keys_default_to_direct_and_refuse_anything_else() {
     use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadMode};
     let d = parse_t(&file(values("dio-default"), ROLE)).expect("the default config starts");
     assert_eq!(d.data_io, DataIo::default());
@@ -1138,7 +1139,16 @@ fn s629_the_data_io_keys_default_to_todays_io_and_refuse_anything_else() {
             d.data_io.write_dontneed,
             d.data_io.direct_min_bytes
         ),
-        (ReadMode::Buffered, false, 1 << 20)
+        (ReadMode::Direct, true, 1 << 20)
+    );
+    // the previous I/O stays one explicit pair of keys away
+    let mut v = values("dio-buffered-off");
+    v[DATA_READ_MODE_KEY] = json!("buffered");
+    v[DATA_WRITE_DONTNEED_KEY] = json!(false);
+    let old = parse_t(&file(v, ROLE)).expect("loads").data_io;
+    assert_eq!(
+        (old.read_mode, old.write_dontneed),
+        (ReadMode::Buffered, false)
     );
     for (word, mode) in [
         ("buffered", ReadMode::Buffered),
