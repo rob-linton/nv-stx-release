@@ -2,7 +2,9 @@
 //! warp 1.3.1 retries a 503 silently, so 56 of 170 PUTs answered 503 while warp reported 0 errors; only the server can
 //! count them). Each final response head the lb frames is counted once ([`note`]): the S3 front end's
 //! (`pipeline::render::frame`) and the not-ready 503 (`serve::respond::render`). An interim `100 Continue` is not a
-//! response and is not counted.
+//! response and is not counted. Beside the classes it counts the streamed GETs whose client ended its connection during
+//! the body ([`StatusCounts::note_client_abort`], `client_aborts`): a client abort, logged at INFO, not a server fault
+//! (XO, 12 November 2026), and still a number a run can read.
 //!
 //! The counts run from the process start. Once the lb serves (`READY=1`) they are written as one `nvstx.log.v1` line
 //! (target [`TARGET`], message [`MESSAGE`]) every [`SUMMARY_EVERY`] and once more as the process exits
@@ -31,6 +33,7 @@ pub(crate) struct StatusCounts {
     s5xx: AtomicU64,
     s503: AtomicU64,
     other: AtomicU64,
+    client_aborts: AtomicU64,
 }
 
 /// One read of [`StatusCounts`].
@@ -42,6 +45,7 @@ pub(crate) struct Snapshot {
     pub(crate) s5xx: u64,
     pub(crate) s503: u64,
     pub(crate) other: u64,
+    pub(crate) client_aborts: u64,
 }
 
 impl StatusCounts {
@@ -53,6 +57,7 @@ impl StatusCounts {
             s5xx: AtomicU64::new(0),
             s503: AtomicU64::new(0),
             other: AtomicU64::new(0),
+            client_aborts: AtomicU64::new(0),
         }
     }
 
@@ -71,6 +76,11 @@ impl StatusCounts {
         }
     }
 
+    /// Counts one streamed GET whose client ended its connection during the body (its response head was counted).
+    pub(crate) fn note_client_abort(&self) {
+        self.client_aborts.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             s2xx: self.s2xx.load(Relaxed),
@@ -79,6 +89,7 @@ impl StatusCounts {
             s5xx: self.s5xx.load(Relaxed),
             s503: self.s503.load(Relaxed),
             other: self.other.load(Relaxed),
+            client_aborts: self.client_aborts.load(Relaxed),
         }
     }
 }
@@ -101,6 +112,7 @@ pub(crate) fn log_summary(s: Snapshot, last: bool) {
         status_5xx = s.s5xx,
         status_503 = s.s503,
         status_other = s.other,
+        client_aborts = s.client_aborts,
         last,
         "{MESSAGE}"
     );
@@ -174,6 +186,7 @@ mod tests {
                 s5xx: 2,
                 s503: 1,
                 other: 2,
+                client_aborts: 0,
             }
         );
     }
@@ -189,6 +202,7 @@ mod tests {
             s5xx: 5,
             s503: 4,
             other: 0,
+            client_aborts: 3,
         };
         let ((), lines) = crate::log::capture::logged(|| log_summary(s, true));
         let r = crate::log::capture::one_record(&lines, MESSAGE);
@@ -201,6 +215,7 @@ mod tests {
             ("status_5xx", 5),
             ("status_503", 4),
             ("status_other", 0),
+            ("client_aborts", 3),
         ] {
             assert_eq!(f[name], want, "{name}: {r}");
         }
