@@ -52,7 +52,10 @@ use super::{
     host_header, load_token, print_identity, problem_exit, report_failure, transport_exit,
 };
 
+mod keypair;
 mod prompt;
+
+pub(crate) use keypair::{KEY_FILE_ARGUMENT, run_key_login, subject};
 
 /// The verified connection `login` and `logout` use: a node's `agent.mgmt` pinned by its `MK` ([`NodeWire`]), or a
 /// console pinned by its TLS anchor (`crate::console`).
@@ -523,6 +526,23 @@ pub(crate) fn run_login(
     };
     drop(body);
     drop(password);
+    finish_login(w, &host, dest, status, &answer, owned, out, err)
+}
+
+/// A login's answer (`POST /v1/auth/sessions`, or a provider mechanism's `complete`): a refusal writes nothing and
+/// exits by its problem; a `LoginResponse` whose access token is an `nvx1a_` token is written to `dest` and the
+/// session printed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_login(
+    w: &impl Wire,
+    host: &str,
+    dest: &Path,
+    status: u16,
+    answer: &Wiped,
+    owned: &OwnerCheck,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     w.identity(err);
     if !(200..300).contains(&status) {
         // a refusal writes nothing, and an existing token file stays as it was
@@ -556,7 +576,7 @@ pub(crate) fn run_login(
     if let Err(e) = prepare_destination(dest, owned).and_then(|()| install_token(dest, &line.0)) {
         // XO follow-up on #1500 (review L3): a session nobody holds is ended, best effort, with the token just issued;
         // the exit stays non-zero either way, and only a 2xx (or the 401 of a session already gone) says it ended
-        let ended = logout_head(&host, access)
+        let ended = logout_head(host, access)
             .ok()
             .map(|h| Wiped(h.into_bytes()))
             .and_then(|h| w.send(&[h.0.as_slice()]).ok())
