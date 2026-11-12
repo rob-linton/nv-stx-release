@@ -31,6 +31,7 @@ fn seed_bucket(md: &Mem, ctx: &RequestContext) {
         bucket_policy_generation: 1,
         state: BucketState::Active as i32,
         context: b.to_cbe_vec(),
+        provider_attachment: Vec::new(),
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();

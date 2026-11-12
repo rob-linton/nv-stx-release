@@ -2124,6 +2124,7 @@ mod policy_state {
                 bucket_policy_generation: policy_gen,
                 state: BucketState::Active as i32,
                 context: ctx(b, 5).to_cbe_vec(),
+                provider_attachment: Vec::new(),
             },
         );
         for stripe in 0..16 {
@@ -2791,6 +2792,7 @@ mod policy_state {
                 bucket_policy_generation: 7,
                 state: BucketState::Active as i32,
                 context: ctx(PHOTOS, 5).to_cbe_vec(),
+                provider_attachment: Vec::new(),
             },
         );
         assert_eq!(call(&a, &m, &st, &lb(), &photos()), Err(md));
@@ -3399,6 +3401,7 @@ mod policy_state {
                     bucket_policy_generation: 1,
                     state: state as i32,
                     context: ctx(id_b, 5).to_cbe_vec(),
+                    provider_attachment: Vec::new(),
                 },
             );
         }

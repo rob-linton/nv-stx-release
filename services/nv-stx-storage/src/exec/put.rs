@@ -47,7 +47,8 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
+    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, RetentionJudgement,
+    chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_object_io::pipeline::quota::{ReleaseRequest, Released, ReserveRequest};
@@ -242,6 +243,23 @@ pub(super) fn version_policy()
     {
         None
     }
+}
+
+/// The one place a publication samples qualified time for its bucket's default retention rule (owner ruling
+/// nv-stx-8c 7(iii), 10 November 2026: the storage time Evaluator, once per publication, before the publication
+/// transaction). It returns `None` (time not qualified) in every build: storage's Evaluator runs in reporting mode with
+/// no source (`serve.rs`, SEAM-06 OD-LK-08), and the bed clock is barred from retention (SEAM-06 §3.15.4 item 8,
+/// OD-LK-25). So a PUT or Complete into a bucket with a default rule is refused `LK_TIME_UNQUALIFIED` (SEAM-06
+/// OD-LK-07 interim), never published unprotected.
+///
+/// When time is qualified, this returns `TrustedTime::now()`'s interval, and the CHECK of 7(iii) applies: the version's
+/// `Last-Modified` (its creation) must not be later than the sample its retain-until is computed from. Either stamp the
+/// creation from this same sample, or compute retain-until from the later of the two (SEAM-06 INV-LK-35: from
+/// `upper`).
+// SEAM-06 INV-LK-31: never the system clock, a TSO or a file time
+pub(crate) fn retention_time_sample()
+-> Option<nv_stx_object_io::pipeline::versioning::QualifiedTime> {
+    None
 }
 
 /// What a marker reconcile read (§7.2 step 5a).
@@ -1878,6 +1896,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 job: None,
                 // a part is not a version (multipart in a versioned bucket stays refused, S4.6 slice 2b)
                 versioning: None,
+                // a part commit publishes no version (G11 runs at Complete); unused by `commit_part`
+                retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
                 ec: None,
@@ -1999,6 +2019,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 slice 2: the installed version-lifecycle provider decides inside the attempt (none: Unversioned
             // only)
             versioning: version_policy(),
+            // S4.6 Object Lock slice 2 step 2d (owner ruling nv-stx-8c 7(ii)): G11 in every attempt, on the field 64 it
+            // reads, with the one time sample of this publication (7(iii)), taken here, before the transaction
+            retention: RetentionJudgement::InTransaction(retention_time_sample()),
             // S4.6 slice 3: the holding the opened token named (WriterLockHeld), or none (NoWriterLock)
             writer: self.writer,
             // S4.12 slice 1: an erasure-coded PUT's descriptor and parity rows commit with its version
@@ -2239,6 +2262,10 @@ pub(crate) enum Early {
     /// publication's `Guard::NoWriterLock` refuses (its code), or one that does not read: nothing was prepared or
     /// published, and the PUT takes the two-sync path, whose publication guard answers it before any answer.
     Locked(nv_stx_errors::ErrorCode),
+    /// S4.6 Object Lock slice 2 step 2d (OL2 D1): the permit view (at this PUT's `T`) holds the bucket's field 64, so
+    /// the bucket is lock-enabled: nothing was prepared or published, and the PUT takes the two-sync path, answered only
+    /// after its publication (whose G11 judges the default rule).
+    LockEnabled,
 }
 
 /// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync PUT's permit view, read on its own thread while the PUT's body streamed
@@ -2818,6 +2845,13 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 _,
             )) => {
                 return Early::Normal;
+            }
+            // SEAM-05 INV-IO-01: one-sync is off for lock-enabled buckets (OL2 D1, nv-stx5 + nv-stx-8c, 10 Nov 2026).
+            // Field 64 present in the view at this PUT's T: it is answered only after its own publication, whose G11
+            // may refuse it, so a G11 refusal never loses an acknowledged PUT. Absent at T, the bucket had no rule at the
+            // PUT's order stamp, and its publication is never re-judged (`RetentionJudgement::DecidedAtStamp`)
+            Ok((v, _, _, _)) if !v.bucket_lock().is_empty() => {
+                return Early::LockEnabled;
             }
             Ok((v, ts, _, _)) => (Some(v), ts),
             Err(_) => (None, None),

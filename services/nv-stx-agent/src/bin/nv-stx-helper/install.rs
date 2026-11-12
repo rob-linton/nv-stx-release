@@ -41,8 +41,12 @@
 //!    at the pin's `artifact_digest`, which must be kind `native-dependency` and carry the pin's `name`; then
 //!    `releases/native-deps/<name>/<release_id>` must pass step 3 against it. A missing staged manifest or tree is
 //!    `DEP_DEPENDENCY_MISSING`; a kind or name other than the pin's, or a tree that fails step 3, is
-//!    `DEP_ARTIFACT_DIGEST_MISMATCH`; either refuses the whole activation before anything changes. Dependencies of any
-//!    other kind are not bound here;
+//!    `DEP_ARTIFACT_DIGEST_MISMATCH`; either refuses the whole activation before anything changes. When the dependent
+//!    is a core kind on `generic-host` (derived from its own pinned manifest by `vendor_pins_apply`, never from the
+//!    request; false for every provider), every file of the installed tree, opened beneath it with no symlink, is read
+//!    by the verifier's own step-7 reader `files_vendor_linked`: a vendor-pinned base name, `DT_SONAME` or `DT_NEEDED`,
+//!    or an unreadable ELF is `DEP_PRIVILEGE_EXCEEDED` (SEAM-19 owner ruling, XO-approved, 12 November 2026).
+//!    Dependencies of any other kind are not bound here;
 //! 5. `installations/<instance>/` created 0755 when absent, and opened with no symlink; then each bind's current
 //!    state is read, never followed: `installations/<instance>/native-deps/<name>` absent, or a root-owned symlink
 //!    whose `readlinkat` text is exactly `../../../releases/native-deps/<name>/<release_id>` (left as it is) or the
@@ -74,11 +78,11 @@ use std::os::fd::OwnedFd;
 
 use nv_stx_config::bootstrap::interim_provider_entrypoint;
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
-use nv_stx_package::ArtifactDigest;
 use nv_stx_package::digest::{Hasher, Sha256Bytes, hex};
 use nv_stx_package::manifest::{ArtifactKind, ExecutionClass, FileEntry, FileMode};
 use nv_stx_package::pinned::PinnedManifest;
 use nv_stx_package::verify::MAX_MANIFEST_BYTES;
+use nv_stx_package::{ArtifactDigest, ArtifactManifest, DepCode};
 use rustix::fs::{
     AtFlags, Dir, FileType, Gid, Mode, OFlags, RenameFlags, ResolveFlags, Stat, Uid, fchmod,
     fchown, fstat, fsync, mkdirat, openat, openat2, readlinkat, renameat, renameat_with, symlinkat,
@@ -970,12 +974,62 @@ fn native_dependencies(
                 format!("{shown} is not the verified dependency ({e})"),
             )
         })?;
+        // SEAM-19 INV-DEP-58: a generic-host core dependent never binds a tree carrying or linking vendor-pinned code
+        bind_vendor_check(m.manifest(), dm.manifest(), &tree, &shown)?;
         binds.push(Bind {
             name: dep.name.clone(),
             release_id: rid.to_owned(),
         });
     }
     Ok(binds)
+}
+
+/// Whether `dependent` is one SEAM-19 §3.28.2 step 7's vendor-pins rule covers (a core kind on `generic-host`), from
+/// its own pinned manifest's kind and declared profile (absent = `bluefield`), never from a request field.
+fn core_dependent(dependent: &ArtifactManifest) -> bool {
+    nv_stx_package::vendor_pins_apply(
+        dependent.artifact_kind,
+        dependent.target.deployment_profile.unwrap_or_default(),
+    )
+}
+
+/// ActivateGeneration's step 4 bind-time vendor check (module doc; SEAM-19 owner ruling, XO-approved, 12 November
+/// 2026): for a [`core_dependent`], the installed tree of `dep` read with the verifier's own step-7 reader
+/// ([`nv_stx_package::files_vendor_linked`]) must carry and link nothing vendor-pinned, an unreadable ELF or file
+/// counting as linked; any other dependent is not checked.
+fn bind_vendor_check(
+    dependent: &ArtifactManifest,
+    dep: &ArtifactManifest,
+    tree: &OwnedFd,
+    shown: &str,
+) -> Result<(), Refusal> {
+    if !core_dependent(dependent) {
+        return Ok(());
+    }
+    if nv_stx_package::files_vendor_linked(dep, |p| open_installed(tree, p)) {
+        return Err(Refusal::coded(
+            DepCode::PrivilegeExceeded.as_str(),
+            format!(
+                "{shown} carries or links vendor-pinned code (SEAM-10), or a file of it cannot be read; not bound to a \
+                 generic-host {} artifact",
+                dependent.artifact_kind.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// One listed file of an installed tree, for [`nv_stx_package::files_vendor_linked`]: a plain relative path opened
+/// beneath `tree` with no symlink in any component, which must be a regular file (anything else fails closed).
+fn open_installed(tree: &OwnedFd, rel: &str) -> std::io::Result<File> {
+    if !plain_relative(rel) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let fd = fsview::open_file(tree, rel)?;
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(File::from(fd))
 }
 
 /// Whether `bind`'s link in `installations/<inst>/native-deps/` (`nd`) must be written: `false` when it already names

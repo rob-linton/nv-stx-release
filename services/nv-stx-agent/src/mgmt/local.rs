@@ -1739,10 +1739,19 @@ pub(crate) fn problem_body_reconciled(
                         "expected_config_generation" => {
                             "required: a canonical decimal string; \"0\" when no config is applied".to_owned()
                         }
+                        // S2.2 task 7b: the service-upgrade plan names the same two members, for a native-dependency
                         "staged_artifact_digest" => {
-                            "the digest of a verified core artifact staged on this node".to_owned()
+                            "the digest of a verified artifact of the request's artifact_kind staged on this node"
+                                .to_owned()
                         }
-                        "artifact_kind" => "\"core\"".to_owned(),
+                        "artifact_kind" => {
+                            "\"core\" on /v1/system/upgrades, \"native-dependency\" on /v1/system/service-upgrades"
+                                .to_owned()
+                        }
+                        // the plugin-installation create: the release must be a provider (SEAM-17 §3.14.2)
+                        "release.artifact_digest" => {
+                            "the digest of a verified provider artifact staged on this node".to_owned()
+                        }
                         // S2.2 task 5d-a: the installation removal's query
                         "teardown" => {
                             "at most one teardown=drain or teardown=cancel, nothing else in the query"
@@ -1769,8 +1778,8 @@ pub(crate) fn problem_body_reconciled(
     Some((status, serde_json::to_vec(&p).ok()?))
 }
 
-/// The RFC 6901 pointer of a refused field: `/<field>`, and for an indexed path such as `sinks[3].endpoint` (WP-D3-22
-/// task 3) `/sinks/3/endpoint`.
+/// The RFC 6901 pointer of a refused field: `/<field>`, for an indexed path such as `sinks[3].endpoint` (WP-D3-22
+/// task 3) `/sinks/3/endpoint`, and for a member path such as `release.artifact_digest` `/release/artifact_digest`.
 fn field_pointer(f: &str) -> String {
     if f.contains('[') {
         format!(
@@ -1778,7 +1787,7 @@ fn field_pointer(f: &str) -> String {
             f.replace('[', "/").replace("].", "/").replace(']', "")
         )
     } else {
-        format!("/{f}")
+        format!("/{}", f.replace('.', "/"))
     }
 }
 

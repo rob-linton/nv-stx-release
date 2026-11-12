@@ -929,6 +929,7 @@ impl Case {
             gate: None,
             job: None,
             versioning: None,
+            retention: Default::default(),
             writer: None,
             ec: None,
         }
