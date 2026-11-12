@@ -926,6 +926,12 @@ impl ProviderSet {
         self.reconcile_owed.store(true, Ordering::SeqCst);
     }
 
+    /// Whether a reconcile is owed to the ticker (a test with no ticker reads what a route asked for).
+    #[cfg(test)]
+    pub(crate) fn reconcile_is_owed(&self) -> bool {
+        self.reconcile_owed.load(Ordering::SeqCst)
+    }
+
     /// The same set with a test's restart interval (the Stop interval too) and tick.
     #[cfg(test)]
     pub(crate) fn with_restart_timing(mut self, interval: Duration, tick: Duration) -> Self {
