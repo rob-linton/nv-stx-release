@@ -9,8 +9,9 @@
 //!   does not finish within [`POOL_OPEN_TIMEOUT`] is aborted and not retried in this process; a failed discovery is
 //!   retried every [`POOL_RETRY_INTERVAL`] (it never latches, §8a); any other refusal is SEAM-04 §3.4 `failed` until a
 //!   restart. A refusal is logged at `warn` once per (mount, kind) transition, the mount escaped ([`mount_text`]).
-//! - [`GetHost`] hosts the GET engine over exactly one open pool (lane nv-stx's Q3 ruling): more than one pool open, or
-//!   a GET pool that cannot be allocated, leaves the role `engine_stage_no_worker`.
+//! - [`GetHost`] hosts the GET engine over every open pool, one [`crate::drives::DriveSet`] drive each (S6.27, which
+//!   lifts lane nv-stx's Q3 one-pool ruling): no open pool, a set the drives refuse, or a GET pool that cannot be
+//!   allocated, leaves the role `engine_stage_no_worker`.
 //! - The sizes are one place: [`GET_SLOT_BYTES`], [`GET_READ`], [`GET_POOL`], [`READ_WORKERS`].
 //!
 //! Storage start writes nothing to a pool (SEAM-19 §3.12, 0.39): the first write on a pool follows `open`'s full §3.4
@@ -678,8 +679,9 @@ impl<P, H: Host<P> + ?Sized> Host<P> for Box<H> {
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod spool;
 
-/// Hosts object-io's GET engine over the one open pool, on the read runtime. P3b-2 S4: in every `data-path` build (a
-/// product start with an exec server hosts it from S5); the spool stays the bed's.
+/// Hosts object-io's GET engine over the open pools (S6.27: their [`crate::drives::DriveSet`]), on the read runtime.
+/// P3b-2 S4: in every `data-path` build (a product start with an exec server hosts it from S5); the spool stays the
+/// bed's.
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) struct GetHost<M> {
     meta: Option<M>,
@@ -688,7 +690,7 @@ pub(crate) struct GetHost<M> {
     /// D9-4 PILOT: the exec server, given the engine and the opened store once hosted.
     #[cfg(feature = "data-path")]
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
-    /// WP-D0-11 PR-1: the mount whose spool takes the read path's stage lines (the bed's one pool).
+    /// WP-D0-11 PR-1: the mount whose spool takes the read path's stage lines (the bed's first pool).
     #[cfg(feature = "bed-config-source")]
     spool_mount: Option<PathBuf>,
 }
@@ -737,22 +739,25 @@ impl<M> GetHost<M> {
 }
 
 #[cfg(any(test, feature = "data-path"))]
-impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 'static> Host<P>
-    for GetHost<M>
+impl<
+    M: SnapshotSource + Send + Sync + 'static,
+    P: EncodedStore + crate::drives::PoolIdOf + Send + Sync + 'static,
+> Host<P> for GetHost<M>
 {
-    fn host(&mut self, mut pools: Vec<P>) -> Hosted {
+    fn host(&mut self, pools: Vec<P>) -> Hosted {
         let keep_pools = |pools: Vec<P>| Hosted {
             sources: Sources::none(),
             keep: Box::new(pools) as Box<dyn Any + Send>,
         };
-        if pools.len() != 1 {
+        // S6.27 (lifts lane nv-stx's Q3 one-pool ruling): every open pool, one drive each; R1: the opener opened every
+        // configured pool or none, so an empty set is the only one refused here
+        if pools.is_empty() {
             tracing::warn!(
-                pools = pools.len(),
-                "storage: the GET engine is hosted over exactly one open pool (lane nv-stx's Q3 ruling); the role reads engine_stage_no_worker"
+                "storage: no open pool to host the GET engine over; the role reads engine_stage_no_worker"
             );
             return keep_pools(pools);
         }
-        let (Some(meta), Some(store)) = (self.meta.take(), pools.pop()) else {
+        let Some(meta) = self.meta.take() else {
             return keep_pools(pools);
         };
         // SEAM-09 INV-TR-05: the GET pool alone skips the release wipe for a verified lease and keeps its bytes for the
@@ -761,7 +766,20 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(err.code = "ERR_INTERNAL", error = ?e, "storage: the GET lease pool cannot be allocated; the role reads engine_stage_no_worker");
-                return keep_pools(vec![store]);
+                return keep_pools(pools);
+            }
+        };
+        let n = pools.len();
+        // the set refuses two pools with one ID or a worker thread that cannot start: fail closed, nothing hosted (the
+        // pools it was given are closed with it)
+        let store = match crate::drives::DriveSet::new(pools, crate::drives::DriveConfig::GENERIC) {
+            Ok(set) => set,
+            Err(e) => {
+                tracing::error!(err.code = %e.code(), pools = n, "storage: the open pools cannot be driven; the role reads engine_stage_no_worker");
+                return Hosted {
+                    sources: Sources::none(),
+                    keep: Box::new(()) as Box<dyn Any + Send>,
+                };
             }
         };
         let store = Arc::new(store);
@@ -904,11 +922,8 @@ pub(crate) fn bed_opening(
         ),
         host: GetHost::new(bed.meta.clone(), read)
             .with_sink(sink)
-            // the bed's one pool: its mount takes the spool (with several mounts the hosted pool is not known here)
-            .with_spool(match mounts {
-                [one] => Some(one.clone()),
-                _ => None,
-            }),
+            // the first pool's mount takes the spool (S6.27: with several pools, still one spool, the first mount's)
+            .with_spool(mounts.first().cloned()),
     }
 }
 

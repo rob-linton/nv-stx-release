@@ -29,8 +29,14 @@ use crate::serve::{StopSource, serve_until_stop};
 
 // ---- doubles --------------------------------------------------------------------------------------------------
 
-/// An opened pool: never read here (engine health needs no read).
-struct TestPool;
+/// An opened pool, with its registration's pool ID: never read here (engine health needs no read).
+struct TestPool([u8; 16]);
+
+impl crate::drives::PoolIdOf for TestPool {
+    fn pool_id(&self) -> [u8; 16] {
+        self.0
+    }
+}
 
 impl EncodedStore for TestPool {
     async fn write_records(
@@ -118,7 +124,7 @@ impl PoolLifecycle for Lc {
             .unwrap()
             .push((mount.to_path_buf(), *reg));
         match self.acts.get(mount).copied().unwrap_or(Act::Refuse) {
-            Act::Open => Ok(TestPool),
+            Act::Open => Ok(TestPool(reg.pool_id)),
             Act::Refuse => Err(NvStxError::builder(pf::PF_POOL_UNAVAILABLE).build()),
             Act::Hang => {
                 let _flag = DropFlag(Arc::clone(&self.dropped));
@@ -921,23 +927,41 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     let _ = std::fs::remove_dir_all(&mount);
 }
 
-/// Lane nv-stx's Q3 ruling. DENY: with two pools open the GET engine is not hosted and the role reads
-/// `engine_stage_no_worker`; the pools stay open (they are what is kept).
+/// S6.27 (lifts lane nv-stx's Q3 one-pool ruling). ALLOW: with two pools open the GET engine is hosted over both (one
+/// `DriveSet` drive each) and the role is ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_open_pools_host_no_engine() {
+async fn two_open_pools_host_the_engine_over_both() {
     let mut o = get_opening(
         &[(A, Act::Open), (B, Act::Open)],
         &[A, B],
         GetHost::new(NoMeta, Handle::current()),
     );
     let r = run_until(&mut o, 2, Duration::from_secs(1)).await;
-    assert_eq!(r.statuses, vec![not_open(), no_worker()]);
-    let keep = r.hosted.expect("hosted");
-    assert!(!keep.is::<GetEngine<NoMeta>>());
     assert_eq!(
-        keep.downcast::<Vec<TestPool>>().expect("the pools").len(),
-        2
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
     );
+    let keep = r.hosted.expect("hosted");
+    assert!(
+        keep.is::<Arc<GetEngine<NoMeta>>>(),
+        "the engine is what is kept"
+    );
+}
+
+/// S6.27 DENY: two open pools with one pool ID are not driven (a locator could not tell them apart): no engine, and the
+/// role reads `engine_stage_no_worker`. Also no engine over an empty set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_pools_with_one_id_or_none_host_no_engine() {
+    let mut h = GetHost::new(NoMeta, Handle::current());
+    let r = h.host(vec![TestPool([0x81; 16]), TestPool([0x81; 16])]);
+    assert!(r.sources.read.is_none(), "no engine health");
+    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
+    let mut h = GetHost::new(NoMeta, Handle::current());
+    let r = Host::<TestPool>::host(&mut h, Vec::new());
+    assert!(r.sources.read.is_none());
+    assert!(!r.keep.is::<Arc<GetEngine<NoMeta>>>());
 }
 
 /// DENY: an open role whose GET lease pool cannot be allocated hosts no engine and reads `engine_stage_no_worker`.
@@ -1119,6 +1143,12 @@ fn no_write_path_reaches_an_opened_pool() {
             concat!("spawn", "_batch_stage"),
             "crates/nv-stx-object-io/src/pipeline/durable.rs",
             concat!("pub fn spawn", "_batch_stage"),
+        ),
+        (
+            // S6.27: a per-drive write job, the batch `DriveIo::write` runs on a drive's worker
+            concat!("Write", "Job"),
+            "crates/nv-stx-object-io/src/pipeline/drive_io.rs",
+            concat!("pub struct Write", "Job"),
         ),
     ];
     for (_, file, decl) in needles {

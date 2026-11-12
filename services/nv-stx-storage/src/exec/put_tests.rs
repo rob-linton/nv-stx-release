@@ -2184,6 +2184,7 @@ mod bed_rerun {
                     store: &store,
                     scope: store_scope(),
                     reclaim: None,
+                    stripe: None,
                     publisher,
                     rt: rt.handle(),
                     keys: &KeyProviderHandle::Absent,
@@ -2805,6 +2806,7 @@ mod bed_rerun {
                         store,
                         scope: store_scope(),
                         reclaim: None,
+                        stripe: None,
                         publisher,
                         rt: rt.handle(),
                         keys: &KeyProviderHandle::Absent,
@@ -11416,9 +11418,9 @@ fn background_tick_skips_without_a_synced_stamp() {
         let r = Reclaimer::new(Duration::from_secs(3600), StampClock::Synced { read });
         r.note(&ctx(), [0x5A; 16]);
         let visited = std::cell::Cell::new(0);
-        let run = block_on(r.run_once(&md, &store, |_, _, _| {
+        let run = block_on(r.run_once(&md, &store, |_, _| {
             visited.set(visited.get() + 1);
-            None
+            Vec::new()
         }));
         assert_eq!(run, ReclaimRun::default(), "nothing retired or unlinked");
         assert_eq!(

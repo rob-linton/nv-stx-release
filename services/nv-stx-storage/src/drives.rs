@@ -60,6 +60,10 @@ impl DriveConfig {
         depth: DRIVE_DEPTH,
     };
     /// The `bluefield` profile: 2 threads per drive (8 cores, one data disk on fsp01 today).
+    #[allow(
+        dead_code,
+        reason = "S6.27: the GET host starts GENERIC until step 0 measures the bluefield profile"
+    )]
     pub(crate) const BLUEFIELD: Self = Self {
         threads: 2,
         depth: DRIVE_DEPTH,
@@ -182,6 +186,12 @@ impl<P: EncodedStore + PoolIdOf> DriveSet<P> {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(allocation, i);
         Ok(())
+    }
+
+    /// Every open pool's ID and store, in [`DriveIo::pools`] order: start replay, the replay floor and the reclaimer
+    /// run over each.
+    pub(crate) fn each(&self) -> impl Iterator<Item = (DriveId, &P)> {
+        self.drives.iter().map(|d| (d.id, &*d.store))
     }
 
     /// Whether the node has stopped taking writes after a drive failed (S6.27 R2).

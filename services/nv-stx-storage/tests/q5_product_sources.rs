@@ -16,12 +16,14 @@ use std::path::{Path, PathBuf};
 
 /// The write paths no product file may name (the bare identifiers, so every call form matches), split with `concat!`
 /// so this file never matches itself.
-const NEEDLES: [&str; 5] = [
+const NEEDLES: [&str; 6] = [
     concat!("write", "_records"),
     concat!("write", "_blocking"),
     concat!("start", "_write_path"),
     concat!("Put", "Session"),
     concat!("spawn", "_batch_stage"),
+    // S6.27: a per-drive write job (object-io `drive_io`), the batch a drive's worker writes
+    concat!("Write", "Job"),
 ];
 
 /// D9 pilot (MASTER_PLAN "INTEGRATE FIRST", with the stub digest and segment generation accepted): the PUT path is
