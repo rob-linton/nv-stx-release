@@ -123,7 +123,7 @@ impl ExecSlot {
             let wake = until.map_or(window, |u| u.min(window));
             if let Ok(guard) = tokio::time::timeout_at(wake, &mut lock).await {
                 return Ok(Slot {
-                    _guard: guard,
+                    guard: std::sync::Arc::new(guard),
                     progress: std::sync::Arc::clone(&self.progress),
                 });
             }
@@ -247,13 +247,44 @@ impl PutMetadata {
 /// A session's exec slot, held by one operation until it drops. Each step the operation makes, and its release, is
 /// progress for the relays waiting behind it ([`ExecSlot::take`]).
 pub(crate) struct Slot {
-    _guard: OwnedMutexGuard<()>,
+    /// The session's slot, shared with the operation's stream ([`Slot::link`]): it is released when both have gone.
+    guard: std::sync::Arc<OwnedMutexGuard<()>>,
     progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Slot {
     /// One step of the holder (a frame received, a window queued).
     fn step(&self) {
+        self.progress
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A hold on this slot for the operation's stream ([`Owned`]): an operation that ends before storage has ended
+    /// its stream keeps the session's slot through that stream's drain, bounded by [`BODY_IDLE`].
+    fn link(&self) -> SlotLink {
+        SlotLink {
+            _guard: std::sync::Arc::clone(&self.guard),
+            progress: std::sync::Arc::clone(&self.progress),
+            drain_idle: BODY_IDLE,
+        }
+    }
+}
+
+/// The session's exec slot as an operation's stream holds it ([`Slot::link`]). Storage serves one exec per session and
+/// refuses any other request while a stream is open (`DeclinedOverload`, a client 503), so a stream the operation gave
+/// up on keeps the slot until storage has ended it (S6.29 rt=4: an aborted GET's slot went at once, and the next
+/// relays' Dispatches were refused in bursts of up to 172 on one session).
+pub(crate) struct SlotLink {
+    _guard: std::sync::Arc<OwnedMutexGuard<()>>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// How long the drain waits for storage's next frame before it retires the session ([`BODY_IDLE`]; shorter in
+    /// tests).
+    drain_idle: Duration,
+}
+
+impl Drop for SlotLink {
+    fn drop(&mut self) {
+        // the slot's release (when this was its last hold) is progress for the relays waiting on it
         self.progress
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -1240,7 +1271,7 @@ impl ExecClient {
         let timer = crate::spans::Timer::start();
         let dispatched = self.dispatch(h, parts, target, grant, false, early).await;
         timer.end("exec.dispatch", dispatched.is_ok());
-        let stream = Owned(dispatched?, None);
+        let stream = Owned(dispatched?, None, Some(held.slot.link()));
         let until = until(h.deadline);
         let scope = h.scope.clone();
         let mut put = PutStream {
@@ -1387,6 +1418,8 @@ impl ExecClient {
             dispatched?,
             // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
             slots,
+            // and so does its hold on the session's exec slot
+            Some(held.slot.link()),
         );
         // relay slots whose window went to the client, not yet granted again
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
@@ -1734,6 +1767,7 @@ impl ExecClient {
             )
             .await?,
             None,
+            Some(held.slot.link()),
         );
         match recv_until(&mut stream, until).await? {
             Inbound::Response { body, .. } => {
@@ -1968,6 +2002,7 @@ impl ExecClient {
         let mut stream = Owned(
             self.dispatch(h, parts, target, grant, false, 0).await?,
             None,
+            Some(held.slot.link()),
         );
         let n = trailer.len();
         for (i, ev) in trailer.into_iter().enumerate() {
@@ -2016,7 +2051,12 @@ struct PartPermit {
 /// granted slots until it ends its half, so they go back to the pool when the drain reaches that frame, and are retired
 /// for the session's life (`StreamSlots`' drop) only if it never comes. Before, every aborted GET retired all of the
 /// session's slots, and that session's later GETs ran inline (R-E review M1).
-struct Owned(Stream, Option<StreamSlots>);
+///
+/// The third field holds the session's exec slot ([`SlotLink`]) the same way: a stream storage has not ended keeps it
+/// until the drain reaches storage's terminal frame, so the session's next Dispatch never meets the open stream (which
+/// storage refuses, one exec per session). A drain that hears nothing from storage for [`SlotLink`]'s bound retires
+/// the session and then releases the slot ([`Stream::abandon_within`]).
+struct Owned(Stream, Option<StreamSlots>, Option<SlotLink>);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -2027,9 +2067,21 @@ impl Drop for Owned {
             detail: String::new(),
         };
         let cancel = Zeroizing::new(cancel.encode_to_vec());
-        match self.1.take() {
-            Some(slots) => self.0.abandon_then(cancel, move || slots.finish()),
-            None => self.0.abandon(cancel),
+        // storage ended the stream (a completed operation): the slot goes now, with no drain
+        let ended = self.0.is_ended();
+        let link = self.2.take().filter(|_| !ended);
+        match (self.1.take(), link) {
+            (slots, Some(link)) => {
+                let idle = link.drain_idle;
+                self.0.abandon_within(cancel, Some(idle), move || {
+                    if let Some(slots) = slots {
+                        slots.finish();
+                    }
+                    drop(link);
+                });
+            }
+            (Some(slots), None) => self.0.abandon_then(cancel, move || slots.finish()),
+            (None, None) => self.0.abandon(cancel),
         }
     }
 }
@@ -3725,6 +3777,95 @@ mod copy_metadata_tests {
         let none = PutMetadata::from_stored(b"", &[], &[]);
         assert!(
             none.content_type.is_empty() && none.user_metadata.is_empty() && none.tags.is_empty()
+        );
+    }
+}
+
+#[cfg(all(test, feature = "bed-file-identity"))]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod abandoned_stream_slot_tests {
+    use super::*;
+    use crate::session::streams;
+    use crate::session::tests::acceptor::{Answer, Script};
+    use crate::session::tests::{case, lookup_envelope, with_streams};
+    use crate::session::{Held, SessionError};
+
+    /// A wait for the slot that finds no release within it ends in `ERR_DEADLINE_EXCEEDED`.
+    const SHORT: Duration = Duration::from_millis(150);
+
+    /// S6.29 rt=4 (XO, 12 November 2026): an operation that gives up before storage has ended its stream (a client
+    /// abort) keeps the session's exec slot until storage's terminal frame, since storage refuses any other request on
+    /// the session while that stream is open (`DeclinedOverload`, a client 503). Before the fix the slot was free at once
+    /// and the next relay's Dispatch was refused.
+    #[test]
+    fn an_abandoned_streams_slot_stays_taken_until_storage_ends_the_stream() {
+        let (c, storage) = case("slot-held");
+        let (release, held_answer) = std::sync::mpsc::channel();
+        let mut script = Script::meta(
+            &storage,
+            vec![Answer::Golden("meta-response-credential-answer")],
+        );
+        script.release = Some(held_answer);
+        let ((before, after), held, _) =
+            with_streams(&c, storage, script, async |client: streams::Client| {
+                let one = ExecSlot::default();
+                let slot = one.take(SHORT, None).await.expect("the free slot");
+                let s = client.open(lookup_envelope(1), false).await.expect("open");
+                let sent = s
+                    .queue_event(Zeroizing::new(vec![0xD0, 0x01]), true)
+                    .await
+                    .expect("queued");
+                sent.sent().await.expect("sent");
+                // the operation gives up while storage's half is still open
+                drop(Owned(s, None, Some(slot.link())));
+                drop(slot);
+                let before = one.take(SHORT, None).await.is_ok();
+                release.send(()).expect("release the answer");
+                let after = one.take(Duration::from_secs(5), None).await.is_ok();
+                (before, after)
+            });
+        assert!(
+            !before,
+            "DENY: the slot stays the abandoned stream's while storage's half is open"
+        );
+        assert!(after, "ALLOW: the slot is free at storage's terminal frame");
+        assert_eq!(
+            held,
+            Held::Stopped,
+            "a stream storage ended keeps its session"
+        );
+    }
+
+    /// The drain is bounded (XO, 12 November 2026): a stream storage never ends releases the slot after the drain's
+    /// idle bound, and its session is retired (lost, so `main` re-establishes it), never left with a hung stream.
+    #[test]
+    fn a_stream_storage_never_ends_frees_its_slot_at_the_bound_and_retires_the_session() {
+        let (c, storage) = case("slot-bound");
+        let script = Script::meta(&storage, vec![Answer::Never]);
+        let ((freed, waited, reopened), held, _) =
+            with_streams(&c, storage, script, async |client: streams::Client| {
+                let one = ExecSlot::default();
+                let slot = one.take(SHORT, None).await.expect("the free slot");
+                let s = client.open(lookup_envelope(1), false).await.expect("open");
+                let mut link = slot.link();
+                link.drain_idle = SHORT;
+                let start = Instant::now();
+                drop(Owned(s, None, Some(link)));
+                drop(slot);
+                let freed = one.take(Duration::from_secs(5), None).await.is_ok();
+                let waited = start.elapsed();
+                let reopened = client.open(lookup_envelope(2), false).await.is_ok();
+                (freed, waited, reopened)
+            });
+        assert!(freed, "ALLOW: the slot is released at the drain's bound");
+        assert!(waited >= SHORT, "DENY: not before the bound ({waited:?})");
+        assert!(
+            !reopened,
+            "DENY: the retired session opens no further stream"
+        );
+        assert!(
+            matches!(held, Held::Lost(SessionError::Local(_))),
+            "the session was retired: {held:?}"
         );
     }
 }
