@@ -2173,9 +2173,9 @@ pub(crate) async fn publish_group_paced<Md: MetadataAuthority, P: Pacer>(
     if reqs.is_empty() || reqs.len() > MAX_GROUP {
         return GroupOutcome::Failed(refuse(err::ERR_INTERNAL));
     }
-    // SEAM-03 INV-MD-04 (one scope per transaction) and INV-MD-02 (the scope from the kernel-minted context only): every
-    // member's context gives the same authority as the first one's, and `scope` is that authority (built for a renewed
-    // deadline or from the context itself); otherwise no member shares this transaction (refused before it begins)
+    // SEAM-03 INV-MD-04: one scope per transaction, and (INV-MD-02) the scope comes from the kernel-minted context only:
+    // every member's context gives the same authority as the first one's, and `scope` is that authority (built for a
+    // renewed deadline or from the context itself); otherwise no member shares this transaction (refused before it begins)
     let d = scope.deadline();
     let first = MetadataScope::for_maintenance(reqs[0].ctx, d);
     let own = MetadataScope::from_verified(reqs[0].ctx, ScopePurpose::ObjectIo)
