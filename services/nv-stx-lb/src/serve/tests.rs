@@ -1465,6 +1465,69 @@ fn handshakes_in_flight_and_their_queue_are_bounded() {
     });
 }
 
+/// #1998 (review M2, the XO's ask): `net.listeners.lb_s3.max_connections_per_source` reaches the listener's gate. The
+/// config goes through `listener_start`, as `run_with` does, into `serve::run`, the product accept loop. DENY: with 16
+/// configured, the 17th connection from one source is reset. PRESERVE: with the key unset (the 4,096 default), the same
+/// 17th connection completes TLS and is answered.
+#[test]
+fn the_configured_per_source_cap_reaches_the_listeners_gate() {
+    for cap in [Some(16usize), None] {
+        rt().block_on(async {
+            let mut c = cfg("lo", "127.0.0.1", 0);
+            c.lb_s3_per_source = cap;
+            let start = crate::listener_start(&c, &crate::Start::default());
+            // enough handshake slots that the 16 idle connections never delay the 17th's handshake
+            let limits = Limits {
+                handshakes: 64,
+                ..start.serve
+            };
+            let (acc, issuer) = acceptor();
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("harness: bind");
+            let addr = l.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                let _never = run(l, acc, limits, None, &mut tasks).await;
+            });
+            // the listen queue is FIFO, so these 16 are admitted before the 17th
+            let mut held = Vec::new();
+            for _ in 0..16 {
+                held.push(TcpStream::connect(addr).await.expect("connect"));
+            }
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            if cap.is_some() {
+                let mut tcp = tcp;
+                let mut b = [0u8; 1];
+                let got = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut b))
+                    .await
+                    .expect("DENY at once, never a wait");
+                assert_eq!(
+                    got.expect_err("DENY: the 17th from one source is reset")
+                        .kind(),
+                    std::io::ErrorKind::ConnectionReset
+                );
+            } else {
+                let mut tls = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    connector(&issuer).connect(name(), tcp),
+                )
+                .await
+                .expect("PRESERVE: no wait")
+                .expect("PRESERVE: the default admits the 17th");
+                tls.write_all(b"GET /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\n\r\n")
+                    .await
+                    .expect("request");
+                let mut got = Vec::new();
+                tls.read_to_end(&mut got).await.expect("clean close");
+                assert!(!got.is_empty(), "PRESERVE: answered");
+            }
+            drop(held);
+            server.abort();
+        });
+    }
+}
+
 #[test]
 fn a_refused_connection_is_reset_and_a_dropped_one_is_closed() {
     rt().block_on(async {
