@@ -400,6 +400,11 @@ impl DataPath {
         read_scopes(&self.pools, ctx, capability)
     }
 
+    /// S6.29-AIS-L1 option C: [`allocated`] over this node's pools.
+    fn allocated(&self, scope: &NamespaceScope) -> bool {
+        allocated(&self.pools, scope)
+    }
+
     /// S6.27: [`write_scopes`] over this node's pools.
     fn write_scopes(
         &self,
@@ -442,6 +447,21 @@ fn read_scopes(
         .filter_map(|p| store_scope(&p.allocations, ctx, capability, StoreOps::READ))
         .collect();
     ReadScopes::new(scopes, pools.iter().map(|p| p.id).collect())
+}
+
+/// S6.29-AIS-L1 option C (the SEAM-08 owner's ruling of 13 November 2026): whether any pool of `pools` holds an
+/// allocation of `scope`'s (tenant, namespace), from the in-memory allocation tables only (no metadata read, nothing
+/// reserved, checked or logged). A `Write` reservation it answers `false` is declined `DECLINED_INELIGIBLE`; an
+/// allocation the capacity gate refuses still counts, and its PUT keeps its `Dispatch`-time answer.
+fn allocated(pools: &[PoolData], scope: &NamespaceScope) -> bool {
+    pools.iter().any(|p| {
+        allocation_of(
+            &p.allocations,
+            *scope.tenant.as_bytes(),
+            *scope.namespace.as_bytes(),
+        )
+        .is_some()
+    })
 }
 
 /// S6.27: the kernel WRITE store scope of a request on every pool of `pools` whose allocation of the namespace has a
@@ -1403,6 +1423,16 @@ impl<S: ExecSource> ExecHost<S> {
                         scan_ms,
                         "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
                     );
+                } else {
+                    // E5b-3 (XO, 12 Nov 2026): the start-up scan's time is logged on every start, a clean one with
+                    // nothing to replay included, so its bound can be read beside the floor's skipped/scanned
+                    tracing::info!(
+                        namespace = %scope.namespace,
+                        found = 0,
+                        segments = scanned.len(),
+                        scan_ms,
+                        "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+                    );
                 }
                 continue;
             }
@@ -1480,6 +1510,7 @@ impl<S: ExecSource> ExecHost<S> {
                 damaged,
                 quarantined,
                 tail_unverified,
+                segments = scanned.len(),
                 scan_ms,
                 replay_ms = replay_started.elapsed().as_millis(),
                 published = n.published,
@@ -2831,19 +2862,22 @@ impl<S: ExecSource> SessionExec<S> {
         let t = super::spans::Timer::start();
         let whole = self.host.whole_digest(&scope.namespace);
         let ctx = Arc::clone(&a.ctx);
+        // S5.13 v2: in a bed build with spans attached, the resolve's `block_on` is split like the view's
+        let mut split = super::spans::ViewSplit::start_resolve(self.host.spans.attached());
         let got = match held {
-            Some(h) => {
-                rt.block_on(
-                    data.engine
-                        .get_held(ctx, &req, store_scope, a.execution, whole, h),
-                )
-            }
-            None => rt.block_on(
+            Some(h) => split.block_on(
+                &rt,
+                data.engine
+                    .get_held(ctx, &req, store_scope, a.execution, whole, h),
+            ),
+            None => split.block_on(
+                &rt,
                 data.engine
                     .get_with(ctx, &req, store_scope, a.execution, whole),
             ),
         };
         t.end("cp019.resolve", got.is_ok());
+        split.end(got.is_ok());
         let mut get = match got {
             Ok(g) => g,
             // E4 (a): the version's records are another node's: SEAM-08 SOURCE_MOVED before Accepted, so the lb drops
@@ -5871,7 +5905,13 @@ impl<S: ExecSource> ExecConn for SessionExec<S> {
         }
         // D37 item 4: no CP-019 view (one TSO and one TiKV read per operation, used only as a liveness check); the
         // reservation's tenancy check is row 1, and the Dispatch's own view runs row 0 before any work
-        match self.session.reserve_credits(env, r, Instant::now()) {
+        // S6.29-AIS-L1 option C: a Write reservation is declined when no open pool holds the namespace (no data path
+        // open yet: unknown, never declined on that)
+        let data = self.host.data.get();
+        match self
+            .session
+            .reserve_credits(env, r, Instant::now(), |s| data.map(|d| d.allocated(s)))
+        {
             Ok(g) => ok_with(proto::response_envelope::Body::CreditGrant(g)),
             Err(refused) => refused.to_response(),
         }

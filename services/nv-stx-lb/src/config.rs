@@ -82,6 +82,12 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     exec_sessions: Option<u32>,
+    /// S6.29-AIS-L1 option C (every build): whether a single-shot PutObject prefers a storage worker on the lb's own
+    /// node (`pipeline::exec::place`); absent means off. The locality preference is an unmeasured performance lever, so
+    /// it stays off until measured (the operator's "always measure first"); the namespace-eligibility handling (a
+    /// reserve-time decline cached, then one alternate) works either way.
+    #[serde(default)]
+    put_local_preference: Option<bool>,
     /// E4b, S5.6 (every build since S5.6): the storage nodes' 0x0021 sockets, absolute, one per node; absent means the
     /// one registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
     #[serde(default)]
@@ -602,6 +608,9 @@ pub(crate) struct LbConfig {
     /// D9-4c PILOT: the exec path's storage sessions per target (the bed's `exec_sessions`, 1..=32, default 32; a
     /// product build's is [`MAX_EXEC_SESSIONS`]), at most [`exec_sessions_for`] `lbs_per_storage`: the smaller wins.
     pub(crate) exec_sessions: u32,
+    /// S6.29-AIS-L1 option C: whether a single-shot PutObject prefers the lb's own node (the `put_local_preference`
+    /// key, every build, default off).
+    pub(crate) put_local_preference: bool,
     /// The `lbs_per_storage` key, 1..=[`MAX_LBS_PER_STORAGE`] (default 1).
     pub(crate) lbs_per_storage: u32,
     /// S6.27: the `md5_workers` key, 1..=16; `None`: the pool sizes itself from the CPUs (`pipeline::md5x::workers_for`).
@@ -963,6 +972,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(not(feature = "bed-file-identity"))]
     let exec_sessions = MAX_EXEC_SESSIONS;
+    // S6.29-AIS-L1 option C: off unless the file turns it on (measure first)
+    let put_local_preference = v.put_local_preference.unwrap_or(false);
     // SEAM-08 INV-RPC-16: every lb on one storage within its share of storage's sessions, or the last to start is
     // closed at once (no wire signal) and cannot form its pool
     let lbs_per_storage = v.lbs_per_storage.unwrap_or(1);
@@ -1049,6 +1060,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         catalog,
         topology,
         exec_sessions,
+        put_local_preference,
         lbs_per_storage,
         md5_workers,
         storage_targets,

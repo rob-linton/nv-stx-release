@@ -149,7 +149,8 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
 /// Addendum 11 (c): evict.py, the storage host's page-cache evictor, run for real on a scratch directory. ALLOW: one
 /// pass counts every regular file under the directory and fdatasyncs it with --sync. DENY: a symlink inside is never
 /// followed (its target outside is not counted), and a --dirs that is a symlink is refused (exit 2). The loop mode stops
-/// on its stop file and reports its passes.
+/// on its stop file and reports its passes. B17 (#2099): each record names the evicting account's uid and counts the
+/// directories it could not list, so an unlistable pool (another account's 0700 tree) is never a clean pass.
 #[test]
 fn evict_drops_every_regular_file_and_never_follows_a_symlink() {
     let r = py(r#"
@@ -170,15 +171,31 @@ loop = subprocess.Popen([sys.executable, '-I', tool, '--dirs', d, '--stop-file',
                         stdout=subprocess.PIPE, text=True)
 time.sleep(0.7); open(stop, 'w').close()
 lo, _ = loop.communicate(timeout=10)
+# B17: a directory this account cannot list is counted (root lists every directory, so no case then)
+locked = None
+if os.geteuid() != 0:
+    os.makedirs(os.path.join(t, 'drive2', 'nv-stx'))
+    with open(os.path.join(t, 'drive2', 'm'), 'wb') as f: f.write(b'y' * 10)
+    os.chmod(os.path.join(t, 'drive2', 'nv-stx'), 0)
+    locked = json.loads(run('--dirs', os.path.join(t, 'drive2'), '--once').stdout)
+    os.chmod(os.path.join(t, 'drive2', 'nv-stx'), 0o700)
 import shutil; shutil.rmtree(t)
 print(json.dumps({'once': json.loads(once.stdout), 'refused': refused.returncode, 'loop': json.loads(lo),
-                  'loop_rc': loop.returncode}))
+                  'loop_rc': loop.returncode, 'uid': os.geteuid(), 'locked': locked}))
 "#);
     assert_eq!(
         r["once"],
-        json!({"files": 2, "bytes": 5096, "failed": 0, "sync": true}),
+        json!({"files": 2, "bytes": 5096, "failed": 0, "unreadable_dirs": 0, "sync": true, "uid": r["uid"]}),
         "{r}"
     );
+    assert!(r["uid"].is_u64(), "{r}");
+    assert_eq!(r["loop"]["uid"], r["uid"], "{r}");
+    assert_eq!(r["loop"]["unreadable_dirs"], 0, "{r}");
+    if !r["locked"].is_null() {
+        // the readable file beside it still counts; the 0-mode pool is counted, never silently skipped
+        assert_eq!(r["locked"]["files"], 1, "{r}");
+        assert!(r["locked"]["unreadable_dirs"].as_u64().unwrap() >= 1, "{r}");
+    }
     assert_eq!(r["refused"], 2, "{r}");
     assert_eq!(r["loop_rc"], 0, "{r}");
     assert_eq!(
