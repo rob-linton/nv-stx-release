@@ -36,6 +36,10 @@ crc-fast      = { workspace = true }
 # `generic` and `bed-config-source` sets; P1 of the product data path). Without it the TLV is
 # an unknown critical TLV (PF_FORMAT_UNSUPPORTED).
 object-meta = []
+# S4.12 slice 1 (XO approval, 12 November 2026, option (a)): the SEAM-04 §3.12 stripe descriptor codec, whose one coding
+# scheme is the provisional 0x8001 (OD-PF-14 provisional, generic-host only, replaceable at M2). In no default set of
+# this crate; enabled by nv-stx-object-io's `ec-provisional`, which nv-stx-storage's `data-path` enables.
+ec-provisional = []
 
 [dev-dependencies]
 aws-lc-rs = { workspace = true }

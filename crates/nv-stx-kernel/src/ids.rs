@@ -375,6 +375,11 @@ impl<K: KernelIssued> IssuedBy<Storage> for K {}
 /// (WP-D2-03 task 1, pilot allocation, XO ruling of 9 November 2026) And 0x0046 `ReceiptId`, which the extension host
 /// inside nv-stx-storage mints for each gate answer (SEAM-16 §3.16.1, "minted by the broker"); its §3.2 cell says
 /// "Extension host", and the row naming storage's host is owed in the same docs PR.
+///
+/// (S4.12 slice 1, pilot allocation, XO approval of 12 November 2026) And 0x000B `EcGroupId`, the `stripe_id` of an
+/// erasure-coded PUT's stripe (SEAM-04 §3.12, INV-PF-34: a random ID from the OS CSPRNG), which nv-stx-storage mints
+/// when it writes the stripe; its §3.2 cell names CP-012, which the zero-plugin core does not link (XO standing order),
+/// and the row naming storage is owed in the same docs PR.
 pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
@@ -382,6 +387,7 @@ pub const STORAGE_PILOT_ISSUED: &[u16] = &[
     <nv_stx_types::id::DestinationGrantKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ReservationKind as IdKind>::KIND_CODE,
     <nv_stx_types::id::ReceiptKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::EcGroupKind as IdKind>::KIND_CODE,
 ];
 
 #[cfg(feature = "object")]
@@ -408,6 +414,10 @@ impl IssuedBy<Storage> for nv_stx_types::id::ReservationKind {}
 impl sealed::IssuedBy<Storage> for nv_stx_types::id::ReceiptKind {}
 #[cfg(feature = "object")]
 impl IssuedBy<Storage> for nv_stx_types::id::ReceiptKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::EcGroupKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::EcGroupKind {}
 
 /// (P9 9b-2; nv-stx's SEAM-02 ruling on Q3 (a), 9 November 2026) The kinds the storage marker draws only under the
 /// kernel feature `bootstrap-mint`: the cluster's first TenantId 0x0001 and NamespaceId 0x0002, drawn once by the
@@ -681,8 +691,8 @@ mod tests {
         .into();
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
-        // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2 and WP-D2-03 task 1, pilot) and exactly the six
-        // pilot kinds beyond them
+        // (S1.14 task 3, WP-D2-04 task 2, WP-D2-05 task 2, SEAM-21 slice 2, WP-D2-03 task 1 and S4.12 slice 1, pilot) and
+        // exactly the seven pilot kinds beyond them
         let pilot: BTreeSet<u16> = [
             admits::<nv_stx_types::id::PrincipalKind>(),
             admits::<nv_stx_types::id::CredentialKind>(),
@@ -690,12 +700,13 @@ mod tests {
             admits::<nv_stx_types::id::DestinationGrantKind>(),
             admits::<nv_stx_types::id::ReservationKind>(),
             admits::<nv_stx_types::id::ReceiptKind>(),
+            admits::<nv_stx_types::id::EcGroupKind>(),
         ]
         .into();
         assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
         assert_eq!(
             pilot,
-            [0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046].into()
+            [0x000F, 0x0018, 0x0045, 0x00B0, 0x00D8, 0x0046, 0x000B].into()
         );
     }
 
@@ -757,13 +768,16 @@ mod tests {
         assert!(q.to_text().starts_with("qr_"), "{}", q.to_text());
         let r = mint::<Storage, nv_stx_types::id::ReceiptKind>(&mut e).unwrap();
         assert!(r.to_text().starts_with("rp_"), "{}", r.to_text());
+        // S4.12 slice 1: an erasure-coded stripe's EcGroupId
+        let ec = mint::<Storage, nv_stx_types::id::EcGroupKind>(&mut e).unwrap();
+        assert!(ec.to_text().starts_with("ec_"), "{}", ec.to_text());
         assert_eq!(
             mint::<Storage, PrincipalKind>(&mut Zeros).unwrap_err(),
             DomainError::InvalidId
         );
         assert_eq!(
             STORAGE_PILOT_ISSUED,
-            &[0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046]
+            &[0x000F, 0x0018, 0x0045, 0x00D8, 0x00B0, 0x0046, 0x000B]
         );
     }
 

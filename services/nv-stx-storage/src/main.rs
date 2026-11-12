@@ -81,6 +81,9 @@ mod drives;
 // yet; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod exec;
+// S4.12 slice 1: the `ec_layout` key, the parity-coder injection point and the start's refusal without a coder
+#[cfg(feature = "data-path")]
+mod ec;
 mod serve;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
 #[cfg(feature = "bed-config-source")]

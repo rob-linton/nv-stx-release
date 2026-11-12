@@ -158,6 +158,14 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     object_meta_group_publication: bool,
+    /// S4.12 slice 1 ([`crate::ec::EC_LAYOUT_KEY`]): `"k+m"`, one-stripe erasure coding over the node's pools. Only a
+    /// `data-path` build accepts it (every other build: unknown key, exit 78); absent is off. It needs `drive_writers`
+    /// and at least k + m pools, and the start is refused until an EC coder is installed. Slice 1 limits: a PUT is
+    /// erasure-coded only when its body is at most k x 4 MiB (the engine record size; 16 MiB at 4+2) and cuts into
+    /// exactly k records; larger bodies, multipart parts and early-answered PUTs are written plain.
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    ec_layout: Option<String>,
     /// S6.20 E3b-3 ([`ONE_SYNC_AUDIT_RESERVE_KEY`]): the namespace T1 audit reserve's budget in events, read before a
     /// one-sync PUT is answered; [`crate::exec::audit_reserve::DEFAULT_BUDGET_EVENTS`] when absent. Data-path builds
     /// only (every other build: unknown key, exit 78).
@@ -1191,6 +1199,9 @@ pub(crate) struct StorageConfig {
     /// S6.28 L1's group publication ([`OBJECT_META_GROUP_PUBLICATION_KEY`]); off by default.
     #[cfg(feature = "data-path")]
     pub(crate) object_meta_group_publication: bool,
+    /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
+    #[cfg(feature = "data-path")]
+    pub(crate) ec_layout: Option<crate::ec::EcLayout>,
     /// S6.25 item 1(b): `[billing] metering_enabled` ([`METERING_ENABLED_KEY`]); `false` (the default) writes no
     /// metering evidence.
     #[cfg(feature = "bed-config-source")]
@@ -1690,6 +1701,15 @@ fn parse_inner(
             "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
         ))?),
     };
+    // S4.12 slice 1: refused at load when malformed or inconsistent with the rest of the file, never clamped
+    #[cfg(feature = "data-path")]
+    let ec_layout = match &v.ec_layout {
+        None => None,
+        Some(raw) => Some(
+            crate::ec::parse_layout(raw, v.drive_writers, pools.len())
+                .map_err(|rule| field(crate::ec::EC_LAYOUT_KEY, rule))?,
+        ),
+    };
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(StorageConfig {
         pools,
@@ -1745,6 +1765,8 @@ fn parse_inner(
         )?,
         #[cfg(feature = "data-path")]
         object_meta_group_publication: v.object_meta_group_publication,
+        #[cfg(feature = "data-path")]
+        ec_layout,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
         #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
