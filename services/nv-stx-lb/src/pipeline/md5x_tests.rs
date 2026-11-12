@@ -136,13 +136,22 @@ fn split_window(s: &mut Md5State, w: &[u8]) -> (usize, usize) {
     (start, start + aligned)
 }
 
-/// Lane mixes: 1..=LANES messages of random lengths, cut into random windows, hashed in batches of random subsets
-/// (so lanes start, run out and restart at different blocks), each digest equal to the md-5 crate's.
+/// Lane mixes at every level this CPU runs (S6.27 b1), the forced baseline included: 1..=LANES + 3 messages of random
+/// lengths (more than one batch at every level), cut into random windows, hashed in batches of random subsets (so
+/// lanes start, run out and restart at different blocks), each digest equal to the md-5 crate's.
 #[test]
 fn batches_equal_md5_crate_for_random_lane_mixes() {
+    let levels = Level::supported();
+    assert!(levels.contains(&Level::BASELINE));
+    for level in levels {
+        lane_mixes(level);
+    }
+}
+
+fn lane_mixes(level: Level) {
     let mut r = Rng(0x2545_f491_4f6c_dd1d);
-    for round in 0..300 {
-        let n = r.below(LANES) + 1;
+    for round in 0..200 {
+        let n = r.below(LANES + 3) + 1;
         let msgs: Vec<Vec<u8>> = (0..n)
             .map(|_| {
                 let len = r.below(20_000);
@@ -172,7 +181,7 @@ fn batches_equal_md5_crate_for_random_lane_mixes() {
                     }
                 }
                 let slices: Vec<&[u8]> = runs.iter().map(|(_, w, a, b)| &w[*a..*b]).collect();
-                hash_runs(&mut refs, &slices);
+                hash_runs_at(level, &mut refs, &slices);
             }
             for (l, w, _, b) in &runs {
                 states[*l].keep_tail(&w[*b..]);
@@ -182,10 +191,27 @@ fn batches_equal_md5_crate_for_random_lane_mixes() {
             assert_eq!(
                 states[l].clone().finalize(),
                 reference(&msgs[l]),
-                "round {round} lane {l}"
+                "{} round {round} lane {l}",
+                level.name()
             );
         }
     }
+}
+
+/// S6.27 b1: the fill counts are per batch size, and taking them empties them.
+#[test]
+fn fill_counts_batches_by_their_size_and_take_resets_them() {
+    let f = Fill {
+        batches: std::array::from_fn(|_| AtomicU64::new(0)),
+        logged_ms: AtomicU64::new(0),
+        start: Instant::now(),
+    };
+    for k in [1, 4, 4, 16, MAX_LANES + 1] {
+        // MAX_LANES + 1 cannot happen; it is dropped, never a panic
+        f.record(Level::BASELINE, k);
+    }
+    assert_eq!(f.take(), (4, 25, "1:1 4:2 16:1".to_owned()));
+    assert_eq!(f.take(), (0, 0, String::new()));
 }
 
 /// `compress::<LANES>` lane `l` equals `compress::<1>` on lane `l`'s block alone, for random chaining values.
