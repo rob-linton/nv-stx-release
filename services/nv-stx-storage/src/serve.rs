@@ -889,6 +889,8 @@ async fn start_and_serve(
     #[cfg(feature = "bed-config-source")]
     if let Some(ack) = &bench {
         ack.set_group_publication(cfg.object_meta_group_publication);
+        // E5b tail run: the bed's publication hold file, absent unless the bed sets it
+        ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;

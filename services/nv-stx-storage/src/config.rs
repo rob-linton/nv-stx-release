@@ -770,6 +770,12 @@ pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
 
+/// E5b tail run (XO ruling 3, 12 November 2026): the key path of the bed's publication hold file. While the file
+/// exists, every answered one-sync PUT's background publication waits before it starts, so a power cut lands on acked,
+/// unpublished PUTs and the next start must replay them. `bed-config-source` builds only.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BENCH_PUBLICATION_HOLD_FILE_KEY: &str = "metadata.bench_publication_hold_file";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -809,6 +815,12 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_stripe: Option<String>,
+    /// E5b tail run: [`BENCH_PUBLICATION_HOLD_FILE_KEY`], an absolute path; absent holds nothing. Accepted only in a
+    /// `bed-config-source` build; every other build refuses it as an unknown key (exit 78), so a product build can
+    /// never hold a publication.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bench_publication_hold_file: Option<String>,
     /// D36 lane fan-out: CP-014 lanes per key for small-record batches ([`SMALL_RECORD_LANES_KEY`]), every build;
     /// absent, each pool takes CP-014's default for its media class (`default_small_record_lanes`: NVMe/SSD
     /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
@@ -1237,6 +1249,10 @@ pub(crate) struct StorageConfig {
     /// S6.27: `[metadata] bed_stripe` ([`BED_STRIPE_KEY`]); `Batch` when absent, as every product build.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_stripe: nv_stx_object_io::pipeline::put::StripeMode,
+    /// E5b tail run: `[metadata] bench_publication_hold_file` ([`BENCH_PUBLICATION_HOLD_FILE_KEY`]), absolute and
+    /// normalized; `None` (the default) holds nothing.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bench_publication_hold_file: Option<PathBuf>,
     /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
     /// default.
     pub(crate) small_record_lanes: Option<u8>,
@@ -1733,6 +1749,14 @@ fn parse_inner(
         .as_deref()
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
+    // E5b tail run: the hold file path, under the same rule (absolute, no `.` or `..`)
+    #[cfg(feature = "bed-config-source")]
+    let bench_publication_hold_file = v
+        .metadata
+        .bench_publication_hold_file
+        .as_deref()
+        .map(|p| normalized_absolute(p, BENCH_PUBLICATION_HOLD_FILE_KEY))
+        .transpose()?;
     // S1.23 P6: one stand-in source; a bed source and a signed catalog together are refused, never merged
     let catalog = catalog_config(&v.metadata)?;
     // S1.23 P5b (#1837 review MED-1): the floor outlives a reboot, so it never sits on the runtime tmpfs (`/run` or
@@ -1831,6 +1855,8 @@ fn parse_inner(
         bed_plain_pools: v.metadata.bed_plain_pools,
         #[cfg(feature = "bed-config-source")]
         bed_stripe,
+        #[cfg(feature = "bed-config-source")]
+        bench_publication_hold_file,
         small_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
