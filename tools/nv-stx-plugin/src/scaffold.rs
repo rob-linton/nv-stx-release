@@ -456,6 +456,49 @@ pub(crate) fn render(
             ),
         ));
     };
+    render_template(t, name, sdk)
+}
+
+/// The crates a rendered `Cargo.toml` may depend on: the two a plugin names (SEAM-01 INV-WS-17, the purity gate's
+/// `PLUGIN_DIRECT`).
+const RENDER_DEPS: [&str; 2] = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"];
+
+/// Every dependency a `Cargo.toml` declares, in any table (`[dependencies]`, `[build-dependencies]`,
+/// `[dev-dependencies]` and their `[target.*]` forms), as (table, crate); `Err` when the text is not TOML.
+fn declared_deps(cargo: &str) -> Result<Vec<(String, String)>, String> {
+    let v: toml::Value = toml::from_str(cargo).map_err(|e| e.to_string())?;
+    const TABLES: [&str; 3] = ["dependencies", "build-dependencies", "dev-dependencies"];
+    let mut out = Vec::new();
+    let mut take = |at: &toml::Value, prefix: &str| {
+        for table in TABLES {
+            if let Some(deps) = at.get(table).and_then(toml::Value::as_table) {
+                for (name, spec) in deps {
+                    // a renamed dependency names its crate in `package`
+                    let krate = spec
+                        .get("package")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(name);
+                    out.push((format!("{prefix}{table}"), krate.to_owned()));
+                }
+            }
+        }
+    };
+    take(&v, "");
+    if let Some(targets) = v.get("target").and_then(toml::Value::as_table) {
+        for (cfg, at) in targets {
+            take(at, &format!("target.{cfg}."));
+        }
+    }
+    Ok(out)
+}
+
+/// `render` for one template. Also refuses, as a tool fault, a template whose rendered `Cargo.toml` depends on any
+/// crate but the SDK (XO, 12 Nov 2026: the render's dependency set is the SDK only, whatever a template says).
+fn render_template(
+    t: &Template,
+    name: &str,
+    sdk: Option<&SdkPath>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, Failure> {
     // the template is compiled into the tool: a template that does not fit is a tool fault
     let entry = t.entry();
     if t.main_rs.matches(entry.as_str()).count() != 1 {
@@ -486,6 +529,18 @@ pub(crate) fn render(
         return Err(Failure::internal(
             "the Cargo.toml template has a placeholder the tool does not fill",
         ));
+    }
+    let deps = declared_deps(&cargo)
+        .map_err(|e| Failure::internal(format!("the rendered Cargo.toml is not TOML: {e}")))?;
+    if let Some((table, krate)) = deps
+        .iter()
+        .find(|(_, k)| !RENDER_DEPS.contains(&k.as_str()))
+    {
+        return Err(Failure::internal(format!(
+            "the {} template's Cargo.toml declares {krate} in [{table}]; a plugin depends only on the SDK \
+             (INV-WS-17)",
+            t.name
+        )));
     }
     let main_rs = t
         .main_rs
@@ -1050,6 +1105,67 @@ mod tests {
             file(&d, "nv-stx-plugin.toml")
                 .contains("\"put.admit\" = { bundle = \"core\", required = true }")
         );
+    }
+
+    /// The render's dependency set is the SDK only (XO, 12 Nov 2026). ALLOW: every template, in the registry and the
+    /// path form, renders a `Cargo.toml` whose only dependency is nv-stx-plugin-sdk. DENY (falsification): a template
+    /// whose `Cargo.toml` adds nv-stx-kernel (normal), nv-stx-types (build), nv-stx-testkit (a target-specific dev
+    /// edge) or a renamed internal crate is refused as a tool fault, and nothing is rendered.
+    #[test]
+    fn the_render_depends_only_on_the_sdk_and_refuses_a_template_that_does_not() {
+        let sdk = SdkPath {
+            dir: PathBuf::from("/x/crates/nv-stx-plugin-sdk"),
+            root_lock: PathBuf::from("/x/Cargo.lock"),
+        };
+        for t in &TEMPLATES {
+            for form in [None, Some(&sdk)] {
+                let f = render("demo-deps", t.name, form).unwrap();
+                let deps = declared_deps(file(&f, "Cargo.toml")).unwrap();
+                assert_eq!(
+                    deps,
+                    [("dependencies".to_owned(), "nv-stx-plugin-sdk".to_owned())],
+                    "{}",
+                    t.name
+                );
+            }
+        }
+        let base = TEMPLATES[1].cargo;
+        for (extra, krate, table) in [
+            (
+                "\n[dependencies.nv-stx-kernel]\npath = \"../k\"\n",
+                "nv-stx-kernel",
+                "dependencies",
+            ),
+            (
+                "\n[build-dependencies]\nnv-stx-types = { path = \"../t\" }\n",
+                "nv-stx-types",
+                "build-dependencies",
+            ),
+            (
+                "\n[target.'cfg(unix)'.dev-dependencies]\nnv-stx-testkit = { path = \"../tk\" }\n",
+                "nv-stx-testkit",
+                "target.cfg(unix).dev-dependencies",
+            ),
+            (
+                "\n[build-dependencies]\nsdk-ish = { package = \"nv-stx-types\", path = \"../t\" }\n",
+                "nv-stx-types",
+                "build-dependencies",
+            ),
+        ] {
+            let cargo: &'static str = Box::leak(format!("{base}{extra}").into_boxed_str());
+            let bad = Template {
+                name: ASYNC_WORKER,
+                cargo,
+                main_rs: TEMPLATES[1].main_rs,
+            };
+            let e = render_template(&bad, "demo-deps", None).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Internal, "{krate}");
+            assert!(
+                e.detail.contains(&format!("declares {krate} in [{table}]")),
+                "{krate}: {}",
+                e.detail
+            );
+        }
     }
 
     #[test]
