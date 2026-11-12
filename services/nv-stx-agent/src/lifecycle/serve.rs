@@ -612,6 +612,41 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             mgmt::providers::SupervisorConfig::production(&runtime_dir, spec)
         })
     };
+    // S4.22 S2b-2: the CP-006 session is served from the stored configuration and the agent's own series, and the
+    // provider's sink status comes back for GET /v1/system/observability/config; without a store or a metrics source
+    // the session stays watched only
+    let cp006_export = mgmt::observability_store::ExportStatus::default();
+    let export_ctx = match (claim_host.observability.clone(), claim_host.metrics.clone()) {
+        (Some(observability), Some(metrics)) => {
+            let mut producer = [0u8; 8];
+            // a fresh producer instance per agent process (OTLP profile v1 §4: the exporter re-anchors on a change)
+            match aws_lc_rs::rand::SecureRandom::fill(
+                &aws_lc_rs::rand::SystemRandom::new(),
+                &mut producer,
+            ) {
+                Ok(()) => Some(std::sync::Arc::new(mgmt::providers::ExportContext {
+                    observability,
+                    metrics,
+                    status: cp006_export.clone(),
+                    producer_instance: u64::from_be_bytes(producer),
+                    service_instance_id: node.node_id.to_text(),
+                })),
+                Err(_) => {
+                    tracing::error!(
+                        "cp-006 export: no entropy for the producer instance; not served"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let provider_cfg: mgmt::providers::ConfigFor = {
+        let inner = provider_cfg;
+        Box::new(move |spec: &'static mgmt::providers::ProviderSpec| {
+            inner(spec).with_export(export_ctx.clone())
+        })
+    };
     // WP-D3-07 slice 4d: the helper UnitControl requests of this start for each row of the compiled provider-unit
     // table (Start when [providers] hosts it, Stop when not hosted but installed), planned before the provider set
     // takes the configuration; run below, only for the instances the host journal has never recorded
@@ -679,6 +714,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_provider(cp023_status)
         .with_cp020_provider(cp020_status)
         .with_cp006_provider(cp006_status)
+        .with_cp006_export(cp006_export)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,

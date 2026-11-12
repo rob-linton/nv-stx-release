@@ -29,6 +29,9 @@ pub mod generated;
 pub mod health;
 /// The `0x0042` IdempotencyRecord host-journal payload codec (SEAM-17 §3.6; SEAM-20 §3.16 record fields).
 pub mod idempotency;
+/// The status of one bucket's typed indexes (SEAM-17 API-B09; SEAM-03 §3.11): ADMIN `GET B/metadata-indexes`,
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes`.
+pub mod indexes;
 /// `POST /v1/system/plugin-installations` (SEAM-17 §3.14.3, S1.7 PR-2): the v1 request and its 202 answer.
 pub mod installation;
 /// The node's inventory view (SEAM-17 §3.12; SEAM-11 §3.5 `NodeInventoryReport`):

@@ -7,7 +7,10 @@
 //! (including the body bound) and only then allocates and reads the body.
 //!
 //! The 0.17 increment carries `HELLO`, `HELLO_ACK`, one `DISPATCH`/`DISPATCH_RESULT` at a time, `SESSION_ERROR` and
-//! `SHUTDOWN`. Every other §3.19.5 frame type is known and refused as `protocol_violation` (staged).
+//! `SHUTDOWN`. S4.22 S2b-2 adds `CONFIG_APPLY` (host → provider, stream 0) and the provider-initiated unary
+//! `REQUEST`/`RESPONSE` for a family's `host_methods` (OD-EXT-29 (a)): [`host::HostSession::config_apply`],
+//! [`host::HostSession::next_request`] and [`host::HostSession::respond`] on the host, `nvpv::serve_session` in the
+//! provider SDK. Every other §3.19.5 frame type is known and refused as `protocol_violation` (staged).
 
 pub mod dev_gate;
 pub mod frame;

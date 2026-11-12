@@ -20,6 +20,14 @@ const CAPACITY: u64 = 20 * 1024 * 1024 * 1024;
 
 /// The unsigned `dev-local` core artifact #1382's tests use, and its digest.
 fn artifact() -> (Vec<u8>, ArtifactDigest) {
+    artifact_with(Vec::new())
+}
+
+/// [`artifact`] with its manifest declaring `dependencies` (WP-D1-02 task 8's profile tests): each list gives another
+/// manifest, so another digest.
+pub(crate) fn artifact_with(
+    dependencies: Vec<nv_stx_package::manifest::Dependency>,
+) -> (Vec<u8>, ArtifactDigest) {
     use nv_stx_package::assemble::{DevPackOptions, DistInputs, dev_package_from_dist};
     use nv_stx_package::{ArtifactWriter, WriterFile, sha256};
     let mut bin = vec![0u8; 64];
@@ -68,7 +76,8 @@ fn artifact() -> (Vec<u8>, ArtifactDigest) {
         sbom: &sbom,
         unsafe_inventory: &inv,
     };
-    let p = dev_package_from_dist(&d, &o).unwrap();
+    let mut p = dev_package_from_dist(&d, &o).unwrap();
+    p.manifest.dependencies = dependencies;
     let files: Vec<WriterFile<'_>> = p
         .files
         .iter()

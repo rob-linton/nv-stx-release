@@ -10,6 +10,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   # L1 codecs and schemas
   "crates/nv-stx-format", "crates/nv-stx-rpc", "crates/nv-stx-kms-proto", "crates/nv-stx-console-proto",
   "crates/nv-stx-mgmt-api", "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
+  "crates/nv-stx-md5x",
   "crates/nv-stx-dcbor",
   # L2 contracts (nv-stx-secret-mem is conditional and not created: SEAM-15 OD-KEY-07; nv-stx-provider-abi is
   # provisional since SEAM-01 0.47, the CT-EXT-46 prototype, while SEAM-01 OD-WS-04 / SEAM-16 OD-EXT-03 are open)
@@ -66,6 +67,8 @@ nv-stx-mint-seal               = { path = "crates/nv-stx-mint-seal", version = "
 # SEAM-12 0.8: confined to nv-stx-net (dependency-policy.toml [first-party.confined]; check-layers CT-WS-72)
 nv-stx-peer-seal               = { path = "crates/nv-stx-peer-seal", version = "=0.1.0" }
 nv-stx-kernel-clock            = { path = "crates/nv-stx-kernel-clock", version = "=0.1.0" }
+# S6.27 b1: the lb's PUT-ETag MD5 block function with run-time AVX2/AVX-512 dispatch; nv-stx-lb only
+nv-stx-md5x                    = { path = "crates/nv-stx-md5x", version = "=0.1.0" }
 # SEAM-09 0.14 / SEAM-01 0.69 (CT-WS-66): confined to nv-stx-transport and nv-stx-kernel-buffers
 nv-stx-buffer-seal             = { path = "crates/nv-stx-buffer-seal", version = "=0.1.0" }
 # the kernel's buffer broker (SEAM-01 0.69 §3.5): confined to nv-stx-kernel, which re-exports it as resources::buffers
