@@ -592,6 +592,11 @@ pub const METADATA_OPERATION_DELETE_TAGGING: u16 = 28;
 pub const METADATA_OPERATION_PUT_LEGAL_HOLD: u16 = 44;
 /// `S3OperationId` of GetObjectLegalHold: a `Metadata` Dispatch's `op` for `GET_LEGAL_HOLD`.
 pub const METADATA_OPERATION_GET_LEGAL_HOLD: u16 = 45;
+/// (S4.6 Object Lock slice 2) `S3OperationId` of PutObjectRetention: a `Metadata` Dispatch's `op` for
+/// `PUT_RETENTION`.
+pub const METADATA_OPERATION_PUT_RETENTION: u16 = 42;
+/// `S3OperationId` of GetObjectRetention: a `Metadata` Dispatch's `op` for `GET_RETENTION`.
+pub const METADATA_OPERATION_GET_RETENTION: u16 = 43;
 
 /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateTenantPrincipal: a `Principal` Dispatch's
 /// `op` (2 bytes, big-endian).
@@ -1124,6 +1129,8 @@ pub fn validate_dispatch(
             px::METADATA_OP_PUT_TAGGING => METADATA_OPERATION_PUT_TAGGING,
             px::METADATA_OP_PUT_LEGAL_HOLD => METADATA_OPERATION_PUT_LEGAL_HOLD,
             px::METADATA_OP_GET_LEGAL_HOLD => METADATA_OPERATION_GET_LEGAL_HOLD,
+            px::METADATA_OP_PUT_RETENTION => METADATA_OPERATION_PUT_RETENTION,
+            px::METADATA_OP_GET_RETENTION => METADATA_OPERATION_GET_RETENTION,
             _ => METADATA_OPERATION_DELETE_TAGGING,
         };
         if d.op.as_slice() != want.to_be_bytes() {
@@ -1565,15 +1572,50 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     });
                 }
             }
+            // S4.6 Object Lock slice 2: a mode (0 clears) and a non-zero date exactly with a mode on PUT_RETENTION, and
+            // the bypass flag only there; every other op carries none of the three
+            if m.op == px::METADATA_OP_PUT_RETENTION {
+                match m.retention_mode {
+                    px::RETENTION_MODE_NONE if m.retain_until_ms != 0 => {
+                        return Err(ExecError::Unexpected {
+                            field: "target.retain_until_ms",
+                        });
+                    }
+                    px::RETENTION_MODE_GOVERNANCE | px::RETENTION_MODE_COMPLIANCE
+                        if m.retain_until_ms == 0 =>
+                    {
+                        return Err(ExecError::Missing {
+                            field: "target.retain_until_ms",
+                        });
+                    }
+                    px::RETENTION_MODE_NONE
+                    | px::RETENTION_MODE_GOVERNANCE
+                    | px::RETENTION_MODE_COMPLIANCE => {}
+                    code => {
+                        return Err(ExecError::BadCode {
+                            field: "target.retention_mode",
+                            code,
+                        });
+                    }
+                }
+            } else if m.retention_mode != 0 || m.retain_until_ms != 0 || m.bypass_governance {
+                return Err(ExecError::Unexpected {
+                    field: "target.retention",
+                });
+            }
             match m.op {
                 px::METADATA_OP_PUT_TAGGING => tags(&m.tags)?,
                 px::METADATA_OP_DELETE_TAGGING
                 | px::METADATA_OP_PUT_LEGAL_HOLD
                 | px::METADATA_OP_GET_LEGAL_HOLD
+                | px::METADATA_OP_PUT_RETENTION
+                | px::METADATA_OP_GET_RETENTION
                     if m.tags.is_empty() => {}
                 px::METADATA_OP_DELETE_TAGGING
                 | px::METADATA_OP_PUT_LEGAL_HOLD
-                | px::METADATA_OP_GET_LEGAL_HOLD => {
+                | px::METADATA_OP_GET_LEGAL_HOLD
+                | px::METADATA_OP_PUT_RETENTION
+                | px::METADATA_OP_GET_RETENTION => {
                     return Err(ExecError::Unexpected {
                         field: "target.tags",
                     });
@@ -2160,6 +2202,30 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
                     field: "legal_hold.status",
                     code: h.status,
                 });
+            }
+        }
+        // S4.6 Object Lock slice 2: a GET_RETENTION answers the version it read, a mode and a date exactly with it
+        (Some(px::outcome::Kind::Retention(r)), TargetKind::Metadata) => {
+            id(&r.internal_generation, "internal_generation")?;
+            match (r.mode, r.retain_until_ms) {
+                (px::RETENTION_MODE_NONE, 0) => {}
+                (px::RETENTION_MODE_GOVERNANCE | px::RETENTION_MODE_COMPLIANCE, d) if d != 0 => {}
+                (px::RETENTION_MODE_NONE, _) => {
+                    return Err(ExecError::Unexpected {
+                        field: "retention.retain_until_ms",
+                    });
+                }
+                (px::RETENTION_MODE_GOVERNANCE | px::RETENTION_MODE_COMPLIANCE, _) => {
+                    return Err(ExecError::Missing {
+                        field: "retention.retain_until_ms",
+                    });
+                }
+                (code, _) => {
+                    return Err(ExecError::BadCode {
+                        field: "retention.mode",
+                        code,
+                    });
+                }
             }
         }
         // pilot multipart: the committed part record, under the Accepted's commit

@@ -34,6 +34,7 @@ pub mod list;
 pub mod list_v1;
 pub mod mpl_list;
 pub mod op;
+pub mod retention;
 pub mod sigv4;
 pub mod tagging;
 pub mod versions;

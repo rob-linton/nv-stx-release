@@ -864,6 +864,7 @@ fn metadata_target_both_halves() {
                 generation,
                 tags,
                 legal_hold: 0,
+                ..Default::default()
             })),
         });
         e
@@ -992,6 +993,7 @@ fn a_legal_hold_metadata_target_is_validated() {
                 generation: vec![0x77; 16],
                 tags,
                 legal_hold,
+                ..Default::default()
             })),
         });
         e
@@ -3475,4 +3477,123 @@ fn early_windows_need_bit_20_a_local_ipc_put_and_k_within_the_credits() {
     assert!(validate_accepted(&get, TargetKind::Read, &s).is_ok());
     get.first_granted_seq = 1;
     assert!(validate_accepted(&get, TargetKind::Read, &s).is_err());
+}
+
+/// S4.6 Object Lock slice 2. ALLOW: PUT_RETENTION with a mode and a date (and the bypass flag), or none and no date
+/// (a clear), under op 42, and GET_RETENTION with none under op 43, validate as `Metadata` and survive a prost round
+/// trip; a `RetentionDone` naming a version, with a mode and a date or neither, is a valid `Completed`. DENY: a mode
+/// without a date, a date without a mode, an unknown mode, any retention field or the bypass on another op, the wrong
+/// `Dispatch.op`, and a `RetentionDone` with a mode and no date, a date and no mode, an unknown mode or no version.
+#[test]
+fn a_retention_metadata_target_is_validated() {
+    fn ret(op: u32, wire: u16, mode: u32, until: i64, bypass: bool) -> Envelope {
+        let mut e = put();
+        let d = dmut(&mut e);
+        d.op = wire.to_be_bytes().to_vec();
+        d.target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Metadata(MetadataTarget {
+                op,
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation: vec![0x77; 16],
+                retention_mode: mode,
+                retain_until_ms: until,
+                bypass_governance: bypass,
+                ..Default::default()
+            })),
+        });
+        e
+    }
+    let (p, g) = (
+        crate::exec::METADATA_OPERATION_PUT_RETENTION,
+        crate::exec::METADATA_OPERATION_GET_RETENTION,
+    );
+    let put_op = METADATA_OP_PUT_RETENTION;
+    for e in [
+        ret(put_op, p, RETENTION_MODE_GOVERNANCE, 1_000, false),
+        ret(put_op, p, RETENTION_MODE_COMPLIANCE, -1, false),
+        ret(put_op, p, RETENTION_MODE_GOVERNANCE, 1_000, true),
+        ret(put_op, p, RETENTION_MODE_NONE, 0, true),
+        ret(METADATA_OP_GET_RETENTION, g, 0, 0, false),
+    ] {
+        assert_eq!(dispatched(&e), Ok(TargetKind::Metadata));
+        let back = Envelope::decode(e.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(dispatched(&back), Ok(TargetKind::Metadata));
+    }
+    for (e, why) in [
+        (
+            ret(put_op, p, RETENTION_MODE_GOVERNANCE, 0, false),
+            "Missing",
+        ),
+        (ret(put_op, p, RETENTION_MODE_NONE, 5, false), "Unexpected"),
+        (ret(put_op, p, 3, 5, false), "BadCode"),
+        (
+            ret(
+                METADATA_OP_GET_RETENTION,
+                g,
+                RETENTION_MODE_GOVERNANCE,
+                5,
+                false,
+            ),
+            "Unexpected",
+        ),
+        (ret(METADATA_OP_GET_RETENTION, g, 0, 0, true), "Unexpected"),
+        (
+            ret(
+                METADATA_OP_DELETE_TAGGING,
+                crate::exec::METADATA_OPERATION_DELETE_TAGGING,
+                0,
+                0,
+                true,
+            ),
+            "Unexpected",
+        ),
+        (
+            ret(put_op, g, RETENTION_MODE_GOVERNANCE, 5, false),
+            "Inconsistent",
+        ),
+        (
+            ret(METADATA_OP_GET_RETENTION, p, 0, 0, false),
+            "Inconsistent",
+        ),
+    ] {
+        assert_eq!(dispatched(&e), Err(why));
+    }
+    let done = |internal_generation: Vec<u8>, mode: u32, retain_until_ms: i64| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Retention(RetentionDone {
+                internal_generation,
+                mode,
+                retain_until_ms,
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    for (m, d) in [
+        (RETENTION_MODE_NONE, 0),
+        (RETENTION_MODE_GOVERNANCE, 9),
+        (RETENTION_MODE_COMPLIANCE, 9),
+    ] {
+        assert!(validate_completed(&done(vec![0x77; 16], m, d), TargetKind::Metadata, &[]).is_ok());
+        let back =
+            Completed::decode(done(vec![0x77; 16], m, d).encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back, done(vec![0x77; 16], m, d));
+    }
+    for (c, why) in [
+        (
+            done(vec![0x77; 16], RETENTION_MODE_GOVERNANCE, 0),
+            "Missing",
+        ),
+        (done(vec![0x77; 16], RETENTION_MODE_NONE, 9), "Unexpected"),
+        (done(vec![0x77; 16], 3, 9), "BadCode"),
+        (done(Vec::new(), RETENTION_MODE_COMPLIANCE, 9), "BadId"),
+    ] {
+        assert_eq!(
+            validate_completed(&c, TargetKind::Metadata, &[]).map_err(ExecError::name),
+            Err(why)
+        );
+    }
 }
