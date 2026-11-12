@@ -606,6 +606,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     drive_writers: bool,
     /// S4.12 slice 1: the EC layout and its injected parity coder (`ec_layout`); `None` (the default) writes plain.
     ec: Option<crate::ec::EcSetup>,
+    /// S6.27 (`put_zero_copy`): a PUT's windows reach the record write as slices of their frames, never copied; off by
+    /// default.
+    put_zero_copy: bool,
     /// (WP-D2-05 slice 1) shared with the derived-output sink, which writes through the same open pool
     data: Arc<OnceLock<DataPath>>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
@@ -886,6 +889,7 @@ impl<S: ExecSource> ExecHost<S> {
             stripe: DEFAULT_STRIPE,
             drive_writers: false,
             ec: None,
+            put_zero_copy: false,
             data: Arc::new(OnceLock::new()),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -1597,6 +1601,20 @@ impl<S: ExecSource> ExecHost<S> {
             );
         }
         self.drive_writers = on;
+        self
+    }
+
+    /// S6.27 (`put_zero_copy`): a PUT's windows are received as `Bytes` slices of their frames and handed to the
+    /// record write as they are (never copied between the session and the drive writer's `pwritev`); off (the default)
+    /// every window is copied into its records as before.
+    pub(crate) fn with_put_zero_copy(mut self, on: bool) -> Self {
+        if on {
+            tracing::warn!(
+                key = crate::config::PUT_ZERO_COPY_KEY,
+                "exec: PUT windows reach the record write without a copy (S6.27)"
+            );
+        }
+        self.put_zero_copy = on;
         self
     }
 
@@ -3227,6 +3245,7 @@ impl<S: ExecSource> SessionExec<S> {
             pre_publish: self.host.pre_publish.clone(),
             put_inspect: self.host.put_inspect.clone(),
             part_ready: self.host.part_ready.clone(),
+            put_zero_copy: self.host.put_zero_copy,
         };
         match route_put(args, io) {
             Ok(c) => {
