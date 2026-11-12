@@ -58,8 +58,8 @@ use zeroize::Zeroizing;
 use super::Pipeline;
 use super::authz::Decided;
 use super::exec::{
-    BODY_IDLE, DispatchParts, ExecClient, ExecFail, ExecPool, GetOut, INLINE_WINDOW, Picked,
-    PutMetadata, PutStream,
+    BODY_IDLE, CLIENT_GONE, DispatchParts, ExecClient, ExecFail, ExecPool, GetOut, INLINE_WINDOW,
+    Picked, PutMetadata, PutStream,
 };
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
@@ -1278,11 +1278,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Err(exec_err(ExecFail { code: c, ..e }))
                 }
                 (Err(e), rendered) => {
-                    tracing::warn!(
-                        err.code = e.code.name(),
-                        rule = e.rule,
-                        "a streamed GET stopped after its head; the connection is aborted"
-                    );
+                    log_stopped_after_head(&crate::status_count::COUNTS, &e);
                     let Some((head, _)) = rendered else {
                         return Err(code(err::ERR_INTERNAL));
                     };
@@ -1398,11 +1394,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // nothing on the connection yet: the error renders as before streaming
                 Err(e) if !out.started() => Err(exec_err(e)),
                 Err(e) => {
-                    tracing::warn!(
-                        err.code = e.code.name(),
-                        rule = e.rule,
-                        "a streamed GET stopped after its head; the connection is aborted"
-                    );
+                    log_stopped_after_head(&crate::status_count::COUNTS, &e);
                     Ok(Relayed::Streamed {
                         head: rendered,
                         aborted: Some(e.code),
@@ -1988,6 +1980,73 @@ pub(super) fn declared_len(
             .ok_or_else(|| code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
         (_, Framing::Length(n)) => Ok(n),
         _ => Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
+    }
+}
+
+/// The message of a streamed GET that stopped after its head (the connection is then aborted).
+const STOPPED_AFTER_HEAD: &str = "a streamed GET stopped after its head; the connection is aborted";
+
+/// Logs a streamed GET that stopped after its head. A client that ended its connection during the body
+/// ([`CLIENT_GONE`]: DLIO drops its prefetched GETs at an epoch end) is not a server fault: INFO, counted in `counts`'
+/// `client_aborts` so the status summary line still shows the number (XO, 12 November 2026). Any other stop (storage's
+/// side lost, a client that stalled past the idle bound) stays a WARN.
+fn log_stopped_after_head(counts: &crate::status_count::StatusCounts, e: &ExecFail) {
+    if e.code == err::ERR_TRANSPORT_LOST && e.rule == CLIENT_GONE {
+        counts.note_client_abort();
+        tracing::info!(
+            err.code = e.code.name(),
+            rule = e.rule,
+            "{STOPPED_AFTER_HEAD}"
+        );
+    } else {
+        tracing::warn!(
+            err.code = e.code.name(),
+            rule = e.rule,
+            "{STOPPED_AFTER_HEAD}"
+        );
+    }
+}
+
+#[cfg(all(test, not(feature = "bed-file-identity")))]
+mod stopped_after_head_tests {
+    use super::*;
+    use crate::log::capture::{logged, one_record};
+    use crate::status_count::StatusCounts;
+
+    fn level_of(counts: &StatusCounts, e: &ExecFail) -> serde_json::Value {
+        let ((), lines) = logged(|| log_stopped_after_head(counts, e));
+        one_record(&lines, STOPPED_AFTER_HEAD)["sev"].clone()
+    }
+
+    /// ALLOW: a client that ended its connection during the body is logged at INFO and counted as a client abort.
+    /// DENY: storage's side lost (same code, another rule) and a client stalled past the idle bound stay WARN and are
+    /// not counted.
+    #[test]
+    fn a_client_abort_is_info_and_counted_and_any_other_stop_stays_a_warn() {
+        let counts = StatusCounts::new();
+        let gone = ExecFail {
+            code: err::ERR_TRANSPORT_LOST,
+            rule: CLIENT_GONE,
+        };
+        assert_eq!(level_of(&counts, &gone), "INFO");
+        assert_eq!(counts.snapshot().client_aborts, 1);
+        for other in [
+            ExecFail {
+                code: err::ERR_TRANSPORT_LOST,
+                rule: "storage's session ended during the GET",
+            },
+            ExecFail {
+                code: err::ERR_DEADLINE_EXCEEDED,
+                rule: "the client took no GET body bytes within the idle bound",
+            },
+        ] {
+            assert_eq!(level_of(&counts, &other), "WARN", "{}", other.rule);
+        }
+        assert_eq!(
+            counts.snapshot().client_aborts,
+            1,
+            "only the client abort counts"
+        );
     }
 }
 

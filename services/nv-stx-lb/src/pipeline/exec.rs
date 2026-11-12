@@ -535,6 +535,10 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     }
 }
 
+/// The rule of a GET whose client ended its connection during the body ([`client_gone`]): a client abort, not a server
+/// fault (`relay`'s stopped-after-head log line).
+pub(crate) const CLIENT_GONE: &str = "the client's connection ended during the GET's body";
+
 /// The client stopped taking the body: a stall past [`BODY_IDLE`] (#794 review LOW-1: logged as the deadline it is),
 /// or the connection gone.
 fn client_gone(e: std::io::Error) -> ExecFail {
@@ -544,10 +548,7 @@ fn client_gone(e: std::io::Error) -> ExecFail {
             "the client took no GET body bytes within the idle bound",
         )
     } else {
-        fail(
-            err::ERR_TRANSPORT_LOST,
-            "the client's connection ended during the GET's body",
-        )
+        fail(err::ERR_TRANSPORT_LOST, CLIENT_GONE)
     }
 }
 
