@@ -11,26 +11,45 @@
 //! RecordDirectory entries and the payload records stay for reclamation (CP-017, not yet built). The commit carries a
 //! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
 //! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
-//! event is not written yet.
+//! event ([`super::removed_event`]) is written only when the caller names its ID (a node running a built-in index).
+//!
+//! S4.6 slice 2: the bucket's versioning is the bound version-lifecycle provider's to decide
+//! ([`super::versioning::delete_disposition`]). With none bound only an unversioned bucket is served (Enabled or
+//! Suspended: `ERR_FEATURE_NOT_INSTALLED`, S3 501). A provider's `Marker` disposition never removes a row: the DELETE
+//! writes a delete-marker version (ObjectVersion `0x11`, order `0x19` of kind DeleteMarker, release `0x81`) and makes it
+//! the head's current. With a provider bound the DELETE also locks the key's bucket PolicyStripe, so a versioning
+//! change that commits after this transaction's snapshot conflicts it and the loop decides again.
+//!
+//! S4.6 slice 3c: a DELETE whose context names a version (`versionId`) removes exactly that version and never writes a
+//! marker ([`delete_named`]); a removed current version's newest live predecessor becomes current.
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions,
-    VersionReleaseRowKey,
+    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxEventDraft, PolicyStripeKey,
+    PublicationMarkerKey, ScopePurpose, StripeScope, TxnOptions, VersionReleaseRowKey,
+    stripe_from_digest, stripe_hash_input,
 };
 use nv_stx_metadata::records::object_tags::ObjectTags;
-use nv_stx_metadata::records::policy_state::Versioning;
+use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{
-    ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
-    PublicationMarker, VersionReleaseRow,
+    EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
+    ObjectVersionOrder, PolicyStripe, PublicVersionKind, PublicationMarker, ReleaseStateCode,
+    Representation, VersionReleaseRow,
 };
+use nv_stx_types::PublicVersionSelector;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId, UploadId};
+use nv_stx_types::id::{
+    AuditEventId, BucketId, CommitId, InternalGenerationId, OutboxEventId, UploadId,
+};
 use nv_stx_types::name::ObjectKey;
 
+use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::gc_handoff::{self, Handoff};
-use super::publication::{PUBLISH_CONFLICT_RETRIES, fenced_bucket};
+use super::publication::{PUBLISH_CONFLICT_RETRIES, RECORD_FORMAT_VERSION, fenced_bucket, sha256};
+use super::removed_event;
+use super::versioning::{DeleteDisposition, PublicVersion, VersionPolicy, delete_disposition};
+use super::withdrawn_audit;
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -50,21 +69,80 @@ pub struct DeleteRequest<'a> {
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event the DELETE commits with (SEAM-02 0x0022),
     /// kernel-minted by the caller.
     pub handoff_event_id: OutboxEventId,
+    /// (S4.2 (h) follow-up) The ID of the `object.version-deleted` outbox event the DELETE commits with
+    /// ([`super::removed_event`], for the built-in index consumer), kernel-minted by the caller; `None` (a node with no
+    /// built-in index) writes no such event.
+    pub removed_event_id: Option<OutboxEventId>,
     /// When the DELETE runs (the event's advisory time; informational, never a decision, SEAM-06 INV-LK-31).
     pub now_ns: i64,
+    /// S6.23 slice D2-1 (Z′): the key's answered PUTs whose publication was given up, as `(CommitId, generation)`.
+    /// Each is withdrawn (its `Abandoned` marker, expected absent) in the DELETE's own transaction, so a later replay
+    /// never publishes it over the DELETE; a DELETE that does not commit withdraws none. Empty for every other caller.
+    pub withdraw: &'a [(CommitId, InternalGenerationId)],
+    /// (S6.23 D2-2) The IDs of each withdrawal's `io.object.withdrawn` audit event, parallel to `withdraw` (same length,
+    /// same order): each withdrawal commits with its audit event.
+    pub withdraw_ids: &'a [WithdrawalIds],
+    /// S4.6 slice 2: the bound version-lifecycle provider; `None` when none is bound (only an unversioned bucket is
+    /// served).
+    pub versioning: Option<&'a dyn VersionPolicy>,
+    /// S4.6 slice 2: the kernel-minted generation of the delete marker a provider's `Marker` disposition writes. `None`
+    /// there is a wiring fault (`ERR_INTERNAL`); unused otherwise.
+    pub marker_generation: Option<InternalGenerationId>,
+}
+
+/// The delete marker a DELETE wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrittenMarker {
+    /// The marker version's generation (the request's `marker_generation`).
+    pub generation: InternalGenerationId,
+    /// Its public version: `null` (Suspended) or its own version ID (Enabled).
+    pub version: PublicVersion,
+}
+
+/// S6.23 D2-2: the two IDs of one withdrawal's `io.object.withdrawn` audit event, kernel-minted by the caller (SEAM-02
+/// 0x00A3 and 0x0022): object-io mints nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WithdrawalIds {
+    /// The audit event's ID (SEAM-02 0x00A3).
+    pub audit_event_id: AuditEventId,
+    /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022).
+    pub outbox_event_id: OutboxEventId,
+}
+
+/// S6.23 D2-2: `ids` must pair one-to-one with `list`; a caller that mints a different number is a wiring fault, refused
+/// before any transaction so nothing is withdrawn without its audit record.
+fn paired(
+    list: &[(CommitId, InternalGenerationId)],
+    ids: &[WithdrawalIds],
+) -> Result<(), NvStxError> {
+    if list.len() == ids.len() {
+        return Ok(());
+    }
+    tracing::error!(
+        withdrawals = list.len(),
+        audit_ids = ids.len(),
+        "io.delete: the withdrawals and their audit IDs differ in number; nothing is withdrawn"
+    );
+    Err(refuse(err::ERR_INTERNAL))
 }
 
 /// A committed DELETE.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeleteOutcome {
-    /// The generation removed.
+    /// The generation removed, or (with `marker`) the one the marker made noncurrent.
     pub generation: InternalGenerationId,
     /// The commit timestamp.
     pub commit_ts: u64,
     /// The removed version's manifest root, read in the DELETE's own transaction, for CP-017's reclamation of its
-    /// records after the commit (WP-D0-13 task 6). The ManifestPage and RecordDirectory rows stay until then.
+    /// records after the commit (WP-D0-13 task 6). The ManifestPage and RecordDirectory rows stay until then. `None`
+    /// when a marker was written (nothing was removed).
     pub manifest_root: Option<ManifestRootRef>,
+    /// S4.6 slice 2: the delete marker written, when the provider's disposition was `Marker`.
+    pub marker: Option<WrittenMarker>,
 }
+
+/// One attempt's result: the removed version's root, or the marker written.
+type Attempted = (Option<ManifestRootRef>, Option<WrittenMarker>);
 
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
@@ -77,23 +155,33 @@ async fn attempt<T: GuardedTxn + Send>(
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
     stage: &mut &'static str,
-) -> Result<Option<ManifestRootRef>, NvStxError> {
+    events: &mut Vec<OutboxEventDraft>,
+) -> Result<Attempted, NvStxError> {
     *stage = "bucket_read";
-    // R2: only an unversioned bucket, where a key DELETE removes the null version; never a marker. Unspecified is not
-    // unversioned. A key DELETE's token is the same as a version DELETE's for this generation, and the lb cannot see
-    // the bucket's versioning, so this is the one check that keeps a key DELETE from removing a versioned bucket's
-    // current version. Read in this transaction, never locked: every DELETE in the bucket would otherwise queue on
-    // the one BucketRecord lock, and under load (D9 S1.13, after a PD/TiKV restart) a DELETE ran out of its retries
-    // on that lock alone, 503 for a key nobody else touched. Nothing changes a bucket's versioning today (CreateBucket
-    // writes Unversioned and no other writer exists); the versioning writer, when it comes, must fence in-flight key
-    // DELETEs itself rather than through this lock
+    // R2: a key DELETE removes the current version only in an unversioned bucket. A key DELETE's token is the same as a
+    // version DELETE's for this generation, and the lb cannot see the bucket's versioning, so this decision is the one
+    // that keeps a key DELETE from removing a versioned bucket's current version. With no provider, Enabled or
+    // Suspended is ERR_FEATURE_NOT_INSTALLED, never a default (S4.6 slice 2, fail closed). Read in this transaction,
+    // never locked: every DELETE in the bucket would otherwise queue on the one BucketRecord lock, and under load (D9
+    // S1.13, after a PD/TiKV restart) a DELETE ran out of its retries on that lock alone, 503 for a key nobody else
+    // touched. The versioning writer fences in-flight DELETEs through the key's stripe instead (`fence_versioning`)
     // WP-D0-13 task 5: the namespace fence (read with the BucketRecord, one round trip) and the empty writer-lock
     // read, as the PUT publication's
     let bucket = fenced_bucket(txn, req.ctx.fencing().namespace_epoch, req.bucket, req.key)
         .await?
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
-    if bucket.record.versioning != Versioning::Unversioned as i32 {
-        return Err(refuse(err::ERR_UNSUPPORTED));
+    let disposition = delete_disposition(req.versioning, bucket.record.versioning)?;
+    if req.versioning.is_some() {
+        *stage = "stripe_lock";
+        fence_versioning(txn, req, &bucket.record).await?;
+    }
+    // S4.6 slice 3c: a DELETE naming a version removes that version and never writes a marker, whatever the provider's
+    // disposition for a key DELETE; the refusals above (an Enabled or Suspended bucket with no provider bound or
+    // answering) hold for it too
+    if names_a_version(req) {
+        return delete_named(txn, req, head_key, version_key, stage, events)
+            .await
+            .map(|root| (root, None));
     }
     // R2: only while the head's current generation is the bound one. No head, or no current version (a concurrent
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
@@ -113,11 +201,25 @@ async fn attempt<T: GuardedTxn + Send>(
         }
         Some(h) => h,
     };
+    if let DeleteDisposition::Marker(kind) = disposition {
+        // a marker removes nothing, so the current version is not read; a marker already current is not found (the lb
+        // answers 204), the same as a key with no current version
+        if h_is_marker(&head.record) {
+            return Err(refuse(io::IO_NOT_FOUND));
+        }
+        *stage = "marker_write";
+        return write_marker(txn, req, head_key, &head, kind, events)
+            .await
+            .map(|m| (None, Some(m)));
+    }
     *stage = "version_lock";
     let version = txn
         .get_for_update::<ObjectVersion>(version_key)
         .await?
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    // SEAM-05 INV-IO-33: the destructive gate on the version this DELETE removes, read above in this transaction
+    // (SEAM-03 R5 condition 3, INV-MD-44/45)
+    super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
     // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
     // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
     // R8: a head without current carries no kind, summary or manifest; its revision is the stored one + 1
@@ -178,21 +280,460 @@ async fn attempt<T: GuardedTxn + Send>(
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        txn.emit(ev).await?;
+        // S6.23 D2-2: emitted with the withdrawals' audit events in one `emit_all` (one partition head read, so the
+        // events take consecutive orders; a second `emit` would claim the order this one took)
+        events.push(ev);
+    }
+    // S4.2 (h) follow-up: with a built-in index, the removed version's content type and length commit with the DELETE
+    // (the version row is gone afterwards), so the index consumer removes its entries; the same partition as the
+    // handoff, so one head read for both (queued here, emitted by the caller with the withdrawals' audit events)
+    if let Some(id) = req.removed_event_id {
+        let r = removed_event::Removed {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+            length: version.record.logical_length,
+            content_type: version.record.content_type.clone(),
+        };
+        let ev = removed_event::draft(req.ctx, id, req.commit_id, req.now_ns, &r)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        events.push(ev);
     }
     // the head was read for update, so a concurrent PUT conflicts this commit and the loop re-evaluates both checks
+    Ok((version.record.manifest_root, None))
+}
+
+fn h_is_marker(head: &ObjectHead) -> bool {
+    head.current_kind == EntryKind::DeleteMarker as i32
+}
+
+/// How many order rows one probe for a removed current version's successor reads in one round trip.
+const SUCCESSOR_BATCH: u64 = 128;
+
+/// S4.6 slice 3c: the DELETE names a version (`versionId` = a token or `null`): the kernel-minted context carries the
+/// selector the request named, bound into its capability (SEAM-02 0.33), never a field the caller sets beside it.
+fn names_a_version(req: &DeleteRequest<'_>) -> bool {
+    matches!(
+        req.ctx.selector(),
+        Some(PublicVersionSelector::Id(_) | PublicVersionSelector::Null)
+    )
+}
+
+fn generation_of(bytes: &[u8]) -> Result<InternalGenerationId, NvStxError> {
+    <[u8; 16]>::try_from(bytes)
+        .ok()
+        .and_then(|b| InternalGenerationId::from_bytes(b).ok())
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))
+}
+
+/// A version a client can see under its key (3b's listing rule): a `Versioned` one, or the head's null version.
+/// Anything else is a superseded null version awaiting reclamation.
+pub(crate) fn is_live(v: &ObjectVersion, null_version: &[u8]) -> bool {
+    match PublicVersionKind::try_from(v.public_version) {
+        Ok(PublicVersionKind::Versioned) => true,
+        _ => !null_version.is_empty() && v.generation == null_version,
+    }
+}
+
+/// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"): removes the version the token binds, in the same
+/// transaction shape as a key DELETE (head, then version, both locked).
+/// - The version must be one the client can see, as the selector named it: `Id(t)` a `Versioned` version, `null` the
+///   head's null version. Otherwise (absent, removed by a concurrent DELETE, or a superseded null version)
+///   `IO_NOT_FOUND`, and nothing is written.
+/// - A version carrying a provider attachment (R5, field 64: the provider-owned state Object Lock and retention live
+///   in) is removed only while a bound provider that declares attachments answers: none bound or not declaring is
+///   `ERR_FEATURE_NOT_INSTALLED`, one not answering `ERR_PROVIDER_UNAVAILABLE`; nothing is written (the 3c lock
+///   condition, fail closed).
+/// - Its ObjectVersion, order and release rows go; its manifest is handed to reclamation as a key DELETE's is.
+/// - The head is rewritten with a new revision, so every DELETE of any version of the key serialises on it. If the
+///   removed version was current, the newest live version older than it becomes current (a delete marker included); if
+///   none is left, the head has no current version. If it was the null version, the head names none.
+async fn delete_named<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    head_key: &ObjectHeadKey,
+    version_key: &ObjectVersionKey,
+    stage: &mut &'static str,
+    events: &mut Vec<OutboxEventDraft>,
+) -> Result<Option<ManifestRootRef>, NvStxError> {
+    *stage = "head_lock";
+    let head = txn
+        .get_for_update::<ObjectHead>(head_key)
+        .await?
+        .ok_or_else(|| refuse(io::IO_NOT_FOUND))?;
+    *stage = "version_lock";
+    let version = txn
+        .get_for_update::<ObjectVersion>(version_key)
+        .await?
+        .ok_or_else(|| refuse(io::IO_NOT_FOUND))?;
+    let generation = req.generation.as_bytes().as_slice();
+    let named_null = !head.record.null_version.is_empty() && head.record.null_version == generation;
+    let as_named = match req.ctx.selector() {
+        Some(PublicVersionSelector::Id(_)) => {
+            PublicVersionKind::try_from(version.record.public_version)
+                == Ok(PublicVersionKind::Versioned)
+        }
+        Some(PublicVersionSelector::Null) => named_null,
+        _ => false,
+    };
+    if !as_named || !is_live(&version.record, &head.record.null_version) {
+        return Err(refuse(io::IO_NOT_FOUND));
+    }
+    // SEAM-05 INV-IO-33: the destructive gate (SEAM-03 R5 condition 3, INV-MD-44/45): the version's field 64, read in
+    // this transaction, is removed only when the provider owning it admits it (a legal hold ON never is); provider
+    // state with no owner bound fails closed, as 3c's lock condition did
+    super::versioning::removal_gate(req.versioning, &version.record.provider_attachment)?;
+    let null_version = if named_null {
+        Vec::new()
+    } else {
+        head.record.null_version.clone()
+    };
+    let head_revision = head
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let next = if head.record.current == generation {
+        *stage = "successor_read";
+        match successor(txn, req, version.record.version_seq, &null_version).await? {
+            // R8: a current version's head has its summary; a marker's has no length, ETag or manifest
+            Some(s) => ObjectHead {
+                current: s.generation.clone(),
+                current_kind: s.kind,
+                last_version_seq: head.record.last_version_seq,
+                null_version,
+                manifest_root: s.manifest_root.clone(),
+                summary: Some(HeadSummary {
+                    logical_length: s.logical_length,
+                    etag: s.etag.clone(),
+                    last_modified_ns: s.committed_at_ns,
+                    storage_class: 1,
+                    // S6.23 A2: the version row does not say whether its stamp was a raw TSO, so the key's next
+                    // one-sync PUT takes two-sync
+                    tso_ordered: false,
+                }),
+                head_revision,
+                last_commit_id: req.commit_id.as_bytes().to_vec(),
+                payload_inline: !s.inline_payload.is_empty(),
+            },
+            // the key's last version: the head stays with no current version, holding `last_version_seq` (R8)
+            None => ObjectHead {
+                current: Vec::new(),
+                current_kind: 0,
+                last_version_seq: head.record.last_version_seq,
+                null_version: Vec::new(),
+                manifest_root: None,
+                summary: None,
+                head_revision,
+                last_commit_id: req.commit_id.as_bytes().to_vec(),
+                payload_inline: false,
+            },
+        }
+    } else {
+        ObjectHead {
+            null_version,
+            head_revision,
+            last_commit_id: req.commit_id.as_bytes().to_vec(),
+            ..head.record.clone()
+        }
+    };
+    *stage = "version_delete";
+    txn.put_if_revision::<ObjectHead>(head_key, &next, Some(head.revision))?;
+    txn.delete::<ObjectVersion>(version_key)?;
+    txn.delete::<ObjectVersionOrder>(&ObjectVersionOrderKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version_seq: version.record.version_seq,
+    })?;
+    txn.delete::<VersionReleaseRow>(&VersionReleaseRowKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    })?;
+    // as a key DELETE (#1665): the removed version's ObjectTags 0x15 row goes with it, never left behind (reclaim stops
+    // once the version row is gone, so nothing would remove it later)
+    txn.delete::<ObjectTags>(&ObjectTagsKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    })?;
+    // as a key DELETE: the removed version's handoff (a marker has no manifest, so none); a Complete's version (linked,
+    // field 23; only ever a null version) owns no record, so it hands off its upload, never its root (design v2 H1):
+    // only the upload-level gate retires its parts, the unlisted ones included
+    // (S6.23 D2-2) queued, not emitted: the caller emits it with the withdrawals' audit events in one `emit_all`
+    if let Some(root) = &version.record.manifest_root {
+        let link = version
+            .record
+            .upload_link()
+            .and_then(|u| UploadId::from_bytes(u).ok());
+        let h = match link {
+            Some(upload) => Handoff::CompletionRemoved {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                upload,
+            },
+            None => Handoff::Deleted {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                root: root.clone(),
+            },
+        };
+        let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        events.push(ev);
+    }
     Ok(version.record.manifest_root)
 }
 
-/// Removes the current version of `req.key` under ruling R2 (module doc).
+/// SEAM-05 INV-IO-33: the destructive gate on the key's null version `prior`, which a Suspended publication or a null
+/// marker displaces (its row read in the caller's transaction; an absent row has no lock state left to protect).
+///
+/// # Errors
+/// [`super::versioning::removal_gate`]'s, and any store error.
+pub(crate) async fn null_version_gate<T: GuardedTxn + Send>(
+    txn: &mut T,
+    versioning: Option<&dyn VersionPolicy>,
+    bucket: BucketId,
+    key: &ObjectKey,
+    prior: InternalGenerationId,
+) -> Result<(), NvStxError> {
+    let key = ObjectVersionKey {
+        bucket,
+        key: key.clone(),
+        generation: prior,
+    };
+    match txn.get::<ObjectVersion>(&key).await? {
+        Some(v) => super::versioning::removal_gate(versioning, &v.record.provider_attachment),
+        None => Ok(()),
+    }
+}
+
+/// The newest live version of the key older than `below` (its order position), probing order positions downward in
+/// batches of [`SUCCESSOR_BATCH`] point reads (one round trip each; `GuardedTxn::scan` is deferred, SEAM-03 §3.7a).
+/// Every version write rewrites the head, which this transaction holds locked, so no position can gain a row under it;
+/// a row removed since this transaction's snapshot is caught by reading each candidate's version locked (latest).
+async fn successor<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    below: u64,
+    null_version: &[u8],
+) -> Result<Option<ObjectVersion>, NvStxError> {
+    let mut top = below;
+    while top > 0 {
+        let low = top.saturating_sub(SUCCESSOR_BATCH);
+        let keys: Vec<ObjectVersionOrderKey> = (low..top)
+            .rev()
+            .map(|version_seq| ObjectVersionOrderKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                version_seq,
+            })
+            .collect();
+        let rows = txn.get_many::<ObjectVersionOrder>(&keys, false).await?;
+        for row in rows.into_iter().flatten() {
+            let key = ObjectVersionKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: generation_of(&row.record.generation)?,
+            };
+            // review H1: a locking read, so it answers the latest committed row, as the head's does. A plain read answers
+            // this transaction's start snapshot, where a version a concurrent DELETE removed since is still present;
+            // the head would then name a version that no longer exists. Locked, a removed version reads absent and is
+            // skipped, and a DELETE of the candidate that has not committed yet waits on (or conflicts with) this one
+            if let Some(v) = txn.get_for_update::<ObjectVersion>(&key).await?
+                && is_live(&v.record, null_version)
+            {
+                return Ok(Some(v.record));
+            }
+        }
+        top = low;
+    }
+    Ok(None)
+}
+
+/// S4.6 slice 2 (the F5 race): a versioning change commits a new `bucket_policy_generation` and the same value on all
+/// of the bucket's stripes (CP-019 `put_bucket_versioning`). The BucketRecord this attempt decided on was read without
+/// a lock, at the snapshot; the key's stripe is read here for update, at the latest commit. A stripe newer than the
+/// record means a change landed after the snapshot: `MD_CONFLICT`, and the loop decides again on a fresh one. A change
+/// that commits later waits on this lock. An absent stripe means no writer ever committed (CreateBucket writes all of
+/// them and every writer writes all of them), so nothing landed after the snapshot either.
+async fn fence_versioning<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    record: &BucketRecord,
+) -> Result<(), NvStxError> {
+    let mut digest = [0u8; 32];
+    let d = sha256(&stripe_hash_input(
+        req.bucket.as_bytes(),
+        req.key.as_bytes(),
+    ));
+    for (o, i) in digest.iter_mut().zip(d.iter()) {
+        *o = *i;
+    }
+    let key = PolicyStripeKey {
+        scope: StripeScope::Bucket(req.bucket),
+        stripe: stripe_from_digest(&digest),
+    };
+    match txn.get_for_update::<PolicyStripe>(&key).await? {
+        Some(s) if s.record.policy_generation != record.bucket_policy_generation => {
+            tracing::info!(
+                "DELETE decided again: the bucket's versioning or policy changed after its snapshot"
+            );
+            Err(nv_stx_metadata::authority::conflict())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A provider's `Marker` disposition: a delete-marker version becomes the head's current, and nothing is removed. A
+/// `null` marker replaces the key's null version, which goes to reclamation (Suspended hands over only the old null
+/// version, nv-stx5's ruling); a versioned one supersedes nothing.
+async fn write_marker<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    head_key: &ObjectHeadKey,
+    head: &nv_stx_metadata::authority::Versioned<ObjectHead>,
+    kind: PublicVersion,
+    events: &mut Vec<OutboxEventDraft>,
+) -> Result<WrittenMarker, NvStxError> {
+    let generation = req
+        .marker_generation
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let bucket = req
+        .ctx
+        .bucket()
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+    let marker = generation.as_bytes().to_vec();
+    let version_seq = head
+        .record
+        .last_version_seq
+        .checked_add(1)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let (public_version, null_version) = match kind {
+        PublicVersion::Null => (PublicVersionKind::Null, marker.clone()),
+        PublicVersion::Versioned => (
+            PublicVersionKind::Versioned,
+            head.record.null_version.clone(),
+        ),
+    };
+    let version = ObjectVersion {
+        generation: marker.clone(),
+        version_seq,
+        public_version: public_version as i32,
+        kind: EntryKind::DeleteMarker as i32,
+        commit_id: req.commit_id.as_bytes().to_vec(),
+        committed_at_ns: req.now_ns,
+        // SEAM-03 INV-MD-38: a marker has no bytes, so no manifest, inline payload or digest; the representation is
+        // always present
+        representation: Some(Representation {
+            encryption_profile: bucket.encryption.id.as_bytes().to_vec(),
+            pipeline_digest_alg: PIPELINE_DIGEST_ALG,
+            pipeline_digest: pipeline_digest(bucket, RECORD_FORMAT_VERSION).to_vec(),
+            record_format_version: u32::from(RECORD_FORMAT_VERSION),
+        }),
+        policy_generation: req.ctx.policy_generation().get(),
+        pipeline_generation: bucket.pipeline_generation.get(),
+        owner_principal: req.ctx.principal().principal.as_bytes().to_vec(),
+        // SEAM-03 INV-MD-38: R5, field 64 absent: a declaring provider is refused before this
+        ..Default::default()
+    };
+    super::versioning::check_attachment(false, &version.provider_attachment)?;
+    let version_key = ObjectVersionKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation,
+    };
+    // the marker's generation is fresh, so every row is insert-if-absent
+    txn.put_if_revision::<ObjectVersion>(&version_key, &version, None)?;
+    txn.put_if_revision::<ObjectVersionOrder>(
+        &ObjectVersionOrderKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            version_seq,
+        },
+        &ObjectVersionOrder {
+            generation: marker.clone(),
+            kind: EntryKind::DeleteMarker as i32,
+        },
+        None,
+    )?;
+    txn.put_if_revision::<VersionReleaseRow>(
+        &VersionReleaseRowKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation,
+        },
+        &VersionReleaseRow {
+            release_state: ReleaseStateCode::Released as i32,
+            changed_at_ns: req.now_ns,
+            ..Default::default()
+        },
+        None,
+    )?;
+    // R8: a head with a current version has a summary; a marker's has no length or ETag and no manifest
+    let next = ObjectHead {
+        current: marker.clone(),
+        current_kind: EntryKind::DeleteMarker as i32,
+        last_version_seq: version_seq,
+        null_version,
+        manifest_root: None,
+        summary: Some(HeadSummary {
+            logical_length: 0,
+            etag: Vec::new(),
+            last_modified_ns: req.now_ns,
+            storage_class: 1,
+            // S6.23 A2: a marker's stamp is not a raw TSO, so the key's next one-sync PUT takes two-sync
+            tso_ordered: false,
+        }),
+        head_revision: head
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        last_commit_id: req.commit_id.as_bytes().to_vec(),
+        payload_inline: false,
+    };
+    txn.put_if_revision::<ObjectHead>(head_key, &next, Some(head.revision))?;
+    // a null marker takes the key's null version out of the head: its durable handoff commits with the DELETE, and
+    // CP-017 rechecks it against the head before removing anything (reclaim's `out_of_head`)
+    let prior_null = &head.record.null_version;
+    if kind == PublicVersion::Null && !prior_null.is_empty() && *prior_null != marker {
+        let prior = <[u8; 16]>::try_from(prior_null.as_slice())
+            .ok()
+            .and_then(|b| InternalGenerationId::from_bytes(b).ok())
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // SEAM-05 INV-IO-33: the null version this marker displaces leaves the key, so it passes the destructive gate
+        // first (SEAM-03 R5 condition 3: its row read in this transaction; the head lock above serializes it with a
+        // legal-hold write, which locks the head too)
+        null_version_gate(txn, req.versioning, req.bucket, req.key, prior).await?;
+        let h = Handoff::Superseded {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: prior,
+        };
+        let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // (S6.23 D2-2) queued, not emitted: the caller emits it with the withdrawals' audit events in one `emit_all`
+        events.push(ev);
+    }
+    Ok(WrittenMarker {
+        generation,
+        version: kind,
+    })
+}
+
+/// Removes the current version of `req.key` under ruling R2, or writes the delete marker the bound provider decides
+/// (module doc).
 ///
 /// # Errors
 /// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record.
-/// - `ERR_UNSUPPORTED`: the bucket is not unversioned.
-/// - `IO_NOT_FOUND`: the key has no head, or no current version.
+/// - `ERR_FEATURE_NOT_INSTALLED`: the bucket is Enabled or Suspended and no version-lifecycle provider is bound.
+/// - `ERR_INTERNAL`: a provider declaring an attachment, a stored state no record may hold, or a `Marker` disposition
+///   without `marker_generation`.
+/// - `IO_NOT_FOUND`: the key has no head, or no current version, or (marker disposition) a delete marker is current.
 /// - `IO_PUBLISH_CONFLICT`: another generation is current, or still conflicting after [`PUBLISH_CONFLICT_RETRIES`]
 ///   retries.
-/// - `ERR_INTERNAL`: the head names a version that has no record.
+/// - `ERR_INTERNAL`: the head names a version that has no record, or `withdraw_ids` does not pair with `withdraw`.
 /// - Any other store error, unchanged; an undetermined commit is passed through as the store reports it.
 pub async fn delete_current<Md: MetadataAuthority>(
     md: &Md,
@@ -203,6 +744,7 @@ pub async fn delete_current<Md: MetadataAuthority>(
         Some(b) if b.bucket == req.bucket => {}
         _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
     }
+    paired(req.withdraw, req.withdraw_ids)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
     let head_key = ObjectHeadKey {
@@ -231,15 +773,36 @@ pub async fn delete_current<Md: MetadataAuthority>(
     let mut retries = 0u32;
     let started = std::time::Instant::now();
     loop {
-        let mut txn = begin(md, &scope, req).await?;
+        let mut txn = begin(md, &scope, req.ctx).await?;
         let mut stage = "begin";
-        match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
-            Ok(manifest_root) => match txn.commit(Some(marker.clone())).await {
+        let mut events = Vec::new();
+        let attempted = match attempt(
+            &mut txn,
+            req,
+            &head_key,
+            &version_key,
+            &mut stage,
+            &mut events,
+        )
+        .await
+        {
+            // S6.23 slice D2-1: the given-up PUTs of this key are withdrawn with the DELETE, all or nothing; (D2-2)
+            // each with its audit event, emitted with the DELETE's gc.handoff in one partition head write
+            Ok(done) => match withdraw_given_up(&mut txn, req, &mut events).await {
+                Ok(()) if events.is_empty() => Ok(done),
+                Ok(()) => txn.emit_all(events).await.map(|_| done),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        match attempted {
+            Ok((manifest_root, written)) => match txn.commit(Some(marker.clone())).await {
                 Ok(CommitOutcome::Committed { commit_ts }) => {
                     return Ok(DeleteOutcome {
                         generation: req.generation,
                         commit_ts,
                         manifest_root,
+                        marker: written,
                     });
                 }
                 Err(e) if e.code() == md::MD_CONFLICT => stage = "commit",
@@ -266,12 +829,283 @@ pub async fn delete_current<Md: MetadataAuthority>(
     }
 }
 
+/// Queues one `Abandoned` marker per entry of `req.withdraw` whose marker is still absent (SEAM-03
+/// `GuardedTxn::withdraw`). A commit whose marker exists is settled already (withdrawn by an earlier DELETE, which a
+/// later start's replay re-quarantines and notes again; or published) and is skipped, so it never fails the DELETE
+/// (review HIGH on 7873360b2); the expected-absent write still refuses a marker that appears after this read.
+async fn withdraw_given_up<T: GuardedTxn>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    events: &mut Vec<OutboxEventDraft>,
+) -> Result<(), NvStxError> {
+    // S6.23 D2-2: the DELETE commits under its own marker, which each record names as `withdrawn_by`
+    let by = withdrawn_audit::Withdrawer {
+        ctx: req.ctx,
+        bucket: req.bucket,
+        key: req.key,
+        now_ns: req.now_ns,
+        txn_commit: req.commit_id,
+        withdrawn_by: Some(req.commit_id),
+    };
+    for p in still_absent(txn, req.bucket, req.key, req.withdraw, req.withdraw_ids).await? {
+        // S6.23 D2-2 (SEAM-05 E11, SEAM-18 T1): the withdrawal's `io.object.withdrawn` record, in this transaction,
+        // so the marker and its audit record commit together or not at all; a skipped (settled) commit has none
+        events.push(withdrawn_audit::draft(&by, &p)?);
+        txn.withdraw(p.marker)?;
+    }
+    Ok(())
+}
+
+/// One still-absent withdrawal: the given-up commit, its generation, its audit IDs and its `Abandoned` marker.
+pub(crate) struct Pending {
+    /// The given-up PUT's commit.
+    pub(crate) commit: CommitId,
+    /// Its generation.
+    pub(crate) generation: InternalGenerationId,
+    /// Its `io.object.withdrawn` event's IDs.
+    pub(crate) ids: WithdrawalIds,
+    /// Its withdrawal marker.
+    pub(crate) marker: MarkerPut,
+}
+
+/// Each entry of `list` (paired with `ids`) whose marker is still absent, in order; a settled commit (its marker exists)
+/// is skipped.
+async fn still_absent<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    key: &ObjectKey,
+    list: &[(CommitId, InternalGenerationId)],
+    ids: &[WithdrawalIds],
+) -> Result<Vec<Pending>, NvStxError> {
+    let mut out = Vec::new();
+    for (&(commit, generation), &ids) in list.iter().zip(ids) {
+        let at = PublicationMarkerKey::Object {
+            bucket,
+            key: key.clone(),
+            commit,
+        };
+        if txn.get::<PublicationMarker>(&at).await?.is_some() {
+            continue;
+        }
+        out.push(Pending {
+            commit,
+            generation,
+            ids,
+            marker: MarkerPut::withdrawal_of(bucket, key.clone(), commit, generation),
+        });
+    }
+    Ok(out)
+}
+
+/// S6.23 D2-3 (shape A): the blind DELETE of a key the lb resolved as absent or as a delete marker. It withdraws the
+/// key's given-up records and nothing else.
+#[derive(Clone, Copy, Debug)]
+pub struct WithdrawRequest<'a> {
+    /// The kernel-minted context of the DELETE (its scope and bucket).
+    pub ctx: &'a RequestContext,
+    /// The bucket the DELETE names; must be the context's.
+    pub bucket: BucketId,
+    /// The key.
+    pub key: &'a ObjectKey,
+    /// The key's answered PUTs whose publication was given up, as `(CommitId, generation)`; not empty.
+    pub withdraw: &'a [(CommitId, InternalGenerationId)],
+    /// (S6.23 D2-2) The IDs of each withdrawal's `io.object.withdrawn` audit event, parallel to `withdraw`.
+    pub withdraw_ids: &'a [WithdrawalIds],
+    /// When the DELETE runs (the audit and outbox events' advisory time; never a decision, SEAM-06 INV-LK-31).
+    pub now_ns: i64,
+}
+
+/// What [`withdraw_given_up_only`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// The commits whose `Abandoned` marker this call wrote (empty when every listed commit was settled already).
+    pub withdrawn: Vec<CommitId>,
+}
+
+/// The most given-up commits one withdraw-only transaction carries. Each costs at most two mutations (its `Abandoned`
+/// marker and its `io.object.withdrawn` outbox row, S6.23 D2-2), plus one partition head write per batch, so a batch
+/// stays far below SEAM-03's 256-mutation bound (`MAX_MUTATIONS`) however many records a key has (nv-stx3's #1775
+/// review MED; the XO's order of 10 November 2026).
+pub const WITHDRAW_BATCH: usize = 64;
+
+/// S6.23 D2-3 (shape A): withdraws `req.withdraw`'s still-absent commits in transactions of at most
+/// [`WITHDRAW_BATCH`] commits that read and write nothing else: no head, version, bucket or versioning read, so it
+/// never removes or replaces a version and works on any bucket. In each batch, the first still-absent commit's
+/// `Abandoned` marker is the transaction's own marker (a CP-019 write commit needs one, SEAM-03 INV-MD-60); the rest
+/// are queued with [`GuardedTxn::withdraw`], all expected absent, so a batch lands whole or not at all. Settled commits
+/// are skipped; a batch whose commits are all settled writes nothing. A failed batch ends the call with its error; the
+/// batches before it stay withdrawn (each withdrawal stands alone), and a retry skips them. (S6.23 D2-2) Each withdrawn
+/// commit's `io.object.withdrawn` audit record is emitted in its batch's transaction, with no `withdrawn_by`; a skipped
+/// commit gets none.
+///
+/// An undetermined commit is passed through as the store reports it; the caller settles it by calling again, whose
+/// marker read skips what landed (the markers' bytes are the same, so a late landing and the re-run agree; the caller
+/// passes the same audit IDs, so do the records).
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket.
+/// - `ERR_INTERNAL`: `withdraw_ids` does not pair with `withdraw`.
+/// - `IO_PUBLISH_CONFLICT`: still conflicting after [`PUBLISH_CONFLICT_RETRIES`] retries.
+/// - Any other store error, unchanged.
+pub async fn withdraw_given_up_only<Md: MetadataAuthority>(
+    md: &Md,
+    req: &WithdrawRequest<'_>,
+) -> Result<Withdrawn, NvStxError> {
+    // SEAM-05 INV-IO-14: the withdrawal never leaves the context's bucket, so never its namespace
+    match req.ctx.bucket() {
+        Some(b) if b.bucket == req.bucket => {}
+        _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    paired(req.withdraw, req.withdraw_ids)?;
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    let mut withdrawn = Vec::new();
+    for (batch, ids) in req
+        .withdraw
+        .chunks(WITHDRAW_BATCH)
+        .zip(req.withdraw_ids.chunks(WITHDRAW_BATCH))
+    {
+        withdrawn.extend(withdraw_batch(md, &scope, req, batch, ids).await?);
+    }
+    Ok(Withdrawn { withdrawn })
+}
+
+/// One [`withdraw_given_up_only`] transaction over `batch` (paired with `ids`): the commits it withdrew.
+async fn withdraw_batch<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &WithdrawRequest<'_>,
+    batch: &[(CommitId, InternalGenerationId)],
+    ids: &[WithdrawalIds],
+) -> Result<Vec<CommitId>, NvStxError> {
+    let mut retries = 0u32;
+    loop {
+        let mut txn = begin(md, scope, req.ctx).await?;
+        let pending = match still_absent(&mut txn, req.bucket, req.key, batch, ids).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                if e.code() != md::MD_CONFLICT {
+                    return Err(e);
+                }
+                if retries >= PUBLISH_CONFLICT_RETRIES {
+                    return Err(refuse(io::IO_PUBLISH_CONFLICT));
+                }
+                retries += 1;
+                continue;
+            }
+        };
+        let mut rest = pending.into_iter();
+        let Some(first) = rest.next() else {
+            let _ = txn.rollback().await;
+            return Ok(Vec::new());
+        };
+        // S6.23 D2-2 (SEAM-05 E11, SEAM-18 T1): one `io.object.withdrawn` record per withdrawn commit, emitted in this
+        // batch's transaction, so each marker and its record commit together or not at all. The batch commits under its
+        // first withdrawal's marker, which each record's outbox row names; `withdrawn_by` is absent: a blind DELETE
+        // publishes nothing and has no commit of its own, and the envelope's request ID (its kernel-minted context's)
+        // ties the record to it (the SEAM-18 owner's rule, 10 November 2026)
+        let by = withdrawn_audit::Withdrawer {
+            ctx: req.ctx,
+            bucket: req.bucket,
+            key: req.key,
+            now_ns: req.now_ns,
+            txn_commit: first.commit,
+            withdrawn_by: None,
+        };
+        let mut withdrawn = vec![first.commit];
+        let mut events = Vec::new();
+        let mut queued = withdrawn_audit::draft(&by, &first).map(|ev| events.push(ev));
+        let own = first.marker;
+        if queued.is_ok() {
+            for p in rest {
+                withdrawn.push(p.commit);
+                queued = withdrawn_audit::draft(&by, &p)
+                    .map(|ev| events.push(ev))
+                    .and_then(|()| txn.withdraw(p.marker));
+                if queued.is_err() {
+                    break;
+                }
+            }
+        }
+        if queued.is_ok() {
+            // one partition head read, so the batch's records take consecutive orders
+            queued = txn.emit_all(events).await.map(|_| ());
+        }
+        if let Err(e) = queued {
+            let _ = txn.rollback().await;
+            if e.code() != md::MD_CONFLICT {
+                return Err(e);
+            }
+            if retries >= PUBLISH_CONFLICT_RETRIES {
+                return Err(refuse(io::IO_PUBLISH_CONFLICT));
+            }
+            retries += 1;
+            continue;
+        }
+        match txn.commit(Some(own)).await {
+            Ok(CommitOutcome::Committed { .. }) => return Ok(withdrawn),
+            Err(e) if e.code() == md::MD_CONFLICT => {}
+            Err(e) => return Err(e),
+        }
+        if retries >= PUBLISH_CONFLICT_RETRIES {
+            tracing::warn!(
+                attempts = retries + 1,
+                "withdraw-only DELETE still conflicting after its retries"
+            );
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
+        retries += 1;
+    }
+}
+
+/// S4.6 slice 2: the delete marker at `generation`, read back for a DELETE whose answer was lost and reconciled as
+/// committed (its attempt's disposition is not known there). `None`: no marker version at that generation (the DELETE
+/// removed a version instead).
+///
+/// # Errors
+/// The store's read error; `ERR_INTERNAL` for a version at that generation that is not a delete marker.
+pub async fn written_marker<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: InternalGenerationId,
+) -> Result<Option<WrittenMarker>, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let version = txn
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket,
+            key: key.clone(),
+            generation,
+        })
+        .await;
+    let _ = txn.rollback().await;
+    let Some(v) = version? else {
+        return Ok(None);
+    };
+    if v.record.kind != EntryKind::DeleteMarker as i32 {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let version = if v.record.public_version == PublicVersionKind::Versioned as i32 {
+        PublicVersion::Versioned
+    } else {
+        PublicVersion::Null
+    };
+    Ok(Some(WrittenMarker {
+        generation,
+        version,
+    }))
+}
+
 async fn begin<'m, Md: MetadataAuthority>(
     md: &'m Md,
     scope: &MetadataScope,
-    req: &DeleteRequest<'_>,
+    ctx: &RequestContext,
 ) -> Result<Md::Txn<'m>, NvStxError> {
-    md.begin(scope, TxnOptions::publication(req.ctx.deadline()))
+    md.begin(scope, TxnOptions::publication(ctx.deadline()))
         .await
 }
 

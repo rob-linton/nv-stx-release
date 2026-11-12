@@ -74,6 +74,11 @@ impl core::fmt::Display for StartError {
     }
 }
 
+/// S4.2 (h) review M1 option (b): the start-time pass over the switched-off built-in index definitions is refused
+/// (the node does not start) past this long.
+#[cfg(feature = "bed-config-source")]
+const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
 }
@@ -444,11 +449,12 @@ fn read_runtime_wanted(cfg: &StorageConfig) -> bool {
         .is_some_and(|s| s.meta.is_some())
 }
 
-/// The launcher prints the stderr tail on a refused start (nv-stx2's T1 contract); with no tracing subscriber installed
-/// yet (SEAM-18), the reason is written there as one line.
+/// The launcher prints the stderr tail on a refused start (nv-stx2's T1 contract): the reason is written there as one
+/// plain line, beside the `nvstx.log.v1` record of the refusal event that every build's subscriber (`crate::log`)
+/// writes.
 #[allow(
     clippy::print_stderr,
-    reason = "the one start-refusal line the launcher reads; no subscriber yet"
+    reason = "the one plain start-refusal line the launcher reads (its contract), beside the nvstx.log.v1 record"
 )]
 fn eprintln_reason(e: &StartError) {
     eprintln!("nv-stx-storage: start refused: {e}");
@@ -465,7 +471,7 @@ async fn first_tenant_step<A: nv_stx_metadata::authority::MetadataAuthority>(
     checked: &crate::product_start::Checked,
 ) -> Result<(), StartError> {
     // SEAM-13 INV-ID-01: the probe re-verifies the start's decision at the identity's clock immediately before the claim
-    crate::first_tenant::start(authority, &|| own.admitted_now(), checked)
+    crate::first_tenant::start(authority, &|| own.admitted_now().ok(), checked)
         .await
         .map(|_| ())
         .map_err(|e| {
@@ -978,6 +984,56 @@ async fn start_and_serve(
         }
         None => None,
     };
+    // S4.2 (h) review M1 option (b) (XO GO, 9 November 2026): the built-in index consumers' start. With a field's
+    // switch off, this node publishes without that field's events, so its definitions in every bucket of the
+    // namespaces this node serves go back to Building once, before anything is served; a failure, a timeout or more
+    // definitions than the bound refuses the start before any pool or socket file is written (fail closed)
+    #[cfg(feature = "bed-config-source")]
+    if let Some(b) = &bed {
+        let fields = crate::exec::index_feed::IndexFields {
+            content_type: cfg.content_type_index,
+            size: cfg.size_index,
+        };
+        let source = b.source.source();
+        // every namespace the bed source lists, not the pool node's assignment rows: a bed's rows may name only the
+        // lb's node, and an empty list here demoted nothing (bed run hbed, 9 November 2026: `namespaces: 0`, and a
+        // search answered `exact` without an object published while the switches were off)
+        let namespaces = source.namespaces();
+        let pass = crate::exec::index_feed::demote_switched_off_at_start(
+            b.meta.authority(),
+            &namespaces,
+            fields,
+        );
+        match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
+            Ok(Ok(rewritten)) => tracing::info!(
+                rewritten,
+                namespaces = namespaces.len(),
+                content_type = fields.content_type,
+                size = fields.size,
+                "storage: built-in index definitions of switched-off fields moved back to Building"
+            ),
+            Ok(Err(e)) => {
+                tracing::error!(
+                    code = %e.code(),
+                    "storage: the switched-off built-in index definitions could not be moved back to Building; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "built-in indexes: the switched-off fields' definitions were not moved back ({})",
+                    e.code()
+                )));
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout_s = INDEX_START_TIMEOUT.as_secs(),
+                    "storage: the switched-off built-in index definitions were not moved back in time; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "built-in indexes: the switched-off fields' definitions were not moved back within {} s",
+                    INDEX_START_TIMEOUT.as_secs()
+                )));
+            }
+        }
+    }
     // step 5
     prepare_pools(cfg)?;
     // step 6
@@ -1011,7 +1067,15 @@ async fn start_and_serve(
             .with_inline_max(cfg.inline_max)
             .with_cluster(ident.cluster())
             .with_writer_lock_acquire(cfg.writer_lock_acquire)
-            .with_content_type_index(cfg.content_type_index);
+            .with_builtin_indexes(crate::exec::index_feed::IndexFields {
+                content_type: cfg.content_type_index,
+                size: cfg.size_index,
+            })
+            .with_audit_reserve_budget(cfg.one_sync_audit_reserve_events)
+            // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
+            .with_metering(crate::exec::route_put::metering_at_start(
+                cfg.metering_enabled,
+            ));
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());
@@ -1028,8 +1092,73 @@ async fn start_and_serve(
                         g.release_digest,
                         cfg.dev_gate_buckets.clone(),
                     );
+                    // WP-D2-02 slice 2: object.pre-publish at W5 too, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_pre_publish {
+                        host.with_pre_publish(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 8: get.admit on every GET, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_get_admit {
+                        host.with_get_admit(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 3: put.inspect on a whole PUT's first window, on its own session, when asked
+                    let host = if cfg.dev_gate_put_inspect {
+                        host.with_put_inspect(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 3: multipart.part-ready on every UploadPart, on its own session, when asked
+                    let host = if cfg.dev_gate_part_ready {
+                        host.with_part_ready(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
+                    // WP-D2-03 task 5: the gates the bed declares optional take skip-on-timeout
+                    let host = host
+                        .with_optional(&cfg.dev_gate_optional)
+                        .with_binding_generation(cfg.dev_gate_binding_generation);
+                    // WP-D2-03 task 1: pre-publish answers mint receipts on this node (reuse only when the bed asks)
+                    let host = match bed
+                        .as_ref()
+                        .and_then(|b| nv_stx_types::id::NodeId::from_bytes(b.own_node).ok())
+                    {
+                        Some(node) => host.with_receipts(node, cfg.dev_gate_receipt_reuse_ms),
+                        // fail closed (task 2): a pre-publish gate always mints the receipts its release needs
+                        None if cfg.dev_gate_pre_publish => {
+                            return Err(StartError::Config(
+                                "dev_gate: pre_publish needs the bed's own node to mint receipts"
+                                    .into(),
+                            ));
+                        }
+                        None => host,
+                    };
+                    // WP-D2-05 slice 1: the feed publishes the observer's derived outputs, under the DestinationGrant
+                    // `[dev_gate] output_grant` names (slice D)
+                    let sink = host.derived_sink(
+                        cfg.dev_gate_output_grant,
+                        crate::exec::derived::ExtensionRef {
+                            release_digest: g.release_digest,
+                            provider_uid: g.provider_uid,
+                            binding: [0u8; 16],
+                        },
+                    );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
-                        Some(d) => host.with_committed(Box::new(d)),
+                        Some(d) => host.with_committed(Box::new(d), Some(sink)),
                         None => host,
                     }
                 }
@@ -1049,7 +1178,10 @@ async fn start_and_serve(
                 },
                 None => host,
             };
-            Some(Arc::new(host))
+            let host = Arc::new(host);
+            // E4c: a node with no pool row of its own serves META reads once its own window rows list nothing
+            host.start_without_pool();
+            Some(host)
         }
         (Some(_), None) => {
             tracing::error!(
@@ -1242,6 +1374,7 @@ async fn start_and_serve(
             tokio::runtime::Handle::current(),
             rows,
             product_node,
+            cfg.small_record_lanes,
             host,
         ))
     };

@@ -49,6 +49,7 @@ use redb::{
 };
 use zeroize::Zeroizing;
 
+use crate::backup::layout::RecordBytes;
 use crate::hierarchy::{
     Id16, KEY_LEN, StoreGcmError, StoreValueContext, store_open, store_seal,
     store_value_generation, store_value_nonce,
@@ -65,18 +66,22 @@ use crate::state::ausk::{
 };
 use crate::state::codec::Record;
 use crate::state::families::{
-    ADMIN_NONCE_KEY_LEN, Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admin_nonce_key,
-    admin_replay_mark_key, admission_feed_key, admission_floor_key, assignment_key,
-    assignment_prefix, ausk_key, authority_key, bep_key, domain_key, i64_from_ordered,
-    lease_expiry_key, lease_key, lease_prefix, lineage_key, lineage_prefix, meta_key, policy_key,
-    revocation_key, seal_log_key, version_key,
+    ADMIN_NONCE_KEY_LEN, Family, META_REVOCATION_FLOOR, META_STORE, META_STORE_FORMAT,
+    META_STORE_SIG, admin_nonce_key, admin_replay_mark_key, admission_feed_key,
+    admission_floor_key, assignment_key, assignment_prefix, ausk_key, authority_key, bep_key,
+    domain_key, i64_from_ordered, lease_expiry_key, lease_key, lease_prefix, lineage_key,
+    lineage_prefix, meta_key, policy_key, revocation_key, seal_log_key, version_key,
 };
 use crate::state::records::{
     AdminNonceRecord, AdminReplayMark, AdmissionFeedRecord, AdmissionFloorRecord, AssignmentRecord,
     AuthorityRecord, BepRecord, DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord,
     KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord, MAX_DESTROY_APPROVERS,
-    NamespaceKeyDomainRecord, RevocationReason, RevocationRecord, StoreMetaRecord, VersionSealLog,
+    NamespaceKeyDomainRecord, RevocationFloorRecord, RevocationReason, RevocationRecord,
+    StoreMetaRecord, VersionSealLog,
 };
+
+mod roots;
+pub use roots::{DomainCustody, NamespaceRoots, RUNTIME_ROOTS_REFUSAL};
 
 /// The store file inside the caller's directory.
 pub const STORE_FILE: &str = "kms-state.redb";
@@ -1249,6 +1254,34 @@ impl Store {
             .ok_or(StoreError::Invalid("revocation_seq"))
     }
 
+    /// The next `RevocationSeq` inside `txn`: above the last record and above a restore's floor.
+    fn next_revocation_seq_floored(
+        &self,
+        txn: &WriteTransaction,
+        t: &Table<'_, &'static [u8], &'static [u8]>,
+    ) -> Result<u64, StoreError> {
+        let next = Self::next_revocation_seq(t)?;
+        let floor = {
+            let meta = Self::open_table(txn, Family::Meta)?;
+            self.revocation_floor_in(&meta)?
+        };
+        // SEAM-22 INV-KMS-32: a restored authority's revocations sort above every one issued before the loss
+        let above = floor
+            .checked_add(1)
+            .ok_or(StoreError::Invalid("revocation_seq"))?;
+        Ok(next.max(above))
+    }
+
+    /// The revocation floor in `meta` (0 when the store was not restored).
+    fn revocation_floor_in(
+        &self,
+        meta: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    ) -> Result<u64, StoreError> {
+        Ok(self
+            .get_in::<RevocationFloorRecord>(meta, &meta_key(META_REVOCATION_FLOOR))?
+            .map_or(0, |r| r.floor))
+    }
+
     // ---- write API (each call: one transaction, Durability::Immediate) -------------------------------------------
 
     /// Writes the authority record at genesis and raises `Meta/store.min_software` to its `min_software`.
@@ -1325,8 +1358,182 @@ impl Store {
         })
     }
 
-    /// `EnsureKeyDomain`: creates the namespace's key domain (`Active`, or `Restoring`/`Staging`). Idempotent: an
-    /// equal record is `Ok(false)`.
+    /// Writes a restored authority's revocation floor (S4.14 slice 3; SEAM-22 §3.11 "Restore jump", INV-KMS-32):
+    /// every later `RevocationSeq` is above `floor`. Only at a restore's genesis: refused once a floor or any
+    /// revocation is stored, and for a zero floor.
+    ///
+    /// # Errors
+    /// `Invalid("floor")` for zero; `AlreadyExists("revocation_floor")` when a floor or a revocation is stored.
+    pub fn init_revocation_floor(&self, e: &EntryContext, floor: u64) -> Result<(), StoreError> {
+        if floor == 0 {
+            return Err(StoreError::Invalid("floor"));
+        }
+        self.write(e, |txn| {
+            let revocations = Self::open_table(txn, Family::Revocation)?;
+            if revocations.last().map_err(io)?.is_some() {
+                return Err(StoreError::AlreadyExists("revocation_floor"));
+            }
+            drop(revocations);
+            let mut meta = Self::open_table(txn, Family::Meta)?;
+            let key = meta_key(META_REVOCATION_FLOOR);
+            if meta.get(key.as_slice()).map_err(io)?.is_some() {
+                return Err(StoreError::AlreadyExists("revocation_floor"));
+            }
+            self.put_in(&mut meta, &key, &RevocationFloorRecord { floor })
+        })
+    }
+
+    /// S4.14 slice 4 (SEAM-22 §3.21 R3, layout 2): writes one namespace's records from a verified bundle section, as
+    /// exported, re-sealed under this store's SEK in one entry. Every record must be of a
+    /// [`BACKUP_NAMESPACE_FAMILIES`] family, keyed under `scope`, decode as its family's record, sit at the key its
+    /// own fields derive (domain, policy, lineage, version) and name this authority in every key reference; exactly
+    /// one is the namespace's domain; none may exist already. A version's seal-nonce log starts afresh. Returns the
+    /// number of versions written.
+    ///
+    /// # Errors
+    /// `Invalid` naming the first record that breaks a rule; `AlreadyExists` for a stored key.
+    pub fn restore_records(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        records: &[RecordBytes],
+    ) -> Result<usize, StoreError> {
+        let mut domains = 0usize;
+        for r in records {
+            let family = BACKUP_NAMESPACE_FAMILIES
+                .iter()
+                .find(|f| f.code() == r.family)
+                .ok_or(StoreError::Invalid("restore record family"))?;
+            if !r.key.starts_with(&scope_prefix(*family, scope)) {
+                return Err(StoreError::Invalid("restore record outside its namespace"));
+            }
+            let ok = match family {
+                Family::Domain => {
+                    let d = NamespaceKeyDomainRecord::from_record_bytes(&r.value)
+                        .map_err(StoreError::Record)?;
+                    domains += 1;
+                    domain_key(&d.scope) == r.key
+                        && *d.nrk.authority() == self.authority
+                        && *d.nrsk.authority() == self.authority
+                }
+                Family::Policy => {
+                    let p =
+                        KeyPolicyRecord::from_record_bytes(&r.value).map_err(StoreError::Record)?;
+                    policy_key(&p.domain) == r.key && p.domain.scope() == scope
+                }
+                Family::Lineage => {
+                    let l = KeyLineageRecord::from_record_bytes(&r.value)
+                        .map_err(StoreError::Record)?;
+                    lineage_key(scope, &l.key_id) == r.key && l.domain.scope() == scope
+                }
+                Family::Version => {
+                    let v = KeyVersionRecord::from_record_bytes(&r.value)
+                        .map_err(StoreError::Record)?;
+                    version_key(scope, v.key.key_id(), v.key.version().get()) == r.key
+                        && v.key.domain().scope() == scope
+                        && *v.key.authority() == self.authority
+                        && v.wrapped_under
+                            .as_ref()
+                            .is_none_or(|w| *w.authority() == self.authority)
+                }
+                Family::NamespaceEscrow => {
+                    let n =
+                        crate::state::records::NamespaceRootsRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?;
+                    crate::state::families::namespace_escrow_key(scope, n.nsk.recovery_generation)
+                        == r.key
+                        && n.nrk.domain().scope() == scope
+                        && *n.nrk.authority() == self.authority
+                }
+                Family::BucketProfile => BepRecord::from_record_bytes(&r.value)
+                    .map(|_| true)
+                    .map_err(StoreError::Record)?,
+                Family::Assignment => AssignmentRecord::from_record_bytes(&r.value)
+                    .map(|_| true)
+                    .map_err(StoreError::Record)?,
+                _ => false,
+            };
+            if !ok {
+                return Err(StoreError::Invalid("restore record key or authority"));
+            }
+        }
+        if domains != 1 {
+            return Err(StoreError::Invalid("restore namespace domain"));
+        }
+        self.write(e, |txn| {
+            let mut versions = 0usize;
+            for r in records {
+                let family = BACKUP_NAMESPACE_FAMILIES
+                    .iter()
+                    .find(|f| f.code() == r.family)
+                    .copied()
+                    .ok_or(StoreError::Invalid("restore record family"))?;
+                let mut t = Self::open_table(txn, family)?;
+                if t.get(r.key.as_slice()).map_err(io)?.is_some() {
+                    return Err(StoreError::AlreadyExists("restore record"));
+                }
+                // decoded again inside the entry: the value sealed is the value checked
+                match family {
+                    Family::Domain => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &NamespaceKeyDomainRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::Policy => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &KeyPolicyRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::Lineage => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &KeyLineageRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::Version => {
+                        let v = KeyVersionRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?;
+                        // SEAM-22 INV-KMS-19: the restored copy's seal nonce starts the version's log
+                        self.put_version(
+                            txn,
+                            &mut t,
+                            scope,
+                            v.key.key_id(),
+                            v.key.version().get(),
+                            &v,
+                            true,
+                        )?;
+                        versions += 1;
+                    }
+                    Family::NamespaceEscrow => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &crate::state::records::NamespaceRootsRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    Family::BucketProfile => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &BepRecord::from_record_bytes(&r.value).map_err(StoreError::Record)?,
+                    )?,
+                    Family::Assignment => self.put_in(
+                        &mut t,
+                        &r.key,
+                        &AssignmentRecord::from_record_bytes(&r.value)
+                            .map_err(StoreError::Record)?,
+                    )?,
+                    _ => return Err(StoreError::Invalid("restore record family")),
+                }
+            }
+            Ok(versions)
+        })
+    }
+
+    /// `EnsureKeyDomain` with no root material ([`DomainCustody::DecisionOnly`]): creates the namespace's key domain
+    /// (`Active`, or `Restoring`/`Staging`). Idempotent: an equal record is `Ok(false)`. A `local-software` domain
+    /// goes through [`Store::ensure_key_domain`], which creates its roots or refuses.
     ///
     /// # Errors
     /// `NotFound("authority")`; `Invalid` for a foreign key reference or a creation state; `AlreadyExists` for a
@@ -1336,6 +1543,12 @@ impl Store {
         e: &EntryContext,
         rec: &NamespaceKeyDomainRecord,
     ) -> Result<bool, StoreError> {
+        self.check_new_domain(rec)?;
+        self.write(e, |txn| self.ensure_domain_in(txn, rec))
+    }
+
+    /// [`Store::ensure_domain`]'s checks before its transaction.
+    fn check_new_domain(&self, rec: &NamespaceKeyDomainRecord) -> Result<(), StoreError> {
         if *rec.nrk.authority() != self.authority || *rec.nrsk.authority() != self.authority {
             return Err(StoreError::Invalid("authority"));
         }
@@ -1349,22 +1562,29 @@ impl Store {
         if !creatable {
             return Err(StoreError::Invalid("state"));
         }
-        self.write(e, |txn| {
-            let a = Self::open_table(txn, Family::Authority)?;
-            if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
-                return Err(StoreError::NotFound("authority"));
+        Ok(())
+    }
+
+    /// [`Store::ensure_domain`]'s transaction step: `true` when it wrote the record.
+    fn ensure_domain_in(
+        &self,
+        txn: &WriteTransaction,
+        rec: &NamespaceKeyDomainRecord,
+    ) -> Result<bool, StoreError> {
+        let a = Self::open_table(txn, Family::Authority)?;
+        if a.get(authority_key().as_slice()).map_err(io)?.is_none() {
+            return Err(StoreError::NotFound("authority"));
+        }
+        let mut t = Self::open_table(txn, Family::Domain)?;
+        let key = domain_key(&rec.scope);
+        match self.get_in::<NamespaceKeyDomainRecord>(&t, &key)? {
+            Some(existing) if existing == *rec => Ok(false),
+            Some(_) => Err(StoreError::AlreadyExists("domain")),
+            None => {
+                self.put_in(&mut t, &key, rec)?;
+                Ok(true)
             }
-            let mut t = Self::open_table(txn, Family::Domain)?;
-            let key = domain_key(&rec.scope);
-            match self.get_in::<NamespaceKeyDomainRecord>(&t, &key)? {
-                Some(existing) if existing == *rec => Ok(false),
-                Some(_) => Err(StoreError::AlreadyExists("domain")),
-                None => {
-                    self.put_in(&mut t, &key, rec)?;
-                    Ok(true)
-                }
-            }
-        })
+        }
     }
 
     /// `PutPolicy`: stores the key policy of its domain; `policy_generation` strictly increases.
@@ -1472,7 +1692,9 @@ impl Store {
             {
                 return Err(StoreError::Invalid("feed_generation"));
             }
-            let mut seq = Self::next_revocation_seq(&f30)?.saturating_sub(1);
+            let mut seq = self
+                .next_revocation_seq_floored(txn, &f30)?
+                .saturating_sub(1);
             for (admission, reason) in floors {
                 let key = admission_floor_key(admission);
                 if f31.get(key.as_slice()).map_err(io)?.is_some() {
@@ -1563,10 +1785,177 @@ impl Store {
         key_id: &KeyId,
         c: &VersionCreate,
     ) -> Result<KeyRef, StoreError> {
+        self.write(e, |txn| self.add_version_in(txn, e, scope, key_id, c))
+    }
+
+    /// `ListKeys` through `KmsAdmin` (SEAM-22 §3.19 op 0x0228, read-only), in one write transaction that changes no key
+    /// state: reads the lineages of `scope` only (the family's key is `13 ‖ tenant ‖ namespace ‖ key_id`, so the range
+    /// never leaves the prefix) after `after` (`None`: from the first), at most `limit` of them in `KeyId` byte order,
+    /// then persists the admitted `nonce` (SEAM-14 OD-AUZ-27). A namespace without lineages lists none.
+    ///
+    /// # Errors
+    /// `Corrupt` for a record whose key ID does not match its key; [`NonceWriteFailed`]. On any `Err` nothing is
+    /// written.
+    pub(crate) fn list_keys_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        after: Option<&KeyId>,
+        limit: usize,
+        nonce: &AdmittedNonce,
+    ) -> Result<KeyListRead, E> {
+        self.write_or(e, |txn| {
+            let read = {
+                let lt = Self::open_table(txn, Family::Lineage)?;
+                let prefix = lineage_prefix(scope);
+                let start = after.map_or_else(|| prefix.clone(), |k| lineage_key(scope, k));
+                let mut lineages = Vec::new();
+                let mut more = false;
+                for item in lt.range(start.as_slice()..).map_err(io)? {
+                    let (k, v) = item.map_err(io)?;
+                    let k = k.value();
+                    if !k.starts_with(&prefix) {
+                        break;
+                    }
+                    // the cursor itself is not listed again
+                    if after.is_some() && k == start.as_slice() {
+                        continue;
+                    }
+                    if lineages.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    let rec: KeyLineageRecord = self.open_value(k, v.value())?;
+                    if lineage_key(scope, &rec.key_id).as_slice() != k {
+                        return Err(StoreError::Corrupt {
+                            family: Family::Lineage.code(),
+                        }
+                        .into());
+                    }
+                    lineages.push(rec);
+                }
+                KeyListRead { lineages, more }
+            };
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits before its answer leaves
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(read)
+        })
+    }
+
+    /// `GetKey` through `KmsAdmin` (SEAM-22 §3.19 op 0x0228, read-only), in one write transaction that changes no key
+    /// state: reads the lineage under `scope` (another namespace's lineage is `NotFound("lineage")`, like an unknown
+    /// one) and its versions above `after`, at most `limit` of them in version order, then persists the admitted `nonce`
+    /// (SEAM-14 OD-AUZ-27), so no answer is given for a nonce that is not on disk.
+    ///
+    /// # Errors
+    /// `NotFound("lineage")`; `Corrupt` for a version below `next_version` with no record; [`NonceWriteFailed`]. On any
+    /// `Err` nothing is written.
+    pub(crate) fn read_key_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        after: u64,
+        limit: usize,
+        nonce: &AdmittedNonce,
+    ) -> Result<KeyRead, E> {
+        self.write_or(e, |txn| {
+            let read = {
+                let lt = Self::open_table(txn, Family::Lineage)?;
+                let lineage: KeyLineageRecord = self
+                    .get_in(&lt, &lineage_key(scope, key_id))?
+                    .ok_or(StoreError::NotFound("lineage"))?;
+                let vt = Self::open_table(txn, Family::Version)?;
+                let end = lineage.next_version.get();
+                let mut versions = Vec::new();
+                let mut v = after.saturating_add(1);
+                while v < end && versions.len() < limit {
+                    let rec: KeyVersionRecord = self
+                        .get_in(&vt, &version_key(scope, key_id, v))?
+                        .ok_or(StoreError::Corrupt {
+                        family: Family::Version.code(),
+                    })?;
+                    versions.push(rec);
+                    v = v.saturating_add(1);
+                }
+                KeyRead {
+                    lineage,
+                    versions,
+                    more: v < end,
+                }
+            };
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits before its answer leaves
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(read)
+        })
+    }
+
+    /// `RotateKey` through `KmsAdmin` (SEAM-22 §3.7 "Generate / Rotate", op 0x0220), in one write transaction: reads
+    /// the lineage under `scope` (another namespace's lineage is `NotFound("lineage")`, like an unknown one), requires
+    /// a current `Active` version, asks `material` for the next version's [`VersionCreate`] given that version's
+    /// record, then [`Store::add_version`]'s step (the previous version becomes `DecryptOnly`, INV-KMS-20) and the
+    /// admitted `nonce`. Returns the new version's reference and the previous version.
+    ///
+    /// # Errors
+    /// `NotFound("lineage")`; `Conflict("no Active version")`; `material`'s error (nothing is written);
+    /// [`Store::add_version`]'s; [`NonceWriteFailed`], and then nothing commits. On any `Err` nothing is written.
+    pub(crate) fn rotate_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        nonce: &AdmittedNonce,
+        material: impl FnOnce(&KeyVersionRecord, &KeyRef) -> Result<VersionCreate, StoreError>,
+    ) -> Result<(KeyRef, KeyVersion), E> {
+        self.write_or(e, |txn| {
+            let (current, next) = {
+                let lt = Self::open_table(txn, Family::Lineage)?;
+                let lineage: KeyLineageRecord = self
+                    .get_in(&lt, &lineage_key(scope, key_id))?
+                    .ok_or(StoreError::NotFound("lineage"))?;
+                let v = lineage
+                    .current_active
+                    .ok_or(StoreError::Conflict("no Active version"))?;
+                let vt = Self::open_table(txn, Family::Version)?;
+                let rec: KeyVersionRecord = self
+                    .get_in(&vt, &version_key(scope, key_id, v.get()))?
+                    .ok_or(StoreError::NotFound("current version"))?;
+                // the successor's reference, which a custody rule binds into its material's wrap context
+                let next = KeyRef::new(
+                    self.authority,
+                    lineage.domain,
+                    *key_id,
+                    lineage.next_version,
+                );
+                ((v, rec), next)
+            };
+            let c = material(&current.1, &next)?;
+            let key = self.add_version_in(txn, e, scope, key_id, &c)?;
+            if key != next {
+                return Err(StoreError::Invalid("successor reference").into());
+            }
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok((key, current.0))
+        })
+    }
+
+    /// The body of [`Store::add_version`] inside `txn`.
+    fn add_version_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        c: &VersionCreate,
+    ) -> Result<KeyRef, StoreError> {
         if matches!(c.material, KeyMaterialRef::Destroyed { .. }) {
             return Err(StoreError::Invalid("material"));
         }
-        self.write(e, |txn| {
+        {
             let mut lt = Self::open_table(txn, Family::Lineage)?;
             let mut vt = Self::open_table(txn, Family::Version)?;
             let lkey = lineage_key(scope, key_id);
@@ -1615,7 +2004,7 @@ impl Store {
             lineage.next_version = next;
             self.put_in(&mut lt, &lkey, &lineage)?;
             Ok(key)
-        })
+        }
     }
 
     /// `TransitionVersion` (SEAM-22 §3.7). Revoke (`Active`/`DecryptOnly` → `Revoked`, with a reason) commits a
@@ -1636,8 +2025,61 @@ impl Store {
         to: KeyVersionState,
         reason: Option<RevocationReason>,
     ) -> Result<Option<RevocationSeq>, StoreError> {
-        use KeyVersionState::{Active, DecryptOnly, DestroyPending, Destroyed, Retired, Revoked};
         self.write(e, |txn| {
+            self.transition_in(txn, e, scope, key_id, version, to, reason)
+        })
+    }
+
+    /// `RevokeKey` through `KmsAdmin` (SEAM-22 §3.7 "Revoke", op 0x0222): [`Store::transition_version`] to `Revoked`
+    /// with `reason`, and the admitted assertion's `nonce`, in one write transaction. The version is read only under
+    /// `scope` (another namespace's version is `NotFound("version")`, like an unknown one).
+    ///
+    /// # Errors
+    /// [`Store::transition_version`]'s; [`NonceWriteFailed`] when the nonce cannot be written, and then nothing of
+    /// the revocation commits (SEAM-14 OD-AUZ-27). On any `Err` nothing is written: the caller writes the nonce in a
+    /// transaction of its own ([`Store::record_admin_nonce`]).
+    pub(crate) fn revoke_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        reason: RevocationReason,
+        nonce: &AdmittedNonce,
+    ) -> Result<RevocationSeq, E> {
+        self.write_or(e, |txn| {
+            let seq = self
+                .transition_in(
+                    txn,
+                    e,
+                    scope,
+                    key_id,
+                    version,
+                    KeyVersionState::Revoked,
+                    Some(reason),
+                )?
+                .ok_or(StoreError::Invalid("revoke"))?;
+            // SEAM-14 OD-AUZ-27: the nonce the op was admitted with commits with the op, never after it
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(seq)
+        })
+    }
+
+    /// The body of [`Store::transition_version`] inside `txn`.
+    #[allow(clippy::too_many_arguments)]
+    fn transition_in(
+        &self,
+        txn: &WriteTransaction,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        to: KeyVersionState,
+        reason: Option<RevocationReason>,
+    ) -> Result<Option<RevocationSeq>, StoreError> {
+        use KeyVersionState::{Active, DecryptOnly, DestroyPending, Destroyed, Retired, Revoked};
+        {
             let mut vt = Self::open_table(txn, Family::Version)?;
             let vkey = version_key(scope, key_id, version.get());
             let mut rec: KeyVersionRecord = self
@@ -1688,7 +2130,7 @@ impl Store {
             }
             let reason = reason.ok_or(StoreError::Invalid("reason"))?;
             let mut rt = Self::open_table(txn, Family::Revocation)?;
-            let seq = Self::next_revocation_seq(&rt)?;
+            let seq = self.next_revocation_seq_floored(txn, &rt)?;
             let rev = RevocationRecord {
                 revocation_seq: seq,
                 reason,
@@ -1702,7 +2144,7 @@ impl Store {
             // The version change and its RevocationSeq + 1 commit in one transaction (SEAM-22 §3.7, §3.11).
             self.put_in(&mut rt, &revocation_key(seq), &rev)?;
             Ok(Some(RevocationSeq(seq)))
-        })
+        }
     }
 
     /// Records a granted (or renewed) lease, keyed by `(scope, lease_id)`. First removes up to
@@ -1862,6 +2304,17 @@ impl Store {
                 n = n.saturating_add(self.check_family::<VersionSealLog>(&rtx, |_| true)?);
             }
         }
+        // Family 0x15 is new in S4.14 CP-022 slice 1: a store created before it has no such table.
+        match rtx.open_table(table(Family::NamespaceEscrow)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            _ => {
+                n = n.saturating_add(
+                    self.check_family::<crate::state::records::NamespaceRootsRecord>(&rtx, |_| {
+                        true
+                    })?,
+                );
+            }
+        }
         n = n.saturating_add(self.check_family::<BepRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<AssignmentRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<LeaseRecord>(&rtx, |_| true)?);
@@ -1911,9 +2364,14 @@ impl Store {
         self.authenticated_meta(&meta)?;
         for item in meta.iter().map_err(io)? {
             let (k, _) = item.map_err(io)?;
-            let known = k.value() == meta_key(META_STORE_FORMAT).as_slice()
+            let floor = k.value() == meta_key(META_REVOCATION_FLOOR).as_slice();
+            let known = floor
+                || k.value() == meta_key(META_STORE_FORMAT).as_slice()
                 || k.value() == meta_key(META_STORE).as_slice()
                 || k.value() == meta_key(META_STORE_SIG).as_slice();
+            if floor {
+                self.revocation_floor_in(&meta)?;
+            }
             if !known {
                 return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
                     family: Family::Meta.code(),
@@ -1962,6 +2420,26 @@ pub(crate) type AdminReplayState = (u64, Vec<([u8; 16], u64)>);
 /// The admitted op's nonce could not be written in its transaction: nothing of the op commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NonceWriteFailed;
+
+/// What op 0x0228 `GetKey` reads ([`Store::read_key_admitted`]): the lineage and one page of its versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyRead {
+    /// The lineage record.
+    pub(crate) lineage: KeyLineageRecord,
+    /// Its versions above the asked one, ascending.
+    pub(crate) versions: Vec<KeyVersionRecord>,
+    /// Versions above the last one listed exist.
+    pub(crate) more: bool,
+}
+
+/// What op 0x0228 `ListKeys` reads ([`Store::list_keys_admitted`]): one page of a namespace's lineages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyListRead {
+    /// The lineages after the cursor, in `KeyId` byte order.
+    pub(crate) lineages: Vec<KeyLineageRecord>,
+    /// Lineages after the last one listed exist.
+    pub(crate) more: bool,
+}
 
 /// What a destruction step reads inside its write transaction (SEAM-22 §3.20).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2246,6 +2724,54 @@ fn get_with<R: Record>(
 }
 
 /// The [`BackupSnapshot`] of one read transaction (`meta` already authenticated by the caller's format guard).
+/// `family ‖ tenant ‖ namespace`: the key prefix of a namespace's records in every namespace-scoped family.
+fn scope_prefix(family: Family, scope: &NamespaceScope) -> Vec<u8> {
+    let mut k = domain_key(scope);
+    if let Some(b) = k.first_mut() {
+        *b = family.code();
+    }
+    k
+}
+
+/// The namespace families a layout-2 section carries and a restore re-seals (S4.14 slice 4). The seal-nonce log
+/// (`0x1A`) is rebuilt by the restore; leases (`0x20`, `0x23`) are never exported (`backup-bundle.v1.md` §5).
+/// The namespace roots (`0x15`, S4.14 CP-022) travel too: without them a restored `local-software` KEK has no NRK to
+/// open under. Their NSK escrow is re-wrapped for the restored epoch by the restore before it reaches the store.
+pub(crate) const BACKUP_NAMESPACE_FAMILIES: [Family; 7] = [
+    Family::Domain,
+    Family::Policy,
+    Family::Lineage,
+    Family::Version,
+    Family::NamespaceEscrow,
+    Family::BucketProfile,
+    Family::Assignment,
+];
+
+/// Appends every record of `R`'s family under `scope` (key order) as its DM-CBE plaintext: each is opened and decoded
+/// (a value that does not open fails the export), then encoded again, so only a record this release reads leaves.
+fn raw_family<R: Record>(
+    t: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    authority: &KeyAuthorityId,
+    keys: &dyn SekSource,
+    scope: &NamespaceScope,
+    out: &mut Vec<RecordBytes>,
+) -> Result<(), StoreError> {
+    let prefix = scope_prefix(R::FAMILY, scope);
+    for item in t.range(prefix.as_slice()..).map_err(io)? {
+        let (k, v) = item.map_err(io)?;
+        if !k.value().starts_with(&prefix) {
+            break;
+        }
+        let rec: R = open_value_with(authority, keys, k.value(), v.value())?;
+        out.push(RecordBytes {
+            family: R::FAMILY.code(),
+            key: k.value().to_vec(),
+            value: Zeroizing::new(rec.to_record_bytes().map_err(StoreError::Record)?),
+        });
+    }
+    Ok(())
+}
+
 fn snapshot_in(
     rtx: &ReadTransaction,
     authority: &KeyAuthorityId,
@@ -2260,6 +2786,15 @@ fn snapshot_in(
         None => 0,
         Some((k, _)) => seq_from_key(k.value())?,
     };
+    // SEAM-22 INV-KMS-32: a restored store's floor travels in its next bundle
+    let floor = get_with::<RevocationFloorRecord>(
+        &open(Family::Meta)?,
+        authority,
+        keys,
+        &meta_key(META_REVOCATION_FLOOR),
+    )?
+    .map_or(0, |r| r.floor);
+    let revocation_seq = revocation_seq.max(floor);
     let domains = open(Family::Domain)?;
     let lineages = open(Family::Lineage)?;
     let versions = open(Family::Version)?;
@@ -2296,9 +2831,47 @@ fn snapshot_in(
             }
             of_ns.push((lineage, vs));
         }
+        let mut records = Vec::new();
+        let scope = domain.scope;
+        raw_family::<NamespaceKeyDomainRecord>(&domains, authority, keys, &scope, &mut records)?;
+        raw_family::<KeyPolicyRecord>(
+            &open(Family::Policy)?,
+            authority,
+            keys,
+            &scope,
+            &mut records,
+        )?;
+        raw_family::<KeyLineageRecord>(&lineages, authority, keys, &scope, &mut records)?;
+        raw_family::<KeyVersionRecord>(&versions, authority, keys, &scope, &mut records)?;
+        // S4.14 CP-022: the namespace roots, so a restored KEK still unwraps (a store from before family 0x15 has none)
+        match rtx.open_table(table(Family::NamespaceEscrow)) {
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            t => raw_family::<crate::state::records::NamespaceRootsRecord>(
+                &t.map_err(io)?,
+                authority,
+                keys,
+                &scope,
+                &mut records,
+            )?,
+        }
+        raw_family::<BepRecord>(
+            &open(Family::BucketProfile)?,
+            authority,
+            keys,
+            &scope,
+            &mut records,
+        )?;
+        raw_family::<AssignmentRecord>(
+            &open(Family::Assignment)?,
+            authority,
+            keys,
+            &scope,
+            &mut records,
+        )?;
         namespaces.push(NamespaceSnapshot {
             domain,
             lineages: of_ns,
+            records,
         });
     }
     Ok(BackupSnapshot {
@@ -2333,6 +2906,8 @@ pub struct NamespaceSnapshot {
     pub domain: NamespaceKeyDomainRecord,
     /// Every lineage of the namespace, `key_id` ascending, each with its versions `1..next_version` in order.
     pub lineages: Vec<(KeyLineageRecord, Vec<KeyVersionRecord>)>,
+    /// Every record of the namespace in [`BACKUP_NAMESPACE_FAMILIES`], family then key order (layout 2's tail).
+    pub records: Vec<RecordBytes>,
 }
 
 /// A read snapshot of the store at one entry's log position: [`StateView`] over persisted state.
@@ -2458,10 +3033,13 @@ impl StoreView<'_> {
 
     fn last_revocation_seq(&self) -> Result<u64, StoreError> {
         let t = self.read_table(Family::Revocation)?;
-        match t.last().map_err(io)? {
-            None => Ok(0),
-            Some((k, _)) => seq_from_key(k.value()),
-        }
+        let last = match t.last().map_err(io)? {
+            None => 0,
+            Some((k, _)) => seq_from_key(k.value())?,
+        };
+        let meta = self.read_table(Family::Meta)?;
+        // SEAM-22 INV-KMS-32: a restored authority reports at least its floor
+        Ok(last.max(self.store.revocation_floor_in(&meta)?))
     }
 
     fn current_version_of(&self, domain: &KeyDomain) -> Result<Option<VersionView>, StoreError> {

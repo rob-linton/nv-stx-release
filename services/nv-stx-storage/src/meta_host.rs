@@ -43,6 +43,8 @@ use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 
 use crate::acceptor::{Identity, MetaAnchors, ServiceAnchors, read_identity_file};
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
+#[cfg(all(test, feature = "provider-cp-018"))]
+use crate::meta_serve::cp018_providers;
 use crate::meta_serve::{MetaHost, SharedAuthority};
 
 /// The longest the start waits for CP-019's PD connection.
@@ -244,24 +246,10 @@ pub(crate) async fn build(
         "the bed source",
         true,
     );
-    // S6.25 slice 1 replaces the interim's process-wide two-sync under writer-lock acquire (XO ruling, 9 November 2026)
-    // with the locked keys only, on ONE storage node: a one-sync PUT reads its key's lock in its permit view
-    // (`KeyLock`), and every lock transaction fences the key's answered PUTs first (`exec::serve::fenced_lock_txn`).
-    // With more than one storage node the fence reaches only this node, so the whole process stays two-sync under
-    // acquire until slice 2b; kept apart from the single-node rule above so that q90 (#1830) lifting that one keeps it
-    if one_sync_fallback.process.is_none()
-        && crate::exec::bench_ack::writer_lock_multi_node_fallback(
-            cfg.object_meta_one_sync,
-            cfg.writer_lock_acquire,
-            source.holder_count(),
-        )
-    {
-        one_sync_fallback.process = Some(format!(
-            "{} on with {} storage nodes: a lock fences only its own node's answered PUTs until S6.25 slice 2b",
-            crate::config::WRITER_LOCK_ACQUIRE_KEY,
-            source.holder_count()
-        ));
-    }
+    // S6.25 slices 1 and 2b replace the interim's process-wide two-sync under writer-lock acquire (XO ruling, 9 November
+    // 2026) with the locked keys only, on any number of storage nodes: a one-sync PUT reads its key's lock in its permit
+    // view (`KeyLock`), and every lock change fences the key's answered PUTs on this node, then drains the other nodes'
+    // windows for the bucket and checks their rows inside its transaction (`exec::writer_lock::lock_change`)
     // the private meta-plane key passes storage's own owner and mode rule (`read_identity_file`, private) before
     // CP-019's TiKV client re-opens it by path
     drop(
@@ -382,7 +370,7 @@ pub(crate) async fn build(
         trust_domain = domain.as_str(),
         "C2 META host built from the bed metadata source (bed build only)"
     );
-    let host = Arc::new(MetaHost::new(
+    let host = MetaHost::new(
         AdapterPorts {
             endpoints: shared.clone(),
             assignments: shared.clone(),
@@ -395,7 +383,19 @@ pub(crate) async fn build(
             cluster,
         },
         tokio::runtime::Handle::current(),
-    ));
+    );
+    // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only
+    #[cfg(feature = "provider-cp-018")]
+    let host = {
+        if let Some(release) = cfg.cp018_provider {
+            tracing::info!(
+                release = %release.release.to_text(),
+                "broker search: CP-018 admitted for namespaces selecting this release"
+            );
+        }
+        host.with_cp018(cfg.cp018_provider)
+    };
+    let host = Arc::new(host);
     Ok(Some(BedMeta {
         host,
         meta,
@@ -407,3 +407,7 @@ pub(crate) async fn build(
 
 #[cfg(test)]
 mod tests;
+
+// S4.2: the broker search in a CP-018 namespace through `with_cp018` (the file gates itself on `provider-cp-018`)
+#[cfg(test)]
+mod search_cp018_tests;

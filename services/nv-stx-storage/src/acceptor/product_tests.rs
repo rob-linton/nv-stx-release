@@ -305,9 +305,12 @@ fn the_own_admission_probe_refuses_an_expired_admission() {
     let w = World::new("m4");
     let s = w.storage(&w.content());
     let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
-    assert!(ident.own_admission().admitted_now().is_some());
+    assert!(ident.own_admission().admitted_now().is_ok());
     ident.clock = two_days_on;
-    assert!(ident.own_admission().admitted_now().is_none());
+    assert_eq!(
+        ident.own_admission().admitted_now(),
+        Err(crate::own_admission::NotAdmitted::Expired)
+    );
 }
 
 /// The lb checks on a product identity. ALLOW: an lb chain under the svc plane with a member's production decision.
@@ -604,7 +607,7 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
 
     let (_w, checked, ident, admission) = p6_bed("p6-allow");
     let own = ident.own_admission();
-    let probe = || own.admitted_now();
+    let probe = || own.admitted_now().ok();
     let mem = Mem::default();
     // read-latch (nv-stx8's launcher contract) on a fresh store: nothing latched, 3
     assert_eq!(
@@ -663,7 +666,7 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
 
     let (_w, checked, ident, admission) = p6_bed("p6-deny");
     let own = ident.own_admission();
-    let probe = || own.admitted_now();
+    let probe = || own.admitted_now().ok();
     let mem = Mem::default();
     let other_t = TenantId::from_bytes([0x0D; 16]).unwrap();
     let other_n = NamespaceId::from_bytes([0x0C; 16]).unwrap();
@@ -757,7 +760,7 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
     let expired = expired_ident.own_admission();
     assert!(
         matches!(
-            block_on(start(&mem, &|| expired.admitted_now(), &checked)),
+            block_on(start(&mem, &|| expired.admitted_now().ok(), &checked)),
             Err(StartRefused::Config(_))
         ),
         "expired since the start: 78"

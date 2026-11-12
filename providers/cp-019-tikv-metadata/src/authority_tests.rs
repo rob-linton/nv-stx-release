@@ -229,6 +229,51 @@ fn only_a_pessimistic_retry_conflict_is_taken_again_in_place() {
     assert_eq!(code(&map_client_error(&retry, None)), md::MD_CONFLICT);
 }
 
+/// XO order of 11 Nov 2026: the MD_CONFLICT line names the conflicting key's record family and its primary's (never
+/// the key), through every error shape a conflict arrives in; an answer with no write conflict names none, and a key
+/// that does not decode is -1.
+#[test]
+fn a_write_conflict_names_the_family_of_its_key_and_primary() {
+    use nv_stx_metadata::key::KeyBuf;
+    use tikv_client::Error as E;
+    let key = |family: u8| {
+        let mut k = KeyBuf::namespace(&[0x11; 16], &[0x22; 16], family).unwrap();
+        k.id(&[0x42; 16]).unwrap();
+        k.finish().unwrap()
+    };
+    #[allow(clippy::field_reassign_with_default)]
+    let conflict_on = |k: Vec<u8>, p: Vec<u8>, reason: i32| {
+        let mut e = tikv_client::ProtoKeyError::default();
+        e.conflict = Some(Default::default());
+        let c = e.conflict.as_mut().unwrap();
+        c.key = k;
+        c.primary = p;
+        c.reason = reason;
+        E::KeyError(Box::new(e))
+    };
+    let bare = conflict_on(key(0x03), key(0x05), 0);
+    assert_eq!(conflict_families(&bare), Some((0x03, 0x05, 0)));
+    let wrapped = E::PessimisticLockError {
+        inner: Box::new(conflict_on(key(0x07), key(0x07), REASON_PESSIMISTIC_RETRY)),
+        success_keys: Vec::new(),
+    };
+    assert_eq!(
+        conflict_families(&wrapped),
+        Some((0x07, 0x07, REASON_PESSIMISTIC_RETRY))
+    );
+    let many = E::MultipleKeyErrors(vec![
+        E::KeyError(Box::default()),
+        conflict_on(vec![0xFF], key(0x03), 0),
+    ]);
+    assert_eq!(conflict_families(&many), Some((-1, 0x03, 0)));
+    assert_eq!(conflict_families(&E::KeyError(Box::default())), None);
+    assert_eq!(conflict_families(&E::StringError("x".into())), None);
+    assert_eq!(code(&map_client_error(&bare, None)), md::MD_CONFLICT);
+    // the lock-wait observer is registered by the authority's constructor and takes families only
+    assert_eq!(key_family(&key(0xC2)), 0xC2);
+    observe_lock_wait(&[(key(0x03), key(0x05))], Duration::from_millis(3), true);
+}
+
 /// The answers the old log folded into "other-key-error" are named (the #1503 crash replay's MD_CONFLICT), and the
 /// locks behind one are found for the facts line; every one stays MD_CONFLICT.
 #[test]
@@ -1060,6 +1105,106 @@ fn the_writer_lock_guard_answers_by_the_records_state() {
     ] {
         let e = super::writer_lock_admits(&l).unwrap_err();
         assert_eq!(e.code(), code, "{l:?}");
+    }
+}
+
+/// S4.6 slice 3: `Guard::WriterLockHeld`'s answer for the record `apply` read (nv-stx5's ruling). ALLOW: the active
+/// lock's own holder. DENY: absent `LK_FENCED`; the same holder after a break (released, counter + 1) `LK_FENCED`;
+/// another counter or session `LK_FENCED`; another owner or epoch `LK_LOCK_HELD`; orphaned and recovery-blocked their
+/// own codes.
+#[test]
+fn the_held_writer_lock_guard_admits_only_the_current_holder() {
+    use nv_stx_metadata::records::writer_lock::{LockHolder, WriterLock};
+    let active = WriterLock {
+        format_version: 1,
+        kind: 1,
+        state: 1,
+        owner_principal: vec![8; 16],
+        owner_session: vec![9; 16],
+        fencing_counter: 3,
+        acquired_epoch: 1,
+        ..WriterLock::default()
+    };
+    let holder = LockHolder {
+        fencing_counter: 3,
+        session: [9; 16],
+        owner: [8; 16],
+        namespace_epoch: 1,
+    };
+    assert!(super::writer_lock_held(Some(&active), &holder).is_ok());
+    let code =
+        |l: Option<&WriterLock>, h: &LockHolder| super::writer_lock_held(l, h).unwrap_err().code();
+    assert_eq!(code(None, &holder), nv_stx_errors::lk::LK_FENCED);
+    let broken = WriterLock {
+        state: 4,
+        fencing_counter: 4,
+        ..active.clone()
+    };
+    assert_eq!(code(Some(&broken), &holder), nv_stx_errors::lk::LK_FENCED);
+    let other = LockHolder {
+        owner: [7; 16],
+        ..holder
+    };
+    assert_eq!(code(Some(&active), &other), nv_stx_errors::lk::LK_LOCK_HELD);
+    let orphaned = WriterLock {
+        state: 2,
+        ..active.clone()
+    };
+    assert_eq!(
+        code(Some(&orphaned), &holder),
+        nv_stx_errors::lk::LK_LOCK_ORPHANED
+    );
+    // DENY, every other field of the holder against the same Active record: another counter or session is LK_FENCED
+    // (row 7), another acquired epoch LK_LOCK_HELD (row 6, nv-stx5's mapping); a released record at the same counter
+    // (the token outlived its lock, row 4) LK_FENCED; a recovery-blocked record its own code
+    for (what, record, h, want) in [
+        (
+            "other counter",
+            active.clone(),
+            LockHolder {
+                fencing_counter: 2,
+                ..holder
+            },
+            nv_stx_errors::lk::LK_FENCED,
+        ),
+        (
+            "other session",
+            active.clone(),
+            LockHolder {
+                session: [7; 16],
+                ..holder
+            },
+            nv_stx_errors::lk::LK_FENCED,
+        ),
+        (
+            "other epoch",
+            active.clone(),
+            LockHolder {
+                namespace_epoch: 2,
+                ..holder
+            },
+            nv_stx_errors::lk::LK_LOCK_HELD,
+        ),
+        (
+            "released",
+            WriterLock {
+                state: 4,
+                ..active.clone()
+            },
+            holder,
+            nv_stx_errors::lk::LK_FENCED,
+        ),
+        (
+            "recovery-blocked",
+            WriterLock {
+                state: 3,
+                ..active.clone()
+            },
+            holder,
+            nv_stx_errors::lk::LK_LOCK_RECOVERY_BLOCKED,
+        ),
+    ] {
+        assert_eq!(code(Some(&record), &h), want, "{what}");
     }
 }
 

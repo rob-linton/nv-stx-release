@@ -43,7 +43,9 @@
 //!   on fsp01), durable before the 201 and with no outcome. Nothing runs here: the runner (`nv-stx-scenarios`) is a
 //!   later slice, and no route sets an outcome. Cancel turns `requested` or `running` into `cancelled` (a repeat
 //!   answers the same record); a finished run is `ERR_OPERATION_NOT_CANCELLABLE`. Needs the session's `runs`
-//!   operation.
+//!   operation. A submit and a state-changing cancel each write their `con.dev_session.operation` record (audit codes
+//!   71 and 72, op 8 and 9) in the run's batch, as a build's create and cancel do; a refusal or a repeat cancel writes
+//!   nothing.
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds`, recording an artifact needs
 //! `artifacts` and submitting a run needs `runs` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write
@@ -80,7 +82,8 @@
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
-//! 9 November 2026).
+//! 9 November 2026), and run submits and cancels (the same kind, audit codes 71 and 72; nv-stx3's ruling, 10 November
+//! 2026).
 
 use std::sync::{Arc, LazyLock};
 
@@ -267,6 +270,8 @@ const OP_BUILD_CANCEL: (u32, u32) = (audit::ACTION_DEV_BUILDS_CANCEL, 4);
 const OP_ARTIFACT: (u32, u32) = (audit::ACTION_DEV_ARTIFACTS_CREATE, 5);
 const OP_BUNDLE: (u32, u32) = (audit::ACTION_DEV_BUNDLES_CREATE, 6);
 const OP_CORE_BOOTSTRAP: (u32, u32) = (audit::ACTION_DEV_CORE_BOOTSTRAPS_CREATE, 7);
+const OP_RUN: (u32, u32) = (audit::ACTION_DEV_RUNS_CREATE, 8);
+const OP_RUN_CANCEL: (u32, u32) = (audit::ACTION_DEV_RUNS_CANCEL, 9);
 
 /// `/dev/v1` exists only on a `pdk` console.
 fn pdk(console: &Console) -> bool {
@@ -556,10 +561,38 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                                 })
                             }),
                     );
-                    let cancelled_runs = recs.len() - cancelled;
+                    let run_seqs: Vec<u32> = recs[cancelled..]
+                        .iter()
+                        .filter_map(|r| match r {
+                            Rec::Run(r) => Some(r.seq),
+                            _ => None,
+                        })
+                        .collect();
+                    let cancelled_runs = run_seqs.len();
                     let answer = (view(&stopped), cancelled, cancelled_runs);
                     recs.insert(0, Rec::Session(stopped));
-                    recs.push(op_record(e, &c, now, who, &ds, OP_STOP, None, None)?);
+                    // SEAM-18 INV-TEL-43: each run the stop cancels gets its own run_cancel record (op 9) after the
+                    // stop's, in this batch, so an audit search by run finds the cancellation (owner ruling, 10 Nov 2026)
+                    let id = DevSessionId::parse_text(&ds).map_err(|_| err::ERR_INTERNAL)?;
+                    let mut drafts = vec![audit::dev_operation(
+                        who,
+                        *id.as_bytes(),
+                        OP_STOP.0,
+                        OP_STOP.1,
+                        None,
+                        None,
+                    )];
+                    drafts.extend(run_seqs.iter().map(|&seq| {
+                        audit::dev_operation(
+                            who,
+                            *id.as_bytes(),
+                            OP_RUN_CANCEL.0,
+                            OP_RUN_CANCEL.1,
+                            Some(seq),
+                            None,
+                        )
+                    }));
+                    recs.extend(audit::records(e, c.store.console_id_bytes(), now, &drafts)?);
                     Ok((recs, answer))
                 }
             }
@@ -1492,7 +1525,8 @@ pub(crate) async fn submit_run(
         session.principal_id.to_text(),
         now_ms(),
     );
-    let done = tokio::task::spawn_blocking(move || {
+    let who = audit::admin(session);
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1524,7 +1558,9 @@ pub(crate) async fn submit_run(
                 finished_unix_ms: None,
             };
             let answer = run_view(&rec);
-            Ok((vec![Rec::Run(rec)], answer))
+            // SEAM-18 INV-TEL-02: the submit's C1 record rides the run's batch, so no run is durable unaudited
+            let record = op_record(e, &c, now, who, &ds, OP_RUN, Some(rec.seq), None)?;
+            Ok((vec![Rec::Run(rec), record], answer))
         })
     })
     .await;
@@ -1591,7 +1627,8 @@ pub(crate) async fn cancel_run(
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
-    let done = tokio::task::spawn_blocking(move || {
+    let who = audit::admin(session);
+    let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             if e.session(&ds).filter(|x| live(x, now)).is_none() {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
@@ -1609,7 +1646,10 @@ pub(crate) async fn cancel_run(
                         ..r.clone()
                     };
                     let answer = run_view(&rec);
-                    Ok((vec![Rec::Run(rec)], answer))
+                    // SEAM-18 INV-TEL-02: the cancel's C1 record rides the run's batch
+                    let record =
+                        op_record(e, &c, now, who, &ds, OP_RUN_CANCEL, Some(rec.seq), None)?;
+                    Ok((vec![Rec::Run(rec), record], answer))
                 }
             }
         })

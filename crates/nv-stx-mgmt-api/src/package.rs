@@ -19,6 +19,8 @@ use crate::meta::Rfc3339Millis;
 
 /// The uploads collection (SEAM-17 §3.14.2).
 pub const UPLOADS_PATH: &str = "/v1/system/plugin-packages/uploads";
+/// The staged artifacts (S2.2 task 5c): `DELETE …/staged/{artifact_digest}` removes one no installation references.
+pub const STAGED_PATH: &str = "/v1/system/plugin-packages/staged";
 /// The chunk digest header: the lowercase hex SHA-256 of the chunk's bytes.
 pub const CHUNK_SHA256_HEADER: &str = "nv-stx-chunk-sha256";
 /// The largest `total_size` (SEAM-17 §3.14.2, §3.27).
@@ -338,6 +340,19 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/support-bundles` (owner ruling G2-R4) with an empty body: no Idempotency-Key, since
+    /// the bundle changes no state.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn support_bundle_head(&self) -> Result<String, RequestError> {
+        self.head(
+            "POST",
+            crate::support_bundle::SUPPORT_BUNDLES_PATH,
+            &[("Content-Length", "0")],
+        )
+    }
+
     /// The head of `POST /v1/system/observability/config/validate` (WP-D3-22 task 3) with a JSON body of `len` bytes;
     /// the candidate document follows it.
     ///
@@ -353,6 +368,34 @@ impl UploadClient<'_> {
                 ("Content-Length", &len),
             ],
         )
+    }
+
+    /// The head of `PUT /v1/system/observability/config` (S4.22 S1) with a JSON body of `len` bytes, under
+    /// `Idempotency-Key` and, when `generation` is given, `If-Match: "<generation>"`; the document follows it. Without
+    /// a generation no `If-Match` is sent: the node accepts that only while no configuration is stored (428 after).
+    ///
+    /// # Errors
+    /// [`RequestError::IdempotencyKey`] for a key the SEAM-20 §3.14 validator refuses; a [`RequestError`] when the host
+    /// or the bearer cannot be put in a request head.
+    pub fn observability_apply_head(
+        &self,
+        generation: Option<u64>,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        let tag = generation.map(|g| format!("\"{g}\""));
+        let mut headers = Vec::with_capacity(4);
+        if let Some(t) = &tag {
+            headers.push(("If-Match", t.as_str()));
+        }
+        headers.extend([
+            ("Idempotency-Key", key),
+            ("Content-Type", "application/json"),
+            ("Content-Length", len.as_str()),
+        ]);
+        self.head("PUT", crate::observability::CONFIG_PATH, &headers)
     }
 }
 
@@ -463,6 +506,37 @@ mod tests {
         assert_eq!(missing_chunks(9, &[r(0, 1)], 4), vec![r(1, 5), r(5, 9)]);
         // a bound of 0 never loops
         assert_eq!(missing_chunks(2, &[], 0), vec![r(0, 1), r(1, 2)]);
+    }
+
+    /// S4.22 S1: the apply head with and without `If-Match`, and a bad key refused before a byte is built.
+    #[test]
+    fn the_observability_apply_head_is_the_route_bytes() {
+        let c = UploadClient {
+            host_header: "node:7443",
+            bearer: Some("nvx1a_abc"),
+            user_agent: "t/1",
+        };
+        let key = "0123456789abcdef";
+        let first = c.observability_apply_head(None, key, 12).unwrap();
+        assert!(
+            first.starts_with("PUT /v1/system/observability/config HTTP/1.1\r\n"),
+            "{first}"
+        );
+        assert!(!first.to_ascii_lowercase().contains("if-match"), "{first}");
+        for h in [
+            "Idempotency-Key: 0123456789abcdef\r\n",
+            "Content-Type: application/json\r\n",
+            "Content-Length: 12\r\n",
+        ] {
+            assert!(first.contains(h), "{h}: {first}");
+        }
+        assert!(first.ends_with("\r\n\r\n"), "{first}");
+        let next = c.observability_apply_head(Some(3), key, 12).unwrap();
+        assert!(next.contains("If-Match: \"3\"\r\n"), "{next}");
+        assert_eq!(
+            c.observability_apply_head(Some(3), "short", 12),
+            Err(RequestError::IdempotencyKey)
+        );
     }
 
     #[test]

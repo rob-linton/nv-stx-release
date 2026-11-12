@@ -45,6 +45,7 @@ use nv_stx_kms_core::policy::{
     LeaseProposal, LeaseRecord, Recipient, SessionFacts, StateView, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
+use nv_stx_kms_core::state::store::NamespaceRoots;
 use nv_stx_kms_core::state::{EntryContext, Store, ViewContext};
 use nv_stx_kms_proto::frame::{
     self, DEFAULT_MAX_BODY, FrameError, FrameHeader, HEADER_LEN, encode_frame,
@@ -116,6 +117,9 @@ pub(crate) struct Authority {
     pub(crate) separation: Separation,
     /// The last entry index applied, from the store's AuSK-authenticated `applied` stamp at open.
     pub(crate) applied: Mutex<u64>,
+    /// Every `local-software` namespace's NRK, opened at unseal (kms-core keeps them in locked slots); lent only to
+    /// a rotation's CP-022 KEK generation ([`crate::admin`]).
+    pub(crate) roots: NamespaceRoots,
 }
 
 impl core::fmt::Debug for Authority {
@@ -126,6 +130,7 @@ impl core::fmt::Debug for Authority {
             .field("term", &self.term)
             .field("member", &self.member)
             .field("separation", &self.separation)
+            .field("roots", &self.roots)
             .finish_non_exhaustive()
     }
 }
@@ -143,6 +148,7 @@ impl Authority {
             authority_id: opened.store.authority(),
             store: RwLock::new(opened.store),
             separation,
+            roots: opened.roots,
         }
     }
 
@@ -229,6 +235,22 @@ pub(crate) fn wall_clock_ms() -> Result<i64, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "the wall clock is before 1970".to_owned())?;
     i64::try_from(d.as_millis()).map_err(|_| "the wall clock is out of range".to_owned())
+}
+
+/// The revocation feed client's clock (`FeedClientConfig::now_ms`, SEAM-13 §3.16 rule 3 on `QualifiedNow.upper`): the
+/// upper edge of [`qualified_now`]'s stand-in interval. A clock that cannot be read gives 0, so every feed message is
+/// then future-dated and refused (fail closed), never accepted.
+pub(crate) fn feed_clock_ms() -> u64 {
+    wall_clock_ms()
+        .ok()
+        .and_then(|ms| u64::try_from(ms.saturating_add(CLOCK_UNCERTAINTY_MS)).ok())
+        .unwrap_or(0)
+}
+
+/// The time of `backup restore`'s entries: the same wall-clock stand-in as a session's, labelled with the all-ones
+/// node, since a restore has no requesting node. Used only to expire, never to extend.
+pub(crate) fn restore_now() -> Result<QualifiedNow, String> {
+    qualified_now(NodeId::from_bytes([0xff; 16]).map_err(|e| format!("node: {e:?}"))?)
 }
 
 pub(crate) fn qualified_now(node: NodeId) -> Result<QualifiedNow, String> {

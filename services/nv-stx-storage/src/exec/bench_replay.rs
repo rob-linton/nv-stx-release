@@ -46,18 +46,51 @@ use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceInstanceRef;
 
 use super::bench_ack::Job;
+use crate::own_admission::NotAdmitted;
 
 /// SEAM-13: this storage instance's own admission as its signed decision verifies NOW (`crate::acceptor::OwnAdmission`:
-/// expiry, and the revocation feed when one runs); `None` when it does not. Never cached: asked each time a
+/// expiry, and the revocation feed when one runs), or why it does not. Never cached: asked each time a
 /// [`RecoveryLive`] is built.
 pub(crate) trait AdmittedNow: Send + Sync {
-    /// The admission, or `None` (expired, revoked, a stale feed, or no longer verifying).
-    fn admitted_now(&self) -> Option<AdmissionRef>;
+    /// The admission, or why not (expired, revoked, a feed not installed or stale, or no longer verifying).
+    ///
+    /// # Errors
+    /// [`NotAdmitted`].
+    fn admitted_now(&self) -> Result<AdmissionRef, NotAdmitted>;
 }
 
 impl AdmittedNow for crate::acceptor::OwnAdmission {
-    fn admitted_now(&self) -> Option<AdmissionRef> {
+    fn admitted_now(&self) -> Result<AdmissionRef, NotAdmitted> {
         crate::acceptor::OwnAdmission::admitted_now(self)
+    }
+}
+
+/// The admission one [`RecoveryLive`] is built with, from ONE answer of `admitted` (the view's own probe): the
+/// admission, or `None` when it expired, was revoked or no longer verifies (every entry of the view is then refused and
+/// kept off the replay floor, and the data path still opens).
+///
+/// # Errors
+/// A failed start attempt naming no record (`ERR_DEPENDENCY_UNAVAILABLE`, so `replay_until_done` retries it with its
+/// backoff and never quarantines) when the configured revocation feed is not installed yet or is stale, logged once.
+pub(crate) fn recovery_admission(
+    admitted: &dyn AdmittedNow,
+) -> Result<Option<AdmissionRef>, ReplayFailure> {
+    match admitted.admitted_now() {
+        Ok(a) => Ok(Some(a)),
+        // SEAM-13 INV-ID-10: a feed not installed yet (the start can run before its first snapshot) fails the whole
+        // attempt, fail closed: refusing each entry and opening the data path would read an acked PUT as 404 until a
+        // later start (read-your-writes on the writing node); nothing is minted or served until a later attempt
+        Err(NotAdmitted::FeedStale) => {
+            tracing::warn!(
+                reason = NotAdmitted::FeedStale.reason(),
+                "BENCH REPLAY: revocation feed not yet installed; start replay retried"
+            );
+            Err(NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE)
+                .build()
+                .into())
+        }
+        // SEAM-13 INV-ID-09: expired, revoked or invalid refuses every entry of the view; the attempt itself succeeds
+        Err(NotAdmitted::Expired | NotAdmitted::Revoked | NotAdmitted::Invalid) => Ok(None),
     }
 }
 
@@ -172,6 +205,41 @@ pub(crate) trait ReplayPort {
     fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// S6.25 (XO, 9 Nov 2026): the replay minted `ctx` for a carrier of `bucket`/`key` in this namespace. Its
+    /// `object.committed` event (or another of the namespace's) may never have been delivered before the crash, and
+    /// the feeds learn a namespace only from a commit handed to them. The port hands it to its feeds
+    /// ([`queue_settled`]), which read from their own cursors, so nothing already delivered is delivered again. A port
+    /// without a feed does nothing.
+    fn seen(&self, _ctx: &RequestContext, _bucket: BucketId, _key: &ObjectKey) {}
+    /// q87 MP2b: the payload of a Complete's carrier record (its pinned ASSEMBLY root page), as the store returned it.
+    /// A port without one answers an error, which is the record's own (a Complete it cannot read is never published).
+    ///
+    /// # Errors
+    /// No payload for `receipt`'s record.
+    fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
+        let _ = receipt;
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+    /// q87 MP2b (design v2 H3): holds the upload of `m`, an answered Complete this start quarantined (never published),
+    /// so an Abort answers NoSuchUpload and CP-017 reclaims none of its parts (object-io `hold_upload`).
+    ///
+    /// # Errors
+    /// The hold's; a port without one answers an error.
+    fn hold(&self, ctx: &RequestContext, m: &ObjectMetaV1) -> Result<(), NvStxError> {
+        let _ = (ctx, m);
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+
+    /// S6.23 slice D2-1: a quarantined meta's commit of (`bucket`, `key`), for a later DELETE of the key to withdraw
+    /// ([`GivenUp`]). A port without a registry keeps nothing.
+    fn given_up(
+        &self,
+        _bucket: BucketId,
+        _key: &ObjectKey,
+        _commit: CommitId,
+        _generation: InternalGenerationId,
+    ) {
+    }
     /// Commits `draft` (one `io.replay.record_quarantined` audit event, [`quarantine_draft`]) in a transaction of its
     /// own under the scope of `scope_ctx`, which lends the namespace only, never an actor. A port without one answers
     /// an error, and the start attempt fails (fail closed: a quarantine is never silent).
@@ -184,6 +252,28 @@ pub(crate) trait ReplayPort {
         _draft: OutboxEventDraft,
     ) -> Result<(), NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+}
+
+/// S6.25 (P): hands the namespace of `ctx` to the committed feed and the content-type index feed at the partition of
+/// `bucket`/`key`, as a live publication does (`MdPublisher`), under the replay's own kernel context. A feed's first
+/// sighting of a namespace queues all its partitions, and each feed reads from its consumer cursor, so everything past
+/// the cursor is delivered and nothing it has passed is delivered again. Residual for (F), delivery latency only, no
+/// loss: a namespace with no replay carrier at this start (an idle namespace whose only undelivered event came from a
+/// two-sync PUT whose reply was lost, or whose carriers are all below the E5 replay floor).
+pub(crate) fn queue_settled(
+    feed: Option<&super::committed_feed::CommittedFeed>,
+    index: Option<&super::index_feed::IndexFeed>,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    key: &ObjectKey,
+) {
+    let partition = nv_stx_object_io::pipeline::committed_event::partition_of(bucket, key);
+    if let Some(feed) = feed {
+        feed.committed(ctx, bucket, partition);
+    }
+    if let Some(index) = index {
+        index.committed(ctx, bucket, partition);
     }
 }
 
@@ -453,6 +543,74 @@ fn hex16(id: &[u8; 16]) -> String {
 /// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
 pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 
+/// S6.23 slice D2-1 (Z′): the answered PUTs this process's start replay gave up on (quarantined), per key. A DELETE of
+/// the key that commits withdraws them in its own transaction (their `Abandoned` markers), so a later start whose
+/// replay would now succeed never publishes one over the DELETE. In memory: every start's replay quarantines the
+/// same records again (their segments stay off the replay floor), even one a DELETE already withdrew, because the
+/// intrinsic checks run before its marker read; the DELETE skips a commit whose marker exists.
+#[derive(Default)]
+pub(crate) struct GivenUp(std::sync::Mutex<GivenUpMap>);
+
+/// (bucket, key bytes) → the key's given-up `(CommitId, generation)`s, in the order noted.
+type GivenUpMap =
+    std::collections::BTreeMap<([u8; 16], Vec<u8>), Vec<(CommitId, InternalGenerationId)>>;
+
+impl GivenUp {
+    /// Notes `commit` (generation `generation`) of (`bucket`, `key`) as given up; noting it again changes nothing.
+    pub(crate) fn note(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: CommitId,
+        generation: InternalGenerationId,
+    ) {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let v = m
+            .entry((*bucket.as_bytes(), key.as_bytes().to_vec()))
+            .or_default();
+        if !v.iter().any(|(c, _)| c == &commit) {
+            v.push((commit, generation));
+        }
+    }
+
+    /// The given-up commits of (`bucket`, `key`), in the order noted.
+    pub(crate) fn of(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Vec<(CommitId, InternalGenerationId)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(*bucket.as_bytes(), key.as_bytes().to_vec()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Forgets `withdrawn` (a committed DELETE's list) of (`bucket`, `key`); a commit noted since stays.
+    pub(crate) fn withdrawn(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        withdrawn: &[(CommitId, InternalGenerationId)],
+    ) {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let k = (*bucket.as_bytes(), key.as_bytes().to_vec());
+        if let Some(v) = m.get_mut(&k) {
+            v.retain(|(c, _)| !withdrawn.iter().any(|(w, _)| w == c));
+            if v.is_empty() {
+                m.remove(&k);
+            }
+        }
+    }
+}
+
 fn integrity() -> NvStxError {
     NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()
 }
@@ -465,6 +623,31 @@ struct Named {
     commit_id: CommitId,
     manifest_id: ManifestId,
     principal: PrincipalContext,
+}
+
+/// The kernel's recovery context for carrier `m` (named `n`) under `live` (SEAM-02 INV-DM-09: from the live view; a
+/// bucket the namespace does not own is refused there, concealed). `Err(None)`: the request ID does not decode (the
+/// record's own fault); `Err(Some(e))`: the kernel refused the context.
+fn carrier_context(
+    live: &RecoveryLive,
+    m: &ObjectMetaV1,
+    n: &Named,
+    deadline: &dyn Fn() -> Deadline,
+) -> Result<std::sync::Arc<RequestContext>, Option<nv_stx_types::DomainError>> {
+    // SEAM-18 INV-TEL-45: a v2 meta carries the PUT's own RequestId; a v1 meta keeps the pre-E3 stand-in
+    let request_id =
+        RequestId::from_bytes(m.audit.map_or(m.commit_id, |a| a.request_id)).map_err(|_| None)?;
+    mint_recovery_context(
+        live,
+        &live.local,
+        live.scope,
+        n.bucket,
+        n.key.clone(),
+        n.principal,
+        request_id,
+        deadline(),
+    )
+    .map_err(Some)
 }
 
 fn named(m: &ObjectMetaV1) -> Result<Named, NvStxError> {
@@ -596,10 +779,26 @@ pub(crate) fn replay_namespace_quarantining(
     let classify_ms = classify_started.elapsed().as_millis();
     let slow_started = std::time::Instant::now();
     let mut slow = 0u64;
+    // S6.25 (P): a namespace whose carriers are all current takes no context on the fast path; its feeds learn it
+    // once, through the first current carrier's (any context of the namespace queues all its partitions)
+    let mut fed = false;
     for ((m, receipt), current) in metas.into_iter().zip(fast) {
         if current {
             out.current = out.current.saturating_add(1);
             out.fast = out.fast.saturating_add(1);
+            if !fed && let Ok(n) = named(&m) {
+                match carrier_context(live, &m, &n, deadline) {
+                    Ok(ctx) => {
+                        port.seen(&ctx, n.bucket, &n.key);
+                        fed = true;
+                    }
+                    // the next current carrier tries; a namespace none can serve waits for its next commit (F)
+                    Err(_) => tracing::warn!(
+                        namespace = %live.scope.namespace,
+                        "BENCH REPLAY: no context for a current carrier; its feeds are not told of the namespace by it"
+                    ),
+                }
+            }
             continue;
         }
         slow = slow.saturating_add(1);
@@ -617,6 +816,13 @@ pub(crate) fn replay_namespace_quarantining(
                  attempts; never published, its bytes kept, the replay goes on (reported at every start)"
             );
             out.quarantined = out.quarantined.saturating_add(1);
+            if m.complete.is_some() {
+                hold_quarantined(port, live, &m, deadline);
+            }
+            // S6.23 slice D2-1: a later DELETE of its key withdraws it (a meta whose IDs do not decode names no key)
+            if let Ok(n) = named(&m) {
+                port.given_up(n.bucket, &n.key, n.commit_id, n.generation);
+            }
             audits.push(QuarantineAudit {
                 at,
                 len: u64::from(receipt.locator.span_len),
@@ -673,6 +879,48 @@ pub(crate) fn replay_namespace_quarantining(
     Ok(out)
 }
 
+/// q87 MP2b (design v2 H3): the upload hold of a quarantined Complete `m`, under the kernel's context from the live view
+/// (as [`replay_one`] mints it). Never fails the start: the Complete is not published either way, and a refused hold is
+/// logged at ERROR (an Abort may then close the upload, the loss already named by the quarantine line).
+fn hold_quarantined(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    m: &ObjectMetaV1,
+    deadline: &dyn Fn() -> Deadline,
+) {
+    let held = named(m).and_then(|n| {
+        let ctx = mint_recovery_context(
+            live,
+            &live.local,
+            live.scope,
+            n.bucket,
+            n.key,
+            n.principal,
+            RequestId::from_bytes(m.audit.map_or(m.commit_id, |a| a.request_id))
+                .map_err(|_| integrity())?,
+            deadline(),
+        )
+        .map_err(|_| NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build())?;
+        port.hold(&ctx, m)
+    });
+    match held {
+        Ok(()) => tracing::error!(
+            namespace = %live.scope.namespace,
+            bucket = %hex16(&m.bucket),
+            commit_id = %hex16(&m.commit_id),
+            "BENCH REPLAY: a quarantined answered Complete holds its upload (an Abort answers NoSuchUpload, no part is \
+             reclaimed)"
+        ),
+        Err(e) => tracing::error!(
+            namespace = %live.scope.namespace,
+            bucket = %hex16(&m.bucket),
+            commit_id = %hex16(&m.commit_id),
+            code = %e.code(),
+            "BENCH REPLAY: a quarantined answered Complete could not hold its upload"
+        ),
+    }
+}
+
 /// The most metas one batched head read classifies (one snapshot timestamp each).
 pub(crate) const FAST_CHUNK: usize = 4096;
 
@@ -695,7 +943,9 @@ fn classify(
         let mut keys = Vec::with_capacity(chunk.len());
         for (i, (m, _)) in chunk.iter().enumerate() {
             let Ok(n) = named(m) else { continue };
-            if !live.buckets.contains_key(&n.bucket) {
+            // q87 MP1: a part's meta is settled by its marker, never by a head (the per-object step)
+            // q87 MP2b: so is a Complete's (it publishes by order over its pinned root, its marker deciding)
+            if m.part.is_some() || m.complete.is_some() || !live.buckets.contains_key(&n.bucket) {
                 continue;
             }
             at.push(c * FAST_CHUNK + i);
@@ -774,12 +1024,33 @@ fn replay_one(
             return Ok(());
         }
     };
-    match decide(
-        m.generation,
-        m.committed_at_ns,
-        port.head(&ctx, n.bucket, &n.key)
-            .map_err(|e| step_failed("head", e))?,
-    ) {
+    // S6.25 (P): the namespace's feeds learn it here, whatever the decision below (current, superseded or settled
+    // carriers, and an UploadPart's meta, may all have events the crash left undelivered); the feeds read from their
+    // own cursors, so learning it twice delivers nothing twice
+    port.seen(&ctx, n.bucket, &n.key);
+    // q87 MP1: an UploadPart's meta (v3) is never a version: no head decides it, its marker does (below), and its
+    // publication is the order-ruled part commit (a part whose upload closed meanwhile is an orphan, never visible)
+    let part = match &m.part {
+        None => None,
+        Some(p) => Some(super::bench_ack::JobPart {
+            upload_id: nv_stx_types::id::UploadId::from_bytes(p.upload_id)
+                .map_err(|_| own(integrity()))?,
+            part_number: u16::try_from(p.part_number).map_err(|_| own(integrity()))?,
+            checksum_alg: p.checksum_alg,
+            checksum: (!p.checksum.is_empty()).then(|| p.checksum.clone()),
+        }),
+    };
+    let decision = if part.is_some() || m.complete.is_some() {
+        Decision::Publish
+    } else {
+        decide(
+            m.generation,
+            m.committed_at_ns,
+            port.head(&ctx, n.bucket, &n.key)
+                .map_err(|e| step_failed("head", e))?,
+        )
+    };
+    match decision {
         Decision::Current => out.current = out.current.saturating_add(1),
         Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
         Decision::Publish => {
@@ -790,9 +1061,30 @@ fn replay_one(
                 );
                 return Err(own(integrity()));
             }
+            // q87 MP2b: a Complete's carrier is its pinned root page (`sha256` is the page's, `logical_length` the
+            // assembled object's): the page is read back and must hash to the meta's digest before it is published
+            let complete = match &m.complete {
+                None => None,
+                Some(c) => {
+                    let root_page = port.carrier(&receipt).map_err(own)?;
+                    if nv_stx_object_io::pipeline::multipart::page_sha256(&root_page) != m.sha256 {
+                        return Err(own(integrity()));
+                    }
+                    Some(super::bench_ack::JobComplete {
+                        upload_id: nv_stx_types::id::UploadId::from_bytes(c.upload_id)
+                            .map_err(|_| own(integrity()))?,
+                        root_page,
+                        logical_length: m.logical_length,
+                    })
+                }
+            };
+            let carried = if complete.is_some() {
+                receipt.logical_length
+            } else {
+                m.logical_length
+            };
             let (ready, verdict) =
-                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)
-                    .map_err(own)?;
+                PutReady::recovered(n.commit_id, carried, m.sha256, receipt).map_err(own)?;
             // SEAM-05 INV-IO-22: the publication's own tag-set rule (on a set it writes: a non-empty one), first,
             // so a carried set it would refuse is the record's own content, never a failure retried without end
             if !m.tags.is_empty() {
@@ -837,6 +1129,8 @@ fn replay_one(
                 audit_event_id,
                 outbox_event_id,
                 handoff_event_id,
+                part,
+                complete,
             };
             // R3: the marker under this CommitId, read only, before any write
             match port.marker(&job).map_err(|e| step_failed("marker", e))? {
@@ -851,7 +1145,9 @@ fn replay_one(
                         // exec put also withdraws the mark of a PUT REFUSED after it was durable (its warn names the
                         // same commit_id): that one is not a loss
                         also = "or a PUT refused after its mark was durable (exec put's withdrawn warn)",
-                        "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
+                        "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned: an older \
+                         build's background arm, or a later DELETE of its key after the replay gave it up); it can \
+                         never be published: a named loss unless that DELETE's WARN names its commit"
                     );
                     out.withdrawn = out.withdrawn.saturating_add(1);
                 }
@@ -927,9 +1223,23 @@ pub(crate) struct MdReplay {
     pub(crate) rt: tokio::runtime::Handle,
     /// The lock sweeps' bound, taken before anything is served (`None`: no settle).
     pub(crate) upto: Option<u64>,
+    /// q87 MP2b: the payload of each Complete carrier of this namespace's scan, by record ID, read before the replay
+    /// (`serve`'s `read_carriers`); a carrier the store did not return is absent.
+    pub(crate) carriers: std::collections::HashMap<[u8; 16], Vec<u8>>,
+    /// S6.23 slice D2-1: where a quarantined meta's commit is noted for its key's DELETE.
+    pub(crate) given_up: std::sync::Arc<GivenUp>,
 }
 
 impl ReplayPort for MdReplay {
+    fn given_up(
+        &self,
+        bucket: BucketId,
+        key: &ObjectKey,
+        commit: CommitId,
+        generation: InternalGenerationId,
+    ) {
+        self.given_up.note(bucket, key, commit, generation);
+    }
     fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
         let Some(upto) = self.upto else {
             return Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build());
@@ -976,10 +1286,48 @@ impl ReplayPort for MdReplay {
         super::bench_ack::publish_settled(&self.publisher, &self.rt, job)
     }
 
+    fn carrier(&self, receipt: &DurabilityReceipt) -> Result<Vec<u8>, NvStxError> {
+        self.carriers
+            .get(receipt.record_id.as_bytes())
+            .cloned()
+            .ok_or_else(|| NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+
+    fn hold(&self, ctx: &RequestContext, m: &ObjectMetaV1) -> Result<(), NvStxError> {
+        use nv_stx_kernel::ids::{self, Storage};
+        use nv_stx_types::id::{CommitKind, UploadId};
+        let c = m.complete.ok_or_else(integrity)?;
+        let n = named(m)?;
+        // SEAM-02 INV-DM-24: the hold's own marker commit, kernel-issued and random
+        let marker_commit = ids::mint::<Storage, CommitKind>(&mut super::entropy::OsEntropy::new())
+            .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+        self.rt
+            .block_on(nv_stx_object_io::pipeline::multipart::hold_upload(
+                self.meta.authority(),
+                ctx,
+                n.bucket,
+                &n.key,
+                UploadId::from_bytes(c.upload_id).map_err(|_| integrity())?,
+                n.commit_id,
+                m.committed_at_ns,
+                (marker_commit, n.generation),
+            ))
+    }
+
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
         use super::bench_ack::BgPublish;
         self.publisher
             .marker_on(&self.rt, &job.ctx, &job.put, job.commit_id)
+    }
+
+    fn seen(&self, ctx: &RequestContext, bucket: BucketId, key: &ObjectKey) {
+        queue_settled(
+            self.publisher.feed.as_deref(),
+            self.publisher.index.as_deref(),
+            ctx,
+            bucket,
+            key,
+        );
     }
 
     fn current_generations(

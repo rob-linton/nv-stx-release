@@ -81,12 +81,17 @@ def typed_str(s):
     return b"\x06" + esc(s)
 
 
+def typed_u64(v):
+    return b"\x03" + v.to_bytes(8, "big")
+
+
 def ns_key(family, tail):
     return b"\x01\x30" + TENANT + NAMESPACE + bytes([family]) + tail
 
 
 def entry_key(bucket, field, value, obj, gen):
-    return ns_key(0x50, bucket + field.to_bytes(4, "big") + typed_str(value) + esc(obj) + gen)
+    typed = typed_u64(value) if isinstance(value, int) else typed_str(value)
+    return ns_key(0x50, bucket + field.to_bytes(4, "big") + typed + esc(obj) + gen)
 
 
 def definition_key(bucket, field):
@@ -97,6 +102,8 @@ BUCKET = bytes([0x33] * 16)
 GEN = bytes([0x47] * 16)
 WM = {"ts": 7, "frontier": [0, 1, 300]}
 BUILTIN = {"bucket": BUCKET, "field": 1, "kind": 1, "sys": 1, "vt": 6, "state": 2, "gen": 1, "wm": WM}
+# S4.2 (h): the built-in size index, SystemField size (2), field 2, u64 (0x03)
+SIZE = dict(BUILTIN, field=2, sys=2, vt=3)
 
 
 def d(base, **kw):
@@ -120,6 +127,9 @@ OK = {
     "entry-key-image-jpeg": ("IndexEntryKey", entry_key(BUCKET, 1, b"image/jpeg", b"photos/a.jpg", GEN)),
     "entry-key-nul-in-key": ("IndexEntryKey", entry_key(BUCKET, 1, b"text/plain", b"a\x00b", GEN)),
     "definition-key": ("IndexDefinitionKey", definition_key(BUCKET, 1)),
+    "builtin-size-ready": ("IndexDefinition", definition(SIZE)),
+    "entry-key-size": ("IndexEntryKey", entry_key(BUCKET, 2, 1_048_576, b"photos/a.jpg", GEN)),
+    "entry-key-size-max": ("IndexEntryKey", entry_key(BUCKET, 2, (1 << 64) - 1, b"z", GEN)),
 }
 
 BAD = {
@@ -128,7 +138,9 @@ BAD = {
     "field-0": (definition(drop(BUILTIN, "field")), "field_id 0"),
     "source-kind-0": (definition(drop(BUILTIN, "kind")), "R2 source_kind 0"),
     "source-kind-4": (definition(d(BUILTIN, kind=4)), "R2 unknown source_kind"),
-    "system-field-2": (definition(d(BUILTIN, sys=2)), "unlisted system field"),
+    "system-field-2": (definition(d(BUILTIN, sys=2)), "system field size is u64, not utf8"),
+    "system-field-3": (definition(d(BUILTIN, sys=3)), "unlisted system field"),
+    "size-not-u64": (definition(d(SIZE, vt=2)), "system field size is u64"),
     "system-with-meta": (definition(d(BUILTIN, meta=b"x")), "source fields do not match source_kind"),
     "value-type-0": (definition(drop(BUILTIN, "vt")), "value_type 0"),
     "value-type-8": (definition(d(BUILTIN, vt=8)), "value_type not a typed tag"),

@@ -231,6 +231,8 @@ pub enum ScopePurpose {
     MeteringReconcile = 9, // CP-023 usage reconciliation (SEAM-25 OD-BIL-11, OD-BIL-23): read-only; 0x61, 0x63 and count_bucket_versions (OD-MD-26) only
     BucketAdmin       = 10, // (0.32) CP-019's CreateBucket and DeleteBucket transactions (MetadataScope::for_bucket_admin)
     PrincipalAdmin    = 11, // (S1.14 task 3, #993) CP-019's CreatePrincipal: principal, its mirror and first S3 credential (MetadataScope::for_principal_admin)
+    OutboxScan        = 12, // (S6.25 (F), #1745) a storage instance's read-only scan of one namespace's outbox under its OutboxScanGrant (MetadataScope::for_outbox_scan)
+    FeedDelivery      = 13, // (S6.25 (F), #1745) the delivery step of one page under that grant (MetadataScope::for_feed_delivery)
 }
 ```
 
@@ -245,6 +247,32 @@ Scope rules:
 | A service key is associated with its enrolled device and authorized namespace/role, and CP-019 requires proof of possession and current authorization on every metadata/control request. | [ARCH] (MVP §3 L268) |
 | Customer catalog records stay logically separate from infrastructure routing metadata even though both live in the shared deployment. | [ARCH] (FUTURE-FEATURES §FF-006 L90; MVP §6 L426) |
 | A namespace-domain scope with `AuthorityKind::Admin` exists only for `ScopePurpose::MeteringReconcile`: it names exactly one namespace taken from the CP-023 capability, may read (never write) only UsageCounterShard `0x61` and UsageReconciliation `0x63` of that namespace, and may call `count_bucket_versions` (§3.7) for a bucket of that namespace, which returns per-bucket counts of ObjectVersionOrder `0x19` entries by kind and never an entry, key or version ID (OD-MD-26). Any other family, any `0x11` or `0x19` read by key or range, any write and any second namespace fails with `MD_SCOPE_VIOLATION`. | [PROPOSED] (SEAM-25 OD-BIL-11, OD-BIL-23, §3.13; OD-MD-26) |
+
+[PROPOSED] **The outbox-grant purposes as built** (INV-MD-02; S6.25 (F) D3 and SEAM-14's rulings of 9 November 2026,
+code on main through #1745 ab7a80547; the `0x80` arm #1359 362aca993; nv-stx's SEAM-03 owner ruling of 10 November
+2026). `OutboxScan` and `FeedDelivery` scopes are built only from SEAM-14 §3.16.1's sealed `OutboxScanGrant`, carry
+no principal, and are gated per family and operation by the `ScopeGate` (`crates/nv-stx-metadata/src/scope_gate.rs`),
+built at `begin` from the transaction's scope and checked at the one typed-operation choke point before the store is
+asked. Every key must carry the grant's own `(tenant, namespace)` header and name the family it is checked as (the
+logical family under an ObjectGroup `0xE7` key, so an object's `0x11` version qualifies); a key of another namespace
+or family is `MD_SCOPE_VIOLATION`.
+- `OutboxScan` (read-only): OutboxEvent `0x70` get and range read; OutboxConsumer `0x72` get. No write of any family
+  and no PublicationMarker.
+- `FeedDelivery` (one page, built after that page's revalidation):
+  - `0x70` get and range read;
+  - `0x72` get and put of the feed's own consumer cursor rows only (another consumer's row is refused, read or
+    write), a put being a compare-and-set forward only from the value this transaction read;
+  - Job `0x82` get and put; JobIdempotencyIndex `0x86` get and put;
+  - JobQueueIndex `0x83` get, range read, put and delete (a job's queue row moves with its state);
+  - BucketRecord `0x03` and ObjectVersion `0x11` get only;
+  - PluginBinding `0x80` get and range read only (#1359), so a delivery under the grant follows the same binding plan
+    as one under a live context (SEAM-16 INV-EXT-18). The gate checks namespace and family, not bucket: it admits
+    every `0x80` row of the grant's namespace, not only the event bucket's. Delivery reads only the event bucket's
+    binding head and rows;
+  - PublicationMarker `0x16` only as the commit's own standalone marker, in a transaction that also wrote an admitted
+    row: no typed get, put or delete of `0x16`, no object-grouped marker, no marker-only commit.
+- Under either purpose, every other family, any write or delete of `0x70`, `0x71`, `0x03`, `0x11` or `0x80`,
+  lock-ahead, guards, fenced reads, `resolve` and read snapshots are `MD_SCOPE_VIOLATION`.
 
 ### 3.4 Key encoding (byte level)
 
@@ -3617,4 +3645,5 @@ When this seam changes, the following change together in one commit or pull requ
 | 1.0 | 10 November 2026 | Operator ruling q81 (9 November 2026: "Delayed quorum is perfectly fine. Except a small delay. Eventual consistency is perfectly acceptable."; MVP §6 L500 amended in the same PR): INV-MD-17's "successful" means committed, i.e. the TiKV publication has committed. The one-sync PUT as built is noted beside it: acknowledged after one `fdatasync`, before its publication commits, on a single storage node and for unversioned buckets only; that storage process's reads of the bucket wait for the publication (at most 5 s, then the retryable `MD_AUTHORITY_UNAVAILABLE`), and a crash is replayed at start. Elsewhere two-sync is used, and clustered eventual visibility is S6.23, not on main. Merged #1655 (d39f07bc1, WP-D2-04 task 2 slice 5, lane nv-stx6): §3.4.4 registers namespace family `0x86` JobIdempotencyIndex (`idem_key:digest`, EXT), the job holding each SEAM-16 §3.18.3 key, written expected-absent with its Job and never removed; `tools/fixture-ref/md_registry.py` drops its PENDING entry (`--check-lead` ok, 137 families, 153 fixtures). Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | §3.6.11 gains two body rows that main already writes: ReadLease `0x1A` (`schema_id` `0x0313`, v1, the R20 byte layout, not protobuf; CP-019 `read_lease.rs` `READ_LEASE_SCHEMA_ID`, #1140), and the JobIdempotencyIndex `0x86` entry (`0x0323`, v1, `JobIdempotencyEntry` in `job.v1.proto`; #1655, moved off DestinationGrant's `0x0321` by #1766, 0786dc3e7). R20 no longer calls `0x0313` provisional. `schemas/records/md/key-layout.v1.toml` and `crates/nv-stx-metadata/src/families_table.rs` are regenerated by `tools/fixture-ref/md_registry.py --write`: the two rows, the PluginBinding `0x0318`/`0x0319` entries the table has listed since WP-D1-07 task 3, and `0x86` in registry order; a body that is not protobuf records the Rust source that lays its bytes as its `file`. `md_registry.py` plain check and `--check-lead` exit 0. Clarified in place at 1.0. [PROPOSED] |
 | 1.0 | 10 November 2026 | Merged #1711 (50f3f8d61, S6.23 slice A2, operator q85, lane nv-stx5): §3.6.2 ObjectHead `summary` gains `tso_ordered` (`HeadSummary` field 5, `publication.v1.proto`), true only when `last_modified_ns` is this commit's own raw PD TSO stamp, written only by the PUT publication under the bed's option (A) and never copied from the replaced head; a new paragraph states CP-019's `read_put_facts_at` `HeadOrder` (`Absent`, `Tso`, `PreTso`; every failure `PreTso`, from the same snapshot with no extra round trip), that a one-sync PUT over a `PreTso` head goes two-sync once, and that a build without A2 refuses a head carrying field 5 = true (R4). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 10 November 2026 | Daily docs 20261110 (nv-stx's SEAM-03 owner ruling of 10 November 2026; code on main through #1745 ab7a80547 and #1359 362aca993). §3.3: `ScopePurpose` gains `OutboxScan = 12` and `FeedDelivery = 13` in the sketch (append-only, as main's `authority.rs`), and "The outbox-grant purposes as built" states the `ScopeGate` family sets (INV-MD-02): `OutboxScan` reads `0x70` and `0x72` only; `FeedDelivery` reads `0x70`, gets and compare-and-sets forward its own `0x72` cursor rows, gets and puts `0x82` and `0x86`, gets, scans, puts and deletes `0x83`, gets `0x03` and `0x11`, gets and scans `PluginBinding` `0x80` (#1359; namespace-wide, since the gate checks namespace and family, not bucket), and writes `0x16` only as the commit's own standalone marker beside an admitted write; everything else, lock-ahead, guards, fenced reads, `resolve` and read snapshots are `MD_SCOPE_VIOLATION`. No new family, ID, INV, CT or code; clarified in place at 1.0 [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

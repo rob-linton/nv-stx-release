@@ -60,9 +60,12 @@
 //! - `console grants create --fingerprint nvfp1:… [--fingerprint …] [--actions <a,b,…>] --ttl <seconds> --out <path>`
 //!   and `console grants revoke <eg_id> [--reason <text>]` (per SEAM-23 §3.4.5; [`grant_writes`]): mint an unattended
 //!   enrollment grant, whose signed bytes go only to a new 0600 `--out` file, or revoke one.
-//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]` and
-//!   `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23 §3.18, §3.19, §3.23): a
-//!   deployment job that stages one cached package on one card over its channel, or upgrades its core, and its
+//! - `console deploy <sha256:…> --targets <nd_…> [--action stage|core_upgrade] [--idempotency-key <key>]`, its
+//!   plugin-installation actions `--action install --instance <name>`, `--action update --instance <name>
+//!   --expected-generation <n>` and `--action set_state --installation <in_…> --desired enabled|disabled --if-match
+//!   <rev>` (WP-D1-14, S2.14), and `console jobs list|show <dj_…>|devices <dj_…>` (WP-D1-02 slice 1 and task 6; SEAM-23
+//!   §3.18, §3.19, §3.23): a deployment job that stages one cached package on one card over its channel, upgrades its
+//!   core, or installs, updates, enables or disables a plugin installation through the card's own routes, and its
 //!   per-card rollout states ([`jobs`]).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
@@ -73,7 +76,7 @@
 //!   authority and a node verb only at node authority; `--ca-file` (a node's `MK`) is refused here. With no profile,
 //!   `--authority console --endpoint … --pin …` works on flags alone; without a pin there is no console connection.
 //! - Tokens follow S7-R3: `--token-file`, else the profile's `<name>.token` in the state directory, read by
-//!   [`load_token`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
+//!   [`load_bearer`] (a regular 0600 file the caller owns, never a link). An explicit `--endpoint` or `--pin` retargets,
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
 //! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2): the node verbs' rules, run by
 //!   [`crate::remote::login`] over this console's pinned connection ([`ConsoleWire`]): `POST /v1/auth/sessions` writes
@@ -83,6 +86,16 @@
 //!   when no verified connection was made, 2 for usage.
 //! - `console dev os-actions report|list <ds>` (WP-D1-04, [`dev_os_actions`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/os-actions` records.
+//! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/artifacts` records.
+//! - `console dev bundles create|list|show <ds> …` (WP-D1-04, [`dev_bundles`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
+//! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
+//! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
+//! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/runs` scenario-run records, which the runner moves on.
 
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -99,7 +112,7 @@ use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, EnrollmentGrantId};
 use crate::remote::login::{self, Wire};
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
-    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_bearer, output,
     parse_endpoint, problem_exit, transport_exit,
 };
 
@@ -191,6 +204,16 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console dev os-actions …` (WP-D1-04; [`dev_os_actions`]).
     DevOsActions(dev_os_actions::DevOsActionsCommand),
+    /// `console dev artifacts …` (WP-D1-04; [`dev_artifacts`]).
+    DevArtifacts(dev_artifacts::DevArtifactsCommand),
+    /// `console dev bundles …` (WP-D1-04; [`dev_bundles`]).
+    DevBundles(dev_bundles::DevBundlesCommand),
+    /// `console dev core-bootstraps …` (WP-D1-04; [`dev_core_bootstraps`]).
+    DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
+    /// `console dev builds …` (WP-D1-04; [`dev_builds`]).
+    DevBuilds(dev_builds::DevBuildsCommand),
+    /// `console dev runs …` (WP-D1-04; [`dev_runs`]).
+    DevRuns(dev_runs::DevRunsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
     /// `console trust show|set` (WP-D3-29 task 4, [`trust`]).
@@ -221,6 +244,8 @@ pub(crate) enum ConsoleCommand {
     Sources(sources::SourcesCommand),
     /// `console packages import …` (WP-D3-29 task 2 slice 2; [`import`]).
     PackagesImport(import::ImportCommand),
+    /// `console operations show <op>` (WP-D3-29 task 2 slice 3a; [`operations`]).
+    OperationsShow(String),
 }
 
 impl ConsoleCommand {
@@ -388,9 +413,14 @@ pub(crate) fn parse_argv_with(
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     // WP-D1-02: `console deploy`'s own options
     let (mut targets, mut action, mut idempotency_key) = (None, None, None);
+    // WP-D1-14 (S2.14): its plugin-installation actions' options (`set_state` also takes `--if-match`)
+    let (mut instance, mut expected_generation, mut installation, mut desired) =
+        (None, None, None, None);
     // slice 2 (WP-D3-29): `console packages import`'s own options
     let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) =
         (None, None, None, None);
+    // slice 3a: the import's poll bound
+    let mut timeout_flag = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -441,10 +471,15 @@ pub(crate) fn parse_argv_with(
             "--targets" => &mut targets,
             "--action" => &mut action,
             "--idempotency-key" => &mut idempotency_key,
+            "--instance" => &mut instance,
+            "--expected-generation" => &mut expected_generation,
+            "--installation" => &mut installation,
+            "--desired" => &mut desired,
             "--source" => &mut source_flag,
             "--reference" => &mut reference_flag,
             "--digest" => &mut digest_flag,
             "--size" => &mut size_flag,
+            "--timeout" => &mut timeout_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -453,7 +488,14 @@ pub(crate) fn parse_argv_with(
             }
             // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both
             // `dev sessions create` and `dev os-actions report`): each verb's parser takes its own and refuses the rest
-            _ if dev_sessions::FLAGS.contains(&a) || dev_os_actions::FLAGS.contains(&a) => {
+            _ if dev_sessions::FLAGS.contains(&a)
+                || dev_os_actions::FLAGS.contains(&a)
+                || dev_artifacts::FLAGS.contains(&a)
+                || dev_bundles::FLAGS.contains(&a)
+                || dev_core_bootstraps::FLAGS.contains(&a)
+                || dev_builds::FLAGS.contains(&a)
+                || dev_runs::FLAGS.contains(&a) =>
+            {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
                 continue;
@@ -529,6 +571,21 @@ pub(crate) fn parse_argv_with(
             }
             ConsoleCommand::DevOsActions(dev_os_actions::parse(rest, &dev_flags)?)
         }
+        ["console", "dev", "artifacts", rest @ ..] => {
+            ConsoleCommand::DevArtifacts(dev_artifacts::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "bundles", rest @ ..] => {
+            ConsoleCommand::DevBundles(dev_bundles::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "core-bootstraps", rest @ ..] => {
+            ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "builds", rest @ ..] => {
+            ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "runs", rest @ ..] => {
+            ConsoleCommand::DevRuns(dev_runs::parse(rest, &dev_flags)?)
+        }
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(node_id(id)?),
         ["console", "devices", "revoke", id] => {
             let reason = reason.unwrap_or(DEFAULT_REVOKE_REASON);
@@ -562,7 +619,11 @@ pub(crate) fn parse_argv_with(
             reference_flag.take(),
             digest_flag.take(),
             size_flag.take(),
+            timeout_flag.take(),
         )?),
+        ["console", "operations", "show", op] => {
+            ConsoleCommand::OperationsShow(operations::parse(op)?)
+        }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -619,9 +680,16 @@ pub(crate) fn parse_argv_with(
         }
         ["console", "deploy", digest] => ConsoleCommand::Jobs(jobs::parse_deploy(
             digest,
-            targets.take(),
-            action.take(),
-            idempotency_key.take(),
+            &jobs::DeployFlags {
+                targets: targets.take(),
+                action: action.take(),
+                key: idempotency_key.take(),
+                instance: instance.take(),
+                expected_generation: expected_generation.take(),
+                installation: installation.take(),
+                desired: desired.take(),
+                if_match: if_match.take(),
+            },
         )?),
         ["console", "jobs", rest @ ..] => ConsoleCommand::Jobs(jobs::parse(rest)?),
         _ => {
@@ -637,10 +705,15 @@ pub(crate) fn parse_argv_with(
                  [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
                  <text>]`, `console grants list|show <eg_id>`, `console grants create|revoke …`, `console \
                  administrators create|set-role …`, `console deploy <sha256:…> --targets <nd_…> [--action \
-                 stage|core_upgrade] [--idempotency-key <key>]`, `console jobs list|show <dj_…>|devices <dj_…>`, \
+                 stage|core_upgrade|install|update|set_state] [--instance <name>] [--expected-generation <n>] \
+                 [--installation <in_…> --desired enabled|disabled --if-match <rev>] [--idempotency-key <key>]`, \
+                 `console jobs list|show <dj_…>|devices <dj_…>`, \
                  `console trust show|set --file <policy.json> --if-match <generation>`, `console dev sessions \
-                 create|list|show|stop`, `console dev os-actions report|list`, `login --username <name> \
-                 [--password-file <path>]` and `logout`; node verbs need node authority"
+                 create|list|show|stop`, `console dev os-actions report|list`, `console dev artifacts \
+                 record|list|show`, `console dev bundles create|list|show`, `console dev core-bootstraps \
+                 record|list|show`, `console dev builds request|list|show|cancel`, `console dev runs \
+                 submit|list|show|cancel`, `login --username <name> [--password-file <path>]` and `logout`; \
+                 node verbs need node authority"
                     .to_owned(),
             );
         }
@@ -651,16 +724,34 @@ pub(crate) fn parse_argv_with(
             "--targets, --action and --idempotency-key belong to `console deploy` only".to_owned(),
         );
     }
+    if instance.is_some()
+        || expected_generation.is_some()
+        || installation.is_some()
+        || desired.is_some()
+    {
+        return Err(
+            "--instance, --expected-generation, --installation and --desired belong to `console deploy` only"
+                .to_owned(),
+        );
+    }
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
     if let (Some((f, _)), false) = (
         dev_flags.first(),
         matches!(
             command,
-            ConsoleCommand::DevSessions(_) | ConsoleCommand::DevOsActions(_)
+            ConsoleCommand::DevSessions(_)
+                | ConsoleCommand::DevOsActions(_)
+                | ConsoleCommand::DevArtifacts(_)
+                | ConsoleCommand::DevBundles(_)
+                | ConsoleCommand::DevCoreBootstraps(_)
+                | ConsoleCommand::DevBuilds(_)
+                | ConsoleCommand::DevRuns(_)
         ),
     ) {
         return Err(format!(
-            "{f} belongs to `console dev sessions create` or `console dev os-actions report` only"
+            "{f} belongs to `console dev sessions create`, `console dev os-actions report`, `console dev \
+             artifacts record`, `console dev bundles create`, `console dev core-bootstraps record`, `console dev \
+             builds request` or `console dev runs submit` only"
         ));
     }
     if username.is_some() && !matches!(command, ConsoleCommand::Login { .. }) {
@@ -670,7 +761,8 @@ pub(crate) fn parse_argv_with(
     if if_match.is_some() {
         return Err(
             "--if-match belongs to `console groups rename|delete`, `console sources update|delete`, `console devices \
-             set`, `console devices desired-state put` and `console trust set` only"
+             set`, `console devices desired-state put`, `console trust set` and `console deploy --action set_state` \
+             only"
                 .to_owned(),
         );
     }
@@ -700,9 +792,10 @@ pub(crate) fn parse_argv_with(
         || reference_flag.is_some()
         || digest_flag.is_some()
         || size_flag.is_some()
+        || timeout_flag.is_some()
     {
         return Err(
-            "--source, --reference, --digest and --size belong to `console packages import` only"
+            "--source, --reference, --digest, --size and --timeout belong to `console packages import` only"
                 .to_owned(),
         );
     }
@@ -989,13 +1082,13 @@ pub(crate) fn run(
     let token = match c
         .token_file
         .as_deref()
-        .map(|p| load_token(p, owned))
+        .map(|p| load_bearer(p, owned))
         .transpose()
     {
         Ok(t) => t,
-        Err(e) => {
+        Err((code, e)) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
-            return EXIT_USAGE;
+            return code;
         }
     };
     let host = if c.host.contains(':') {
@@ -1088,6 +1181,21 @@ pub(crate) fn run(
         ConsoleCommand::DevOsActions(d) => {
             return dev_os_actions::run(c, d, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevArtifacts(d) => {
+            return dev_artifacts::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevBundles(d) => {
+            return dev_bundles::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevCoreBootstraps(d) => {
+            return dev_core_bootstraps::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevBuilds(d) => {
+            return dev_builds::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevRuns(d) => {
+            return dev_runs::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
         ConsoleCommand::Trust(t) => return trust::run(c, t, &host, token.as_deref(), out, err),
         ConsoleCommand::DevicesSet(s) => {
@@ -1111,6 +1219,9 @@ pub(crate) fn run(
         ConsoleCommand::Sources(s) => return sources::run(c, s, &host, token.as_deref(), out, err),
         ConsoleCommand::PackagesImport(i) => {
             return import::run(c, i, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::OperationsShow(op) => {
+            return operations::show(c, op, &host, token.as_deref(), out, err);
         }
     };
     let Ok(req) = get(&target) else {
@@ -1201,7 +1312,12 @@ pub(crate) fn run(
 
 mod admins;
 mod cache;
+mod dev_artifacts;
+mod dev_builds;
+mod dev_bundles;
+mod dev_core_bootstraps;
 mod dev_os_actions;
+mod dev_runs;
 mod dev_sessions;
 mod devices_desired;
 mod devices_set;
@@ -1209,6 +1325,7 @@ mod grant_writes;
 mod groups;
 mod import;
 pub(crate) mod jobs;
+mod operations;
 mod sources;
 mod trust;
 

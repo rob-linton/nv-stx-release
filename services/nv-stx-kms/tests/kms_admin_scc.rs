@@ -47,33 +47,47 @@ use nv_stx_auth::assertion::{self as auz, AssertionScope, KmsAdminAssertion};
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_ENV, InstanceToken};
 use nv_stx_dcbor::cose::{CoseAlg, Sign1Header, sign1};
 use nv_stx_identity::cert::IssueTime;
+use nv_stx_identity::cert::dev_root::dev_svc_uri;
 use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message};
 use nv_stx_identity::decision::SelfApprovalGuard;
 use nv_stx_identity::decision::signer::AdmissionSigner;
 use nv_stx_identity::evidence::{DeploymentProfile, IdentityTypes};
 use nv_stx_identity::revocation::RevocationFeed;
 use nv_stx_identity::signing;
+use nv_stx_kms_client::lease::{Lease, LeaseRequest};
+use nv_stx_kms_client::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
 use nv_stx_kms_core::destroy::COOLING_DAYS_DEFAULT;
+use nv_stx_kms_core::hierarchy::kwp_ctx_v1_unwrap;
+use nv_stx_kms_core::policy::KeyVersionState;
 use nv_stx_kms_core::policy::{AuditIndex, AuditReserveTier};
 use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
 use nv_stx_kms_core::seal::unseal::{UnsealedStore, open_store};
-use nv_stx_kms_core::state::records::KeyVersionRecord;
+use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord, NamespaceKeyDomainRecord};
 use nv_stx_kms_core::state::store::{EntryContext, OpenOptions, ViewContext};
 use nv_stx_kms_proto::admin::{
-    self as wire, Body as _, DestroySubOp, KeyDestructionBody, STATUS_REFUSED,
+    self as wire, Body as _, DestroySubOp, GetKeyAnswer, GetKeyBody, KeyDestructionBody,
+    KeySummary, KeyVersionInfo, ListKeysAnswer, RevokeKeyBody, RotateKeyBody, STATUS_OK,
+    STATUS_REFUSED,
 };
 use nv_stx_kms_proto::keyref::KeyVersion;
-use nv_stx_kms_proto::lease_types::AuthorityStamp;
-use nv_stx_kms_proto::registry::SigAlg;
+use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector};
+use nv_stx_kms_proto::messages::NODE_MODE_DEVELOPMENT;
+use nv_stx_kms_proto::registry::{
+    KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, SigAlg,
+};
+use nv_stx_locks::MonotonicClock;
 use nv_stx_mgmt_api::scc::{self, Hello, KmsAdmin, Role, ScBody, SccRefusal};
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::{
-    ClusterId, CredentialId, KeyAuthorityId, KeyId, KmsMemberId, NodeId, PrincipalId,
+    ClusterId, CredentialId, InstanceId, KeyAuthorityId, KeyId, KmsMemberId, NodeId, PrincipalId,
 };
 use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::scope::NamespaceScope;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use test_fixtures::{Fixture, Genesis, Scratch, genesis, pem, random16, test_now, write_file};
+use test_fixtures::{
+    Fixture, Genesis, Scratch, genesis, kek_ctx, pem, random16, test_now, write_file,
+};
 
 /// Genesis with version 1 revoked: a destruction request for it passes guard 1.
 const REVOKED: Genesis = Genesis {
@@ -81,6 +95,13 @@ const REVOKED: Genesis = Genesis {
     n: 1,
     store: true,
     revoke_v1: true,
+    software: false,
+};
+/// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
+/// under the NRK (S4.14 CP-022).
+const REVOKED_SOFTWARE: Genesis = Genesis {
+    software: true,
+    ..REVOKED
 };
 /// The entries that genesis applies (`src/test_fixtures.rs`: 1..=8, then 9 and 10 for `revoke_v1`).
 const GENESIS_ENTRIES: u64 = 10;
@@ -234,6 +255,8 @@ struct Bed {
     /// The storage leaf that signs assertions, and its COSE key.
     signer_leaf: Vec<u8>,
     signer_key: EcdsaKeyPair,
+    /// The same leaf's PKCS#8: the storage node's `kms.local` client identity (the lease client of the revoke test).
+    signer_pkcs8: Vec<u8>,
     feed: AdmissionSigner<Ty>,
     feed_file: PathBuf,
     /// The fixed serve flags (state, TLS, sockets).
@@ -243,6 +266,10 @@ struct Bed {
 }
 
 fn bed(tag: &str) -> Bed {
+    bed_with(tag, REVOKED)
+}
+
+fn bed_with(tag: &str, g: Genesis) -> Bed {
     let scratch = Scratch::new(tag);
     let dir = scratch.0.clone();
     let mkdir = |name: &str| {
@@ -251,7 +278,7 @@ fn bed(tag: &str) -> Bed {
         p
     };
     let state_dir = mkdir("state");
-    let fixture = genesis(&state_dir, REVOKED);
+    let fixture = genesis(&state_dir, g);
     assert_eq!(fixture.shares.len(), 1, "harness: a 1-of-1 genesis");
     // the oracle of "unchanged": the state as genesis left it, before serve ever opens it
     copy_dir(&state_dir, &dir.join("pristine"));
@@ -266,7 +293,7 @@ fn bed(tag: &str) -> Bed {
     .unwrap();
     let node = NodeId::from_bytes(fixture.node).unwrap();
     let (kms_leaf, _, kms_pkcs8) = leaf(&root, &node, ServiceRole::Kms);
-    let (signer_leaf, signer_key, _) = leaf(&root, &node, ServiceRole::Storage);
+    let (signer_leaf, signer_key, signer_pkcs8) = leaf(&root, &node, ServiceRole::Storage);
     let cert_chain = dir.join("chain.pem");
     write_file(&cert_chain, pem("CERTIFICATE", &kms_leaf).as_bytes(), 0o644);
     let key_file = dir.join("key.pem");
@@ -322,6 +349,7 @@ fn bed(tag: &str) -> Bed {
         root,
         signer_leaf,
         signer_key,
+        signer_pkcs8,
         feed,
         base_args,
         token: None,
@@ -506,6 +534,181 @@ impl Bed {
     /// The valid request for v1 of the genesis key.
     fn request(&self) -> Vec<u8> {
         self.request_with(self.fixture.key_id, 1, self.fixture.scope, |_| {})
+    }
+
+    /// A signed op 0x0222 `RevokeKey` request for `key_id` v`n` in `scope` (reason 2 `KeyCompromised`), with `tweak`
+    /// applied to the assertion first.
+    fn revoke_request(
+        &self,
+        key_id: KeyId,
+        n: u64,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = RevokeKeyBody {
+            key_id: key_id.as_bytes().to_vec(),
+            version: n,
+            reason: 2,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0222;
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_REVOKE_KEY;
+        m.encode_body().unwrap().to_vec()
+    }
+
+    /// The storage node's `kms.local` client: the storage leaf, pinned to this bed's root and the genesis node's
+    /// `role/kms` identity.
+    fn client(&self) -> LocalKmsConfig {
+        LocalKmsConfig {
+            socket: self.scratch.0.join("run/kms/local.sock"),
+            pinned_root: self.root.certificate(),
+            expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &self.node(), ServiceRole::Kms)
+                .unwrap(),
+            chain: vec![self.signer_leaf.clone().into()],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())),
+            io_timeout: Duration::from_secs(10),
+            call_deadline_ms: 5_000,
+        }
+    }
+
+    /// The storage session the genesis admits (its revocation sequence is genesis's one revocation, of v1).
+    fn hello(&self) -> HelloParams {
+        let f = &self.fixture;
+        HelloParams {
+            scope: f.scope,
+            role: KmsClientRole::Storage,
+            node_id: self.node(),
+            instance_id: InstanceId::from_bytes(f.instance).unwrap(),
+            instance_generation: 1,
+            admission_result: b"development-admission".to_vec(),
+            node_mode: NODE_MODE_DEVELOPMENT,
+            development_epoch: 1,
+            software_digest: [7u8; 32],
+            purposes: vec![KeyPurpose::ObjectRecord],
+            last_revocation_seq: 1,
+            lb_ingress: vec![],
+        }
+    }
+
+    /// An `object-record` wrap+unwrap lease request for exactly v`n` of the genesis key.
+    fn lease(&self, n: u64) -> LeaseRequest {
+        self.lease_for(self.exact(n), KeyOps::WRAP.union(KeyOps::UNWRAP))
+    }
+
+    /// An `object-record` lease request for `selector` with `ops`.
+    fn lease_for(&self, selector: KeySelector, ops: KeyOps) -> LeaseRequest {
+        LeaseRequest::new(
+            self.fixture.domain,
+            selector,
+            ops,
+            ReleaseMode::PrewrappedPool,
+            600_000,
+        )
+        .unwrap()
+    }
+
+    fn exact(&self, n: u64) -> KeySelector {
+        KeySelector::Exact {
+            key_id: self.fixture.key_id,
+            version: KeyVersion::new(n).unwrap(),
+        }
+    }
+
+    /// A signed op 0x0220 `RotateKey` request for lineage `key_id` in `scope`, with `tweak` applied to the assertion
+    /// first.
+    fn rotate_request(
+        &self,
+        key_id: KeyId,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = RotateKeyBody {
+            key_id: key_id.as_bytes().to_vec(),
+            sub_op: wire::ROTATE_SUB_OP_ROTATE,
+        }
+        .encode_body()
+        .unwrap()
+        .to_vec();
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0220;
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_ROTATE_KEY;
+        m.encode_body().unwrap().to_vec()
+    }
+
+    /// A signed op 0x0228 `GetKey` request for lineage `key_id` in `scope`, listing the versions above
+    /// `after_version`, with `tweak` applied to the assertion first.
+    fn get_key_request(
+        &self,
+        key_id: KeyId,
+        after_version: u64,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let body = GetKeyBody {
+            key_id: key_id.as_bytes().to_vec(),
+            after_version,
+            sub_op: wire::KEY_QUERY_GET,
+        };
+        self.key_query_request(&body, scope, tweak)
+    }
+
+    /// A signed op 0x0228 `ListKeys` request in `scope` after `cursor` (`None`: from the first lineage).
+    fn list_keys_request(
+        &self,
+        cursor: Option<KeyId>,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let body = GetKeyBody {
+            key_id: cursor.map_or_else(Vec::new, |k| k.as_bytes().to_vec()),
+            after_version: 0,
+            sub_op: wire::KEY_QUERY_LIST,
+        };
+        self.key_query_request(&body, scope, tweak)
+    }
+
+    /// A signed op 0x0228 request carrying `body`.
+    fn key_query_request(
+        &self,
+        body: &GetKeyBody,
+        scope: NamespaceScope,
+        tweak: impl FnOnce(&mut KmsAdminAssertion),
+    ) -> Vec<u8> {
+        let op_body = body.encode_body().unwrap().to_vec();
+        let mut a = self.assertion(&op_body, scope);
+        a.op = 0x0228;
+        tweak(&mut a);
+        let signed = self.sign_with(&self.signer_key, &a);
+        let mut m = request_msg(signed, op_body, scope);
+        m.op = wire::OP_GET_KEY;
+        m.encode_body().unwrap().to_vec()
+    }
+}
+
+/// A manual `CLOCK_BOOTTIME` for the lease client: nothing moves it but the test.
+struct ManualClock(u64);
+
+impl MonotonicClock for ManualClock {
+    fn boottime_ns(&self) -> u64 {
+        self.0
+    }
+}
+
+/// The lease client's refusal: serve's `KeyStatus`.
+#[track_caller]
+fn lease_refused(r: Result<Lease, ClientError>) -> KeyStatus {
+    match r {
+        Err(ClientError::Refused { status, .. }) => status,
+        other => panic!("expected serve's refusal, got {other:?}"),
     }
 }
 
@@ -1091,6 +1294,366 @@ impl Bed {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// op 0x0222 RevokeKey: integrate-first, the agent's SCC revoke against the storage client's lease
+
+/// Integrate-first (real binary, real lease client on the same serve): `RevokeKey` over the SCC ends every later
+/// grant of that version (SEAM-22 §3.7 "Revoke", INV-KMS-06).
+///
+/// - PRESERVE: a storage session opened before the revoke is granted v2 (genesis: v1 revoked, v2 active).
+/// - DENY: a revoke whose assertion lacks `namespace.key-admin` is `AUZ_DENIED`; one for v2 named from another tenant's
+///   namespace is `AUZ_NOT_FOUND`. Neither changes anything, and v2 is still granted after them.
+/// - ALLOW: the key admin's revoke of v2 answers status 0 at an audit index.
+/// - Then v2 is refused `KEY_REVOKED` on the session opened before the revoke and on a fresh one.
+///
+/// The oracle beside the client's view is the state store, opened by the test after serve stopped: v2 is `Revoked`.
+#[test]
+fn binary_revoke_over_scc_makes_acquire_lease_refuse_the_version() {
+    let mut b = bed("scc-revoke");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let clock = ManualClock(9_000_000_000);
+    let mut early = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let granted = early.acquire(&mut b.lease(2), [1u8; 32], &clock).unwrap();
+    assert_eq!(granted.key().version().get(), 2);
+
+    let a = b.scc();
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(
+        &b.revoke_request(b.fixture.key_id, 2, b.fixture.scope, |x| {
+            x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+        }),
+    );
+    refused(&r, "AUZ_DENIED");
+    // DENY: the genesis key's v2, named from another tenant's namespace
+    let (_, r) = a.admin(&b.revoke_request(b.fixture.key_id, 2, scope_b(), |_| {}));
+    refused(&r, "AUZ_NOT_FOUND");
+    // PRESERVE: still granted after both refusals
+    early.acquire(&mut b.lease(2), [2u8; 32], &clock).unwrap();
+
+    // ALLOW
+    let (_, r) = a.admin(&b.revoke_request(b.fixture.key_id, 2, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+
+    // every later lease of v2 is refused: on the session opened before the revoke, and on a fresh one
+    assert_eq!(
+        lease_refused(early.acquire(&mut b.lease(2), [3u8; 32], &clock)),
+        KeyStatus::KeyRevoked
+    );
+    let mut fresh = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    assert_eq!(
+        lease_refused(fresh.acquire(&mut b.lease(2), [4u8; 32], &clock)),
+        KeyStatus::KeyRevoked
+    );
+    drop((early, fresh, a));
+
+    let opened = b.open_state();
+    let (recs, _) = state_of(&opened, &b.fixture);
+    assert_eq!(recs[0].state, KeyVersionState::Revoked, "v1, by genesis");
+    assert_eq!(
+        recs[1].state,
+        KeyVersionState::Revoked,
+        "v2, by the SCC revoke"
+    );
+}
+
+/// v`n` of the genesis key in an opened store, or `None` when it holds no such version.
+fn version_of(opened: &UnsealedStore, f: &Fixture, n: u64) -> Option<KeyVersionRecord> {
+    opened
+        .store
+        .view(ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(opened.applied.commit_index()),
+                now: test_now(),
+            },
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap()
+        .version_record(&f.scope, &f.key_id, KeyVersion::new(n).unwrap())
+        .unwrap()
+}
+
+/// Integrate-first (real binary, real lease client on the same serve): `RotateKey` over the SCC makes the lineage's
+/// next version the one a client gets for writing, and the old version follows SEAM-22 §3.7's `DecryptOnly` row
+/// (INV-KMS-20: still readable, never written).
+///
+/// - PRESERVE: before, `CurrentForWrite` is v2 (genesis: v1 revoked, v2 active).
+/// - DENY: a rotate whose assertion lacks `namespace.key-admin` is `AUZ_DENIED`; one for the genesis lineage named from
+///   another tenant's namespace is `AUZ_NOT_FOUND`. After both, `CurrentForWrite` is still v2 and no v3 exists.
+/// - ALLOW: the key admin's rotate answers status 0.
+/// - Then, on the session opened before the rotate and on a fresh one, `CurrentForWrite` is v3. On the fresh session,
+///   v2 for wrap+unwrap is refused `KEY_UNAVAILABLE` (`DecryptOnly` is not written), and v2 for unwrap only is granted
+///   (on a third session: the client ends a session at its first refusal).
+///
+/// The oracle beside the client's view is the state store, opened by the test after serve stopped: v3 `Active` with the
+/// decision-only material reference (serve releases no key bytes), v2 `DecryptOnly`.
+#[test]
+fn binary_rotate_over_scc_gives_the_new_version_and_the_old_is_decrypt_only() {
+    let mut b = bed("scc-rotate");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let clock = ManualClock(9_000_000_000);
+    let rw = KeyOps::WRAP.union(KeyOps::UNWRAP);
+    let mut early = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let current = |s: &mut KmsSession, salt: u8| -> u64 {
+        s.acquire(
+            &mut b.lease_for(KeySelector::CurrentForWrite, rw),
+            [salt; 32],
+            &clock,
+        )
+        .unwrap()
+        .key()
+        .version()
+        .get()
+    };
+    assert_eq!(current(&mut early, 1), 2);
+
+    let a = b.scc();
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: the genesis lineage, named from another tenant's namespace
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, scope_b(), |_| {}));
+    refused(&r, "AUZ_NOT_FOUND");
+    // PRESERVE: still v2 after both refusals
+    assert_eq!(current(&mut early, 2), 2);
+
+    // ALLOW
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+
+    // the new version for writing, on the earlier session and on a fresh one
+    assert_eq!(current(&mut early, 3), 3);
+    let mut fresh = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    assert_eq!(current(&mut fresh, 4), 3);
+    // the old version: DecryptOnly, so never for writing and still for reading
+    assert_eq!(
+        lease_refused(fresh.acquire(&mut b.lease_for(b.exact(2), rw), [5u8; 32], &clock)),
+        KeyStatus::KeyUnavailable
+    );
+    // the client ends a session at its first failure, a refusal included, so the read takes another fresh session
+    let mut reader = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let read = reader
+        .acquire(
+            &mut b.lease_for(b.exact(2), KeyOps::UNWRAP),
+            [6u8; 32],
+            &clock,
+        )
+        .unwrap();
+    assert_eq!(read.key().version().get(), 2);
+    drop((early, fresh, reader, a));
+
+    let opened = b.open_state();
+    let v3 = version_of(&opened, &b.fixture, 3).expect("v3, by the SCC rotate");
+    assert_eq!(v3.state, KeyVersionState::Active);
+    assert!(
+        matches!(&v3.material, KeyMaterialRef::Provider { handle, .. } if handle.as_slice() == b"nv-stx-dev:decision-only"),
+        "{:?}",
+        v3.material
+    );
+    let v2 = version_of(&opened, &b.fixture, 2).unwrap();
+    assert_eq!(v2.state, KeyVersionState::DecryptOnly);
+    assert_eq!(version_of(&opened, &b.fixture, 4), None);
+}
+
+/// The genesis namespace's key-domain record in the opened store.
+fn domain_of(opened: &UnsealedStore, f: &Fixture) -> NamespaceKeyDomainRecord {
+    opened
+        .store
+        .view(ViewContext {
+            entry: EntryContext {
+                stamp: opened.applied,
+                audit: AuditIndex(opened.applied.commit_index()),
+                now: test_now(),
+            },
+            audit_tier: AuditReserveTier::Normal,
+        })
+        .unwrap()
+        .domain_record(&f.scope)
+        .unwrap()
+        .unwrap()
+}
+
+/// S4.14 CP-022 slice 3, integrate-first (real binary): on a `local-software` genesis (v1 revoked, v2 `Active`, each
+/// a KEK wrapped under the namespace's NRK), the key admin's `RotateKey` over the SCC makes v3 a fresh KEK that CP-022
+/// generated in serve and wrapped under the NRK serve opened at unseal.
+///
+/// - ALLOW: the rotate answers status 0, and the lease client's `CurrentForWrite` is then v3.
+/// - Oracle (the state store, opened by the test after serve stopped; the NRK comes from that unseal, the contexts
+///   are built by the test field by field): v3 is `Active`, `Software` material wrapped under the domain's NRK with
+///   `kms-kwp-ctx-v1`, and opens to 32 bytes under v3's own context; v2 (`DecryptOnly`) opens too and holds other
+///   material; v3's blob does not open under v2's context; no v4.
+#[test]
+fn binary_rotate_over_scc_wraps_a_fresh_kek_under_the_nrk() {
+    let mut b = bed_with("scc-rotate-sw", REVOKED_SOFTWARE);
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let clock = ManualClock(9_000_000_000);
+    let rw = KeyOps::WRAP.union(KeyOps::UNWRAP);
+    let a = b.scc();
+    let (_, r) = a.admin(&b.rotate_request(b.fixture.key_id, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let mut s = KmsSession::connect(&b.client(), b.hello()).unwrap();
+    let got = s
+        .acquire(
+            &mut b.lease_for(KeySelector::CurrentForWrite, rw),
+            [1u8; 32],
+            &clock,
+        )
+        .unwrap();
+    assert_eq!(got.key().version().get(), 3);
+    drop((s, a));
+
+    let opened = b.open_state();
+    let domain = domain_of(&opened, &b.fixture);
+    let v2 = version_of(&opened, &b.fixture, 2).unwrap();
+    let v3 = version_of(&opened, &b.fixture, 3).expect("v3, by the SCC rotate");
+    assert_eq!(v3.state, KeyVersionState::Active);
+    assert_eq!(v2.state, KeyVersionState::DecryptOnly);
+    assert_eq!(v3.wrapped_under, Some(domain.nrk));
+    assert_eq!(v3.wrap_alg, 0x0101);
+    let blob = |v: &KeyVersionRecord| match &v.material {
+        KeyMaterialRef::Software { blob } => blob.clone(),
+        other => panic!("software material expected: {other:?}"),
+    };
+    let (b2, b3) = (blob(&v2), blob(&v3));
+    let (k2, k3, cross) = opened
+        .roots
+        .with_nrk(&b.fixture.scope, |nrk_ref, nrk| {
+            assert_eq!(*nrk_ref, domain.nrk);
+            (
+                kwp_ctx_v1_unwrap(nrk, &kek_ctx(&v2.key, &domain.nrk), &b2).unwrap(),
+                kwp_ctx_v1_unwrap(nrk, &kek_ctx(&v3.key, &domain.nrk), &b3).unwrap(),
+                kwp_ctx_v1_unwrap(nrk, &kek_ctx(&v2.key, &domain.nrk), &b3).is_err(),
+            )
+        })
+        .expect("the genesis namespace has roots");
+    assert_eq!(k3.len(), 32);
+    assert_ne!(
+        k3.as_slice(),
+        k2.as_slice(),
+        "SEAM-22 INV-KMS-04: a fresh KEK"
+    );
+    assert!(cross, "v3's blob is bound to v3's context");
+    assert_eq!(version_of(&opened, &b.fixture, 4), None);
+}
+
+/// `GetKey` (op 0x0228) over the SCC on the real binary: a key admin reads the genesis lineage's version numbers and
+/// states (v1 `Revoked`, v2 `Active`), in one page and from `after_version` 1; nothing of the material is in the answer.
+///
+/// - DENY: an assertion without `namespace.key-admin` is `AUZ_DENIED`; the genesis lineage named from another tenant's
+///   namespace is `AUZ_NOT_FOUND`, the same packet bytes as an unknown lineage in the caller's own namespace.
+/// - ALLOW: status 0 with the `GetKeyAnswer` body.
+///
+/// The oracle beside the answers is the state store opened after serve stopped: every version record unchanged, and
+/// one entry (its nonce) per request admitted past verification. The role refusal is made in verification (the
+/// assertion must name the op's role), before any nonce is admitted, so it writes nothing.
+#[test]
+fn binary_get_key_over_scc_reads_the_lineage_and_hides_another_namespace() {
+    let mut b = bed("scc-get-key");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    let key = b.fixture.key_id;
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.get_key_request(key, 0, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: the genesis lineage from another tenant's namespace answers as an unknown lineage, byte for byte
+    let (f_bytes, f) = a.admin(&b.get_key_request(key, 0, scope_b(), |_| {}));
+    refused(&f, "AUZ_NOT_FOUND");
+    let unknown = KeyId::from_bytes(random16()).unwrap();
+    let (u_bytes, _) = a.admin(&b.get_key_request(unknown, 0, b.fixture.scope, |_| {}));
+    assert_eq!(f_bytes, u_bytes, "the same packet bytes");
+
+    // ALLOW: the whole lineage, then the page above v1
+    let (_, r) = a.admin(&b.get_key_request(key, 0, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+    let all = GetKeyAnswer::decode_body(&r.body).unwrap();
+    let info = |version, state| KeyVersionInfo { version, state };
+    assert_eq!(
+        all,
+        GetKeyAnswer {
+            key_id: key.as_bytes().to_vec(),
+            current_active: 2,
+            next_version: 3,
+            versions: vec![info(1, 4), info(2, 1)],
+            more: false,
+        }
+    );
+    let (_, r) = a.admin(&b.get_key_request(key, 1, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let page = GetKeyAnswer::decode_body(&r.body).unwrap();
+    assert_eq!(page.versions, vec![info(2, 1)]);
+    assert!(!page.more);
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 4,
+        "the two refusals past verification and the two reads each wrote their nonce, no key state",
+    );
+}
+
+/// `ListKeys` (op 0x0228 sub-op 1) over the SCC on the real binary: a key admin lists its namespace's lineages (the
+/// genesis lineage: `Active` v2, next v3), with nothing of the material.
+///
+/// - DENY: an assertion without `namespace.key-admin` is `AUZ_DENIED`; a key admin of another tenant's namespace lists
+///   nothing of this namespace (an empty list).
+/// - ALLOW: status 0 with the `ListKeysAnswer` body.
+///
+/// The oracle beside the answers is the state store opened after serve stopped: every version record unchanged, and
+/// one entry (its nonce) per request admitted past verification (the role refusal is made in verification).
+#[test]
+fn binary_list_keys_over_scc_lists_only_the_callers_namespace() {
+    let mut b = bed("scc-list-keys");
+    b.write_feed(1, now_ms());
+    b.start(launch());
+    let a = b.scc();
+    // DENY: no key-admin role in the assertion
+    let (_, r) = a.admin(&b.list_keys_request(None, b.fixture.scope, |x| {
+        x.roles = ["namespace.reader".to_owned()].into_iter().collect();
+    }));
+    refused(&r, "AUZ_DENIED");
+    // DENY: another tenant's namespace lists none of this namespace's lineages
+    let (_, r) = a.admin(&b.list_keys_request(None, scope_b(), |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    let other = ListKeysAnswer::decode_body(&r.body).unwrap();
+    assert_eq!(
+        other,
+        ListKeysAnswer {
+            keys: Vec::new(),
+            more: false
+        }
+    );
+
+    // ALLOW
+    let (_, r) = a.admin(&b.list_keys_request(None, b.fixture.scope, |_| {}));
+    assert_eq!(r.status, STATUS_OK, "{r:?}");
+    assert!(r.audit_index > GENESIS_ENTRIES, "{r:?}");
+    assert_eq!(
+        ListKeysAnswer::decode_body(&r.body).unwrap(),
+        ListKeysAnswer {
+            keys: vec![KeySummary {
+                key_id: b.fixture.key_id.as_bytes().to_vec(),
+                current_active: 2,
+                next_version: 3,
+            }],
+            more: false,
+        }
+    );
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 2,
+        "the other namespace's list and the allowed list each wrote their nonce, no key state",
+    );
+}
+
 /// A recursive copy of a state directory (directories 0700, files keep their mode).
 fn copy_dir(from: &Path, to: &Path) {
     fs::DirBuilder::new().mode(0o700).create(to).unwrap();
@@ -1107,4 +1670,236 @@ fn copy_dir(from: &Path, to: &Path) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// slice 3c: the feed from verifier.api (SEAM-13's FeedClient), against a stub verifier.api server
+
+/// A `verifier.api` stand-in: the real server TLS (`verifier_api_server_config`, the real `MkPinnedClientVerifier`
+/// with the KMS node associated, under the bed's development root), answering `GetRevocationSnapshot` with `feed` and
+/// holding a `WatchRevocations` open without a message. It counts the snapshots it served.
+struct StubVerifier {
+    addr: std::net::SocketAddr,
+    feed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StubVerifier {
+    fn start(b: &Bed, feed: Vec<u8>) -> StubVerifier {
+        use nv_stx_identity::node::NodeFingerprint;
+        use nv_stx_identity::tls::mgmt::MgmtPin;
+        use nv_stx_identity::tls::verifier_api::{
+            MkPinnedClientVerifier, verifier_api_crypto_provider, verifier_api_server_config,
+        };
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let host = NodeId::from_bytes(VERIFIER_HOST).unwrap();
+        let (der, _, pkcs8) = leaf(&b.root, &host, ServiceRole::Verifier);
+        let key = verifier_api_crypto_provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8)))
+            .unwrap();
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from(der)],
+            key,
+        ));
+        let pin = MgmtPin {
+            node_id: b.node(),
+            fingerprint: NodeFingerprint::compute(b.node().as_bytes(), b"stub mk spki").unwrap(),
+        };
+        let clients = MkPinnedClientVerifier::new(vec![pin])
+            .with_agent_root(&b.root.certificate(), b.root.trust_domain())
+            .unwrap();
+        let config = Arc::new(verifier_api_server_config(certified, Arc::new(clients)).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed = Arc::new(Mutex::new(feed));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (f, s) = (Arc::clone(&feed), Arc::clone(&served));
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(tcp) = tcp else { return };
+                let (config, f, s) = (Arc::clone(&config), Arc::clone(&f), Arc::clone(&s));
+                std::thread::spawn(move || {
+                    use nv_stx_identity::verifier_rpc::{
+                        FrameHeader, HEADER_LEN, Message, RevocationFeedMessage, decode_body,
+                        encode_frame,
+                    };
+                    use std::io::{Read, Write};
+                    let Ok(conn) = rustls::ServerConnection::new(config) else {
+                        return;
+                    };
+                    let mut tls = rustls::StreamOwned::new(conn, tcp);
+                    loop {
+                        let mut head = [0u8; HEADER_LEN];
+                        if tls.read_exact(&mut head).is_err() {
+                            return;
+                        }
+                        let Ok(h) = FrameHeader::decode(&head) else {
+                            return;
+                        };
+                        let mut body = vec![0u8; usize::try_from(h.body_len).unwrap()];
+                        if tls.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        match decode_body(&h, &body) {
+                            Ok(Message::GetRevocationSnapshot(_)) => {
+                                let feed = f.lock().unwrap().clone();
+                                let m = Message::RevocationFeed(RevocationFeedMessage { feed });
+                                let frame = encode_frame(h.request_id, &m).unwrap();
+                                if tls.write_all(&frame).and_then(|()| tls.flush()).is_err() {
+                                    return;
+                                }
+                                s.fetch_add(1, Ordering::SeqCst);
+                            }
+                            // the watch: nothing new; the session stays open until the client drops it
+                            Ok(Message::WatchRevocations(_)) => {}
+                            _ => return,
+                        }
+                    }
+                });
+            }
+        });
+        StubVerifier { addr, feed, served }
+    }
+
+    fn set_feed(&self, bytes: Vec<u8>) {
+        *self.feed.lock().unwrap() = bytes;
+    }
+
+    /// Waits until the stub has served at least `n` snapshots in all.
+    fn wait_served(&self, n: usize) {
+        let started = Instant::now();
+        while self.served.load(std::sync::atomic::Ordering::SeqCst) < n {
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "harness: the feed client fetched no snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Bed {
+    /// A snapshot signed by `signer`, issued now.
+    fn snapshot_by(&self, signer: &AdmissionSigner<Ty>, generation: u64) -> Vec<u8> {
+        signer
+            .sign_feed(&RevocationFeed {
+                cluster_id: *self.cluster().as_bytes(),
+                trust_domain: self.root.trust_domain().to_owned(),
+                generation,
+                base_generation: 0,
+                issued_at_ms: now_ms(),
+                entries: Vec::new(),
+                trust_bundle_generation: 1,
+                heartbeat: true,
+            })
+            .unwrap()
+    }
+
+    /// Swaps the feed file for the verifier.api source at `addr`: a `kms` `svc` leaf of this node, its key in a
+    /// 0700 role key store as `kms-service.p8`.
+    fn use_verifier(&mut self, addr: std::net::SocketAddr) {
+        let dir = self.scratch.0.clone();
+        let (der, _, pkcs8) = leaf(&self.root, &self.node(), ServiceRole::Kms);
+        let chain = dir.join("svc-chain.pem");
+        write_file(&chain, pem("CERTIFICATE", &der).as_bytes(), 0o644);
+        let keys = dir.join("svc-keys");
+        fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
+        write_file(&keys.join("kms-service.p8"), &pkcs8, 0o600);
+        let at = self
+            .base_args
+            .iter()
+            .position(|a| a == "--feed-file")
+            .expect("harness: the bed has a feed file");
+        self.base_args.splice(
+            at..at + 2,
+            [
+                OsString::from("--verifier-api"),
+                OsString::from(addr.to_string()),
+                // the node the stub's verifier leaf names (StubVerifier::start), checked at each handshake
+                OsString::from("--verifier-node"),
+                OsString::from(
+                    VERIFIER_HOST
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                ),
+                OsString::from("--svc-cert-chain"),
+                chain.into_os_string(),
+                OsString::from("--svc-key-dir"),
+                keys.into_os_string(),
+            ],
+        );
+    }
+
+    /// Sends fresh requests until one is answered other than `ID_REVOCATION_FEED_STALE` (the client applies a snapshot
+    /// a moment after the stub sends it); a refusal at the feed check writes nothing.
+    fn admin_until_feed_fresh(&self, a: &Agent) -> wire::KmsAdminResult {
+        let started = Instant::now();
+        loop {
+            let r = a.admin(&self.request()).1;
+            if r.detail != "ID_REVOCATION_FEED_STALE" {
+                return r;
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "the feed never became fresh: {r:?}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// DENY then ALLOW (real binary, SEAM-13 §3.16 over `verifier.api`): serve's feed client authenticates to the
+/// verifier with the KMS's own `kms` `svc` leaf (accepted as a feed reader). While the verifier serves a snapshot that
+/// no configured member signed, every `KmsAdmin` is refused `ID_REVOCATION_FEED_STALE`, after the client has fetched
+/// that snapshot more than once (it refused it and reconnected). Once the verifier serves a member-signed snapshot,
+/// the client applies it and the same kind of request reaches the handler (`KMS_RETENTION_BLOCKED`, guard 2). Only
+/// that request changed the store.
+#[test]
+fn binary_feed_client_refuses_a_foreign_snapshot_then_a_member_signed_one_reaches_the_handler() {
+    let mut b = bed("scc-feedclient");
+    let (stranger, _) = feed_signer();
+    let stub = StubVerifier::start(&b, b.snapshot_by(&stranger, 1));
+    b.use_verifier(stub.addr);
+    b.start(launch());
+    let a = b.scc();
+    // the client connected with the kms leaf and was served (a TLS refusal would serve nothing), and it refetched,
+    // so it refused the first snapshot
+    stub.wait_served(2);
+    refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+
+    // PRESERVE
+    stub.set_feed(b.snapshot_by(&b.feed, 2));
+    let r = b.admin_until_feed_fresh(&a);
+    refused(&r, "KMS_RETENTION_BLOCKED");
+    drop(a);
+    b.assert_state(
+        GENESIS_ENTRIES + 1,
+        "only the request after the member-signed snapshot reached the handler",
+    );
+}
+
+/// DENY (real binary): with `--verifier-api` naming a port nothing listens on, serve starts and every `KmsAdmin` is
+/// refused `ID_REVOCATION_FEED_STALE`; no feed file stands in. The store is unchanged.
+#[test]
+fn binary_feed_client_without_a_verifier_refuses_id_revocation_feed_stale() {
+    let mut b = bed("scc-feedclient-none");
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    b.write_feed(1, now_ms());
+    b.use_verifier(closed);
+    b.start(launch());
+    let a = b.scc();
+    for _ in 0..3 {
+        refused(&a.admin(&b.request()).1, "ID_REVOCATION_FEED_STALE");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drop(a);
+    b.assert_state(GENESIS_ENTRIES, "nothing reached the handler");
 }
