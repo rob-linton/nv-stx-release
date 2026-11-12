@@ -763,6 +763,8 @@ pub(crate) async fn product_prestart(
                     nv_stx_kernel_clock::read,
                 )
                 .with_cluster(start.identity.cluster())
+                // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
+                .with_drive_writers(cfg.drive_writers)
                 // S4.12 slice 1: `ec_layout` with the injected coder; set with none injected, the start is refused
                 .with_ec(
                     crate::ec::at_start(cfg.ec_layout, crate::ec::installed_coder())
