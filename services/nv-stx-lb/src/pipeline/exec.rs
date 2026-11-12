@@ -1684,6 +1684,31 @@ impl ExecClient {
         }
     }
 
+    /// (S4.7) One identity-mapping operation (`target.op`): a unary `Dispatch` with the `IdentityMapping` target whose
+    /// only answer is `Completed` with `IdentityMappingDone`. Never replayed (a session lost after `Dispatched` is
+    /// outcome-unknown), as a principal create.
+    pub(crate) async fn identity_mapping(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::IdentityMappingTarget,
+    ) -> Result<px::IdentityMappingDone, ExecFail> {
+        let op = Operation::identity_mapping(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::IdentityMapping(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::IdentityMapping(done) => Ok(done),
+            _ => Err(internal("an identity-mapping Completed outside its shape")),
+        }
+    }
+
     /// One CreateBucket (bucket ops PR2b): reserve a Write grant, then a unary `Dispatch` with the `Bucket` target
     /// whose only answer is `Completed` with `BucketDone`. Never replayed: a lost session or a deadline is a retryable
     /// refusal, and a client retry of a create that had committed answers 409 BucketAlreadyOwnedByYou.

@@ -2954,7 +2954,8 @@ fn wp_d2_02_without_a_store_the_state_methods_are_unsupported() {
 /// INV-EXT-14/INV-EXT-32 with `set_host_capabilities` (the review's M1: the allowlist is per (binding generation,
 /// hook), computed per exchange): with `source.read` and `state.private` held, a `put.admit` (no byte access) may call
 /// state_get but not read_range (`EXT_CAPABILITY_DENIED`, masked away); a `put.inspect` (byte hook) may call read_range
-/// (allowed, then `EXT_UNSUPPORTED`: not implemented yet).
+/// (allowed past the allowlist, then `EXT_HANDLE_INVALID`: the call names no handle, and S3.2 issues Source handles to
+/// `object.committed` and `object.pre-publish` only).
 #[test]
 fn wp_d2_02_host_capabilities_are_masked_for_each_hook() {
     const ID: [u8; 4] = [1, 2, 3, 4];
@@ -2984,7 +2985,7 @@ fn wp_d2_02_host_capabilities_are_masked_for_each_hook() {
     );
     assert_eq!(
         bodies.iter().map(status).collect::<Vec<_>>(),
-        [Some("EXT_UNSUPPORTED".to_owned())]
+        [Some("EXT_HANDLE_INVALID".to_owned())]
     );
 }
 

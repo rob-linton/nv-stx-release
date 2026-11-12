@@ -333,6 +333,17 @@ pub(crate) async fn step(c: &Arc<Console>, link: &dyn CardLink) {
     for (dj, node) in work {
         drive(c, link, &dj, &node).await;
     }
+    // WP-D1-02 task 8: each running profile deployment starts its next step's job once the last one completed (a
+    // step's create re-hashes its artifact, so off the runtime's threads)
+    let c2 = Arc::clone(c);
+    if tokio::task::spawn_blocking(move || super::profile::advance(&c2))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "console: the profile deployment pass ended abnormally; the next pass retries"
+        );
+    }
 }
 
 /// What one call came to.

@@ -127,8 +127,14 @@ fn bytes(tag: u8) -> Vec<u8> {
 /// A cache entry for `nvx` (its own SHA-256 as the digest, a verified PDK precheck), its file written in place.
 fn cache(c: &Console, nvx: &[u8]) -> CacheEntry {
     let sha = hex(digest(&SHA256, nvx).as_ref());
+    cache_as(c, nvx, &format!("sha256:{sha}"))
+}
+
+/// [`cache`] under the digest `artifact` (a real container's manifest digest, WP-D1-02 task 8).
+fn cache_as(c: &Console, nvx: &[u8], artifact: &str) -> CacheEntry {
+    let sha = hex(digest(&SHA256, nvx).as_ref());
     let e = CacheEntry {
-        artifact: format!("sha256:{sha}"),
+        artifact: artifact.to_owned(),
         stream_sha256: sha,
         size: u64::try_from(nvx.len()).unwrap(),
         kind: "provider".to_owned(),
@@ -1013,4 +1019,5 @@ fn job_paths_parse() {
 mod core_upgrade;
 mod groups_eligibility;
 mod install;
+mod profile;
 mod roles;

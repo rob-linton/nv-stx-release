@@ -56,7 +56,7 @@ fn internal(what: &str) -> S3Error {
 
 /// The generations a principal create pins (SEAM-08 §3.8): the decision's view; the bed has no bucket pipeline,
 /// placement, topology or binding counter for it (generation 1, as a CreateBucket's).
-fn pins(d: &NamespaceDecided, config: u64) -> px::PinnedGenerations {
+pub(super) fn pins(d: &NamespaceDecided, config: u64) -> px::PinnedGenerations {
     px::PinnedGenerations {
         bucket_pipeline: 1,
         provider_profile: d.view.storage_provider_profile_generation.get(),

@@ -2121,6 +2121,201 @@ async fn publish_scoped<Md: MetadataAuthority, P: Pacer>(
     }
 }
 
+/// S6.28 L1: the most publications one group transaction carries. A publication writes about 10 to 16 rows with its
+/// lease rows, so 8 stay well under SEAM-03's 256-mutation bound and the 1 MiB write budget (INV-MD-08).
+pub const MAX_GROUP: usize = 8;
+
+/// S6.28 L1: how a group publication ([`publish_group_in`]) ended.
+#[derive(Debug)]
+pub enum GroupOutcome {
+    /// One transaction committed every member, each with its own marker; the outcomes are in the members' order.
+    Committed(Vec<PublishOutcome>),
+    /// Member `.0` failed on its own (its precheck, a guard, G3, a writer lock, its version already present): nothing
+    /// committed. The caller publishes that member alone (its own error then decides it) and may group the rest again.
+    Member(usize, NvStxError),
+    /// The group did not commit, or its outcome is unknown (`IO_COMMIT_AMBIGUOUS` under the first member's CommitId):
+    /// the caller publishes each member alone, whose marker read settles one an ambiguous group commit landed
+    /// (SEAM-05 INV-IO-21: never a replay over a committed marker, which is expected absent).
+    Failed(NvStxError),
+}
+
+/// S6.28 L1: whether `a` and `b` may share a group transaction: distinct keys and distinct outbox partitions. A
+/// member's rows and its events' partition head are then its own; a key two members wrote would be checked against
+/// the stored value twice (CP-019 `apply` locks through TiKV, not its buffer), which CP-019 refuses.
+#[must_use]
+pub fn may_group(a: &PublishRequest<'_>, b: &PublishRequest<'_>) -> bool {
+    (a.put.bucket, &a.put.key) != (b.put.bucket, &b.put.key)
+        && super::published_audit::partition_of(a) != super::published_audit::partition_of(b)
+}
+
+/// S6.28 L1 (group publication): publishes `reqs` in ONE transaction under `scope` (INV-MD-04: the caller groups only
+/// requests whose contexts give this one scope), within `scope.deadline()`, as [`publish_metered_in`] publishes each:
+/// every member's attempt runs unchanged in the shared transaction (its guards, G3, its version expected absent, its
+/// T1 audit event and handoff), and the commit writes every member's marker (INV-MD-60 per member). A conflict
+/// retries the whole group, at most [`PUBLISH_CONFLICT_RETRIES`] times. At most [`MAX_GROUP`] members, pairwise
+/// [`may_group`], none chunked or gated (those publish alone).
+pub async fn publish_group_in<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    reqs: &[PublishRequest<'_>],
+    metering: Metering,
+) -> GroupOutcome {
+    publish_group_paced(md, scope, reqs, &TokioPacer, metering).await
+}
+
+pub(crate) async fn publish_group_paced<Md: MetadataAuthority, P: Pacer>(
+    md: &Md,
+    scope: &MetadataScope,
+    reqs: &[PublishRequest<'_>],
+    pacer: &P,
+    metering: Metering,
+) -> GroupOutcome {
+    if reqs.is_empty() || reqs.len() > MAX_GROUP {
+        return GroupOutcome::Failed(refuse(err::ERR_INTERNAL));
+    }
+    // SEAM-03 INV-MD-04: one scope per transaction, and (INV-MD-02) the scope comes from the kernel-minted context only:
+    // every member's context gives the same authority as the first one's, and `scope` is that authority (built for a
+    // renewed deadline or from the context itself); otherwise no member shares this transaction (refused before it begins)
+    let d = scope.deadline();
+    let first = MetadataScope::for_maintenance(reqs[0].ctx, d);
+    let own = MetadataScope::from_verified(reqs[0].ctx, ScopePurpose::ObjectIo)
+        .is_ok_and(|s| scope.same_authority(&s));
+    if !(own || scope.same_authority(&first))
+        || !reqs[1..]
+            .iter()
+            .all(|r| MetadataScope::for_maintenance(r.ctx, d).same_authority(&first))
+    {
+        return GroupOutcome::Failed(refuse(err::ERR_INTERNAL));
+    }
+    let mut members = Vec::with_capacity(reqs.len());
+    for (i, req) in reqs.iter().enumerate() {
+        // as `publish_scoped` and `publish_metered_paced` refuse them, before any transaction
+        if !req.chunks.is_empty()
+            || req.gate.is_some()
+            || (metering == Metering::Enabled && req.metering_event_id.is_none())
+        {
+            return GroupOutcome::Member(i, refuse(err::ERR_INTERNAL));
+        }
+        if reqs[..i].iter().any(|other| !may_group(other, req)) {
+            return GroupOutcome::Failed(refuse(err::ERR_INTERNAL));
+        }
+        let bucket = match precheck(req) {
+            Ok(b) => b.bucket,
+            Err(e) => return GroupOutcome::Member(i, e),
+        };
+        let body = match version_body(req) {
+            Ok(b) => b,
+            Err(e) => return GroupOutcome::Member(i, e),
+        };
+        let head_key = ObjectHeadKey {
+            bucket,
+            key: req.put.key.clone(),
+        };
+        let version_key = ObjectVersionKey {
+            bucket,
+            key: req.put.key.clone(),
+            generation: req.put.generation,
+        };
+        members.push((head_key, version_key, body));
+    }
+    let deadline = scope.deadline();
+    let mut retries = 0u32;
+    loop {
+        let mut txn = match md.begin(scope, TxnOptions::publication(deadline)).await {
+            Ok(t) => t,
+            Err(e) => return GroupOutcome::Failed(e),
+        };
+        let mut done = Vec::with_capacity(reqs.len());
+        let mut failed = None;
+        for (i, (req, (head_key, version_key, body))) in reqs.iter().zip(&members).enumerate() {
+            match attempt(&mut txn, req, head_key, version_key, body, metering).await {
+                Ok(d) => done.push(d),
+                Err(e) => {
+                    failed = Some((i, e));
+                    break;
+                }
+            }
+        }
+        if let Some((i, e)) = failed {
+            // nothing was committed (SEAM-05 §3.25)
+            let _ = txn.rollback().await;
+            if e.code() != md::MD_CONFLICT {
+                return GroupOutcome::Member(i, e);
+            }
+        } else {
+            // D37 K1: each marker is grouped under its own object
+            let markers = match done
+                .iter()
+                .map(|d| MarkerPut::object(d.0.marker.clone()))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return GroupOutcome::Failed(e);
+                }
+            };
+            match txn.commit_many(markers).await {
+                // SEAM-05 INV-IO-01: every member's outcome exists only after the commit (with its marker) returned
+                Ok(CommitOutcome::Committed { commit_ts }) => {
+                    let outcomes = reqs
+                        .iter()
+                        .zip(done)
+                        .map(
+                            |(
+                                req,
+                                (set, _evidence, superseded, audit, outbox_events, unversioned),
+                            )| {
+                                PublishOutcome {
+                                    generation: req.put.generation,
+                                    version_seq: set.version.version_seq,
+                                    commit_id: req.commit_id,
+                                    commit_ts,
+                                    superseded,
+                                    audit: Some(audit),
+                                    outbox_events,
+                                    versioned: set.version.public_version
+                                        == PublicVersionKind::Versioned as i32,
+                                    unversioned,
+                                }
+                            },
+                        )
+                        .collect();
+                    return GroupOutcome::Committed(outcomes);
+                }
+                Err(e) if e.code() == md::MD_CONFLICT => {}
+                // SEAM-05 INV-IO-21: settled per member by its own CommitId, never retried as a group
+                Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
+                    return GroupOutcome::Failed(commit_ambiguous(reqs[0].commit_id));
+                }
+                Err(e) => return GroupOutcome::Failed(e),
+            }
+        }
+        // SEAM-05 INV-IO-52: a conflict is retried with every member's guards re-evaluated, then given back
+        if retries >= PUBLISH_CONFLICT_RETRIES {
+            return GroupOutcome::Failed(
+                NvStxError::builder(io::IO_PUBLISH_CONFLICT)
+                    .origin(ORIGIN)
+                    .build(),
+            );
+        }
+        retries += 1;
+        let delay = match backoff(retries) {
+            Ok(d) => d,
+            Err(e) => return GroupOutcome::Failed(e),
+        };
+        // SEAM-20 INV-ERR-19: a retry never outlives the deadline; SEAM-05 INV-IO-05: no wait inside a transaction
+        match deadline.remaining(pacer.now()) {
+            Some(left) if left > delay => {}
+            _ => return GroupOutcome::Failed(deadline_exceeded()),
+        }
+        pacer.pause(delay).await;
+        if deadline.expired(pacer.now()) {
+            return GroupOutcome::Failed(deadline_exceeded());
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "publication_tests.rs"]
 pub(crate) mod tests;

@@ -630,7 +630,8 @@ pub struct HostCall {
     /// SEAM-16 §3.12.4 method ID (u16 range).
     #[prost(uint32, tag = "2")]
     pub method: u32,
-    /// The method's argument message, encoded ([`DescribeArgs`] for 0x0002, [`LogRecord`] for 0x000B `log`,
+    /// The method's argument message, encoded ([`ReadRangeArgs`] for 0x0001, [`DescribeArgs`] for 0x0002,
+    /// [`LogRecord`] for 0x000B `log`,
     /// [`StateGetArgs`] for 0x0006,
     /// [`StateCasArgs`] for 0x0007, [`EmitMetricArgs`] for 0x000A).
     #[prost(bytes = "vec", tag = "3")]
@@ -640,7 +641,8 @@ pub struct HostCall {
     pub extensions: BTreeMap<String, Extension>,
 }
 
-/// `0x19 HOST_RESULT`, broker → worker, terminal on the call's stream.
+/// `0x19 HOST_RESULT`, broker → worker, terminal on the call's stream, except an OK `read_range`'s, which `DATA`
+/// frames follow on the same stream up to `END_STREAM` (S3.2).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HostResult {
     /// Empty: OK; otherwise an `EXT_*` code name (as `SessionError.status`).
@@ -650,6 +652,39 @@ pub struct HostResult {
     /// ([`StateGetValue`] for 0x0006, [`StateCasValue`] for 0x0007).
     #[prost(bytes = "vec", tag = "2")]
     pub value: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The arguments of host method 0x0001 `read_range` (S3.2, WP-D2-02; SEAM-16 §3.12.4, capability `source.read`): the
+/// invocation's Source handle, the offset (the bytes already read) and the length (at most 1 MiB).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadRangeArgs {
+    /// A `HandleRef` the broker issued in this invocation.
+    #[prost(bytes = "vec", tag = "1")]
+    pub source_handle: Vec<u8>,
+    /// The bytes already read in this invocation (reads are sequential).
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    /// The most bytes to read, at most 1 MiB.
+    #[prost(uint32, tag = "3")]
+    pub len: u32,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// The value of host method 0x0001 `read_range`: the length the `DATA` frames that follow on the call's stream carry,
+/// and whether they end the object.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadRangeValue {
+    /// The bytes the `DATA` frames carry.
+    #[prost(uint32, tag = "1")]
+    pub len: u32,
+    /// Whether they end the object.
+    #[prost(bool, tag = "2")]
+    pub eof: bool,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

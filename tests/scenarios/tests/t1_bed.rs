@@ -1739,22 +1739,33 @@ import os
 import t1_bed, t1_bed_run
 D = {d:?}
 OUT = {{}}
+WARPS = []
 class T:
     def run(self, h, argv, timeout=0, env=None):
         a = [str(x) for x in argv]
+        if '--obj.size' in a:
+            WARPS.append(a)
         if a[:1] == ['cat'] and '/warp-minio-' in a[1]:
             return 0, OUT['put' if a[1].endswith('-put.stdout') else 'get'], ''
         return 0, '', ''
     def put(self, *a): pass
     def get(self, *a): pass
-clean = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+# warp_glue's count line for a --debug run (T1-37 plan §2.3): every response 200
+HTTP_OK = 'warp_glue: http {{"codes": {{}}, "status": {{"200": 240}}, "traces": 240}}\n'
+HTTP_503 = 'warp_glue: http {{"codes": {{"IO_PUBLISH_CONFLICT": 3}}, "status": {{"200": 240, "503": 3}}, "traces": 243}}\n'
+bare = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+clean = lambda op: HTTP_OK + bare.format(op=op)
 cases = {{
-    'clean': (clean.format(op='PUT'), clean.format(op='GET')),
+    'clean': (clean('PUT'), clean('GET')),
+    # warp retried 3 SlowDowns silently: its report is clean, the count is not (DENY)
+    'retried 503': (HTTP_503 + bare.format(op='PUT'), clean('GET')),
+    # a scored run carries no count (no --debug): scored, its 5xx not measured (PRESERVE)
+    'no count': (bare.format(op='PUT'), clean('GET')),
     'report errors': ('Report: PUT. Concurrency: 32. Ran: 16s\n * Average: 29.32 MiB/s, 0.77 obj/s, 4 errors\n',
-                      clean.format(op='GET')),
-    'error lines': (clean.format(op='PUT'),
+                      clean('GET')),
+    'error lines': (clean('PUT'),
                     'warp: <ERROR> GET d36/d36-get/x: 503 Service Unavailable\n'
-                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean.format(op='GET')),
+                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean('GET')),
 }}
 out = {{}}
 for case, (put, get) in cases.items():
@@ -1770,7 +1781,10 @@ for case, (put, get) in cases.items():
     rows = r.oracle()
     out[case] = {{'rows': sorted([w['mix'], round(w['warp_gb_per_s'], 3)] for w in rows),
                  'errors': s.session.get('warp_errors'),
-                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio']}}
+                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio'],
+                 'http': [h['counts'] for h in s.session.get('warp_http', [])]}}
+out['debug_in_scored_argv'] = [w for w in WARPS if '--debug' in w]
+out['scored_runs'] = len(WARPS)
 print(json.dumps(out))
 "##
     ));
@@ -1815,6 +1829,27 @@ print(json.dumps(out))
             .contains("<ERROR>"),
         "{r}"
     );
+    // pilot review HIGH (12 Nov 2026): --debug halves warp's 64 MiB PUT figure, so no scored run carries it
+    assert!(r["scored_runs"].as_u64().unwrap() > 0, "{r}");
+    assert_eq!(r["debug_in_scored_argv"], json!([]), "{r}");
+    // a scored run has no count: both mixes score, the count recorded as None (not measured, never 0)
+    let nc = &r["no count"];
+    assert_eq!(nc["rows"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(nc["errors"], Value::Null, "{r}");
+    assert_eq!(nc["http"][0], Value::Null, "{r}");
+    // T1-37 plan §2.3: where a count is present, the 503s warp retried silently make the mix NoData (WARP_5XX_MAX 0);
+    // the other mix still scores (PRESERVE)
+    let c = &r["retried 503"];
+    assert_eq!(c["rows"], json!([["get", 0.977]]), "only GET scored: {r}");
+    assert_eq!(c["errors"][0]["mix"], "put", "{r}");
+    assert!(
+        c["errors"][0]["first"]
+            .as_str()
+            .unwrap()
+            .contains("3 5xx responses"),
+        "{r}"
+    );
+    assert_eq!(c["step"][0][0], 3, "{r}");
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -2179,7 +2214,9 @@ class T:
         if any(x.endswith('warp_glue.py') for x in a): self.warp.append(a)
         if WARPOUT and a[:1] == ['cat'] and '/warp-nvstx-' in a[1]:  # warp 1.3.1's report for this op (the M6 positive)
             op = 'PUT' if a[1].endswith('-put.stdout') else 'GET'
-            return 0, f'Report: {{op}}. Concurrency: 32\n * Average: 931.58 MiB/s, 14.56 obj/s\n', ''
+            # with warp_glue's count line for the --debug run (T1-37 plan §2.3): every response 200
+            return 0, ('warp_glue: http {{"codes": {{}}, "status": {{"200": 240}}, "traces": 240}}\n'
+                       f'Report: {{op}}. Concurrency: 32\n * Average: 931.58 MiB/s, 14.56 obj/s\n'), ''
         return 0, '', ''
     warp = []
     puts = None

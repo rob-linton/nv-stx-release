@@ -666,5 +666,8 @@ pub(crate) fn cli(argv: &[&str], out: &mut impl Write, err: &mut impl Write) -> 
     }
 }
 
+/// S4.7: `s3 identity-mappings set|show|delete|list`, on this module's client.
+pub(crate) mod identity;
+
 #[cfg(test)]
 mod tests;
