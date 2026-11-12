@@ -1551,6 +1551,10 @@ enum Recv {
 trait PacketSend {
     fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError>;
     fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError>;
+    /// The socket's `SO_SNDBUF` as the kernel reports it, for the log of a refusal; `None` when unknown.
+    fn sndbuf(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl PacketSend for SeqpacketSocket {
@@ -1559,6 +1563,9 @@ impl PacketSend for SeqpacketSocket {
     }
     fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
         SeqpacketSocket::send_vectored(self, parts)
+    }
+    fn sndbuf(&self) -> Option<usize> {
+        rustix::net::sockopt::socket_send_buffer_size(self.as_fd()).ok()
     }
 }
 
@@ -1604,7 +1611,7 @@ fn send_packet<S: PacketSend + ?Sized>(
             // a signal interrupted the call: nothing was sent
             Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) if short_of_memory(&e) => {
-                if !short.wait() {
+                if !short.wait(sock, parts, &e) {
                     return Err((e, start.elapsed()));
                 }
             }
@@ -1622,7 +1629,7 @@ fn send_packet<S: PacketSend + ?Sized>(
             Err(SeqpacketError::Io(e))
                 if e.kind() == std::io::ErrorKind::WouldBlock && full.elapsed() < idle => {}
             Err(e) if short_of_memory(&e) => {
-                if !short.wait() {
+                if !short.wait(sock, parts, &e) {
                     return Err((e, full.elapsed()));
                 }
             }
@@ -1650,8 +1657,27 @@ impl Short {
         }
     }
 
-    /// Pauses before the next try and returns `true`, or returns `false` when the budget is spent.
-    fn wait(&mut self) -> bool {
+    /// Pauses before the next try and returns `true`, or returns `false` when the budget is spent. The first refusal of
+    /// a packet is logged with the packet's size and the socket's `SO_SNDBUF` (the XO's instrumentation of the S6.29 arm
+    /// B ENOBUFS: which of the frame size, the send buffer or memory pressure refuses it is not yet known).
+    fn wait<S: PacketSend + ?Sized>(
+        &mut self,
+        sock: &S,
+        parts: &[IoSlice<'_>],
+        e: &SeqpacketError,
+    ) -> bool {
+        if self.since.is_none() {
+            tracing::warn!(
+                bytes = parts.iter().map(|p| p.len()).sum::<usize>(),
+                sndbuf = sock.sndbuf(),
+                errno = ?match e {
+                    SeqpacketError::Io(io) => io.raw_os_error(),
+                    _ => None,
+                },
+                budget_ms = u64::try_from(self.budget.as_millis()).unwrap_or(u64::MAX),
+                "storage: a frame send was refused for want of memory; retrying it"
+            );
+        }
         let since = *self.since.get_or_insert_with(Instant::now);
         let left = self.budget.saturating_sub(since.elapsed());
         if left.is_zero() {
@@ -1827,6 +1853,8 @@ impl Conn {
                     },
                     waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
                     short_of_memory = short_of_memory(&e),
+                    bytes = parts.iter().map(|p| p.len()).sum::<usize>(),
+                    send_cap = self.send_cap,
                     error = %e,
                     "storage: a frame send failed"
                 );
@@ -2108,6 +2136,7 @@ fn serve_admitted(
         started: Instant::now(),
         buf: Zeroizing::new(Vec::new()),
         reading_since: std::cell::Cell::new(None),
+        send_short: std::cell::Cell::new(false),
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         send_cap,
         relay: None,
@@ -4093,7 +4122,9 @@ mod tests {
                 self.refusals.set(left - 1);
                 return Err(self.errno.into());
             }
-            self.sent.borrow_mut().push(parts.concat());
+            self.sent
+                .borrow_mut()
+                .push(parts.iter().flat_map(|p| p.iter().copied()).collect());
             Ok(true)
         }
         fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
