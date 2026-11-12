@@ -394,6 +394,48 @@ fn d2_deny_a_refused_delete_withdraws_nothing() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
 }
 
+/// S6.23 GATE (single node: no resurrection of a deleted key), end to end through the default build's code. An answered
+/// one-sync PUT whose publication was given up (`GEN_B`, commit 0xE1), then a committed DELETE of its key, then that
+/// PUT's late publication, as a later start's replay would attempt it. DENY: the late publication is refused (its
+/// marker key is taken by the withdrawal) and the key stays deleted: no head and no `GEN_B` version. PRESERVE (the
+/// oracle): the same sequence with a DELETE that withdraws nothing lets the late publication land, so the key comes
+/// back; the withdrawal is what stops it.
+#[test]
+fn s623_gate_a_deleted_key_never_comes_back_from_a_given_up_put() {
+    let ctx = context();
+    let late = Case::new(GEN_B, 0xE1, &[5]);
+    // the key's current version (an unversioned DELETE keeps the head, with no current version)
+    let current = |md: &Mem| {
+        read::<ObjectHead>(md, &ctx, &head_key())
+            .map(|h| h.record.current)
+            .unwrap_or_default()
+    };
+
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete_withdrawing(&md, &ctx, GEN_A, &[given_up(0xE1, GEN_B)]).unwrap();
+    assert!(current(&md).is_empty(), "deleted");
+    assert!(
+        block_on(publish(&md, &late.req(&ctx))).is_err(),
+        "the given-up PUT never publishes after the DELETE"
+    );
+    assert!(current(&md).is_empty(), "the key stays deleted");
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).is_none());
+
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert!(current(&md).is_empty(), "deleted");
+    block_on(publish(&md, &late.req(&ctx))).unwrap();
+    assert_eq!(
+        current(&md),
+        generation(GEN_B).as_bytes().to_vec(),
+        "without the withdrawal the key comes back"
+    );
+}
+
 /// The marker row of given-up commit `w` (its withdrawal), as an earlier DELETE left it: (key, body).
 fn settled_row(ctx: &RequestContext, w: (CommitId, InternalGenerationId)) -> (Vec<u8>, Vec<u8>) {
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
